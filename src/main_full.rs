@@ -718,14 +718,14 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control")]
     server_control: bool,
-    /// Select socket writes from agents.send, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
+    /// Select socket writes from agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel and events.subscribe, or none. Defaults to jobs.ack.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
         long = "server-control-writes",
         value_name = "METHODS",
         requires = "server_control"
     )]
-    server_control_writes: Option<aw_client::local::ControlWrites>,
+    server_control_writes: Option<aw_client::local::LocalWriteSelection>,
     /// Allow replay and Job status for standing directory watches under the original file grant. Select jobs.cancel to retire them or events.subscribe to deliver future changes.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-watch-events", requires = "server_control")]
@@ -1217,7 +1217,7 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
-    server_control_writes: aw_client::local::ControlWrites,
+    server_control_writes: aw_client::local::LocalWriteSelection,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1970,12 +1970,13 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     &origin,
                     mcp_profile,
                     aw_mcp::server::AttachedOptions {
-                        writes: mcp_writes.jobs,
+                        writes: mcp_writes.control.jobs,
                         watch,
                     }
                     .with_watch_registration(register_watch)
-                    .with_agent_send(mcp_writes.agent_send)
-                    .with_watch_subscription(mcp_writes.subscribe)
+                    .with_agent_create(mcp_writes.agent_create)
+                    .with_agent_send(mcp_writes.control.agent_send)
+                    .with_watch_subscription(mcp_writes.control.subscribe)
                     .with_alarm(alarm)
                     .with_alarm_registration(register_alarm)
                     .with_turn(turn)
@@ -2174,7 +2175,7 @@ fn run_agent_with_shell_containment(
         return Err(Error::Config("--device-link requires durable aw agent mode; at most four links; no memory-only delegation".into()));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
-    if args.server_control_writes.subscribe && !args.server_control_watch_events {
+    if args.server_control_writes.control.subscribe && !args.server_control_watch_events {
         return Err(Error::Config(
             "events.subscribe on the owner socket requires --server-control-watch-events".into(),
         ));
@@ -3099,6 +3100,10 @@ fn run_agent_with_shell_containment(
                 args.account.clone(),
             );
             #[cfg(target_os = "linux")]
+            {
+                host.manage_child_workers = wants_owner && args.server_control_writes.agent_create;
+            }
+            #[cfg(target_os = "linux")]
             if wants_owner
                 && (args.server_control_register_watch || args.server_control_watch_events)
             {
@@ -3208,12 +3213,13 @@ fn run_agent_with_shell_containment(
                         .join("owner.sock")
                 });
                 let control_selection = aw::web::LocalControlSelection {
-                    writes: args.server_control_writes.jobs,
+                    writes: args.server_control_writes.control.jobs,
                     watch_events: args.server_control_watch_events,
                 }
                 .with_watch_registration(args.server_control_register_watch)
-                .with_agent_send(args.server_control_writes.agent_send)
-                .with_watch_subscription(args.server_control_writes.subscribe)
+                .with_agent_create(args.server_control_writes.agent_create)
+                .with_agent_send(args.server_control_writes.control.agent_send)
+                .with_watch_subscription(args.server_control_writes.control.subscribe)
                 .with_alarm_registration(args.server_control_register_alarm)
                 .with_alarm_observation(args.server_control_alarms)
                 .with_turn_observation(args.server_control_turns)
@@ -3994,6 +4000,7 @@ struct Host {
     agent_job_runtime: Option<std::sync::Arc<aw_tools_adapter::job_runtime::JobRuntime>>,
     agent_close_owner: Option<std::sync::Arc<aw::agent_lifecycle::HostAgentClose>>,
     agent_create_owner: Option<std::sync::Arc<StdioAgentCreatePort>>,
+    manage_child_workers: bool,
     agent_state_port: Option<std::sync::Arc<StdioAgentStatePort>>,
     checkpoint_create_enabled: bool,
     checkpoint_restore_root: Option<PathBuf>,
@@ -4045,6 +4052,7 @@ struct StdioAgentCreatePort {
     account_selector: Option<String>,
     tools: aw::LocalToolOptions,
     router: std::sync::Arc<aw::agent_jobs::Router>,
+    child_workers: Option<Arc<aw::agent_lifecycle::ChildAgentWorkers>>,
 }
 
 #[derive(Clone)]
@@ -5049,6 +5057,10 @@ impl StdioAgentCreatePort {
             self.tools.clone(),
             self.router.clone(),
         )?;
+        let activation = match &self.child_workers {
+            Some(workers) => activation.with_child_workers(workers.clone()),
+            None => activation,
+        };
         aw::agent_lifecycle::HostAgentCreator::new(
             self.store.clone(),
             self.caller.clone(),
@@ -5061,6 +5073,10 @@ impl StdioAgentCreatePort {
 }
 
 impl aw_host::AgentCreator for StdioAgentCreatePort {
+    fn child_worker_owner(&self) -> Option<&dyn aw_host::service::ChildWorkerOwner> {
+        self.child_workers.as_deref().map(|workers| workers as _)
+    }
+
     fn supports_initial_harness(&self) -> bool {
         // creator() constructs the fixed, source-free child activation route.
         self.store.directory().is_some()
@@ -5816,6 +5832,7 @@ impl Host {
             agent_job_runtime: None,
             agent_close_owner: None,
             agent_create_owner: None,
+            manage_child_workers: false,
             agent_state_port: None,
             checkpoint_create_enabled: false,
             checkpoint_restore_root: None,
@@ -6506,6 +6523,7 @@ impl Host {
                         ..build_tools.clone()
                     },
                     router: router.clone(),
+                    child_workers: self.manage_child_workers.then(Arc::default),
                 });
                 let control = control.with_sandbox_list().with_creator(creator.clone())?;
                 self.agent_create_owner = Some(creator);

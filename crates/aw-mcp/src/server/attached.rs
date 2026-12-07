@@ -41,6 +41,7 @@ pub struct AttachedOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachedSelection {
     options: AttachedOptions,
+    agent_create: bool,
     agent_send: bool,
     turn_history: bool,
     observe_agent: bool,
@@ -63,6 +64,12 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
+    /// Allow Work to create private, taskless children under the bound Agent.
+    pub fn with_agent_create(mut self, enabled: bool) -> Self {
+        self.agent_create = enabled;
+        self
+    }
+
     /// Allow Work to submit text to the socket's bound Agent.
     pub fn with_agent_send(mut self, enabled: bool) -> Self {
         self.agent_send = enabled;
@@ -186,6 +193,7 @@ pub async fn serve_stdio_attached_with_selection(
     };
     let AttachedSelection {
         options,
+        agent_create,
         agent_send,
         turn_history,
         observe_agent,
@@ -264,6 +272,9 @@ pub async fn serve_stdio_attached_with_selection(
         binary_read: client.supports_binary_read(),
     };
     description.capabilities.methods.retain(|name| {
+        if name == Method::AgentsCreate.as_str() {
+            return profile == AttachedProfile::Work && agent_create;
+        }
         if name == Method::AgentsSend.as_str() {
             return profile == AttachedProfile::Work && agent_send;
         }
@@ -311,6 +322,7 @@ pub async fn serve_stdio_attached_with_selection(
         origin: origin.clone(),
         instance,
         writes,
+        agent_create: description.capabilities.supports(Method::AgentsCreate),
         agent_send: description.capabilities.supports(Method::AgentsSend),
         finite,
         turn_history,
@@ -332,6 +344,7 @@ pub async fn serve_stdio_attached_with_selection(
         description,
         finite,
         AttachedExports {
+            create_agent: endpoint.agent_create,
             send_agent: endpoint.agent_send.then_some(origin),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
@@ -498,6 +511,7 @@ struct AttachedOwner {
     origin: AgentRef,
     instance: String,
     writes: JobWrites,
+    agent_create: bool,
     agent_send: bool,
     finite: FiniteExports,
     turn_history: bool,
@@ -542,6 +556,7 @@ impl AttachedOwner {
             )
         };
         let allowed = match &request.call {
+            Call::AgentsCreate(spec) => self.agent_create && spec.is_private_taskless(),
             Call::AgentsSend(send) => self.agent_send && send.agent_ref == self.origin,
             Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
             Call::FsWatch(watch) => {
@@ -591,6 +606,10 @@ impl AttachedOwner {
             (Call::SystemDescribe(_), _) => {
                 client.describe().await.map(ResultValue::SystemDescribe)
             }
+            (Call::AgentsCreate(spec), Some(key)) => client
+                .create(key, spec)
+                .await
+                .map(ResultValue::AgentsCreate),
             (Call::AgentsSend(send), Some(key)) => {
                 client.send(key, send).await.map(ResultValue::AgentsSend)
             }
@@ -677,6 +696,7 @@ fn uncertain_delivery(method: Method) -> ControlError {
     control_error(
         ErrorCode::UnknownOutcome,
         match method {
+            Method::AgentsCreate => "Creation outcome unknown. Recover the original child with aw_operations_get using the original operation_key.",
             Method::AgentsSend => "Submission outcome unknown. Recover the original Input with aw_operations_get using the original operation_key.",
             Method::Alarm => "Alarm registration outcome unknown. Recover the original Job with aw_operations_get using the original operation_key.",
             Method::FsWatch => "Watch registration outcome unknown. Look up the original operation_key with aw_operations_get to recover the change stream and its starting checkpoint.",

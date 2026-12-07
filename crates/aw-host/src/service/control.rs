@@ -309,6 +309,17 @@ where
         Ok(self)
     }
 
+    /// Withdraw creation from this projection. Keyed receipt recovery keeps its Store route.
+    pub fn without_creator(mut self) -> Self {
+        self.creator = None;
+        self
+    }
+
+    /// Worker owner of the exact creator bound to this Control, if supplied.
+    pub fn child_worker_owner(&self) -> Option<&dyn super::ChildWorkerOwner> {
+        self.creator.as_ref()?.child_worker_owner()
+    }
+
     /// Enable keyed native activation through this host's original Agent owner.
     /// The immutable caller/origin binding must match; candidate metadata alone
     /// does not establish executable availability.

@@ -1,4 +1,4 @@
-"""Submit, recover and observe direct Inputs through stock Linux owner attachments."""
+"""Recover child creations and observe direct Inputs through stock Linux owner attachments."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -10,7 +10,8 @@ import tempfile
 import threading
 import time
 
-from test_owner_copy import mcp_connection, native_connection, owner_env, reset_view, stop_owner, wait_for_socket
+from test_owner_copy import (mcp_connection, native_connection, owner_env, reset_view, stop_owner,
+                             submit_losing_reply, wait_for_socket)
 from test_owner_turn import TurnProvider
 
 
@@ -44,6 +45,17 @@ def send_losing_socket_reply(path, origin, key, text):
         peer.sendall(json.dumps(frame).encode() + b"\n")
 
 
+def worker_threads(pid):
+    threads = set()
+    for comm in Path(f"/proc/{pid}/task").glob("*/comm"):
+        try:
+            if comm.read_text().startswith("aw-host-agent-"):
+                threads.add(comm.parent)
+        except FileNotFoundError:
+            pass  # A temporary thread exited during enumeration.
+    return threads
+
+
 def exercise(root, aw, observer, provider):
     env = owner_env(root)
     path = root / "owner.sock"
@@ -52,8 +64,8 @@ def exercise(root, aw, observer, provider):
                   "--provider-profile", "llama", "--model-id", "fixture",
                   "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
 
-    def run(args, *, denied=None):
-        p = subprocess.run(args, cwd=root, env=env, input=b"", capture_output=True, timeout=10)
+    def run(args, data=b"", *, denied=None):
+        p = subprocess.run(args, cwd=root, env=env, input=data, capture_output=True, timeout=10)
         if denied is None:
             assert p.returncode == 0, (args, p.stdout, p.stderr)
         else:
@@ -82,17 +94,56 @@ def exercise(root, aw, observer, provider):
         settled_input(producer, "standalone")
 
     mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", path, origin]
-    work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.send"]
     rust = [observer, path, origin]
-    with foreground("agents.send,jobs.cancel", "--server-control-agent", "--session-resume"), mcp_connection(work, root, env) as (write, _, _):
+    work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.send,agents.create"]
+    create_work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.create"]
+    saved_create = root / "create.json"
+    saved_create.write_text(json.dumps({"origin_agent_ref": origin, "operation_key": "private-child"}))
+    saved = json.loads(saved_create.read_text())
+    title = "Private reviewer"
+    with foreground("agents.send,agents.create,jobs.cancel", "--server-control-agent", "--session-resume") as owner, mcp_connection(work, root, env) as (write, _, _):
         with mcp_connection([*mcp, "--mcp-profile", "work", "--mcp-writes", "none"], root, env) as (read, _, _):
-            assert "aw_agents_send" not in {t["name"] for t in read("tools/list", {})["result"]["tools"]}
+            assert {"aw_agents_send", "aw_agents_create"}.isdisjoint(t["name"] for t in read("tools/list", {})["result"]["tools"])
+            denied = read("tools/call", {"name": "aw_agents_create", "arguments": {"operation_key": "withheld", "title": title}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            assert tool(read, "aw_operations_get", operation_key="withheld")["operation"] is None
         catalog = {t["name"]: t for t in write("tools/list", {})["result"]["tools"]}
         assert catalog["aw_agents_send"]["inputSchema"]["properties"]["agent_ref"]["const"] == origin
         denied = write("tools/call", {"name": "aw_agents_send", "arguments": {
             "agent_ref": origin + "-other", "text": "outside", "operation_key": "foreign"}})
         assert denied.get("error") or denied["result"]["isError"], denied
         assert tool(write, "aw_operations_get", operation_key="foreign")["operation"] is None
+
+        # Lose the Work reply. Recover on another MCP connection and a fresh Rust connection.
+        spec = catalog["aw_agents_create"]["inputSchema"]
+        assert set(spec["properties"]) == {"operation_key", "title", "access", "sandbox"}, spec
+        assert spec["properties"]["access"]["const"] == {"mode": "private"}, spec
+        calls_before = provider.calls
+        original_workers = worker_threads(owner.pid)
+        with mcp_connection(create_work, root, env) as (create, send, _):
+            paid = {"title": title, "task": "Start inference."}
+            denied = create("tools/call", {"name": "aw_agents_create", "arguments": {
+                "operation_key": "with-task", **paid}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            frame = {"v": 2, "id": "direct", "method": "agents.create", "operation_key": "with-task", "params": paid}
+            hello, reply = map(json.loads, run([*attach, "--attach-control-stdio", origin],
+                                               json.dumps(frame).encode() + b"\n").splitlines())
+            assert hello["type"] == "hello" and reply["id"] == "direct", reply
+            assert reply["error"]["code"] == "unsupported" and reply["error"]["effect_state"] == "not_started", reply
+            assert tool(write, "aw_operations_get", operation_key="with-task")["operation"] is None
+            child = submit_losing_reply(send, lambda key: tool(write, "aw_operations_get", operation_key=key),
+                                        "agents.create", saved["operation_key"], {"title": title})
+        assert child["agent_ref"] != origin and child.get("initial_input") is None, child
+        assert json.loads(run([*rust, "--recover-create", saved["operation_key"]])) == child
+        # Publication can be visible while the owner finishes activating its worker.
+        deadline = time.monotonic() + 5
+        while not (child_threads := worker_threads(owner.pid) - original_workers) and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert len(child_threads) == 1, child_threads
+        child_thread, = child_threads
+        assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
+        assert worker_threads(owner.pid) - original_workers == child_threads, "replay replaced the live worker"
+        assert provider.calls == calls_before, provider.calls
 
         # A parked web Turn keeps its admission. The competing direct send leaves its key free.
         args = {"agent_ref": origin, "operation_key": "work-send", "text": "Run from MCP."}
@@ -181,20 +232,34 @@ def exercise(root, aw, observer, provider):
                 snapshot = json.loads(run([*attach, "--attach-snapshot"]))
                 session_id = snapshot["saved"]["session_id"]
                 reset_view(path, snapshot["revision"])
+                deadline = time.monotonic() + 5
+                while child_thread.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                assert not child_thread.exists(), "the original child worker survived Session replacement"
                 assert "error" in reconnect("tasks/get", handle)
         finally:
             release.set()
 
+        retired_child = write("tools/call", {"name": "aw_agents_create", "arguments": {
+            "operation_key": "retired-child", "title": title}})["result"]
+        assert retired_child["isError"] and retired_child["structuredContent"]["effect_state"] == "not_started", retired_child
         retired = write("tools/call", {"name": "aw_agents_send", "arguments": {
             **args, "operation_key": "retired"}})["result"]
         assert retired["isError"] and retired["structuredContent"]["effect_state"] == "not_started", retired
 
-    # Both original keys still resolve after a cold reopen, with only receipt and exact Turn reads.
-    with foreground("none", "--session-id", session_id), mcp_connection(mcp, root, env) as (read, _, _):
+    # Read the original publications after a cold reopen, with writes disabled.
+    with foreground("none", "--session-id", session_id) as owner, mcp_connection(mcp, root, env) as (read, _, _):
         run(tasks, denied="local owner did not accept MCP Tasks")
         tools = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
         assert {"aw_agents_send", "aw_jobs_get"}.isdisjoint(tools), tools
         assert tool(read, "aw_operations_get", operation_key="retired")["operation"] is None
+        with mcp_connection(create_work, root, env) as (denied_peer, _, _):
+            assert "aw_agents_create" not in {t["name"] for t in denied_peer("tools/list", {})["result"]["tools"]}
+        saved = json.loads(saved_create.read_text())
+        recovered = json.loads(run([observer, path, saved["origin_agent_ref"], "--recover-create", saved["operation_key"]]))
+        assert recovered == tool(read, "aw_operations_get", operation_key=saved["operation_key"])["operation"]["value"] == child
+        assert tool(read, "aw_operations_get", operation_key="retired-child")["operation"] is None
+        assert len(worker_threads(owner.pid)) == len(original_workers), "receipt lookup activated a worker"
         for key in ("standalone", "socket-loss"):
             result = json.loads(run([*rust, "--resume-run", key]))
             assert result["operation_ref"] == {"origin_agent_ref": origin, "operation_key": key}, result
@@ -210,14 +275,26 @@ def exercise(root, aw, observer, provider):
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started."
             assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
     # The saved Task also survives a fresh Tasks-capable owner of the same Session.
-    with foreground("agents.send,jobs.cancel", "--session-id", session_id) as owner:
+    with foreground("agents.send,agents.create,jobs.cancel", "--session-id", session_id) as owner:
+        cold_workers = worker_threads(owner.pid)
+        assert len(cold_workers) == len(original_workers)
+        assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
+        assert len(worker_threads(owner.pid) - cold_workers) == 1
         with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
             detail = check("tasks/get", handle)["result"]
             assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
             assert detail["result"]["structuredContent"] == receipt_for_task, detail
             replay = check("tools/call", {"name": "aw_agents_send", "arguments": task_input})["result"]
             assert replay["taskId"] == seed["taskId"], replay
-            stop_owner(owner)  # The relay must exit while its client's request pipe stays open.
+            stop_owner(owner)  # Shut down with a live child and the Task client's request pipe open.
+            assert owner.returncode == 0, owner.stderr.read()
+    # Inspect durable publications through the ordinary Project reader after owner shutdown.
+    with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", "--session-id", session_id,
+                         *owner_args], root, env, expect_resources=True) as (inspect, _, _):
+        page = tool(inspect, "aw_agents_list", project_ref=origin.rsplit("/", 1)[0], limit=64)
+        assert page["next_after"] is None, page
+        children = [agent["agent_ref"] for agent in page["agents"] if agent["title"] == title]
+        assert children == [child["agent_ref"]], children
     assert provider.calls == 6, provider.calls
 
 
@@ -234,4 +311,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock Actor and web admission, lost socket reply, reconnected Task cancellation and cold Turn recovery passed")
+    print("one taskless child recovered after reply loss with zero provider calls; worker retirement, Task cancellation and cold Turn recovery passed")

@@ -46,7 +46,7 @@ pub use attached::{
     AttachedProfile, AttachedSelection,
 };
 #[cfg(target_os = "linux")]
-pub use aw_client::local::{ControlWrites, FiniteJobWrites, JobWrites};
+pub use aw_client::local::{ControlWrites, FiniteJobWrites, JobWrites, LocalWriteSelection};
 mod endpoint;
 pub use endpoint::Endpoint;
 mod framing;
@@ -151,6 +151,7 @@ struct FiniteExports {
 
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
+    create_agent: bool,
     send_agent: Option<&'a aw_control::AgentRef>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
@@ -281,13 +282,14 @@ impl<E: Endpoint> ProjectedServer<E> {
         let tools = Method::ALL
             .into_iter()
             .filter(|method| {
-                let register = profile == ExportProfile::Work
+                let constructor = profile == ExportProfile::Work
                     && match method {
+                        Method::AgentsCreate => attached.create_agent,
                         Method::FsWatch => attached.watch_origin.is_some(),
                         Method::Alarm => attached.alarm_origin.is_some(),
                         _ => false,
                     };
-                (profile.exports(*method) || register) && capabilities.supports(*method)
+                (profile.exports(*method) || constructor) && capabilities.supports(*method)
             })
             .map(|method| tool_definition(method, &capabilities, finite, attached))
             .collect::<Result<Vec<_>>>()?;
@@ -818,6 +820,9 @@ fn tool_definition(
     attached: AttachedExports<'_>,
 ) -> Result<Tool> {
     let schema = match method {
+        Method::AgentsCreate if attached.create_agent => {
+            aw_control::tool_arguments::private_taskless_create_schema()
+        }
         Method::AgentsSend => match attached.send_agent {
             Some(origin) => aw_control::tool_arguments::bound_agent_send_schema(origin),
             None => aw_control::tool_arguments::schema_for(method, capabilities),
@@ -884,6 +889,8 @@ fn tool_definition(
             (Some(_), false) => "Page the bound Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
             (Some(_), true) => "List finite children of a Turn, or use scope=turns to page the bound Agent's Turn refs newest first. Pass next_cursor as cursor to continue the same listing.",
         }
+    } else if method == Method::AgentsCreate && attached.create_agent {
+        "Create a private child in the bound Agent's Project with an optional title. Save operation_key before calling. Recover the child's publication receipt with aw_operations_get."
     } else if method == Method::Alarm && attached.alarm_origin.is_some() {
         "Register a non-waking alarm under an existing Turn of this Agent. at is UTC Unix milliseconds as a decimal string. Save operation_key to recover the original Job with aw_operations_get."
     } else if method == Method::FsWatch && attached.watch_origin.is_some() {

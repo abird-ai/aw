@@ -1039,6 +1039,7 @@ impl Default for LocalControlSelection {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalControlOptions {
     methods: LocalControlSelection,
+    agent_create: bool,
     agent_send: bool,
     register_watch: bool,
     subscribe_watch: bool,
@@ -1063,6 +1064,12 @@ impl LocalControlSelection {
 
 #[cfg(target_os = "linux")]
 impl LocalControlOptions {
+    /// Allow creation of private, taskless children of the socket's bound Agent.
+    pub fn with_agent_create(mut self, enabled: bool) -> Self {
+        self.agent_create = enabled;
+        self
+    }
+
     /// Allow direct text submission to the socket's own foreground Agent.
     pub fn with_agent_send(mut self, enabled: bool) -> Self {
         self.agent_send = enabled;
@@ -1252,6 +1259,12 @@ where
                 cancel && selection.observe_alarms,
             )
             .with_turn_history(selection.turn_history);
+        if !selection.agent_create
+            || !control.has_persistent_store()
+            || control.child_worker_owner().is_none()
+        {
+            control = control.without_creator();
+        }
         if selection.subscribe_watch {
             control = control.with_directory_watch_subscriptions();
         }
@@ -1339,7 +1352,7 @@ where
         token.cancel();
     }
     // Joined ownership includes Control work whose client disconnected during dispatch.
-    app.0.local_control.write().await.take();
+    let retired = retire_local_control(app.0.local_control.clone().write_owned().await).await;
     shutdown_surfaces(&app).await;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1350,7 +1363,31 @@ where
     }
     // Dropping listeners/connections does not replay pending external effects.
     // The next owner recovers an unfinished journal using the existing rules.
-    outcome
+    outcome.and(retired)
+}
+
+#[cfg(target_os = "linux")]
+fn retire_local_control(
+    mut binding: tokio::sync::OwnedRwLockWriteGuard<Option<LocalControl>>,
+) -> impl Future<Output = Result<()>> {
+    // Transfer ownership before the next await. A disconnected view change
+    // cannot interrupt retirement or let shutdown pass an unjoined worker.
+    let retire = binding.take().map(|control| {
+        tokio::task::spawn_blocking(move || {
+            let _binding = binding;
+            control
+                .child_worker_owner()
+                .map_or(Ok(()), |workers| workers.retire())
+        })
+    });
+    async move {
+        if let Some(retire) = retire {
+            retire
+                .await
+                .map_err(|_| Error::Storage("child worker retirement task panicked"))??;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3658,7 +3695,7 @@ async fn change_view_with_membership(
     let owned = app.0.owned_sessions_only;
     // Serialize changes to the execution binding with original-owner socket calls.
     #[cfg(target_os = "linux")]
-    let mut local_control = app.0.local_control.write().await;
+    let local_control = app.0.local_control.clone().write_owned().await;
     let (next, view, saved) = store_work(move || {
         if let ViewChange::Open(ref session, _) = change {
             if owned && !allow_explicit_member && store.session(&actor, session)?.owner != actor {
@@ -3693,6 +3730,8 @@ async fn change_view_with_membership(
     .await?;
     let shared_read_only = allow_explicit_member && view.session.owner != next.actor;
     let shared_history = shared_read_only.then(|| view.history.clone());
+    #[cfg(target_os = "linux")]
+    let mut retirement = None;
     if !shared_read_only {
         #[cfg(target_os = "linux")]
         let original = local_control
@@ -3703,8 +3742,8 @@ async fn change_view_with_membership(
         // Even a failed load can replace the Agent. Retire the exact original binding.
         #[cfg(target_os = "linux")]
         if local_control.is_some() && original.as_ref() != agent.execution_binding() {
-            *local_control = None;
             app.0.local_control_retired.cancel();
+            retirement = Some(retire_local_control(local_control));
         }
         applied.map_err(api_error)?;
     }
@@ -3735,6 +3774,10 @@ async fn change_view_with_membership(
     } else {
         update_projection(app, &agent, Some(saved), false)
     };
+    #[cfg(target_os = "linux")]
+    if let Some(retire) = retirement {
+        retire.await.map_err(api_error)?;
+    }
     if !auth_alive(app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
     }

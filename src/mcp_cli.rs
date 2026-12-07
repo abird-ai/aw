@@ -26,14 +26,14 @@ pub(crate) enum Action {
         /// Select Inspect for reads, Work for selected owner operations, or Tasks for submission Tasks.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
-        /// Export agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
+        /// Export agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
         /// Selecting events.subscribe requires --mcp-watch. Tasks requires exactly agents.send,jobs.cancel.
         #[arg(
             long = "mcp-writes",
             value_name = "METHODS",
             default_value = "jobs.ack"
         )]
-        mcp_writes: aw_mcp::server::ControlWrites,
+        mcp_writes: aw_mcp::server::LocalWriteSelection,
         /// Allow jobs.get on the bound Agent to discover its running Turn.
         #[arg(long = "mcp-observe-agent")]
         observe_agent: bool,

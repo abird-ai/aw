@@ -393,6 +393,22 @@ pub use ActivateHarnessRequest as ActivationRequest;
 pub use CreateAgentRequest as AgentSpec;
 
 impl CreateAgentRequest {
+    /// A fresh private child in the bound parent's Project, using the owner's defaults.
+    pub fn is_private_taskless(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                title: _,
+                task: None,
+                from: None,
+                project_ref: None,
+                harness_revision: None,
+                access: AgentCreateAccess::Private,
+                sandbox: AgentSandboxSelection::Auto,
+            }
+        )
+    }
+
     /// Name a private Agent; leave its Project, Sandbox and harness at owner defaults.
     pub fn new(title: impl Into<String>) -> Self {
         Self {

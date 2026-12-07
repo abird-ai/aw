@@ -268,6 +268,10 @@ For a new Histate index, register the watch first, scan the directory, then repl
 
 **Schedules and external runs.** Use the producer’s Event subject. A pipeline schedule defined with `aw schedule define --event-agent <canonical-agent>` returns an `event_subject`. The `aw schedule run-due` driver records a marker for each occurrence, including overlap skips. For a CI run, the integration publishes its own completion Event after verifying the run and attempt.
 
+## Create a private child on the running owner
+
+Select `agents.create` in the Linux owner's `--server-control-writes`. Persist `client.operation_ref(&key)` before calling `client.agents().create(&key, AgentSpec::new("Reviewer"))`. After a lost reply, attach again to the saved parent origin and call `client.agents().recover_create(&original)`. The applied receipt gives the published Agent ref. A selected MCP Work client uses `aw_agents_create` and reads the same receipt through `aw_operations_get`. This constructor starts an idle worker with an empty history. Child Turn observation and funded delegation require their own grants. [Runnable Rust and MCP example](../../examples/sdk-client/README.md#create-and-recover-a-private-child)
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.

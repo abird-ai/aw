@@ -24,13 +24,13 @@ use aw_tools::execution_ref::ExecutionRef;
 
 pub mod control;
 pub mod events;
-pub mod sources;
 pub mod execution;
 pub mod harnesses;
 pub mod inputs;
 pub mod lifecycle;
 pub mod operations;
 mod request;
+pub mod sources;
 pub use request::ScopedCall;
 
 pub use aw_store::{
@@ -53,7 +53,9 @@ pub use control::{Control, HarnessActivator};
 pub use execution::{AgentExecutionOwner, Jobs};
 pub use harnesses::{HarnessResolver, Harnesses, NativeHarnessPreparation};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
-pub use lifecycle::{AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator};
+pub use lifecycle::{
+    AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator, ChildWorkerOwner,
+};
 pub use operations::Operations;
 
 /// Reusable native service over the host's existing durable Store.

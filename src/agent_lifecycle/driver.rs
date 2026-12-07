@@ -477,8 +477,12 @@ impl BoundAgentDriver {
         joined
     }
 
-    fn detach(mut self) -> ActivatedHostAgent {
+    pub(super) fn detach(mut self) -> ActivatedHostAgent {
         self.worker.take();
+        self.handle()
+    }
+
+    fn handle(&self) -> ActivatedHostAgent {
         ActivatedHostAgent {
             canonical_ref: self.canonical_ref.clone(),
             wake: self.wake.clone(),
@@ -491,6 +495,76 @@ impl Drop for BoundAgentDriver {
         if self.worker.is_some() {
             self.wake.request_stop();
         }
+    }
+}
+
+/// Owns the child drivers installed by one host creation binding.
+pub struct ChildAgentWorkers(Mutex<Option<ChildDrivers>>);
+
+#[derive(Default)]
+struct ChildDrivers {
+    drivers: Vec<BoundAgentDriver>,
+    failure: Option<Error>,
+}
+
+impl Default for ChildAgentWorkers {
+    fn default() -> Self {
+        Self(Mutex::new(Some(ChildDrivers::default())))
+    }
+}
+
+impl ChildAgentWorkers {
+    pub(super) fn activate(
+        &self,
+        start: impl FnOnce() -> Result<Option<BoundAgentDriver>>,
+    ) -> Result<Option<ActivatedHostAgent>> {
+        // Serialize the live-owner probe, journal activation and driver handoff
+        // with same-key retries and binding retirement.
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| Error::Storage("child driver lock poisoned"))?;
+        let children = slot
+            .as_mut()
+            .ok_or(Error::Unavailable("child worker owner retired"))?;
+        let Some(driver) = start()? else {
+            return Ok(None);
+        };
+        let handle = driver.handle();
+        // Reap closed children before growing the registry, retaining the first
+        // failure for retirement without attributing it to a later creation.
+        if children.drivers.len() == children.drivers.capacity() {
+            let finished = children.drivers.extract_if(.., |driver| {
+                driver.worker.as_ref().is_some_and(JoinHandle::is_finished)
+            });
+            for driver in finished {
+                if let Err(error) = driver.shutdown() {
+                    children.failure.get_or_insert(error);
+                }
+            }
+        }
+        children.drivers.push(driver);
+        Ok(Some(handle))
+    }
+}
+
+impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
+    fn retire(&self) -> Result<()> {
+        let mut slot = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(ChildDrivers { drivers, failure }) = slot.take() else {
+            return Ok(());
+        };
+        drop(slot);
+        // Signal all before waiting on any admitted Turn. Joining withdraws
+        // only the matching live registrations and preserves Store custody.
+        for driver in &drivers {
+            driver.wake.request_stop();
+        }
+        drivers
+            .into_iter()
+            .fold(failure.map_or(Ok(()), Err), |result, driver| {
+                result.and(driver.shutdown())
+            })
     }
 }
 
@@ -517,7 +591,7 @@ pub(super) fn activate(
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
     wake_on_start: bool,
-) -> Result<Option<ActivatedHostAgent>> {
+) -> Result<Option<BoundAgentDriver>> {
     verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
     if !close.router.install_live_owner(
@@ -535,7 +609,7 @@ pub(super) fn activate(
     if wake_on_start {
         agent_jobs::LiveAgentWake::wake(wake.as_ref())?;
     }
-    Ok(Some(driver.detach()))
+    Ok(Some(driver))
 }
 
 fn harness_context(close: &RootAgentClose) -> Result<aw_host::CallContext<'_>> {

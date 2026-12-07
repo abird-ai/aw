@@ -44,6 +44,12 @@ pub trait AgentActivator {
     fn activate(&self, canonical_ref: &str) -> Result<()>;
 }
 
+/// Live workers owned by one creation binding. Retirement stops new admissions
+/// and joins those workers while preserving their durable Agents and Inputs.
+pub trait ChildWorkerOwner: Send + Sync {
+    fn retire(&self) -> Result<()>;
+}
+
 /// Trusted, bound creation capability supplied by an embedding host.
 ///
 /// Implementations use trusted provider and execution configuration with
@@ -56,6 +62,11 @@ pub trait AgentCreator: Send + Sync {
     fn caller(&self) -> &PrincipalId;
 
     fn current_agent_ref(&self) -> &str;
+
+    /// Present when this creator retains its workers for binding-scoped retirement.
+    fn child_worker_owner(&self) -> Option<&dyn ChildWorkerOwner> {
+        None
+    }
 
     /// Opt in to forwarding initial selection to a capable activation route.
     /// Ordinary creation support alone makes no such promise.

@@ -144,7 +144,9 @@ Register before scanning the initial directory contents. Apply each subsequent p
 
 ### Create an Agent through its original owner
 
-On an attached host that advertises `agents.create` and `operations.get`, `client.agents().create(&key, spec)` performs one create and one lookup of the original publication receipt. The result carries the operation ref, the receipt and the view returned by create. Bind the result to operate on that exact child.
+On the running Linux owner, select `--server-control --server-control-writes agents.create`. Save `client.operation_ref(&create_key)` and call `client.agents().create(&create_key, AgentSpec::new("Reviewer"))` to create a private Agent with no initial task. After reconnecting to the saved parent origin, `client.agents().recover_create(&original)` reads the same publication receipt. Recovery also works with socket writes disabled. [Socket contract](../../.agents/docs/LOCAL-PROTOCOL.md#create-a-private-agent-and-recover-its-receipt)
+
+On a host that also supports harness selection and child observation, the same helper can create and bind a selected child. It performs one create and one lookup of the original publication receipt. The result carries the operation ref, the receipt and the view returned by create.
 
 ```rust
 let original = client.operation_ref(&create_key);

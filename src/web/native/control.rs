@@ -9,8 +9,9 @@ use aw_control::{
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const METHODS: [Method; 13] = [
+const METHODS: [Method; 14] = [
     Method::SystemDescribe,
+    Method::AgentsCreate,
     Method::AgentsSend,
     Method::JobsList,
     Method::JobsGet,
@@ -339,6 +340,7 @@ pub(super) async fn dispatch(
         return scope_failure().unwrap_or(response);
     }
     let allowed = match &request.call {
+        Call::AgentsCreate(create) => projection.owner.agent_create && create.is_private_taskless(),
         Call::AgentsSend(send) => {
             projection.owner.agent_send
                 && send.agent_ref == *origin
@@ -452,6 +454,7 @@ pub(super) async fn dispatch(
                     METHODS.iter().any(|method| {
                         name == method.as_str()
                             && match method {
+                                Method::AgentsCreate => projection.owner.agent_create,
                                 Method::AgentsSend => {
                                     projection.owner.agent_send
                                         && control.has_foreground_agent_send()

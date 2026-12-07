@@ -234,6 +234,25 @@ fn selected_job_arguments<'a>(
     flat_schema(method, schema)
 }
 
+/// Flat agents.create arguments for a private child in the bound origin's Project.
+#[cfg(feature = "schema")]
+pub fn private_taskless_create_schema() -> Result<Map<String, Value>, crate::ValidationError> {
+    let method = Method::AgentsCreate;
+    let title = method.params_schema()["properties"]["title"].take();
+    flat_schema(
+        method,
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": title,
+                "access": {"const": crate::AgentCreateAccess::Private},
+                "sandbox": {"const": crate::AgentSandboxSelection::Auto}
+            }
+        }),
+    )
+}
+
 /// Flat agents.send arguments for the exact Agent selected by an attachment.
 #[cfg(feature = "schema")]
 pub fn bound_agent_send_schema(

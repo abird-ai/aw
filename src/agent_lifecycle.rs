@@ -9,7 +9,7 @@ mod driver;
 pub use creation_harness::{
     fixed_creation_components, install_creation_harness, prepare_fixed_creation_harness,
 };
-pub use driver::BoundAgentDriver;
+pub use driver::{BoundAgentDriver, ChildAgentWorkers};
 #[cfg(all(test, feature = "mcp-server"))]
 mod driver_tests;
 
@@ -738,6 +738,7 @@ pub struct HostAgentActivation {
     options: AgentOptions,
     tools: aw_tools_adapter::LocalToolOptions,
     router: Arc<agent_jobs::Router>,
+    child_workers: Option<Arc<ChildAgentWorkers>>,
     #[cfg(feature = "workspace")]
     source_host: Option<aw_host::source_git::GitNativeSourceHost>,
 }
@@ -778,9 +779,16 @@ impl HostAgentActivation {
             options,
             tools,
             router,
+            child_workers: None,
             #[cfg(feature = "workspace")]
             source_host: None,
         })
+    }
+
+    /// Retain the original child drivers until this creation binding retires.
+    pub fn with_child_workers(mut self, workers: Arc<ChildAgentWorkers>) -> Self {
+        self.child_workers = Some(workers);
+        self
     }
 
     /// Explicit host-approved native source route for this Agent only.
@@ -874,6 +882,19 @@ impl HostAgentActivation {
         source_open: Option<(&PrincipalId, u64)>,
         wake: StartupWake,
     ) -> Result<Option<ActivatedHostAgent>> {
+        let start = || self.start_driver(canonical_ref, source_open, wake);
+        match &self.child_workers {
+            Some(workers) => workers.activate(start),
+            None => Ok(start()?.map(BoundAgentDriver::detach)),
+        }
+    }
+
+    fn start_driver(
+        &self,
+        canonical_ref: &str,
+        source_open: Option<(&PrincipalId, u64)>,
+        wake: StartupWake,
+    ) -> Result<Option<BoundAgentDriver>> {
         let binding = self.binding_for(canonical_ref)?;
         if self.router.has_live_owner(canonical_ref)? {
             if source_open.is_some() {
@@ -1128,6 +1149,13 @@ impl HostAgentCreator {
 }
 
 impl aw_host::AgentCreator for HostAgentCreator {
+    fn child_worker_owner(&self) -> Option<&dyn aw_host::service::ChildWorkerOwner> {
+        self.activation
+            .child_workers
+            .as_deref()
+            .map(|workers| workers as _)
+    }
+
     fn supports_initial_harness(&self) -> bool {
         aw_host::service::AgentActivator::supports_initial_harness(&self.activation)
     }

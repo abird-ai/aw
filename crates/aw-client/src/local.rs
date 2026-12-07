@@ -72,27 +72,41 @@ impl Default for ControlWrites {
     }
 }
 
-impl ControlWrites {
-    fn parse_list(value: &str, all_control: bool) -> std::result::Result<Self, &'static str> {
-        let mut writes = Self {
-            jobs: JobWrites::NONE,
-            agent_send: false,
-            subscribe: false,
-        };
+/// Writes selected by the running owner or its MCP Work connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalWriteSelection {
+    pub control: ControlWrites,
+    /// Allow private child creation without an initial task.
+    pub agent_create: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteScope {
+    Jobs,
+    Control,
+    Local,
+}
+
+impl LocalWriteSelection {
+    fn parse_list(value: &str, scope: WriteScope) -> std::result::Result<Self, &'static str> {
+        let mut writes = Self::default();
+        writes.control.jobs = JobWrites::NONE;
         if value != "none" {
             for method in value.split(',') {
-                let selected =
-                    match method {
-                        "jobs.ack" => &mut writes.jobs.ack,
-                        "jobs.send" => &mut writes.jobs.send,
-                        "jobs.cancel" => &mut writes.jobs.cancel,
-                        "agents.send" if all_control => &mut writes.agent_send,
-                        "events.subscribe" if all_control => &mut writes.subscribe,
-                        _ if all_control => return Err(
-                            "expected agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
-                        ),
-                        _ => return Err("expected jobs.ack, jobs.send, jobs.cancel or none"),
-                    };
+                let selected = match method {
+                    "jobs.ack" => &mut writes.control.jobs.ack,
+                    "jobs.send" => &mut writes.control.jobs.send,
+                    "jobs.cancel" => &mut writes.control.jobs.cancel,
+                    "agents.send" if scope != WriteScope::Jobs => &mut writes.control.agent_send,
+                    "events.subscribe" if scope != WriteScope::Jobs => &mut writes.control.subscribe,
+                    "agents.create" if scope == WriteScope::Local => &mut writes.agent_create,
+                    _ => return Err(match scope {
+                        WriteScope::Jobs => "expected jobs.ack, jobs.send, jobs.cancel or none",
+                        WriteScope::Control => "expected agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
+                        WriteScope::Local => "expected agents.create, agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe or none",
+                    }),
+                };
                 if *selected {
                     return Err("duplicate write method");
                 }
@@ -103,11 +117,19 @@ impl ControlWrites {
     }
 }
 
+impl FromStr for LocalWriteSelection {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse_list(value, WriteScope::Local)
+    }
+}
+
 impl FromStr for ControlWrites {
     type Err = &'static str;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        Self::parse_list(value, true)
+        Ok(LocalWriteSelection::parse_list(value, WriteScope::Control)?.control)
     }
 }
 
@@ -115,7 +137,9 @@ impl FromStr for JobWrites {
     type Err = &'static str;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(ControlWrites::parse_list(value, false)?.jobs)
+        Ok(LocalWriteSelection::parse_list(value, WriteScope::Jobs)?
+            .control
+            .jobs)
     }
 }
 

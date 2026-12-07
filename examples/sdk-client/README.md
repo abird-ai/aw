@@ -8,6 +8,26 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Create and recover a private child
+
+Start a persistent Linux owner with its usual Session and provider configuration and `--server-control --server-control-writes agents.create`. Save the parent's canonical origin and the creation key before sending. The Rust commands below print the durable creation receipt.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+observe=target/debug/examples/observe_turn
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+"$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer'
+"$observe" "$SOCKET" "$origin" --recover-create "$CREATE_KEY"
+```
+
+For MCP, select creation on the Work connection too. Call `aw_agents_create` with `operation_key` and an optional `title`. The owner publishes a private child in the parent's Project with the owner's default Sandbox. It starts the child worker with an empty queue. No initial Turn or model call runs.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create "$origin"
+```
+
+After a lost reply, reconnect to the saved parent and call `aw_operations_get` with the saved key, or use the Rust recovery command above. An `applied` receipt names the original child. The lookup also works with writes disabled after reopening the same parent Session. A Session change retires the old attachment and child worker. Child execution and Turn observation require their own authority.
+
 ## Submit to the running Agent
 
 Start a persistent Linux owner with its configured provider and `--server-control --server-control-turns --server-control-writes agents.send`. Save the operation key and bound Agent ref before submitting.
