@@ -746,6 +746,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
     server_control_child_send: bool,
+    /// Allow jobs.get on a private child Agent selected by its parent's creation key.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_child_agents: bool,
     /// Allow observation of a private child's settled initial or follow-up Turn by its original keys.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
@@ -823,6 +827,8 @@ impl Default for OwnerCliArgs {
             server_control_create_task: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_harness: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_agents: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_turns: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1265,6 +1271,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_send: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_child_agents: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_turns: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_watch_events: bool,
@@ -1442,6 +1450,8 @@ impl RunArgs {
             server_control_create_task: owner.server_control_create_task,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_create_harness: owner.server_control_create_harness,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_agents: owner.server_control_child_agents,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_turns: owner.server_control_child_turns,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -3315,6 +3325,7 @@ fn run_agent_with_shell_containment(
                 .with_create_task(args.server_control_create_task)
                 .with_create_harness(args.server_control_create_harness)
                 .with_child_turns(args.server_control_child_turns)
+                .with_child_agents(args.server_control_child_agents)
                 .with_child_send(args.server_control_child_send)
                 .with_agent_send(args.server_control_writes.control.agent_send)
                 .with_watch_subscription(args.server_control_writes.control.subscribe)

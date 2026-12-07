@@ -18,6 +18,7 @@ use aw_control::{
     AgentRef, AgentView, Call, CancelReceipt, ControlError, DecimalU64, EffectState, ErrorCode,
     InputSubmission, Request, Response, ResultValue, StreamEncoding, SystemDescription,
 };
+use aw_store::{ChildObservation, ChildTurnKeys};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 const EVENT_METHODS: [aw_control::Method; 3] = [
@@ -813,7 +814,7 @@ where
         &self,
         creation_key: &aw_control::OperationKey,
     ) -> std::result::Result<aw_control::TurnRef, ControlError> {
-        self.child_turn(aw_store::ChildTurnKeys {
+        self.child_turn(ChildTurnKeys {
             creation: creation_key,
             send: None,
         })
@@ -825,7 +826,7 @@ where
         creation_key: &aw_control::OperationKey,
         send_key: &aw_control::OperationKey,
     ) -> std::result::Result<aw_control::TurnRef, ControlError> {
-        self.child_turn(aw_store::ChildTurnKeys {
+        self.child_turn(ChildTurnKeys {
             creation: creation_key,
             send: Some(send_key),
         })
@@ -833,7 +834,7 @@ where
 
     fn child_turn(
         &self,
-        keys: aw_store::ChildTurnKeys<'_>,
+        keys: ChildTurnKeys<'_>,
     ) -> std::result::Result<aw_control::TurnRef, ControlError> {
         self.scoped_context()
             .read(|context| {
@@ -842,6 +843,24 @@ where
                     .child_turn(context.caller, context.current_agent_ref, keys)
             })
             .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
+    /// Reprove the selected creation in every snapshot, including during a bounded wait.
+    pub async fn dispatch_child_observation(
+        &self,
+        request: Request,
+        child: ChildObservation<'_>,
+    ) -> Response {
+        self.dispatch_async_with_child(request, Some(child)).await
+    }
+
+    /// Immediate comparison for a transport's blocking lane.
+    pub fn dispatch_child_observation_now(
+        &self,
+        request: Request,
+        child: ChildObservation<'_>,
+    ) -> Response {
+        self.dispatch_with_child(request, Some(child))
     }
 
     /// Read only the exact Turn proven by the original settled creation Input.
@@ -860,9 +879,9 @@ where
         creation_key: &aw_control::OperationKey,
         send_key: Option<&aw_control::OperationKey>,
     ) -> Response {
-        self.dispatch_async_with_key(
+        self.dispatch_child_observation(
             request,
-            Some(aw_store::ChildTurnKeys {
+            ChildObservation::Turn(ChildTurnKeys {
                 creation: creation_key,
                 send: send_key,
             }),
@@ -885,9 +904,9 @@ where
         creation_key: &aw_control::OperationKey,
         send_key: Option<&aw_control::OperationKey>,
     ) -> Response {
-        self.dispatch_with_key(
+        self.dispatch_child_observation_now(
             request,
-            Some(aw_store::ChildTurnKeys {
+            ChildObservation::Turn(ChildTurnKeys {
                 creation: creation_key,
                 send: send_key,
             }),
@@ -908,13 +927,13 @@ where
     /// Neither path retries automatically. Applied cancellation means original Runtime
     /// delivery was requested; it does not mean the Turn has already settled.
     pub fn dispatch(&self, request: Request) -> Response {
-        self.dispatch_with_key(request, None)
+        self.dispatch_with_child(request, None)
     }
 
-    fn dispatch_with_key(
+    fn dispatch_with_child(
         &self,
         request: Request,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<ChildObservation<'_>>,
     ) -> Response {
         let context = match self.enter(&request, child) {
             Ok(context) => context,
@@ -931,19 +950,19 @@ where
     /// settles; dropping it can leave the durable Agent Closing. Synchronous
     /// mutations retain their existing admission semantics.
     pub async fn dispatch_async(&self, request: Request) -> Response {
-        self.dispatch_async_with_key(request, None).await
+        self.dispatch_async_with_child(request, None).await
     }
 
-    async fn dispatch_async_with_key(
+    async fn dispatch_async_with_child(
         &self,
         request: Request,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<ChildObservation<'_>>,
     ) -> Response {
         if !matches!(
             &request.call,
             Call::JobsGet(_) | Call::JobsSend(_) | Call::EventsRead(_) | Call::AgentsClose(_)
         ) {
-            return self.dispatch_with_key(request, child);
+            return self.dispatch_with_child(request, child);
         }
         let context = match self.enter(&request, child) {
             Ok(context) => context,
@@ -999,13 +1018,20 @@ where
     fn enter(
         &self,
         request: &Request,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<ChildObservation<'_>>,
     ) -> std::result::Result<ScopedCall<'_>, ControlError> {
         request.validate().map_err(|_| invalid_request())?;
-        if child.is_some()
-            && !matches!(&request.call, Call::JobsGet(get) if matches!(get.target, aw_control::JobTarget::Turn(_)))
-        {
-            return Err(invalid_request());
+        if let Some(child) = child {
+            let Call::JobsGet(get) = &request.call else {
+                return Err(invalid_request());
+            };
+            if !matches!(
+                (child, &get.target),
+                (ChildObservation::Agent(_), aw_control::JobTarget::Agent(_))
+                    | (ChildObservation::Turn(_), aw_control::JobTarget::Turn(_))
+            ) {
+                return Err(invalid_request());
+            }
         }
         if EVENT_METHODS.contains(&request.method()) && !self.has_persistent_store() {
             return Err(control_error(
@@ -1116,7 +1142,7 @@ where
         &self,
         request: &Request,
         context: ScopedCall<'_>,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<ChildObservation<'_>>,
     ) -> std::result::Result<ResultValue, ControlError> {
         let agents = self.service.agents();
         let prepare = |spec: aw_control::HarnessSpec| {

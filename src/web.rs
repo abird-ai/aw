@@ -1047,6 +1047,7 @@ pub struct LocalControlOptions {
     create_task: bool,
     create_harness: bool,
     child_turns: bool,
+    child_agents: bool,
     child_send: bool,
     agent_send: bool,
     register_watch: bool,
@@ -1117,6 +1118,12 @@ impl LocalControlOptions {
     /// Allow agents.send to target a child selected by its original creation key.
     pub fn with_child_send(mut self, enabled: bool) -> Self {
         self.child_send = enabled;
+        self
+    }
+
+    /// Allow jobs.get on the private child Agent selected by its parent's creation key.
+    pub fn with_child_agents(mut self, enabled: bool) -> Self {
+        self.child_agents = enabled;
         self
     }
 

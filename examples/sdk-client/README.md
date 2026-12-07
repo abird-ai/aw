@@ -101,9 +101,21 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes 
   --mcp-create-harness --mcp-create-task "$origin"
 ```
 
+### Observe a private child Agent
+
+Start the parent with `--server-control --server-control-child-agents`. Recover the published child ref with its saved creation key, then read the child on Rust or MCP Inspect. A taskless child can be inspected immediately. The same read works after reopening the parent Session with `--server-control-writes none`.
+
+```sh
+"$observe" "$SOCKET" "$origin" --observe-child "$CREATE_KEY"
+"$observe" "$SOCKET" "$origin" --observe-child "$CREATE_KEY" "$VERSION" 1000
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect --mcp-child "$CREATE_KEY" "$origin"
+```
+
+Call MCP `aw_jobs_get` with the child’s exact `ref`. The Agent snapshot includes `selected_harness` and the activity visible to this caller. Use `selected_harness.binding.binding_revision` when preparing an activation. Use the snapshot’s opaque `version` for conditional reads. A response of `unchanged` echoes that version. After `stale`, read a fresh snapshot. The child's Turn reader provides the admitted revision and answer for a particular Input.
+
 ### Change the same child between Turns
 
-Include `harnesses.activate` in the parent owner's `--server-control-writes`. Obtain `EXPECTED_BINDING` from the first Turn’s admitted binding through its own read selection or from the last activation receipt. Save the parent origin and a fresh activation key. Use the original creation key to select the child.
+Include `harnesses.activate` in the parent owner's `--server-control-writes`. Obtain `EXPECTED_BINDING` from the child Agent’s current `selected_harness` or from a saved activation receipt. Save the parent origin and a fresh activation key. Use the original creation key to select the child.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --activate-child "$CREATE_KEY" "$ACTIVATION_KEY" "$EXPECTED_BINDING" "$BASE_REVISION"

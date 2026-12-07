@@ -26,6 +26,12 @@ To review a candidate, enable `--server-control-harness-reads` and attach to the
 
 Select `agents.create` and `--server-control-create-harness` to accept `harness_revision` on private creation. The greeting advertises `agents_create_harness` when the bound creator supports exact selection. Use a separate creation key. The Store records the requested revision with the child, and the worker checks its installed components before taking the initial Input. If installation fails after publication, recover the child and any pending initial Input through the creation key. The Turn’s `admitted_harness` records which revision actually ran. [Attached MCP workflow](../../crates/aw-mcp/README.md#prepare-a-harness-for-a-private-child)
 
+### Observe a private child Agent
+
+Enable `--server-control-child-agents` on the persistent parent. Negotiate `attach_child_agent` with the saved parent `origin` and `creation_key` when the native hello offers `control-child-agent`. The upgraded greeting names the exact Agent in `jobs_child_agent`. The connection offers `system.describe`, parent-scoped `operations.get` and `jobs.get` for that child.
+
+Read `jobs.get` with the child ref to obtain its current Agent view, visible activity and `selected_harness`. Pass the snapshot’s opaque `version` as `after` with an optional `wait_ms` of up to 30,000. The Store rechecks the parent publication, child View and field disclosure at each comparison. A same-Session reopen can compare a saved version under the same authority. A version from a sibling returns `stale`. A read works for a taskless child and after a same-Session reopen with writes disabled. The snapshot describes the stored Agent and its queue. A fresh send or activation still requires a live worker. Reading a Turn’s answer uses the separate child Turn attachment. [Stock consumer](../../examples/sdk-client/README.md#observe-a-private-child-agent)
+
 ### Activate a revision on a selected child
 
 Enable the `harnesses.activate` write and negotiate `attach_child_harness` with the original parent `origin` and `creation_key`. The greeting’s `harnesses_activate_child` names the one target. The attachment offers discovery, parent-scoped `operations.get` and `harnesses.activate`. Submit `agent_ref`, `revision`, `expected_binding` and `boundary: "next_turn"` under a fresh operation key. A fresh publication needs current Manage, a matching binding revision and the child’s idle worker. That worker installs a compatible revision within its original execution limits before admitting subsequent work.

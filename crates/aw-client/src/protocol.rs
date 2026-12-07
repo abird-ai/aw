@@ -16,6 +16,8 @@ pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
 pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 /// The owner can route a keyed send to a private child selected by its creation key.
 pub const CONTROL_CHILD_SEND: &str = "control-child-send";
+/// The owner can observe an exact private child Agent selected by its creation key.
+pub const CONTROL_CHILD_AGENT: &str = "control-child-agent";
 /// The owner offers keyed harness activation on a child selected by its creation key.
 pub const CONTROL_CHILD_HARNESS: &str = "control-child-harness";
 /// The owner can select a child's settled follow-up Turn using both original operation keys.
@@ -69,6 +71,11 @@ pub enum Command {
         creation_key: aw_control::OperationKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_key: Option<aw_control::OperationKey>,
+    },
+    /// Observe a private child Agent through the original parent.
+    AttachChildAgent {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
     },
     /// Select a child for expected-binding harness activation at the parent origin.
     AttachChildHarness {
@@ -192,6 +199,7 @@ impl Command {
             Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
             Self::AttachChildTurn { origin, .. }
             | Self::AttachChild { origin, .. }
+            | Self::AttachChildAgent { origin, .. }
             | Self::AttachChildHarness { origin, .. } => {
                 Some((origin, Some(ControlProfile::TurnTimeline)))
             }

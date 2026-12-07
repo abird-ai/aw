@@ -253,7 +253,7 @@ def exercise(root, aw, observer, provider):
         assert retired["isError"] and retired["structuredContent"]["effect_state"] == "not_started", retired
 
     # Read the original publications after a cold reopen, with writes disabled.
-    with foreground("none", "--session-id", session_id) as owner, mcp_connection(mcp, root, env) as (read, _, _):
+    with foreground("none", "--server-control-child-agents", "--session-id", session_id) as owner, mcp_connection(mcp, root, env) as (read, _, _):
         run(tasks, denied="local owner did not accept MCP Tasks")
         tools = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
         assert {"aw_agents_send", "aw_jobs_get"}.isdisjoint(tools), tools
@@ -264,7 +264,13 @@ def exercise(root, aw, observer, provider):
         recovered = json.loads(run([observer, path, saved["origin_agent_ref"], "--recover-create", saved["operation_key"]]))
         assert recovered == tool(read, "aw_operations_get", operation_key=saved["operation_key"])["operation"]["value"] == child
         assert tool(read, "aw_operations_get", operation_key="retired-child")["operation"] is None
-        assert len(worker_threads(owner.pid)) == len(original_workers), "receipt lookup activated a worker"
+        snapshot = json.loads(run([*rust, "--observe-child", saved["operation_key"]]))
+        child_view = snapshot["value"]
+        assert child_view["agent"]["agent_ref"] == child["agent_ref"] and child_view["agent"].get("active_turn") is None
+        assert child_view["selected_harness"] == {"status": "unbound"}, snapshot
+        with mcp_connection([*mcp, "--mcp-child", saved["operation_key"]], root, env) as (inspect, _, _):
+            assert tool(inspect, "aw_jobs_get", ref=child["agent_ref"]) == snapshot
+        assert len(worker_threads(owner.pid)) == len(original_workers), "read-only recovery activated a worker"
         for key in ("standalone", "socket-loss"):
             result = json.loads(run([*rust, "--resume-run", key]))
             assert result["operation_ref"] == {"origin_agent_ref": origin, "operation_key": key}, result

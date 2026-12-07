@@ -523,6 +523,24 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
 
     let selected_turn = aw_control::TurnRef::new(turn).unwrap();
     let bound_agent = aw_control::AgentRef::new(selected_turn.agent_ref()).unwrap();
+    let selected_child = aw_control::AgentRef::new("/d:local/i:alice/p:repo/a:reviewer").unwrap();
+    let child_job = tool_definition(
+        Method::JobsGet,
+        &live,
+        FiniteExports {
+            attached: true,
+            ..Default::default()
+        },
+        AttachedExports {
+            agent: Some(&selected_child),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, child_schema) = crate::offered(&child_job, "aw").unwrap();
+    assert!(child_schema.is_valid(&json!({"ref": selected_child})));
+    assert!(!child_schema.is_valid(&json!({"ref": bound_agent})));
+    assert!(!child_schema.is_valid(&json!({"ref": format!("{selected_child}/t:1")})));
     for (list, history) in [(true, false), (false, true), (true, true)] {
         let tool = tool_definition(
             Method::JobsList,

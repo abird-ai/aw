@@ -160,7 +160,18 @@ let child = creation.receipt.agent_ref.as_ref();
 
 After reconnecting to the same trusted host, caller and origin, use `client.agents().recover_create(&original).await?`. The call returns the original receipt if visible. Only an applied receipt identifies a child to bind. A recovered handle has no captured create view. On Control endpoints offering `agents.get` for the child, the bound Agent’s `get()` returns its current view. If the create response arrives and the subsequent lookup fails or disagrees about the child, `Error::CreateObservation` retains the returned view, operation ref and lookup error.
 
-To replace a selected child’s harness between Turns, enable `harnesses.activate` in the owner’s write list. Attach with the saved parent and creation key. Use the binding revision from the child's admitted Turn or its last activation receipt, and save a fresh activation key before the call.
+Enable `--server-control-child-agents` for read-only `jobs.get` on a private child. The attachment verifies the saved creation key against its parent. It can read a taskless child before its first Turn and after a same-Session reopen with writes disabled.
+
+```rust
+let mut reader = aw_client::Client::connect(socket).await?
+    .into_control_for_child_observation(&parent, &create_key).await?;
+let child = reader.observed_child_agent().expect("verified child").clone();
+let selected = reader.agent(&child).harness().await?;
+```
+
+`harness()` returns the current visible binding or `None` for an unbound child. For the full Agent snapshot and its opaque comparison version, call `reader.jobs_get(child)`. A bounded conditional `jobs.get` compares a saved version on the same target. Observing a Turn and reading its answer use their own selection.
+
+To replace a selected child’s harness between Turns, enable `harnesses.activate` in the owner’s write list. Attach with the saved parent and creation key. Use the binding revision from the child's current Agent snapshot, and save a fresh activation key before the call.
 
 ```rust
 let mut client = aw_client::Client::connect(socket).await?

@@ -7,6 +7,7 @@ use aw_control::{
     Outcome, Request as ControlRequest, RequestId, Response as ControlResponse, ResultValue,
     SendJobRequest, TurnRef,
 };
+use aw_store::{ChildObservation, ChildTurnKeys};
 use std::collections::BTreeSet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -65,19 +66,20 @@ impl Projection {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ChildWrite {
+pub(super) enum ChildAgentMethod {
+    Observe,
     Send,
     Activate,
 }
 
-impl ChildWrite {
+impl ChildAgentMethod {
     fn target(
         self,
         control: &LocalControl,
         key: &OperationKey,
     ) -> std::result::Result<AgentRef, aw_control::ControlError> {
         match self {
-            Self::Send => control.created_child(key),
+            Self::Observe | Self::Send => control.created_child(key),
             Self::Activate => control.created_harness_child(key),
         }
     }
@@ -85,8 +87,8 @@ impl ChildWrite {
 
 #[derive(Clone)]
 enum ChildSelection {
-    Write {
-        method: ChildWrite,
+    Agent {
+        method: ChildAgentMethod,
         creation_key: OperationKey,
         agent: AgentRef,
     },
@@ -105,7 +107,7 @@ impl ChildSelection {
 
     fn available(&self, control: &LocalControl) -> bool {
         match self {
-            Self::Write {
+            Self::Agent {
                 method,
                 creation_key,
                 agent,
@@ -124,18 +126,30 @@ impl ChildSelection {
         }
     }
 
-    fn turn_keys(&self, call: &Call) -> Option<(&OperationKey, Option<&OperationKey>)> {
-        match (self, call) {
+    fn observation(&self, call: &Call) -> Option<ChildObservation<'_>> {
+        let Call::JobsGet(get) = call else {
+            return None;
+        };
+        match (self, &get.target) {
+            (
+                Self::Agent {
+                    method: ChildAgentMethod::Observe,
+                    creation_key,
+                    agent,
+                },
+                JobTarget::Agent(target),
+            ) if agent == target => Some(ChildObservation::Agent(creation_key)),
             (
                 Self::Turn {
                     creation_key,
                     send_key,
                     turn,
                 },
-                Call::JobsGet(get),
-            ) if matches!(&get.target, JobTarget::Turn(target) if target == turn) => {
-                Some((creation_key, send_key.as_ref()))
-            }
+                JobTarget::Turn(target),
+            ) if target == turn => Some(ChildObservation::Turn(ChildTurnKeys {
+                creation: creation_key,
+                send: send_key.as_ref(),
+            })),
             _ => None,
         }
     }
@@ -144,12 +158,12 @@ impl ChildSelection {
         match call {
             Call::SystemDescribe(_) | Call::OperationsGet(_) => true,
             Call::AgentsSend(send) => {
-                matches!(self, Self::Write { method: ChildWrite::Send, agent, .. } if agent == &send.agent_ref)
+                matches!(self, Self::Agent { method: ChildAgentMethod::Send, agent, .. } if agent == &send.agent_ref)
             }
             Call::HarnessesActivate(activate) => {
-                matches!(self, Self::Write { method: ChildWrite::Activate, agent, .. } if agent == &activate.agent_ref)
+                matches!(self, Self::Agent { method: ChildAgentMethod::Activate, agent, .. } if agent == &activate.agent_ref)
             }
-            _ => self.turn_keys(call).is_some(),
+            _ => self.observation(call).is_some(),
         }
     }
 }
@@ -170,6 +184,8 @@ pub(super) struct Capabilities {
     jobs_turn_observation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     jobs_child_turn: Option<TurnRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs_child_agent: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agents_send_child: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,26 +209,20 @@ impl Capabilities {
             _ => None,
         };
         if let Some(child) = child.filter(|child| child.exclusive()) {
-            let (send, activate) = match child {
-                ChildSelection::Write {
-                    method: ChildWrite::Send,
-                    agent,
-                    ..
-                } => (Some(agent.clone()), None),
-                ChildSelection::Write {
-                    method: ChildWrite::Activate,
-                    agent,
-                    ..
-                } => (None, Some(agent.clone())),
-                ChildSelection::Turn { .. } => (None, None),
-            };
-            return Self {
+            let mut capabilities = Self {
                 control_v2: true,
-                agents_send_child: send,
-                harnesses_activate_child: activate,
                 jobs_child_turn: child_turn,
                 ..Self::default()
             };
+            if let ChildSelection::Agent { method, agent, .. } = child {
+                let target = match method {
+                    ChildAgentMethod::Observe => &mut capabilities.jobs_child_agent,
+                    ChildAgentMethod::Send => &mut capabilities.agents_send_child,
+                    ChildAgentMethod::Activate => &mut capabilities.harnesses_activate_child,
+                };
+                *target = Some(agent.clone());
+            }
+            return capabilities;
         }
         let watch_events = projection.owner.methods.watch_events
             && control.can_read_file_changes(None).unwrap_or(false);
@@ -229,6 +239,7 @@ impl Capabilities {
                 && projection.owner.create_harness
                 && control.supports_initial_harness(),
             jobs_child_turn: child_turn,
+            jobs_child_agent: None,
             agents_send_child: None,
             harnesses_activate_child: None,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
@@ -294,16 +305,16 @@ pub(super) async fn binding_for_child_turn(
     .await
 }
 
-pub(super) async fn binding_for_child_write(
+pub(super) async fn binding_for_child_agent(
     app: &AppState,
     origin: &AgentRef,
     projection: Projection,
     creation_key: OperationKey,
-    method: ChildWrite,
+    method: ChildAgentMethod,
 ) -> ApiResult<Binding> {
     bind(app, Some(origin), projection, move |control| {
         let agent = method.target(control, &creation_key)?;
-        Ok(Some(ChildSelection::Write {
+        Ok(Some(ChildSelection::Agent {
             method,
             creation_key,
             agent,
@@ -453,10 +464,10 @@ pub(super) async fn dispatch(
 async fn dispatch_observation(
     control: &LocalControl,
     request: ControlRequest,
-    child_keys: Option<(&OperationKey, Option<&OperationKey>)>,
+    child: Option<ChildObservation<'_>>,
 ) -> ControlResponse {
-    match child_keys {
-        Some((creation, send)) => control.dispatch_child_turn(request, creation, send).await,
+    match child {
+        Some(selected) => control.dispatch_child_observation(request, selected).await,
         None => control.dispatch_async(request).await,
     }
 }
@@ -491,18 +502,18 @@ async fn dispatch_selected(
     }
     let harness_list = projection.owner.harness_list && child.is_none();
     let harness_reads = projection.owner.harness_reads && child.is_none();
-    let child_keys = child.and_then(|child| child.turn_keys(&request.call));
-    let bound_read = match &request.call {
-        Call::JobsGet(get) => match &get.target {
-            JobTarget::Agent(agent) => projection.agent_job && agent == origin,
-            JobTarget::Turn(turn) => {
-                child_keys.is_some()
-                    || (projection.turn_jobs && turn.agent_ref() == origin.as_str())
-            }
+    let child_observation = child.and_then(|child| child.observation(&request.call));
+    let bound_read = child_observation.is_some()
+        || match &request.call {
+            Call::JobsGet(get) => match &get.target {
+                JobTarget::Agent(agent) => projection.agent_job && agent == origin,
+                JobTarget::Turn(turn) => {
+                    projection.turn_jobs && turn.agent_ref() == origin.as_str()
+                }
+                _ => false,
+            },
             _ => false,
-        },
-        _ => false,
-    };
+        };
     let source_read = match &request.call {
         Call::EventsRead(read) => Some((
             read.file_change_source()
@@ -652,7 +663,7 @@ async fn dispatch_selected(
             )
         };
         let response = tokio::select! {
-            response = dispatch_observation(&control, request.clone(), child_keys) => response,
+            response = dispatch_observation(&control, request.clone(), child_observation) => response,
             _ = app.0.local_control_retired.cancelled() => return unavailable(),
             _ = app.0.shutdown.cancelled() => return unavailable(),
         };
@@ -667,8 +678,8 @@ async fn dispatch_selected(
         {
             return unavailable();
         }
-        if (child_keys.is_some() && matches!(response.outcome, Outcome::Error(_)))
-            || (!contended && child_keys.is_none())
+        if (child_observation.is_some() && matches!(response.outcome, Outcome::Error(_)))
+            || (!contended && child_observation.is_none())
         {
             return response;
         }
@@ -699,21 +710,20 @@ async fn dispatch_selected(
                 return reject_control(request.id, ErrorCode::Unavailable, "local owner stopped");
             }
             let control = binding.as_ref().expect("checked binding held");
-            let mut response = match child.as_ref() {
-                Some(ChildSelection::Write { creation_key, .. }) => match &request.call {
-                    Call::AgentsSend(_) => control.dispatch_child_send(request, creation_key),
-                    Call::HarnessesActivate(_) => {
-                        control.dispatch_child_harness_activation(request, creation_key)
-                    }
-                    _ => control.dispatch(request),
-                },
-                Some(selected) => match selected.turn_keys(&request.call) {
-                    Some((creation, send)) => {
-                        control.dispatch_child_turn_now(request, creation, send)
+            let mut response = match (child.as_ref(), &request.call) {
+                (Some(ChildSelection::Agent { creation_key, .. }), Call::AgentsSend(_)) => {
+                    control.dispatch_child_send(request, creation_key)
+                }
+                (Some(ChildSelection::Agent { creation_key, .. }), Call::HarnessesActivate(_)) => {
+                    control.dispatch_child_harness_activation(request, creation_key)
+                }
+                (Some(selected), _) => match selected.observation(&request.call) {
+                    Some(observation) => {
+                        control.dispatch_child_observation_now(request, observation)
                     }
                     None => control.dispatch(request),
                 },
-                None => control.dispatch(request),
+                (None, _) => control.dispatch(request),
             };
             if let Outcome::Result(ResultValue::SystemDescribe(description)) = &mut response.outcome
             {
@@ -727,7 +737,8 @@ async fn dispatch_selected(
                             || name == Method::AgentsSend.as_str()
                                 && capabilities.agents_send_child.is_some()
                             || name == Method::JobsGet.as_str()
-                                && capabilities.jobs_child_turn.is_some()
+                                && (capabilities.jobs_child_turn.is_some()
+                                    || capabilities.jobs_child_agent.is_some())
                     });
                     // This activator belongs to the selected child, independently of the foreground Agent.
                     if capabilities.harnesses_activate_child.is_some() {

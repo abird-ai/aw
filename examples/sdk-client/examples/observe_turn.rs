@@ -5,13 +5,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
             AgentRef, CancelJobRequest, DiffHarnessRequest, GetJobRequest, HarnessRevisionRef,
-            JobSnapshot, JobSnapshotValue, JobVersion, ListHarnessesRequest, ListTurnsRequest,
-            OperationKey, OperationView, TurnRef,
+            JobSnapshot, JobSnapshotValue, ListHarnessesRequest, ListTurnsRequest, OperationKey,
+            OperationView, TurnRef,
         },
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -32,6 +32,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [action, key] if action == "--resume-child" && turn.is_none() => {
             socket
                 .into_control_for_creation(&origin, &OperationKey::new(key)?)
+                .await?
+        }
+        [action, key, tail @ ..]
+            if action == "--observe-child" && turn.is_none() && tail.len() <= 2 =>
+        {
+            socket
+                .into_control_for_child_observation(&origin, &OperationKey::new(key)?)
                 .await?
         }
         [action, creation, _, _, _] if action == "--activate-child" && turn.is_none() => {
@@ -109,6 +116,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 after: HarnessRevisionRef::new(after)?,
             };
             serde_json::to_string(&client.harnesses_diff(request).await?)?
+        }
+        (None, [action, _, tail @ ..]) if action == "--observe-child" && tail.len() <= 2 => {
+            let child = client
+                .observed_child_agent()
+                .ok_or("missing observed child Agent")?
+                .clone();
+            let request = snapshot_request(GetJobRequest::from(child), tail)?;
+            serde_json::to_string(&client.jobs_get(request).await?)?
         }
         (None, [action, key]) if action == "--operation" => {
             let reference = client.operation_ref(&OperationKey::new(key)?);
@@ -235,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::to_string(&receipt)?
         }
         (turn, [] | [_] | [_, _]) => {
-            let mut request = if let Some(turn) = turn {
+            let request = if let Some(turn) = turn {
                 if !client.supports_turn_observation() {
                     return Err("owner does not export Turn observation on this attachment".into());
                 }
@@ -243,18 +258,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 GetJobRequest::from(origin)
             };
-            if let Some(after) = options.first() {
-                request.after = Some(JobVersion::new(after)?);
-            }
-            if let Some(wait) = options.get(1) {
-                request.wait_ms = wait.parse()?;
-            }
+            let request = snapshot_request(request, &options)?;
             serde_json::to_string(&client.jobs_get(request).await?)?
         }
         _ => return Err(USAGE.into()),
     };
     println!("{result}");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_request(
+    mut request: aw_client::contracts::GetJobRequest,
+    options: &[String],
+) -> Result<aw_client::contracts::GetJobRequest, Box<dyn std::error::Error>> {
+    if let Some(after) = options.first() {
+        request.after = Some(aw_client::contracts::JobVersion::new(after)?);
+    }
+    if let Some(wait) = options.get(1) {
+        request.wait_ms = wait.parse()?;
+    }
+    Ok(request)
 }
 
 #[cfg(not(target_os = "linux"))]

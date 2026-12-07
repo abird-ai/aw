@@ -100,6 +100,9 @@ fn hello(
             protocol::CONTROL_V2.into(),
             protocol::CONTROL_JOB_TARGETS.into(),
         ]);
+        if selection.child_agents && control.has_persistent_store() {
+            capabilities.push(protocol::CONTROL_CHILD_AGENT.into());
+        }
         if selection.child_turns && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_TURN.into());
             capabilities.push(protocol::CONTROL_CHILD_SEND_TURN.into());
@@ -275,27 +278,38 @@ async fn connection(
                     send_key: None,
                     ..
                 } if selection.child_send && selection.agent_send => {
-                    control::binding_for_child_write(
+                    control::binding_for_child_agent(
                         &app,
                         origin,
                         projection,
                         creation_key.clone(),
-                        control::ChildWrite::Send,
+                        control::ChildAgentMethod::Send,
+                    )
+                    .await
+                }
+                Command::AttachChildAgent { creation_key, .. } if selection.child_agents => {
+                    control::binding_for_child_agent(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        control::ChildAgentMethod::Observe,
                     )
                     .await
                 }
                 Command::AttachChildHarness { creation_key, .. } if selection.harness_activate => {
-                    control::binding_for_child_write(
+                    control::binding_for_child_agent(
                         &app,
                         origin,
                         projection,
                         creation_key.clone(),
-                        control::ChildWrite::Activate,
+                        control::ChildAgentMethod::Activate,
                     )
                     .await
                 }
                 Command::AttachChild { .. }
                 | Command::AttachChildTurn { .. }
+                | Command::AttachChildAgent { .. }
                 | Command::AttachChildHarness { .. } => Err(ApiError(
                     StatusCode::CONFLICT,
                     "selected child operation unavailable",
@@ -481,6 +495,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachChildTurn { .. }
         | Command::AttachChild { .. }
         | Command::AttachChildHarness { .. }
+        | Command::AttachChildAgent { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,

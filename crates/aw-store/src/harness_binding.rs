@@ -1437,8 +1437,8 @@ pub(crate) mod tests {
         path::{Path, PathBuf},
     };
 
-    #[test]
-    fn child_activation_keeps_parent_receipt_and_original_worker() {
+    #[tokio::test]
+    async fn child_activation_keeps_parent_receipt_and_original_worker() {
         let temp = PrivateTemp::new();
         let store = SessionStore::open(&temp.0).unwrap();
         let caller = PrincipalId::new("local").unwrap();
@@ -1503,7 +1503,55 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         };
-        membership("revoked");
+        let observer = crate::ObservationCaller::with_selection(
+            &caller,
+            Some(crate::ChildObservation::Agent(&creation_key)),
+        );
+        let read = |target: &str, after: Option<&str>| {
+            store.observation_read(
+                crate::SnapshotContent::Full,
+                observer,
+                &parent,
+                target,
+                after,
+            )
+        };
+        assert!(matches!(read(&parent, None), Err(Error::Denied(_))));
+        let crate::ObservationOutcome::Snapshot {
+            cursor,
+            value:
+                crate::ObservationValue::Agent {
+                    selected_harness: aw_control::HarnessSelection::Bound(selected),
+                    ..
+                },
+        } = read(&child, None).unwrap()
+        else {
+            panic!("missing selected child binding")
+        };
+        assert_eq!(selected.binding_revision.get(), 1);
+
+        // Keep Agent View while withdrawing access to the private binding during a wait.
+        let (comparison, _) = tokio::join!(
+            biased;
+            store.observation_watch(
+                crate::SnapshotContent::Full, observer, &parent, &child, &cursor, 1000,
+            ),
+            async {
+                membership("revoked");
+                store.signal_event_wake();
+            }
+        );
+        assert_eq!(comparison.unwrap(), crate::ObservationOutcome::Stale);
+        assert!(matches!(
+            read(&child, None).unwrap(),
+            crate::ObservationOutcome::Snapshot {
+                value: crate::ObservationValue::Agent {
+                    selected_harness: aw_control::HarnessSelection::Unavailable,
+                    ..
+                },
+                ..
+            }
+        ));
         assert!(matches!(staged.commit(), Err(Error::Denied(_))));
         membership("active");
         assert!(store

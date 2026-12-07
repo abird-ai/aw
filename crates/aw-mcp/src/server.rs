@@ -309,7 +309,8 @@ impl<E: Endpoint> ProjectedServer<E> {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
         }
         // An attached Inspect resource requires the same exact Agent selection as its tool.
-        let resources = if finite.attached && attached.agent.is_none() {
+        let resources = if finite.attached && attached.agent != Some(&description.origin_agent_ref)
+        {
             Vec::new()
         } else {
             origin::Projection::catalog(profile, description.origin_agent_ref, &tools)

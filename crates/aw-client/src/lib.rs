@@ -242,6 +242,27 @@ impl Client {
         Ok(client)
     }
 
+    /// Observe the published child's current Agent snapshot, including its selected harness.
+    pub async fn into_control_for_child_observation(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+    ) -> Result<LocalControlClient> {
+        let command = Command::AttachChildAgent {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+        };
+        let (client, child) = self
+            .attach_published_child(origin, creation_key, protocol::CONTROL_CHILD_AGENT, command)
+            .await?;
+        if client.observed_child_agent() != Some(&child) {
+            return Err(Error::Protocol(
+                "observed Agent differs from original creation",
+            ));
+        }
+        Ok(client)
+    }
+
     /// Select one private child for keyed harness activation through its original worker.
     pub async fn into_control_for_child_harness(
         self,

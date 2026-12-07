@@ -178,6 +178,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         })
     }
 
+    /// The private child whose Agent snapshot this connection can read.
+    pub fn observed_child_agent(&self) -> Option<&AgentRef> {
+        self.greeting.jobs_child_agent.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::JobsGet)
+        })
+    }
+
     /// The private child selected for harness activation under its original parent.
     pub fn selected_harness_agent(&self) -> Option<&AgentRef> {
         self.greeting.harnesses_activate_child.as_ref().filter(|_| {
@@ -1086,6 +1095,7 @@ struct GreetingCapabilities {
     #[serde(default, deserialize_with = "advertised_bool")]
     jobs_turn_observation: Option<bool>,
     jobs_child_turn: Option<TurnRef>,
+    jobs_child_agent: Option<AgentRef>,
     agents_send_child: Option<AgentRef>,
     harnesses_activate_child: Option<AgentRef>,
     #[serde(default)]

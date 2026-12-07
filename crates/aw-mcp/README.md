@@ -180,6 +180,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" \
   --mcp-child-turn "$CREATE_KEY" "$origin"
 ```
 
+### Inspect a private child before its first Turn
+
+Enable `--server-control --server-control-child-agents` on the persistent owner. Select the saved creation key at the original parent.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
+  --mcp-child "$CREATE_KEY" "$origin"
+```
+
+Call `aw_jobs_get` with the exact child `ref` from the tool schema. The Agent snapshot includes its current `selected_harness`. For a bound child, use the returned `binding_revision` as the expected revision on a separately selected activation connection. Save `version` for a conditional read using `after` and `wait_ms`. This read works for a taskless child and on a same-Session reopen with writes disabled. The connection also offers `aw_system_describe` and the parent’s `aw_operations_get`.
+
 ### Change a private child’s harness between Turns
 
 Include `harnesses.activate` in the owner’s `--server-control-writes`. Select the child created with the saved key on a Harness attachment to its original parent.

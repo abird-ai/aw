@@ -47,7 +47,7 @@ pub(crate) enum Action {
             conflicts_with = "turn"
         )]
         child_turn: Option<aw_control::OperationKey>,
-        /// Select a private child by the original parent's creation key.
+        /// Select a private child by creation key for Inspect observation, Work sending or Harness activation.
         #[arg(long = "mcp-child", value_name = "CREATE_KEY", conflicts_with_all = ["turn", "child_turn"])]
         child: Option<aw_control::OperationKey>,
         /// Read that child's settled follow-up Turn by the original send key.

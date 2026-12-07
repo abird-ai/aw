@@ -21,10 +21,12 @@ type Connection = StdioClient<OwnedReadHalf, OwnedWriteHalf>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChildAttachment {
     InitialTurn(OperationKey),
+    ObserveAgent(OperationKey),
     Activate(OperationKey),
-    FollowUp {
+    Send(OperationKey),
+    FollowUpTurn {
         creation: OperationKey,
-        send: Option<OperationKey>,
+        send: OperationKey,
     },
 }
 
@@ -34,8 +36,8 @@ impl ChildAttachment {
         match self {
             Self::InitialTurn(_) => None,
             Self::Activate(_) => Some(Method::HarnessesActivate),
-            Self::FollowUp { send: None, .. } => Some(Method::AgentsSend),
-            Self::FollowUp { send: Some(_), .. } => Some(Method::JobsGet),
+            Self::Send(_) => Some(Method::AgentsSend),
+            Self::ObserveAgent(_) | Self::FollowUpTurn { .. } => Some(Method::JobsGet),
         }
     }
 }
@@ -130,10 +132,13 @@ impl AttachedSelection {
         self
     }
 
-    /// Select a created child for a Work send, Harness activation or settled Turn read.
+    /// Select a created child for Inspect, a Work send, Harness activation or a settled Turn read.
     pub fn with_child(mut self, selection: Option<(OperationKey, Option<OperationKey>)>) -> Self {
         if let Some((creation, send)) = selection {
-            self.child = Some(ChildAttachment::FollowUp { creation, send });
+            self.child = Some(match send {
+                Some(send) => ChildAttachment::FollowUpTurn { creation, send },
+                None => ChildAttachment::Send(creation),
+            });
         }
         self
     }
@@ -259,21 +264,20 @@ pub async fn serve_stdio_attached_with_selection(
     if selection.turn.is_some() && selection.child.is_some() {
         return Err(Error::Denied("select one bound Turn or child creation key"));
     }
-    if selection.harness_activate {
-        let (
-            AttachedProfile::Harness,
-            Some(ChildAttachment::FollowUp {
-                creation,
-                send: None,
-            }),
-        ) = (profile, selection.child.take())
-        else {
+    selection.child = match (profile, selection.child, selection.harness_activate) {
+        (AttachedProfile::Harness, Some(ChildAttachment::Send(creation)), true) => {
+            Some(ChildAttachment::Activate(creation))
+        }
+        (_, _, true) => {
             return Err(Error::Denied(
                 "harnesses.activate requires MCP Harness and --mcp-child",
-            ));
-        };
-        selection.child = Some(ChildAttachment::Activate(creation));
-    }
+            ))
+        }
+        (AttachedProfile::Inspect, Some(ChildAttachment::Send(creation)), false) => {
+            Some(ChildAttachment::ObserveAgent(creation))
+        }
+        (_, child, false) => child,
+    };
     let child_method = selection
         .child
         .as_ref()
@@ -350,8 +354,10 @@ pub async fn serve_stdio_attached_with_selection(
         .await
         .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
     let instance = owner.hello().instance.clone();
-    let child_turn_read =
-        child.is_some() && child_method.is_none_or(|method| method == Method::JobsGet);
+    let child_turn_read = matches!(
+        child,
+        Some(ChildAttachment::InitialTurn(_) | ChildAttachment::FollowUpTurn { .. })
+    );
     let mut client = attach_control(owner, origin, child.as_ref())
         .await
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
@@ -362,17 +368,26 @@ pub async fn serve_stdio_attached_with_selection(
             "local owner does not offer bound Agent Turn history",
         ));
     }
-    if observe_agent {
+    let observed_agent = if matches!(child, Some(ChildAttachment::ObserveAgent(_))) {
+        Some(client.observed_child_agent().cloned().ok_or(Error::Denied(
+            "local owner did not select the child for jobs.get",
+        ))?)
+    } else if observe_agent {
         if !client.supports_agent_observation() {
             return Err(Error::Denied(
                 "local owner does not offer bound Agent observation",
             ));
         }
+        Some(origin.clone())
+    } else {
+        None
+    };
+    if let Some(agent) = &observed_agent {
         // Check current View before publishing this ref. Every later read also goes to the owner.
         client
-            .jobs_get(origin.clone())
+            .jobs_get(agent.clone())
             .await
-            .map_err(|_| Error::Denied("bound Agent unavailable on this owner"))?;
+            .map_err(|_| Error::Denied("selected Agent unavailable on this owner"))?;
     }
     let turn = if child_turn_read {
         Some(
@@ -465,7 +480,7 @@ pub async fn serve_stdio_attached_with_selection(
             return finite.list || turn_history;
         }
         if name == Method::JobsGet.as_str() {
-            return observe_agent
+            return observed_agent.is_some()
                 || finite.get
                 || turn.is_some()
                 || watch_job.is_some()
@@ -524,7 +539,7 @@ pub async fn serve_stdio_attached_with_selection(
         send_agent,
         finite,
         turn_history,
-        observe_agent,
+        observed_agent,
         turn,
         cancel_turn,
         watch_subject,
@@ -550,7 +565,7 @@ pub async fn serve_stdio_attached_with_selection(
             send_agent: endpoint.send_agent.as_ref(),
             turn_agent: None,
             history_agent: turn_history.then_some(origin),
-            agent: observe_agent.then_some(origin),
+            agent: endpoint.observed_agent.as_ref(),
             turn: endpoint.turn.as_ref(),
             cancel_turn,
             watch_subject: endpoint.watch_subject.as_ref(),
@@ -631,9 +646,13 @@ async fn attach_control(
         Some(ChildAttachment::Activate(key)) => {
             owner.into_control_for_child_harness(origin, key).await
         }
-        Some(ChildAttachment::FollowUp { creation, send }) => {
+        Some(ChildAttachment::ObserveAgent(key)) => {
+            owner.into_control_for_child_observation(origin, key).await
+        }
+        Some(ChildAttachment::Send(key)) => owner.into_control_for_child(origin, key, None).await,
+        Some(ChildAttachment::FollowUpTurn { creation, send }) => {
             owner
-                .into_control_for_child(origin, creation, send.as_ref())
+                .into_control_for_child(origin, creation, Some(send))
                 .await
         }
         None => owner.into_control(origin).await,
@@ -739,7 +758,7 @@ struct AttachedOwner {
     send_agent: Option<AgentRef>,
     finite: FiniteExports,
     turn_history: bool,
-    observe_agent: bool,
+    observed_agent: Option<AgentRef>,
     turn: Option<TurnRef>,
     cancel_turn: bool,
     watch_subject: Option<EventSubject>,
@@ -769,15 +788,20 @@ impl AttachedOwner {
         if self.child.is_some() && client.selected_child_turn() != self.turn.as_ref() {
             return Err(aw_client::Error::Protocol("original child Turn changed"));
         }
+        if matches!(self.child, Some(ChildAttachment::ObserveAgent(_)))
+            && client.observed_child_agent() != self.observed_agent.as_ref()
+        {
+            return Err(aw_client::Error::Protocol(
+                "original observed child changed",
+            ));
+        }
         if client.selected_harness_agent() != self.activate_agent.as_ref() {
             return Err(aw_client::Error::Protocol(
                 "original child activation target changed",
             ));
         }
-        if matches!(
-            self.child,
-            Some(ChildAttachment::FollowUp { send: None, .. })
-        ) && client.selected_child_agent() != self.send_agent.as_ref()
+        if matches!(self.child, Some(ChildAttachment::Send(_)))
+            && client.selected_child_agent() != self.send_agent.as_ref()
         {
             return Err(aw_client::Error::Protocol(
                 "original child send target changed",
@@ -825,7 +849,7 @@ impl AttachedOwner {
             Call::JobsList(_) => self.finite.list,
             Call::JobsListTurns(list) => self.turn_history && list.agent == self.origin,
             Call::JobsGet(get) => match &get.target {
-                JobTarget::Agent(agent) => self.observe_agent && *agent == self.origin,
+                JobTarget::Agent(agent) => self.observed_agent.as_ref() == Some(agent),
                 JobTarget::Turn(turn) => self.turn.as_ref() == Some(turn),
                 JobTarget::Finite(_) => self.finite.get,
                 JobTarget::Source(source) => {

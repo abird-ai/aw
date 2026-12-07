@@ -28,11 +28,18 @@ pub struct ChildTurnKeys<'a> {
     pub send: Option<&'a aw_control::OperationKey>,
 }
 
-/// Authenticated observer, optionally restricted to one child's original Input.
+/// Original parent publication restricting an observation to one child Agent or Turn.
+#[derive(Clone, Copy)]
+pub enum ChildObservation<'a> {
+    Agent(&'a aw_control::OperationKey),
+    Turn(ChildTurnKeys<'a>),
+}
+
+/// Authenticated observer, optionally restricted to a published child or its settled Input.
 #[derive(Clone, Copy)]
 pub struct ObservationCaller<'a> {
     principal: &'a PrincipalId,
-    child: Option<ChildTurnKeys<'a>>,
+    child: Option<ChildObservation<'a>>,
 }
 
 impl<'a> ObservationCaller<'a> {
@@ -50,6 +57,10 @@ impl<'a> ObservationCaller<'a> {
     }
 
     pub fn with_child(principal: &'a PrincipalId, child: Option<ChildTurnKeys<'a>>) -> Self {
+        Self::with_selection(principal, child.map(ChildObservation::Turn))
+    }
+
+    pub fn with_selection(principal: &'a PrincipalId, child: Option<ChildObservation<'a>>) -> Self {
         Self { principal, child }
     }
 }
@@ -279,11 +290,20 @@ impl SessionStore {
             principal: caller,
             child,
         } = caller.into();
-        if let Some(keys) = child {
-            if host_operation::child_turn_in(&transaction, caller, origin_ref, keys)?.as_str()
-                != canonical_ref
-            {
-                return Err(Error::Denied("outside selected child's original Input"));
+        if let Some(child) = child {
+            let matches = match child {
+                ChildObservation::Agent(key) => {
+                    host_operation::created_child_in(&transaction, caller, origin_ref, key)?
+                        .as_str()
+                        == canonical_ref
+                }
+                ChildObservation::Turn(keys) => {
+                    host_operation::child_turn_in(&transaction, caller, origin_ref, keys)?.as_str()
+                        == canonical_ref
+                }
+            };
+            if !matches {
+                return Err(Error::Denied("outside selected child observation"));
             }
         }
         let authority =

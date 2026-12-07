@@ -523,7 +523,7 @@ impl Jobs<'_> {
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<aw_store::ChildObservation<'_>>,
     ) -> Result<JobSnapshot> {
         if request.wait_ms == 0 {
             return self.snapshot_now(call, request, content, child);
@@ -545,7 +545,7 @@ impl Jobs<'_> {
         let outcome = call
             .watch(self.store.observation_watch(
                 content,
-                aw_store::ObservationCaller::with_child(call.origin.caller, child),
+                aw_store::ObservationCaller::with_selection(call.origin.caller, child),
                 call.origin.current_agent_ref,
                 request.target.as_str(),
                 after.as_str(),
@@ -601,7 +601,7 @@ impl Jobs<'_> {
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         content: aw_store::SnapshotContent,
-        child: Option<aw_store::ChildTurnKeys<'_>>,
+        child: Option<aw_store::ChildObservation<'_>>,
     ) -> Result<JobSnapshot> {
         call.read(|context| {
             request
@@ -624,7 +624,7 @@ impl Jobs<'_> {
             self.store
                 .observation_read(
                     content,
-                    aw_store::ObservationCaller::with_child(context.caller, child),
+                    aw_store::ObservationCaller::with_selection(context.caller, child),
                     context.current_agent_ref,
                     request.target.as_str(),
                     request.after.as_ref().map(aw_control::JobVersion::as_str),

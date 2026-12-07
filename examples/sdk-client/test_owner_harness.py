@@ -96,7 +96,7 @@ def exercise(root, aw, observer, provider):
         return after
 
     with foreground("harnesses.prepare,harnesses.activate,agents.create,agents.send", "--server-control-create-task",
-                    "--server-control-child-turns", "--server-control-create-harness", "--server-control-child-send", "--server-control-harness-reads",
+                    "--server-control-child-agents", "--server-control-create-harness", "--server-control-child-send", "--server-control-harness-reads",
                     "--server-control-harness-list") as origin:
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         same_session = ["--session-id", session]
@@ -163,8 +163,13 @@ def exercise(root, aw, observer, provider):
             assert denied.get("error") or denied["result"]["isError"], denied
             assert tool(parent, "aw_operations_get", operation_key="unselected-child")["operation"] is None
 
-        # Read the original Turn's binding under its own authority. Use that version for the swap.
-        first_binding = json.loads(run([*rust, "--resume-child", key]))["admitted_harness"]["binding"]
+        # A client can choose the next revision from the current Agent without reading any Turn.
+        inspect_child = [*mcp, "--mcp-profile", "inspect", "--mcp-child", key]
+        observe = [*rust, "--observe-child", key]
+        run([*rust, "--resume-child", key], denied=True)
+        before = json.loads(run(observe))
+        assert before["value"]["agent"]["agent_ref"] == child and before["value"]["kind"] == "agent", before
+        first_binding = before["value"]["selected_harness"]["binding"]
         assert first_binding == {"agent_ref": child, "binding_revision": "1",
                                  "revision": revision, "digest": reviewed["digest"]}
         activation_key = "restore-original-instructions"
@@ -182,9 +187,17 @@ def exercise(root, aw, observer, provider):
                 **request, "agent_ref": origin, "operation_key": "wrong-agent"}})
             assert wrong.get("error") or wrong["result"]["isError"], wrong
             assert tool(control, "aw_operations_get", operation_key="wrong-agent")["operation"] is None
-            with mcp_connection(switch, root, env) as (_, send, _):
-                changed = submit_losing_reply(send, lambda k: tool(control, "aw_operations_get", operation_key=k),
-                                              "harnesses.activate", activation_key, request, ready=lambda r: "binding" in r)
+            with mcp_connection(inspect_child, root, env) as (read, watch, receive):
+                assert tool(read, "aw_jobs_get", ref=child) == before
+                pending = watch("tools/call", {"name": "aw_jobs_get", "arguments": {
+                    "ref": child, "after": before["version"], "wait_ms": 15000}})
+                with mcp_connection(switch, root, env) as (_, send, _):
+                    changed = submit_losing_reply(send, lambda k: tool(control, "aw_operations_get", operation_key=k),
+                                                  "harnesses.activate", activation_key, request, ready=lambda r: "binding" in r)
+                after = receive(pending)["result"]["structuredContent"]
+            assert after["status"] == "snapshot" and after["version"] != before["version"], after
+            assert after["value"]["selected_harness"] == {"status": "bound", "binding": changed["binding"]}
+            assert json.loads(run([*observe, after["version"], "25"])) == {"status": "unchanged", "version": after["version"]}
         saved = json.loads(run([*rust, "--operation", activation_key]))
         assert saved["operation_ref"] == {"origin_agent_ref": origin, "operation_key": activation_key}
         assert saved["disposition"] == "applied" and saved["value"] == {"method": "harnesses.activate", "value": changed}
@@ -214,6 +227,9 @@ def exercise(root, aw, observer, provider):
                                               ready=lambda value: value.get("receipt"))
                 assert provider.entered.wait(10), "the reviewer's worker never received the follow-up"
                 assert sent["agent_ref"] == child
+                running = json.loads(run([*observe, after["version"]]))
+                assert running["value"]["agent"]["active_turn"] == "2", running
+                assert running["value"]["selected_harness"] == after["value"]["selected_harness"]
                 # Replaying the committed operation during the active Turn cannot reinstall it.
                 assert json.loads(run(replay_activation)) == changed
                 run([*activate, "busy-child", "2", revision], denied=True)
@@ -265,8 +281,14 @@ def exercise(root, aw, observer, provider):
         check_raw_reads_withheld({"op": "attach_child", "origin": origin, "creation_key": key, "send_key": send_key}, [listing])
         assert provider.calls == 2
 
-    with foreground("none", "--server-control-child-turns", "--server-control-harness-reads", *same_session) as reopened:
+    with foreground("none", "--server-control-child-turns", "--server-control-harness-reads",
+                    "--server-control-child-agents", *same_session) as reopened:
         assert reopened == origin
+        cold = json.loads(run(observe))
+        with mcp_connection(inspect_child, root, env) as (read, _, _):
+            assert tool(read, "aw_jobs_get", ref=child) == cold
+        assert cold["value"]["agent"].get("active_turn") is None
+        assert cold["value"]["selected_harness"] == after["value"]["selected_harness"]
         run([*rust, "--send-child", key, "read-only-send", FOLLOW_UP], denied=True)
         assert json.loads(run([*rust, "--operation", activation_key])) == saved
         with mcp_connection(read_harness, root, env) as (read, _, _):
@@ -345,5 +367,6 @@ if __name__ == "__main__":
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("Rust and MCP recovered the parent-issued activation after reply loss and read both reviewer Turns after restart. "
-          "One child, two admitted revisions, two fixture calls, zero calls from activation, replay or observation.")
+    print("Rust and MCP observed the child's binding change, recovered the lost activation reply, "
+          "and read both reviewer Turns after restart. One child, two admitted revisions, two fixture calls, "
+          "zero calls from activation, replay or observation.")
