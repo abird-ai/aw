@@ -1,8 +1,8 @@
-# CURRENT HANDOFF — AW live programmable harness + DL-200 R6
+# Current handoff — aw live programmable harness and DL-200 R6
 
-Start with the [December 6 comprehensive handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-06.md) and its [copy-ready starting prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-06.md#starting-prompt). It records the finite Jobs status and output APIs, the supported M1 qualification, current histate and client workflows, test results and the next proposed implementation.
+Start with the [7 December comprehensive handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-07.md) and its [copy-ready starting prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-07.md#starting-prompt). Signed implementation `8e59782` qualifies submission Tasks on the running Linux owner, including exact Input cancellation, a cold Session reopen and stdio disconnect. The [next proposed HP-4 workflow](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-07.md#next-implementation) is private child creation and recovery on that owner.
 
-The [history and design index](AW-LIVE-HARNESS-HISTORY-THROUGH-2026-12-06.md) links the retained original plans and the complete Git ledgers through the parent of the output-reader change. The [December 4](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-04.md) and [December 3](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md) handoffs and the entries below describe their respective checkpoints.
+The [complete commit ledger](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-07.md#complete-commit-ledger) covers the rebuilt history through the implementation. The [6 December decision index](AW-LIVE-HARNESS-HISTORY-THROUGH-2026-12-06.md), [original plan catalog](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md#appendix-b-all-143-retained-original-plan-records) and dated entries below preserve earlier work.
 
 ## Shared Control — 2026-12-03
 
