@@ -20,6 +20,10 @@ pub enum SnapshotContent {
     Status,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one bounded snapshot per read, with its public Agent value held inline"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObservationValue {
     Agent {
@@ -59,10 +63,10 @@ fn cursor_parts(cursor: &str) -> Result<(&str, &str, &str)> {
     let mut parts = cursor.strip_prefix("job1.").ok_or_else(invalid)?.split('.');
     let scope = parts.next().ok_or_else(invalid)?;
     let value = parts.next().ok_or_else(invalid)?;
-    let harness_authority = parts.next().ok_or_else(invalid)?;
+    let field_authority = parts.next().ok_or_else(invalid)?;
     if cursor.len() != OBSERVATION_CURSOR_BYTES
         || parts.next().is_some()
-        || [scope, value, harness_authority].iter().any(|part| {
+        || [scope, value, field_authority].iter().any(|part| {
             part.len() != 64
                 || !part
                     .bytes()
@@ -71,24 +75,25 @@ fn cursor_parts(cursor: &str) -> Result<(&str, &str, &str)> {
     {
         return Err(invalid());
     }
-    Ok((scope, value, harness_authority))
+    Ok((scope, value, field_authority))
 }
 
 impl<T> ObservationOutcome<T> {
     fn compare(
         scope_digest: &str,
         snapshot_digest: &str,
-        harness_scope: &str,
+        field_authority: &str,
         after: Option<&str>,
         value: T,
     ) -> Result<Self> {
-        let cursor = format!("job1.{scope_digest}.{snapshot_digest}.{harness_scope}");
+        let cursor = format!("job1.{scope_digest}.{snapshot_digest}.{field_authority}");
         Ok(match after.map(cursor_parts).transpose()? {
             Some((previous_scope, _, _)) if previous_scope != scope_digest => {
                 ObservationOutcome::Stale
             }
             Some((_, previous_snapshot, previous_authority))
-                if previous_snapshot == snapshot_digest && previous_authority != harness_scope =>
+                if previous_snapshot == snapshot_digest
+                    && previous_authority != field_authority =>
             {
                 ObservationOutcome::Stale
             }
@@ -142,8 +147,28 @@ pub fn finite_job_snapshot(
 struct Disclosure {
     node: Option<String>,
     harness_generation: Option<[u8; 32]>,
+    active_turn_generation: Option<[u8; 32]>,
     file_binding: Option<[u8; 32]>,
     inherited_generation: Option<[u8; 32]>,
+}
+
+fn active_turn_generation_in(
+    connection: &rusqlite::Connection,
+    caller: &PrincipalId,
+    authority: &turn_observation::ReadAuthority,
+    turn: u64,
+) -> Result<Option<[u8; 32]>> {
+    let metadata = match turn_observation::metadata_in(connection, caller, authority, turn) {
+        Err(Error::Denied(_)) => return Ok(None),
+        result => result?.ok_or(Error::Storage("active Turn metadata unavailable"))?,
+    };
+    context::observation_generation(
+        connection,
+        caller,
+        &authority.session,
+        Some(&metadata.disclosure_node),
+    )
+    .map(Some)
 }
 
 fn value_digest(value: &ObservationValue) -> Result<String> {
@@ -282,9 +307,21 @@ impl SessionStore {
                 )
             }
             (None, None) => {
-                let agent = agent_host::snapshot_in(&transaction, caller, &agent_ref)?;
-                let activity =
-                    activity::agent_activity_in(&transaction, caller, &authority, agent.lifecycle)?;
+                let mut agent = agent_host::snapshot_in(&transaction, caller, &agent_ref)?;
+                let active_turn_generation = match agent.active_turn {
+                    Some(turn) => {
+                        active_turn_generation_in(&transaction, caller, &authority, turn)?
+                    }
+                    None => None,
+                };
+                let activity = if agent.active_turn.is_some() && active_turn_generation.is_none() {
+                    // Agent View survives loss of the Turn's source. Queue activity can also
+                    // identify the active Turn via its current_turn field.
+                    agent.active_turn = None;
+                    None
+                } else {
+                    activity::agent_activity_in(&transaction, caller, &authority, agent.lifecycle)?
+                };
                 let (selected_harness, generation) = crate::harness_binding::job_harness_in(
                     &transaction,
                     caller,
@@ -302,6 +339,7 @@ impl SessionStore {
                     },
                     Disclosure {
                         harness_generation: generation,
+                        active_turn_generation,
                         ..Default::default()
                     },
                 )
@@ -362,14 +400,22 @@ impl SessionStore {
             ),
         )?;
         let snapshot_digest = value_digest(&value)?;
-        let harness_scope = digest(
-            b"aw-job-harness-authority-v1\0",
-            &disclosure.harness_generation,
-        )?;
+        // Admission/settlement can change the value within this Agent scope. If the visible
+        // value is identical, neither a harness nor an active-source regrant revives its version.
+        let field_authority = match disclosure.active_turn_generation {
+            Some(generation) => digest(
+                b"aw-agent-active-turn-authority-v1\0",
+                &(disclosure.harness_generation, generation),
+            )?,
+            None => digest(
+                b"aw-job-harness-authority-v1\0",
+                &disclosure.harness_generation,
+            )?,
+        };
         let outcome = ObservationOutcome::compare(
             &scope_digest,
             &snapshot_digest,
-            &harness_scope,
+            &field_authority,
             after,
             value,
         )?;
@@ -485,8 +531,8 @@ mod tests {
         };
         let (initial, initial_value) = snapshot(read(&owner, &agent, None).unwrap());
         assert!(
-            matches!(initial_value, ObservationValue::Agent { activity: Some(state), .. }
-            if state.state == aw_control::AgentJobState::Idle && state.current_turn.get() == 1 && state.queued.get() == 0)
+            matches!(initial_value, ObservationValue::Agent { agent, activity: Some(state), .. }
+            if agent.active_turn.is_none() && state.state == aw_control::AgentJobState::Idle && state.current_turn.get() == 1 && state.queued.get() == 0)
         );
         assert_eq!(initial.len(), OBSERVATION_CURSOR_BYTES);
         assert_eq!(
@@ -638,8 +684,8 @@ mod tests {
                 id: 1,
                 prompt: "observe".into(),
                 answer: "retained answer".into(),
-                model: identity.model,
-                profile: identity.account_id,
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
                 outcome: Outcome::Completed,
                 meta: None,
                 error: None,
@@ -778,7 +824,13 @@ mod tests {
         // synthetic observation owner or projection.
         let (source, _) = store.create(&source_owner, "Source", binding).unwrap();
         store
-            .grant(&source_owner, &source.id, &owner, Some(false))
+            .context_grant_read(
+                &source_owner,
+                &source.id,
+                &owner,
+                true,
+                vec![identity.account_id.clone()],
+            )
             .unwrap();
         let source_user = {
             let connection = store.connection().unwrap();
@@ -803,8 +855,31 @@ mod tests {
             ).unwrap();
             user
         };
+        // The next native Turn inherits the source of its predecessor. A parked Agent
+        // comparison discovers its exact admission even before any provider activity.
+        let (idle, _) = snapshot(read(&owner, &agent, None).unwrap());
+        let agent_wait = |after| {
+            store.observation_watch(
+                SnapshotContent::Full,
+                &owner,
+                &agent,
+                &agent,
+                after,
+                MAX_OBSERVATION_WAIT_MS,
+            )
+        };
+        let (active, begun) = tokio::join!(
+            biased;
+            tokio::time::timeout(std::time::Duration::from_secs(5), agent_wait(&idle)),
+            journal.begin(TurnStart { turn_id: 2, prompt: "observe active source".into(), identity }),
+        );
+        begun.unwrap();
+        let (active_version, value) = snapshot(active.unwrap().unwrap());
+        assert!(
+            matches!(value, ObservationValue::Agent { agent, .. } if agent.active_turn == Some(2))
+        );
         let (source_cursor, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
-        // Park a read of the completed answer before revoking its original source.
+        // Park observations of the completed answer and the active Turn's Agent before revocation.
         let wait = store.observation_watch(
             SnapshotContent::Full,
             &owner,
@@ -813,15 +888,24 @@ mod tests {
             &source_cursor,
             MAX_OBSERVATION_WAIT_MS,
         );
-        revoke_while_waiting(wait, || {
-            store.grant(&source_owner, &source.id, &owner, None)
-        })
-        .await;
+        let (agent_change, _) = tokio::join!(
+            biased;
+            tokio::time::timeout(std::time::Duration::from_secs(5), agent_wait(&active_version)),
+            revoke_while_waiting(wait, || store.grant(&source_owner, &source.id, &owner, None)),
+        );
+        assert_eq!(agent_change.unwrap().unwrap(), ObservationOutcome::Stale);
+        assert!(matches!(snapshot(read(&owner, &agent, None).unwrap()).1,
+            ObservationValue::Agent { agent, activity: None, .. } if agent.active_turn.is_none()));
         store
             .grant(&source_owner, &source.id, &owner, Some(false))
             .unwrap();
         assert_eq!(
             read(&owner, &turn_ref, Some(&source_cursor)).unwrap(),
+            ObservationOutcome::Stale
+        );
+
+        assert_eq!(
+            read(&owner, &agent, Some(&active_version)).unwrap(),
             ObservationOutcome::Stale
         );
 

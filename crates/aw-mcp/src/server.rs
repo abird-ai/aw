@@ -150,6 +150,7 @@ struct FiniteExports {
 
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
+    agent: Option<&'a aw_control::AgentRef>,
     turn: Option<&'a aw_control::TurnRef>,
     cancel_turn: bool,
     watch_subject: Option<&'a aw_control::events::EventSubject>,
@@ -265,8 +266,8 @@ impl<E> ProjectedServer<E> {
         {
             return Err(Error::Limit("MCP tool definitions exceed their byte limit"));
         }
-        // The attached socket has no Agent status or metadata resource.
-        let resources = if finite.attached {
+        // An attached Inspect resource requires the same exact Agent selection as its tool.
+        let resources = if finite.attached && attached.agent.is_none() {
             Vec::new()
         } else {
             origin::Projection::catalog(profile, description.origin_agent_ref, &tools)
@@ -792,11 +793,14 @@ fn tool_definition(
             }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
-        Method::JobsGet if finite.attached => aw_control::tool_arguments::selected_jobs_get_schema(
-            finite.get,
-            attached.watch_job.into_iter().chain(attached.alarm_job),
-            attached.turn,
-        ),
+        Method::JobsGet if finite.attached => {
+            aw_control::tool_arguments::selected_jobs_get_schema_with_agent(
+                finite.get,
+                attached.watch_job.into_iter().chain(attached.alarm_job),
+                attached.turn,
+                attached.agent,
+            )
+        }
         Method::JobsRead => aw_control::tool_arguments::read_schema(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,

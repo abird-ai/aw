@@ -1467,6 +1467,7 @@ impl SessionHandle {
         let next = branch_in(&tx, &self.session, &b.id)?;
         crate::agent_owner::changed(&tx, crate::agent_owner::AgentKey::new(&self.session, &b.id))?;
         db(tx.commit())?;
+        self.store.signal_event_wake();
         if let Some(proof) = queue_execution {
             proof.committed();
         }
@@ -2196,18 +2197,18 @@ impl SessionHandle {
             db(tx.commit())?;
             run
         };
+        // The run has settled even if branch attachment subsequently conflicts. Readers on
+        // this Store will acquire its connection after the attachment attempt releases it.
+        self.store.signal_event_wake();
         phase34_after_result_commit_crash_hook();
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let attached = attach_settled_run(&tx, &run)?;
+        attach_settled_run(&tx, &run)?;
         let next = branch_in(&tx, &self.session, &cursor.id)?;
         crate::agent_owner::changed(
             &tx,
             crate::agent_owner::AgentKey::new(&self.session, &cursor.id),
         )?;
         db(tx.commit())?;
-        if attached {
-            self.store.signal_event_wake();
-        }
         *cursor = next;
         Ok(())
     }

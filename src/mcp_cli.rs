@@ -34,6 +34,9 @@ pub(crate) enum Action {
             default_value = "jobs.ack"
         )]
         mcp_writes: aw_mcp::server::ControlWrites,
+        /// Allow jobs.get on the bound Agent to discover its running Turn.
+        #[arg(long = "mcp-observe-agent")]
+        observe_agent: bool,
         /// Select one existing Turn for jobs.get and, with the jobs.cancel Work write, cancellation.
         #[arg(long = "mcp-turn", value_name = "TURN_REF")]
         turn: Option<aw_control::TurnRef>,

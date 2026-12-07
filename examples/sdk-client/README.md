@@ -8,6 +8,26 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+## Discover the active Turn
+
+Start the Linux owner with `--server-control --server-control-agent`. For a workflow that follows the discovered Turn through settlement, also enable `--server-control-turns`. Discover the bound Agent and read it directly.
+
+```sh
+scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+observe=target/debug/examples/observe_turn
+origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
+"$observe" "$SOCKET" "$origin" --active-turn
+```
+
+The example prints a JSON Turn ref, or `null` when there is no readable active Turn. Save the returned ref to observe that execution even after another prompt starts. Omit `--active-turn` to read the full Agent snapshot and its `version`. To compare on reconnect, pass the saved version and an optional wait in milliseconds.
+
+```sh
+"$observe" "$SOCKET" "$origin" "$AGENT_VERSION" 15000
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-observe-agent "$origin"
+```
+
+On MCP, call `aw_jobs_get` with the bound Agent ref. The snapshot carries the decimal `active_turn` under `value.agent` when visible. Use the Agent ref and that coordinate to pin the Turn for a connection with `--mcp-turn`. The owner’s web request number has a separate identity.
+
 ## Observe an exact Turn on the running owner
 
 Start the Linux owner with `--server-control --server-control-turns` and its usual Session options. An observer needs the private socket and a canonical Turn ref from that Agent. Save the ref and the opaque `version` returned by `jobs.get` to resume on a new connection.

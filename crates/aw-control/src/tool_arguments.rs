@@ -156,7 +156,7 @@ pub fn selected_jobs_schema<'a>(
     if !matches!(method, Method::JobsGet | Method::JobsCancel) {
         return Err(crate::ValidationError("expected jobs.get or jobs.cancel"));
     }
-    selected_job_arguments(method, finite_roots, sources, None)
+    selected_job_arguments(method, finite_roots, sources, None, None)
 }
 
 /// Flat jobs.get arguments for the selected Turn, source Jobs and published finite roots.
@@ -166,7 +166,18 @@ pub fn selected_jobs_get_schema<'a>(
     sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
     turn: Option<&'a crate::TurnRef>,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
-    selected_job_arguments(Method::JobsGet, finite_roots, sources, turn)
+    selected_jobs_get_schema_with_agent(finite_roots, sources, turn, None)
+}
+
+/// Flat jobs.get arguments with an optional exact Agent in addition to the selected Jobs.
+#[cfg(feature = "schema")]
+pub fn selected_jobs_get_schema_with_agent<'a>(
+    finite_roots: bool,
+    sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
+    turn: Option<&'a crate::TurnRef>,
+    agent: Option<&'a crate::AgentRef>,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    selected_job_arguments(Method::JobsGet, finite_roots, sources, turn, agent)
 }
 
 /// Flat jobs.cancel arguments for the selected Turn, source Jobs and published finite roots.
@@ -176,7 +187,7 @@ pub fn selected_jobs_cancel_schema<'a>(
     sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
     turn: Option<&'a crate::TurnRef>,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
-    selected_job_arguments(Method::JobsCancel, finite_roots, sources, turn)
+    selected_job_arguments(Method::JobsCancel, finite_roots, sources, turn, None)
 }
 
 #[cfg(feature = "schema")]
@@ -185,11 +196,13 @@ fn selected_job_arguments<'a>(
     finite_roots: bool,
     sources: impl IntoIterator<Item = &'a crate::SourceJobRef>,
     turn: Option<&'a crate::TurnRef>,
+    agent: Option<&'a crate::AgentRef>,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
     let exact = sources
         .into_iter()
         .map(crate::SourceJobRef::as_str)
-        .chain(turn.map(crate::TurnRef::as_str));
+        .chain(turn.map(crate::TurnRef::as_str))
+        .chain(agent.map(crate::AgentRef::as_str));
     let mut schema = method.params_schema();
     schema["properties"]["ref"] = crate::wire::schema::selected_job_ref(finite_roots, exact);
     flat_schema(method, schema)

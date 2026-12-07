@@ -128,6 +128,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .supports(aw_control::Method::JobsRead)
     }
 
+    /// Whether the local socket advertises conditional jobs.get on its bound Agent.
+    pub fn supports_agent_observation(&self) -> bool {
+        self.greeting.jobs_get_agent
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsGet)
+    }
+
     /// Whether the local socket advertises conditional jobs.get for exact Turns of its bound Agent.
     pub fn supports_turn_observation(&self) -> bool {
         self.greeting.jobs_turn_observation
@@ -976,6 +985,8 @@ struct GreetingCapabilities {
     jobs_read_base64: bool,
     #[serde(default)]
     jobs_watch_lifecycle: bool,
+    #[serde(default)]
+    jobs_get_agent: bool,
     #[serde(default)]
     jobs_turn_observation: bool,
     #[serde(default)]

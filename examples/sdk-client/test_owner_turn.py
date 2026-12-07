@@ -1,6 +1,6 @@
-"""Observe and cancel exact foreground Turns through stock Rust and MCP attachments."""
+"""Discover, observe and cancel exact foreground Turns through stock Rust and MCP attachments."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from http.server import HTTPServer
 import json
 from pathlib import Path
@@ -32,7 +32,7 @@ def exercise(root, aw, consumer, provider):
     env = owner_env(root)
     socket = root / "owner.sock"
     attach = [aw, "attach", "--server-socket", socket]
-    server = [aw, "agent", "--server-control", "--server-control-turns",
+    server = [aw, "agent", "--server-control", "--server-control-agent", "--server-control-turns",
               "--server-socket", socket, "--state-dir", root / "state", "--workspace-directory", root,
               "--tools-mode", "off", "--provider-profile", "llama", "--model-id", "fixture",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
@@ -44,6 +44,16 @@ def exercise(root, aw, consumer, provider):
 
     def get(ref, **options):
         return {"name": "aw_jobs_get", "arguments": {"ref": ref, **options}}
+
+    def rust(ref, *args):
+        return json.loads(run([consumer, socket, ref, *args]))
+
+    def active_turn(snapshot, origin):
+        assert snapshot["status"] == "snapshot" and snapshot["value"]["kind"] == "agent", snapshot
+        agent = snapshot["value"]["agent"]
+        assert agent["agent_ref"] == origin, agent
+        turn_id = agent.get("active_turn")
+        return f"{origin}/t:{turn_id}" if turn_id is not None else None
 
     @contextmanager
     def owner_profile(writes, *session):
@@ -81,13 +91,33 @@ def exercise(root, aw, consumer, provider):
         run([*attach, "--attach-send", "Record a first Turn."])
         first, = json.loads(run([*attach, "--attach-snapshot"]))["turns"]
         sibling = f"{origin}/t:{first['id']}"
-        turn = f"{origin}/t:{int(first['id']) + 1}"
-        observe = [consumer, socket, turn]
-        inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin, "--mcp-turn"]
+        mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
+        inspect = [*mcp, "--mcp-turn"]
         run([*inspect, f"{origin}-other/t:1"], ok=False)
         run([*inspect, f"{origin}/t:{int(first['id']) + 100}"], ok=False)
-        with parked(2, "Wait for a reader.") as (submit, release):
-            running = json.loads(run(observe))
+        with ExitStack() as scenario:
+            agent, send_agent, receive_agent = scenario.enter_context(
+                mcp_connection([*mcp, "--mcp-observe-agent"], root, env, expect_resources=True))
+            catalog = agent("resources/list", {})["result"]["resources"]
+            resource, = catalog
+            assert resource["uri"] == "aw://origin/job" and resource["mimeType"] == "application/json", catalog
+            assert "error" in agent("resources/read", {"uri": "aw://origin/agent"})
+            other = agent("tools/call", get(f"{origin}-other"))["result"]
+            assert other["isError"] and other["structuredContent"]["code"] == "unsupported", other
+            idle = rust(origin)
+            assert active_turn(idle, origin) is None and rust(origin, "--active-turn") is None
+            assert agent("tools/call", get(origin))["result"]["structuredContent"] == idle
+            waiting = send_agent("tools/call", get(origin, after=idle["version"], wait_ms=15000))
+            assert agent("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
+            submit, release = scenario.enter_context(parked(2, "Wait for a reader."))
+            admitted = receive_agent(waiting)["result"]["structuredContent"]
+            contents, = agent("resources/read", {"uri": resource["uri"]})["result"]["contents"]
+            assert contents["uri"] == resource["uri"] and json.loads(contents["text"]) == admitted, contents
+            turn = active_turn(admitted, origin)
+            assert turn and turn != sibling and rust(origin, "--active-turn") == turn, admitted
+            assert rust(origin, admitted["version"]) == {"status": "unchanged", "version": admitted["version"]}
+            observe = [consumer, socket, turn]
+            running = rust(turn)
             body = running["value"]
             assert body["kind"] == "turn" and body["job"]["execution_ref"] == turn, running
             assert body["job"]["observation"]["status"] == "running", running
@@ -103,10 +133,13 @@ def exercise(root, aw, consumer, provider):
                 assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
                 assert call("tools/call", get(turn))["result"]["structuredContent"] == running
                 waiting = send("tools/call", get(turn, after=running["version"], wait_ms=15000))
+                settling = send_agent("tools/call", get(origin, after=admitted["version"], wait_ms=15000))
                 release.set()
                 finish(submit, 0)
                 changed = receive(waiting)["result"]["structuredContent"]
                 assert changed["status"] == "snapshot" and changed["version"] != running["version"], changed
+                settled = receive_agent(settling)["result"]["structuredContent"]
+                assert active_turn(settled, origin) is None and rust(origin, "--active-turn") is None, settled
                 final = json.loads(run([*attach, "--attach-snapshot"]))
                 prior, record = final["turns"]
                 assert prior == first and f"{origin}/t:{record['id']}" == turn
@@ -121,11 +154,14 @@ def exercise(root, aw, consumer, provider):
                 assert json.loads(run([*observe, version, "25"])) == unchanged
                 assert call("tools/call", get(turn, after=version))["result"]["structuredContent"] == unchanged
                 waiting = send("tools/call", get(turn, after=version, wait_ms=15000))
-                assert call("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
+                agent_wait = send_agent("tools/call", get(origin, after=settled["version"], wait_ms=15000))
+                describe = {"name": "aw_system_describe", "arguments": {}}
+                assert call("tools/call", describe)["result"] and agent("tools/call", describe)["result"]
                 reset_view(socket, final["revision"])
-                retired = receive(waiting)["result"]
-                assert retired["isError"] and retired["structuredContent"]["code"] in (
-                    "unavailable", "not_found_or_inaccessible"), retired
+                for retired in (receive(waiting)["result"], receive_agent(agent_wait)["result"]):
+                    assert retired["isError"] and retired["structuredContent"]["code"] in (
+                        "unavailable", "not_found_or_inaccessible"), retired
+                assert "error" in agent("resources/read", {"uri": resource["uri"]})
             run(observe, ok=False)
             assert provider.calls == 2
 
@@ -134,12 +170,6 @@ def exercise(root, aw, consumer, provider):
     with owner_profile("jobs.cancel", "--session-id", next_session) as origin:
         inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
         work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel"]
-        first = f"{origin}/t:1"
-        second = f"{origin}/t:2"
-        third = f"{origin}/t:3"
-
-        def rust(turn, *args):
-            return json.loads(run([consumer, socket, turn, *args]))
 
         def cancel(turn, key):
             return {"name": "aw_jobs_cancel", "arguments": {"ref": turn, "operation_key": key}}
@@ -149,14 +179,20 @@ def exercise(root, aw, consumer, provider):
             return request("tools/call", args)["result"]["structuredContent"]
 
         with parked(3, "Hold the first foreground Turn.") as (submit, _):
+            first = rust(origin, "--active-turn")
+            assert first
             initial = rust(first)
             assert initial["value"]["job"]["observation"]["status"] == "running", initial
             pending = json.loads(run([*attach, "--attach-snapshot"]))["pending"]
-            assert pending["run_id"] != 1, pending  # Web receipt sequence differs from this Turn number.
+            assert f"{origin}/t:{pending['run_id']}" != first, pending
             with mcp_connection([*inspect, "--mcp-turn", first], root, env) as (read, _, _):
                 assert read("tools/call", cancel(first, "inspect-only"))["error"]["code"] == -32602
                 assert lookup(read, "inspect-only")["operation"] is None
-                with mcp_connection(work, root, env) as (request, _, _):
+                with mcp_connection([*work, "--mcp-observe-agent"], root, env) as (request, _, _):
+                    discovered = request("tools/call", get(origin))["result"]["structuredContent"]
+                    assert active_turn(discovered, origin) == first, discovered
+                    unselected = request("tools/call", get(first))["result"]
+                    assert unselected["isError"] and unselected["structuredContent"]["code"] == "unsupported", unselected
                     tools = request("tools/list", {})["result"]["tools"]
                     assert "aw_jobs_cancel" not in {t["name"] for t in tools}
                     assert request("tools/call", cancel(first, "unselected"))["error"]["code"] == -32602
@@ -180,6 +216,8 @@ def exercise(root, aw, consumer, provider):
                 assert compared == final
 
         with parked(4, "Complete this successor normally.") as (submit, release):
+            second = rust(origin, "--active-turn")
+            assert second and second != first
             before = rust(second)
             assert before["value"]["job"]["observation"]["status"] == "running", before
             assert rust(first, "--cancel", "first-stop") == receipt
@@ -199,6 +237,8 @@ def exercise(root, aw, consumer, provider):
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started.", observation
 
         with parked(5, "Hold a Turn for the Rust client.") as (submit, _):
+            third = rust(origin, "--active-turn")
+            assert third and third not in (first, second)
             before = rust(third)
             applied = rust(third, "--cancel", "rust-stop")
             assert applied["ref"] == third and applied["state"] == "applied", applied
@@ -207,7 +247,7 @@ def exercise(root, aw, consumer, provider):
             after = rust(third, before["version"])
             assert after["value"]["job"]["observation"]["status"] == "cancelled", after
     with owner_profile("none", "--session-id", next_session) as reopened:
-        assert reopened == origin
+        assert reopened == origin and rust(origin, "--active-turn") is None
         assert rust(first, "--receipt", "first-stop") == receipt
         assert rust(third, "--receipt", "rust-stop") == applied
         with mcp_connection([*inspect, "--mcp-turn", third], root, env) as (read, _, _):
@@ -229,4 +269,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock Rust and MCP observed and cancelled exact foreground Turns, recovered the lost reply, and preserved the successor")
+    print("stock Rust and MCP discovered journaled foreground Turns, observed admission and settlement, and preserved exact cancellation custody")

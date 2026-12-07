@@ -467,15 +467,16 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     assert!(stored.is_valid(&source));
 
     let selected_turn = aw_control::TurnRef::new(turn).unwrap();
+    let bound_agent = aw_control::AgentRef::new(selected_turn.agent_ref()).unwrap();
     let selected = aw_control::SourceJobRef::new(source["ref"].as_str().unwrap()).unwrap();
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();
     for method in [Method::JobsGet, Method::JobsCancel] {
-        for (finite_roots, cancel_alarm, cancel_turn) in [
-            (false, false, true),
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
+        for (finite_roots, cancel_alarm, cancel_turn, observe_agent) in [
+            (false, false, true, true),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, true),
         ] {
             let tool = tool_definition(
                 method,
@@ -487,6 +488,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                     ..Default::default()
                 },
                 AttachedExports {
+                    agent: observe_agent.then_some(&bound_agent),
                     turn: Some(&selected_turn),
                     cancel_turn,
                     watch_job: Some(&selected),
@@ -498,6 +500,11 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             .unwrap();
             let (_, _, schema) = crate::offered(&tool, "aw").unwrap();
             for (reference, allowed) in [
+                (
+                    bound_agent.as_str().to_owned(),
+                    method == Method::JobsGet && observe_agent,
+                ),
+                ("/d:local/i:alice/p:repo/a:other".to_owned(), false),
                 (selected.as_str().to_owned(), true),
                 (
                     alarm_ref.as_str().to_owned(),

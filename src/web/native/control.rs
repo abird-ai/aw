@@ -31,6 +31,7 @@ pub(super) struct Projection {
     watch_jobs: bool,
     alarm_jobs: bool,
     turn_jobs: bool,
+    agent_job: bool,
 }
 
 impl Projection {
@@ -44,6 +45,7 @@ impl Projection {
             watch_jobs: job_targets && owner.methods.watch_events,
             alarm_jobs: job_targets && owner.observe_alarms,
             turn_jobs: job_targets && owner.observe_turns,
+            agent_job: job_targets && owner.observe_agent,
         }
     }
 }
@@ -60,6 +62,7 @@ pub(super) struct Capabilities {
     jobs_alarm_lifecycle: bool,
     jobs_cancel_alarm: bool,
     jobs_turn_observation: bool,
+    jobs_get_agent: bool,
     jobs_cancel_turn: bool,
     jobs_cancel_finite: bool,
 }
@@ -82,6 +85,8 @@ impl Capabilities {
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
             jobs_alarm_lifecycle: projection.alarm_jobs && clock,
+            jobs_get_agent: projection.agent_job
+                && description.capabilities.supports(Method::JobsGet),
             jobs_turn_observation: projection.turn_jobs
                 && description.capabilities.supports(Method::JobsGet),
             jobs_cancel_turn: projection.turn_jobs
@@ -226,12 +231,14 @@ async fn dispatch(
             "original local Control binding unavailable",
         );
     };
-    let turn_read = matches!(
-        &request.call,
-        Call::JobsGet(aw_control::GetJobRequest {
-            target: JobTarget::Turn(turn), ..
-        }) if projection.turn_jobs && turn.agent_ref() == origin.as_str()
-    );
+    let bound_read = match &request.call {
+        Call::JobsGet(get) => match &get.target {
+            JobTarget::Agent(agent) => projection.agent_job && agent == origin,
+            JobTarget::Turn(turn) => projection.turn_jobs && turn.agent_ref() == origin.as_str(),
+            _ => false,
+        },
+        _ => false,
+    };
     let source_read = match &request.call {
         Call::EventsRead(read) => Some((
             read.file_change_source()
@@ -319,7 +326,7 @@ async fn dispatch(
                 && sub.subject.file_change_source().is_some()
         }
         call if !projection.owner.methods.writes.allows_call(call) => false,
-        Call::JobsGet(get) => turn_read || matches!(get.target, JobTarget::Finite(_)),
+        Call::JobsGet(get) => bound_read || matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match &cancel.target {
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
             CancellableJobRef::Finite(_) => true,
@@ -342,7 +349,7 @@ async fn dispatch(
     let id = request.id.clone();
     let mut request = request;
     let binding = if matches!(&request.call, Call::JobsGet(get) if get.wait_ms > 0) {
-        if !turn_read {
+        if !bound_read {
             // The finite observation runs through the original live owner.
             return tokio::select! {
                 response = control.dispatch_async(request) => response,
@@ -355,7 +362,7 @@ async fn dispatch(
             reject_control(
                 id.clone(),
                 ErrorCode::Unavailable,
-                "original Turn binding unavailable",
+                "original local Control binding unavailable",
             )
         };
         let response = tokio::select! {
@@ -421,6 +428,7 @@ async fn dispatch(
                                     finite_get
                                         || watch
                                         || capabilities.jobs_alarm_lifecycle
+                                        || capabilities.jobs_get_agent
                                         || capabilities.jobs_turn_observation
                                 }
                                 Method::JobsCancel => {

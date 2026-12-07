@@ -1165,6 +1165,13 @@ pub struct AgentView {
     pub permissions: AgentPermissions,
 }
 impl AgentView {
+    /// The journaled running Turn of this exact Agent, if one is visible.
+    pub fn active_turn_ref(&self) -> Result<Option<TurnRef>, ValidationError> {
+        self.active_turn
+            .map(|id| self.agent_ref.turn_ref(id))
+            .transpose()
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         agent_title(&self.title)?;
         positive(self.revision)?;
@@ -1342,7 +1349,7 @@ impl InputSubmission {
         let id = self
             .turn_id
             .ok_or(ValidationError("settled queue lacks original Turn"))?;
-        TurnRef::new(format!("{agent}/t:{id}")).map(Some)
+        agent.turn_ref(id).map(Some)
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {

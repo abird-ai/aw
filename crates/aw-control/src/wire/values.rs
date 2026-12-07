@@ -130,6 +130,10 @@ fn canonical_agent(value: &str) -> Result<(), ValidationError> {
 string_value!(AgentRef, canonical_agent);
 
 impl AgentRef {
+    pub(super) fn turn_ref(&self, id: DecimalU64) -> Result<TurnRef, ValidationError> {
+        TurnRef::new(format!("{self}/t:{id}"))
+    }
+
     /// Borrow the canonical Project scope without allocation.
     pub fn project_ref(&self) -> &str {
         self.0.rsplit_once("/a:").expect("validated Agent ref").0

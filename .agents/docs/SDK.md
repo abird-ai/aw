@@ -6,6 +6,10 @@ With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control ver
 
 `Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
+## Discover the active Turn
+
+On a Linux owner with `--server-control --server-control-agent`, attach to the saved Agent ref and check `client.supports_agent_observation()`. Call `client.jobs_get(origin.clone())`. In a `JobSnapshotValue::Agent`, `agent.active_turn_ref()?` yields the exact `TurnRef` when a readable Turn is running. Save it for subsequent Turn-scoped requests. A conditional read using the Agent snapshot’s `version` can wait for a change while the Agent is idle. MCP Inspect and Work select this read with `--mcp-observe-agent`. Inspect also serves the current snapshot at `aw://origin/job`. [Runnable example](../../examples/sdk-client/README.md#discover-the-active-turn)
+
 ## Observe an exact Turn after reconnecting
 
 Enable `--server-control --server-control-turns` on the running Linux owner. Save the canonical `TurnRef` and the snapshot's opaque version. Reconnect to its issuing Agent, check `client.supports_turn_observation()` and call `client.jobs_get(turn)`. To compare with an earlier read, pass `after` and an optional bounded `wait_ms` on the same request. An attached MCP Inspect client selects that Turn with `--mcp-turn TURN_REF`.

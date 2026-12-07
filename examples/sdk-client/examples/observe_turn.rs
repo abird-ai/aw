@@ -1,21 +1,28 @@
-//! Observe a saved foreground Turn or request exact cancellation on its original Linux owner.
+//! Discover an active Turn on its Linux owner, observe it or request exact cancellation.
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use aw_client::{
         contracts::{
-            AgentRef, CancelJobRequest, GetJobRequest, JobVersion, OperationKey, OperationView,
-            TurnRef,
+            AgentRef, CancelJobRequest, GetJobRequest, JobSnapshot, JobSnapshotValue, JobVersion,
+            OperationKey, OperationView, TurnRef,
         },
         Client,
     };
 
-    const USAGE: &str =
-        "observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn]\n\
+                         observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
-    let turn = TurnRef::new(args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?)?;
-    let origin = AgentRef::new(turn.agent_ref())?;
+    let reference = args.next().ok_or(USAGE)?;
+    let reference = reference.to_str().ok_or(USAGE)?;
+    let (origin, turn) = match AgentRef::new(reference) {
+        Ok(agent) => (agent, None),
+        Err(_) => {
+            let turn = TurnRef::new(reference)?;
+            (AgentRef::new(turn.agent_ref())?, Some(turn))
+        }
+    };
     let options = args
         .map(|s| s.into_string().map_err(|_| USAGE))
         .collect::<Result<Vec<_>, _>>()?;
@@ -23,8 +30,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .into_control(&origin)
         .await?;
-    let result = match options.as_slice() {
-        [action, key] if action == "--cancel" => {
+    if turn.is_none() && !client.supports_agent_observation() {
+        return Err("owner does not export bound Agent observation on this attachment".into());
+    }
+    let result = match (turn, options.as_slice()) {
+        (None, [action]) if action == "--active-turn" => {
+            let JobSnapshot::Snapshot {
+                value: JobSnapshotValue::Agent { agent, .. },
+                ..
+            } = client.jobs_get(origin).await?
+            else {
+                return Err("expected an initial snapshot of the bound Agent".into());
+            };
+            serde_json::to_string(&agent.active_turn_ref()?)?
+        }
+        (turn, [action, key]) if action == "--cancel" => {
+            let turn = turn.ok_or("cancellation requires a selected Turn ref")?;
             if !client.supports_turn_cancel() {
                 return Err("owner does not export Turn cancellation on this attachment".into());
             }
@@ -34,7 +55,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             serde_json::to_string(&client.jobs_cancel(OperationKey::new(key)?, request).await?)?
         }
-        [action, key] if action == "--receipt" => {
+        (turn, [action, key]) if action == "--receipt" => {
+            let turn = turn.ok_or("receipt lookup requires the original Turn ref")?;
             let operation = client.operation_ref(&OperationKey::new(key)?);
             let receipt = client
                 .operation_receipt(&operation)
@@ -51,11 +73,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             serde_json::to_string(&receipt)?
         }
-        [] | [_] | [_, _] => {
-            if !client.supports_turn_observation() {
-                return Err("owner does not export Turn observation on this attachment".into());
-            }
-            let mut request = GetJobRequest::from(turn);
+        (turn, [] | [_] | [_, _]) => {
+            let mut request = if let Some(turn) = turn {
+                if !client.supports_turn_observation() {
+                    return Err("owner does not export Turn observation on this attachment".into());
+                }
+                GetJobRequest::from(turn)
+            } else {
+                GetJobRequest::from(origin)
+            };
             if let Some(after) = options.first() {
                 request.after = Some(JobVersion::new(after)?);
             }

@@ -75,7 +75,7 @@ def reset_view(path, revision):
 
 
 @contextmanager
-def mcp_connection(argv, root, env):
+def mcp_connection(argv, root, env, *, expect_resources=False):
     with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
         request_id = 0
@@ -107,7 +107,7 @@ def mcp_connection(argv, root, env):
             init = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                           "clientInfo": {"name": "owner-copy", "version": "1"}})["result"]
             assert init["protocolVersion"] == "2025-11-25" and "tools" in init["capabilities"]
-            assert "resources" not in init["capabilities"]
+            assert ("resources" in init["capabilities"]) == expect_resources, init
             send("notifications/initialized", {}, notify=True)
             yield request, send, receive
             peer.stdin.close()

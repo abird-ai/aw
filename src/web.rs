@@ -999,6 +999,7 @@ pub struct LocalControlOptions {
     register_alarm: bool,
     observe_alarms: bool,
     observe_turns: bool,
+    observe_agent: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1024,6 +1025,12 @@ impl LocalControlOptions {
     /// Allow status for the issuing Agent's alarms. Selecting the cancel write also permits retirement.
     pub fn with_alarm_observation(mut self, enabled: bool) -> Self {
         self.observe_alarms = enabled;
+        self
+    }
+
+    /// Allow jobs.get on the socket's bound Agent, including its visible active Turn.
+    pub fn with_agent_observation(mut self, enabled: bool) -> Self {
+        self.observe_agent = enabled;
         self
     }
 

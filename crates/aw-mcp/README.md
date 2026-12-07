@@ -16,7 +16,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" "$origin"
 
 The adapter connects to the existing private same-user socket. The owner keeps the Store, JobManager, provider and tools. Use MCP `tools/list` to discover the permitted subset of `aw_system_describe`, `aw_jobs_list`, `aw_jobs_get`, `aw_jobs_read` and `aw_operations_get`. List the original Turn’s Jobs, pass a listed Process or Graph root to `aw_jobs_get`, and use its version for a later conditional read. For binary output, request `encoding: "base64"` when the read schema offers it.
 
-Inspect can look up a source registration, subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. Both attached profiles expose tools only. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+Inspect can look up a source registration, subscription, cancellation, stdin or ACK receipt by its original operation key. Reading a page leaves the consumer’s delivery credit untouched. A Session or branch change that replaces the executing Agent retires the attachment. If the owner restarts, open a new MCP session using the saved Agent ref. Each MCP session stays pinned to the owner instance it first verified. With Agent observation selected, Inspect also exposes the bound Agent’s Job snapshot as a resource. [Stock owner and runnable consumer](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
+
+### Discover the bound Agent’s active Turn
+
+Start the owner with `--server-control --server-control-agent` and select its Agent snapshot on an Inspect or Work attachment.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-observe-agent "$origin"
+```
+
+Call `aw_jobs_get` with `{"ref": "<saved origin>"}`. On Inspect, `resources/read` for `aw://origin/job` returns the same authorized snapshot. Use the tool for conditional reads. When a readable Turn is running, append `/t:` and the returned decimal string `value.agent.active_turn` to `value.agent.agent_ref`, then save that exact ref. An idle Agent omits `active_turn`. To wait for a change, pass the Agent snapshot’s opaque `version` as `after` with an optional `wait_ms`. To inspect or cancel the discovered Turn, open an attachment selecting it with `--mcp-turn` and the corresponding owner permissions. [Rust and MCP workflow](../../examples/sdk-client/README.md#discover-the-active-turn)
 
 ### Observe a selected Turn
 
