@@ -151,6 +151,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .supports(aw_control::Method::JobsGet)
     }
 
+    /// Whether this attachment explicitly offers keyed cancellation of the issuing Agent's alarms.
+    pub fn supports_alarm_cancel(&self) -> bool {
+        self.greeting.jobs_cancel_alarm
+            && self.supports_alarm_lifecycle()
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsCancel)
+    }
+
     /// Whether the host offers cancellation of finite Process and Graph roots on this attachment.
     /// Older greetings cannot distinguish finite cancellation from other `jobs.cancel` targets.
     pub fn supports_finite_cancel(&self) -> Option<bool> {
@@ -949,6 +959,8 @@ struct GreetingCapabilities {
     jobs_watch_lifecycle: bool,
     #[serde(default)]
     jobs_alarm_lifecycle: bool,
+    #[serde(default)]
+    jobs_cancel_alarm: bool,
     jobs_cancel_finite: Option<bool>,
 }
 

@@ -1020,7 +1020,7 @@ impl LocalControlOptions {
         self
     }
 
-    /// Allow lifecycle observation of alarms issued by the attached Agent's clock.
+    /// Allow status for the issuing Agent's alarms. Selecting the cancel write also permits retirement.
     pub fn with_alarm_observation(mut self, enabled: bool) -> Self {
         self.observe_alarms = enabled;
         self
@@ -1177,8 +1177,11 @@ where
                 "local Control must belong to this Store, Unix principal and Agent",
             ));
         }
-        let mut control =
-            Arc::unwrap_or_clone(control).with_source_cancellation_limited_to_directory_watches();
+        let cancel = selection.methods.writes.cancel;
+        let mut control = Arc::unwrap_or_clone(control).with_source_cancellation_limited_to(
+            cancel && selection.methods.watch_events,
+            cancel && selection.observe_alarms,
+        );
         if selection.subscribe_watch {
             control = control.with_directory_watch_subscriptions();
         }

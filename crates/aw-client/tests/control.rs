@@ -117,6 +117,7 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
     assert!(!client.supports_binary_read());
     assert!(!client.supports_watch_lifecycle());
     assert!(!client.supports_alarm_lifecycle());
+    assert!(!client.supports_alarm_cancel());
     assert_eq!(client.supports_finite_cancel(), None);
     assert!(matches!(
         client.jobs_read_binary(query.clone()).await,

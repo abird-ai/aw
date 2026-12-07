@@ -40,7 +40,7 @@ pub(crate) enum Action {
         /// Allow Work to register a directory change watch under an existing Turn.
         #[arg(long = "mcp-register-watch")]
         register_watch: bool,
-        /// Select an existing alarm by its registration key for jobs.get observation.
+        /// Select an alarm by its registration key for status and, with the jobs.cancel Work write, cancellation.
         #[arg(long = "mcp-alarm", value_name = "OPERATION_KEY")]
         alarm: Option<aw_control::OperationKey>,
         /// Allow Work to register a non-waking alarm under an existing Turn.

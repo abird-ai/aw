@@ -470,7 +470,9 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();
     for method in [Method::JobsGet, Method::JobsCancel] {
-        for finite_roots in [false, true] {
+        for (finite_roots, cancel_alarm) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let tool = tool_definition(
                 method,
                 &live,
@@ -483,6 +485,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 SourceExports {
                     watch_job: Some(&selected),
                     alarm_job: Some(&alarm_ref),
+                    cancel_alarm,
                     ..Default::default()
                 },
             )
@@ -490,7 +493,10 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
             let (_, _, schema) = crate::offered(&tool, "aw").unwrap();
             for (reference, allowed) in [
                 (selected.as_str().to_owned(), true),
-                (alarm_ref.as_str().to_owned(), method == Method::JobsGet),
+                (
+                    alarm_ref.as_str().to_owned(),
+                    method == Method::JobsGet || cancel_alarm,
+                ),
                 (format!("{turn}/j:src_{}", "b".repeat(32)), false),
                 (format!("{turn}/j:build"), finite_roots),
                 (turn.to_owned(), false),

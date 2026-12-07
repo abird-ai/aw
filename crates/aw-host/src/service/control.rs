@@ -98,9 +98,15 @@ pub struct Control<R: ?Sized> {
     harness_activator: Option<Arc<dyn HarnessActivator>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
-    directory_watch_cancellation_only: bool,
+    source_cancellation: Option<SourceCancellation>,
     directory_watch_subscriptions: bool,
     request_limits: Option<RequestLimits>,
+}
+
+#[derive(Clone, Copy)]
+struct SourceCancellation {
+    directory_watches: bool,
+    alarms: bool,
 }
 
 impl<R: ?Sized> Clone for Control<R> {
@@ -116,7 +122,7 @@ impl<R: ?Sized> Clone for Control<R> {
             harness_activator: self.harness_activator.clone(),
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
-            directory_watch_cancellation_only: self.directory_watch_cancellation_only,
+            source_cancellation: self.source_cancellation,
             directory_watch_subscriptions: self.directory_watch_subscriptions,
             request_limits: self.request_limits.clone(),
         }
@@ -159,7 +165,7 @@ where
             harness_activator: None,
             closer: None,
             sandbox_list: false,
-            directory_watch_cancellation_only: false,
+            source_cancellation: None,
             directory_watch_subscriptions: false,
             request_limits: None,
         })
@@ -192,8 +198,21 @@ where
 
     /// Restrict source Job cancellation on this endpoint to the caller's original directory
     /// watches. The live native file grant and the Store registration must agree at commit.
-    pub fn with_source_cancellation_limited_to_directory_watches(mut self) -> Self {
-        self.directory_watch_cancellation_only = true;
+    pub fn with_source_cancellation_limited_to_directory_watches(self) -> Self {
+        self.with_source_cancellation_limited_to(true, false)
+    }
+
+    /// Restrict this endpoint to the selected source owners. Each fresh cancellation checks
+    /// the original registration and current authority at the transition.
+    pub fn with_source_cancellation_limited_to(
+        mut self,
+        directory_watches: bool,
+        alarms: bool,
+    ) -> Self {
+        self.source_cancellation = Some(SourceCancellation {
+            directory_watches,
+            alarms,
+        });
         self
     }
 
@@ -350,6 +369,67 @@ where
             Err(Error::Denied(_)) => Ok(false),
             Err(error) => Err(host_error(error, EffectState::NotStarted)),
         }
+    }
+
+    fn cancel_selected_source(
+        &self,
+        selection: SourceCancellation,
+        context: ScopedCall<'_>,
+        key: &aw_control::OperationKey,
+        job: &aw_control::SourceJobRef,
+        revision: Option<u64>,
+    ) -> std::result::Result<CancelReceipt, ControlError> {
+        context
+            .admit_port()
+            .map_err(|error| host_error(error, EffectState::NotStarted))?;
+        let unsupported = || {
+            control_error(
+                ErrorCode::Unsupported,
+                "This host has no selected source cancellation owner.",
+                EffectState::NotStarted,
+            )
+        };
+        if !self.has_persistent_store() || (!selection.alarms && !selection.directory_watches) {
+            return Err(unsupported());
+        }
+        let caller = &self.caller;
+        let origin = self.origin_agent_ref();
+        let store = &self.service.store;
+        // Source refs deliberately hide the constructor. A mixed attachment routes by
+        // its issued condition; the chosen owner repeats every check at commit.
+        let alarm = if selection.alarms && selection.directory_watches {
+            let source = store
+                .source_job_get(caller, origin, job.as_str())
+                .map_err(|error| host_error(error, EffectState::NotStarted))?;
+            match source.map(|row| row.condition) {
+                Some(aw_control::sources::SourceCondition::Alarm { .. }) => true,
+                Some(aw_control::sources::SourceCondition::Changes(_)) => false,
+                _ => {
+                    return Err(host_error(
+                        Error::Denied("original source Job unavailable"),
+                        EffectState::NotStarted,
+                    ))
+                }
+            }
+        } else {
+            selection.alarms
+        };
+        context
+            .check()
+            .map_err(|error| host_error(error, EffectState::NotStarted))?;
+        let owner = self.runtime.source_runtime().ok_or_else(unsupported)?;
+        let result = if alarm {
+            owner.cancel_alarm(caller, origin, key, job, revision)
+        } else {
+            owner.cancel_file_change(caller, origin, key, job, revision)
+        };
+        result.map_err(|error| {
+            let effect = match error {
+                Error::Denied(_) | Error::Conflict(_) => EffectState::NotStarted,
+                _ => EffectState::Unknown,
+            };
+            host_error(error, effect)
+        })
     }
 
     /// Check native watch replay availability for discovery, or the original scope
@@ -1206,43 +1286,18 @@ where
                             self.runtime.as_ref(),
                         )
                         .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt)),
-                    aw_control::CancellableJobRef::Source(job)
-                        if self.directory_watch_cancellation_only =>
-                    {
-                        context
-                            .admit_port()
-                            .map_err(|error| host_error(error, EffectState::NotStarted))?;
-                        let owner = self
-                            .runtime
-                            .source_runtime()
-                            .filter(|_| self.has_persistent_store())
-                            .ok_or_else(|| {
-                                control_error(
-                                    ErrorCode::Unsupported,
-                                    "This host has no persistent directory watch owner.",
-                                    EffectState::NotStarted,
-                                )
-                            })?;
-                        return owner
-                            .cancel_file_change(
-                                &self.caller,
-                                self.origin_agent_ref(),
-                                key,
-                                job,
-                                params.expected_revision.map(DecimalU64::get),
-                            )
-                            .map(ResultValue::JobsCancel)
-                            .map_err(|error| {
-                                let effect = match error {
-                                    Error::Denied(_) | Error::Conflict(_) => {
-                                        EffectState::NotStarted
-                                    }
-                                    _ => EffectState::Unknown,
-                                };
-                                host_error(error, effect)
-                            });
-                    }
                     aw_control::CancellableJobRef::Source(job) => {
+                        if let Some(selection) = self.source_cancellation {
+                            return self
+                                .cancel_selected_source(
+                                    selection,
+                                    context,
+                                    key,
+                                    job,
+                                    params.expected_revision.map(DecimalU64::get),
+                                )
+                                .map(ResultValue::JobsCancel);
+                        }
                         jobs.cancel_source(context, key.as_str(), job, params.expected_revision)
                     }
                     aw_control::CancellableJobRef::Finite(job) => jobs.cancel_finite(

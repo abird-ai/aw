@@ -738,7 +738,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-register-alarm", requires = "server_control")]
     server_control_register_alarm: bool,
-    /// Allow Job status for the attached Agent's alarms under the original clock authority.
+    /// Allow Job status for this Agent's alarms. Select jobs.cancel in --server-control-writes to cancel them.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-alarms", requires = "server_control")]
     server_control_alarms: bool,

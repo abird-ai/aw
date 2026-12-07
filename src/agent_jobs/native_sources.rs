@@ -88,12 +88,13 @@ impl NativeSources {
         Ok(())
     }
 
-    pub(super) fn register_clock<T>(
+    pub(super) fn change_clock<T>(
         &self,
         store: &SessionStore,
         actor: &PrincipalId,
         origin: &str,
-        register: impl FnOnce() -> Result<T>,
+        start_timer: bool,
+        change: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let mut slot = self
             .clock
@@ -103,9 +104,13 @@ impl NativeSources {
             "clock source needs an installed owner driver",
         ))?;
         // The registry guard serializes acceptance against retiring this exact host.
-        owner.start(self, store, actor, origin)?;
-        let result = register()?;
-        owner.pump.changed.notify_one();
+        if start_timer {
+            owner.start(self, store, actor, origin)?;
+        }
+        let result = change()?;
+        if start_timer {
+            owner.pump.changed.notify_one();
+        }
         Ok(result)
     }
 

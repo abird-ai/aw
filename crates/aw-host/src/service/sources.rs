@@ -7,6 +7,18 @@ use aw_control::{
 
 pub trait SourceRuntime: Send + Sync {
     fn available(&self, caller: &PrincipalId, origin: &str, method: Method) -> bool;
+    /// Cancel an issued alarm through its original clock registration.
+    fn cancel_alarm(
+        &self,
+        _caller: &PrincipalId,
+        _origin: &str,
+        _key: &OperationKey,
+        _job: &aw_control::SourceJobRef,
+        _revision: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        Err(aw_agent_core::Error::Denied("no native clock owner"))
+    }
+
     /// Cancel the caller's exact standing directory watch under the driver's live file grant.
     fn cancel_file_change(
         &self,

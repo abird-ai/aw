@@ -153,6 +153,7 @@ struct SourceExports<'a> {
     watch_subject: Option<&'a aw_control::events::EventSubject>,
     watch_job: Option<&'a aw_control::SourceJobRef>,
     alarm_job: Option<&'a aw_control::SourceJobRef>,
+    cancel_alarm: bool,
     watch_origin: Option<&'a aw_control::AgentRef>,
     alarm_origin: Option<&'a aw_control::AgentRef>,
     watch_recipient: Option<&'a aw_control::AgentRef>,
@@ -801,7 +802,10 @@ fn tool_definition(
         Method::JobsCancel if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
             method,
             finite.cancel,
-            sources.watch_job,
+            sources
+                .watch_job
+                .into_iter()
+                .chain(sources.alarm_job.filter(|_| sources.cancel_alarm)),
         ),
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),

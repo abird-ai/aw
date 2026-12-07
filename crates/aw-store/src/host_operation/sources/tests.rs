@@ -252,7 +252,7 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
 }
 
 #[tokio::test]
-async fn attached_alarm_status_follows_its_original_grant_and_writer() -> Result<()> {
+async fn attached_alarm_control_follows_its_original_grant_and_writer() -> Result<()> {
     let f = SourceFixture::new();
     let _journal = f.begin_turn().await;
     let caller = PrincipalId::new("internal:fixture:clock-controller")?;
@@ -293,12 +293,27 @@ async fn attached_alarm_status_follows_its_original_grant_and_writer() -> Result
         f.store
             .authorize_alarm_observation(actor, &f.origin, Some(&job))
     };
+    let cancel = |actor: &PrincipalId, reg: &SourceJobRegistration, key: &str, rev: Option<u64>| {
+        f.store.cancel_alarm(
+            actor,
+            &f.origin,
+            &aw_control::SourceJobRef::new(&reg.job_ref).unwrap(),
+            key,
+            rev,
+        )
+    };
     let original = register("first")?;
     observe(&caller, &original)?;
     assert!(matches!(
         observe(&f.actor, &original),
         Err(Error::Denied(_))
     ));
+    assert!(matches!(
+        cancel(&f.actor, &original, "foreign", None),
+        Err(Error::Denied(_))
+    ));
+    let receipt = cancel(&caller, &original, "stop", Some(1))?;
+    assert_eq!(receipt.state, aw_control::ControlState::Applied);
     grant(crate::AgentPermissions::VIEW_ONLY)?;
     assert!(matches!(
         f.store
@@ -311,13 +326,81 @@ async fn attached_alarm_status_follows_its_original_grant_and_writer() -> Result
         f.store.host_operation_get(&caller, &f.origin, "first")?,
         Some(HostOperationReceipt::SourceRegister(original.clone()))
     );
+    assert_eq!(cancel(&caller, &original, "stop", Some(1))?, receipt);
+    assert!(matches!(
+        cancel(&caller, &original, "stop", None),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        cancel(&caller, &original, "revoked", None),
+        Err(Error::Denied(_))
+    ));
+    assert!(f
+        .store
+        .host_operation_get(&caller, &f.origin, "revoked")?
+        .is_none());
     grant(controller)?;
     f.store
         .authorize_alarm_observation(&caller, &f.origin, None)?;
     assert!(matches!(observe(&caller, &original), Err(Error::Denied(_))));
+    assert!(matches!(
+        cancel(&caller, &original, "regranted", None),
+        Err(Error::Denied(_))
+    ));
     let current = register("second")?;
     observe(&caller, &current)?;
-    assert_eq!(f.store.source_jobs_tick(&f.actor, &f.origin, 8)?, 2);
+    let settled =
+        aw_control::events::EventSubject::from_resource_ref(&current.job_ref, "settled").unwrap();
+    let EventReadOutcome::Page(baseline) =
+        f.store
+            .events_read_page(&caller, settled.as_str(), EventReadAfter::Now, 8)?
+    else {
+        panic!("missing baseline")
+    };
+    // The deadline is due. Release both writers together and accept either serial order.
+    let start = std::sync::Barrier::new(2);
+    let (receipt, ticked) = std::thread::scope(|scope| -> Result<_> {
+        let tick = scope.spawn(|| {
+            start.wait();
+            f.store.source_jobs_tick(&f.actor, &f.origin, 8)
+        });
+        start.wait();
+        let receipt = cancel(&caller, &current, "race", None)?;
+        Ok((receipt, tick.join().unwrap()?))
+    })?;
+    let job = f
+        .store
+        .source_job_get(&caller, &f.origin, &current.job_ref)?
+        .unwrap();
+    assert_eq!(job.version, 2);
+    assert!(matches!(
+        (receipt.state, job.state, ticked),
+        (
+            aw_control::ControlState::Applied,
+            SourceJobState::Cancelled,
+            0
+        ) | (
+            aw_control::ControlState::Rejected,
+            SourceJobState::Completed,
+            1
+        )
+    ));
+    let Some(HostOperationReceipt::SourceCancel { request_id, job }) =
+        f.store.host_operation_get(&caller, &f.origin, "race")?
+    else {
+        panic!("missing race receipt")
+    };
+    assert_eq!(job.into_cancel_receipt(request_id)?, receipt);
+    let EventReadOutcome::Page(page) = f.store.events_read_page(
+        &caller,
+        settled.as_str(),
+        EventReadAfter::Checkpoint(baseline.next),
+        8,
+    )?
+    else {
+        panic!("missing settlement")
+    };
+    assert_eq!(page.events.len(), 1);
     observe(&caller, &current)?;
     f.store
         .connection()?
@@ -328,6 +411,15 @@ async fn attached_alarm_status_follows_its_original_grant_and_writer() -> Result
         )
         .unwrap();
     assert!(matches!(observe(&caller, &current), Err(Error::Denied(_))));
+    assert!(matches!(
+        cancel(&caller, &current, "old-writer", None),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(cancel(&caller, &current, "race", None)?, receipt);
+    assert!(f
+        .store
+        .host_operation_get(&caller, &f.origin, "old-writer")?
+        .is_none());
     Ok(())
 }
 
@@ -485,6 +577,13 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
     let job = aw_control::SourceJobRef::new(&file.job_ref).unwrap();
     assert!(matches!(
         store.authorize_alarm_observation(&actor, &origin, Some(&job)),
+        Err(Error::Denied(_))
+    ));
+    store
+        .cancel_directory_watch(&actor, &origin, &job, "watch-cancel", None, &binding)
+        .unwrap();
+    assert!(matches!(
+        store.cancel_alarm(&actor, &origin, &job, "watch-cancel", None),
         Err(Error::Denied(_))
     ));
     store

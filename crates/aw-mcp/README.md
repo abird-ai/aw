@@ -37,6 +37,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-alarm "$ALARM_KEY" "$origi
 
 Pass the recovered `ref` to `aw_jobs_get`, then compare the returned `version` using `after` and a bounded `wait_ms`. For a changed snapshot, read `value.job.observation.state` to see when the clock moves the alarm from `waiting` to `completed`. A connection may also select an independent directory watch with `--mcp-watch`. Each subsequent call rechecks current authority on the owner. [Rust and MCP consumer workflow](../../examples/sdk-client/README.md#resume-an-alarm-by-its-saved-key)
 
+### Cancel a selected alarm
+
+On an owner with `--server-control-alarms`, include `jobs.cancel` in `--server-control-writes`. A Work client selects both the alarm registration key and the cancellation write.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-alarm "$ALARM_KEY" --mcp-writes jobs.cancel "$origin"
+```
+
+When the `aw_jobs_cancel` schema includes the alarm's exact Job `ref`, pass that ref and a fresh, saved `operation_key`. After a lost reply, look up the cancellation key with `aw_operations_get`. A deadline can fire while a cancellation is in flight. Read `value.job.observation.state` with `aw_jobs_get` to learn whether the alarm was cancelled or the clock completed it. Owners that only support alarm observation continue to expose the selected alarm through `aw_jobs_get`.
+
 ### Register a directory watch with attached Work
 
 Start the owner with `--server-control --server-control-register-watch` and its native scoped `read` grant. Select the constructor on the Work connection. Job writes and replay have independent selections.
@@ -67,7 +78,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
   --mcp-watch "$WATCH_KEY" --mcp-writes jobs.cancel "$origin"
 ```
 
-Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The cancellation schema includes the selected watch and any finite roots eligible for cancellation. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
+Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The cancellation schema includes the selected watch, an independently selected alarm when its owner supports cancellation, and any eligible finite roots. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
 
 ### Deliver changes from a selected watch
 

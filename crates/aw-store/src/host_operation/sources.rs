@@ -27,6 +27,16 @@ pub struct SourceJob {
 }
 
 impl SourceJob {
+    fn require_original_alarm(&self, caller: &PrincipalId, origin: &str) -> Result<()> {
+        if self.created_by != caller.as_str()
+            || !matches!(self.condition, SourceCondition::Alarm { .. })
+            || canonical_target(&self.parent_turn_ref, true)?.0 != origin
+        {
+            return Err(Error::Denied("original alarm unavailable"));
+        }
+        Ok(())
+    }
+
     /// Project the original cancellation fact without exposing native registration evidence.
     pub fn into_cancel_receipt(self, request_id: String) -> Result<aw_control::CancelReceipt> {
         let target = aw_control::SourceJobRef::new(self.job_ref)
@@ -169,6 +179,12 @@ fn source_control_authority(
     )?;
     let writer = crate::workspace_writer::require_workspace_writer_for_session(c, &session)?;
     Ok((access.access_generation, writer.writer_epoch))
+}
+
+enum CancelScope<'a> {
+    Any,
+    Alarm,
+    DirectoryWatch(&'a [u8; 32]),
 }
 
 /// A grant that was revoked and reissued cannot settle work authorized by the prior grant.
@@ -534,12 +550,9 @@ impl SessionStore {
         let Some(job) = source else {
             return source_control_authority(&tx, caller, origin).map(drop);
         };
-        let registration = row_in(&tx, job.as_str())?
-            .filter(|r| {
-                r.created_by == caller.as_str()
-                    && matches!(r.condition, SourceCondition::Alarm { .. })
-            })
-            .ok_or(Error::Denied("original alarm unavailable"))?;
+        let registration =
+            row_in(&tx, job.as_str())?.ok_or(Error::Denied("original alarm unavailable"))?;
+        registration.require_original_alarm(caller, origin)?;
         authorize_settlement(&tx, caller, origin, &registration)
     }
 
@@ -551,7 +564,7 @@ impl SessionStore {
         key: &str,
         expected: Option<u64>,
     ) -> Result<(String, SourceJob)> {
-        self.cancel_source(caller, origin, reference, key, expected, None)
+        self.cancel_source(caller, origin, reference, key, expected, CancelScope::Any)
     }
 
     /// The caller holds the native file grant. Match its exact registration, access generation
@@ -565,8 +578,34 @@ impl SessionStore {
         expected: Option<u64>,
         binding: &[u8; 32],
     ) -> Result<aw_control::CancelReceipt> {
-        let (id, job) =
-            self.cancel_source(caller, origin, job.as_str(), key, expected, Some(binding))?;
+        let (id, job) = self.cancel_source(
+            caller,
+            origin,
+            job.as_str(),
+            key,
+            expected,
+            CancelScope::DirectoryWatch(binding),
+        )?;
+        job.into_cancel_receipt(id)
+    }
+
+    /// The original clock holds its registration through the Store transition.
+    pub fn cancel_alarm(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &aw_control::SourceJobRef,
+        key: &str,
+        expected: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        let (id, job) = self.cancel_source(
+            caller,
+            origin,
+            job.as_str(),
+            key,
+            expected,
+            CancelScope::Alarm,
+        )?;
         job.into_cancel_receipt(id)
     }
 
@@ -577,11 +616,11 @@ impl SessionStore {
         reference: &str,
         key: &str,
         expected: Option<u64>,
-        file_binding: Option<&[u8; 32]>,
+        scope: CancelScope<'_>,
     ) -> Result<(String, SourceJob)> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(binding) = file_binding {
+        if let CancelScope::DirectoryWatch(binding) = scope {
             changes::authorize_stream_in(&tx, caller, origin, reference, binding)?;
         }
         let fp = hash_parts(
@@ -606,11 +645,19 @@ impl SessionStore {
             let HostOperationReceipt::SourceCancel { request_id, job } = receipt else {
                 return Err(Error::Storage("invalid source cancellation receipt"));
             };
+            if matches!(scope, CancelScope::Alarm) {
+                job.require_original_alarm(caller, origin)?;
+            }
             return Ok((request_id, job));
         }
         let mut row = source_job_read_in(&tx, caller, origin, reference)?
             .ok_or(Error::Denied("source unavailable"))?;
-        authorize_parent(&tx, caller, origin, &row.parent_turn_ref, true)?;
+        if matches!(scope, CancelScope::Alarm) {
+            row.require_original_alarm(caller, origin)?;
+            authorize_settlement(&tx, caller, origin, &row)?;
+        } else {
+            authorize_parent(&tx, caller, origin, &row.parent_turn_ref, true)?;
+        }
         if expected.is_some_and(|v| v != row.version) {
             return Err(Error::Conflict("source Job version changed"));
         }

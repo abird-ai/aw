@@ -57,7 +57,7 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
-    /// Select one alarm for observation using its original registration key.
+    /// Select one alarm by its registration key for observation and any permitted Work cancellation.
     pub fn with_alarm(mut self, key: Option<OperationKey>) -> Self {
         self.alarm = key;
         self
@@ -189,16 +189,19 @@ pub async fn serve_stdio_attached_with_selection(
         Some(key) => Some(select_alarm(&mut client, &key).await?),
         None => None,
     };
+    let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
     let finite = FiniteExports {
         attached: true,
         get: supports(Method::JobsList) && supports(Method::JobsGet),
-        // Before watch lifecycle, this local socket offered cancellation for finite roots only.
+        // Sockets predating source lifecycle offered cancellation for finite roots only.
         cancel: writes.cancel
-            && client
-                .supports_finite_cancel()
-                .unwrap_or_else(|| !watch_lifecycle && supports(Method::JobsCancel)),
+            && client.supports_finite_cancel().unwrap_or_else(|| {
+                !watch_lifecycle
+                    && !client.supports_alarm_lifecycle()
+                    && supports(Method::JobsCancel)
+            }),
         binary_read: client.supports_binary_read(),
     };
     description.capabilities.methods.retain(|name| {
@@ -218,7 +221,7 @@ pub async fn serve_stdio_attached_with_selection(
             return finite.get || watch_job.is_some() || alarm_job.is_some();
         }
         if name == Method::JobsCancel.as_str() {
-            return finite.cancel || writes.cancel && watch_job.is_some();
+            return finite.cancel || cancel_alarm || writes.cancel && watch_job.is_some();
         }
         [
             Method::SystemDescribe,
@@ -241,6 +244,7 @@ pub async fn serve_stdio_attached_with_selection(
         watch_subject,
         watch_job,
         alarm_job,
+        cancel_alarm,
         register_alarm: description.capabilities.supports(Method::Alarm),
         register_watch,
         subscribe_watch: description.capabilities.supports(Method::EventsSubscribe),
@@ -255,6 +259,7 @@ pub async fn serve_stdio_attached_with_selection(
             watch_subject: endpoint.watch_subject.as_ref(),
             watch_job: endpoint.watch_job.as_ref(),
             alarm_job: endpoint.alarm_job.as_ref(),
+            cancel_alarm,
             alarm_origin: endpoint.register_alarm.then_some(origin),
             watch_origin: register_watch.then_some(origin),
             watch_recipient: endpoint.subscribe_watch.then_some(origin),
@@ -347,6 +352,7 @@ struct AttachedOwner {
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
     alarm_job: Option<SourceJobRef>,
+    cancel_alarm: bool,
     register_alarm: bool,
     register_watch: bool,
     subscribe_watch: bool,
@@ -406,6 +412,7 @@ impl AttachedOwner {
                 CancellableJobRef::Finite(_) => self.finite.cancel,
                 CancellableJobRef::Source(source) => {
                     self.writes.cancel && self.watch_job.as_ref() == Some(source)
+                        || self.cancel_alarm && self.alarm_job.as_ref() == Some(source)
                 }
                 _ => false,
             },

@@ -140,6 +140,27 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-alarm "$ALARM_KEY" "$origi
 
 The attached MCP Inspect connection selects the same alarm for `aw_jobs_get`. To register from MCP, use Work with `--mcp-profile work --mcp-writes none --mcp-register-alarm`. Submit `aw_alarm` with `operation_key`, `turn` and the deadline `at` as a decimal string. The owner clock settles the Job while clients are disconnected. Settlement leaves the original Turn history intact.
 
+### Cancel the selected alarm
+
+Start the owner with `--server-control-alarms` and include `jobs.cancel` in `--server-control-writes`. Save a separate cancellation key before you submit the request. To cancel only the revision you observed, pass `value.job.observation.revision` from the status result. Omitting that argument lets the owner decide against the Job’s current state.
+
+```sh
+"$alarm" cancel "$SOCKET" "$origin" "$ALARM_KEY" "$CANCEL_KEY" "$REVISION"
+"$alarm" cancel-receipt "$SOCKET" "$origin" "$CANCEL_KEY"
+"$alarm" status "$SOCKET" "$origin" "$ALARM_KEY"
+```
+
+`cancel-receipt` recovers the original `jobs.cancel` receipt with `operations.get` and prints its target `ref` and `state`. When cancellation wins, the receipt is `applied` and the Job reads `cancelled`. When the clock completed the Job first, cancellation against the current revision returns a `rejected` receipt and the Job reads `completed`. A stale expected revision returns a conflict before the owner records a receipt. The registration key continues to recover the original deadline and Job ref in either terminal state.
+
+For an attached MCP client, grant the write on its Work connection and select the existing alarm by its registration key.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-alarm "$ALARM_KEY" --mcp-writes jobs.cancel "$origin"
+```
+
+Use `aw_jobs_cancel` with the alarm’s exact `ref`, the cancellation `operation_key`, and optionally `expected_revision` as a decimal string. Recover a lost response with `aw_operations_get` and that cancellation key. Use `aw_jobs_get` with the saved `version` as `after` to observe how the race settled.
+
 To exercise both consumers against a stock owner with a local provider fixture, build the binaries and run the workflow on Linux.
 
 ```sh

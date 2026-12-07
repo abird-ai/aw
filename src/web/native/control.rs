@@ -56,6 +56,7 @@ pub(super) struct Capabilities {
     jobs_read_base64: bool,
     jobs_watch_lifecycle: bool,
     jobs_alarm_lifecycle: bool,
+    jobs_cancel_alarm: bool,
     jobs_cancel_finite: bool,
 }
 
@@ -77,6 +78,9 @@ impl Capabilities {
                 && control.supports_finite_binary_read(),
             jobs_watch_lifecycle: projection.watch_jobs && watch_events,
             jobs_alarm_lifecycle: projection.alarm_jobs && clock,
+            jobs_cancel_alarm: projection.alarm_jobs
+                && clock
+                && projection.owner.methods.writes.cancel,
             jobs_cancel_finite: projection.owner.methods.writes.cancel
                 && control.supports_finite_cancel(),
         }
@@ -302,7 +306,7 @@ async fn dispatch(
         call if !projection.owner.methods.writes.allows_call(call) => false,
         Call::JobsGet(get) => matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match cancel.target {
-            CancellableJobRef::Source(_) => projection.watch_jobs,
+            CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
             CancellableJobRef::Finite(_) => true,
             CancellableJobRef::Turn(_) => false,
         },
@@ -360,6 +364,7 @@ async fn dispatch(
                                 }
                                 Method::JobsCancel => {
                                     capabilities.jobs_cancel_finite
+                                        || capabilities.jobs_cancel_alarm
                                         || (watch && projection.owner.methods.writes.cancel)
                                 }
                                 Method::EventsRead => capabilities.watch_events,

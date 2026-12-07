@@ -70,11 +70,19 @@ struct LiveOwner {
     owner: actor_owner::Service,
     wake: Option<Arc<dyn LiveAgentWake>>,
     wake_authority: ToolBindingAuthority,
-    registration: Arc<()>,
+    // The Arc identifies this registration. Retirement and driver clock writes share its guard.
+    registration: Arc<Mutex<bool>>,
     list_host: Option<AgentListHost>,
     #[cfg(target_os = "linux")]
     file_watches: Arc<file_watches::FileWatchWorkers>,
     native_sources: Arc<native_sources::NativeSources>,
+}
+
+impl LiveOwner {
+    fn retire_clocks(&self) {
+        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.native_sources.retire_clock();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,7 +545,7 @@ impl Router {
         } else {
             None
         };
-        let registration = Arc::new(());
+        let registration = Arc::new(Mutex::new(true));
         let live = LiveOwner {
             owner,
             wake,
@@ -557,7 +565,7 @@ impl Router {
             host.retire_registration();
         }
         if let Some(prior) = owners.get(canonical) {
-            prior.native_sources.retire_clock();
+            prior.retire_clocks();
         }
         let replaced = owners.insert(canonical.into(), live.clone());
         drop(owners);
@@ -715,7 +723,7 @@ impl Router {
             host.retire_registration();
         }
         if let Some(live) = current {
-            live.native_sources.retire_clock();
+            live.retire_clocks();
         }
         let removed = owners.remove(canonical);
         admissions.retain(|_, admission| admission.recipient_ref != canonical);
@@ -784,13 +792,7 @@ impl Router {
         unix_ms: u64,
         wake_authority: Option<&str>,
     ) -> Result<aw_control::sources::SourceJobRegistration> {
-        if self.actor != *caller {
-            return Err(Error::Denied(
-                "clock source caller differs from bound router",
-            ));
-        }
-        let live = self.live_owner(origin)?;
-        let register = || {
+        self.change_clock(caller, origin, true, || {
             self.store.source_job_register(
                 caller,
                 origin,
@@ -800,17 +802,51 @@ impl Router {
                 wake_authority,
                 None,
             )
-        };
-        if let Some(driver) = live
-            .wake
-            .filter(|wake| wake.drives_source_jobs() && !wake.is_closing())
-        {
-            let registration = register()?;
-            driver.source_job_changed();
-            return Ok(registration);
+        })
+    }
+
+    pub(crate) fn cancel_clock(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &aw_control::OperationKey,
+        job: &aw_control::SourceJobRef,
+        revision: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        self.change_clock(caller, origin, false, || {
+            self.store
+                .cancel_alarm(caller, origin, job, key.as_str(), revision)
+        })
+    }
+
+    fn change_clock<T>(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        start_timer: bool,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.actor != *caller {
+            return Err(Error::Denied(
+                "clock source caller differs from bound router",
+            ));
+        }
+        let live = self.live_owner(origin)?;
+        if let Some(driver) = live.wake.filter(|wake| wake.drives_source_jobs()) {
+            let active = live.registration.lock().map_err(|_| REGISTRY_POISONED)?;
+            if !*active || driver.is_closing() {
+                return Err(Error::Denied("original clock driver unavailable"));
+            }
+            let result = change()?;
+            drop(active);
+            // Cancellation cannot move the next deadline earlier.
+            if start_timer {
+                driver.source_job_changed();
+            }
+            return Ok(result);
         }
         live.native_sources
-            .register_clock(&self.store, caller, origin, register)
+            .change_clock(&self.store, caller, origin, start_timer, change)
     }
 
     fn live_owner_optional(&self, canonical_agent_ref: &str) -> Result<Option<LiveOwner>> {
@@ -4410,8 +4446,20 @@ mod tests {
             .register_clock(&actor, &origin, "stdio-timer", &parent, 0, None)
             .unwrap();
         wait(&receipt.job_ref);
+        let later = router
+            .register_clock(&actor, &origin, "future", &parent, 4_000_000_000_000, None)
+            .unwrap();
+        let target = aw_control::SourceJobRef::new(&later.job_ref).unwrap();
+        let stop = aw_control::OperationKey::new("stop-future").unwrap();
         router.clear_live_owner_if(&origin, &owner).unwrap();
         assert!(!router.clock_available(&actor, &origin));
+        assert!(router
+            .cancel_clock(&actor, &origin, &stop, &target, Some(1))
+            .is_err());
+        assert!(store
+            .host_operation_get(&actor, &origin, stop.as_str())
+            .unwrap()
+            .is_none());
         // Simulate a previously accepted alarm found overdue at the next attachment.
         let pending = store
             .source_job_register(
@@ -4426,6 +4474,14 @@ mod tests {
             .unwrap();
         assert_eq!(state(&pending.job_ref), aw_store::SourceJobState::Waiting);
         attach();
+        assert_eq!(
+            router
+                .cancel_clock(&actor, &origin, &stop, &target, Some(1))
+                .unwrap()
+                .state,
+            aw_control::ControlState::Applied
+        );
+        assert_eq!(state(&later.job_ref), aw_store::SourceJobState::Cancelled);
         wait(&pending.job_ref);
         assert!(tokio::runtime::Handle::try_current().is_err());
         router.clear_live_owner_if(&origin, &owner).unwrap();

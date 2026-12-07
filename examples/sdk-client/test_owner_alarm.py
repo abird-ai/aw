@@ -1,4 +1,4 @@
-"""Register an alarm and recover its changing Job through separate Linux owner attachments."""
+"""Register, cancel and observe alarms on a stock Linux owner through Rust and MCP."""
 import argparse
 from http.server import HTTPServer
 import json
@@ -18,7 +18,7 @@ def exercise(root, aw, consumer, provider):
     env = owner_env(root)
     socket = root / "owner.sock"
     server = [aw, "agent", "--server-socket", socket, "--server-control",
-              "--server-control-register-alarm", "--server-control-alarms",
+              "--server-control-register-alarm", "--server-control-alarms", "--server-control-writes", "jobs.cancel",
               "--server-control-register-watch", "--state-dir", root / "state",
               "--workspace-directory", source, "--tools-mode", "read-only", "--tools-allow", "read",
               "--tools-root", source, "--provider-profile", "llama",
@@ -57,6 +57,8 @@ def exercise(root, aw, consumer, provider):
             watch = rpc("fs.watch", {"turn": parent, "path": ".", "on": ["create"]},
                         operation_key="directory")["result"]["value"]
             assert "error" in rpc("jobs.get", {"ref": watch["ref"]})
+            outside = rpc("jobs.cancel", {"ref": watch["ref"]}, operation_key="outside-file")
+            assert "error" in outside and lookup("outside-file")["operation"] is None
             inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
             run([*inspect, "--mcp-alarm", "directory"], ok=False)
             run([*inspect, "--mcp-alarm", "missing"], ok=False)
@@ -68,7 +70,7 @@ def exercise(root, aw, consumer, provider):
             with mcp_connection([*work, "--mcp-register-alarm"], root, env) as (request, send, _):
                 tools = {t["name"]: t for t in request("tools/list", {})["result"]["tools"]}
                 assert tools["aw_alarm"]["inputSchema"]["properties"]["wake"]["const"] is False
-                assert {"aw_fs_watch", "aw_events_subscribe"}.isdisjoint(tools)
+                assert {"aw_fs_watch", "aw_events_subscribe", "aw_jobs_cancel"}.isdisjoint(tools)
                 base = {"turn": parent, "at": later}
                 for key, invalid in [("waking", {**base, "wake": True}),
                                      ("foreign", {**base, "turn": f"{origin}-other/t:1"}),
@@ -105,6 +107,46 @@ def exercise(root, aw, consumer, provider):
                 assert settled["status"] == "snapshot" and settled["version"] != version, settled
                 observation = settled["value"]["job"]["observation"]
                 assert (observation["kind"], observation["state"]) == ("alarm", "completed"), observation
+                # The deadline won. A stale comparison leaves no receipt; the current revision gives a durable rejection.
+                late = [consumer, "cancel", socket, origin, "deadline"]
+                stale = {"ref": job, "expected_revision": waiting["value"]["job"]["observation"]["revision"]}
+                denied = rpc("jobs.cancel", stale, operation_key="stale")
+                assert denied["error"]["code"] == "conflict" and lookup("stale")["operation"] is None, denied
+                receipt = [consumer, "cancel-receipt", socket, origin]
+                rejected = json.loads(run([*late, "too-late", observation["revision"]]))
+                assert rejected["state"] == "rejected" and rejected["ref"] == job
+                assert json.loads(run([*receipt, "too-late"])) == rejected and json.loads(run(status)) == settled
+
+                # Cancel a second, waiting alarm. Its original registration and its cancellation have separate keys.
+                other = sibling["ref"]
+                other_status = [consumer, "status", socket, origin, "later"]
+                before = json.loads(run(other_status))
+                revision = before["value"]["job"]["observation"]["revision"]
+                cancel_work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel", "--mcp-alarm", "later"]
+                with mcp_connection(cancel_work, root, env) as (call, cancel_send, _):
+                    catalog = {t["name"]: t for t in call("tools/list", {})["result"]["tools"]}
+                    assert {"aw_alarm", "aw_events_subscribe"}.isdisjoint(catalog)
+                    refs = catalog["aw_jobs_cancel"]["inputSchema"]["properties"]["ref"]
+                    assert {c["const"] for c in refs.get("anyOf", [refs]) if "const" in c} == {other}
+                    for unauthorized in (job, watch["ref"]):
+                        args = {"ref": unauthorized, "operation_key": "outside-selected"}
+                        denied = call("tools/call", {"name": "aw_jobs_cancel", "arguments": args})["result"]
+                        assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
+                    assert lookup("outside-selected")["operation"] is None
+                    stopped = submit_losing_reply(cancel_send, lookup, "jobs.cancel", "stop-later",
+                                                  {"ref": other, "expected_revision": revision})
+                assert stopped["ref"] == other and stopped["state"] == "applied"
+                assert json.loads(run([*receipt, "stop-later"])) == stopped
+                replay = [consumer, "cancel", socket, origin, "later", "stop-later", revision]
+                assert json.loads(run(replay)) == stopped
+                cancelled = json.loads(run([*other_status, before["version"]]))
+                assert cancelled["version"] != before["version"]
+                assert cancelled["value"]["job"]["observation"]["state"] == "cancelled", cancelled
+                with mcp_connection([*inspect, "--mcp-alarm", "later"], root, env) as (call, _, _):
+                    args = {"ref": other, "after": before["version"]}
+                    assert call("tools/call", {"name": "aw_jobs_get", "arguments": args})["result"]["structuredContent"] == cancelled
+                assert json.loads(run(register)) == lookup("later")["operation"]["value"] == sibling
+                assert lookup("deadline")["operation"]["value"] == selected
                 final = json.loads(run([*attach, "--attach-snapshot"]))
                 assert final["turns"] == [turn] and provider.calls == 1
                 wait["arguments"]["after"] = settled["version"]
@@ -130,4 +172,4 @@ if __name__ == "__main__":
             exercise(Path(directory), args.aw.resolve(), args.alarm.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock alarm registered, recovered and observed to completion through Rust and selected MCP")
+    print("stock Rust/MCP alarm registration and cancellation recovered; completed and cancelled Jobs observed")
