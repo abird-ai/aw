@@ -48,7 +48,7 @@ pub use attached::{
 #[cfg(target_os = "linux")]
 pub use aw_client::local::{ControlWrites, FiniteJobWrites, JobWrites};
 mod endpoint;
-use endpoint::Endpoint;
+pub use endpoint::Endpoint;
 mod framing;
 mod origin;
 mod tasks;
@@ -152,6 +152,7 @@ struct FiniteExports {
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
     send_agent: Option<&'a aw_control::AgentRef>,
+    turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
     agent: Option<&'a aw_control::AgentRef>,
     turn: Option<&'a aw_control::TurnRef>,
@@ -173,7 +174,7 @@ struct AttachedExports<'a> {
 /// future or killing the process cannot promise delivery of their responses.
 pub type ControlServer<R> = ProjectedServer<Control<R>>;
 
-#[doc(hidden)]
+/// MCP projection over a host-supplied, already authenticated endpoint.
 pub struct ProjectedServer<E> {
     control: Arc<E>,
     profile: ExportProfile,
@@ -238,7 +239,31 @@ where
     }
 }
 
-impl<E> ProjectedServer<E> {
+impl<E: Endpoint> ProjectedServer<E> {
+    /// Project submission Tasks for the foreground Agent on a verified attachment.
+    /// The endpoint must pin the origin, enforce the advertised targets and current
+    /// authority on every call, and use the original persistent submission custody.
+    pub fn bound_tasks(
+        control: Arc<E>,
+        description: aw_control::SystemDescription,
+    ) -> Result<Self> {
+        let origin = description.origin_agent_ref.clone();
+        Self::project(
+            control,
+            ExportProfile::Tasks,
+            description,
+            FiniteExports {
+                attached: true,
+                ..Default::default()
+            },
+            AttachedExports {
+                send_agent: Some(&origin),
+                turn_agent: Some(&origin),
+                ..Default::default()
+            },
+        )
+    }
+
     fn project(
         control: Arc<E>,
         profile: ExportProfile,
@@ -815,6 +840,12 @@ fn tool_definition(
             }
             None => aw_control::tool_arguments::schema_for(method, capabilities),
         },
+        Method::JobsGet | Method::JobsCancel if attached.turn_agent.is_some() => {
+            aw_control::tool_arguments::bound_turn_jobs_schema(
+                method,
+                attached.turn_agent.expect("bound Task Agent"),
+            )
+        }
         Method::JobsList if finite.attached => {
             aw_control::tool_arguments::selected_jobs_list_schema(
                 finite.list,

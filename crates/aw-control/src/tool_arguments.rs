@@ -265,16 +265,35 @@ pub fn alarm_schema(
     bound_source_schema(Method::Alarm, Method::Alarm.params_schema(), origin)
 }
 
+/// Flat jobs.get or jobs.cancel arguments for exact Turns of the given Agent.
+#[cfg(feature = "schema")]
+pub fn bound_turn_jobs_schema(
+    method: Method,
+    origin: &crate::AgentRef,
+) -> Result<Map<String, Value>, crate::ValidationError> {
+    if !matches!(method, Method::JobsGet | Method::JobsCancel) {
+        return Err(crate::ValidationError("expected jobs.get or jobs.cancel"));
+    }
+    let mut schema = method.params_schema();
+    schema["properties"]["ref"] = bound_turn_ref_schema(origin);
+    flat_schema(method, schema)
+}
+
+#[cfg(feature = "schema")]
+fn bound_turn_ref_schema(origin: &crate::AgentRef) -> Value {
+    // Canonical handles are ASCII. Period is their only regexp metacharacter.
+    let agent = origin.as_str().replace('.', "[.]");
+    let turn = format!("^{agent}{}$", crate::wire::schema::TURN_SUFFIX_PATTERN);
+    serde_json::json!({"type":"string","pattern":turn})
+}
+
 #[cfg(feature = "schema")]
 fn bound_source_schema(
     method: Method,
     mut schema: Value,
     origin: &crate::AgentRef,
 ) -> Result<Map<String, Value>, crate::ValidationError> {
-    // Canonical handles are ASCII. Period is their only regexp metacharacter.
-    let agent = origin.as_str().replace('.', "[.]");
-    let turn = format!("^{agent}{}$", crate::wire::schema::TURN_SUFFIX_PATTERN);
-    schema["properties"]["turn"] = serde_json::json!({"type":"string","pattern":turn});
+    schema["properties"]["turn"] = bound_turn_ref_schema(origin);
     schema["properties"]["wake"] =
         serde_json::json!({"type":"boolean","const":false,"default":false});
     flat_schema(method, schema)

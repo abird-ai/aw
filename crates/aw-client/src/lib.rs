@@ -152,7 +152,7 @@ impl Client {
 
     /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.
     pub async fn into_control_stream(
-        mut self,
+        self,
         origin: &contracts::AgentRef,
     ) -> Result<tokio::net::UnixStream> {
         let supports = |capability: &str| self.hello.capabilities.iter().any(|c| c == capability);
@@ -172,10 +172,40 @@ impl Client {
                 origin: origin.clone(),
             },
         };
+        self.upgrade_stream(origin, command).await
+    }
+
+    /// Upgrade a verified local connection to the original Agent's MCP Tasks server.
+    pub async fn into_mcp_tasks_stream(
+        self,
+        origin: &contracts::AgentRef,
+    ) -> Result<tokio::net::UnixStream> {
+        if !self
+            .hello
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::MCP_TASKS)
+        {
+            return Err(Error::Protocol("local owner does not offer MCP Tasks"));
+        }
+        self.upgrade_stream(
+            origin,
+            Command::AttachMcpTasks {
+                origin: origin.clone(),
+            },
+        )
+        .await
+    }
+
+    async fn upgrade_stream(
+        mut self,
+        origin: &contracts::AgentRef,
+        command: Command,
+    ) -> Result<tokio::net::UnixStream> {
         let accepted: protocol::ControlAttachment = self.exchange(command).await?;
         if &accepted.origin != origin {
             return Err(Error::Protocol(
-                "local owner accepted a different Control origin",
+                "local owner accepted a different Agent origin",
             ));
         }
         self.stream.take().ok_or(Error::Closed)
@@ -190,9 +220,10 @@ impl Client {
                 "use start_follow to preserve the connection state",
             ));
         }
-        if command.control_upgrade().is_some() {
+        if command.control_upgrade().is_some() || matches!(command, Command::AttachMcpTasks { .. })
+        {
             return Err(Error::Protocol(
-                "use into_control to upgrade the connection",
+                "use the typed stream upgrade for this connection",
             ));
         }
         self.exchange(command).await

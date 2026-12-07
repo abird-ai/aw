@@ -10899,6 +10899,32 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         )
     };
     let id = member.submission.request_id.clone();
+    let (_, _, metadata) = store
+        .host_send_receipt_by_id(&caller, origin, &id, None)?
+        .unwrap();
+    let task = |turn: &aw_control::TurnRef, key: &str, proof: &str| {
+        store.agent_cancel_prepare_for_send(
+            &caller,
+            origin,
+            turn,
+            &key.parse().unwrap(),
+            &id,
+            proof,
+        )
+    };
+    let exact = turn.parse().unwrap();
+    assert!(matches!(
+        task(&exact, "task", &"0".repeat(64)),
+        Err(Error::Denied(_))
+    ));
+    let other_turn = format!("{}/t:2", member.agent_ref).parse().unwrap();
+    assert!(matches!(
+        task(&other_turn, "task", &metadata.proof),
+        Err(Error::Denied(_))
+    ));
+    let AgentCancelStart::Prepared(task_guard) = task(&exact, "task", &metadata.proof)? else {
+        panic!("new Task cancellation unexpectedly replayed");
+    };
     let other = format!("ho_{}", "0".repeat(64));
     for malformed in [
         "",
@@ -10985,6 +11011,32 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         ActorControlState::Rejected,
     )?;
 
+    // An older plain jobs.cancel with the Task's key cannot be attributed to this Input.
+    let AgentCancelStart::Prepared(legacy) =
+        store.agent_cancel_prepare(&caller, origin, &turn, "legacy-task", None)?
+    else {
+        panic!("new cancellation unexpectedly replayed");
+    };
+    let plain = ActorControlAdmission {
+        request_id: legacy.request_id().into(),
+        message_id: control.message_id + 1,
+        ..control.clone()
+    };
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &legacy, plain.clone())?,
+        HostControlStart::Prepared(_)
+    ));
+    store.actor_control_transition(
+        owner,
+        &plain,
+        ActorControlState::Prepared,
+        ActorControlState::Rejected,
+    )?;
+    assert!(matches!(
+        task(&exact, "legacy-task", &metadata.proof),
+        Err(Error::Conflict(_))
+    ));
+
     grant(false)?;
     let AgentCancelStart::Replay(receipt) = guarded("cancel", &id)? else {
         panic!("terminal cancellation must replay with View only")
@@ -11018,6 +11070,10 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
     const STALE: &str = "host cancellation Store scope changed";
     assert!(matches!(
         guarded("cancel", &id),
+        Err(Error::Conflict(STALE))
+    ));
+    assert!(matches!(
+        store.agent_cancel_replay(&task_guard),
         Err(Error::Conflict(STALE))
     ));
     assert!(matches!(

@@ -14,6 +14,12 @@ Select `agents.send` in `--server-control-writes`. Supply the exact bound `agent
 
 Recover the key with `operations.get`. After the Input settles, read its exact Turn with `jobs.get` on an owner that also selects `--server-control-turns`. The shared Session snapshot reports `busy: true` during either kind of foreground work. Only a web prompt has a `pending.run_id` for the browser’s Stop action. If Turn cancellation is enabled, the Actor handles its own cancellation and a web prompt retains its original web receipt. [Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)
 
+## MCP submission Tasks on the same-user socket
+
+With MCP serving compiled in, a persistent foreground owner offers `mcp-tasks` in its native Hello when it selects `--server-control-turns` and both `agents.send` and `jobs.cancel` writes. After the normal peer and instance checks, `attach_mcp_tasks` takes the exact `origin`. The owner echoes the bound Agent in a v1 result. The connection then carries bounded MCP JSON-RPC directly to the owner's Tasks server. Each read or write checks the live binding. Changing the execution view retires the connection's authority.
+
+The MCP client selects the Tasks profile and both writes. Submission handles retain the original Queue request ID and custody proof across reconnects. The public receipt lookup remains `operations.get` with the saved key. A Task cancellation must match the claimed Input and the exact Turn at the native Actor before it can signal. [MCP negotiation and commands](../../crates/aw-mcp/README.md#submission-tasks-on-a-running-owner)
+
 ## Page the bound Agent's Turn history
 
 Enable `--server-control-turn-history` and negotiate `turn_timeline`. Check the greeting’s `jobs_list_turns` and the `jobs.list` method in discovery. Supply `{"scope":"turns","ref":"<bound Agent>","limit":16}`. A successful page echoes `agent`, `limit` and the submitted cursor in `after` (initially `null`). It returns canonical `turns` in descending original admission order and `next_cursor`, which is `null` at the end. The limit is 1–64.

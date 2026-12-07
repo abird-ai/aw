@@ -27,6 +27,14 @@ For MCP, launch the attachment below and call `aw_agents_send` with `agent_ref`,
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.send "$origin"
 ```
 
+For submission Tasks, also enable `jobs.cancel` in the owner's `--server-control-writes` and start this attachment:
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile tasks --mcp-writes agents.send,jobs.cancel "$origin"
+```
+
+Negotiate MCP 2026-07-28 with the Tasks extension. Save the `taskId` from `aw_agents_send` and poll it with `tasks/get` after reconnecting to the same owner and Agent. After a lost send reply, look up the original key with `aw_operations_get`. Use `tasks/cancel` to request cancellation of an allocated, unsettled Turn. Poll the Task for the Input receipt, then read `aw_jobs_get` on the exact Turn for its execution outcome.
+
 ## Recover a direct send
 
 Save the operation key before submitting `agents.send` on the original queue-driving connection. After reopening that SQLite Session with the same principal, the stock Linux owner can recover the Input and its Turn with writes disabled. Start the owner with `--server-control --server-control-turns --server-control-writes none`.

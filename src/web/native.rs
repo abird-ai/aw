@@ -9,6 +9,8 @@ use aw_client::{
 use tokio::net::UnixStream;
 
 mod control;
+#[cfg(feature = "mcp-server")]
+mod tasks;
 
 const CONNECTIONS: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,7 +82,11 @@ fn as_value<T: Serialize>(value: T) -> ApiResult<serde_json::Value> {
         )
     })
 }
-fn hello(app: &AppState, has_control: bool, turn_history: bool) -> aw_client::protocol::Hello {
+fn hello(
+    app: &AppState,
+    control: Option<&LocalControl>,
+    selection: LocalControlOptions,
+) -> aw_client::protocol::Hello {
     let mut capabilities = vec![
         "snapshot".into(),
         "prompt".into(),
@@ -89,13 +95,17 @@ fn hello(app: &AppState, has_control: bool, turn_history: bool) -> aw_client::pr
         "history-inspection".into(),
         "context-flow-v1".into(),
     ];
-    if has_control {
+    if control.is_some() {
         capabilities.extend([
             protocol::CONTROL_V2.into(),
             protocol::CONTROL_JOB_TARGETS.into(),
         ]);
-        if turn_history {
+        if selection.turn_history {
             capabilities.push(protocol::CONTROL_TURN_TIMELINE.into());
+        }
+        #[cfg(feature = "mcp-server")]
+        if control.is_some_and(|c| tasks::available(c, selection)) {
+            capabilities.push(protocol::MCP_TASKS.into());
         }
     }
     aw_client::protocol::Hello {
@@ -138,12 +148,12 @@ async fn connection(
         .await?;
         return Ok(());
     }
-    let has_control = app.0.local_control.read().await.is_some();
+    let greeting = hello(&app, app.0.local_control.read().await.as_ref(), selection);
     send(
         &mut socket,
         first.id,
         Packet::Result {
-            value: serde_json::to_value(hello(&app, has_control, selection.turn_history))
+            value: serde_json::to_value(greeting)
                 .map_err(|_| aw_client::Error::Protocol("hello serialization failed"))?,
         },
     )
@@ -203,20 +213,41 @@ async fn connection(
             follow(&app, &mut socket, request.id, *run_id).await?;
             continue;
         }
+        #[cfg(feature = "mcp-server")]
+        if let Command::AttachMcpTasks { origin } = &request.command {
+            let server = match tasks::bind(&app, origin, selection).await {
+                Ok(server) => server,
+                Err(error) => {
+                    send(&mut socket, request.id, failure(error)).await?;
+                    continue;
+                }
+            };
+            let value = as_value(protocol::ControlAttachment {
+                origin: origin.clone(),
+            })
+            .map_err(|_| aw_client::Error::Protocol("cannot encode MCP binding"))?;
+            send(&mut socket, request.id, Packet::Result { value }).await?;
+            let (read, write) = socket.into_split();
+            return server
+                .serve(read, write)
+                .await
+                .map_err(|_| aw_client::Error::Protocol("MCP Tasks connection ended"));
+        }
         if let Some((origin, accepted)) = request.command.control_upgrade() {
             let projection = control::Projection::new(selection, accepted);
-            let (attachment, capabilities) =
-                match control::binding(&app, Some(origin), projection).await {
-                    Ok(binding) => binding,
-                    Err(error) => {
-                        send(&mut socket, request.id, failure(error)).await?;
-                        continue;
-                    }
-                };
-            let value = serde_json::to_value(&attachment)
-                .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
+            let binding = match control::binding(&app, Some(origin), projection).await {
+                Ok(binding) => binding,
+                Err(error) => {
+                    send(&mut socket, request.id, failure(error)).await?;
+                    continue;
+                }
+            };
+            let value = serde_json::to_value(protocol::ControlAttachment {
+                origin: binding.description.origin_agent_ref.clone(),
+            })
+            .map_err(|_| aw_client::Error::Protocol("cannot encode Control binding"))?;
             send(&mut socket, request.id, Packet::Result { value }).await?;
-            return control::serve(&app, socket, attachment.origin, capabilities, projection).await;
+            return control::serve(&app, socket, binding, projection).await;
         }
         let result = dispatch(&app, request.command).await;
         let packet = match result {
@@ -371,14 +402,16 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             }).await?;
             Ok(view)
         }
-        Command::ControlOrigin => as_value(
-            control::binding(app, None, control::Projection::default())
-                .await?
-                .0,
-        ),
+        Command::ControlOrigin => {
+            let binding = control::binding(app, None, control::Projection::default()).await?;
+            as_value(protocol::ControlAttachment {
+                origin: binding.description.origin_agent_ref,
+            })
+        }
         Command::Hello
         | Command::AttachControl { .. }
         | Command::AttachControlWith { .. }
+        | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid dispatcher command",
@@ -668,7 +701,8 @@ mod tests {
     #[test]
     fn handshake_contains_no_credentials_or_endpoints() {
         let (app, calls) = setup(false, true);
-        let value = serde_json::to_value(hello(&app, false, false)).unwrap();
+        let value =
+            serde_json::to_value(hello(&app, None, LocalControlOptions::default())).unwrap();
         assert_eq!(
             value["principal"],
             format!("unix:{}", aw_client::local::effective_uid().unwrap())

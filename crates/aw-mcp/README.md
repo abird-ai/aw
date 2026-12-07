@@ -134,6 +134,17 @@ In `tools/list`, the `aw_events_subscribe` schema fixes `subject` to the registe
 
 Enable `--server-control --server-control-writes agents.send` on the owner. On the attachment, select `--mcp-profile work --mcp-writes agents.send`. The `aw_agents_send` tool schema fixes `agent_ref` to the attachment's origin. Supply `text` and a saved `operation_key`. Use `aw_operations_get` after a disconnect and `aw_jobs_get` on the settled Input’s exact Turn to read its outcome. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)
 
+### Submission Tasks on a running owner
+
+Start a persistent Linux owner with `--server-control --server-control-turns --server-control-writes agents.send,jobs.cancel`. Give the MCP client the socket and the bound Agent ref.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile tasks \
+  --mcp-writes agents.send,jobs.cancel "$origin"
+```
+
+Declare the Tasks extension on each participating MCP 2026-07-28 request. `aw_agents_send` targets this Agent. `aw_jobs_get` and `aw_jobs_cancel` take exact Turn refs of the same Agent. On a fresh attachment, pass the saved Task ID to `tasks/get` to recover the Input's current disposition. If the submission reply was lost, look up its saved key with `aw_operations_get`. A Session or branch replacement retires access through the earlier attachment. [Task semantics](#submission-tasks-local-stdio-mcp-2026-07-28-only) · [Stock consumer](../../examples/sdk-client/test_owner_resume_run.py)
+
 ### Acknowledge output with attached Work
 
 `aw mcp attach` defaults to Inspect. To receive and acknowledge output for the authenticated consumer, select Work explicitly.
@@ -250,8 +261,9 @@ Remote HTTP serving, Tasks, resources and prompts are outside this profile.
 [Runnable external Rust client: submit, poll and recover a lost reply](../../examples/sdk-mcp-tasks/README.md).
 
 `--mcp-profile tasks` exports four tools: `aw_agents_send`, `aw_operations_get`,
-`aw_jobs_get` and `aw_jobs_cancel`. Like authoring, the CLI starts the original
-Queue driver. Use this profile only to submit/control real work. It requires a
+`aw_jobs_get` and `aw_jobs_cancel`. Standalone `aw mcp serve` starts the original
+Queue driver. On Linux, `aw mcp attach` uses the configured foreground Agent
+on the running owner. Use this profile to submit and control real work. It requires a
 persistent Store; it does not expose harness authoring or inspect resources.
 
 Use `server/discover` and declare `extensions: {"io.modelcontextprotocol/tasks": {}}`
@@ -271,8 +283,9 @@ not supported by this profile; it remains supported by authoring and inspect.
   A deleted pending entry is `cancelled`. Use `aw_jobs_get` on the exact Turn for
   execution status, answer, attachment and uncertainty.
 - `tasks/cancel` is cooperative. With an allocated, unsettled Turn it requests
-  cancellation through the original `jobs.cancel` owner, using the same
-  cancellation key on retries (the 64 hex digits after `ho_` in the Queue
+  cancellation through the original `jobs.cancel` owner. The Store checks the
+  submission's custody proof and the Actor verifies its active Input and exact Turn,
+  using the same cancellation key on retries (the 64 hex digits after `ho_` in the Queue
   request ID). No Turn yet, or already terminal: acknowledgement only. No
   deferred cancellation. Neither acknowledgement nor disconnect proves termination.
 - No in-task input requests. `tasks/update` acknowledges a known accessible

@@ -1,7 +1,7 @@
 //! One projection over an original Queue submission. No worker, status cache or task registry.
 use super::*;
 
-use aw_control::{CancelJobRequest, ControlState, QueueState, SendOperation, TurnRef};
+use aw_control::{ControlState, QueueState, SendOperation};
 use rmcp::model::{
     CreateTaskResult, DetailedTask, GetTaskResult, Task, TaskPayload, TaskStatus,
     TASKS_EXTENSION_ID,
@@ -115,20 +115,11 @@ impl<E: Endpoint> ProjectedServer<E> {
         stop: &CancellationToken,
     ) -> std::result::Result<Option<Snapshot>, ControlError> {
         let permit = self.dispatch_permit(stop)?;
-        let control = self.control.clone();
-        let id = id.to_owned();
-        let read = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            control.task_receipt(&id, expected_key.as_ref())
-        })
-        .await
-        .map_err(|_| {
-            control_error(
-                ErrorCode::Internal,
-                "AW receipt read failed.",
-                EffectState::NotStarted,
-            )
-        })??;
+        let read = self
+            .control
+            .clone()
+            .task_receipt(id.to_owned(), expected_key, permit)
+            .await?;
         Ok(read.map(|(send, meta)| {
             Snapshot::new(send, meta.created_at, meta.last_updated_at, meta.proof)
         }))
@@ -145,7 +136,7 @@ impl<E: Endpoint> ProjectedServer<E> {
         };
         // Re-read durable custody with fresh authority before disclosing any handle.
         match self.submission(&receipt.request_id, Some(key), stop).await {
-            Ok(Some(snapshot)) => CreateTaskResult::new(snapshot.task).into(),
+            Ok(Some(snapshot)) if snapshot.send.receipt.request_id == receipt.request_id => CreateTaskResult::new(snapshot.task).into(),
             _ => tool_error(control_error(ErrorCode::Unavailable,
                 "Submission accepted, but its Task cannot be disclosed. Inspect aw_operations_get with the original key.", EffectState::Accepted)),
         }
@@ -186,36 +177,27 @@ impl<E: Endpoint> ProjectedServer<E> {
             // Cooperative intent ACK, not a deferred cancel or assertion of disposition.
             return Ok(());
         }
-        let turn = send.receipt.turn_id.ok_or_else(internal)?;
-        let execution_ref =
-            TurnRef::new(format!("{}/t:{}", send.agent_ref, turn.get())).map_err(|_| internal())?;
-        let key = send
-            .receipt
-            .request_id
-            .strip_prefix("ho_")
-            .ok_or_else(internal)?;
-        let key = OperationKey::new(key).map_err(|_| internal())?;
-        let call = Call::JobsCancel(CancelJobRequest {
-            target: execution_ref.into(),
-            expected_revision: None,
-        });
-        let request = Request::new(internal_id(), call, Some(key)).map_err(|_| internal())?;
-        let response = self
-            .dispatch_owned(request, stop)
+        let turn = send
+            .agent_ref
+            .turn_ref(send.receipt.turn_id.ok_or_else(internal)?)
+            .map_err(|_| internal())?;
+        let (id, proof) = snapshot.task.task_id.split_once('.').ok_or_else(internal)?;
+        let key = OperationKey::new(id.strip_prefix("ho_").ok_or_else(internal)?)
+            .map_err(|_| internal())?;
+        let permit = self.dispatch_permit(stop).map_err(cancel_error)?;
+        let receipt = self
+            .control
+            .clone()
+            .cancel_task_turn(turn, key, send.receipt.request_id, proof.to_owned(), permit)
             .await
             .map_err(cancel_error)?;
-        match response.outcome {
-            Outcome::Result(ResultValue::JobsCancel(receipt))
-                if receipt.state == ControlState::Applied =>
-            {
-                Ok(())
-            }
-            Outcome::Result(ResultValue::JobsCancel(_)) => Err(ErrorData::internal_error(
+        if receipt.state == ControlState::Applied {
+            Ok(())
+        } else {
+            Err(ErrorData::internal_error(
                 "Cancel not confirmed; inspect its original AW operation receipt.",
                 None,
-            )),
-            Outcome::Error(error) => Err(cancel_error(error)),
-            _ => Err(internal()),
+            ))
         }
     }
 }

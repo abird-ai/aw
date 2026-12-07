@@ -463,6 +463,53 @@ where
             .map_err(foreground_admission_error)
     }
 
+    /// Request cancellation only for this original direct send's active Actor Input and
+    /// exact Turn. A successful receipt records control delivery; settlement stays observable.
+    pub fn cancel_send_turn(
+        &self,
+        turn: &aw_control::TurnRef,
+        cancel_key: &aw_control::OperationKey,
+        request_id: &str,
+        proof: &str,
+    ) -> std::result::Result<CancelReceipt, ControlError> {
+        let call = self
+            .scoped_context()
+            .enter()
+            .map_err(foreground_prepare_error)?;
+        let start = self
+            .service
+            .store
+            .agent_cancel_prepare_for_send(
+                &self.caller,
+                self.origin_agent_ref(),
+                turn,
+                cancel_key,
+                request_id,
+                proof,
+            )
+            .map_err(foreground_prepare_error)?;
+        let receipt = match self
+            .foreground_cancel
+            .as_deref()
+            .filter(|_| turn.agent_ref() == self.origin_agent_ref())
+        {
+            Some(cancel) => super::Jobs::finish_cancel_with(call, start, cancel)
+                .map_err(foreground_admission_error)?,
+            None => super::Jobs::finish_cancel(call, self.runtime.as_ref(), start)
+                .map_err(|error| host_error(error, EffectState::Unknown))?,
+        };
+        let receipt = cancel_receipt(turn.agent_ref(), receipt)
+            .map_err(|error| host_error(error, EffectState::Unknown))?;
+        if receipt.target.as_str() != turn.as_str() || receipt.validate().is_err() {
+            return Err(control_error(
+                ErrorCode::Internal,
+                "Invalid original Turn cancellation receipt.",
+                EffectState::Unknown,
+            ));
+        }
+        Ok(receipt)
+    }
+
     fn cancel_selected_source(
         &self,
         selection: SourceCancellation,

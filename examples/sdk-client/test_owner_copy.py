@@ -92,14 +92,20 @@ def reset_view(path, revision):
 
 
 @contextmanager
-def mcp_connection(argv, root, env, *, expect_resources=False):
+def mcp_connection(argv, root, env, *, expect_resources=False, tasks=False, owner_exits=False):
     with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
         request_id = 0
+        extension = "io.modelcontextprotocol/tasks"
+        metadata = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "owner-tasks", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {extension: {}}},
+        }
 
         def send(method, params, *, notify=False, lose_reply=False):
             nonlocal request_id
-            frame = {"jsonrpc": "2.0", "method": method, "params": params}
+            frame = {"jsonrpc": "2.0", "method": method, "params": {**params, "_meta": metadata} if tasks else params}
             if not notify:
                 request_id += 1
                 frame["id"] = request_id
@@ -121,13 +127,18 @@ def mcp_connection(argv, root, env, *, expect_resources=False):
             return receive(send(method, params))
 
         try:
-            init = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                                          "clientInfo": {"name": "owner-copy", "version": "1"}})["result"]
-            assert init["protocolVersion"] == "2025-11-25" and "tools" in init["capabilities"]
-            assert ("resources" in init["capabilities"]) == expect_resources, init
-            send("notifications/initialized", {}, notify=True)
+            if tasks:
+                info = request("server/discover", {})["result"]
+                assert "2026-07-28" in info["supportedVersions"] and info["capabilities"]["extensions"][extension] == {}, info
+            else:
+                info = request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                              "clientInfo": {"name": "owner-copy", "version": "1"}})["result"]
+                assert info["protocolVersion"] == "2025-11-25", info
+                send("notifications/initialized", {}, notify=True)
+            assert "tools" in info["capabilities"] and ("resources" in info["capabilities"]) == expect_resources, info
             yield request, send, receive
-            peer.stdin.close()
+            if not owner_exits:
+                peer.stdin.close()
             status = peer.wait(timeout=5)
             assert status == 0 or peer.stdout.closed, peer.stderr.read()
         finally:

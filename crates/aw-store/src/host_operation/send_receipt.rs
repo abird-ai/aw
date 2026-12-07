@@ -19,7 +19,7 @@ pub struct SendReceiptMetadata {
 
 type SendSnapshot = (String, ActorQueueView, SendReceiptMetadata);
 
-fn digest_id(value: &str, prefix: &str) -> bool {
+pub(super) fn digest_id(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(|digest| {
         digest.len() == 64
             && digest
@@ -50,20 +50,30 @@ impl SessionStore {
                 return Ok(None);
             }
         }
-        let receipt = match locator_in(&transaction, &session, request_id)? {
-            Some(locator)
-                if locator.caller_user == user
-                    && locator.origin_branch == branch
-                    && locator.kind == HostOperationKind::Send =>
-            {
-                let agent_ref = authorized_target_ref(&transaction, caller, &locator)?;
-                Some(queue_span_in(&transaction, agent_ref, &locator)?)
-            }
-            _ => None,
-        };
+        let receipt =
+            send_at_origin_in(&transaction, caller, &session, &branch, &user, request_id)?;
         db(transaction.commit())?;
         Ok(receipt)
     }
+}
+
+pub(super) fn send_at_origin_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    session: &str,
+    branch: &str,
+    user: &str,
+    request_id: &str,
+) -> Result<Option<SendSnapshot>> {
+    let Some(locator) = locator_in(connection, session, request_id)?.filter(|locator| {
+        locator.caller_user == user
+            && locator.origin_branch == branch
+            && locator.kind == HostOperationKind::Send
+    }) else {
+        return Ok(None);
+    };
+    let target = authorized_target_ref(connection, caller, &locator)?;
+    queue_span_in(connection, target, &locator).map(Some)
 }
 
 fn queue_span_in(

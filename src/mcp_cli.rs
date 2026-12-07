@@ -23,11 +23,11 @@ pub(crate) enum Action {
         /// Private socket of the owner started with --server-control.
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
-        /// Select Inspect for reads or Work for explicitly selected owner-granted operations.
+        /// Select Inspect for reads, Work for selected owner operations, or Tasks for submission Tasks.
         #[arg(long = "mcp-profile", value_enum, default_value_t = aw_mcp::server::AttachedProfile::default())]
         mcp_profile: aw_mcp::server::AttachedProfile,
         /// Export agents.send, jobs.ack, jobs.send, jobs.cancel, events.subscribe, or none to Work.
-        /// Selecting events.subscribe requires --mcp-watch.
+        /// Selecting events.subscribe requires --mcp-watch. Tasks requires exactly agents.send,jobs.cancel.
         #[arg(
             long = "mcp-writes",
             value_name = "METHODS",

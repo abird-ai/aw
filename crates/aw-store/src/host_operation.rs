@@ -285,6 +285,12 @@ struct CancelInputGuard {
     expected_input_request_id: String,
 }
 
+// Both guards bind the same Actor Input. A Task also proves the original Queue custody.
+enum CancelInput<'a> {
+    Member { id: &'a str, scope: &'a StoreScope },
+    Send { id: &'a str, proof: &'a str },
+}
+
 fn require_cancel_scope_in(connection: &Connection, expected: &StoreScope) -> Result<()> {
     if &StoreScope::load(connection)? != expected {
         return Err(Error::Conflict("host cancellation Store scope changed"));
@@ -1038,12 +1044,7 @@ impl SessionStore {
         queue_request_id: &str,
         member: &PairedMember,
     ) -> Result<AgentCancelStart> {
-        if !queue_request_id.strip_prefix("ho_").is_some_and(|hex| {
-            hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }) {
+        if !send_receipt::digest_id(queue_request_id, "ho_") {
             return Err(Error::Protocol("invalid host queue request ID"));
         }
         self.agent_cancel_prepare_inner(
@@ -1052,7 +1053,36 @@ impl SessionStore {
             canonical_turn_ref,
             operation_key,
             None,
-            Some((queue_request_id, &member.scope)),
+            Some(CancelInput::Member {
+                id: queue_request_id,
+                scope: &member.scope,
+            }),
+        )
+    }
+
+    /// Guard a cancellation by the original direct send's Queue custody and exact Turn.
+    pub fn agent_cancel_prepare_for_send(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        turn: &aw_control::TurnRef,
+        key: &aw_control::OperationKey,
+        request_id: &str,
+        proof: &str,
+    ) -> Result<AgentCancelStart> {
+        if !send_receipt::digest_id(request_id, "ho_") || !send_receipt::digest_id(proof, "") {
+            return Err(Error::Denied("original direct send unavailable"));
+        }
+        self.agent_cancel_prepare_inner(
+            caller,
+            origin_ref,
+            turn.as_str(),
+            key.as_str(),
+            None,
+            Some(CancelInput::Send {
+                id: request_id,
+                proof,
+            }),
         )
     }
 
@@ -1063,15 +1093,24 @@ impl SessionStore {
         canonical_turn_ref: &str,
         operation_key: &str,
         expected_rev: Option<u64>,
-        input: Option<(&str, &StoreScope)>,
+        input: Option<CancelInput<'_>>,
     ) -> Result<AgentCancelStart> {
         let (agent_ref, turn_id) = canonical_target(canonical_turn_ref, true)?;
         let turn_id = turn_id.ok_or(Error::Protocol("host cancellation requires an exact Turn"))?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        if let Some((_, scope)) = input {
-            require_cancel_scope_in(&tx, scope)?;
-        }
+        let send_intent;
+        let intent = match &input {
+            None => "",
+            Some(CancelInput::Member { id, scope }) => {
+                require_cancel_scope_in(&tx, scope)?;
+                id
+            }
+            Some(CancelInput::Send { id, proof }) => {
+                send_intent = format!("{id}.{proof}");
+                &send_intent
+            }
+        };
         let operation = HostOperation::prepare(
             self,
             &tx,
@@ -1080,11 +1119,37 @@ impl SessionStore {
             agent_ref,
             canonical_turn_ref,
             operation_key,
-            // The empty fingerprint part is reserved for ordinary cancellation.
-            input.map_or("", |(id, _)| id),
+            intent,
             expected_rev,
             HostOperationKind::Cancel,
         )?;
+        let (guard, can_signal) = match input {
+            None => (None, true),
+            Some(CancelInput::Member { id, scope }) => (Some((id, scope.clone())), true),
+            Some(CancelInput::Send { id, proof }) => {
+                // Same snapshot as preflight. Only the original owner may turn this
+                // Queue claim into a signal for its matching Dispatching Actor Input.
+                let (_, receipt, _) = send_receipt::send_at_origin_in(
+                    &tx,
+                    caller,
+                    &operation.origin_session,
+                    &operation.locator.origin_branch,
+                    &operation.locator.caller_user,
+                    id,
+                )?
+                .filter(|(agent, receipt, meta)| {
+                    agent == &operation.agent_ref
+                        && receipt.turn_id == Some(turn_id)
+                        && meta.proof == proof
+                })
+                .ok_or(Error::Denied("original direct send unavailable"))?;
+                let live = matches!(
+                    receipt.state,
+                    crate::QueueState::Claimed | crate::QueueState::Accepted
+                );
+                (Some((id, StoreScope::load(&tx)?)), live)
+            }
+        };
         if let Some(receipt) = operation.control_replay_in(
             &tx,
             turn_id,
@@ -1093,13 +1158,16 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(AgentCancelStart::Replay(receipt));
         }
+        if !can_signal {
+            return Err(Error::Conflict("original direct send is no longer active"));
+        }
         let control_generation =
             operation.authorize_generation_in(&tx, AgentPermission::Control)?;
         operation.require_revision_in(&tx)?;
         operation.require_capacity_in(&tx)?;
         db(tx.commit())?;
-        let input_guard = input.map(|(id, scope)| CancelInputGuard {
-            scope: scope.clone(),
+        let input_guard = guard.map(|(id, scope)| CancelInputGuard {
+            scope,
             expected_input_request_id: actor_queue::queued_input_request_id(
                 &operation.locator.target_session,
                 id,

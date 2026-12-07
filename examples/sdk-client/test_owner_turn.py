@@ -13,7 +13,7 @@ from test_owner_copy import Provider, mcp_connection, owner_env, reset_view, sto
 
 class TurnProvider(Provider):
     def tool_call(self, number):
-        assert not self.offered and 1 <= number <= 5, (self.offered, number)
+        assert not self.offered, self.offered
         if number in self.server.gates:
             entered, release = self.server.gates[number]
             entered.set()
@@ -24,7 +24,7 @@ class TurnProvider(Provider):
             super().do_POST()
         except (BrokenPipeError, ConnectionResetError):
             # Cancellation interrupts the caller while the fixture is still parked.
-            if self.server.calls not in (3, 5):
+            if self.server.calls not in self.server.gates:
                 raise
 
 

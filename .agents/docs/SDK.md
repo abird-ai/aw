@@ -32,6 +32,8 @@ Keep the original operation key, principal, origin and target. When the Linux ow
 
 An embedded owner driving its own bound Agent can retain the `PreparedAgentSend` across `Service::accept_host_send` and `Service::admit_bound_send`. Acceptance gives the caller a durable Input receipt. If another Input is next, admission returns `QueueAdmission::Idle` and leaves the queue in order. On `Claimed`, run the original Agent with its frozen provider selection inside the returned execution permit. [Native owner workflow](../../tests/host_execution.rs)
 
+A Rust MCP embedding can use `Client::into_mcp_tasks_stream(&origin)` on an owner offering `mcp-tasks`. After the upgrade, its MCP peer negotiates the submission Tasks extension with the original owner. The `aw mcp attach` command provides this bridge for stdio clients. [Connection setup and recovery](../../crates/aw-mcp/README.md#submission-tasks-on-a-running-owner)
+
 ## List finite Jobs created by a Turn
 
 When `client.supports_finite_list()` is true, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. Pass a listed ref directly to `jobs_get` for the original Process or Graph status. The model’s native Jobs tools can also inspect individual nodes.

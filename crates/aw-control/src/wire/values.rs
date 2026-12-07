@@ -130,7 +130,8 @@ fn canonical_agent(value: &str) -> Result<(), ValidationError> {
 string_value!(AgentRef, canonical_agent);
 
 impl AgentRef {
-    pub(super) fn turn_ref(&self, id: DecimalU64) -> Result<TurnRef, ValidationError> {
+    /// Address a numbered Turn of this Agent. The reference alone does not establish allocation.
+    pub fn turn_ref(&self, id: DecimalU64) -> Result<TurnRef, ValidationError> {
         TurnRef::new(format!("{self}/t:{id}"))
     }
 

@@ -6,6 +6,8 @@ use serde_json::Value;
 pub const VERSION: u16 = 1;
 /// Hello capability for an exclusive transition from this protocol to bound Control v2.
 pub const CONTROL_V2: &str = "control-v2";
+/// Same-user stream upgrade to the bound owner's MCP submission Tasks profile.
+pub const MCP_TASKS: &str = "mcp-tasks";
 /// Owner and client can select a Control profile with target-specific Job capabilities.
 pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
 /// The client understands separate finite-child and Agent-timeline list capabilities.
@@ -47,6 +49,10 @@ pub enum Command {
     AttachControlWith {
         origin: aw_control::AgentRef,
         accept: ControlProfile,
+    },
+    /// Switch this connection to bounded MCP for submissions to the selected Agent.
+    AttachMcpTasks {
+        origin: aw_control::AgentRef,
     },
     Snapshot,
     Context {

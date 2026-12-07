@@ -118,11 +118,17 @@ impl Capabilities {
     }
 }
 
+pub(super) struct Binding {
+    pub(super) control: LocalControl,
+    pub(super) description: aw_control::SystemDescription,
+    capabilities: Capabilities,
+}
+
 pub(super) async fn binding(
     app: &AppState,
     expected: Option<&AgentRef>,
     projection: Projection,
-) -> ApiResult<(protocol::ControlAttachment, Capabilities)> {
+) -> ApiResult<Binding> {
     let unavailable = || ApiError(StatusCode::CONFLICT, "local Control binding unavailable");
     let binding = app.0.local_control.clone().read_owned().await;
     let app = app.clone();
@@ -149,12 +155,11 @@ pub(super) async fn binding(
             return Err(unavailable());
         };
         let capabilities = Capabilities::for_owner(control, &description, projection);
-        Ok((
-            protocol::ControlAttachment {
-                origin: description.origin_agent_ref,
-            },
+        Ok(Binding {
+            control: control.clone(),
+            description,
             capabilities,
-        ))
+        })
     })
     .await
     .map_err(|_| unavailable())?
@@ -163,10 +168,10 @@ pub(super) async fn binding(
 pub(super) async fn serve(
     app: &AppState,
     mut socket: UnixStream,
-    origin: AgentRef,
-    capabilities: Capabilities,
+    binding: Binding,
     projection: Projection,
 ) -> aw_client::Result<()> {
+    let origin = binding.description.origin_agent_ref;
     let mut output = Vec::new();
     Emitter::new(&mut output)
         .emit(
@@ -174,7 +179,7 @@ pub(super) async fn serve(
             None,
             serde_json::json!({
                 "protocol": "aw.rpc", "version": crate::headless::VERSION, "transport": "stdio",
-                "capabilities": capabilities
+                "capabilities": binding.capabilities
             }),
         )
         .map_err(|_| aw_client::Error::Protocol("cannot encode Control greeting"))?;
@@ -201,9 +206,10 @@ pub(super) async fn serve(
             ));
         }
         let (response, stop) = match ControlFrame::decode(&line, &mut seen) {
-            Some(ControlFrame::Request(request)) => {
-                (dispatch(app, &origin, request, projection).await, false)
-            }
+            Some(ControlFrame::Request(request)) => (
+                dispatch(app, &origin, &binding.control, request, projection).await,
+                false,
+            ),
             Some(ControlFrame::Rejected {
                 response,
                 exhausted,
@@ -229,9 +235,10 @@ async fn write_frame(
     Ok(())
 }
 
-async fn dispatch(
+pub(super) async fn dispatch(
     app: &AppState,
     origin: &AgentRef,
+    expected: &LocalControl,
     request: ControlRequest,
     projection: Projection,
 ) -> ControlResponse {
@@ -240,7 +247,7 @@ async fn dispatch(
     let binding = app.0.local_control.clone().read_owned().await;
     let Some(control) = binding
         .as_ref()
-        .filter(|control| auth_alive(app) && origin.as_str() == control.origin_agent_ref())
+        .filter(|control| auth_alive(app) && Arc::ptr_eq(control, expected))
     else {
         return reject_control(
             request.id,

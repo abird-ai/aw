@@ -52,9 +52,12 @@ def exercise(root, aw, observer, provider):
                   "--provider-profile", "llama", "--model-id", "fixture",
                   "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
 
-    def run(args):
+    def run(args, *, denied=None):
         p = subprocess.run(args, cwd=root, env=env, input=b"", capture_output=True, timeout=10)
-        assert p.returncode == 0, (args, p.stdout, p.stderr)
+        if denied is None:
+            assert p.returncode == 0, (args, p.stdout, p.stderr)
+        else:
+            assert p.returncode != 0 and denied in p.stderr.decode(), (args, p.stdout, p.stderr)
         return p.stdout
 
     @contextmanager
@@ -66,7 +69,7 @@ def exercise(root, aw, observer, provider):
             try:
                 wait_for_socket(owner, path)
                 assert run([*attach, "--attach-control-origin"]).decode().strip() == origin
-                yield
+                yield owner
             finally:
                 stop_owner(owner)
 
@@ -138,15 +141,57 @@ def exercise(root, aw, observer, provider):
         recovered = settled_input(write, "socket-loss")
         assert json.loads(run([*rust, "--send", "socket-loss", "Recover after a disconnect."])) == recovered
 
-        snapshot = json.loads(run([*attach, "--attach-snapshot"]))
-        session_id = snapshot["saved"]["session_id"]
-        reset_view(path, snapshot["revision"])
+        tasks_profile = [*mcp, "--mcp-profile", "tasks", "--mcp-writes"]
+        run([*tasks_profile, "agents.send"], denied="--mcp-writes agents.send,jobs.cancel")
+        tasks = [*tasks_profile, "agents.send,jobs.cancel"]
+        task_input = {"agent_ref": origin, "operation_key": "task-send", "text": "Wait for the Task client."}
+        entered, release = provider.gates[6]
+        try:
+            with mcp_connection(tasks, root, env, tasks=True) as (create, _, _):
+                catalog = {t["name"]: t for t in create("tools/list", {})["result"]["tools"]}
+                assert set(catalog) == {"aw_agents_send", "aw_jobs_get", "aw_jobs_cancel", "aw_operations_get"}, catalog
+                assert catalog["aw_agents_send"]["inputSchema"]["properties"]["agent_ref"]["const"] == origin
+                seed = create("tools/call", {"name": "aw_agents_send", "arguments": task_input})["result"]
+                assert seed["resultType"] == "task" and seed["status"] == "working", seed
+            assert entered.wait(5)
+            original = tool(write, "aw_operations_get", operation_key="task-send")["operation"]["value"]
+            assert original["agent_ref"] == origin and original["receipt"]["state"] == "accepted", original
+            task_turn = f"{origin}/t:{original['receipt']['turn_id']}"
+            handle = {"taskId": seed["taskId"]}
+            with mcp_connection(tasks, root, env, tasks=True) as (reconnect, _, _):
+                detail = reconnect("tasks/get", handle)["result"]
+                assert detail["taskId"] == seed["taskId"] and detail["createdAt"] == seed["createdAt"], detail
+                assert detail["status"] == "working" and "result" not in detail, detail
+                replay = reconnect("tools/call", {"name": "aw_agents_send", "arguments": task_input})["result"]
+                assert replay["taskId"] == seed["taskId"], replay
+                ack = reconnect("tasks/cancel", handle)["result"]
+                assert ack == {"resultType": "complete"}, ack
+                cancel_key = original["receipt"]["request_id"].removeprefix("ho_")
+                cancel = tool(reconnect, "aw_operations_get", operation_key=cancel_key)["operation"]
+                assert cancel["method"] == "jobs.cancel" and cancel["value"]["ref"] == task_turn, cancel
+                assert cancel["value"]["state"] == "applied", cancel
+                release.set()
+                receipt_for_task = settled_input(write, "task-send")
+                detail = reconnect("tasks/get", handle)["result"]
+                assert detail["taskId"] == seed["taskId"] and detail["status"] == "completed", detail
+                assert detail["result"]["structuredContent"] == receipt_for_task and receipt_for_task["request_id"] == original["receipt"]["request_id"]
+                job = tool(reconnect, "aw_jobs_get", ref=task_turn)["value"]["job"]
+                assert job["execution_ref"] == task_turn and job["observation"]["status"] == "cancelled", job
+
+                snapshot = json.loads(run([*attach, "--attach-snapshot"]))
+                session_id = snapshot["saved"]["session_id"]
+                reset_view(path, snapshot["revision"])
+                assert "error" in reconnect("tasks/get", handle)
+        finally:
+            release.set()
+
         retired = write("tools/call", {"name": "aw_agents_send", "arguments": {
             **args, "operation_key": "retired"}})["result"]
         assert retired["isError"] and retired["structuredContent"]["effect_state"] == "not_started", retired
 
     # Both original keys still resolve after a cold reopen, with only receipt and exact Turn reads.
     with foreground("none", "--session-id", session_id), mcp_connection(mcp, root, env) as (read, _, _):
+        run(tasks, denied="local owner did not accept MCP Tasks")
         tools = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
         assert {"aw_agents_send", "aw_jobs_get"}.isdisjoint(tools), tools
         assert tool(read, "aw_operations_get", operation_key="retired")["operation"] is None
@@ -164,7 +209,16 @@ def exercise(root, aw, observer, provider):
             observation = result["turn"]["observation"]
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started."
             assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
-        assert provider.calls == 5, provider.calls
+    # The saved Task also survives a fresh Tasks-capable owner of the same Session.
+    with foreground("agents.send,jobs.cancel", "--session-id", session_id) as owner:
+        with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
+            detail = check("tasks/get", handle)["result"]
+            assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
+            assert detail["result"]["structuredContent"] == receipt_for_task, detail
+            replay = check("tools/call", {"name": "aw_agents_send", "arguments": task_input})["result"]
+            assert replay["taskId"] == seed["taskId"], replay
+            stop_owner(owner)  # The relay must exit while its client's request pipe stays open.
+    assert provider.calls == 6, provider.calls
 
 
 if __name__ == "__main__":
@@ -174,10 +228,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-resume-") as directory, HTTPServer(("127.0.0.1", 0), TurnProvider) as provider:
         provider.calls = 0
-        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3)}
+        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6)}
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("stock Actor and web admission, lost socket reply, cold Rust and MCP Turn recovery passed")
+    print("stock Actor and web admission, lost socket reply, reconnected Task cancellation and cold Turn recovery passed")

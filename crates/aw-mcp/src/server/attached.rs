@@ -25,10 +25,12 @@ pub enum AttachedProfile {
     Inspect,
     /// Allow selected Job writes, source registration and future Event delivery.
     Work,
+    /// Submit to this Agent and project its durable Input as a negotiated MCP Task.
+    Tasks,
 }
 
 /// Connection-local selections intersected with the original owner's capabilities.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachedOptions {
     pub writes: JobWrites,
     /// Original fs.watch operation key for one existing directory change stream.
@@ -36,7 +38,7 @@ pub struct AttachedOptions {
 }
 
 /// The methods selected for a connection to the original local owner.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachedSelection {
     options: AttachedOptions,
     agent_send: bool,
@@ -162,13 +164,26 @@ pub async fn serve_stdio_attached_with_options(
     .await
 }
 
-/// Serve an explicit Work or Inspect selection over a verified local owner socket.
+/// Serve the selected tools or relay negotiated submission Tasks on a verified owner socket.
 pub async fn serve_stdio_attached_with_selection(
     socket: &Path,
     origin: &AgentRef,
     profile: AttachedProfile,
     selection: AttachedSelection,
 ) -> Result<()> {
+    let (export, writes) = match profile {
+        AttachedProfile::Inspect if selection.register_alarm => {
+            return Err(Error::Denied("alarm registration requires MCP Work"));
+        }
+        AttachedProfile::Inspect if selection.register_watch => {
+            return Err(Error::Denied(
+                "directory watch registration requires MCP Work",
+            ));
+        }
+        AttachedProfile::Inspect => (ExportProfile::Inspect, JobWrites::NONE),
+        AttachedProfile::Work => (ExportProfile::Work, selection.options.writes),
+        AttachedProfile::Tasks => return serve_tasks(socket, origin, selection).await,
+    };
     let AttachedSelection {
         options,
         agent_send,
@@ -186,18 +201,6 @@ pub async fn serve_stdio_attached_with_selection(
             "events.subscribe requires selection of a directory watch",
         ));
     }
-    let (export, writes) = match profile {
-        AttachedProfile::Inspect if register_alarm => {
-            return Err(Error::Denied("alarm registration requires MCP Work"));
-        }
-        AttachedProfile::Inspect if register_watch => {
-            return Err(Error::Denied(
-                "directory watch registration requires MCP Work",
-            ));
-        }
-        AttachedProfile::Inspect => (ExportProfile::Inspect, JobWrites::NONE),
-        AttachedProfile::Work => (ExportProfile::Work, options.writes),
-    };
     let owner = Client::connect(socket)
         .await
         .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
@@ -330,6 +333,7 @@ pub async fn serve_stdio_attached_with_selection(
         finite,
         AttachedExports {
             send_agent: endpoint.agent_send.then_some(origin),
+            turn_agent: None,
             history_agent: turn_history.then_some(origin),
             agent: observe_agent.then_some(origin),
             turn: endpoint.turn.as_ref(),
@@ -345,6 +349,59 @@ pub async fn serve_stdio_attached_with_selection(
     )?
     .serve(tokio::io::stdin(), tokio::io::stdout())
     .await
+}
+
+async fn serve_tasks(socket: &Path, origin: &AgentRef, selection: AttachedSelection) -> Result<()> {
+    let required = AttachedSelection {
+        agent_send: true,
+        options: AttachedOptions {
+            writes: JobWrites {
+                cancel: true,
+                ..JobWrites::NONE
+            },
+            watch: None,
+        },
+        ..Default::default()
+    };
+    if selection != required {
+        return Err(Error::Denied(
+            "attached MCP Tasks require exactly --mcp-writes agents.send,jobs.cancel and the bound Agent",
+        ));
+    }
+    let owner = Client::connect(socket)
+        .await
+        .map_err(|_| Error::Transport("cannot connect to the selected local owner"))?;
+    let stream = owner
+        .into_mcp_tasks_stream(origin)
+        .await
+        .map_err(|_| Error::Denied("local owner did not accept MCP Tasks for this Agent"))?;
+    let (mut reader, mut writer) = stream.into_split();
+    let forward_requests = async {
+        use tokio::io::AsyncWriteExt;
+        // An MCP client may keep its request pipe open after the owner exits.
+        // Register that pipe with Tokio so dropping this future cancels its read.
+        match tokio::net::unix::pipe::OpenOptions::new().open_receiver("/proc/self/fd/0") {
+            Ok(mut pipe) => tokio::io::copy(&mut pipe, &mut writer).await?,
+            Err(_) => tokio::io::copy(&mut tokio::io::stdin(), &mut writer).await?,
+        };
+        writer.shutdown().await
+    };
+    let forward_replies = async {
+        use tokio::io::AsyncWriteExt;
+        let mut output = tokio::io::stdout();
+        tokio::io::copy(&mut reader, &mut output).await?;
+        output.flush().await
+    };
+    tokio::pin!(forward_replies);
+    // Closing stdin ends requests; finish delivering any replies the owner still sends.
+    let result = tokio::select! {
+        done = &mut forward_replies => done,
+        done = forward_requests => match done {
+            Ok(()) => forward_replies.await,
+            Err(error) => Err(error),
+        },
+    };
+    result.map_err(|_| Error::Transport("MCP Tasks stdio relay failed"))
 }
 
 async fn select_turn(client: &mut Connection, origin: &AgentRef, turn: &TurnRef) -> Result<()> {
