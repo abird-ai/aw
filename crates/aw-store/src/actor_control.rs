@@ -258,9 +258,7 @@ impl SessionStore {
                 db(tx.commit())?;
                 return Ok(crate::HostControlStart::Replay(receipt));
             }
-            host.operation
-                .authorize_in(&tx, crate::AgentPermission::Control)?;
-            host.operation.require_revision_in(&tx)?;
+            host.authorize_control_in(&tx)?;
         }
         verify_writer(&tx, actor, &admission.session_id, admission.writer_epoch)?;
         let branch = branch_in(&tx, &admission.session_id, &admission.branch_id)?;

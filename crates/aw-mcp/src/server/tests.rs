@@ -471,9 +471,12 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();
     for method in [Method::JobsGet, Method::JobsCancel] {
-        for (finite_roots, cancel_alarm) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for (finite_roots, cancel_alarm, cancel_turn) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
             let tool = tool_definition(
                 method,
                 &live,
@@ -485,6 +488,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 },
                 AttachedExports {
                     turn: Some(&selected_turn),
+                    cancel_turn,
                     watch_job: Some(&selected),
                     alarm_job: Some(&alarm_ref),
                     cancel_alarm,
@@ -501,7 +505,7 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 ),
                 (format!("{turn}/j:src_{}", "b".repeat(32)), false),
                 (format!("{turn}/j:build"), finite_roots),
-                (turn.to_owned(), method == Method::JobsGet),
+                (turn.to_owned(), method == Method::JobsGet || cancel_turn),
                 ("/d:local/i:alice/p:repo/a:root/t:8".to_owned(), false),
             ] {
                 let mut args = json!({"ref": reference});

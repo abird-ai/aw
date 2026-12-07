@@ -655,6 +655,18 @@ impl Jobs<'_> {
     where
         R::Owner: AgentExecutionOwner,
     {
+        let (call, start) =
+            self.prepare_cancel(context, operation_key, canonical_turn_ref, expected_rev)?;
+        Self::finish_cancel(call, runtime, start)
+    }
+
+    pub(super) fn prepare_cancel<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        canonical_turn_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<(ScopedCall<'c>, AgentCancelStart)> {
         let call = context.into().enter()?;
         let context = call.origin;
         let start = self.store.agent_cancel_prepare(
@@ -664,7 +676,7 @@ impl Jobs<'_> {
             operation_key,
             expected_rev,
         )?;
-        Self::finish_cancel(call, runtime, start)
+        Ok((call, start))
     }
 
     pub(super) fn finish_cancel<R: InputRuntime + ?Sized>(
@@ -675,14 +687,24 @@ impl Jobs<'_> {
     where
         R::Owner: AgentExecutionOwner,
     {
-        let prepared = match start {
-            AgentCancelStart::Replay(receipt) => return Ok(receipt),
-            AgentCancelStart::Prepared(prepared) => prepared,
-        };
+        Self::finish_cancel_with(call, start, |prepared| {
+            let live = runtime.owner(prepared.agent_ref())?;
+            call.check()?;
+            live.cancel(prepared)
+        })
+    }
 
-        call.check()?;
-        let live = runtime.owner(prepared.agent_ref())?;
-        call.check()?;
-        live.cancel(prepared)
+    pub(super) fn finish_cancel_with(
+        call: ScopedCall<'_>,
+        start: AgentCancelStart,
+        cancel: impl FnOnce(PreparedAgentCancel) -> Result<AgentCancelReceipt>,
+    ) -> Result<AgentCancelReceipt> {
+        match start {
+            AgentCancelStart::Replay(receipt) => Ok(receipt),
+            AgentCancelStart::Prepared(prepared) => {
+                call.check()?;
+                cancel(prepared)
+            }
+        }
     }
 }

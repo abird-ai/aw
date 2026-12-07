@@ -9662,6 +9662,170 @@ async fn linked_receipt_settles_with_native_finish_not_separate_hint() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn foreground_turn_cancel_rechecks_control_and_original_writer_before_signalling(
+) -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (agent, _, _) = agent();
+    let caller = agent.actor();
+    let owner = PrincipalId::new("internal:fixture:foreground-session-owner")?;
+    let (session, branch) = store.create(&owner, "foreground cancellation", binding())?;
+    let target = turn_children_owner(&store.agent_binding(&owner, &session.id, &branch.id)?);
+    let origin = target.canonical_ref();
+    let turn = format!("{origin}/t:1");
+    let rights = |control| {
+        set_children_view(
+            &store,
+            &owner,
+            caller,
+            &target,
+            SessionParticipationPermissions {
+                control,
+                submit: true,
+                ..SessionParticipationPermissions::VIEW_ONLY
+            },
+        )
+    };
+    store.grant(&owner, &session.id, caller, Some(true))?;
+    rights(true);
+    let (_, journal) = store.activate(caller, &session.id, &branch.id)?;
+    let web = store.reserve_web(
+        caller,
+        "prompt",
+        &"1".repeat(64),
+        &session.id,
+        &branch.id,
+        1,
+    )?;
+    journal.bind_web_receipt(web.run_id)?;
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "Wait for an exact cancellation".into(),
+            identity: agent.default_identity()?,
+        })
+        .await?;
+    let epoch = store
+        .workspace_writer(&owner, None, &session.workspace_id)?
+        .writer_epoch;
+    let prepare = |key| -> Result<PreparedAgentCancel> {
+        match store.agent_cancel_prepare(caller, origin, &turn, key, None)? {
+            AgentCancelStart::Prepared(prepared) => Ok(prepared),
+            AgentCancelStart::Replay(_) => panic!("new key unexpectedly replayed"),
+        }
+    };
+
+    let live = |token: &CancellationToken| Some((web.run_id, token.clone()));
+    let refused = CancellationToken::new();
+    let lookup = |key| store.host_operation_get(caller, origin, key);
+    let revoked = prepare("revoked")?;
+    let prior_grant = prepare("prior-grant")?;
+    rights(false);
+    assert!(matches!(
+        journal.cancel_foreground_turn(revoked, epoch, live(&refused)),
+        Err(Error::Denied(_))
+    ));
+    rights(true);
+    assert!(matches!(
+        journal.cancel_foreground_turn(prior_grant, epoch, live(&refused)),
+        Err(Error::Denied(_))
+    ));
+    assert!(journal
+        .cancel_foreground_turn(
+            prepare("wrong-receipt")?,
+            epoch,
+            Some((web.run_id + 1, refused.clone()))
+        )
+        .is_err());
+
+    let token = CancellationToken::new();
+    let concurrent = prepare("stop")?;
+    let accepted = journal.cancel_foreground_turn(prepare("stop")?, epoch, live(&token))?;
+    assert!(token.is_cancelled());
+    assert_eq!(accepted.state, ActorControlState::Applied);
+    assert_eq!(
+        store.agent_turn_get(caller, origin, &turn)?.unwrap().status,
+        TurnStatus::Running
+    );
+
+    rights(false);
+    assert_eq!(
+        journal.cancel_foreground_turn(concurrent, epoch, None)?,
+        accepted
+    );
+    assert!(matches!(
+        store.agent_cancel_prepare(caller, origin, &turn, "stop", None)?,
+        AgentCancelStart::Replay(receipt) if receipt == accepted
+    ));
+    assert!(matches!(prepare("new-stop"), Err(Error::Denied(_))));
+    rights(true);
+
+    // Fail only the final receipt write after delivery. The original claim must
+    // survive, and every later reader must see uncertainty without a second signal.
+    let fault = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER lose_outcome BEFORE INSERT ON audit
+         WHEN NEW.action='jobs.foreground.cancel.outcome'
+         BEGIN SELECT RAISE(FAIL,'lost finalization'); END;",
+        )
+        .unwrap();
+    let delivered = CancellationToken::new();
+    let uncertain =
+        journal.cancel_foreground_turn(prepare("lost-outcome")?, epoch, live(&delivered));
+    assert!(matches!(uncertain, Err(Error::Transport(_))));
+    assert!(delivered.is_cancelled());
+    fault.execute_batch("DROP TRIGGER lose_outcome").unwrap();
+    let AgentCancelStart::Replay(unknown) =
+        store.agent_cancel_prepare(caller, origin, &turn, "lost-outcome", None)?
+    else {
+        panic!("an uncertain signal was readmitted")
+    };
+    assert_eq!(unknown.state, ActorControlState::Unknown);
+    assert_eq!(
+        lookup("lost-outcome")?,
+        Some(HostOperationReceipt::Cancel {
+            agent_ref: origin.to_owned(),
+            receipt: unknown
+        })
+    );
+
+    let stale = prepare("old-writer")?;
+    store.failover_workspace_writer(
+        &owner,
+        None,
+        &session.workspace_id,
+        epoch,
+        &routed_writer_peer(&store, &owner),
+        "test_transfer",
+    )?;
+    assert!(journal
+        .cancel_foreground_turn(stale, epoch, live(&refused))
+        .is_err());
+    assert_eq!(
+        lookup("stop")?,
+        Some(HostOperationReceipt::Cancel {
+            agent_ref: origin.to_owned(),
+            receipt: accepted
+        })
+    );
+    assert!(!refused.is_cancelled());
+    for key in [
+        "revoked",
+        "prior-grant",
+        "wrong-receipt",
+        "new-stop",
+        "old-writer",
+    ] {
+        assert!(lookup(key)?.is_none(), "unexpected receipt for {key}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     let temp = Temp::new();
     let (sid, actor) = {

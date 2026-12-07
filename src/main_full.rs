@@ -742,7 +742,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-alarms", requires = "server_control")]
     server_control_alarms: bool,
-    /// Allow conditional jobs.get on exact Turns of the attached Agent.
+    /// Allow jobs.get on exact Turns of this Agent. Select jobs.cancel in --server-control-writes to cancel its running foreground Turn.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long = "server-control-turns", requires = "server_control")]
     server_control_turns: bool,

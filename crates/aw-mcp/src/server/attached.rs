@@ -58,7 +58,7 @@ impl AttachedOptions {
 }
 
 impl AttachedSelection {
-    /// Select an existing Turn of the attached Agent for conditional jobs.get.
+    /// Select an existing Turn for observation and any permitted Work cancellation.
     pub fn with_turn(mut self, turn: Option<TurnRef>) -> Self {
         self.turn = turn;
         self
@@ -200,6 +200,7 @@ pub async fn serve_stdio_attached_with_selection(
         Some(key) => Some(select_alarm(&mut client, &key).await?),
         None => None,
     };
+    let cancel_turn = writes.cancel && turn.is_some() && client.supports_turn_cancel();
     let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
@@ -211,6 +212,7 @@ pub async fn serve_stdio_attached_with_selection(
             && client.supports_finite_cancel().unwrap_or_else(|| {
                 !watch_lifecycle
                     && !client.supports_alarm_lifecycle()
+                    && !client.supports_turn_cancel()
                     && supports(Method::JobsCancel)
             }),
         binary_read: client.supports_binary_read(),
@@ -232,7 +234,10 @@ pub async fn serve_stdio_attached_with_selection(
             return finite.get || turn.is_some() || watch_job.is_some() || alarm_job.is_some();
         }
         if name == Method::JobsCancel.as_str() {
-            return finite.cancel || cancel_alarm || writes.cancel && watch_job.is_some();
+            return finite.cancel
+                || cancel_turn
+                || cancel_alarm
+                || writes.cancel && watch_job.is_some();
         }
         [
             Method::SystemDescribe,
@@ -253,6 +258,7 @@ pub async fn serve_stdio_attached_with_selection(
         writes,
         finite,
         turn,
+        cancel_turn,
         watch_subject,
         watch_job,
         alarm_job,
@@ -269,6 +275,7 @@ pub async fn serve_stdio_attached_with_selection(
         finite,
         AttachedExports {
             turn: endpoint.turn.as_ref(),
+            cancel_turn,
             watch_subject: endpoint.watch_subject.as_ref(),
             watch_job: endpoint.watch_job.as_ref(),
             alarm_job: endpoint.alarm_job.as_ref(),
@@ -378,6 +385,7 @@ struct AttachedOwner {
     writes: JobWrites,
     finite: FiniteExports,
     turn: Option<TurnRef>,
+    cancel_turn: bool,
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
     alarm_job: Option<SourceJobRef>,
@@ -439,12 +447,14 @@ impl AttachedOwner {
                 _ => false,
             },
             Call::JobsCancel(cancel) => match &cancel.target {
+                CancellableJobRef::Turn(turn) => {
+                    self.cancel_turn && self.turn.as_ref() == Some(turn)
+                }
                 CancellableJobRef::Finite(_) => self.finite.cancel,
                 CancellableJobRef::Source(source) => {
                     self.writes.cancel && self.watch_job.as_ref() == Some(source)
                         || self.cancel_alarm && self.alarm_job.as_ref() == Some(source)
                 }
-                _ => false,
             },
             _ => self.writes.allows_call(&request.call),
         };

@@ -151,6 +151,7 @@ struct FiniteExports {
 #[derive(Clone, Copy, Default)]
 struct AttachedExports<'a> {
     turn: Option<&'a aw_control::TurnRef>,
+    cancel_turn: bool,
     watch_subject: Option<&'a aw_control::events::EventSubject>,
     watch_job: Option<&'a aw_control::SourceJobRef>,
     alarm_job: Option<&'a aw_control::SourceJobRef>,
@@ -800,14 +801,16 @@ fn tool_definition(
             capabilities.supports(Method::JobsAck),
             finite.binary_read,
         ),
-        Method::JobsCancel if finite.attached => aw_control::tool_arguments::selected_jobs_schema(
-            method,
-            finite.cancel,
-            attached
-                .watch_job
-                .into_iter()
-                .chain(attached.alarm_job.filter(|_| attached.cancel_alarm)),
-        ),
+        Method::JobsCancel if finite.attached => {
+            aw_control::tool_arguments::selected_jobs_cancel_schema(
+                finite.cancel,
+                attached
+                    .watch_job
+                    .into_iter()
+                    .chain(attached.alarm_job.filter(|_| attached.cancel_alarm)),
+                attached.turn.filter(|_| attached.cancel_turn),
+            )
+        }
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }

@@ -175,42 +175,6 @@ impl FiniteControlAuthority {
     }
 }
 
-pub(super) fn outcome_in<T: serde::de::DeserializeOwned>(
-    c: &Connection,
-    locator: &Locator,
-    action: &str,
-) -> Result<Option<T>> {
-    let mut query = db(c.prepare_cached(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-            AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2",
-    ))?;
-    let mut rows = db(query.query(params![locator.target_session, action, locator.request_id]))?;
-    let Some(row) = db(rows.next())? else {
-        return Ok(None);
-    };
-    let value = crate::decode(&db(row.get::<_, String>(0))?)?;
-    if db(rows.next())?.is_some() {
-        return Err(Error::Storage("duplicate finite operation outcome"));
-    }
-    Ok(Some(value))
-}
-
-pub(super) fn record_outcome(
-    c: &Connection,
-    op: &HostOperation,
-    action: &str,
-    outcome: serde_json::Value,
-) -> Result<()> {
-    audit_with_security_metadata(
-        c,
-        &op.locator.target_session,
-        &op.caller,
-        action,
-        outcome,
-        Some(serde_json::json!({"request_id": op.locator.request_id})),
-    )
-}
-
 pub(super) struct FiniteFence {
     writer_epoch: u64,
     generation: String,

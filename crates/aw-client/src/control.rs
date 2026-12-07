@@ -137,6 +137,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .supports(aw_control::Method::JobsGet)
     }
 
+    /// Whether this attachment offers keyed cancellation of an exact Turn of its bound Agent.
+    pub fn supports_turn_cancel(&self) -> bool {
+        self.greeting.jobs_cancel_turn
+            && self.supports_turn_observation()
+            && self
+                .description
+                .capabilities
+                .supports(aw_control::Method::JobsCancel)
+    }
+
     /// Whether the local socket offers lifecycle observation for scoped standing directory watches.
     /// A cancel also needs the advertised `jobs.cancel` method and current authority on the watch.
     pub fn supports_watch_lifecycle(&self) -> bool {
@@ -968,6 +978,8 @@ struct GreetingCapabilities {
     jobs_watch_lifecycle: bool,
     #[serde(default)]
     jobs_turn_observation: bool,
+    #[serde(default)]
+    jobs_cancel_turn: bool,
     #[serde(default)]
     jobs_alarm_lifecycle: bool,
     #[serde(default)]

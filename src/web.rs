@@ -1027,7 +1027,7 @@ impl LocalControlOptions {
         self
     }
 
-    /// Allow exact Turn observations from this Agent's journal.
+    /// Allow exact Turn observations and, with the cancel write, cancellation of a foreground Turn.
     pub fn with_turn_observation(mut self, enabled: bool) -> Self {
         self.observe_turns = enabled;
         self
@@ -1170,20 +1170,15 @@ where
     )?;
     if let Some(control) = control {
         let agent = app.0.session.agent.lock().await;
-        let bound = app
-            .0
-            .session
-            .store
-            .as_ref()
+        let (persistent, binding) = lock(&app.0.session.persistence)
+            .clone()
             .zip(agent.execution_binding())
-            .is_some_and(|(store, origin)| {
-                control.is_bound_to(store, agent.actor(), origin.canonical_ref())
-            });
-        if !bound {
-            return Err(Error::Denied(
+            .filter(|(p, origin)| {
+                control.is_bound_to(&p.store, agent.actor(), origin.canonical_ref())
+            })
+            .ok_or(Error::Denied(
                 "local Control must belong to this Store, Unix principal and Agent",
-            ));
-        }
+            ))?;
         let cancel = selection.methods.writes.cancel;
         let mut control = Arc::unwrap_or_clone(control).with_source_cancellation_limited_to(
             cancel && selection.methods.watch_events,
@@ -1191,6 +1186,30 @@ where
         );
         if selection.subscribe_watch {
             control = control.with_directory_watch_subscriptions();
+        }
+        if selection.observe_turns && cancel && control.has_persistent_store() {
+            let store = &persistent.store;
+            let session = store.session(agent.actor(), binding.session_id())?;
+            let epoch = store
+                .workspace_writer(agent.actor(), None, &session.workspace_id)?
+                .writer_epoch;
+            store.actor_input_writer_fence(agent.actor(), binding.session_id(), epoch)?;
+            let session = app.0.session.clone();
+            let journal = persistent.handle;
+            control = control.with_foreground_turn_cancellation(move |request| {
+                // Capture the receipt and its original token together. The journal proves
+                // which native Turn consumed that receipt before the token can be signalled.
+                let running = {
+                    let state = lock(&session.state);
+                    state
+                        .snapshot
+                        .pending
+                        .as_ref()
+                        .zip(state.cancel.as_ref())
+                        .map(|(pending, token)| (pending.run_id, token.clone()))
+                };
+                journal.cancel_foreground_turn(request, epoch, running)
+            });
         }
         *app.0.local_control.write().await = Some(Arc::new(control));
     }

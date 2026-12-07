@@ -28,7 +28,24 @@ origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN_REF" "$origin"
 ```
 
-The stock workflow parks one provider request so Rust and MCP can observe a running Turn, then reads the completed result, reconnects using the saved version and replaces the Session during a pending wait.
+### Cancel the exact foreground Turn
+
+Include `jobs.cancel` in the owner's `--server-control-writes` along with `--server-control-turns`. Save the canonical Turn ref and a new cancellation key before submitting. Reconnect to the original owner under the same principal and origin to recover a lost reply.
+
+```sh
+"$observe" "$SOCKET" "$TURN_REF" --cancel "$CANCEL_KEY"
+"$observe" "$SOCKET" "$TURN_REF" --receipt "$CANCEL_KEY"
+"$observe" "$SOCKET" "$TURN_REF" "$VERSION" 15000
+```
+
+An `applied` receipt acknowledges delivery to the Turn’s execution owner. Read `value.job.observation.status` through `jobs.get` to learn the outcome. A retry with the same key and target recovers the original receipt, even after a successor starts. MCP Work selects both the exact Turn and the write. Call `aw_jobs_cancel` with `ref` and `operation_key`, then use `aw_operations_get` and `aw_jobs_get` for receipt recovery and settlement.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN_REF" \
+  --mcp-profile work --mcp-writes jobs.cancel "$origin"
+```
+
+The Linux workflow uses a local provider fixture to observe and cancel running Turns, recover a dropped cancellation reply and let a later Turn finish after a delayed request for its predecessor.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw

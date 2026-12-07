@@ -16,6 +16,7 @@ pub use finite::{FiniteControlAuthority, FiniteSendAuthority};
 pub use finite_ack::{FiniteAckClaim, PreparedFiniteAck};
 pub use finite_cancel::{FiniteCancelClaim, PreparedFiniteCancel};
 pub use finite_send::{FiniteSendClaim, FiniteSendEnqueue, PendingFiniteSend, PreparedFiniteSend};
+mod foreground_cancel;
 mod harness;
 mod harness_activation;
 mod inputs;
@@ -228,6 +229,7 @@ pub enum AgentCancelStart {
 pub struct PreparedAgentCancel {
     pub(crate) operation: HostOperation,
     turn_id: u64,
+    control_generation: [u8; 32],
     input_guard: Option<CancelInputGuard>,
 }
 
@@ -253,6 +255,20 @@ impl PreparedAgentCancel {
         self.operation
             .authorize_in(connection, AgentPermission::View)?;
         self.operation.control_replay_in(connection, self.turn_id)
+    }
+
+    /// An unchanged grant and revision must authorize each new cancellation handoff.
+    pub(crate) fn authorize_control_in(&self, connection: &Connection) -> Result<()> {
+        if self
+            .operation
+            .authorize_generation_in(connection, AgentPermission::Control)?
+            != self.control_generation
+        {
+            return Err(Error::Denied(
+                "original Agent cancellation authority changed",
+            ));
+        }
+        self.operation.require_revision_in(connection)
     }
 
     pub(crate) fn matches_input(&self, input_request_id: &str) -> bool {
@@ -428,7 +444,14 @@ fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQ
     Ok((&fact).into())
 }
 
-fn control_receipt_in(connection: &Connection, locator: &Locator) -> Result<AgentCancelReceipt> {
+fn control_receipt_in(
+    connection: &Connection,
+    locator: &Locator,
+    replay: bool,
+) -> Result<AgentCancelReceipt> {
+    if let Some(receipt) = foreground_cancel::receipt_in(connection, locator)? {
+        return Ok(receipt);
+    }
     let fact = actor_control::events(connection, &locator.target_session)?
         .into_iter()
         .rev()
@@ -444,7 +467,53 @@ fn control_receipt_in(connection: &Connection, locator: &Locator) -> Result<Agen
             "host control custody target differs from its origin locator",
         ));
     }
+    if replay
+        && !matches!(
+            fact.state,
+            ActorControlState::Applied | ActorControlState::Rejected
+        )
+    {
+        return Err(Error::Conflict(
+            "host cancellation outcome is unresolved or inspected; do not replay",
+        ));
+    }
     Ok((&fact).into())
+}
+
+fn outcome_in<T: serde::de::DeserializeOwned>(
+    c: &Connection,
+    locator: &Locator,
+    action: &str,
+) -> Result<Option<T>> {
+    let mut query = db(c.prepare_cached(
+        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+            AND json_extract(data_json,'$.request_id')=?3 ORDER BY seq LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![locator.target_session, action, locator.request_id]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    let value = crate::decode(&db(row.get::<_, String>(0))?)?;
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage("duplicate host operation fact"));
+    }
+    Ok(Some(value))
+}
+
+fn record_outcome(
+    c: &Connection,
+    op: &HostOperation,
+    action: &str,
+    outcome: serde_json::Value,
+) -> Result<()> {
+    audit_with_security_metadata(
+        c,
+        &op.locator.target_session,
+        &op.caller,
+        action,
+        outcome,
+        Some(serde_json::json!({"request_id": op.locator.request_id})),
+    )
 }
 
 impl HostOperation {
@@ -544,6 +613,15 @@ impl HostOperation {
         connection: &Connection,
         permission: AgentPermission,
     ) -> Result<()> {
+        self.authorize_generation_in(connection, permission)
+            .map(|_| ())
+    }
+
+    fn authorize_generation_in(
+        &self,
+        connection: &Connection,
+        permission: AgentPermission,
+    ) -> Result<[u8; 32]> {
         if user_for_principal(connection, &self.caller)?.as_deref()
             != Some(self.locator.caller_user.as_str())
         {
@@ -559,13 +637,13 @@ impl HostOperation {
         if session != self.locator.target_session || branch != self.locator.target_branch {
             return Err(Error::Conflict("host operation target binding changed"));
         }
-        agent_owner::authorize_permission(
+        Ok(agent_owner::authorize_permission(
             connection,
             &self.caller,
             agent_owner::AgentKey::new(&session, &branch),
             permission,
-        )?;
-        Ok(())
+        )?
+        .access_generation)
     }
 
     pub(crate) fn require_revision_in(&self, connection: &Connection) -> Result<()> {
@@ -620,20 +698,13 @@ impl HostOperation {
         if !self.exists_in(connection)? {
             return Ok(None);
         }
-        let receipt = control_receipt_in(connection, &self.locator)?;
+        let receipt = control_receipt_in(connection, &self.locator, true)?;
         if receipt.turn_id != turn_id {
             return Err(Error::Storage(
                 "host control custody target differs from its origin locator",
             ));
         }
-        match receipt.state {
-            ActorControlState::Applied | ActorControlState::Rejected => Ok(Some(receipt)),
-            ActorControlState::Prepared
-            | ActorControlState::Unknown
-            | ActorControlState::Inspected => Err(Error::Conflict(
-                "host cancellation outcome is unresolved or inspected; do not replay",
-            )),
-        }
+        Ok(Some(receipt))
     }
 
     fn require_capacity_in(&self, connection: &Connection) -> Result<()> {
@@ -753,7 +824,7 @@ impl SessionStore {
             },
             HostOperationKind::Cancel => HostOperationReceipt::Cancel {
                 agent_ref: authorized_target_ref(&transaction, caller, &locator)?,
-                receipt: control_receipt_in(&transaction, &locator)?,
+                receipt: control_receipt_in(&transaction, &locator, false)?,
             },
             HostOperationKind::FiniteAck(_) => {
                 HostOperationReceipt::FiniteAck(Box::new(finite_ack::receipt_in(
@@ -964,7 +1035,8 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(AgentCancelStart::Replay(receipt));
         }
-        operation.authorize_in(&tx, AgentPermission::Control)?;
+        let control_generation =
+            operation.authorize_generation_in(&tx, AgentPermission::Control)?;
         operation.require_revision_in(&tx)?;
         operation.require_capacity_in(&tx)?;
         db(tx.commit())?;
@@ -978,6 +1050,7 @@ impl SessionStore {
         Ok(AgentCancelStart::Prepared(PreparedAgentCancel {
             operation,
             turn_id,
+            control_generation,
             input_guard,
         }))
     }

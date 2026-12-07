@@ -73,6 +73,9 @@ impl<C: AgentCloseRuntime + Send + Sync> BoundAgentCloser for C {
     }
 }
 
+type ForegroundCancel =
+    dyn Fn(aw_store::PreparedAgentCancel) -> Result<aw_store::AgentCancelReceipt> + Send + Sync;
+
 #[derive(Clone)]
 struct RequestLimits {
     stop: CancellationToken,
@@ -99,6 +102,7 @@ pub struct Control<R: ?Sized> {
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
     source_cancellation: Option<SourceCancellation>,
+    foreground_cancel: Option<Arc<ForegroundCancel>>,
     directory_watch_subscriptions: bool,
     request_limits: Option<RequestLimits>,
 }
@@ -123,6 +127,7 @@ impl<R: ?Sized> Clone for Control<R> {
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
             source_cancellation: self.source_cancellation,
+            foreground_cancel: self.foreground_cancel.clone(),
             directory_watch_subscriptions: self.directory_watch_subscriptions,
             request_limits: self.request_limits.clone(),
         }
@@ -166,6 +171,7 @@ where
             closer: None,
             sandbox_list: false,
             source_cancellation: None,
+            foreground_cancel: None,
             directory_watch_subscriptions: false,
             request_limits: None,
         })
@@ -214,6 +220,25 @@ where
             alarms,
         });
         self
+    }
+
+    /// Bind this origin's original foreground prompt owner. Other Agents retain
+    /// their own Actor route. Every fresh request still requires Store admission.
+    /// The port may return Denied/Conflict for a known pre-effect refusal. Once
+    /// custody or token delivery is uncertain it must return Transport.
+    pub fn with_foreground_turn_cancellation(
+        mut self,
+        cancel: impl Fn(aw_store::PreparedAgentCancel) -> Result<aw_store::AgentCancelReceipt>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.foreground_cancel = Some(Arc::new(cancel));
+        self
+    }
+
+    pub fn has_foreground_turn_cancellation(&self) -> bool {
+        self.foreground_cancel.is_some()
     }
 
     /// Limit subscription changes to the origin's own directory-watch EventInputs.
@@ -369,6 +394,44 @@ where
             Err(Error::Denied(_)) => Ok(false),
             Err(error) => Err(host_error(error, EffectState::NotStarted)),
         }
+    }
+
+    fn cancel_foreground(
+        &self,
+        context: ScopedCall<'_>,
+        key: &aw_control::OperationKey,
+        turn: &aw_control::TurnRef,
+        revision: Option<u64>,
+        cancel: &ForegroundCancel,
+    ) -> std::result::Result<CancelReceipt, ControlError> {
+        let (call, start) = self
+            .jobs()
+            .prepare_cancel(context, key.as_str(), turn.as_str(), revision)
+            .map_err(|error| {
+                // The key can already identify unresolved Actor cancellation custody.
+                let effect = match error {
+                    Error::Denied(_)
+                    | Error::Protocol(_)
+                    | Error::Limit(_)
+                    | Error::Cancelled
+                    | Error::Timeout => EffectState::NotStarted,
+                    _ => EffectState::Unknown,
+                };
+                host_error(error, effect)
+            })?;
+        super::Jobs::finish_cancel_with(call, start, cancel)
+            .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt))
+            .map_err(|error| {
+                let effect = match error {
+                    Error::Denied(_)
+                    | Error::Conflict(_)
+                    | Error::Unavailable(_)
+                    | Error::Cancelled
+                    | Error::Timeout => EffectState::NotStarted,
+                    _ => EffectState::Unknown,
+                };
+                host_error(error, effect)
+            })
     }
 
     fn cancel_selected_source(
@@ -1277,15 +1340,26 @@ where
                 let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
                 let jobs = self.jobs();
                 match &params.target {
-                    aw_control::CancellableJobRef::Turn(turn) => jobs
-                        .cancel(
+                    aw_control::CancellableJobRef::Turn(turn) => {
+                        let revision = params.expected_revision.map(DecimalU64::get);
+                        if let Some(cancel) = self
+                            .foreground_cancel
+                            .as_ref()
+                            .filter(|_| turn.agent_ref() == self.origin_agent_ref())
+                        {
+                            return self
+                                .cancel_foreground(context, key, turn, revision, cancel.as_ref())
+                                .map(ResultValue::JobsCancel);
+                        }
+                        jobs.cancel(
                             context,
                             key.as_str(),
                             turn.as_str(),
-                            params.expected_revision.map(DecimalU64::get),
+                            revision,
                             self.runtime.as_ref(),
                         )
-                        .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt)),
+                        .and_then(|receipt| cancel_receipt(turn.agent_ref(), receipt))
+                    }
                     aw_control::CancellableJobRef::Source(job) => {
                         if let Some(selection) = self.source_cancellation {
                             return self

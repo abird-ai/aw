@@ -30,7 +30,7 @@ pub(super) fn receipt_in(
 ) -> Result<CancelReceipt> {
     finite::authorize_receipt(c, caller, origin_session, locator)?;
     let target = CancellableJobRef::Finite(finite::target(locator, caller)?.clone());
-    let Some(receipt) = finite::outcome_in::<CancelReceipt>(c, locator, OUTCOME)? else {
+    let Some(receipt) = outcome_in::<CancelReceipt>(c, locator, OUTCOME)? else {
         return Ok(CancelReceipt {
             request_id: locator.request_id.clone(),
             target,
@@ -159,7 +159,7 @@ impl PreparedFiniteCancel {
             request_id: op.locator.request_id.clone(),
             state,
         };
-        finite::record_outcome(
+        record_outcome(
             &tx,
             op,
             OUTCOME,

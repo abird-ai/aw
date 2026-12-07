@@ -26,7 +26,16 @@ Enable `--server-control-turns` on the running Linux owner. Give Inspect or Work
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN" "$origin"
 ```
 
-The adapter checks that the original owner can observe that Turn before publishing its exact ref in `aw_jobs_get`. Read its snapshot, save the opaque `version`, and pass it as `after` on a later read or bounded wait. On reconnect, select the same Turn and reuse its saved version. The snapshot's `value.admitted_harness` reports the original Turn's recorded selection under current read authority. Other selected Jobs can share the connection. Turn selection grants observation only.
+The adapter checks that the original owner can observe that Turn before publishing its exact ref in `aw_jobs_get`. Read its snapshot, save the opaque `version`, and pass it as `after` on a later read or bounded wait. On reconnect, select the same Turn and reuse its saved version. The snapshot's `value.admitted_harness` reports the original Turn's recorded selection under current read authority. Other selected Jobs can share the connection.
+
+To cancel a foreground Turn, enable `jobs.cancel` in the owner's `--server-control-writes` and select it separately on a Work connection.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-turn "$TURN" --mcp-writes jobs.cancel "$origin"
+```
+
+When the `aw_jobs_cancel` schema includes the selected Turn, pass its exact `ref` and a fresh, saved `operation_key`. The owner applies the request only to the named Turn. Look up a lost reply with `aw_operations_get` using the same key. An applied receipt records delivery. Read `value.job.observation.status` through `aw_jobs_get` to observe the outcome.
 
 ### Register and observe an alarm
 
@@ -88,7 +97,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
   --mcp-watch "$WATCH_KEY" --mcp-writes jobs.cancel "$origin"
 ```
 
-Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The cancellation schema includes the selected watch, an independently selected alarm when its owner supports cancellation, and any eligible finite roots. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
+Call `aw_jobs_cancel` with that Source Job ref and a fresh, saved `operation_key`. After a lost reply, use `aw_operations_get` with the cancellation key. Read the terminal state through `aw_jobs_get`. `aw_events_read` can drain facts committed before cancellation. The cancellation schema includes the selected watch and any other eligible targets selected on that connection. [Runnable workflow](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
 
 ### Deliver changes from a selected watch
 
@@ -336,7 +345,7 @@ Its returned Job ref is accepted by `aw_jobs_get` and `aw_jobs_cancel`.
 | `aw_jobs_read` | `jobs.read` | Read a page of `stdout`, `stderr` or `result` for a Process or Graph node. UTF-8 is the default. Use the advertised base64 encoding for arbitrary bytes. Supply `ref`, `view`, a decimal byte `offset` and a byte `limit` (1–16384). |
 | `aw_jobs_send` | `jobs.send` | Keyed UTF-8 text or EOF for an interactive Process or Graph node. |
 | `aw_jobs_ack` | `jobs.ack` | Required operation key and exact node. Choose a delivered byte prefix or explicitly finish the consumer’s enrolled terminal streams. |
-| `aw_jobs_cancel` | `jobs.cancel` | Required operation key. Accepts a finite Process or Graph root on eligible Work, Harness and Authoring connections. |
+| `aw_jobs_cancel` | `jobs.cancel` | Required operation key. Eligible Work, Harness and Authoring connections accept listed finite Process or Graph roots. Attached Work can also offer a selected Turn, watch or alarm. |
 | `aw_operations_get` | `operations.get` | Lookup by original operation key |
 
 Tool arguments are flat original method parameters. For example, the arguments

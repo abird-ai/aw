@@ -60,6 +60,7 @@ pub(super) struct Capabilities {
     jobs_alarm_lifecycle: bool,
     jobs_cancel_alarm: bool,
     jobs_turn_observation: bool,
+    jobs_cancel_turn: bool,
     jobs_cancel_finite: bool,
 }
 
@@ -83,6 +84,9 @@ impl Capabilities {
             jobs_alarm_lifecycle: projection.alarm_jobs && clock,
             jobs_turn_observation: projection.turn_jobs
                 && description.capabilities.supports(Method::JobsGet),
+            jobs_cancel_turn: projection.turn_jobs
+                && projection.owner.methods.writes.cancel
+                && control.has_foreground_turn_cancellation(),
             jobs_cancel_alarm: projection.alarm_jobs
                 && clock
                 && projection.owner.methods.writes.cancel,
@@ -316,10 +320,14 @@ async fn dispatch(
         }
         call if !projection.owner.methods.writes.allows_call(call) => false,
         Call::JobsGet(get) => turn_read || matches!(get.target, JobTarget::Finite(_)),
-        Call::JobsCancel(cancel) => match cancel.target {
+        Call::JobsCancel(cancel) => match &cancel.target {
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
             CancellableJobRef::Finite(_) => true,
-            CancellableJobRef::Turn(_) => false,
+            CancellableJobRef::Turn(turn) => {
+                projection.turn_jobs
+                    && turn.agent_ref() == origin.as_str()
+                    && control.has_foreground_turn_cancellation()
+            }
         },
         Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
         _ => METHODS.contains(&request.method()),
@@ -417,6 +425,7 @@ async fn dispatch(
                                 }
                                 Method::JobsCancel => {
                                     capabilities.jobs_cancel_finite
+                                        || capabilities.jobs_cancel_turn
                                         || capabilities.jobs_cancel_alarm
                                         || (watch && projection.owner.methods.writes.cancel)
                                 }

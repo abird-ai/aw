@@ -12,6 +12,8 @@ Enable `--server-control --server-control-turns` on the running Linux owner. Sav
 
 In a Turn snapshot, `value.job.observation` carries the status and any public result visible to the reader. `value.admitted_harness` describes the Turn's admission. When visible and bound, it includes the immutable harness revision and the binding revision that admitted this Turn. If the call reports a stale version, read a fresh snapshot under current authority. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#observe-an-exact-turn-on-the-running-owner)
 
+To request cancellation of that foreground Turn, enable `jobs.cancel` in the owner's `--server-control-writes`. Check `client.supports_turn_cancel()`, retain a new operation key and call `client.jobs_cancel` with that key and the original Turn ref. An `applied` receipt means the owner signaled the running Turn. Recover a lost reply with `client.operation(&key)` and observe settlement with `jobs_get`. An MCP Work attachment also selects `--mcp-turn TURN_REF --mcp-writes jobs.cancel`. [Rust and MCP cancellation example](../../examples/sdk-client/README.md#cancel-the-exact-foreground-turn)
+
 ## List finite Jobs created by a Turn
 
 On a host that advertises `jobs.list`, pass the canonical Turn ref and a limit from 1 to 64. The page contains canonical refs for directly published finite Jobs. For example, a background batch contributes one Graph ref. Pass a listed ref directly to `jobs_get` for the original Process or Graph status. The model’s native Jobs tools can also inspect individual nodes.
