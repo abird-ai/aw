@@ -19,7 +19,7 @@ use aw_control::{
     InputSubmission, Request, Response, ResultValue, StreamEncoding, SystemDescription,
 };
 use aw_store::{ChildObservation, ChildTurnKeys};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 const EVENT_METHODS: [aw_control::Method; 3] = [
     aw_control::Method::EventsRead,
@@ -104,6 +104,7 @@ pub struct Control<R: ?Sized> {
     finite_jobs: Option<Arc<dyn super::execution::FiniteJobsRuntime>>,
     creator: Option<Arc<dyn AgentCreator>>,
     harness_activator: Option<Arc<dyn HarnessActivator>>,
+    harness_skills: Arc<BTreeMap<String, String>>,
     closer: Option<Arc<dyn BoundAgentCloser>>,
     sandbox_list: bool,
     turn_history: bool,
@@ -131,6 +132,7 @@ impl<R: ?Sized> Clone for Control<R> {
             finite_jobs: self.finite_jobs.clone(),
             creator: self.creator.clone(),
             harness_activator: self.harness_activator.clone(),
+            harness_skills: self.harness_skills.clone(),
             closer: self.closer.clone(),
             sandbox_list: self.sandbox_list,
             turn_history: self.turn_history,
@@ -177,6 +179,7 @@ where
             finite_jobs,
             creator: None,
             harness_activator: None,
+            harness_skills: Arc::default(),
             closer: None,
             sandbox_list: false,
             turn_history: false,
@@ -346,6 +349,13 @@ where
         }
         self.harness_activator = Some(activator);
         Ok(self)
+    }
+
+    /// Make these named instruction blocks available to derived harness preparations
+    /// on this endpoint. Existing candidates retain their original instructions.
+    pub fn with_harness_skills(mut self, skills: BTreeMap<String, String>) -> Self {
+        self.harness_skills = Arc::new(skills);
+        self
     }
 
     /// Enable close through the host's existing bound lifecycle capability.
@@ -1271,7 +1281,7 @@ where
             let key = request.operation_key.as_ref().ok_or_else(invalid_request)?;
             self.service
                 .harnesses()
-                .prepare(context, key.as_str(), spec)
+                .prepare_with_skills(context, key.as_str(), spec, &self.harness_skills)
                 .map(ResultValue::HarnessesPrepare)
                 .map_err(|error| host_error(error, EffectState::Unknown))
         };

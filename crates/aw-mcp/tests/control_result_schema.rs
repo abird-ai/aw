@@ -102,7 +102,12 @@ fn harness_prepare_accepts_one_constructor_shape_and_one_method() {
         json!({"from":"r1","changes":{"tools":null,"append_instruction":"Cite the source."}});
     assert!(!validator.is_valid(&json!({"from":"r1","changes":{"tools":["read","read"]}})));
     assert!(!validator.is_valid(&json!({"from":"r1","changes":{}})));
-    for params in [&full, &derived] {
+    let skill = json!({"from":"r1","changes":{"append_skill":"citations-v1"}});
+    for invalid in [json!(null), json!(".hidden"), json!("skill=/local/file")] {
+        let params = json!({"from":"r1","changes":{"append_skill":invalid}});
+        assert!(!validator.is_valid(&params));
+    }
+    for params in [&full, &derived, &skill] {
         assert!(validator.is_valid(params));
         let raw = serde_json::value::to_raw_value(params).unwrap();
         let call = Call::decode_params(method, &raw).unwrap();

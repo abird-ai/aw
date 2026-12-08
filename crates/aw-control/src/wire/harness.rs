@@ -806,6 +806,66 @@ mod tests {
     }
 
     #[test]
+    fn append_skill_requires_a_portable_name_and_an_owner_supplied_instruction() {
+        use crate::wire::HarnessChanges;
+        use serde_json::json;
+
+        let edit = |name: &str| HarnessChanges {
+            append_skill: Some(name.to_owned()),
+            ..Default::default()
+        };
+        for name in [
+            "",
+            ".private",
+            "-option",
+            "_hidden",
+            "a/b",
+            "é",
+            "a:b",
+            &"a".repeat(65),
+        ] {
+            assert!(edit(name).validate().is_err(), "{name:?}");
+        }
+        assert!(edit(&"0".repeat(64)).validate().is_ok());
+        assert!(serde_json::from_value::<HarnessChanges>(json!({"append_skill":null})).is_err());
+        let name = "9.Sample-v1_local";
+        let body = "Observe π.\n";
+        let mut base = definition();
+        base.instructions = vec!["base".into()];
+        let changes = HarnessChanges {
+            append_instruction: Some("extra".into()),
+            ..edit(name)
+        };
+        assert!(changes.clone().apply(base.clone()).is_err());
+        let catalog = BTreeMap::from([(name.into(), body.into())]);
+        let draft = changes
+            .clone()
+            .apply_with_skills(base.clone(), &catalog)
+            .unwrap();
+        assert_eq!(draft.instructions, ["base", "extra", body]);
+        let oversized =
+            BTreeMap::from([(name.into(), "x".repeat(MAX_HARNESS_INSTRUCTION_BYTES + 1))]);
+        assert!(changes
+            .clone()
+            .apply_with_skills(base.clone(), &oversized)
+            .is_err());
+        let full = BTreeMap::from([(name.into(), "x".repeat(MAX_HARNESS_INSTRUCTION_BYTES))]);
+        assert!(changes
+            .apply_with_skills(base, &full)
+            .unwrap()
+            .normalize()
+            .is_err());
+        #[cfg(feature = "schema")]
+        {
+            let schema = crate::wire::schema::input_schema::<HarnessChanges>();
+            let field = &schema["properties"]["append_skill"];
+            assert_eq!(field["type"], "string");
+            assert_eq!(field["maxLength"], 64);
+            assert_eq!(field["pattern"], "^[A-Za-z0-9][A-Za-z0-9._-]*$");
+        }
+    }
+
+    #[test]
     fn fork_edit_repins_dependencies_and_selected_hooks_without_partial_edits() {
         let mut draft = definition();
         let hooks = ["filter", "audit"].map(|id| ComponentRef {

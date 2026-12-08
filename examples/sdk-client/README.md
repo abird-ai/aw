@@ -163,6 +163,41 @@ let candidate = client.harnesses().prepare(&prepare_key, draft).await?;
 
 Use the resulting revision at creation or activate it between Turns. Previously saved definitions that used the `read-only-v1` and `none-v1` component pins retain their original restrictions and receipts. [Change the same child between Turns](#change-the-same-child-between-turns)
 
+### Select a registered Skill for one child
+
+Register an instruction file on the owner machine. In this example, the application supplies the name and writes the file.
+
+```sh
+aw skill add citations ./skills/citations.md --config-file "$CONFIG"
+```
+
+Start the parent with that same `--config-file "$CONFIG"`, `--server-control`, `--server-control-writes harnesses.prepare,agents.create`, `--server-control-create-harness` and `--server-control-skill citations`. Repeat the Skill flag to offer additional registered names. On an MCP Harness connection with the `harnesses.prepare` write, derive a candidate from a revision the caller can read.
+
+```json
+{
+  "operation_key": "child-with-citations",
+  "from": "<base-revision>",
+  "changes": {"append_skill": "citations"}
+}
+```
+
+Rust submits the same edit through its typed client.
+
+```rust
+let edit = aw_client::DeriveHarnessRequest {
+    from: base.revision().clone(),
+    changes: aw_client::HarnessChanges {
+        append_skill: Some("citations".into()),
+        ..Default::default()
+    },
+};
+let candidate = client.harnesses().prepare(&key, edit).await?;
+```
+
+Use the returned revision as the child's `harness_revision`. The owner reads the offered files at startup. Preparation copies the selected text into one instruction block, after any `append_instruction` in the same edit. The resulting definition can hold up to 16 instruction blocks and 64 KiB of instruction text in total. A child on the base keeps its original instructions. Tool selection and filesystem permissions are independent.
+
+Save the selected name with the key and parent origin if the application needs to record its source choice. The revision digest covers the complete definition, including the Skill text. Once published, the revision retains its text across file changes and owner restarts. An exact retry or `operations.get` recovers the same receipt even after the name is withdrawn. To pick up an edited file, restart the owner with that name offered and prepare from the original base with a fresh key. A fresh request for an unoffered name fails before publication.
+
 ### Observe a private child Agent
 
 Start the parent with `--server-control --server-control-child-agents`. Recover the published child ref with its saved creation key, then read the child on Rust or MCP Inspect. A taskless child can be inspected immediately. The same read works after reopening the parent Session with `--server-control-writes none`.

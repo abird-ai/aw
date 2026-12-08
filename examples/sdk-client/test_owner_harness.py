@@ -1,4 +1,4 @@
-"""Choose a private child's tools, then change the selection on the same worker."""
+"""Select a private child's skill and tools, then change its harness on the same worker."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -13,7 +13,10 @@ from test_owner_delegation import REVIEW, child_definition
 from test_owner_resume_run import settled_input, tool
 
 
-REVIEW_CHANGE = "Keep the review to one sentence."
+SKILL_NAME = "concise-feedback"
+SKILL_TEXT = "Keep the review to one sentence."
+UPDATED_SKILL_TEXT = "Conclude with a paragraph of suggested changes."
+PRIVATE_SKILL_TEXT = "This skill belongs only to the local owner."
 HARNESS_READS = {"aw_harnesses_get", "aw_harnesses_diff"}
 HARNESS_LIST = {"aw_harnesses_list"}
 RECEIPT_TOOLS = {"aw_system_describe", "aw_operations_get"}
@@ -32,7 +35,9 @@ class ReviewerProvider(Provider):
         messages = request["messages"]
         last = messages[-1]
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
-        assert REVIEW.instruction in system and (REVIEW_CHANGE in system) == (number <= 3), system
+        assert REVIEW.instruction in system, system
+        assert system.count(SKILL_TEXT) == (1 if number <= 3 or number == 6 else 0), system
+        assert UPDATED_SKILL_TEXT not in system and PRIVATE_SKILL_TEXT not in system, system
         if number <= 3:
             assert self.offered == {"read"}, self.offered
         if number == 1:
@@ -69,7 +74,12 @@ def exercise(root, aw, observer, provider):
     workspace.mkdir()
     note = workspace / NOTE
     note.write_text(NOTE_TEXT)
-    args = ["--state-dir", root / "state", "--workspace-directory", workspace,
+    config = root / "aw.toml"
+    skill_source = root / "concise.md"
+    private_source = root / "private.md"
+    skill_source.write_text(SKILL_TEXT)
+    private_source.write_text(PRIVATE_SKILL_TEXT)
+    args = ["--config-file", config, "--state-dir", root / "state", "--workspace-directory", workspace,
             "--provider-profile", "llama", "--model-id", "fixture",
             "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
     file_grants = ["--tools-root", workspace, "--tools-mode", "workspace", "--tools-allow", "ls,read,write"]
@@ -79,6 +89,9 @@ def exercise(root, aw, observer, provider):
         process = subprocess.run(argv, cwd=root, env=env, input=b"", capture_output=True, timeout=10)
         assert (process.returncode != 0) == denied, (argv, process.stdout, process.stderr)
         return process.stderr if denied else process.stdout
+
+    run([aw, "skill", "add", SKILL_NAME, skill_source, "--config-file", config])
+    run([aw, "skill", "add", "private-skill", private_source, "--config-file", config])
 
     @contextmanager
     def foreground(writes, *options):
@@ -109,6 +122,15 @@ def exercise(root, aw, observer, provider):
         assert refused.get("error") or refused["result"]["isError"], refused
         assert tool(call, "aw_operations_get", operation_key=probe)["operation"] is None
 
+    def skill_request(name):
+        return {"from": base["revision"], "changes": {"append_skill": name, "tools": ["read"]}}
+
+    def check_skill_withheld(call, op_key, name):
+        denied = call("tools/call", {"name": "aw_harnesses_prepare", "arguments": {
+            "operation_key": op_key, **skill_request(name)}})
+        assert denied.get("error") or denied["result"]["isError"], denied
+        assert tool(call, "aw_operations_get", operation_key=op_key)["operation"] is None
+
     def inspect_candidates(read, summaries):
         views = []
         for prepare_key, receipt in (("prepare", base), ("alternative", candidate)):
@@ -122,7 +144,8 @@ def exercise(root, aw, observer, provider):
         assert before["definition"]["toolset"] == after["definition"]["toolset"]
         assert before["definition"]["tools"] == []
         assert after["definition"]["tools"] == ["read"]
-        assert after["definition"]["instructions"] == [REVIEW.instruction, REVIEW_CHANGE]
+        assert after["definition"]["instructions"] == [REVIEW.instruction, SKILL_TEXT]
+        assert str(skill_source) not in json.dumps(after["definition"])
         diff = tool(read, "aw_harnesses_diff", before=before["revision"], after=after["revision"])
         assert diff == json.loads(run([*rust, "--diff-candidates", before["revision"], after["revision"]]))
         assert diff == {"before": before["revision"], "after": after["revision"],
@@ -131,7 +154,7 @@ def exercise(root, aw, observer, provider):
 
     with foreground("harnesses.prepare,harnesses.activate,agents.create,agents.send", "--server-control-create-task",
                     "--server-control-child-agents", "--server-control-create-harness", "--server-control-child-send", "--server-control-harness-reads",
-                    "--server-control-harness-list") as origin:
+                    "--server-control-harness-list", "--server-control-skill", SKILL_NAME) as origin:
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         same_session = ["--session-id", session]
         rust = [observer, path, origin]
@@ -146,15 +169,19 @@ def exercise(root, aw, observer, provider):
             assert catalog == RECEIPT_TOOLS | HARNESS_READS | HARNESS_LIST | {"aw_harnesses_prepare"}, catalog
             empty = child_definition(REVIEW, tools=[])
             empty["limits"].update(max_model_rounds=3, max_tool_calls=2)
-            with mcp_connection(harness, root, env) as (_, send, _):
-                base = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
-                                           "harnesses.prepare", "prepare", {"definition": empty},
-                                           ready=lambda r: r.get("revision"))
+
+            def prepare_losing_reply(operation_key, params):
+                with mcp_connection(harness, root, env) as (_, send, _):
+                    return submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
+                                               "harnesses.prepare", operation_key, params,
+                                               ready=lambda r: r.get("revision"))
+
+            base = prepare_losing_reply("prepare", {"definition": empty})
             assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == base
-            candidate = tool(author, "aw_harnesses_prepare", operation_key="alternative",
-                             **{"from": base["revision"], "changes": {
-                                 "append_instruction": REVIEW_CHANGE,
-                                 "tools": ["read"]}})
+            check_skill_withheld(author, "unexported-skill", "private-skill")
+            candidate = prepare_losing_reply("alternative", skill_request(SKILL_NAME))
+            replay_skill = [*rust, "--prepare-skill", "alternative", base["revision"], SKILL_NAME, "read"]
+            assert json.loads(run(replay_skill)) == candidate
             assert base["scope_agent_ref"] == candidate["scope_agent_ref"] == origin
             assert base["revision"] != candidate["revision"] and base["digest"] != candidate["digest"]
         with mcp_connection(read_harness, root, env) as (read, _, _):
@@ -283,6 +310,8 @@ def exercise(root, aw, observer, provider):
             assert follow_up["request_id"] == replay["request_id"] and follow_up["turn_id"] == "2"
             assert provider.calls == 4
 
+    # The same registered name now has different bytes and later owners do not export it.
+    skill_source.write_text(UPDATED_SKILL_TEXT)
     exact_reads = (("harnesses.get", {"revision": revision}),
                    ("harnesses.diff", {"before": base["revision"], "after": revision}))
 
@@ -385,10 +414,13 @@ def exercise(root, aw, observer, provider):
 
         check_next_turn("after-wake", COLD_TASK, "3", COLD_ANSWER, changed["binding"])
         with mcp_connection(harness, root, env) as (author, _, _):
+            assert json.loads(run(replay_skill)) == candidate
+            assert tool(author, "aw_operations_get", operation_key="alternative")["operation"]["value"] == candidate
+            check_skill_withheld(author, "withdrawn-skill", SKILL_NAME)
             def with_rounds(rounds):
                 limits = {**empty["limits"], "max_model_rounds": rounds}
                 return tool(author, "aw_harnesses_prepare", operation_key=f"rounds-{rounds}",
-                            **{"from": base["revision"], "changes": {"tools": None, "limits": limits}})
+                            **{"from": candidate["revision"], "changes": {"tools": None, "limits": limits}})
             too_large = with_rounds(32)
             two_rounds = with_rounds(2)
         run([*activate, "change-rounds", "2", too_large["revision"]], denied=True)
@@ -421,5 +453,6 @@ if __name__ == "__main__":
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("One child selected only read from ls/read/write, refused an undeclared write, ran with no tools after activation, "
-          "kept that selection after restart, and restored its host tools. Six fixture calls, zero from activation, replay or observation.")
+    print("One child selected a registered skill and read, refused an undeclared write, and ran two Turns without "
+          "the skill or any tools. After restart it recovered the original skill text and host tools. "
+          "Four Turns, six fixture calls, zero from preparation, activation, replay or observation.")

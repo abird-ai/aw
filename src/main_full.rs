@@ -726,6 +726,15 @@ pub(crate) struct OwnerCliArgs {
         requires = "server_control"
     )]
     server_control_writes: Option<aw_client::local::LocalWriteSelection>,
+    /// Expose one registered skill's instruction text to harnesses.prepare on this socket. Repeatable.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(
+        long = "server-control-skill",
+        value_name = "NAME",
+        value_parser = skills::SkillSpec::registered,
+        requires = "server_control"
+    )]
+    server_control_skills: Vec<skills::SkillSpec>,
     /// List the caller's private harness revisions for this socket's bound Agent.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
@@ -827,6 +836,8 @@ impl Default for OwnerCliArgs {
             server_control: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_skills: Vec::new(),
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_harness_list: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1273,6 +1284,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_writes: aw_client::local::LocalWriteSelection,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_skills: Vec<skills::SkillSpec>,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_harness_list: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_harness_reads: bool,
@@ -1458,6 +1471,8 @@ impl RunArgs {
             server_control: owner.server_control,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: owner.server_control_writes.unwrap_or_default(),
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_skills: owner.server_control_skills,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_harness_list: owner.server_control_harness_list,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -2293,6 +2308,12 @@ fn run_agent_with_shell_containment(
         ));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
+    if !args.server_control_skills.is_empty() && !args.server_control_writes.harness_prepare {
+        return Err(Error::Config(
+            "--server-control-skill requires harnesses.prepare in --server-control-writes".into(),
+        ));
+    }
+    #[cfg(all(feature = "web", target_os = "linux"))]
     if args.server_control_child_send && !args.server_control_writes.control.agent_send {
         return Err(Error::Config(
             "--server-control-child-send requires agents.send in --server-control-writes".into(),
@@ -2751,6 +2772,12 @@ fn run_agent_with_shell_containment(
         .cloned()
         .collect::<Vec<_>>();
     let loaded_skills = skills::load(&file_skills, &file_config.skills)?;
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    let control_skills = skills::control_catalog(
+        &args.server_control_skills,
+        &file_config.skills,
+        &loaded_skills,
+    )?;
 
     let should_onboard = profile.model.is_none()
         && !args.rpc_stdio
@@ -3372,9 +3399,12 @@ fn run_agent_with_shell_containment(
                     http,
                     browser_origin: args.browser_origin.clone(),
                     control: if args.server_control {
-                        Some(host.control_port.take().ok_or(Error::Denied(
+                        let control = host.control_port.take().ok_or(Error::Denied(
                             "--server-control requires the original durable SQLite Agent",
-                        ))?)
+                        ))?;
+                        Some(Arc::new(
+                            Arc::unwrap_or_clone(control).with_harness_skills(control_skills),
+                        ))
                     } else {
                         None
                     },

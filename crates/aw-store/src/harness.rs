@@ -11,6 +11,7 @@ use aw_control::{
     MAX_HARNESS_DEFINITION_BYTES,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 const MAX_CANDIDATES_PER_ORIGIN: u64 = 4096;
@@ -353,6 +354,24 @@ impl SessionStore {
         operation_key: &str,
         spec: impl Into<HarnessSpec>,
     ) -> Result<HarnessPrepareReceipt> {
+        self.host_harness_prepare_with_skills(
+            caller,
+            origin_ref,
+            operation_key,
+            spec,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// A fresh derived candidate may capture one named instruction from the owner's catalog.
+    pub fn host_harness_prepare_with_skills(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        operation_key: &str,
+        spec: impl Into<HarnessSpec>,
+        skills: &BTreeMap<String, String>,
+    ) -> Result<HarnessPrepareReceipt> {
         let (input, fingerprint) = match spec.into() {
             HarnessSpec::Definition(request) => {
                 let (bytes, digest) = encode_definition(request.definition)?;
@@ -394,7 +413,7 @@ impl SessionStore {
                 let base = candidate_in(&transaction, caller, &scope, request.from.as_str())?;
                 let definition = request
                     .changes
-                    .apply(read_definition(self, &base)?)
+                    .apply_with_skills(read_definition(self, &base)?, skills)
                     .map_err(|_| Error::Protocol("changes do not apply to this harness"))?;
                 encode_definition(definition)?
             }
@@ -601,10 +620,7 @@ mod tests {
         ComponentBinding, ComponentRef, ComponentRole, HarnessField, HarnessLimits, HarnessSetting,
     };
     use aw_store_api::{SessionBackend, SessionBinding};
-    use std::{
-        collections::BTreeMap,
-        path::{Path, PathBuf},
-    };
+    use std::path::{Path, PathBuf};
 
     struct PrivateTemp(PathBuf);
     impl PrivateTemp {
@@ -687,6 +703,80 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn derived_skill_captures_the_owner_body_once_per_operation() {
+        let temp = PrivateTemp::new();
+        let caller = PrincipalId::new("internal:fixture:skill-owner").unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let origin = create_agent(&store, &caller, &temp.0);
+        let mut base = definition();
+        base.instructions = vec!["base".into()];
+        let base = store
+            .host_harness_prepare(&caller, &origin, "base", base)
+            .unwrap();
+        let request = |name: &str| aw_control::DeriveHarnessRequest {
+            from: base.revision.clone(),
+            changes: aw_control::HarnessChanges {
+                append_skill: Some(name.to_owned()),
+                ..Default::default()
+            },
+        };
+        let name = "custom-1";
+        let key = "derive";
+        assert!(store
+            .host_harness_prepare(&caller, &origin, key, request(name))
+            .is_err());
+        assert_eq!(
+            store.host_operation_get(&caller, &origin, key).unwrap(),
+            None
+        );
+
+        let body = "  Keep the source text intact.\n";
+        let mut catalog = BTreeMap::from([(name.to_owned(), body.to_owned())]);
+        let first = store
+            .host_harness_prepare_with_skills(&caller, &origin, key, request(name), &catalog)
+            .unwrap();
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(
+            store.host_operation_get(&caller, &origin, key).unwrap(),
+            Some(crate::HostOperationReceipt::HarnessPrepare(first.clone()))
+        );
+        assert_eq!(
+            store
+                .host_harness_prepare(&caller, &origin, key, request(name))
+                .unwrap(),
+            first
+        );
+        let candidate = store
+            .host_harness_get(&caller, &origin, first.revision.as_str())
+            .unwrap();
+        assert_eq!(candidate.definition.instructions, ["base", body]);
+        assert_eq!(candidate.digest, first.digest);
+
+        catalog.insert(name.to_owned(), "New content".into());
+        assert_eq!(
+            store
+                .host_harness_prepare_with_skills(&caller, &origin, key, request(name), &catalog)
+                .unwrap(),
+            first
+        );
+        assert!(matches!(
+            store.host_harness_prepare_with_skills(
+                &caller,
+                &origin,
+                key,
+                request("another-name"),
+                &catalog
+            ),
+            Err(Error::Conflict(_))
+        ));
+        let fresh = store
+            .host_harness_prepare_with_skills(&caller, &origin, "fresh", request(name), &catalog)
+            .unwrap();
+        assert_ne!(fresh.digest, first.digest);
     }
 
     #[test]

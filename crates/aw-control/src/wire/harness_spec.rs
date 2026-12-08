@@ -3,6 +3,7 @@ use super::{
     PrepareHarnessRequest, ValidationError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// One candidate publication, either from a complete composition or from an exact private revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,21 @@ pub struct HarnessChanges {
         schemars(schema_with = "super::schema::harness_tools_edit_schema")
     )]
     pub tools: Option<Option<Vec<String>>>,
+    /// Append the exact instruction body registered under this owner-offered Skill name.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "harness::deserialize_present"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            with = "String",
+            length(min = 1, max = 64),
+            regex(pattern = "^[A-Za-z0-9][A-Za-z0-9._-]*$")
+        )
+    )]
+    pub append_skill: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +115,13 @@ impl HarnessChanges {
         if let Some(instruction) = &self.append_instruction {
             harness::text(instruction, harness::MAX_HARNESS_INSTRUCTION_BYTES)?;
         }
+        if let Some(name) = &self.append_skill {
+            if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !aw_agent_kernel::capability::valid_name(name)
+            {
+                return Err(ValidationError("invalid harness Skill name"));
+            }
+        }
         if let Some(limits) = self.limits {
             limits.validate()?;
         }
@@ -122,13 +145,29 @@ impl HarnessChanges {
     }
 
     /// Edit an owned base. The sole publication path normalizes the whole result.
-    pub fn apply(self, mut base: HarnessDefinition) -> Result<HarnessDefinition, ValidationError> {
+    pub fn apply(self, base: HarnessDefinition) -> Result<HarnessDefinition, ValidationError> {
+        self.apply_with_skills(base, &BTreeMap::new())
+    }
+
+    /// Resolve a selected Skill from the owner's snapshot while constructing the candidate.
+    pub fn apply_with_skills(
+        self,
+        mut base: HarnessDefinition,
+        skills: &BTreeMap<String, String>,
+    ) -> Result<HarnessDefinition, ValidationError> {
         self.validate()?;
         if let Some(name) = self.name {
             base.name = name;
         }
         if let Some(instruction) = self.append_instruction {
             base.instructions.push(instruction);
+        }
+        if let Some(name) = self.append_skill {
+            let body = skills
+                .get(&name)
+                .ok_or(ValidationError("selected harness Skill is unavailable"))?;
+            harness::text(body, harness::MAX_HARNESS_INSTRUCTION_BYTES)?;
+            base.instructions.push(body.clone());
         }
         if let Some(limits) = self.limits {
             base.limits = limits;

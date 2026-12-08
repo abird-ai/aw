@@ -8,7 +8,7 @@ use aw_control::{
     ComponentRole, HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision,
 };
 use aw_store::SessionStore;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Exact native preparation retained across the original driver's command queue.
 ///
@@ -641,12 +641,24 @@ impl Harnesses<'_> {
         operation_key: &str,
         definition: impl Into<aw_control::HarnessSpec>,
     ) -> Result<HarnessPrepareReceipt> {
+        self.prepare_with_skills(context, operation_key, definition, &BTreeMap::new())
+    }
+
+    /// Resolve a requested Skill from the host's exported instructions on first publication.
+    pub fn prepare_with_skills<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        definition: impl Into<aw_control::HarnessSpec>,
+        skills: &BTreeMap<String, String>,
+    ) -> Result<HarnessPrepareReceipt> {
         let context = context.into().enter()?.origin;
-        self.store.host_harness_prepare(
+        self.store.host_harness_prepare_with_skills(
             context.caller,
             context.current_agent_ref,
             operation_key,
             definition,
+            skills,
         )
     }
 

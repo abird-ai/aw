@@ -10,10 +10,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             JobSnapshot, JobSnapshotValue, ListHarnessesRequest, ListTurnsRequest, OperationKey,
             OperationView, TurnRef,
         },
-        AgentSpec, Client, RunWait,
+        AgentSpec, Client, DeriveHarnessRequest, HarnessChanges, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] [--max-pages N] | --child-history CREATE_KEY LIMIT [CURSOR] [--max-pages N] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] [--max-pages N] | --child-history CREATE_KEY LIMIT [CURSOR] [--max-pages N] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --prepare-skill KEY BASE_REV NAME [TOOL ...] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -118,6 +118,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 serde_json::to_string(&candidate.map(|prepared| prepared.receipt))?
             }
+        }
+        (None, [action, key, base, skill, tools @ ..]) if action == "--prepare-skill" => {
+            let request = DeriveHarnessRequest {
+                from: HarnessRevisionRef::new(base)?,
+                changes: HarnessChanges {
+                    append_skill: Some(skill.clone()),
+                    tools: (!tools.is_empty()).then(|| Some(tools.to_vec())),
+                    ..Default::default()
+                },
+            };
+            let candidate = client
+                .harnesses()
+                .prepare(&OperationKey::new(key)?, request)
+                .await?;
+            serde_json::to_string(&candidate.receipt)?
         }
         (None, [action, limit, after @ ..])
             if action == "--list-candidates" && after.len() <= 1 =>

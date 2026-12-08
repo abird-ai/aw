@@ -5,6 +5,7 @@
 
 use aw::{config::SkillConfig, Error, Result};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Path, PathBuf},
@@ -21,6 +22,14 @@ pub struct SkillSpec {
 }
 
 impl SkillSpec {
+    pub fn registered(name: &str) -> std::result::Result<Self, String> {
+        aw::config::validate_skill_name(name).map_err(|err| err.to_string())?;
+        Ok(Self {
+            name: name.to_owned(),
+            source: None,
+        })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -43,28 +52,22 @@ impl FromStr for SkillSpec {
             Some((name, source)) => (name, Some(source)),
             None => (value, None),
         };
-        aw::config::validate_skill_name(name).map_err(|_| {
-            "skill name must be a portable 1..64 byte label starting with a letter or digit"
-                .to_owned()
-        })?;
-        let source = match source {
+        let mut spec = Self::registered(name)?;
+        spec.source = match source {
             Some(source) if source.is_empty() || source.chars().any(char::is_control) => {
                 return Err("skill path must be a non-empty path without control characters".into())
             }
             Some(source) => Some(PathBuf::from(source)),
             None => None,
         };
-        Ok(Self {
-            name: name.to_owned(),
-            source,
-        })
+        Ok(spec)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedSkill {
     name: String,
-    source: String,
+    source: PathBuf,
     text: String,
     bytes: usize,
 }
@@ -74,8 +77,8 @@ impl LoadedSkill {
         &self.name
     }
 
-    pub fn source(&self) -> &str {
-        &self.source
+    pub fn source(&self) -> Cow<'_, str> {
+        self.source.to_string_lossy()
     }
 
     pub fn bytes(&self) -> usize {
@@ -106,6 +109,28 @@ pub fn load(
     specs: &[SkillSpec],
     registry: &BTreeMap<String, SkillConfig>,
 ) -> Result<Vec<LoadedSkill>> {
+    load_reusing(specs, registry, &[])
+}
+
+/// Snapshot only the operator's selected instruction text for attached harness preparation.
+#[cfg(all(feature = "web", target_os = "linux"))]
+pub fn control_catalog(
+    specs: &[SkillSpec],
+    registry: &BTreeMap<String, SkillConfig>,
+    parent_skills: &[LoadedSkill],
+) -> Result<BTreeMap<String, String>> {
+    Ok(load_reusing(specs, registry, parent_skills)?
+        .into_iter()
+        .map(|skill| (skill.name, skill.text))
+        .collect())
+}
+
+// Independently selected resources use the same startup snapshot when their paths overlap.
+fn load_reusing(
+    specs: &[SkillSpec],
+    registry: &BTreeMap<String, SkillConfig>,
+    loaded_sources: &[LoadedSkill],
+) -> Result<Vec<LoadedSkill>> {
     if specs.len() > MAX_SELECTED_SKILLS {
         return Err(Error::Limit("at most 16 skills may be selected"));
     }
@@ -129,12 +154,14 @@ pub fn load(
         if !sources.insert(source.clone()) {
             return Err(Error::Config("duplicate skill source path".into()));
         }
-        let bytes = read_skill(&source)?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| Error::Config("skill file must be UTF-8".into()))?;
+        let text = match loaded_sources.iter().find(|skill| skill.source == source) {
+            Some(skill) => skill.text.clone(),
+            None => String::from_utf8(read_skill(&source)?)
+                .map_err(|_| Error::Config("skill file must be UTF-8".into()))?,
+        };
         loaded.push(LoadedSkill {
             name: spec.name().to_owned(),
-            source: source.display().to_string(),
+            source,
             bytes: text.len(),
             text,
         });
@@ -279,6 +306,46 @@ mod tests {
         assert_eq!(loaded[0].source(), path.display().to_string());
         assert!(load(&["missing".parse().unwrap()], &registry).is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[test]
+    fn control_catalog_snapshots_only_selected_registered_text() {
+        let root = temp_dir();
+        let path = root.join("shared.md");
+        fs::write(&path, "exact instructions\n").unwrap();
+        let config = SkillConfig {
+            path: path.clone(),
+            description: None,
+        };
+        let registry = BTreeMap::from([
+            ("parent".into(), config.clone()),
+            ("exposed".into(), config),
+            (
+                "unused".into(),
+                SkillConfig {
+                    path: root.join("absent.md"),
+                    description: None,
+                },
+            ),
+        ]);
+        let parent = load(&[SkillSpec::registered("parent").unwrap()], &registry).unwrap();
+        fs::remove_file(&path).unwrap();
+        let selected = SkillSpec::registered("exposed").unwrap();
+        assert_eq!(
+            control_catalog(&[selected], &registry, &parent).unwrap(),
+            BTreeMap::from([("exposed".into(), "exact instructions\n".into())])
+        );
+        for invalid in ["/tmp/local.md", "named=./local.md", "https://example.org"] {
+            assert!(SkillSpec::registered(invalid).is_err());
+        }
+        assert!(control_catalog(
+            &[SkillSpec::registered("missing").unwrap()],
+            &registry,
+            &parent
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
