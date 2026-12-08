@@ -268,6 +268,17 @@ python3 -B examples/sdk-client/test_owner_siblings.py --aw target/debug/aw --obs
 
 The stock workflow runs a writer, reviewer and editor. The writer edits an actual workspace file, the reviewer waits for the root and the editor stays queued across shutdown. Rust and MCP recover the three original Turns after a read-only reopen.
 
+## Recover a handoff between two children
+
+The application gives two private children their instructions. After the first Input settles, the coordinator reads the complete answer from its exact Turn. It commits the source Input ID, Turn ref and admitted harness together with the second child's creation key and full `agents.send` request in its own SQLite database. The coordinator exits before sending. A new process reconnects to the same running Linux owner and submits the saved target, text and operation key.
+
+The example discards the send reply, recovers the accepted Input through `aw_operations_get` at the original parent, and reads the second Turn with the child’s creation key and the saved send key. Rust and MCP check the original children, Inputs, admitted revisions and Turns. The loopback provider handles one request per child. [Consumer source](test_owner_join.py)
+
+```sh
+scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_join.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
 ## Select a harness for an owner-funded child
 
 On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example runs twice with a loopback provider. The caller supplies review instructions in one Store and planning instructions in another. Both children use the same constructor, receive one child model attempt and have a positive tool-call limit. The owner sets `--subagent-tools off`. Even with `tools: ["read"]` in its definition, the child receives zero tool declarations.

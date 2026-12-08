@@ -349,7 +349,9 @@ For a live child, a foreground replay of the original Tool call resolves the fir
 
 ### Coordinate child work
 
-Each separately submitted Input needs one stable key. To chain two child runs, observe the first Input's settled Turn, read its authorized answer through `jobs.get`, then submit that answer as part of the second Input. A client that needs crash recovery should persist the chosen second request and its key before sending. Reopening a read-only browser Agent view finds the child’s committed history in the original Store.
+Each separately submitted Input needs one stable key. To chain two child runs, observe the first Input's settled Turn, read its authorized answer through `jobs.get`, then submit that answer as part of the second Input. Before sending, commit the source child’s exact Input and Turn identity together with the application’s decision, the original parent origin and the full keyed `agents.send` request for the second child. If the reply is lost, look up the send key with `operations.get` at that parent. Use the second child’s creation key and the saved send key to read its exact Turn. [Runnable two-child handoff](../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
+
+Reopening a read-only browser Agent view finds the child’s committed history in the original Store.
 
 A host can submit work to several Control-created children at once. Within one Store, the native bound workers serialize ordinary Turns that share the same tool root. Execution order across sibling queues is unspecified. While one child holds that root, a sibling’s original Input stays `pending` with no Turn assigned. Keep the send key and the creation key (only the creation key for an initial task). Read `operations.get` while the Input waits. Once the journal admits the Input, a child Turn attachment can use `jobs.get` during execution. For a follow-up, use `Client::into_control_for_child(&parent, &creation_key, Some(&send_key))`. The same keys and Turn ref continue to work after settlement.
 
