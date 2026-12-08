@@ -3399,12 +3399,7 @@ impl SessionStore {
         crate::auxiliary::recover_in(&tx, self.trusted_local_direct())?;
         self.recover_subagent_execution_bindings_after_owner_restart(&tx)?;
         self.recover_subagents_after_owner_restart(&tx)?;
-        #[cfg(feature = "pipelines")]
-        self.recover_teams_after_owner_restart(&tx)?;
-        #[cfg(all(feature = "pipelines", feature = "routing"))]
-        self.recover_planners_after_owner_restart(&tx)?;
-        #[cfg(all(feature = "pipelines", feature = "routing"))]
-        self.recover_reviews_after_owner_restart(&tx)?;
+        crate::workflow_history::recover_in(&tx, self.trusted_local_direct())?;
         let runs = {
             let direct = self.trusted_local_direct();
             if direct {

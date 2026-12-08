@@ -69,8 +69,6 @@ pub enum DecisionKind {
     Title,
     Summary,
     Routing,
-    Planner,
-    Guardian,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionPhase {

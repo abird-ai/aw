@@ -142,8 +142,7 @@ impl Service {
 
     /// Step-stage decision admission on the SAME authenticated parent Actor,
     /// actual owned Session branch and current provider/account/grant identity.
-    /// The existing routing/planner/guardian journal is still the sole paid
-    /// attempt/budget authority; this check never starts a provider.
+    /// The paid attempt and budget are recorded by the decision journal.
     pub fn authorize_decision_step(
         &self,
         context: &ToolContext,
@@ -159,13 +158,7 @@ impl Service {
         {
             return Err(Error::Denied("decision Step owner or payer invalid"));
         }
-        if !matches!(
-            kind,
-            DecisionKind::Routing
-                | DecisionKind::Planner
-                | DecisionKind::Guardian
-                | DecisionKind::Summary
-        ) {
+        if !matches!(kind, DecisionKind::Routing | DecisionKind::Summary) {
             return Err(Error::Denied("unknown host decision Step kind"));
         }
         let scope = context.scope.as_ref().ok_or(Error::Denied(

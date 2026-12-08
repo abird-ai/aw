@@ -6914,38 +6914,6 @@ mod tests {
             .is_err());
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     }
-    #[cfg(all(feature = "pipelines", feature = "routing"))]
-    #[test]
-    fn aw_p6_8c_guardian_approval_ui_rejects_forged_or_terminal_original_actor() {
-        let f = setup(None);
-        assert!(crate::approval_ui::pending(&f.store, &f.owner)
-            .unwrap()
-            .is_empty());
-        assert!(crate::approval_ui::inspect(&f.store, &f.owner, "forged_review_id").is_err());
-        assert!(crate::approval_ui::decide(
-            &f.store,
-            &f.owner,
-            "forged_review_id",
-            &"a".repeat(64),
-            true
-        )
-        .is_err());
-        f._runtime
-            .lock()
-            .unwrap()
-            .record_state(
-                &f.owner.owner,
-                f.owner.actor,
-                Some(f.owner.epoch),
-                ActorState::Settled,
-            )
-            .unwrap();
-        assert!(
-            crate::approval_ui::pending(&f.store, &f.owner).is_err(),
-            "a terminal original Actor may not impersonate a future human reviewer"
-        );
-    }
-
     struct ModelObserverFixtureProvider {
         calls: Arc<AtomicUsize>,
         seen: Arc<Mutex<Vec<String>>>,

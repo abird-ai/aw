@@ -44,6 +44,8 @@ The owner only submits from durable session/branch context, with nonzero bounded
 
 `continuation` is absent or a random lower-hex lookup handle from that device for this same turn and public assistant-block digest. Raw model private state remains local. A generic host calling legacy `Provider::stream` on a Bridge is denied; it must supply the explicit invocation context and registry lease.
 
+Historical `planner` and `guardian` invocation purposes are readable in journals. The device rejects them before dispatch. The retired Store policy model used an auxiliary invocation at ordinal 1, with a policy admission ID of `pa_` followed by 64 lowercase hexadecimal digits. That identity is reserved for historical policy facts. The device continues to admit ordinary side and title requests under their existing grant.
+
 ## Response events
 
 ```text

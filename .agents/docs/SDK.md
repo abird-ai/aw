@@ -357,8 +357,7 @@ An ordinary child needs the shared root to be free before its Turn can begin. If
 
 - [Recent pinned context](../../examples/sdk-context/examples/recent_pinned.rs): give `RecentPinnedContext` the exact ordered evidence refs and a byte budget. It keeps the most recent whole pending attachments that fit, in their original capture order. Other occurrences are **discarded** on successful admission, not saved for the next prompt. The pin selects already-authorized evidence; it does not authorize a read. Run `cargo run --locked -p aw-context-example --example recent_pinned`.
 - [Plan/work/review](../../crates/aw-host/examples/plan_work_review.rs): run `cargo run --locked -p aw-host --features pipeline-strategy --example plan_work_review -- 3 'Fix scrolling'`. The caller explicitly approves the plan and reviews the formatted bullet before emission. Each credit advances the original admitted pipeline; it does not approve a gate. This local example uses in-memory SQLite and deterministic work, not a paid Agent or delegated child.
-- To resume a specialist’s review, bind the child’s Session journal to its delegation root with `child_handle.with_delegation_budget(root.id)`. Keep the planner or team operation ID and join digest. A native host passes them to `SessionStore::review_admit_joined` with the original live parent Turn and provider identity, the selected guardian, and the review policy. The Store reconstructs the exact imported bytes, including a bounded prefix if the original join used one. Check the returned operation’s state before executing an admitted review. Use `review_status` for inspection and `review_release` for the parent’s authorized result. [Runnable native host](../../examples/sdk-host/README.md#resume-a-guardian-review-from-a-specialists-joined-result)
-- When a guardian returns `needs_human`, save the review ID and original parent Session and branch. After shutdown the requesting OS user can decide with `aw review approve` or `aw review deny`, then recover the decision with `aw review show`. A fresh native host calls `review_release` with the original parent coordinates and its configured invocation identity to obtain the approved evidence and its stable receipt. [Cold approval and denial example](../../examples/sdk-host/README.md#decide-a-specialist-review-after-the-owner-exits)
+- [Reviewer and planner](../../examples/sdk-client/README.md#select-a-harness-for-an-owner-funded-child). The application supplies each child's name, instructions and task through the ordinary harness and Agent constructors. It decides how to use the answer. The host enforces tool, disclosure and spending authority.
 
 ## Pin the Provider behind a native Route
 
@@ -639,26 +638,7 @@ was withdrawn, the executor withholds the text and retains reported usage. Check
 successful `finish`, the caller gets `Error::Cancelled` but the receipt is complete:
 inspect it rather than retrying. Title publication is separate.
 
-**Policy admission (native Rust).** `run_admission_guardian` is hook-free. To
-select Hooks independently, pass `(GuardianSelection { candidate, stages, state: None },
-&prepared)` to `run_admission_guardian_with_hooks`. `Steps` sees the input digest
-and bounded reply; `PromptAndSteps` additionally sees one host-supplied public
-User message and may prefix it with System text. Do not pass Agent history.
-The original policy claim reserves the exact candidate, stages and Manage
-generation. A retry cannot widen disclosure, replace the provider, or pay again.
-Neither mode installs the candidate on the parent or grants a Tool or State port.
-
-For one checked Prompt Hook with a direct shared-service State dependency, the
-State owner can explicitly release up to 4096 bytes of public UTF-8 for that
-Hook and provider. Before a fresh claim, use `GuardianStateRelease::publish`
-with its current snapshot, original `AuxiliaryInput`, request, and exact native
-Hook and provider recipients. Pass `state: Some(&proof)` with `PromptAndSteps`.
-Only that Prompt callback gets
-`HookContext::released_state_text`; it chooses whether to use the text. A new
-publication (including `None`) invalidates the proof. Inspect an existing claim
-rather than issuing a new release on replay. This process-local release does not
-restore State, expose the parent’s State, or authorize mutation. State-backed
-`Narrow` decisions are refused: there is no preauthorized public reference to record.
+Policy admission uses the caller's authenticated grant and the host's deterministic rules. Historical model-backed policy facts retain their original state for inspection. An application that wants model advice can request an ordinary Agent Turn and present the answer to its own decision maker. An Agent answer grants no permission to act.
 
 ## Phase 11 — same API shape, tighter boundaries
 

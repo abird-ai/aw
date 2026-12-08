@@ -244,11 +244,6 @@ fn bounded_execution_error(value: Option<&str>) -> Result<Option<String>> {
     Ok(Some(value.to_owned()))
 }
 
-#[cfg(feature = "pipelines")]
-pub(crate) fn row_for_team(c: &rusqlite::Connection, id: &str) -> Result<SubagentInfo> {
-    row(c, id)
-}
-
 fn validate_sha256(value: &str) -> Result<()> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::Config(

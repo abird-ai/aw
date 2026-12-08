@@ -134,9 +134,7 @@ impl UiExtension for PerformanceExtension {
     }
 }
 
-/// Opt-in, strictly data-only v2 event projection. This is NOT a new Tool,
-/// guardian policy, provider listener or display chrome; it only enriches
-/// the already existing Activity tab when user config explicitly enables it.
+/// Projects v2 events into the Activity tab when enabled by the user.
 struct FactualNoticeExtension;
 impl UiExtension for FactualNoticeExtension {
     fn manifest(&self) -> Manifest {

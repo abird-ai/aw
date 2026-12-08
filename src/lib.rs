@@ -32,8 +32,6 @@ pub mod actor_owner;
 pub mod agent_jobs;
 #[cfg(feature = "durable")]
 pub mod agent_lifecycle;
-#[cfg(all(feature = "durable", feature = "pipelines", feature = "routing"))]
-pub mod approval_ui;
 pub mod context;
 #[cfg(feature = "durable")]
 pub mod context_flow;

@@ -9,7 +9,7 @@ import tempfile
 import threading
 
 from test_owner_copy import Provider, mcp_connection, native_connection, owner_env, stop_owner, submit_losing_reply, wait_for_socket
-from test_owner_delegation import ANSWER, INSTRUCTION, TASK, reviewer
+from test_owner_delegation import REVIEW, child_definition
 from test_owner_resume_run import settled_input, tool
 
 
@@ -25,15 +25,15 @@ class ReviewerProvider(Provider):
     def respond(self, request, number):
         assert number in (1, 2), "an Input ran more than once"
         messages = request["messages"]
-        prompt = TASK if number == 1 else FOLLOW_UP
+        prompt = REVIEW.task if number == 1 else FOLLOW_UP
         assert messages[-1]["role"] == "user" and prompt in messages[-1]["content"], messages
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
-        assert INSTRUCTION in system and (REVIEW_CHANGE in system) == (number == 1), system
+        assert REVIEW.instruction in system and (REVIEW_CHANGE in system) == (number == 1), system
         if number == 2:
-            assert any(m["role"] == "assistant" and ANSWER in m["content"] for m in messages), messages
+            assert any(m["role"] == "assistant" and REVIEW.answer in m["content"] for m in messages), messages
             self.server.entered.set()
             assert self.server.release.wait(30), "follow-up did not finish"
-        self.completion(answer=ANSWER if number == 1 else FOLLOW_UP_ANSWER)
+        self.completion(answer=REVIEW.answer if number == 1 else FOLLOW_UP_ANSWER)
 
 
 def exercise(root, aw, observer, provider):
@@ -87,8 +87,8 @@ def exercise(root, aw, observer, provider):
             assert all(revision[field] == receipt[field] for field in ("revision", "scope_agent_ref", "digest"))
             views.append(revision)
         before, after = views
-        assert before["definition"]["instructions"] == [INSTRUCTION]
-        assert after["definition"] == {**before["definition"], "instructions": [INSTRUCTION, REVIEW_CHANGE]}
+        assert before["definition"]["instructions"] == [REVIEW.instruction]
+        assert after["definition"] == {**before["definition"], "instructions": [REVIEW.instruction, REVIEW_CHANGE]}
         diff = tool(read, "aw_harnesses_diff", before=before["revision"], after=after["revision"])
         assert diff == json.loads(run([*rust, "--diff-candidates", before["revision"], after["revision"]]))
         assert diff == {"before": before["revision"], "after": after["revision"],
@@ -112,7 +112,7 @@ def exercise(root, aw, observer, provider):
             assert catalog == RECEIPT_TOOLS | HARNESS_READS | HARNESS_LIST | {"aw_harnesses_prepare"}, catalog
             with mcp_connection(harness, root, env) as (_, send, _):
                 base = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
-                                           "harnesses.prepare", "prepare", {"definition": reviewer()},
+                                           "harnesses.prepare", "prepare", {"definition": child_definition(REVIEW)},
                                            ready=lambda r: r.get("revision"))
             assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == base
             candidate = tool(author, "aw_harnesses_prepare", operation_key="alternative",
@@ -132,7 +132,7 @@ def exercise(root, aw, observer, provider):
             reviewed = inspect_candidates(read, summaries)
             revision = reviewed["revision"]
             assert provider.calls == 0
-        spec = {"title": title, "task": TASK, "harness_revision": revision}
+        spec = {"title": title, "task": REVIEW.task, "harness_revision": revision}
         with mcp_connection(work, root, env) as (lookup, _, _):
             check_withheld(lookup, key, spec)
             catalog = {t["name"] for t in lookup("tools/list", {})["result"]["tools"]}
@@ -145,8 +145,8 @@ def exercise(root, aw, observer, provider):
             assert published["initial_input"]["request_id"] == settled["request_id"] and settled["turn_id"] == "1"
             original = tool(lookup, "aw_operations_get", operation_key=key)["operation"]["value"]
         assert original["initial_input"] == settled and original["agent_ref"] == published["agent_ref"]
-        assert json.loads(run([*rust, "--recover-create", key])) == json.loads(run([*create, revision, TASK])) == original
-        assert b"Conflict" in run([*create, base["revision"], TASK], denied=True)
+        assert json.loads(run([*rust, "--recover-create", key])) == json.loads(run([*create, revision, REVIEW.task])) == original
+        assert b"Conflict" in run([*create, base["revision"], REVIEW.task], denied=True)
         assert provider.calls == 1
 
         child = original["agent_ref"]
@@ -257,7 +257,7 @@ def exercise(root, aw, observer, provider):
         with mcp_connection(harness, root, env) as (limited, _, _):
             assert {t["name"] for t in limited("tools/list", {})["result"]["tools"]} == RECEIPT_TOOLS
             denied = limited("tools/call", {"name": "aw_harnesses_prepare",
-                             "arguments": {"operation_key": "no-prepare", "definition": reviewer()}})
+                             "arguments": {"operation_key": "no-prepare", "definition": child_definition(REVIEW)}})
             assert denied.get("error") or denied["result"]["isError"], denied
             assert tool(limited, "aw_operations_get", operation_key="no-prepare")["operation"] is None
         check_raw_reads_withheld({"op": "attach_control", "origin": origin}, [*exact_reads, listing])
@@ -267,7 +267,7 @@ def exercise(root, aw, observer, provider):
         run([*rust, "--send-child", key, "cold-fresh", "New work."], denied=True)
         with mcp_connection(mcp, root, env) as (read, _, _):
             assert tool(read, "aw_operations_get", operation_key="cold-fresh")["operation"] is None
-        run([*rust, "--create-agent", "withheld", title, "--harness", revision, TASK], denied=True)
+        run([*rust, "--create-agent", "withheld", title, "--harness", revision, REVIEW.task], denied=True)
         with mcp_connection([*work, "--mcp-create-harness"], root, env) as (limited, _, _):
             check_withheld(limited, "withheld", spec)
 
@@ -308,7 +308,7 @@ def exercise(root, aw, observer, provider):
             assert tool(inspect, "aw_operations_get", operation_key=key)["operation"]["value"] == original
             observed = tool(inspect, "aw_jobs_get", ref=target)["value"]
         assert run_result["submission"] == settled and run_result["turn"] == observed["job"]
-        assert observed["job"]["observation"]["result"]["answer"] == ANSWER
+        assert observed["job"]["observation"]["result"]["answer"] == REVIEW.answer
         selected = run_result["admitted_harness"]
         assert selected == observed["admitted_harness"] and selected["status"] == "bound", selected
         binding = selected["binding"]
@@ -333,10 +333,10 @@ def exercise(root, aw, observer, provider):
     # Restore this exact child, then check its original host ceiling on the live worker.
     with foreground("agents.create,harnesses.prepare,harnesses.activate", "--server-control-create-task",
                     "--server-control-create-harness", *same_session) as reopened:
-        assert reopened == origin and json.loads(run([*create, revision, TASK])) == original
+        assert reopened == origin and json.loads(run([*create, revision, REVIEW.task])) == original
         with mcp_connection(harness, root, env) as (author, _, _):
             def with_rounds(rounds):
-                definition = reviewer()
+                definition = child_definition(REVIEW)
                 definition["limits"]["max_model_rounds"] = rounds
                 return tool(author, "aw_harnesses_prepare", operation_key=f"rounds-{rounds}", definition=definition)
             too_large = with_rounds(32)

@@ -47,14 +47,20 @@ pub enum InvocationPurpose {
         strategy_revision_id: String,
         candidate_ids_sha256: String,
     },
-    #[cfg(feature = "planner")]
-    Planner {
+    /// Historical invocation metadata retained for journal compatibility.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    #[serde(rename = "planner")]
+    LegacyPlanner {
         operation_id: String,
         input_sha256: String,
         strategy_revision_id: String,
     },
-    #[cfg(feature = "reviewer")]
-    Guardian {
+    /// Historical invocation metadata retained for journal compatibility.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    #[serde(rename = "guardian")]
+    LegacyGuardian {
         operation_id: String,
         input_sha256: String,
         strategy_revision_id: String,

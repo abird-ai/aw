@@ -177,7 +177,7 @@ The stock workflow runs a writer, reviewer and editor. The writer edits an actua
 
 ## Select a harness for an owner-funded child
 
-On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example uses a loopback provider and allows one child model attempt.
+On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example runs twice with a loopback provider. The caller supplies review instructions in one Store and planning instructions in another. Both children use the same constructor and a zero tool-call limit, and each receives one child model attempt.
 
 ```sh
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn

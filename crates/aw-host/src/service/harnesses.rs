@@ -5,45 +5,10 @@ use super::{ScopedCall, Service};
 use crate::ResolvedDefinition;
 use aw_agent_core::{Error, Result};
 use aw_control::{
-    ComponentRef, ComponentRole, HarnessDefinition, HarnessDiff, HarnessPrepareReceipt,
-    HarnessRevision,
+    ComponentRole, HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision,
 };
-use aw_store::{GuardianSelection, GuardianStateProof, SessionStore};
+use aw_store::SessionStore;
 use std::sync::Arc;
-
-#[derive(Clone)]
-pub(crate) struct GuardianStateOwner {
-    pub(crate) contract: Arc<aw_agent_core::StateContract>,
-    pub(crate) publisher:
-        Arc<aw_agent_core::publication::Publisher<Option<aw_store::GuardianStateRelease>>>,
-}
-
-/// Only selected Hooks run. No dependency ports except one direct State release.
-fn guardian_dependency(def: &HarnessDefinition) -> Result<Option<(&ComponentRef, &ComponentRef)>> {
-    let hooks = def.hooks.as_deref().ok_or(Error::Unavailable(
-        "guardian requires an explicit Hook selection",
-    ))?;
-    let dependencies = |r: &ComponentRef| {
-        def.components
-            .binary_search_by(|b| b.component.cmp(r))
-            .map(|i| def.components[i].dependencies.as_slice())
-            .map_err(|_| Error::Unavailable("missing guardian dependency declaration"))
-    };
-    for hook in hooks {
-        match dependencies(hook)? {
-            [] => (),
-            [state]
-                if hooks.len() == 1
-                    && state.role == ComponentRole::State
-                    && dependencies(state)?.is_empty() =>
-            {
-                return Ok(Some((hook, state)))
-            }
-            _ => return Err(Error::Unavailable("unsupported guardian Hook dependencies")),
-        }
-    }
-    Ok(None)
-}
 
 /// Exact native preparation retained across the original driver's command queue.
 ///
@@ -54,7 +19,6 @@ fn guardian_dependency(def: &HarnessDefinition) -> Result<Option<(&ComponentRef,
 pub struct NativeHarnessPreparation {
     definition: Arc<ResolvedDefinition>,
     hooks: Option<Arc<[Arc<dyn aw_agent_core::Extension>]>>,
-    guardian_state: Option<GuardianStateOwner>,
     context_program: Option<Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<Arc<aw_agent_core::LoopStrategy>>,
     toolset: Option<Arc<aw_agent_core::ToolSelection>>,
@@ -68,12 +32,6 @@ impl<T: Send + Sync + 'static> From<crate::harness::PreparedHarness<T>>
 {
     fn from(prepared: crate::harness::PreparedHarness<T>) -> Self {
         Self {
-            // Ordinary binding is not a guardian invocation. Unsupported dependencies
-            // remain installed and are refused if later selected for that purpose.
-            guardian_state: guardian_dependency(prepared.definition())
-                .ok()
-                .flatten()
-                .and_then(|(_, state)| prepared.guardian_state_owner(state)),
             custody: prepared.custody(),
             definition: prepared.definition,
             hooks: prepared.ordered_hooks,
@@ -139,79 +97,7 @@ struct NativePreparation<'a> {
     custody: Arc<dyn Send + Sync>,
 }
 
-struct BoundGuardianHooks<'a> {
-    hooks: &'a [Arc<dyn aw_agent_core::Extension>],
-    state: Option<GuardianStateProof>,
-}
-
 impl NativeHarnessPreparation {
-    fn bound_guardian_hooks(
-        &self,
-        selection: GuardianSelection<'_>,
-    ) -> Result<BoundGuardianHooks<'_>> {
-        if self.definition.digest != selection.candidate.digest {
-            return Err(aw_agent_core::Error::Conflict(
-                "guardian preparation differs from reserved candidate",
-            ));
-        }
-        let state = match (
-            guardian_dependency(self.definition.definition.as_definition())?,
-            selection.state,
-        ) {
-            (None, None) => None,
-            (Some((hook, state)), Some(proof))
-                if selection.stages == aw_agent_core::AuxiliaryHookStages::PromptAndSteps =>
-            {
-                let resolved = self.guardian_state.as_ref().ok_or(Error::Unavailable(
-                    "guardian requires the registered shared State publisher",
-                ))?;
-                Some(proof.check_binding(&resolved.publisher, state, &resolved.contract, hook)?)
-            }
-            _ => {
-                return Err(Error::Denied(
-                    "guardian State requires one Prompt Hook and its direct release",
-                ))
-            }
-        };
-        let hooks = self.hooks.as_deref().ok_or(Error::Unavailable(
-            "auxiliary Steps require an explicit ordered Hook selection",
-        ))?;
-        Ok(BoundGuardianHooks { hooks, state })
-    }
-
-    /// Effect-free native preflight. Pass the checked proof, if any, to the fresh claim.
-    pub fn check_guardian_binding(
-        &self,
-        selection: GuardianSelection<'_>,
-        provider: &aw_agent_core::ProviderSelection,
-    ) -> Result<Option<GuardianStateProof>> {
-        let bound = self.bound_guardian_hooks(selection)?;
-        match &bound.state {
-            Some(proof) => proof.require_recipients(bound.hooks, provider)?,
-            None => provider.revalidate()?,
-        }
-        Ok(bound.state)
-    }
-
-    /// Pair one original claim with the selected Hooks and any exact owner release.
-    /// The borrow retains native custody without exposing raw handles.
-    pub fn prepare_guardian_hooks<'a>(
-        &'a self,
-        journal: aw_store::PolicyGuardianJournal,
-        claim: &aw_store::PolicyAdmissionFact,
-        selection: GuardianSelection<'_>,
-    ) -> Result<aw_store::PreparedPolicyGuardian<'a>> {
-        let bound = self.bound_guardian_hooks(selection)?;
-        journal.with_trusted_hooks(
-            GuardianSelection {
-                state: bound.state.as_ref(),
-                ..selection
-            },
-            claim,
-            bound.hooks,
-        )
-    }
-
     fn as_native(&self) -> NativePreparation<'_> {
         NativePreparation {
             definition: self.definition.definition.as_definition(),

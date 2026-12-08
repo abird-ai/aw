@@ -1,12 +1,4 @@
 use aw_agent_core::{conversation::Role, *};
-#[cfg(feature = "pipelines")]
-use aw_pipeline::{
-    join_planner_results, join_team_members, PlannerEvidence, PlannerProposal, PlannerTask,
-    PlannerTaskResult, ReviewDecision, ReviewEvidence, ReviewSourceKind, TeamDefinition,
-    TeamJoinMember, TeamJoinPolicy, TeamMember,
-};
-#[cfg(feature = "routing")]
-use aw_routing::{RoutingMode, RoutingStrategyDefinition, RoutingTargetRef};
 use aw_store::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -1483,1015 +1475,154 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
     );
 }
 
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-fn attach_shared_note(
-    store: &SessionStore,
-    identity: &InvocationIdentity,
-    target: &BranchInfo,
-) -> (PrincipalId, SessionInfo) {
-    let source_owner = PrincipalId::new("internal:fixture:release-note-owner").unwrap();
-    let (note, note_branch) = store
-        .create(&source_owner, "Release note", binding())
-        .unwrap();
-    let note_branch = store
-        .checkpoint(
-            &source_owner,
-            &note.id,
-            &note_branch.id,
-            note_branch.revision,
-            "Inspection note",
-        )
-        .unwrap();
-    store
-        .context_grant_read(
-            &source_owner,
-            &note.id,
-            &identity.actor,
-            true,
-            vec![identity.account_id.clone()],
-        )
-        .unwrap();
-    let plan = store
-        .context_prepare(
-            &identity.actor,
-            PrepareContext {
-                target: target.into(),
-                sources: vec![SourceSelection {
-                    session_id: note.id.clone(),
-                    branch: note_branch.id.clone(),
-                    head: None,
-                    selection: Selection::Standalone,
-                }],
-                kind: PlanKind::Import,
-                focus: "Inspection note".into(),
-                max_input_bytes: 8192,
-                max_output_bytes: 1024,
-                timeout_seconds: 10,
-            },
-        )
-        .unwrap();
-    let artifact = store
-        .context_manual(
-            &identity.actor,
-            &plan.id,
-            "inspection-note",
-            "Inspect the note.",
-            None,
-        )
-        .unwrap();
-    store
-        .context_apply(
-            &identity.actor,
-            ApplyContext {
-                artifact_id: artifact.id,
-                target: target.into(),
-                mode: ApplyMode::Append,
-                request_id: "attach-note".into(),
-                confirmed_disclosure: true,
-            },
-        )
-        .unwrap();
-    (source_owner, note)
-}
-
-#[cfg(feature = "pipelines")]
+#[cfg(unix)]
 #[tokio::test]
-async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_receipts() {
-    exercise_team_guardian(false).await;
-}
-
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-#[tokio::test]
-async fn team_guardian_rechecks_member_source_before_reserving_a_provider_attempt() {
-    exercise_team_guardian(true).await;
-}
-
-#[cfg(feature = "pipelines")]
-async fn exercise_team_guardian(_withdraw_source: bool) {
-    let (store, parent, branch, agent, _) = setup();
-    let actor = agent.actor().clone();
+async fn retired_workflows_reopen_as_history_under_original_authority() {
+    let directory = Temp::new();
+    let (agent, calls, _) = agent();
+    let owner = agent.actor();
     let identity = agent.default_identity().unwrap();
-    let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
-    handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "team parent".into(),
-            identity: identity.clone(),
-        })
-        .await
-        .unwrap();
-    let definition = TeamDefinition {
-        name: "fixture-team".into(),
-        description: String::new(),
-        members: vec![
-            TeamMember {
-                id: "analysis".into(),
-                role: "worker.analysis".into(),
-                instruction: "Analyze independently.".into(),
-            },
-            TeamMember {
-                id: "critic".into(),
-                role: "worker.critic".into(),
-                instruction: "Look for flaws.".into(),
-            },
-        ],
-        join: TeamJoinPolicy::AllRequired,
-    };
-    let revision = store.team_define(&actor, definition.clone()).unwrap();
-    assert_eq!(store.teams(&actor).unwrap().len(), 1);
-    assert_eq!(
-        store
-            .team_revision(&actor, &revision.team_id, Some(&revision.revision_id))
-            .unwrap()
-            .definition,
-        definition
-    );
-    let team = store
-        .team_begin(
-            &actor,
-            &revision.revision_id,
-            &parent.id,
-            &branch.id,
-            1,
-            "shared task",
-        )
-        .unwrap();
-
-    #[cfg(feature = "routing")]
-    let mut source = None;
-    let mut joined = Vec::new();
-    for (member_id, role, answer, imported_prefix) in [
-        (
-            "analysis",
-            "worker.analysis",
-            "analysis private answer ✓. Details kept in the child.",
-            Some("analysis private answer ✓"),
-        ),
-        ("critic", "worker.critic", "critic private answer", None),
-    ] {
-        let answer_truncated = imported_prefix.is_some();
-        let imported = imported_prefix.unwrap_or(answer);
-        store
-            .team_start_member(&actor, &team.id, member_id)
-            .unwrap();
-        let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
-        let (relation, child, child_branch) = store
-            .create_subagent_session(
-                &actor,
-                &parent.id,
-                &branch.id,
-                1,
-                member_id,
-                &format!("{:x}", Sha256::digest(member_id.as_bytes())),
-                &identity,
-                &root.id,
-                &allocation.id,
-                1,
-                "off",
-                None,
-                SubagentMode::Foreground,
-            )
-            .unwrap();
-        store.mark_subagent_running(&actor, &relation.id).unwrap();
-        #[cfg(feature = "routing")]
-        if _withdraw_source && member_id == "analysis" {
-            source = Some(attach_shared_note(&store, &identity, &child_branch));
-        }
-        let (_, child_handle) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
-        child_handle
+    let root = {
+        let store = SessionStore::open(&directory.0).unwrap();
+        let (session, branch) = store.create(owner, "workflow archive", binding()).unwrap();
+        let (_, journal) = store.activate(owner, &session.id, &branch.id).unwrap();
+        journal
             .begin(TurnStart {
                 turn_id: 1,
-                prompt: member_id.into(),
+                prompt: "parent".into(),
                 identity: identity.clone(),
             })
             .await
             .unwrap();
-        child_handle
-            .finish(Turn {
-                id: 1,
-                prompt: member_id.into(),
-                answer: answer.into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(identity.actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
-            .await
+        let (root, _) = reserve_child(&store, owner, &session, &branch);
+        let db = rusqlite::Connection::open(directory.0.join("sessions.sqlite3")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        db.execute_batch(include_str!("support/workflow_history.sql"))
             .unwrap();
-        store
-            .settle_subagent(&actor, &relation.id, "completed", None)
+        root.id
+    };
+    let stranger = PrincipalId::new("other-archive-owner").unwrap();
+    // A second reopen must preserve settled states, receipts and paid accounting.
+    for _ in 0..2 {
+        let store = SessionStore::open(&directory.0).unwrap();
+        let team = store
+            .team_revision(owner, "archived team", Some("1"))
             .unwrap();
-        if member_id == "analysis" {
-            assert!(store
-                .team_complete_member(
-                    &actor,
-                    &team.id,
-                    member_id,
-                    &relation.id,
-                    &child.id,
-                    "forged answer",
-                    false,
-                )
-                .is_err());
-        }
-        store
-            .team_complete_member(
-                &actor,
-                &team.id,
-                member_id,
-                &relation.id,
-                &child.id,
-                imported,
-                answer_truncated,
-            )
-            .unwrap();
-        joined.push(TeamJoinMember {
-            id: member_id.into(),
-            role: role.into(),
-            answer: imported.into(),
-            answer_truncated,
-        });
-    }
-    joined.reverse();
-    let receipt = join_team_members(&definition, joined).unwrap();
-    assert!(receipt.joined_text.contains("analysis private answer ✓"));
-    assert!(!receipt.joined_text.contains("Details kept in the child."));
-    let (run, join) = store.team_join(&actor, &team.id, &receipt).unwrap();
-    assert_eq!(run.state, "joined");
-    assert_eq!(join.joined_sha256, receipt.joined_sha256);
-    assert_eq!(store.team_run_members(&actor, &team.id).unwrap().len(), 2);
-    assert!(store.team_join_receipt(&actor, &team.id).unwrap().is_some());
-    let manifest = join.manifest.to_string();
-    assert!(!manifest.contains("analysis private answer"));
-    assert!(!manifest.contains("critic private answer"));
-    assert!(store.team_join(&actor, &team.id, &receipt).is_err());
-
-    #[cfg(feature = "routing")]
-    {
-        let guardian_strategy = store
-            .routing_strategy_define(
-                &actor,
-                RoutingStrategyDefinition {
-                    name: "team-guardian-fixture".into(),
-                    role: "guardian".into(),
-                    mode: RoutingMode::Fixed,
-                    fixed_target: Some("guardian".into()),
-                    classifier: None,
-                    candidates: vec![RoutingTargetRef {
-                        id: "guardian".into(),
-                        account_id: identity.account_id.clone(),
-                        model: identity.model.clone(),
-                        destination_fingerprint: "0".repeat(64),
-                        description: "team fixture guardian".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        let review_input = ReviewInput {
-            strategy_revision_id: guardian_strategy.revision_id,
-            evidence: ReviewEvidence {
-                source_kind: ReviewSourceKind::Team,
-                objective: "shared task".into(),
-                policy: "Deny this fixture result.".into(),
-                evidence: receipt.joined_text.clone(),
-                source_sha256: receipt.joined_sha256.clone(),
-            },
-            timeout_seconds: 30,
-        };
-        let review = store
-            .review_admit(
-                &actor,
-                &parent.id,
-                &branch.id,
-                1,
-                &team.id,
-                &identity,
-                &review_input,
-                &identity,
-            )
-            .unwrap();
-        let review_journal = store.review_journal(actor.clone(), &review.id).unwrap();
-        if let Some((source_owner, note)) = source {
-            store
-                .context_grant_read(&source_owner, &note.id, &actor, false, vec![])
-                .unwrap();
-            assert!(matches!(
-                review_journal.begin(&review_input, &identity).await,
-                Err(Error::Denied(_))
-            ));
-            let root = store.delegation_root(&actor, &review.root_id).unwrap();
-            assert_eq!(root.model_attempts_started, 0);
-            assert_eq!(
-                store
-                    .review_status(&actor, &review.id)
-                    .unwrap()
-                    .operation
-                    .state,
-                "admitted"
-            );
-            return;
-        }
-        review_journal
-            .begin(&review_input, &identity)
-            .await
-            .unwrap();
-        review_journal
-            .finish(&ReviewResult {
-                outcome: Outcome::Completed,
-                verdict: Some(aw_pipeline::ReviewVerdict {
-                    decision: ReviewDecision::Deny,
-                    reason_code: "policy_denied".into(),
-                    summary: "Fixture policy denied release.".into(),
-                }),
-                meta: Some(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage::default(),
-                }),
-                error: None,
-            })
-            .await
-            .unwrap();
-        let status = store.review_status(&actor, &review.id).unwrap();
-        assert_eq!(status.operation.state, "deny");
-        assert!(status.approval.is_none());
+        let projected = serde_json::to_value(&team.definition).unwrap();
+        assert_eq!(projected["description"], "");
+        assert_eq!(projected["join"]["kind"], "all_required");
+        assert_eq!(team.definition.members[0].role, "specialist");
+        assert_eq!(store.teams(owner).unwrap(), [team]);
+        assert_eq!(
+            store.team_run(owner, "team-run").unwrap().state,
+            "interrupted"
+        );
+        assert_eq!(
+            store.team_run_members(owner, "team-run").unwrap()[0].state,
+            "interrupted"
+        );
         assert!(store
-            .review_release(&actor, &review.id, &parent.id, &branch.id, &identity,)
+            .team_join_receipt(owner, "team-run")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            store.planner_operation(owner, "plan-queued").unwrap().state,
+            "interrupted"
+        );
+        assert_eq!(
+            store.planner_operation(owner, "plan-sent").unwrap().state,
+            "unknown"
+        );
+        let plan = store.planner_operation(owner, "plan-running").unwrap();
+        assert_eq!(plan.planner_identity, identity);
+        assert_eq!(plan.state, "interrupted");
+        let projected = serde_json::to_value(plan.proposal.unwrap()).unwrap();
+        assert_eq!(projected["tasks"][0]["id"], "one");
+        assert_eq!(projected["tasks"][0]["depends_on"], serde_json::json!([]));
+        assert_eq!(
+            store.planner_tasks(owner, "plan-running").unwrap()[0].state,
+            "interrupted"
+        );
+        let admission = store
+            .planner_harness_admission(owner, "plan-sent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.ordinal, 3);
+        assert!(admission.harness.is_none());
+        assert!(store
+            .planner_join_receipt(owner, "plan-running")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(store.reviews(owner).unwrap().len(), 3);
+        assert_eq!(
+            store
+                .review_status(owner, "review-queued")
+                .unwrap()
+                .operation
+                .state,
+            "interrupted"
+        );
+        assert_eq!(
+            store
+                .review_status(owner, "review-sent")
+                .unwrap()
+                .operation
+                .state,
+            "unknown"
+        );
+        assert!(store
+            .review_harness_admission(owner, "review-sent")
+            .unwrap()
+            .is_none());
+        let review = store.review_status(owner, "review-done").unwrap();
+        assert_eq!(review.operation.guardian_identity, identity);
+        assert_eq!(review.operation.state, "waiting_human");
+        assert_eq!(
+            review.operation.source_kind,
+            ArchivedReviewSourceKind::Planner
+        );
+        assert_eq!(
+            review.operation.verdict.unwrap().decision,
+            ArchivedReviewDecision::NeedsHuman
+        );
+        assert_eq!(review.approval.unwrap().state, "approved");
+        assert_eq!(review.release.unwrap().basis, "human_approved");
+
+        assert!(store.teams(&stranger).unwrap().is_empty());
+        assert!(store
+            .team_revision(&stranger, "archived team", None)
             .is_err());
+        assert!(store.team_run(&stranger, "team-run").is_err());
+        assert!(store.planner_operation(&stranger, "plan-running").is_err());
+        assert!(store
+            .planner_harness_admission(&stranger, "plan-sent")
+            .is_err());
+        assert!(store.reviews(&stranger).unwrap().is_empty());
+        assert!(store.review_status(&stranger, "review-done").is_err());
+
+        let budget = store.delegation_root(owner, &root).unwrap();
+        assert_eq!(
+            (
+                budget.model_attempts_started,
+                budget.model_attempts_finished
+            ),
+            (4, 2)
+        );
+        assert_eq!(
+            (budget.input_tokens_known, budget.output_tokens_known),
+            (17, 9)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
-}
-
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-#[tokio::test]
-async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions() {
-    let (store, parent, branch, agent, _) = setup();
-    let actor = agent.actor().clone();
-    let identity = agent.default_identity().unwrap();
-    let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
-    handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "planner parent".into(),
-            identity: identity.clone(),
-        })
-        .await
-        .unwrap();
-    let strategy = store
-        .routing_strategy_define(
-            &actor,
-            RoutingStrategyDefinition {
-                name: "planner-fixture".into(),
-                role: "planner".into(),
-                mode: RoutingMode::Fixed,
-                fixed_target: Some("planner".into()),
-                classifier: None,
-                candidates: vec![RoutingTargetRef {
-                    id: "planner".into(),
-                    account_id: identity.account_id.clone(),
-                    model: identity.model.clone(),
-                    destination_fingerprint: "0".repeat(64),
-                    description: "fixture planner".into(),
-                }],
-            },
-        )
-        .unwrap();
-    let evidence = PlannerEvidence {
-        task: "implement safely".into(),
-        allowed_roles: vec!["worker.analysis".into(), "worker.impl".into()],
-        max_tasks: 4,
-    };
-    let input = PlannerInput {
-        strategy_revision_id: strategy.revision_id.clone(),
-        evidence: evidence.clone(),
-        timeout_seconds: 30,
-    };
-    let operation = store
-        .planner_admit(
-            &actor,
-            &parent.id,
-            &branch.id,
-            1,
-            delegation_limits(),
-            None,
-            &input,
-            &identity,
-        )
-        .unwrap();
-    let journal = store.planner_journal(actor.clone(), &operation.id).unwrap();
-    let invocation = journal.begin(&input, &identity).await.unwrap();
-    assert!(matches!(
-        invocation.purpose,
-        InvocationPurpose::Planner { .. }
-    ));
-    let proposal = PlannerProposal {
-        tasks: vec![
-            PlannerTask {
-                id: "inspect".into(),
-                role: "worker.analysis".into(),
-                task: "inspect code".into(),
-                depends_on: vec![],
-            },
-            PlannerTask {
-                id: "implement".into(),
-                role: "worker.impl".into(),
-                task: "implement change".into(),
-                depends_on: vec!["inspect".into()],
-            },
-        ],
-    };
-    journal
-        .finish(&PlannerResult {
-            outcome: Outcome::Completed,
-            proposal: Some(proposal.clone()),
-            meta: Some(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(7),
-                    output_tokens: Some(5),
-                },
-            }),
-            error: None,
-        })
-        .await
-        .unwrap();
-    let root = store
-        .delegation_root_for_session(&actor, &parent.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(root.model_attempts_started, 1);
-    assert_eq!(root.model_attempts_finished, 1);
-    assert_eq!(root.children_created, 0);
-    assert_eq!(
-        root.planner_routing_revision_id.as_deref(),
-        Some(strategy.revision_id.as_str())
-    );
-    assert_eq!(
-        store
-            .planner_operation(&actor, &operation.id)
-            .unwrap()
-            .state,
-        "planned"
-    );
-    assert_eq!(store.planner_tasks(&actor, &operation.id).unwrap().len(), 2);
-    assert!(store
-        .planner_start_task(&actor, &operation.id, "implement")
-        .is_err());
-
-    let mut source = None;
-    let mut joined = Vec::new();
-    for (task_id, role, answer, imported_prefix) in [
-        (
-            "inspect",
-            "worker.analysis",
-            "inspection answer ✓. Details kept in the child.",
-            Some("inspection answer ✓"),
-        ),
-        ("implement", "worker.impl", "implementation answer", None),
-    ] {
-        let answer_truncated = imported_prefix.is_some();
-        let imported = imported_prefix.unwrap_or(answer);
-        store
-            .planner_start_task(&actor, &operation.id, task_id)
-            .unwrap();
-        let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
-        let (relation, child, child_branch) = store
-            .create_subagent_session(
-                &actor,
-                &parent.id,
-                &branch.id,
-                1,
-                task_id,
-                &format!("{:x}", Sha256::digest(task_id.as_bytes())),
-                &identity,
-                &root.id,
-                &allocation.id,
-                1,
-                "off",
-                None,
-                SubagentMode::Foreground,
-            )
-            .unwrap();
-        store.mark_subagent_running(&actor, &relation.id).unwrap();
-        if task_id == "inspect" {
-            source = Some(attach_shared_note(&store, &identity, &child_branch));
-        }
-        let (_, child_handle) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
-        child_handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: task_id.into(),
-                identity: identity.clone(),
-            })
-            .await
-            .unwrap();
-        child_handle
-            .finish(Turn {
-                id: 1,
-                prompt: task_id.into(),
-                answer: answer.into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(identity.actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
-            .await
-            .unwrap();
-        store
-            .settle_subagent(&actor, &relation.id, "completed", None)
-            .unwrap();
-        if task_id == "inspect" {
-            assert!(store
-                .planner_complete_task(
-                    &actor,
-                    &operation.id,
-                    task_id,
-                    &relation.id,
-                    &child.id,
-                    "forged",
-                    false,
-                )
-                .is_err());
-        }
-        store
-            .planner_complete_task(
-                &actor,
-                &operation.id,
-                task_id,
-                &relation.id,
-                &child.id,
-                imported,
-                answer_truncated,
-            )
-            .unwrap();
-        joined.push(PlannerTaskResult {
-            id: task_id.into(),
-            role: role.into(),
-            answer: imported.into(),
-            answer_truncated,
-        });
-    }
-    joined.reverse();
-    let receipt = join_planner_results(&evidence, &proposal, joined).unwrap();
-    let (operation, join) = store.planner_join(&actor, &operation.id, &receipt).unwrap();
-    assert_eq!(operation.state, "joined");
-    assert_eq!(join.joined_sha256, receipt.joined_sha256);
-    assert!(store
-        .planner_join_receipt(&actor, &operation.id)
-        .unwrap()
-        .is_some());
-    let manifest = join.manifest.to_string();
-    assert!(!manifest.contains("inspection answer"));
-    assert!(!manifest.contains("implementation answer"));
-
-    let guardian_strategy = store
-        .routing_strategy_define(
-            &actor,
-            RoutingStrategyDefinition {
-                name: "guardian-fixture".into(),
-                role: "guardian".into(),
-                mode: RoutingMode::Fixed,
-                fixed_target: Some("guardian".into()),
-                classifier: None,
-                candidates: vec![RoutingTargetRef {
-                    id: "guardian".into(),
-                    account_id: identity.account_id.clone(),
-                    model: identity.model.clone(),
-                    destination_fingerprint: "0".repeat(64),
-                    description: "fixture guardian".into(),
-                }],
-            },
-        )
-        .unwrap();
-    let review_input = ReviewInput {
-        strategy_revision_id: guardian_strategy.revision_id.clone(),
-        evidence: ReviewEvidence {
-            source_kind: ReviewSourceKind::Planner,
-            objective: evidence.task.clone(),
-            policy: "Require explicit human approval for this fixture.".into(),
-            evidence: receipt.joined_text.clone(),
-            source_sha256: receipt.joined_sha256.clone(),
-        },
-        timeout_seconds: 30,
-    };
-    let mut other_guardian = identity.clone();
-    other_guardian.account_id = "other-guardian".into();
-    assert!(matches!(
-        store.review_admit(
-            &actor,
-            &parent.id,
-            &branch.id,
-            1,
-            &operation.id,
-            &identity,
-            &review_input,
-            &other_guardian
-        ),
-        Err(Error::Denied(
-            "summary account is outside the source owner's explicit release"
-        ))
-    ));
-    let review = store
-        .review_admit(
-            &actor,
-            &parent.id,
-            &branch.id,
-            1,
-            &operation.id,
-            &identity,
-            &review_input,
-            &identity,
-        )
-        .unwrap();
-    let review_journal = store.review_journal(actor.clone(), &review.id).unwrap();
-    let invocation = review_journal
-        .begin(&review_input, &identity)
-        .await
-        .unwrap();
-    assert!(matches!(
-        invocation.purpose,
-        InvocationPurpose::Guardian { .. }
-    ));
-    review_journal
-        .finish(&ReviewResult {
-            outcome: Outcome::Completed,
-            verdict: Some(aw_pipeline::ReviewVerdict {
-                decision: ReviewDecision::NeedsHuman,
-                reason_code: "human_gate".into(),
-                summary: "Owner approval required.".into(),
-            }),
-            meta: Some(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(2),
-                    output_tokens: Some(1),
-                },
-            }),
-            error: None,
-        })
-        .await
-        .unwrap();
-    let status = store.review_status(&actor, &review.id).unwrap();
-    assert_eq!(status.operation.state, "waiting_human");
-    assert_eq!(
-        status
-            .approval
-            .as_ref()
-            .map(|approval| approval.state.as_str()),
-        Some("waiting")
-    );
-    assert!(store
-        .review_release(&actor, &review.id, &parent.id, &branch.id, &identity)
-        .is_err());
-    assert!(
-        store
-            .review_decide_human(&PrincipalId::new("wrong:human").unwrap(), &review.id, true)
-            .is_err(),
-        "a different user cannot approve a real guardian review"
-    );
-    store.review_decide_human(&actor, &review.id, true).unwrap();
-    assert!(
-        store.review_decide_human(&actor, &review.id, true).is_err(),
-        "same-owner approval is a one-time fact, never a replay command"
-    );
-    let released = store
-        .review_release(&actor, &review.id, &parent.id, &branch.id, &identity)
-        .unwrap();
-    assert_eq!(released.release.basis, "human_approved");
-    assert_eq!(released.evidence, receipt.joined_text);
-    assert!(released.evidence.contains("inspection answer ✓"));
-    assert!(!released.evidence.contains("Details kept in the child."));
-    let released_again = store
-        .review_release(&actor, &review.id, &parent.id, &branch.id, &identity)
-        .unwrap();
-    assert_eq!(
-        released_again.release.created_at,
-        released.release.created_at
-    );
-    let mut changed_parent_identity = identity.clone();
-    changed_parent_identity.model = "different-model".into();
-    assert!(store
-        .review_release(
-            &actor,
-            &review.id,
-            &parent.id,
-            &branch.id,
-            &changed_parent_identity,
-        )
-        .is_err());
-    // An original receipt remains inspectable when the source owner withdraws access.
-    let (source_owner, note) = source.unwrap();
-    store
-        .context_grant_read(&source_owner, &note.id, &actor, false, vec![])
-        .unwrap();
-    assert!(matches!(
-        store.review_release(&actor, &review.id, &parent.id, &branch.id, &identity),
-        Err(Error::Denied(_))
-    ));
-    let historical = store
-        .review_status(&actor, &review.id)
-        .unwrap()
-        .release
-        .unwrap();
-    assert_eq!(historical, released.release);
-    let root = store
-        .delegation_root_for_session(&actor, &parent.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        root.guardian_routing_revision_id.as_deref(),
-        Some(guardian_strategy.revision_id.as_str())
-    );
-    assert_eq!(root.model_attempts_started, 2);
-    assert_eq!(root.model_attempts_finished, 2);
-}
-
-#[cfg(all(feature = "pipelines", feature = "routing", unix))]
-#[tokio::test]
-async fn restart_marks_started_planner_unknown_without_replay() {
-    let temp = Temp::new();
-    let (actor, operation_id, root_id) = {
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (agent, _, _) = agent();
-        let actor = agent.actor().clone();
-        let identity = agent.default_identity().unwrap();
-        let (parent, branch) = store.create(&actor, "parent", binding()).unwrap();
-        let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
-        handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "planner crash fixture".into(),
-                identity: identity.clone(),
-            })
-            .await
-            .unwrap();
-        let strategy = store
-            .routing_strategy_define(
-                &actor,
-                RoutingStrategyDefinition {
-                    name: "planner-restart".into(),
-                    role: "planner".into(),
-                    mode: RoutingMode::Fixed,
-                    fixed_target: Some("planner".into()),
-                    classifier: None,
-                    candidates: vec![RoutingTargetRef {
-                        id: "planner".into(),
-                        account_id: identity.account_id.clone(),
-                        model: identity.model.clone(),
-                        destination_fingerprint: "0".repeat(64),
-                        description: "planner restart fixture".into(),
-                    }],
-                },
-            )
-            .unwrap();
-        let input = PlannerInput {
-            strategy_revision_id: strategy.revision_id,
-            evidence: PlannerEvidence {
-                task: "plan then crash".into(),
-                allowed_roles: vec!["worker".into()],
-                max_tasks: 2,
-            },
-            timeout_seconds: 30,
-        };
-        let operation = store
-            .planner_admit(
-                &actor,
-                &parent.id,
-                &branch.id,
-                1,
-                delegation_limits(),
-                None,
-                &input,
-                &identity,
-            )
-            .unwrap();
-        let journal = store.planner_journal(actor.clone(), &operation.id).unwrap();
-        journal.begin(&input, &identity).await.unwrap();
-        let root = store
-            .delegation_root_for_session(&actor, &parent.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(root.model_attempts_started, 1);
-        assert_eq!(root.model_attempts_finished, 0);
-        (actor, operation.id, root.id)
-    };
-
-    let store = SessionStore::open(&temp.0).unwrap();
-    let operation = store.planner_operation(&actor, &operation_id).unwrap();
-    assert_eq!(operation.state, "unknown");
-    assert!(operation
-        .error
-        .as_deref()
-        .is_some_and(|value| value.contains("no automatic replay")));
-    assert!(store
-        .planner_tasks(&actor, &operation_id)
-        .unwrap()
-        .is_empty());
-    let root = store.delegation_root(&actor, &root_id).unwrap();
-    assert_eq!(root.model_attempts_started, 1);
-    assert_eq!(root.model_attempts_finished, 0);
-}
-
-#[cfg(feature = "pipelines")]
-#[tokio::test]
-async fn required_team_member_failure_produces_no_join_receipt() {
-    let (store, parent, branch, agent, _) = setup();
-    let actor = agent.actor().clone();
-    let identity = agent.default_identity().unwrap();
-    let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
-    handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "team fail".into(),
-            identity,
-        })
-        .await
-        .unwrap();
-    let revision = store
-        .team_define(
-            &actor,
-            TeamDefinition {
-                name: "failure-team".into(),
-                description: String::new(),
-                members: vec![
-                    TeamMember {
-                        id: "one".into(),
-                        role: "worker.one".into(),
-                        instruction: "First.".into(),
-                    },
-                    TeamMember {
-                        id: "two".into(),
-                        role: "worker.two".into(),
-                        instruction: "Second.".into(),
-                    },
-                ],
-                join: TeamJoinPolicy::AllRequired,
-            },
-        )
-        .unwrap();
-    let run = store
-        .team_begin(
-            &actor,
-            &revision.revision_id,
-            &parent.id,
-            &branch.id,
-            1,
-            "task",
-        )
-        .unwrap();
-    store.team_start_member(&actor, &run.id, "one").unwrap();
-    let failed = store
-        .team_fail_member(&actor, &run.id, "one", "fixture_failure", "fixture")
-        .unwrap();
-    assert_eq!(failed.state, "failed");
-    let members = store.team_run_members(&actor, &run.id).unwrap();
-    assert_eq!(members[0].state, "failed");
-    assert_eq!(members[1].state, "interrupted");
-    assert!(members[1]
-        .error
-        .as_deref()
-        .is_some_and(|value| value.contains("another required team member failed")));
-    assert!(store.team_join_receipt(&actor, &run.id).unwrap().is_none());
-}
-
-#[cfg(all(feature = "pipelines", unix))]
-#[tokio::test]
-async fn restart_interrupts_team_without_replay_or_deleting_completed_children() {
-    let temp = Temp::new();
-    let (actor, team_run_id, completed_child) = {
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (agent, _, _) = agent();
-        let actor = agent.actor().clone();
-        let identity = agent.default_identity().unwrap();
-        let (parent, branch) = store.create(&actor, "parent", binding()).unwrap();
-        let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
-        handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "team restart".into(),
-                identity: identity.clone(),
-            })
-            .await
-            .unwrap();
-        let revision = store
-            .team_define(
-                &actor,
-                TeamDefinition {
-                    name: "restart-team".into(),
-                    description: String::new(),
-                    members: vec![
-                        TeamMember {
-                            id: "done".into(),
-                            role: "worker.done".into(),
-                            instruction: "Finish.".into(),
-                        },
-                        TeamMember {
-                            id: "pending".into(),
-                            role: "worker.pending".into(),
-                            instruction: "Wait.".into(),
-                        },
-                    ],
-                    join: TeamJoinPolicy::AllRequired,
-                },
-            )
-            .unwrap();
-        let run = store
-            .team_begin(
-                &actor,
-                &revision.revision_id,
-                &parent.id,
-                &branch.id,
-                1,
-                "task",
-            )
-            .unwrap();
-        store.team_start_member(&actor, &run.id, "done").unwrap();
-        let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
-        let (relation, child, child_branch) = store
-            .create_subagent_session(
-                &actor,
-                &parent.id,
-                &branch.id,
-                1,
-                "done",
-                &format!("{:x}", Sha256::digest(b"done")),
-                &identity,
-                &root.id,
-                &allocation.id,
-                1,
-                "off",
-                None,
-                SubagentMode::Foreground,
-            )
-            .unwrap();
-        store.mark_subagent_running(&actor, &relation.id).unwrap();
-        let (_, child_handle) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
-        child_handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "done".into(),
-                identity: identity.clone(),
-            })
-            .await
-            .unwrap();
-        child_handle
-            .finish(Turn {
-                id: 1,
-                prompt: "done".into(),
-                answer: "durable child answer".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(identity.actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
-            .await
-            .unwrap();
-        store
-            .settle_subagent(&actor, &relation.id, "completed", None)
-            .unwrap();
-        store
-            .team_complete_member(
-                &actor,
-                &run.id,
-                "done",
-                &relation.id,
-                &child.id,
-                "durable child answer",
-                false,
-            )
-            .unwrap();
-        store.team_start_member(&actor, &run.id, "pending").unwrap();
-        (actor, run.id, child.id)
-    };
-    let store = SessionStore::open(&temp.0).unwrap();
-    assert_eq!(
-        store.team_run(&actor, &team_run_id).unwrap().state,
-        "interrupted"
-    );
-    let members = store.team_run_members(&actor, &team_run_id).unwrap();
-    assert_eq!(members[0].state, "completed");
-    assert_eq!(members[1].state, "interrupted");
-    assert!(store
-        .team_join_receipt(&actor, &team_run_id)
-        .unwrap()
-        .is_none());
-    assert!(store.session(&actor, &completed_child).is_ok());
+    // Malformed stored fields and tags must never be projected by an archive read.
+    let store = SessionStore::open(&directory.0).unwrap();
+    let db = rusqlite::Connection::open(directory.0.join("sessions.sqlite3")).unwrap();
+    db.execute("UPDATE planner_operations SET proposal_json=json_set(proposal_json,'$.private','foreign') WHERE id='plan-running'", []).unwrap();
+    assert!(store.planner_operation(owner, "plan-running").is_err());
+    db.execute("UPDATE review_operations SET verdict_json=json_set(verdict_json,'$.decision','unrecognized') WHERE id='review-done'", []).unwrap();
+    assert!(store.review_status(owner, "review-done").is_err());
 }
 
 #[tokio::test]
@@ -6646,7 +5777,7 @@ fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced() {
+async fn policy_admission_preserves_replay_human_approval_and_archived_model_receipts() {
     use aw_policy::{Decision, PolicyDecision, Strategy};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6700,16 +5831,16 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
         authority_sha256: "c".repeat(64),
         candidate_local: true,
         candidate_delegate_agent: true,
-        guardian_required: true,
-        guardian_identity: Some(identity.clone()),
-        guardian_site: Some(identity.inference_executor.clone()),
+        guardian_required: false,
+        guardian_identity: None,
+        guardian_site: None,
         approval_scope: Some("/d:0/i:0/p:0".into()),
         authorized_approvers: vec![actor.as_str().into()],
         approval_expires_at: Some(expiry),
     };
 
     let first = store
-        .policy_admission_claim(request("guardian-unknown", 'a', 'b'))
+        .policy_admission_claim(request("original-claim", 'a', 'b'))
         .unwrap();
     assert_eq!(first.state, PolicyAdmissionState::Claimed);
     assert_eq!(
@@ -6719,7 +5850,7 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
                 &session.id,
                 &branch.id,
                 1,
-                "guardian-unknown",
+                "original-claim",
                 &"a".repeat(64),
             )
             .unwrap(),
@@ -6728,17 +5859,17 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
     );
     assert_eq!(
         store
-            .policy_admission_claim(request("guardian-unknown", 'a', 'b'))
+            .policy_admission_claim(request("original-claim", 'a', 'b'))
             .unwrap(),
         first,
         "exact redelivery must recover the original replay claim"
     );
 
     assert!(matches!(
-        store.policy_admission_claim(request("guardian-unknown", 'd', 'b')),
+        store.policy_admission_claim(request("original-claim", 'd', 'b')),
         Err(Error::Conflict(_))
     ));
-    let mut refreshed_evidence = request("guardian-unknown", 'a', 'e');
+    let mut refreshed_evidence = request("original-claim", 'a', 'e');
     refreshed_evidence.writer_epoch = refreshed_evidence.writer_epoch.saturating_add(1);
     refreshed_evidence.subject.membership_epoch = refreshed_evidence
         .subject
@@ -6751,83 +5882,23 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
         first,
         "mutable writer/policy/participation evidence must not change replay identity"
     );
-    let mut reparented = request("guardian-unknown", 'a', 'e');
+    let mut reparented = request("original-claim", 'a', 'e');
     reparented.canonical_target = "/d:0/i:0/p:0/a:other/t:1/j:policy-target".into();
     assert_eq!(
         store.policy_admission_claim(reparented).unwrap(),
         first,
         "replaying the same original request must retain the admitted target after reparenting"
     );
-    let mut changed_original = request("guardian-unknown", 'f', 'e');
+    let mut changed_original = request("original-claim", 'f', 'e');
     changed_original.canonical_target = "/d:0/i:0/p:0/a:other/t:1/j:policy-target".into();
     assert!(matches!(
         store.policy_admission_claim(changed_original),
         Err(Error::Conflict(_))
     ));
 
-    let started = store
-        .policy_admission_start_guardian(&session.id, &first.id, &"3".repeat(64))
-        .unwrap();
-    assert_eq!(started.state, PolicyAdmissionState::GuardianStarted);
-    assert!(matches!(
-        store.policy_admission_start_guardian(&session.id, &first.id, &"3".repeat(64)),
-        Err(Error::Conflict(_))
-    ));
-
-    let unknown = store
-        .policy_admission_mark_guardian_unknown(
-            &session.id,
-            &first.id,
-            "provider acceptance may have occurred; never retry automatically",
-        )
-        .unwrap();
-    assert_eq!(unknown.state, PolicyAdmissionState::GuardianUnknown);
-    assert_eq!(
-        store
-            .policy_admission_claim(request("guardian-unknown", 'a', 'b'))
-            .unwrap()
-            .state,
-        PolicyAdmissionState::GuardianUnknown
-    );
-    assert!(matches!(
-        store.policy_admission_start_guardian(&session.id, &first.id, &"3".repeat(64)),
-        Err(Error::Conflict(_))
-    ));
-
     let ask = store
-        .policy_admission_claim(request("guardian-ask", 'f', '1'))
+        .policy_admission_claim(request("ask", 'f', '1'))
         .unwrap();
-    store
-        .policy_admission_start_guardian(&session.id, &ask.id, &"4".repeat(64))
-        .unwrap();
-    let guardian_text = r#"{"decision":"ask","scope":"/d:0/i:0/p:0"}"#;
-    let guardian_digest = format!("{:x}", Sha256::digest(guardian_text.as_bytes()));
-    let settled = store
-        .policy_admission_finish_guardian(
-            &actor,
-            &session.id,
-            &ask.id,
-            &AuxiliaryResult {
-                operation_id: ask.id.clone(),
-                kind: AuxiliaryKind::Side,
-                outcome: Outcome::Completed,
-                text: guardian_text.into(),
-                meta: Some(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(7),
-                        output_tokens: Some(5),
-                    },
-                }),
-                error: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(settled.state, PolicyAdmissionState::GuardianSettled);
-    assert_eq!(
-        settled.guardian_result_sha256.as_deref(),
-        Some(guardian_digest.as_str())
-    );
     let waiting = store
         .policy_admission_record_decision(
             &session.id,
@@ -6839,7 +5910,7 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
                 approval_scope: Some("/d:0/i:0/p:0"),
                 narrow_ref: None,
             },
-            &guardian_digest,
+            &"4".repeat(64),
         )
         .unwrap();
     assert_eq!(waiting.state, PolicyAdmissionState::AskPending);
@@ -6894,7 +5965,7 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
         )
         .unwrap();
     let tombstone: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(tombstone["replay_tombstone_version"], 1);
+    assert_eq!(tombstone["replay_tombstone_version"], 2);
     assert_eq!(tombstone["state"], "consumed");
     assert_eq!(tombstone["decision_route"], "local");
     assert!(
@@ -6931,14 +6002,7 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
     assert!(replayed.request.guardian_identity.is_none());
 
     let replay = store
-        .policy_admission_replay(
-            &actor,
-            &session.id,
-            &branch.id,
-            1,
-            "guardian-ask",
-            &"f".repeat(64),
-        )
+        .policy_admission_replay(&actor, &session.id, &branch.id, 1, "ask", &"f".repeat(64))
         .unwrap()
         .unwrap();
     assert!(replay.compacted);
@@ -6968,43 +6032,121 @@ async fn policy_admission_claim_guardian_ask_and_replay_are_single_owner_fenced(
         "policy admission bookkeeping never invokes a provider"
     );
 
-    let selected = agent
-        .provider_accounts()
-        .select(&actor, &identity.account_id, &identity.model)
+    // Pre-upgrade rows remain inspectable. An application cannot reuse their
+    // ToolCall identity to grant approval, consume a new effect, or re-claim it.
+    let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    let mut archived = first.clone();
+    archived.request.guardian_required = true;
+    archived.request.guardian_identity = Some(identity.clone());
+    archived.request.guardian_site = Some(identity.inference_executor.clone());
+    assert!(store
+        .policy_admission_claim(archived.request.clone())
+        .is_err());
+    for state in [
+        PolicyAdmissionState::Claimed,
+        PolicyAdmissionState::GuardianStarted,
+        PolicyAdmissionState::GuardianUnknown,
+        PolicyAdmissionState::GuardianSettled,
+        PolicyAdmissionState::Allowed,
+        PolicyAdmissionState::AskPending,
+        PolicyAdmissionState::AskApproved,
+        PolicyAdmissionState::Consumed,
+    ] {
+        archived.state = state;
+        db.execute(
+            "UPDATE policy_admission_current SET fact_json=?1 WHERE admission_id=?2",
+            rusqlite::params![serde_json::to_string(&archived).unwrap(), first.id],
+        )
         .unwrap();
-    let messages = agent
-        .auxiliary_messages(&selected, "Return one bounded policy decision.")
-        .await
-        .unwrap();
-    let input = AuxiliaryInput {
-        kind: AuxiliaryKind::Side,
-        messages,
-        max_output_bytes: 1024,
-        timeout: Duration::from_secs(5),
+        assert_eq!(
+            store
+                .policy_admission_fact(&actor, &session.id, &first.id)
+                .unwrap(),
+            archived
+        );
+        assert_eq!(
+            store
+                .policy_admission_replay(
+                    &actor,
+                    &session.id,
+                    &branch.id,
+                    1,
+                    &first.request.call_id,
+                    &first.request.request_sha256,
+                )
+                .unwrap(),
+            Some(archived.clone())
+        );
+        assert!(store.policy_admission_claim(first.request.clone()).is_err());
+        assert!(store
+            .policy_admission_record_decision(
+                &session.id,
+                &first.id,
+                PolicyDecision {
+                    decision: Decision::Allow,
+                    revision: 1,
+                    route: Some(Strategy::Local),
+                    approval_scope: None,
+                    narrow_ref: None,
+                },
+                &"4".repeat(64)
+            )
+            .is_err());
+        assert!(store
+            .policy_admission_decide(&actor, &session.id, &first.id, true)
+            .is_err());
+        assert!(store
+            .policy_admission_consume(
+                &session.id,
+                &first.id,
+                &first.request.policy_revision_sha256,
+                &first.request.authority_sha256,
+                Some(Strategy::Local),
+                None,
+            )
+            .is_err());
+        assert!(store
+            .policy_admission_compact_consumed(&session.id, &first.id)
+            .is_err());
+    }
+    // The v1 consumed tombstone omitted the source. Read the original claim
+    // before a remote caller could redispatch its Start.
+    let legacy = serde_json::json!({
+        "replay_tombstone_version": 1, "state": "consumed", "decision_route": "local", "narrow_ref": null
+    });
+    db.execute(
+        "UPDATE policy_admission_current SET fact_json=?1 WHERE admission_id=?2",
+        rusqlite::params![legacy.to_string(), first.id],
+    )
+    .unwrap();
+    let replay = |id: &str| {
+        store
+            .policy_admission_fact(&actor, &session.id, id)
+            .unwrap()
     };
-    let executor_claim = store
-        .policy_admission_claim(request("guardian-executor", '6', '7'))
-        .unwrap();
-    let journal = PolicyGuardianJournal::new(
-        store.clone(),
-        actor.clone(),
-        session.id.clone(),
-        executor_claim.id.clone(),
-    );
-    let result = AuxiliaryExecutor::default()
-        .execute(&selected, &input, &journal, pending::<()>())
-        .await
-        .unwrap();
-    assert_eq!(result.outcome, Outcome::Completed);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let settled = store
-        .policy_admission_fact(&actor, &session.id, &executor_claim.id)
-        .unwrap();
-    assert_eq!(settled.state, PolicyAdmissionState::GuardianSettled);
-    assert_eq!(
-        settled.guardian_result_sha256.as_deref(),
-        Some(format!("{:x}", Sha256::digest(result.text.as_bytes())).as_str())
-    );
+    assert!(replay(&first.id).request.require_current_policy().is_ok());
+
+    let legacy_id = "pa_legacy_model_fixture";
+    db.execute(
+        "UPDATE policy_admission_current SET admission_id=?1 WHERE admission_id=?2",
+        rusqlite::params![legacy_id, first.id],
+    )
+    .unwrap();
+    assert!(replay(legacy_id).request.require_current_policy().is_err());
+
+    archived.id = legacy_id.into();
+    archived.state = PolicyAdmissionState::Claimed;
+    db.execute(
+        "INSERT INTO audit(session_id,actor,action,data_json,created_at)
+         VALUES(?1,?2,'policy.admission',?3,1)",
+        rusqlite::params![
+            session.id,
+            actor.as_str(),
+            serde_json::to_string(&archived).unwrap()
+        ],
+    )
+    .unwrap();
+    assert!(replay(legacy_id).request.require_current_policy().is_err());
 }
 
 #[cfg(unix)]

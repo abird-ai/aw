@@ -58,8 +58,6 @@ mod history_owner;
 mod host_operation;
 mod identity_continuity;
 mod job_exposure;
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-mod joined_import;
 mod journal;
 mod model_agent_pause;
 mod model_process;
@@ -70,8 +68,6 @@ mod observation;
 mod oidc_login;
 #[cfg(feature = "pipelines")]
 mod pipelines;
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-mod planner;
 mod policy_admission;
 mod principal_groups;
 mod provider_credentials;
@@ -79,8 +75,6 @@ mod queue_execution;
 mod remote_start;
 mod remote_view;
 mod resources;
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-mod reviews;
 #[cfg(feature = "routing")]
 mod routing;
 mod sandbox_owner;
@@ -94,12 +88,11 @@ mod source_compatibility;
 mod source_metadata;
 mod store_scope;
 mod subagents;
-#[cfg(feature = "pipelines")]
-mod teams;
 mod turn_observation;
 mod types;
 mod vault_grants;
 mod vault_signing;
+mod workflow_history;
 mod workspace_replica;
 mod workspace_writer;
 pub use actor_admission::{
@@ -224,12 +217,8 @@ pub use observation::{
 pub use oidc_login::*;
 #[cfg(feature = "pipelines")]
 pub use pipelines::*;
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-pub use planner::*;
 pub use policy_admission::{
-    GuardianSelection, GuardianStateAudience, GuardianStateProof, GuardianStateRelease,
     PolicyAdmissionFact, PolicyAdmissionRequest, PolicyAdmissionState, PolicyAdmissionSubject,
-    PolicyGuardianJournal, PreparedPolicyGuardian,
 };
 pub use principal_groups::*;
 pub use provider_credentials::*;
@@ -243,8 +232,6 @@ pub use resources::{
     MachineInfo, PeerSessionPlacement, RemoteSessionExecutionInfo, RemoteSessionRef,
     SessionExecutionTarget, WorkspaceInfo, WorkspaceKind,
 };
-#[cfg(all(feature = "pipelines", feature = "routing"))]
-pub use reviews::*;
 #[cfg(feature = "routing")]
 pub use routing::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -285,8 +272,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub use subagents::*;
-#[cfg(feature = "pipelines")]
-pub use teams::*;
 pub use turn_observation::{
     AgentBranchActivity, AgentTurnResult, AgentTurnView, TurnAttachment, TurnStatus,
     MAX_TURN_ANSWER_BYTES,
@@ -301,6 +286,7 @@ pub use vault_signing::{
     SigningBroker, SigningProcessBroker, SigningProcessProof, SigningVaultProvider,
     SIGNING_BROKER_SOCKET_ENV, SIGNING_PROOF_ENV, SIGNING_PROOF_FILE_ENV, SIGNING_PROOF_SOCKET_ENV,
 };
+pub use workflow_history::*;
 pub use workspace_replica::*;
 pub use workspace_writer::{WorkspaceWriterEventInfo, WorkspaceWriterInfo};
 

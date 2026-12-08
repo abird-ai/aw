@@ -245,16 +245,9 @@ Fixed, route-once and route-each child selection use the same bounded routing ev
 A child allocation is reserved first, then target selection is durably consumed into that allocation **before** worktree planning, Session creation or child provider entry. Classified child routing wraps the normal Phase-40 routing journal with the Phase-43 root budget: the delegation routing attempt reserves a root model-attempt slot before Phase-40 classifier intent/provider entry, while the ordinary routing result commits before delegation usage settlement. Recursive descendants inherit the same root route revision and may select different candidates only within that predeclared set.
 
 
-## Historical Phase 46 — bounded multi-model teams and explicit join
+## Historical Phase 46 — team templates
 
-> Current surface: the unified Jobs + Agent hard cutover removed the model-facing `team` route and its CLI activation flags. The durable Phase-46 records remain historical/admin state only.
-
-Phase 46 added a host-selected immutable team template but **no second agent engine**. The root Agent receives a `team` tool only when `--subagent-team` resolves an actor-owned immutable template revision. The tool schema contains only a task and optional title; the model cannot choose members, join policy, provider/model, route, tool authority, depth, worktree, budgets or publisher. Recursive child Agents do not receive `team`.
-
-A team template contains 2–4 ordered static members `(id, role, instruction)` and `all_required` join only. Candidates run sequentially in template order through the existing `subagents::Service`, therefore reusing Phase-42 worktree isolation, Phase-43 budgets/deadline accounting, Phase-44 recursion and Phase-45 child routing. Each candidate is an ordinary durable child Session. Candidate full answers remain there; team receipts store only Session/subagent IDs, answer digest and truncation evidence.
-
-Join is deterministic: bounded imported answer prefixes are ordered by immutable template member order, labeled with role/member ID, hashed, and verified against each candidate Session's authoritative completed answer before acceptance. The resulting joined evidence returns as the normal `team` tool result to the root parent Agent. The parent Agent's next model round is the **sole publication/synthesis point**. Phase 46 does not add reviewer stages, a separate synthesizer model, voting/quorum, dynamic member generation, team-of-teams or automatic worktree merge.
-
+Teams used to have a dedicated template and join driver. Existing templates and runs remain available to their authorized readers. Applications that coordinate several Agents select their members, instructions, order and result handling. Each live child has an ordinary Agent identity, Session, grants and execution budget.
 
 ## Phase 47 — native interaction correctness
 
@@ -272,30 +265,15 @@ The current live profile object may satisfy a saved Session when its profile nam
 The same phase removes the extra DIM modifier from the empty fullscreen composer placeholder. The placeholder remains semantic-muted and one-line; this avoids terminal themes where muted+DIM made all text except the cursor-overlaid first character effectively invisible.
 
 
-## Historical Phase 49 — governed generative task planning
+## Agent roles and historical planner and review records
 
-> Current surface: the model-facing `plan` route and planner activation flags were removed by the unified Jobs + Agent hard cutover. Planner receipts remain durable history/admin state only.
+Planning, review, specialist work and multi-Agent workflows are application configuration. Authors choose the prompt, harness and allowed tools for each ordinary Agent. Applications own proposal formats, joins, review decisions and follow-up. The host owns admission, identity, permissions, budget, provider custody and durable execution receipts. A new built-in application role requires explicit project-owner authorization.
 
-Phase 49 added a root-only `plan` tool without introducing a second orchestration engine. The trusted host pins one actor-owned immutable routing strategy whose role is `planner` and whose mode is `fixed`; planner model selection is therefore host-declared and inference-free. The model-facing `plan` schema contains only a task and optional title. Planner/provider account, model, route, role allowlist, task count, child routing/tools/worktree/depth/budgets and publication policy remain host-owned.
+The former Phase 49 planner, Phase 50 joined-result reviewer and paid policy guardian have been retired. Existing workflow records retain their original identity and usage. Inspection uses the existing Store authorization. Opening an older Store cannot restart a retired workflow, approve its pending requests or release its evidence.
 
-The planner provider call uses a dedicated tool-free `PlannerExecutor` / `PlannerJournal` and `InvocationPurpose::Planner`. Planner evidence is bounded JSON containing only the root task, host-approved role labels and max-task cap. Strict planner output contains 1–6 typed tasks with ID, semantic role, bounded task text and dependency IDs. Unknown fields/roles/dependencies, self-dependencies, duplicates, cycles and oversized proposals fail before child admission.
+A committed remote Start retains its original policy admission and branch. For an older compacted receipt, the Store checks the original audit record before permitting another dispatch. A model-backed or unproven admission remains available for factual inspection. New compacted receipts record their deterministic origin.
 
-The planner call creates/reuses the ordinary Phase-43 delegation root and consumes one shared root model-attempt slot before provider entry. A validated plan is durably materialized before child effects. Tasks then execute sequentially in deterministic topological order through the existing Phase-41–45 subagent service, preserving normal child routing, worktree, tool, depth and root-budget authority. Dependencies are ordering constraints only in Phase 49: a downstream child receives predecessor IDs but not predecessor answer text.
-
-Each imported child result is verified against the authoritative completed child Session before a digest receipt is attached. The final planner join is deterministic and stores only task/session/subagent IDs, dependencies, answer digests/truncation flags and joined digest; full child/joined answer bodies remain outside the planner receipt tables. The root parent Agent receives the joined evidence as one tool result and is the sole final publisher/synthesizer. Restart never automatically replays planner or planned-child provider effects.
-
-## Historical Phase 50 — governed guardian review before parent publication
-
-> The stock CLI records the human decision. The native parent host requests the reviewed evidence through the Store. The unified Jobs + Agent cutover retired the historical model-facing release tool and its activation flags. [Runnable native workflow](../../examples/sdk-host/README.md#decide-a-specialist-review-after-the-owner-exits)
-
-Phase 50 added one optional host-selected guardian gate over already verified Phase-46 team joins and Phase-49 planner joins. It does **not** create another orchestration engine. The trusted native host pins one actor-owned immutable routing revision with `role=guardian` and `mode=fixed`, plus bounded host policy text. `aw-agent-core` invokes that target through a distinct tool-free `ReviewExecutor` / `ReviewJournal` and `InvocationPurpose::Guardian`; guardian output is strict typed `pass | deny | needs_human | require_evidence` data.
-
-The team/planner join is committed and independently verified first. With a guardian configured, joined evidence is then quarantined from the parent Agent until the review gate releases it. `pass` satisfies only that review requirement. `deny` and `require_evidence` release no joined text. `needs_human` creates one durable owner approval request. After the owner process exits, the original user can approve or deny it with `aw review` and recover the decision with `aw review show`. Approval and release have separate receipts.
-
-Guardian work shares the exact Phase-43 delegation root. It consumes one root model-attempt/deadline/usage slot before provider entry and consumes no fake child allocation. The root pins one immutable guardian route revision. Review records pin the original parent `InvocationIdentity` as well as the guardian identity, exact source join digest, policy/objective digests and strict verdict; therefore human approval cannot silently move evidence to another parent account/model destination.
-
-Release reconstructs the bounded team or planner join from the contributing child Turns. The Store checks current read authority, the immutable join digest and the original parent Session, branch and invocation identity before returning evidence on either the first release or a retry. Guardian admission and provider entry also check that the source permits the selected guardian account. A later source withdrawal can withhold the text while the original release receipt remains inspectable. Owner restart maps admitted guardian work to interrupted and started provider intent to unknown without replay; already settled pass/deny/waiting-human/needs-evidence state survives. The parent Agent remains the sole final publisher.
-
+Context summarization and governed target routing are separate host capabilities with their own existing admission and journal. A routing classifier can propose a target only from the supplied candidate set. An authorized summarization consumes a pinned source plan. Neither operation creates a child Agent. [Ordinary child recipes](SDK.md#coordinate-child-work)
 
 ## Phase 51 — native Agent presentation convergence (historical presentation substrate)
 

@@ -677,34 +677,6 @@ impl Agent {
         }?;
         Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
-    #[cfg(feature = "planner")]
-    pub fn planner_executor(&self) -> Result<crate::PlannerExecutor> {
-        let executor = match &self.frozen_harness {
-            Some(harness) => crate::PlannerExecutor::from_harness(
-                harness,
-                self.execution_binding.as_ref().ok_or(Error::Denied(
-                    "harness planning requires the original Agent execution binding",
-                ))?,
-                self.options.hook_timeout,
-            ),
-            None => crate::PlannerExecutor::new(self.extensions.clone(), self.options.hook_timeout),
-        }?;
-        Ok(executor.with_owner(self.execution_scope.as_ref()))
-    }
-    #[cfg(feature = "reviewer")]
-    pub fn review_executor(&self) -> Result<crate::ReviewExecutor> {
-        let executor = match &self.frozen_harness {
-            Some(harness) => crate::ReviewExecutor::from_harness(
-                harness,
-                self.execution_binding.as_ref().ok_or(Error::Denied(
-                    "harness review requires the original Agent execution binding",
-                ))?,
-                self.options.hook_timeout,
-            ),
-            None => crate::ReviewExecutor::new(self.extensions.clone(), self.options.hook_timeout),
-        }?;
-        Ok(executor.with_owner(self.execution_scope.as_ref()))
-    }
     pub fn turns(&self) -> &[Turn] {
         self.conversation.turns()
     }
@@ -787,10 +759,10 @@ impl Agent {
     ///
     /// Fixed host extensions run first and remain installed. Selected hooks run
     /// afterward through the original Turn dispatcher, with its validation,
-    /// cancellation and continuation gates. Summary, routing, planner, review
-    /// and side/title Step executors capture this chain with its exact Agent
-    /// scope. Side/title also dispatch the selected Prompt suffix after original
-    /// auxiliary admission; fixed Prompt preparation keeps its host extensions.
+    /// cancellation and continuation gates. Summary, routing and side/title Step
+    /// executors capture this chain with its exact Agent scope. Side/title also
+    /// dispatch the selected Prompt suffix after auxiliary admission. Fixed
+    /// Prompt preparation keeps its host extensions.
     /// The trusted host resolves exact hooks and commits their matching durable
     /// binding before installing this guard. Custody is retained only for its
     /// lifetime; it is never downcast or invoked and conveys no authority.

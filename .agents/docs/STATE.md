@@ -262,6 +262,9 @@ Schema v29 pins an optional child routing revision on each delegation root and r
 
 ## Phase 46 implementation checkpoint — schema 30 / team topology and join receipts
 
+The team, planner and joined-review schema descriptions below document historical writers. The current Store preserves their records for authorized inspection and resolves in-flight work on exclusive restart. New applications compose ordinary Agents. [Current role boundary](ARCHITECTURE.md#agent-roles-and-historical-planner-and-review-records)
+
+
 Schema v30 adds immutable actor-owned team template revisions, exact parent-turn team runs, per-member child Session receipts and immutable join receipts. Team rows store no candidate answer bodies or joined text. Member receipts contain role/order, child Session/subagent IDs, imported-answer SHA-256 and truncation state; join receipts contain the ordered member manifest plus joined digest and `publisher=parent_agent`.
 
 A team run is anchored to one exact active parent Session/branch/turn. Members transition `pending -> running -> completed|failed|interrupted`; one failed required member terminally interrupts still-pending siblings and produces no join. Owner restart marks admitted/running team runs and unfinished members interrupted without replay, while already completed candidate Sessions remain authoritative and untouched.

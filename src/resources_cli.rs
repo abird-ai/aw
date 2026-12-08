@@ -776,13 +776,7 @@ pub(crate) fn pipeline(command: PipelineCommand) -> Result<u8> {
 #[cfg(feature = "pipelines")]
 #[derive(Subcommand, Debug)]
 pub(crate) enum TeamTemplateCommand {
-    /// Create a new immutable bounded team-template revision from JSON.
-    Define {
-        file: PathBuf,
-        #[command(flatten)]
-        store: StoreArgs,
-    },
-    /// List the caller's team templates at their latest revision.
+    /// List the caller's stored team templates at their latest revision.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
@@ -801,19 +795,6 @@ pub(crate) enum TeamTemplateCommand {
 #[cfg(feature = "pipelines")]
 pub(crate) fn team_template(command: TeamTemplateCommand) -> Result<u8> {
     match command {
-        TeamTemplateCommand::Define { file, store: o } => {
-            let (store, actor) = store_and_actor(&o)?;
-            let mut bytes = Vec::new();
-            std::fs::File::open(file)?
-                .take((64 * 1024 + 1) as u64)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > 64 * 1024 {
-                return Err(Error::Limit("team template exceeds 64 KiB"));
-            }
-            let definition: aw_pipeline::TeamDefinition = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::Config("invalid typed team-template JSON".into()))?;
-            print(&store.team_define(&actor, definition)?, o.json)?;
-        }
         TeamTemplateCommand::List { store: o } => {
             let (store, actor) = store_and_actor(&o)?;
             print(&store.teams(&actor)?, o.json)?;
@@ -836,34 +817,14 @@ pub(crate) fn team_template(command: TeamTemplateCommand) -> Result<u8> {
 #[cfg(all(feature = "pipelines", feature = "routing"))]
 #[derive(Subcommand, Debug)]
 pub(crate) enum ReviewCommand {
-    /// List durable guardian review operations and approval/release state.
+    /// List historical review operations and their recorded state.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
         store: StoreArgs,
     },
-    /// Redacted pending human approvals for one exact owned Session/branch;
-    /// decision still uses the original explicit `aw review approve/deny`.
-    Pending {
-        session_id: String,
-        branch_id: String,
-        #[command(flatten)]
-        store: StoreArgs,
-    },
-    /// Show one durable guardian review operation.
+    /// Show one historical review operation.
     Show {
-        review: String,
-        #[command(flatten)]
-        store: StoreArgs,
-    },
-    /// Explicitly approve one review waiting for human judgment.
-    Approve {
-        review: String,
-        #[command(flatten)]
-        store: StoreArgs,
-    },
-    /// Explicitly deny one review waiting for human judgment.
-    Deny {
         review: String,
         #[command(flatten)]
         store: StoreArgs,
@@ -877,28 +838,9 @@ pub(crate) fn review(command: ReviewCommand) -> Result<u8> {
             let (store, actor) = store_and_actor(&o)?;
             print(&store.reviews(&actor)?, o.json)?;
         }
-        ReviewCommand::Pending {
-            session_id,
-            branch_id,
-            store: o,
-        } => {
-            let (store, actor) = store_and_actor(&o)?;
-            print(
-                &aw::approval_ui::pending_for_user(&store, &actor, &session_id, &branch_id)?,
-                o.json,
-            )?;
-        }
         ReviewCommand::Show { review, store: o } => {
             let (store, actor) = store_and_actor(&o)?;
             print(&store.review_status(&actor, &review)?, o.json)?;
-        }
-        ReviewCommand::Approve { review, store: o } => {
-            let (store, actor) = store_and_actor(&o)?;
-            print(&store.review_decide_human(&actor, &review, true)?, o.json)?;
-        }
-        ReviewCommand::Deny { review, store: o } => {
-            let (store, actor) = store_and_actor(&o)?;
-            print(&store.review_decide_human(&actor, &review, false)?, o.json)?;
         }
     }
     Ok(0)

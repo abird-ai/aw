@@ -457,15 +457,6 @@ Phase 34 also makes “persist paid result before branch CAS” a real crash bou
 
 SQLite Busy/Locked, maintenance, restart and restore-generation fencing remain database/control-plane outcomes only. None of them dispatch inference or convert an unknown attempt into a retry.
 
-## 20. Phase 50 guardian review recovery
+## 20. Recovery of historical planner and review attempts
 
-Guardian review is a distinct paid provider effect and follows the same no-replay rule as routing/planning.
-
-- `admitted` means no guardian provider intent was durably crossed; owner restart marks it `interrupted` rather than silently starting it later.
-- `started` means provider intent exists; owner restart marks it `unknown` and never replays the guardian call.
-- `pass`, `deny`, `waiting_human`, and `needs_evidence` are settled verdicts and survive restart.
-- a waiting human approval is a local durable policy state, not a provider effect, so it remains waiting across restart.
-- after `pass` or explicit human approval, `review_release` reconstructs and verifies the existing source join without inference. A crash between verdict settlement and release therefore does not require or permit another guardian call.
-- changing the parent account/model invocation identity invalidates release; human approval never authorizes redisclosure to a new provider destination.
-
-Guardian attempts consume the same delegation-root model-attempt/deadline/usage envelope as planner/worker calls. Unknown usage is not invented and unknown completion is not treated as a free retry.
+On exclusive owner restart the Store marks an old `admitted` review or planner operation `interrupted`. A `started` provider attempt becomes `unknown`. Previously settled verdicts, approval and release receipts remain inspectable by authorized readers. Pending human reviews stay pending. Recovery preserves the delegation root's usage and starts zero provider attempts. A new application-defined workflow needs its own ordinary Agent and authority.

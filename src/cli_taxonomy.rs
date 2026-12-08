@@ -99,8 +99,6 @@ const PREFIXES: &[(&str, &str)] = &[
     ("extension", "Extensions & hooks"),
     ("tools", "Tools & execution"),
     ("subagent", "Subagents & delegation"),
-    ("planner", "Planner & reviews"),
-    ("guardian", "Planner & reviews"),
     ("provider", "Provider & model"),
     ("model", "Provider & model"),
     ("account", "Account & security"),

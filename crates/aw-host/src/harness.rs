@@ -899,25 +899,6 @@ impl<T> PreparedHarness<T> {
         &self.definition.digest
     }
 
-    /// Capture the registered release owner, never its current value.
-    #[cfg(feature = "service")]
-    pub(crate) fn guardian_state_owner(
-        &self,
-        state: &ComponentRef,
-    ) -> Option<crate::service::harnesses::GuardianStateOwner> {
-        let owner = self.installed.selections.scoped_states.get(state)?;
-        if !matches!(
-            owner.contract.scope,
-            aw_agent_core::StateScope::SharedService(_)
-        ) {
-            return None;
-        }
-        Some(crate::service::harnesses::GuardianStateOwner {
-            contract: owner.contract.clone(),
-            publisher: owner.handle.clone().downcast().ok()?,
-        })
-    }
-
     /// Enroll one selected Write Tool against a direct, checked State dependency.
     /// Agent State requires the original `NativeAgentState<V>`; a named shared
     /// service requires a `Publisher<V>`. Enrollment never allocates a value.

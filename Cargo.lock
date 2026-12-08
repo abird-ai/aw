@@ -214,7 +214,6 @@ version = "0.15.0"
 dependencies = [
  "aw-agent-kernel",
  "aw-embedded-example",
- "aw-pipeline",
  "aw-routing",
  "aw-ui-extension",
  "futures-util",

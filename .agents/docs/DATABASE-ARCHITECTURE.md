@@ -656,6 +656,8 @@ A descendant reservation increments the same root `children_created`; running in
 
 ## Phase 46 — schema v30 bounded team topology
 
+The team, planner and joined-review schema descriptions below document historical writers. The current Store preserves their records for authorized inspection and resolves in-flight work on exclusive restart. New applications compose ordinary Agents. [Current role boundary](ARCHITECTURE.md#agent-roles-and-historical-planner-and-review-records)
+
 `030_team_topology.sql` adds `team_templates`, immutable `team_template_revisions`, `team_runs`, `team_run_members` and immutable `team_join_receipts`. Definitions are bounded typed data from `aw-pipeline`; no provider URL, credential/account/model ID, shell command, route candidate, worktree, budget, scheduler or executable code is stored.
 
 Team execution does not duplicate child transcript bodies into SQLite. `team_run_members` stores only the child relation/session links, answer digest and truncation evidence. Before a member is accepted, the store reconstructs the child Session's authoritative completed one-turn history and requires the imported answer to be exactly that answer or an explicitly truncated strict prefix. `team_join_receipts` stores only the ordered provenance manifest and joined digest. Join is accepted only when all required durable member receipts are completed and match the deterministic template-order join. Trusted-local direct remains exact-current-schema and therefore requires v30.

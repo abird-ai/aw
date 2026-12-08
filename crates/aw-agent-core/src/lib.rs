@@ -28,15 +28,11 @@ pub mod instructions;
 pub mod journal;
 pub mod limits;
 pub mod loop_strategy_registry;
-#[cfg(feature = "planner")]
-pub mod planner;
 pub mod provider;
 /// Hosted immutable publication with explicitly owned concurrent readers.
 pub mod publication;
 mod registry;
 pub mod retry;
-#[cfg(feature = "reviewer")]
-pub mod reviewer;
 #[cfg(feature = "routing")]
 pub mod routing;
 /// Session-bound orchestration service; the original Agent and journal stay authoritative.
@@ -100,8 +96,6 @@ pub use loop_strategy_registry::{
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
     LoopStrategyRegistryReader,
 };
-#[cfg(feature = "planner")]
-pub use planner::{PlannerExecutor, PlannerInput, PlannerJournal, PlannerResult};
 pub use provider::{CompletionFuture, DeltaSink, Provider};
 pub use provider::{
     DelegatedBinding, InvocationContext, InvocationScope, InvocationScopeLifecycle, ModelFuture,
@@ -111,8 +105,6 @@ pub use registry::{ComponentVersion, DriverRegistration, DriverVersion, SchemaRe
 pub use retry::{
     RetryPolicy as PreDispatchRetryPolicy, MAX_PRE_DISPATCH_RETRIES, MAX_PROVIDER_ATTEMPTS_PER_TURN,
 };
-#[cfg(feature = "reviewer")]
-pub use reviewer::{ReviewExecutor, ReviewInput, ReviewJournal, ReviewResult};
 #[cfg(feature = "routing")]
 pub use routing::{RoutingExecutor, RoutingInput, RoutingJournal, RoutingResult};
 pub use sandbox_driver::{

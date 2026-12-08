@@ -182,8 +182,10 @@ then replace the parts that make your agent distinctive.
 | **Environment** | Workspace sources, checkpoints and configured execution targets |
 | **Evaluation** | Case sets, scorers, comparisons and promotion policy |
 
-These examples use an active `aw` client. Component references such as
-`repo_context` and `plan_work_review` identify registered, typed implementations.
+The application defines what a reviewer or planner does. An Agent's name is
+a label. Its selected harness supplies its instructions and components, and
+the host enforces its grants. In this example, the application registers
+`repo_context` and `plan_work_review` and decides what to do with the result.
 
 ```rust
 use aw_host::{AgentSpec, HarnessDefinition};

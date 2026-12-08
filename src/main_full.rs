@@ -269,13 +269,13 @@ enum TopCommand {
         #[command(subcommand)]
         command: resources_cli::ScheduleCommand,
     },
-    /// Immutable bounded candidate-team templates for Agent team runs.
+    /// Inspect historical team templates.
     #[cfg(feature = "pipelines")]
     TeamTemplate {
         #[command(subcommand)]
         command: resources_cli::TeamTemplateCommand,
     },
-    /// Inspect and decide durable guardian review gates.
+    /// Inspect historical review operations.
     #[cfg(all(feature = "pipelines", feature = "routing"))]
     Review {
         #[command(subcommand)]
@@ -6548,20 +6548,18 @@ impl Host {
             }
 
             let mut operation_router = if let Some(service) = stable_agent_service.as_ref() {
-                Some(subagents::PolicyOperationRouter::new(
+                subagents::PolicyOperationRouter::new(
                     service.clone(),
                     agent.tool_binding_authority(),
                     subagents::PolicyOperationConfig::passthrough(),
-                )?)
-            } else if remote_execution.is_some() {
-                Some(subagents::PolicyOperationRouter::local(
+                )?
+            } else {
+                subagents::PolicyOperationRouter::local(
                     persistent.store.clone(),
                     agent.provider_accounts(),
                     agent.tool_binding_authority(),
                     subagents::PolicyOperationConfig::passthrough(),
-                )?)
-            } else {
-                None
+                )?
             };
             if let Some(binding) = remote_execution {
                 if binding.site != self.tools.execution_site {
@@ -6573,16 +6571,11 @@ impl Host {
                     "missing MCP runtime for remote execution site",
                 ))?;
                 let bridge = runtime.block_on(aw_mcp::connect_remote_bridge(&binding.endpoint))?;
-                operation_router = Some(
-                    operation_router
-                        .ok_or(Error::Storage("remote operation router missing"))?
-                        .with_remote_site(binding.site, bridge)?,
-                );
+                operation_router = operation_router.with_remote_site(binding.site, bridge)?;
             }
-            match operation_router {
-                Some(router) => self.tools.operation_router.replace(Arc::new(router))?,
-                None => self.tools.operation_router.clear()?,
-            }
+            self.tools
+                .operation_router
+                .replace(Arc::new(operation_router))?;
             if !web {
                 let canonical = agent
                     .execution_binding()
@@ -10521,6 +10514,20 @@ mod phase54_cli_tests {
                 command: Some(resources_cli::WorkspaceCommand::List { .. })
             })
         ));
+    }
+}
+
+#[cfg(all(test, feature = "pipelines", feature = "routing"))]
+#[test]
+fn historical_workflow_cli_exposes_only_list_and_show() {
+    use clap::Command;
+
+    for group in [
+        resources_cli::TeamTemplateCommand::augment_subcommands(Command::new("team-template")),
+        resources_cli::ReviewCommand::augment_subcommands(Command::new("review")),
+    ] {
+        let verbs: Vec<_> = group.get_subcommands().map(Command::get_name).collect();
+        assert_eq!(verbs, ["list", "show"]);
     }
 }
 

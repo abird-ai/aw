@@ -5,9 +5,8 @@ use aw::{
     LocalToolOptions, Result, ToolMode,
 };
 use aw_agent_core::{
-    AgentExecutionBinding, AuxiliaryInput, AuxiliaryKind, ExecutionOwnershipLease, PrincipalId,
-    ProviderAccounts, ProviderSelection, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
-    ToolSpec,
+    AgentExecutionBinding, ExecutionOwnershipLease, PrincipalId, ProviderAccounts,
+    ProviderSelection, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec,
 };
 #[cfg(feature = "routing")]
 use aw_agent_core::{
@@ -473,7 +472,6 @@ pub struct PolicyOperationConfig {
     policy: aw_policy::Policy,
     revision: u64,
     enabled: bool,
-    guardian: bool,
 }
 
 impl PolicyOperationConfig {
@@ -488,7 +486,6 @@ impl PolicyOperationConfig {
             },
             revision: 1,
             enabled: false,
-            guardian: false,
         }
     }
 
@@ -506,7 +503,6 @@ impl PolicyOperationConfig {
             policy,
             revision,
             enabled: true,
-            guardian: false,
         })
     }
 }
@@ -580,7 +576,7 @@ impl PolicyOperationRouter {
 
     fn delegation_service(&self) -> Result<&Service> {
         self.service.as_ref().ok_or(Error::Denied(
-            "operation route requires unavailable Agent delegation/guardian service",
+            "operation route requires unavailable Agent delegation service",
         ))
     }
 
@@ -875,7 +871,7 @@ impl PolicyOperationRouter {
                 Some(aw_policy::Strategy::DelegateAgent) => 2,
             },
             u8::from(policy.require_preferred),
-            u8::from(self.config.guardian),
+            0, // Reserved byte in the v1 deterministic policy digest.
         ]);
         hash.update(policy.max_model_rounds.unwrap_or(0).to_be_bytes());
         format!("{:x}", hash.finalize())
@@ -943,14 +939,50 @@ impl PolicyOperationRouter {
         arguments: &Value,
         original: Arc<dyn Tool>,
     ) -> Result<ToolOutput> {
-        let selected_remote_site = self.remote_sites.contains_key(&ctx.execution_site);
-        if !self.config.enabled && !selected_remote_site {
+        let passthrough =
+            !self.config.enabled && !self.remote_sites.contains_key(&ctx.execution_site);
+        let Some(scope) = ctx.scope.as_ref() else {
+            if passthrough {
+                ctx.check_cancellation()?;
+                return original.execute(ctx, arguments).await;
+            }
+            return Err(Error::Denied(
+                "policy operation routing requires a durable Session/branch",
+            ));
+        };
+        // An accepted ToolCall is located before contextual refs or new-policy
+        // preflight are evaluated. The original source/operation/arguments
+        // fingerprint is stable even when `^` or a relative target has moved.
+        let request_digest = Self::request_digest(operation, arguments);
+        let request_sha256 = format!("{request_digest:x}");
+        let prior_admission = self.store.policy_admission_replay(
+            &ctx.actor,
+            &scope.session_id,
+            &scope.branch_id,
+            ctx.turn_id,
+            &ctx.call_id,
+            &request_sha256,
+        )?;
+        if let Some(prior) = &prior_admission {
+            prior.request.require_current_policy()?;
+        }
+        let invocation = format!("turn:{}/call:{}", ctx.turn_id, ctx.call_id);
+        let committed_start = if Self::remote_effect(operation) {
+            self.store.remote_start_lookup_attempt(
+                &ctx.actor,
+                &scope.session_id,
+                &invocation,
+                &ctx.call_id,
+            )?
+        } else {
+            None
+        };
+        // Disabling routing cannot turn a previously admitted ToolCall into
+        // an untracked local operation. Its original policy still owns replay.
+        if passthrough && prior_admission.is_none() && committed_start.is_none() {
             ctx.check_cancellation()?;
             return original.execute(ctx, arguments).await;
         }
-        let scope = ctx.scope.as_ref().ok_or(Error::Denied(
-            "policy operation routing requires a durable Session/branch",
-        ))?;
         let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
             "policy operation routing requires an immutable Agent binding",
         ))?;
@@ -967,51 +999,36 @@ impl PolicyOperationRouter {
                 "policy operation source/actor is not an authenticated Host invocation",
             ));
         }
-        let invocation = format!("turn:{}/call:{}", ctx.turn_id, ctx.call_id);
-        if Self::remote_effect(operation) {
-            if let Some(existing) = self.store.remote_start_lookup_attempt(
-                &ctx.actor,
-                &scope.session_id,
-                &invocation,
-                &ctx.call_id,
-            )? {
-                if existing.intent.original_request_sha256[..]
-                    != Self::request_digest(operation, arguments)[..]
-                {
-                    return Err(Error::Conflict(
-                        "remote Start replay identity was reused with a changed original request",
-                    ));
-                }
-                let remote_arguments =
-                    Self::remote_arguments(operation, &existing.intent.canonical_ref, arguments)?;
-                if !self.remote_replay_payload_disclosed(&ctx, operation, &existing)? {
-                    return Ok(Self::withheld_remote_replay());
-                }
-                let bridge = self
-                    .remote_sites
-                    .get(&existing.provenance.source.site)
-                    .ok_or(Error::Conflict(
-                        "committed remote Start site is no longer connected; preserve the original attempt",
-                    ))?;
-                return bridge
-                    .call_effect(&ctx, operation, &remote_arguments, &existing)
-                    .await;
+        if let Some(existing) = committed_start {
+            if !prior_admission.as_ref().is_some_and(|prior| {
+                prior.id == existing.provenance.policy_admission_id
+                    && existing.provenance.branch_id == scope.branch_id
+            }) {
+                return Err(Error::Denied(
+                    "remote Start lost its original policy admission or branch",
+                ));
             }
+            if existing.intent.original_request_sha256[..] != request_digest[..] {
+                return Err(Error::Conflict(
+                    "remote Start replay identity was reused with a changed original request",
+                ));
+            }
+            let remote_arguments =
+                Self::remote_arguments(operation, &existing.intent.canonical_ref, arguments)?;
+            if !self.remote_replay_payload_disclosed(&ctx, operation, &existing)? {
+                return Ok(Self::withheld_remote_replay());
+            }
+            let bridge = self
+                .remote_sites
+                .get(&existing.provenance.source.site)
+                .ok_or(Error::Conflict(
+                "committed remote Start site is no longer connected; preserve the original attempt",
+            ))?;
+            return bridge
+                .call_effect(&ctx, operation, &remote_arguments, &existing)
+                .await;
         }
 
-        // An accepted ToolCall is located before contextual refs or new-policy
-        // preflight are evaluated. The original source/operation/arguments
-        // fingerprint is stable even when `^` or a relative target has moved.
-        let request_digest = Self::request_digest(operation, arguments);
-        let request_sha256 = format!("{request_digest:x}");
-        let prior_admission = self.store.policy_admission_replay(
-            &ctx.actor,
-            &scope.session_id,
-            &scope.branch_id,
-            ctx.turn_id,
-            &ctx.call_id,
-            &request_sha256,
-        )?;
         if let Some(prior) = prior_admission.as_ref() {
             match prior.state {
                 PolicyAdmissionState::Consumed => {
@@ -1041,7 +1058,7 @@ impl PolicyOperationRouter {
             }
         }
 
-        let current_selection = self.accounts.select_exact(&ctx.actor, &ctx.identity)?;
+        self.accounts.select_exact(&ctx.actor, &ctx.identity)?;
         original.validate(arguments)?;
         if ctx.execution_site.is_empty() {
             return Err(Error::Denied(
@@ -1111,7 +1128,6 @@ impl PolicyOperationRouter {
         }
         let policy_sha = self.policy_sha256();
         let authority_sha = evidence.authority_sha256();
-        let selected_for_guardian = self.config.guardian.then_some(current_selection);
         let request = PolicyAdmissionRequest {
             session_id: scope.session_id.clone(),
             branch_id: scope.branch_id.clone(),
@@ -1127,84 +1143,33 @@ impl PolicyOperationRouter {
             candidate_delegate_agent: effective
                 .routes()
                 .contains(aw_policy::Strategy::DelegateAgent),
-            guardian_required: self.config.guardian,
-            guardian_identity: selected_for_guardian
-                .as_ref()
-                .map(|selected| selected.identity().clone()),
-            guardian_site: selected_for_guardian
-                .as_ref()
-                .map(|selected| selected.identity().inference_executor.clone()),
+            guardian_required: false,
+            guardian_identity: None,
+            guardian_site: None,
             approval_scope: None,
             authorized_approvers: Vec::new(),
             approval_expires_at: None,
         };
         let claimed = self.store.policy_admission_claim(request)?;
 
-        let decided = if self.config.guardian {
-            let selected = selected_for_guardian
-                .as_ref()
-                .ok_or(Error::Denied("guardian selection disappeared"))?;
-            let scratch = Agent::builder_from_selection(
-                selected.clone(),
-                AgentOptions::new(
-                    selected.identity().account_id.clone(),
-                    selected.identity().model.clone(),
-                ),
-            )
-            .build()?;
-            let guardian_prompt = format!(
-                "Return strict JSON only with decision allow or deny and optional route local or delegate_agent. Operation: {}. Effect: {:?}. Site: {}. Target scope: {}. Do not request or infer hidden arguments.",
-                operation.semantic_name(),
-                ctx.effect,
-                ctx.execution_site,
-                target,
-            );
-            let input = AuxiliaryInput {
-                kind: AuxiliaryKind::Side,
-                messages: scratch
-                    .auxiliary_messages(selected, &guardian_prompt)
-                    .await?,
-                max_output_bytes: 8 * 1024,
-                timeout: self
-                    .delegation_service()?
-                    .inner
-                    .settings
-                    .request_timeout
-                    .min(Duration::from_secs(60)),
-            };
-            aw::policy_runtime::run_admission_guardian(
-                aw::policy_runtime::AdmissionGuardianRequest {
-                    store: &self.store,
-                    actor: &ctx.actor,
-                    request: claimed.request.clone(),
-                    authorized,
-                    selected,
-                    input: &input,
-                    decision_revision: self.config.revision,
-                },
-                ctx.cancelled(),
-            )
-            .await?
-        } else {
-            match claimed.state {
-                PolicyAdmissionState::Claimed => {
-                    let route = effective.strategy();
-                    let digest = Self::decision_digest(self.config.revision, route, "allow");
-                    self.store.policy_admission_record_decision(
-                        &scope.session_id,
-                        &claimed.id,
-                        aw_policy::PolicyDecision {
-                            decision: aw_policy::Decision::Allow,
-                            revision: self.config.revision,
-                            route: Some(route),
-                            approval_scope: None,
-                            narrow_ref: None,
-                        },
-                        &digest,
-                    )?
-                }
-                _ => claimed,
+        let decided = match claimed.state {
+            PolicyAdmissionState::Claimed => {
+                let route = effective.strategy();
+                let digest = Self::decision_digest(self.config.revision, route, "allow");
+                self.store.policy_admission_record_decision(
+                    &scope.session_id,
+                    &claimed.id,
+                    aw_policy::PolicyDecision {
+                        decision: aw_policy::Decision::Allow,
+                        revision: self.config.revision,
+                        route: Some(route),
+                        approval_scope: None,
+                        narrow_ref: None,
+                    },
+                    &digest,
+                )?
             }
+            _ => claimed,
         };
 
         if decided.state == PolicyAdmissionState::Consumed {
@@ -4972,10 +4937,7 @@ mod tests {
                     .iter()
                     .any(|message| message.content == "level2 task")
                 {
-                    assert_eq!(
-                        names,
-                        vec!["events_publish", "events_subscribe"]
-                    );
+                    assert_eq!(names, vec!["events_publish", "events_subscribe"]);
                     self.calls.fetch_add(1, Ordering::SeqCst);
                     sink("level2 answer")?;
                     return Ok(ModelReply {
@@ -4989,10 +4951,7 @@ mod tests {
                         ..Default::default()
                     });
                 }
-                assert_eq!(
-                    names,
-                    vec!["agent", "events_publish", "events_subscribe"]
-                );
+                assert_eq!(names, vec!["agent", "events_publish", "events_subscribe"]);
                 assert!(messages
                     .iter()
                     .any(|message| message.content == "level1 task"));
@@ -5161,14 +5120,7 @@ mod tests {
                     .iter()
                     .map(|tool| tool.name.as_str())
                     .collect::<Vec<_>>();
-                assert_eq!(
-                    names,
-                    vec![
-                        "events_publish",
-                        "events_subscribe",
-                        "read"
-                    ]
-                );
+                assert_eq!(names, vec!["events_publish", "events_subscribe", "read"]);
                 if messages
                     .last()
                     .is_some_and(|message| message.role == Role::Tool)
@@ -5450,7 +5402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_routing_planner_and_guardian_step_gate_use_same_parent_actor() {
+    async fn routing_and_summary_step_gates_use_same_parent_actor() {
         let owner = PrincipalId::new("local:decision-owner").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let accounts = ProviderAccounts::new("local").unwrap();
@@ -5536,8 +5488,7 @@ mod tests {
         // Host Step authorization never starts a paid decision, and requires
         // a real existing SQLite active parent Turn.
         for kind in [
-            aw_agent_core::DecisionKind::Planner,
-            aw_agent_core::DecisionKind::Guardian,
+            aw_agent_core::DecisionKind::Summary,
             aw_agent_core::DecisionKind::Routing,
         ] {
             assert!(bridge
@@ -5554,8 +5505,7 @@ mod tests {
             .await
             .unwrap();
         for kind in [
-            aw_agent_core::DecisionKind::Planner,
-            aw_agent_core::DecisionKind::Guardian,
+            aw_agent_core::DecisionKind::Summary,
             aw_agent_core::DecisionKind::Routing,
         ] {
             bridge
@@ -5565,12 +5515,12 @@ mod tests {
         let mut forged = context.clone();
         forged.execution_site = "subagent:forged".into();
         assert!(bridge
-            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Planner, &selected)
+            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Routing, &selected)
             .is_err());
         forged = context.clone();
         forged.scope.as_mut().unwrap().branch_id = "b_nonexistent".into();
         assert!(bridge
-            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Guardian, &selected)
+            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Summary, &selected)
             .is_err());
         forged = context.clone();
         forged.actor = PrincipalId::new("local:other").unwrap();
@@ -5595,7 +5545,7 @@ mod tests {
         forged = context.clone();
         forged.cancellation.cancel();
         assert!(bridge
-            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Planner, &selected)
+            .authorize_decision_step(&forged, aw_agent_core::DecisionKind::Routing, &selected)
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -5857,53 +5807,9 @@ mod tests {
         let local_config = PolicyOperationConfig::deterministic(local_policy, 11).unwrap();
         assert_eq!(local_config.policy, local_policy);
         assert_eq!(local_config.revision, 11);
-        assert!(!local_config.guardian);
         let local_router =
             PolicyOperationRouter::new(service.clone(), authority.clone(), local_config).unwrap();
-        // Original policy claim is factual; a cancelled causal owner may not start its guardian.
-        let guardian_router = PolicyOperationRouter::new(
-            service.clone(),
-            authority.clone(),
-            PolicyOperationConfig {
-                guardian: true,
-                ..local_config
-            },
-        )
-        .unwrap();
-        let causal = CancellationToken::new();
-        let mut guarded = base_context.clone();
-        guarded.call_id = "cancelled-guardian".into();
-        guarded.execution_scope = Some(
-            aw_agent_core::ExecutionOwnershipScope::from_trusted_host("/decision", causal.clone())
-                .unwrap(),
-        );
-        causal.cancel();
         let local_args = json!({"path":"local.txt"});
-        let op = OperationId::Fs(FsTool::Read);
-        assert!(matches!(
-            guardian_router
-                .execute(op, guarded.clone(), &local_args, native.clone())
-                .await,
-            Err(Error::Cancelled)
-        ));
-        let claim = store
-            .policy_admission_replay(
-                &actor,
-                &parent.id,
-                &branch.id,
-                guarded.turn_id,
-                &guarded.call_id,
-                &format!(
-                    "{:x}",
-                    PolicyOperationRouter::request_digest(op, &local_args)
-                ),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.state, PolicyAdmissionState::Claimed);
-        assert!(claim.guardian_input_sha256.is_none());
-        assert_eq!(native_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
         let local = local_router
             .execute(
                 OperationId::Fs(FsTool::Read),
@@ -5920,6 +5826,28 @@ mod tests {
             0,
             "deterministic Local policy must perform zero auxiliary/delegate model calls"
         );
+
+        // Even with routing turned off, replay cannot dispatch a consumed
+        // ToolCall a second time through the local passthrough.
+        let passthrough = PolicyOperationRouter::local(
+            store.clone(),
+            accounts.clone(),
+            authority.clone(),
+            PolicyOperationConfig::passthrough(),
+        )
+        .unwrap();
+        assert!(matches!(
+            passthrough
+                .execute(
+                    OperationId::Fs(FsTool::Read),
+                    base_context.clone(),
+                    &local_args,
+                    native.clone(),
+                )
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(native_calls.load(Ordering::SeqCst), 1);
 
         let mut participant_context = base_context.clone();
         participant_context.actor = participant.clone();
@@ -6135,7 +6063,7 @@ mod tests {
                     OperationId::Fs(FsTool::Read),
                     delegate_context,
                     &delegate_args,
-                    native,
+                    native.clone(),
                 )
                 .await
                 .is_err(),
@@ -6144,6 +6072,16 @@ mod tests {
         assert_eq!(native_calls.load(Ordering::SeqCst), 4);
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         assert_eq!(participant_provider_calls.load(Ordering::SeqCst), 2);
+
+        let mut fresh = base_context;
+        fresh.call_id = "fresh-passthrough".into();
+        let output = passthrough
+            .execute(OperationId::Fs(FsTool::Read), fresh, &local_args, native)
+            .await
+            .unwrap();
+        assert_eq!(output.content, "native:local.txt");
+        assert_eq!(native_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

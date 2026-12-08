@@ -622,8 +622,7 @@ pub async fn execute_with_strategy(
     }
 }
 
-/// A zero-guardian local host. Current grants still come from ToolPolicy and
-/// the adapter's exact native resource controls, not this preference.
+/// A local host constrained by ToolPolicy and the adapter's native resource grants.
 pub struct LocalHost<'a> {
     actor: PrincipalId,
     tools: &'a LocalToolOptions,

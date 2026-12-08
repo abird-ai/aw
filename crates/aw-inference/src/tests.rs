@@ -481,6 +481,64 @@ async fn summary_v2_worker_rejects_changed_evidence_before_provider_use() {
     h.close().await;
 }
 #[tokio::test]
+async fn historical_invocation_cannot_start_a_device_call() {
+    let mut h = Harness::start("text").await;
+    let admission = format!("pa_{}", "cd".repeat(32));
+    let strategy_purpose = |kind| {
+        serde_json::json!({
+            "kind": kind,
+            "operation_id": "op_recorded",
+            "input_sha256": "ab".repeat(32),
+            "strategy_revision_id": "strategy_recorded"
+        })
+    };
+    let auxiliary = |kind: &str, id: &str| {
+        serde_json::json!({
+            "kind": "auxiliary",
+            "auxiliary_kind": kind,
+            "operation_id": id,
+            "input_sha256": "ab".repeat(32)
+        })
+    };
+    for recorded in [
+        strategy_purpose("planner"),
+        strategy_purpose("guardian"),
+        auxiliary("side", &admission),
+        auxiliary("title", &admission),
+    ] {
+        h.request.context.purpose = serde_json::from_value(recorded).unwrap();
+        h.tx.send(&h.request).await.unwrap();
+        assert!(matches!(
+            h.events().await.last(),
+            Some(Event::Failed {
+                code: Failure::Denied,
+                ..
+            })
+        ));
+    }
+    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    // A denied request consumes no receipt. The same Turn/ordinal can still
+    // serve a permitted side or title under the existing grant.
+    for (ordinal, purpose) in [
+        (1, auxiliary("side", "pa_user_authored")),
+        (1, auxiliary("title", "aux_title")),
+        (1, auxiliary("side", &format!("pa_{}", "AB".repeat(32)))),
+        (2, auxiliary("side", &admission)),
+    ] {
+        h.request.context.purpose = serde_json::from_value(purpose).unwrap();
+        h.request.context.ordinal = ordinal;
+        h.request.id = Request::identity(&h.request.context).unwrap();
+        h.tx.send(&h.request).await.unwrap();
+        assert!(matches!(
+            h.events().await.last(),
+            Some(Event::Finished { .. })
+        ));
+        h.request.context.turn_id += 1;
+    }
+    assert_eq!(h.calls.load(Ordering::SeqCst), 4);
+    h.close().await;
+}
+#[tokio::test]
 async fn legacy_chat_grant_does_not_authorize_worker_summary() {
     let (mut g, r) = summary_fixture();
     g.version = 1;

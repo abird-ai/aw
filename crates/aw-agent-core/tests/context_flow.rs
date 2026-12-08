@@ -258,6 +258,20 @@ fn selection(a: &Agent) -> ProviderSelection {
         .unwrap()
 }
 #[test]
+fn historical_invocation_purposes_round_trip() {
+    for kind in ["planner", "guardian"] {
+        let recorded = serde_json::json!({
+            "kind": kind,
+            "operation_id": "op_recorded",
+            "input_sha256": "a".repeat(64),
+            "strategy_revision_id": "strategy_recorded"
+        });
+        let purpose: InvocationPurpose = serde_json::from_value(recorded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(purpose).unwrap(), recorded);
+    }
+}
+
+#[test]
 fn preparation_and_executor_creation_are_no_inference() {
     let (a, c, _, _) = setup(false, false, false, false);
     a.summary_executor().unwrap();

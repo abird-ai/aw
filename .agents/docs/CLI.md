@@ -780,10 +780,8 @@ aw net --help
 `/resume SESSION [BRANCH]`, Session-tree clicks and command-palette Session selection reactivate the selected durable Agent in its own saved working directory/tool root/profile/model binding. They do not reinterpret that Session under the currently active Agent's root. Real binding changes still require an explicit new/import/transfer flow; ordinary caller-supplied resume under a different root continues to fail closed.
 
 
-### Decide a pending guardian review
+### Inspect historical workflows
 
-After the native owner exits, run `aw review pending SESSION BRANCH --state-dir DIR` as the requesting OS user. Use `aw review approve REVIEW` or `aw review deny REVIEW` with the same state directory. If the reply is lost, `aw review show REVIEW --state-dir DIR --output-json` returns the saved decision and any later release receipt. The parent host separately requests the evidence. [Runnable example](../../examples/sdk-host/README.md#decide-a-specialist-review-after-the-owner-exits)
+Use `aw review list` and `aw review show REVIEW` to inspect recorded review state and decisions. Use `aw team-template list` and `aw team-template show TEAM` for previously saved templates. The caller must still have the required Store access. Existing pending model reviews remain closed to approval and evidence release.
 
-### Historical planner/team/guardian model routes
-
-The unified Jobs + Agent hard cutover removes the old `team`, `plan`, `review_release` and `subagent` model routes and their route-specific CLI activation flags. Durable team/planner/review records and typed administrative review commands may remain available for inspection/history, but they do not add model tools or release evidence into a later model turn. Model-directed child work is exposed only through the canonical `agent` constructor; routing, provider/account/model, tools, worktree, depth and budgets remain host-owned.
+For new workflows, create Agents through the ordinary `agent` constructor or the attached `agents.create` operation. Supply their purpose in the selected harness and task. The calling application owns member selection, ordering, approvals and result interpretation. [SDK guide](SDK.md#select-a-new-agents-first-revision)

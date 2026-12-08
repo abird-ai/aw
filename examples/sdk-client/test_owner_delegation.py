@@ -1,5 +1,6 @@
 """Run a selected child from an actual parent Turn, then recover its funding and first result."""
 import argparse
+from dataclasses import dataclass
 from http.server import HTTPServer
 import json
 from pathlib import Path
@@ -11,16 +12,27 @@ from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, wai
 from test_owner_resume_run import tool
 
 
-PARENT = "Prepare a reviewer and delegate the review."
-TASK = "Review the proposed change."
-INSTRUCTION = "Report the most important finding first."
-ANSWER = "The proposed change fixes the boundary."
+@dataclass(frozen=True)
+class RoleExample:
+    name: str
+    instruction: str
+    task: str
+    answer: str
+
+    def parent_task(self):
+        return f"Prepare a {self.name} and delegate this task: {self.task}"
 
 
-def reviewer():
+REVIEW = RoleExample("reviewer", "Report the most important finding first.",
+                     "Review the proposed change.", "The proposed change fixes the boundary.")
+PLAN = RoleExample("planner", "Give an ordered plan with a check for each step.",
+                   "Plan the boundary fix.", "1. Reproduce the empty input. 2. Fix and rerun the case.")
+
+
+def child_definition(example):
     slots = {role: {"role": role, "owner": "aw.cli", "id": "created-agent", "revision": "fixed-v1",
                     "contract_version": 1} for role in ("context", "strategy", "route", "toolset")}
-    return {"definition_schema": 1, "name": "reviewer", "instructions": [INSTRUCTION],
+    return {"definition_schema": 1, "name": example.name, "instructions": [example.instruction],
             **slots, "components": [{"component": slot} for slot in slots.values()],
             "limits": {"max_model_rounds": 1, "max_tool_calls": 0, "max_children": 64,
                        "max_depth": 8, "max_output_bytes": 4096}}
@@ -29,26 +41,28 @@ def reviewer():
 class DelegationProvider(Provider):
     def respond(self, request, number):
         assert request["model"] == "fixture", request["model"]
+        example = self.server.example
         messages = request["messages"]
         last = messages[-1]
         if number == 1:
-            assert last["role"] == "user" and PARENT in last["content"], last
-            self.completion(tool=("harness", {"operation_key": "prepare-reviewer", "definition": reviewer()}))
+            assert last["role"] == "user" and example.parent_task() in last["content"], last
+            self.completion(tool=("harness", {"operation_key": f"prepare-{example.name}", "definition": child_definition(example)}))
         elif number == 2:
             assert last["role"] == "tool", last
             candidate = json.loads(last["content"])
-            self.completion(tool=("agent", {"title": "Reviewer", "task": TASK, "background": False,
+            self.completion(tool=("agent", {"title": example.name, "task": example.task, "background": False,
                                            "harness_revision": candidate["revision"]}))
         elif number == 3:
-            assert last["role"] == "user" and TASK in last["content"], last
-            assert any(INSTRUCTION in m["content"] for m in messages if m["role"] == "system"), messages
-            self.completion(answer=ANSWER, usage={"prompt_tokens": 6, "completion_tokens": 4})
+            assert last["role"] == "user" and example.task in last["content"], last
+            assert any(example.instruction in m["content"] for m in messages if m["role"] == "system"), messages
+            self.completion(answer=example.answer, usage={"prompt_tokens": 6, "completion_tokens": 4})
         else:
-            assert number == 4 and last["role"] == "tool" and ANSWER in last["content"], last
-            self.completion(answer="Review received.")
+            assert number == 4 and last["role"] == "tool" and example.answer in last["content"], last
+            self.completion(answer="Child result received.")
 
 
 def exercise(root, aw, observer, provider):
+    example = provider.example
     env = owner_env(root)
     socket = root / "owner.sock"
     state = root / "state"
@@ -63,8 +77,8 @@ def exercise(root, aw, observer, provider):
     # Only this native foreground parent has received the delegation grant.
     output = run([aw, *args, "--output-print", "--subagent-enabled", "--subagent-tools", "off",
                   "--subagent-max-model-attempts", "1", "--tools-mode", "read-only",
-                  "--tools-allow", "harness", PARENT])
-    assert b"Review received." in output, output
+                  "--tools-allow", "harness", example.parent_task()])
+    assert b"Child result received." in output, output
 
     listing = json.loads(run([aw, "subagent", "list", "--state-dir", state, "--output-json"]))
     entry, = listing["subagents"]
@@ -76,7 +90,7 @@ def exercise(root, aw, observer, provider):
     turn, = parent["history"]["turns"]
     prepare, delegate = turn["tool_records"]
     assert [t["call"]["name"] for t in (prepare, delegate)] == ["harness", "agent"]
-    assert delegate["execution_site"] == "local" and turn["prompt"] == PARENT, turn
+    assert delegate["execution_site"] == "local" and turn["prompt"] == example.parent_task(), turn
     candidate = json.loads(prepare["output"]["content"])
     summary = delegate["output"]["content"].splitlines()[0].split()
     child = summary[0]
@@ -96,12 +110,16 @@ def exercise(root, aw, observer, provider):
     assert budget["children_created"] == budget["model_attempts_started"] == budget["model_attempts_finished"] == 1, budget
     assert (budget["input_tokens_known"], budget["output_tokens_known"], budget["calls_without_complete_usage"]) == (6, 4, 0), budget
 
+    child_history = json.loads(run([aw, "session", "show", child_session, "--state-dir", state, "--output-json"]))
+    child_turn, = child_history["history"]["turns"]
+    assert child_turn["prompt"] == example.task and not child_turn["tool_records"], child_turn
+
     # Inspect uses the original parent's current grant; this is a model delegation.
     with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", "--session-id", session,
                          *args], root, env, expect_resources=True) as (inspect, _, _):
         assert tool(inspect, "aw_system_describe")["origin_agent_ref"] == candidate["scope_agent_ref"]
         value = tool(inspect, "aw_jobs_get", ref=target)["value"]
-        assert value["job"]["execution_ref"] == target and value["job"]["observation"]["result"]["answer"] == ANSWER, value
+        assert value["job"]["execution_ref"] == target and value["job"]["observation"]["result"]["answer"] == example.answer, value
         selected = value["admitted_harness"]
         assert selected["status"] == "bound" and selected["binding"]["agent_ref"] == child, selected
         binding = selected["binding"]
@@ -126,11 +144,12 @@ if __name__ == "__main__":
     parser.add_argument("--aw", required=True, type=Path)
     parser.add_argument("--observer", required=True, type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="aw-delegate-") as tmp, HTTPServer(("127.0.0.1", 0), DelegationProvider) as server:
-        server.calls = 0
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            exercise(Path(tmp), args.aw.resolve(), args.observer.resolve(), server)
-        finally:
-            server.shutdown()
-    print("Owner-funded first child Turn recovered with its admitted revision and one metered fixture call.")
+    for example in (REVIEW, PLAN):
+        with tempfile.TemporaryDirectory(prefix="aw-delegate-") as tmp, HTTPServer(("127.0.0.1", 0), DelegationProvider) as server:
+            server.example, server.calls = example, 0
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                exercise(Path(tmp), args.aw.resolve(), args.observer.resolve(), server)
+            finally:
+                server.shutdown()
+        print(f"Recovered the application-defined {example.name} through Rust and MCP: one child, one budgeted child call.")

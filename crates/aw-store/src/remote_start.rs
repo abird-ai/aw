@@ -245,11 +245,16 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let key = attempt_key(actor, session, &intent)?;
         if let Some(existing) = current_by_key(&tx, &key)? {
-            if existing.intent != intent {
+            if existing.intent != intent
+                || existing.provenance.policy_admission_id != policy_admission.id
+            {
                 return Err(Error::Conflict(
-                    "remote Start attempt identity was reused with changed intent",
+                    "remote Start attempt identity was reused with changed intent or policy admission",
                 ));
             }
+            policy_admission::fact_in(&tx, session, &existing.provenance.policy_admission_id)?
+                .request
+                .require_current_policy()?;
             db(tx.commit())?;
             return Ok(existing);
         }
@@ -812,6 +817,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(replay, legacy);
+        assert!(migrated
+            .remote_start_authorize(
+                &actor,
+                &session,
+                policy(&legacy.provenance.policy_admission_id),
+                legacy.intent.clone(),
+                source(),
+                issuer(),
+            )
+            .is_err());
         assert!(
             replay.provenance.issuer.is_none(),
             "v35 historical Start must remain exact rather than minting v36 issuer evidence"

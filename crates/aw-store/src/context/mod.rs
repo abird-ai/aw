@@ -1507,7 +1507,7 @@ fn authorize_model_context_after_append_authorized(
     authorize_model_sources(c, &identity.actor, &refs, &identity.account_id)?;
     Ok(pending)
 }
-pub(crate) fn node_dependency_refs(c: &Connection, node: &str) -> Result<Vec<EvidenceRef>> {
+fn node_dependency_refs(c: &Connection, node: &str) -> Result<Vec<EvidenceRef>> {
     let mut refs = Vec::new();
     let authority = authority(c)?;
     for (session_id, node_id) in dependencies(c, node)? {
@@ -1522,7 +1522,7 @@ pub(crate) fn node_dependency_refs(c: &Connection, node: &str) -> Result<Vec<Evi
     Ok(refs)
 }
 
-pub(crate) fn authorize_model_sources(
+fn authorize_model_sources(
     c: &Connection,
     actor: &PrincipalId,
     refs: &[EvidenceRef],

@@ -2,7 +2,8 @@
 //! Request data deliberately has no endpoint, key, env, file root or command field.
 use crate::{Error, Result};
 use aw_agent_core::{
-    CompletionMeta, InvocationContext, Message, ModelReply, Role, ToolCall, ToolSpec,
+    CompletionMeta, InvocationContext, InvocationPurpose, Message, ModelReply, Role, ToolCall,
+    ToolSpec,
 };
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -422,6 +423,9 @@ impl WireTool {
         }
     }
 }
+/// A live device invocation. Earlier Store policy admissions used the first
+/// side/title attempt with an operation ID of `pa_` plus 64 lowercase hex
+/// digits. That combination is reserved for reading historical records.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -455,6 +459,28 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         if self.version != VERSION || self.id != Self::identity(&self.context)? {
             return Err(Error::Protocol("invalid inference request identity"));
+        }
+        let historical = match &self.context.purpose {
+            InvocationPurpose::LegacyPlanner { .. } | InvocationPurpose::LegacyGuardian { .. } => {
+                true
+            }
+            InvocationPurpose::Auxiliary {
+                operation_id,
+                auxiliary_kind,
+                ..
+            } => {
+                self.context.ordinal == 1
+                    && matches!(auxiliary_kind.as_str(), "side" | "title")
+                    && operation_id
+                        .strip_prefix("pa_")
+                        .is_some_and(aw_agent_core::valid_digest)
+            }
+            _ => false,
+        };
+        if historical {
+            return Err(Error::Denied(
+                "historical invocation cannot start device inference",
+            ));
         }
         unhex(&self.epoch)?;
         let public: Vec<_> = self

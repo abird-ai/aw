@@ -190,13 +190,13 @@ batch Graph execution distinct, including the current nested-batch restriction.
 
 Exercise plan/work/review with an application-defined repair limit, specialist
 delegation with an explicit join, and routing among authorized models as SDK recipes.
-A reviewer is an ordinary Agent created with a selected harness. The user supplies
-its instructions, allowed tools and optional skills or MCP tools. The host grants
-access and enforces execution, disclosure and spending limits. The calling
-application interprets the answer and owns any approval or repair workflow.
-Use the same Agent, Input, Turn and receipt paths as other roles. Extend a shared
-primitive only when a concrete consumer exposes a missing capability. The
-historical guardian executor and its stored records have existing callers.
+Planners, reviewers and specialists are ordinary Agents created with a selected
+harness. The user supplies instructions, allowed tools and optional skills or
+MCP tools within the host’s grants. The application chooses team membership,
+joins, approval, repair and output formats. A built-in application role requires
+explicit project-owner authorization. Historical planner, team and review
+records support inspection. Exercise new roles through the same Agent, Input,
+Turn and receipt paths.
 
 Stop/continue decisions are bounded proposals at existing safe points.
 Hook Next/Defer semantics and the original continuation owner remain unchanged.

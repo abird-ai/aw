@@ -10,7 +10,7 @@ description = "Explicit SQLite session trees and durable journal for the aw agen
 [features]
 default = []
 multiplayer = ["dep:aw-collab"]
-pipelines = ["dep:aw-pipeline", "aw-agent-core/planner", "aw-agent-core/reviewer"]
+pipelines = ["dep:aw-pipeline"]
 routing = ["dep:aw-routing", "aw-agent-core/routing"]
 
 [dependencies]
@@ -41,8 +41,3 @@ aw-agent-kernel = { version = "=0.15.0", path = "../aw-agent-kernel" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-
-[[example]]
-name = "specialist_review"
-path = "../../examples/sdk-host/src/specialist_review/main.rs"
-required-features = ["pipelines", "routing"]
