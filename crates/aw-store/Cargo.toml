@@ -41,3 +41,8 @@ aw-agent-kernel = { version = "=0.15.0", path = "../aw-agent-kernel" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[[example]]
+name = "specialist_review"
+path = "../../examples/sdk-host/src/specialist_review/main.rs"
+required-features = ["pipelines", "routing"]

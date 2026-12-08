@@ -1,3 +1,5 @@
+mod delegated;
+
 use super::*;
 use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,

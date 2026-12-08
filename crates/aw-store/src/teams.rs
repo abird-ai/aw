@@ -838,35 +838,19 @@ impl SessionStore {
                 ));
             }
             let authoritative = &child_history.turns[0].answer;
-            let answer = if stored.answer_truncated {
-                if authoritative.len() <= MAX_TEAM_MEMBER_IMPORT_BYTES {
-                    return Err(Error::Conflict(
-                        "team member truncation receipt does not match authoritative answer",
-                    ));
-                }
-                let mut end = MAX_TEAM_MEMBER_IMPORT_BYTES;
-                while !authoritative.is_char_boundary(end) {
-                    end -= 1;
-                }
-                authoritative[..end].to_owned()
-            } else {
-                if authoritative.len() > MAX_TEAM_MEMBER_IMPORT_BYTES {
-                    return Err(Error::Conflict(
-                        "team member untruncated receipt exceeds import bound",
-                    ));
-                }
-                authoritative.clone()
-            };
-            let digest = format!("{:x}", Sha256::digest(answer.as_bytes()));
-            if stored.answer_sha256.as_deref() != Some(digest.as_str()) {
-                return Err(Error::Conflict(
-                    "team member authoritative answer no longer matches durable receipt",
-                ));
-            }
+            let answer = crate::joined_import::recover(
+                authoritative,
+                stored.answer_truncated,
+                stored.answer_sha256.as_deref(),
+                MAX_TEAM_MEMBER_IMPORT_BYTES,
+            )
+            .ok_or(Error::Conflict(
+                "team member authoritative answer no longer matches durable receipt",
+            ))?;
             imports.push(TeamJoinMember {
                 id: member.id.clone(),
                 role: member.role.clone(),
-                answer,
+                answer: answer.to_owned(),
                 answer_truncated: stored.answer_truncated,
             });
         }

@@ -5,14 +5,14 @@ use aw::{
     LocalToolOptions, Result, ToolMode,
 };
 use aw_agent_core::{
-    AgentExecutionBinding, AuxiliaryInput, AuxiliaryKind, ExecutionOwnershipLease,
-    InvocationIdentity, JournalEntry, JournalFuture, PrincipalId, ProviderAccounts,
-    ProviderSelection, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec,
-    TurnJournal, TurnStart,
+    AgentExecutionBinding, AuxiliaryInput, AuxiliaryKind, ExecutionOwnershipLease, PrincipalId,
+    ProviderAccounts, ProviderSelection, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
+    ToolSpec,
 };
 #[cfg(feature = "routing")]
 use aw_agent_core::{
-    InvocationContext, RoutingExecutor, RoutingInput, RoutingJournal, RoutingResult,
+    InvocationContext, InvocationIdentity, JournalFuture, RoutingExecutor, RoutingInput,
+    RoutingJournal, RoutingResult,
 };
 use aw_host::{
     execute_with_strategy, AuthenticatedToolGrantEvidence, DelegateAdmissionAuthority,
@@ -226,169 +226,6 @@ struct Inner {
     active_background: AtomicUsize,
     child_actors: Option<crate::child_actors::Service>,
     agent_jobs: Mutex<Option<Arc<aw::agent_jobs::Router>>>,
-}
-
-struct BudgetJournal {
-    inner: aw_store::SessionHandle,
-    store: SessionStore,
-    actor: aw_agent_core::PrincipalId,
-    root_id: String,
-}
-impl TurnJournal for BudgetJournal {
-    fn validate_harness<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner.validate_harness(identity, prompt, harness)
-    }
-    fn validate_admitted_harness<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner
-            .validate_admitted_harness(turn_id, identity, prompt, harness)
-    }
-    fn validate_admitted_context<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner
-            .validate_admitted_context(turn_id, identity, prompt, harness, segment)
-    }
-    fn begin_with_harness<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: aw_agent_core::HarnessExecutionPin,
-    ) -> JournalFuture<'a, ()> {
-        self.inner.begin_with_harness(start, harness)
-    }
-    fn begin_with_context<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner.begin_with_context(start, harness, capture)
-    }
-    fn begin_with_context_projection<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-        projection: Option<aw_agent_core::ContextProjection>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner
-            .begin_with_context_projection(start, harness, capture, projection)
-    }
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
-        self.inner.validate_context()
-    }
-    fn validate_context_as<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        self.inner.validate_context_as(identity)
-    }
-    fn validate_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        self.inner.validate_context_for_segment(identity, segment)
-    }
-    fn additional_context(&self) -> JournalFuture<'_, Vec<aw_agent_core::ContextBlock>> {
-        self.inner.additional_context()
-    }
-    fn additional_context_as<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
-        self.inner.additional_context_as(identity)
-    }
-    fn additional_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
-        self.inner.additional_context_for_segment(identity, segment)
-    }
-    fn prepare_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, aw_agent_core::PreparedContextBlocks> {
-        self.inner.prepare_context_for_segment(identity, segment)
-    }
-    fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
-        self.inner.requires_output_gate()
-    }
-    fn owner_incarnation(&self) -> Option<&str> {
-        self.inner.owner_incarnation()
-    }
-    fn invocation_scope(&self) -> Result<Option<aw_agent_core::InvocationScope>> {
-        self.inner.invocation_scope()
-    }
-    fn bind_event_input(&self, delivery_id: &str) -> Result<()> {
-        self.inner.bind_event_input(delivery_id)
-    }
-    fn clear_event_input(&self, delivery_id: &str) -> Result<()> {
-        self.inner.clear_event_input(delivery_id)
-    }
-    fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
-        self.inner.begin(start)
-    }
-    fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
-        match entry {
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            } => Box::pin(async move {
-                self.inner
-                    .start_delegated_invocation(
-                        &self.root_id,
-                        turn_id,
-                        ordinal,
-                        identity,
-                        tool_declarations,
-                    )
-                    .await
-            }),
-            JournalEntry::InvocationFinished { record } => Box::pin(async move {
-                self.inner
-                    .append(
-                        turn_id,
-                        JournalEntry::InvocationFinished {
-                            record: record.clone(),
-                        },
-                    )
-                    .await?;
-                self.store.finish_delegation_model_attempt(
-                    &self.actor,
-                    &self.root_id,
-                    self.inner.session_id(),
-                    turn_id,
-                    &record,
-                )
-            }),
-            entry => self.inner.append(turn_id, entry),
-        }
-    }
-    fn finish<'a>(&'a self, turn: aw_agent_core::Turn) -> JournalFuture<'a, ()> {
-        self.inner.finish(turn)
-    }
-    fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
-        self.inner.acknowledge(note)
-    }
 }
 
 #[cfg(feature = "routing")]
@@ -2922,12 +2759,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 inner
                     .store
                     .activate(&resource_owner, &child.id, &child_branch.id)?;
-            let journal: Arc<dyn TurnJournal> = Arc::new(BudgetJournal {
-                inner: handle,
-                store: inner.store.clone(),
-                actor: resource_owner.clone(),
-                root_id: root.id.clone(),
-            });
+            let journal = Arc::new(handle.with_delegation_budget(root.id.clone()));
             agent.load_history(view.history, Some(journal))?;
             let execution =
                 inner
@@ -5815,7 +5647,7 @@ mod tests {
         );
     }
 
-    fn policy_read_context(identity: InvocationIdentity) -> ToolContext {
+    fn policy_read_context(identity: aw_agent_core::InvocationIdentity) -> ToolContext {
         ToolContext {
             actor: identity.actor.clone(),
             turn_id: 1,
@@ -7193,15 +7025,11 @@ mod tests {
 
         // The budget wrapper preserves the original child's harness authority
         // gate before any context projection or model attempt reservation.
-        let child_journal = BudgetJournal {
-            inner: store
-                .activate(&actor, &child_session, &child_binding.branch_id)
-                .unwrap()
-                .1,
-            store: store.clone(),
-            actor: actor.clone(),
-            root_id: relations[0].delegation_root_id.clone().unwrap(),
-        };
+        let child_journal = store
+            .activate(&actor, &child_session, &child_binding.branch_id)
+            .unwrap()
+            .1
+            .with_delegation_budget(relations[0].delegation_root_id.clone().unwrap());
         child_journal
             .validate_harness(&identity, "child continuation", None)
             .await

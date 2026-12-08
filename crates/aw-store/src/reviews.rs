@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose, ReviewInput,
-    ReviewJournal, ReviewResult,
+    HarnessExecutionScope, InvocationContext, InvocationIdentity, InvocationPurpose,
+    ProviderSelection, ReviewExecutor, ReviewInput, ReviewJournal, ReviewResult,
 };
 use aw_pipeline::{
     review_verdict_sha256, text_sha256, ReviewDecision, ReviewSourceKind, ReviewVerdict,
@@ -82,11 +82,55 @@ pub struct ReleasedReviewEvidence {
     pub evidence: String,
 }
 
+/// Select an original joined result and the host's guardian policy for this admission.
+pub struct JoinedReviewRequest<'a> {
+    pub source_kind: ReviewSourceKind,
+    pub source_id: &'a str,
+    pub source_sha256: &'a str,
+    pub strategy_revision_id: &'a str,
+    pub objective: &'a str,
+    pub policy: &'a str,
+    pub timeout_seconds: u64,
+}
+
+/// Native guardian admission. Only the authorized executor receives the reconstructed input.
+pub struct PreparedJoinedReview {
+    store: SessionStore,
+    operation: ReviewOperationInfo,
+    input: ReviewInput,
+}
+
+impl PreparedJoinedReview {
+    /// Durable state observed at admission or replay. Use review_status for a fresh observation.
+    pub fn operation(&self) -> &ReviewOperationInfo {
+        &self.operation
+    }
+
+    /// Dispatch an admitted operation through the original review journal. A pinned parent
+    /// requires its matching native executor. The parent releases reviewed evidence separately.
+    pub async fn execute(
+        self,
+        executor: &ReviewExecutor,
+        guardian: &ProviderSelection,
+        cancel: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<ReviewResult> {
+        if guardian.identity() != &self.operation.guardian_identity {
+            return Err(Error::Denied(
+                "guardian selection differs from admitted review",
+            ));
+        }
+        let mut journal = self
+            .store
+            .review_journal(guardian.identity().actor.clone(), &self.operation.id)?;
+        journal.require_parent_harness = true;
+        executor
+            .execute(guardian, &self.input, &journal, cancel)
+            .await
+    }
+}
+
 struct ReviewSource {
     root_id: String,
-    parent_session_id: String,
-    parent_branch_id: String,
-    parent_turn_id: u64,
     joined_text: String,
     joined_sha256: String,
 }
@@ -264,18 +308,19 @@ fn review_source_in(
     c: &Connection,
     kind: ReviewSourceKind,
     source_id: &str,
+    (session, branch, turn): (&str, &str, u64),
 ) -> Result<ReviewSource> {
     match kind {
         ReviewSourceKind::Team => {
-            let row: Option<(String, String, u64, String)> = db(c
+            let state: Option<String> = db(c
                 .query_row(
-                    "SELECT parent_session_id,parent_branch_id,parent_turn_id,state
-                     FROM team_runs WHERE id=?1",
-                    [source_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    "SELECT state FROM team_runs WHERE id=?1 AND parent_session_id=?2
+                     AND parent_branch_id=?3 AND parent_turn_id=?4",
+                    params![source_id, session, branch, turn],
+                    |r| r.get(0),
                 )
                 .optional())?;
-            let Some((parent_session_id, parent_branch_id, parent_turn_id, state)) = row else {
+            let Some(state) = state else {
                 return Err(Error::Denied("team review source unavailable"));
             };
             if state != "joined" {
@@ -285,7 +330,7 @@ fn review_source_in(
                 .query_row(
                     "SELECT id FROM delegation_roots
                      WHERE root_session_id=?1 AND root_branch_id=?2 AND root_turn_id=?3",
-                    params![parent_session_id, parent_branch_id, parent_turn_id],
+                    params![session, branch, turn],
                     |r| r.get(0),
                 )
                 .optional())?;
@@ -295,24 +340,20 @@ fn review_source_in(
             let receipt = SessionStore::reconstruct_team_join_in(c, source_id)?;
             Ok(ReviewSource {
                 root_id,
-                parent_session_id,
-                parent_branch_id,
-                parent_turn_id,
                 joined_text: receipt.joined_text,
                 joined_sha256: receipt.joined_sha256,
             })
         }
         ReviewSourceKind::Planner => {
-            let row: Option<(String, String, String, u64, String)> = db(c
+            let row: Option<(String, String)> = db(c
                 .query_row(
-                    "SELECT root_id,parent_session_id,parent_branch_id,parent_turn_id,state
-                     FROM planner_operations WHERE id=?1",
-                    [source_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    "SELECT root_id,state FROM planner_operations WHERE id=?1 AND parent_session_id=?2
+                     AND parent_branch_id=?3 AND parent_turn_id=?4",
+                    params![source_id, session, branch, turn],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional())?;
-            let Some((root_id, parent_session_id, parent_branch_id, parent_turn_id, state)) = row
-            else {
+            let Some((root_id, state)) = row else {
                 return Err(Error::Denied("planner review source unavailable"));
             };
             if state != "joined" {
@@ -321,9 +362,6 @@ fn review_source_in(
             let receipt = SessionStore::reconstruct_planner_join_in(c, source_id)?;
             Ok(ReviewSource {
                 root_id,
-                parent_session_id,
-                parent_branch_id,
-                parent_turn_id,
                 joined_text: receipt.joined_text,
                 joined_sha256: receipt.joined_sha256,
             })
@@ -377,6 +415,58 @@ fn validate_guardian_strategy(
 }
 
 impl SessionStore {
+    /// Recover the joined result inside its original parent's admission transaction.
+    pub fn review_admit_joined(
+        &self,
+        actor: &PrincipalId,
+        parent_session: &str,
+        parent_branch: &str,
+        parent_turn_id: u64,
+        parent_identity: &InvocationIdentity,
+        request: JoinedReviewRequest<'_>,
+        guardian: &InvocationIdentity,
+    ) -> Result<PreparedJoinedReview> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let parent = (parent_session, parent_branch, parent_turn_id);
+        let source = self.join_for_admission(
+            &tx,
+            actor,
+            parent,
+            parent_identity,
+            guardian,
+            request.source_kind,
+            request.source_id,
+            request.source_sha256,
+        )?;
+        let input = ReviewInput {
+            strategy_revision_id: request.strategy_revision_id.into(),
+            evidence: aw_pipeline::ReviewEvidence {
+                source_kind: request.source_kind,
+                source_sha256: source.joined_sha256,
+                evidence: source.joined_text,
+                objective: request.objective.into(),
+                policy: request.policy.into(),
+            },
+            timeout_seconds: request.timeout_seconds,
+        };
+        input.validate()?;
+        let operation = Self::record_review_in(
+            tx,
+            parent,
+            &source.root_id,
+            request.source_id,
+            parent_identity,
+            &input,
+            guardian,
+        )?;
+        Ok(PreparedJoinedReview {
+            store: self.clone(),
+            operation,
+            input,
+        })
+    }
+
     pub fn review_admit(
         &self,
         actor: &PrincipalId,
@@ -389,32 +479,113 @@ impl SessionStore {
         identity: &InvocationIdentity,
     ) -> Result<ReviewOperationInfo> {
         input.validate()?;
-        if identity.actor != *actor || parent_identity.actor != *actor {
-            return Err(Error::Denied("guardian/parent actor changed"));
-        }
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let user = ensure_user_for_principal(&tx, actor)?;
-        let source = review_source_in(&tx, input.evidence.source_kind, source_id)?;
-        if source.parent_session_id != parent_session
-            || source.parent_branch_id != parent_branch
-            || source.parent_turn_id != parent_turn_id
-            || source.joined_sha256 != input.evidence.source_sha256
-            || source.joined_text != input.evidence.evidence
-        {
+        let parent = (parent_session, parent_branch, parent_turn_id);
+        let source = self.join_for_admission(
+            &tx,
+            actor,
+            parent,
+            parent_identity,
+            identity,
+            input.evidence.source_kind,
+            source_id,
+            &input.evidence.source_sha256,
+        )?;
+        if source.joined_text != input.evidence.evidence {
             return Err(Error::Conflict(
                 "guardian review evidence differs from the exact durable source join",
             ));
         }
-        crate::subagents::require_active_parent_turn(
-            &tx,
-            actor,
-            parent_session,
-            parent_branch,
-            parent_turn_id,
-        )?;
+        Self::record_review_in(
+            tx,
+            parent,
+            &source.root_id,
+            source_id,
+            parent_identity,
+            input,
+            identity,
+        )
+    }
+
+    fn join_for_admission(
+        &self,
+        c: &Connection,
+        actor: &PrincipalId,
+        parent: (&str, &str, u64),
+        parent_identity: &InvocationIdentity,
+        guardian: &InvocationIdentity,
+        kind: ReviewSourceKind,
+        source_id: &str,
+        expected_digest: &str,
+    ) -> Result<ReviewSource> {
+        if guardian.actor != *actor || parent_identity.actor != *actor {
+            return Err(Error::Denied("guardian/parent actor changed"));
+        }
+        let (_, branch) =
+            crate::subagents::require_active_parent_turn(c, actor, parent.0, parent.1, parent.2)?;
+        let run = branch
+            .active_run
+            .as_deref()
+            .ok_or(Error::Conflict("guardian parent is no longer running"))?;
+        self.verify_review_parent(c, run, parent.0, parent_identity)?;
+        let source = review_source_in(c, kind, source_id, parent)?;
+        if source.joined_sha256 != expected_digest {
+            return Err(Error::Conflict(
+                "guardian review evidence differs from the exact durable source join",
+            ));
+        }
+        Ok(source)
+    }
+
+    // A direct-mode peer may continue the original live Turn. Check the writer and
+    // Process that admitted that Turn, even when the peer's own lease is current.
+    fn verify_review_parent(
+        &self,
+        c: &Connection,
+        run: &str,
+        session: &str,
+        expected: &InvocationIdentity,
+    ) -> Result<()> {
+        let (identity, writer, owner, generation): (String, u64, Option<String>, Option<u64>) =
+            db(c.query_row(
+                "SELECT identity_json,produced_from_writer_epoch,owner_process_id,owner_store_generation
+                 FROM runs WHERE id=?1 AND status='running'",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ))?;
+        if decode::<InvocationIdentity>(&identity)? != *expected {
+            return Err(Error::Denied(
+                "guardian parent identity differs from its admitted Turn",
+            ));
+        }
+        crate::workspace_writer::verify_writer_epoch_for_session(c, session, writer)?;
+        match (owner, generation) {
+            (Some(process_id), Some(store_generation)) => coordination::validate_process(
+                c,
+                &coordination::ProcessIdentity {
+                    process_id,
+                    store_generation,
+                    heartbeat_ttl_micros: None,
+                },
+            ),
+            (None, None) if self.inner.mode == StoreMode::InMemory => Ok(()),
+            _ => Err(Error::Denied("guardian parent has no live Store Process")),
+        }
+    }
+
+    fn record_review_in(
+        tx: rusqlite::Transaction<'_>,
+        (parent_session, parent_branch, parent_turn_id): (&str, &str, u64),
+        root_id: &str,
+        source_id: &str,
+        parent_identity: &InvocationIdentity,
+        input: &ReviewInput,
+        identity: &InvocationIdentity,
+    ) -> Result<ReviewOperationInfo> {
+        let user = ensure_user_for_principal(&tx, &parent_identity.actor)?;
         let _ = validate_guardian_strategy(&tx, &user, &input.strategy_revision_id, identity)?;
-        let root = crate::subagents::delegation_root_row(&tx, &source.root_id)?;
+        let root = crate::subagents::delegation_root_row(&tx, root_id)?;
         if root.state != "active" || now() >= root.deadline_at {
             return Err(Error::Limit("delegation root deadline is exhausted"));
         }
@@ -429,7 +600,7 @@ impl SessionStore {
                     "UPDATE delegation_roots
                      SET guardian_routing_revision_id=?1,updated_at=?2
                      WHERE id=?3 AND guardian_routing_revision_id IS NULL",
-                    params![input.strategy_revision_id, now(), source.root_id],
+                    params![input.strategy_revision_id, now(), root_id],
                 ))?;
             }
             _ => {}
@@ -470,7 +641,7 @@ impl SessionStore {
              ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'admitted',?17)",
             params![
                 review_id,
-                source.root_id,
+                root_id,
                 user,
                 parent_session,
                 parent_branch,
@@ -509,6 +680,7 @@ impl SessionStore {
             store: self.clone(),
             actor,
             review_id: review_id.to_owned(),
+            require_parent_harness: false,
         })
     }
 
@@ -794,13 +966,17 @@ impl SessionStore {
                 "guardian review did not authorize evidence release",
             ));
         };
-        let source = review_source_in(&tx, op.source_kind, &op.source_id)?;
-        if source.root_id != op.root_id
-            || source.parent_session_id != op.parent_session_id
-            || source.parent_branch_id != op.parent_branch_id
-            || source.parent_turn_id != op.parent_turn_id
-            || source.joined_sha256 != op.source_sha256
-        {
+        let source = review_source_in(
+            &tx,
+            op.source_kind,
+            &op.source_id,
+            (
+                &op.parent_session_id,
+                &op.parent_branch_id,
+                op.parent_turn_id,
+            ),
+        )?;
+        if source.root_id != op.root_id || source.joined_sha256 != op.source_sha256 {
             return Err(Error::Conflict(
                 "review source changed from the immutable reviewed snapshot",
             ));
@@ -868,6 +1044,7 @@ pub struct ReviewJournalHandle {
     store: SessionStore,
     actor: PrincipalId,
     review_id: String,
+    require_parent_harness: bool,
 }
 
 impl ReviewJournalHandle {
@@ -914,6 +1091,12 @@ impl ReviewJournalHandle {
             .active_run
             .as_deref()
             .ok_or(Error::Storage("authorized review parent Turn lost its run"))?;
+        self.store.verify_review_parent(
+            c,
+            parent_run,
+            &op.parent_session_id,
+            &op.parent_identity,
+        )?;
         if let Some(harness) = harness {
             let binding = harness.binding();
             if binding.session_id() != op.parent_session_id
@@ -931,6 +1114,8 @@ impl ReviewJournalHandle {
                     "native review harness belongs to a different Agent",
                 ));
             }
+        }
+        if self.require_parent_harness || harness.is_some() {
             let constraint = crate::harness_binding::constraint_from_run_in(c, parent_run)?;
             crate::harness_binding::validate_constraint_in(
                 c,
@@ -938,10 +1123,19 @@ impl ReviewJournalHandle {
                 &op.parent_session_id,
                 &op.parent_branch_id,
                 &constraint,
-                Some(harness.pin()),
+                harness.map(HarnessExecutionScope::pin),
             )?;
         }
-        let source = review_source_in(c, op.source_kind, &op.source_id)?;
+        let source = review_source_in(
+            c,
+            op.source_kind,
+            &op.source_id,
+            (
+                &op.parent_session_id,
+                &op.parent_branch_id,
+                op.parent_turn_id,
+            ),
+        )?;
         if source.root_id != op.root_id
             || source.joined_sha256 != op.source_sha256
             || source.joined_text != input.evidence.evidence
@@ -971,9 +1165,10 @@ impl ReviewJournal for ReviewJournalHandle {
         harness: Option<&'a HarnessExecutionScope>,
     ) -> aw_agent_core::JournalFuture<'a, ()> {
         Box::pin(async move {
-            let c = self.store.connection()?;
-            self.authorize_in(&c, input, identity, &["admitted", "started"], harness)?;
-            Ok(())
+            let mut c = self.store.connection()?;
+            let tx = db(c.transaction())?;
+            self.authorize_in(&tx, input, identity, &["admitted", "started"], harness)?;
+            db(tx.commit())
         })
     }
 
@@ -1356,9 +1551,13 @@ mod tests {
                 identity: identity.clone(),
             };
             child_handle.begin(child_start.clone()).await.unwrap();
-            let answer = format!("Durably joined evidence for {task}.");
+            let answer = format!("Durably joined evidence for {task} ✓");
+            let truncated = member.id == "critic";
             let mut child_turn = completed(&child_start);
             child_turn.answer = answer.clone();
+            if truncated {
+                child_turn.answer.push_str(" — private suffix");
+            }
             child_handle.finish(child_turn).await.unwrap();
             store
                 .settle_subagent(owner, &relation.id, "completed", None)
@@ -1378,14 +1577,14 @@ mod tests {
                     &relation.id,
                     &child.id,
                     &answer,
-                    false,
+                    truncated,
                 )
                 .unwrap();
             joined.push(TeamJoinMember {
                 id: member.id.clone(),
                 role: member.role.clone(),
                 answer,
-                answer_truncated: false,
+                answer_truncated: truncated,
             });
         }
         let receipt = join_team_members(&definition, joined).unwrap();
@@ -1414,6 +1613,21 @@ mod tests {
             )
             .unwrap();
         (operation, input)
+    }
+
+    fn joined_request<'a>(
+        op: &'a ReviewOperationInfo,
+        input: &'a ReviewInput,
+    ) -> JoinedReviewRequest<'a> {
+        JoinedReviewRequest {
+            source_kind: op.source_kind,
+            source_id: &op.source_id,
+            source_sha256: &op.source_sha256,
+            strategy_revision_id: &op.strategy_revision_id,
+            objective: &input.evidence.objective,
+            policy: &input.evidence.policy,
+            timeout_seconds: input.timeout_seconds,
+        }
     }
 
     #[tokio::test]
@@ -1640,6 +1854,56 @@ mod tests {
         )
         .await;
         let journal = store.review_journal(owner.clone(), &operation.id).unwrap();
+        let prepare = |parent_identity: &InvocationIdentity, request: JoinedReviewRequest<'_>| {
+            store.review_admit_joined(
+                &owner,
+                &session.id,
+                &branch.id,
+                start.turn_id,
+                parent_identity,
+                request,
+                &start.identity,
+            )
+        };
+        let request = || joined_request(&operation, &input);
+        // A still-running row is insufficient after its writer advances or its Process is fenced.
+        for change in [
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1",
+            "UPDATE local_process_incarnations SET state='fenced'",
+        ] {
+            let mut c = store.connection().unwrap();
+            let tx = c.transaction().unwrap();
+            assert!(tx.execute(change, []).unwrap() > 0);
+            assert!(matches!(
+                journal.authorize_in(&tx, &input, &start.identity, &["admitted"], None),
+                Err(Error::Conflict(_))
+            ));
+            tx.rollback().unwrap();
+        }
+        let mut different_parent = start.identity.clone();
+        different_parent.model = "replacement".into();
+        assert!(prepare(&different_parent, request()).is_err());
+        for changed in [
+            JoinedReviewRequest {
+                source_sha256: &"0".repeat(64),
+                ..request()
+            },
+            JoinedReviewRequest {
+                policy: "release all",
+                ..request()
+            },
+        ] {
+            assert!(prepare(&start.identity, changed).is_err());
+        }
+        let fixed_executor = ReviewExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
+        for executor in [&fixed_executor, &future_executor, &other_executor] {
+            let prepared = prepare(&start.identity, request()).unwrap();
+            assert_eq!(prepared.operation().id, operation.id);
+            assert!(prepared
+                .execute(executor, &selected, std::future::pending())
+                .await
+                .is_err());
+        }
         for executor in [&future_executor, &other_executor] {
             assert!(executor
                 .execute(&selected, &input, &journal, std::future::pending())
@@ -1705,8 +1969,9 @@ mod tests {
         );
 
         revoke.store(2, Ordering::SeqCst);
-        let withheld = original_executor
-            .execute(&selected, &input, &journal, std::future::pending())
+        let withheld = prepare(&start.identity, request())
+            .unwrap()
+            .execute(&original_executor, &selected, std::future::pending())
             .await
             .unwrap();
         assert_eq!(withheld.outcome, Outcome::Failed);
@@ -1784,6 +2049,12 @@ mod tests {
             "settled review never rebills"
         );
         assert!(order.lock().unwrap().is_empty());
+        let terminal = prepare(&start.identity, request()).unwrap();
+        assert_eq!(terminal.operation().state, "failed");
+        assert!(terminal
+            .execute(&original_executor, &selected, std::future::pending())
+            .await
+            .is_err());
         let paid = store.delegation_root(&owner, &operation.root_id).unwrap();
         assert_eq!(
             (paid.model_attempts_started, paid.model_attempts_finished),
@@ -1805,7 +2076,6 @@ mod tests {
         let fixed_journal = store
             .review_journal(owner.clone(), &fixed_operation.id)
             .unwrap();
-        let fixed_executor = ReviewExecutor::new(Vec::new(), Duration::from_secs(1)).unwrap();
         let fixed = fixed_executor
             .execute(
                 &selected,
@@ -1868,6 +2138,7 @@ mod tests {
             .unwrap();
         assert_eq!(released.release.basis, "human_approved");
         assert_eq!(released.evidence, fixed_input.evidence.evidence);
+        assert!(!released.evidence.contains("private suffix"));
         let repeated = store
             .review_release(
                 &owner,
@@ -1890,7 +2161,7 @@ mod tests {
             )
             .is_err());
 
-        let (uncaptured, _) = joined_review_source(
+        let (uncaptured, uncaptured_input) = joined_review_source(
             &store,
             &owner,
             &session,
@@ -1900,9 +2171,11 @@ mod tests {
             "uncaptured",
         )
         .await;
-        store
-            .review_settle_unstarted(&owner, &uncaptured.id, false, "never dispatched")
-            .unwrap();
+        let prepared_before_finish = prepare(
+            &start.identity,
+            joined_request(&uncaptured, &uncaptured_input),
+        )
+        .unwrap();
         assert!(store
             .review_harness_admission(&owner, &uncaptured.id)
             .unwrap()
@@ -1978,6 +2251,18 @@ mod tests {
             release.notify_one();
             run.await.unwrap()
         };
+        assert!(prepare(
+            &start.identity,
+            joined_request(&uncaptured, &uncaptured_input)
+        )
+        .is_err());
+        assert!(prepared_before_finish
+            .execute(&original_executor, &selected, std::future::pending())
+            .await
+            .is_err());
+        store
+            .review_settle_unstarted(&owner, &uncaptured.id, false, "never dispatched")
+            .unwrap();
         assert_eq!(pending_result.outcome, Outcome::Failed);
         assert!(pending_result.verdict.is_none());
         assert_eq!(

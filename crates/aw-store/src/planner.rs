@@ -951,35 +951,19 @@ impl SessionStore {
                 ));
             }
             let authoritative = &child_history.turns[0].answer;
-            let answer = if row.answer_truncated {
-                if authoritative.len() <= MAX_PLANNER_TASK_IMPORT_BYTES {
-                    return Err(Error::Conflict(
-                        "planner task truncation receipt does not match authoritative answer",
-                    ));
-                }
-                let mut end = MAX_PLANNER_TASK_IMPORT_BYTES;
-                while !authoritative.is_char_boundary(end) {
-                    end -= 1;
-                }
-                authoritative[..end].to_owned()
-            } else {
-                if authoritative.len() > MAX_PLANNER_TASK_IMPORT_BYTES {
-                    return Err(Error::Conflict(
-                        "planner task untruncated receipt exceeds import bound",
-                    ));
-                }
-                authoritative.clone()
-            };
-            let digest = format!("{:x}", Sha256::digest(answer.as_bytes()));
-            if row.answer_sha256.as_deref() != Some(digest.as_str()) {
-                return Err(Error::Conflict(
-                    "planner task authoritative answer no longer matches durable receipt",
-                ));
-            }
+            let answer = crate::joined_import::recover(
+                authoritative,
+                row.answer_truncated,
+                row.answer_sha256.as_deref(),
+                MAX_PLANNER_TASK_IMPORT_BYTES,
+            )
+            .ok_or(Error::Conflict(
+                "planner task authoritative answer no longer matches durable receipt",
+            ))?;
             results.push(PlannerTaskResult {
                 id: row.task_id,
                 role: row.role,
-                answer,
+                answer: answer.to_owned(),
                 answer_truncated: row.answer_truncated,
             });
         }

@@ -1536,10 +1536,17 @@ async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_rece
         .unwrap();
 
     let mut joined = Vec::new();
-    for (member_id, role, answer) in [
-        ("analysis", "worker.analysis", "analysis private answer"),
-        ("critic", "worker.critic", "critic private answer"),
+    for (member_id, role, answer, imported_prefix) in [
+        (
+            "analysis",
+            "worker.analysis",
+            "analysis private answer ✓. Details kept in the child.",
+            Some("analysis private answer ✓"),
+        ),
+        ("critic", "worker.critic", "critic private answer", None),
     ] {
+        let answer_truncated = imported_prefix.is_some();
+        let imported = imported_prefix.unwrap_or(answer);
         store
             .team_start_member(&actor, &team.id, member_id)
             .unwrap();
@@ -1612,19 +1619,21 @@ async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_rece
                 member_id,
                 &relation.id,
                 &child.id,
-                answer,
-                false,
+                imported,
+                answer_truncated,
             )
             .unwrap();
         joined.push(TeamJoinMember {
             id: member_id.into(),
             role: role.into(),
-            answer: answer.into(),
-            answer_truncated: false,
+            answer: imported.into(),
+            answer_truncated,
         });
     }
     joined.reverse();
     let receipt = join_team_members(&definition, joined).unwrap();
+    assert!(receipt.joined_text.contains("analysis private answer ✓"));
+    assert!(!receipt.joined_text.contains("Details kept in the child."));
     let (run, join) = store.team_join(&actor, &team.id, &receipt).unwrap();
     assert_eq!(run.state, "joined");
     assert_eq!(join.joined_sha256, receipt.joined_sha256);
@@ -1826,10 +1835,17 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
         .is_err());
 
     let mut joined = Vec::new();
-    for (task_id, role, answer) in [
-        ("inspect", "worker.analysis", "inspection answer"),
-        ("implement", "worker.impl", "implementation answer"),
+    for (task_id, role, answer, imported_prefix) in [
+        (
+            "inspect",
+            "worker.analysis",
+            "inspection answer ✓. Details kept in the child.",
+            Some("inspection answer ✓"),
+        ),
+        ("implement", "worker.impl", "implementation answer", None),
     ] {
+        let answer_truncated = imported_prefix.is_some();
+        let imported = imported_prefix.unwrap_or(answer);
         store
             .planner_start_task(&actor, &operation.id, task_id)
             .unwrap();
@@ -1902,15 +1918,15 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
                 task_id,
                 &relation.id,
                 &child.id,
-                answer,
-                false,
+                imported,
+                answer_truncated,
             )
             .unwrap();
         joined.push(PlannerTaskResult {
             id: task_id.into(),
             role: role.into(),
-            answer: answer.into(),
-            answer_truncated: false,
+            answer: imported.into(),
+            answer_truncated,
         });
     }
     joined.reverse();
@@ -2024,6 +2040,8 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
         .unwrap();
     assert_eq!(released.release.basis, "human_approved");
     assert_eq!(released.evidence, receipt.joined_text);
+    assert!(released.evidence.contains("inspection answer ✓"));
+    assert!(!released.evidence.contains("Details kept in the child."));
     let released_again = store
         .review_release(&actor, &review.id, &parent.id, &branch.id, &identity)
         .unwrap();

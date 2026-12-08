@@ -58,6 +58,8 @@ mod history_owner;
 mod host_operation;
 mod identity_continuity;
 mod job_exposure;
+#[cfg(all(feature = "pipelines", feature = "routing"))]
+mod joined_import;
 mod journal;
 mod model_agent_pause;
 mod model_process;

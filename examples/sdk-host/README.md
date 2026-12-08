@@ -37,3 +37,17 @@ For [Hook width](src/timing/width.rs), run the same command with `timing::width:
 - `resolve`: native `FrozenComponents::prepare` on an owned draft; inventory registration and durable candidate creation excluded.
 - `preflight`, `publish`: Store `host_harness_activate_prepare`, then `PreparedHarnessActivation::commit` with a fresh key and expected binding. The latter includes the transaction, authority/epoch checks, binding update and receipt; it is **not isolated SQL CAS time**.
 - `install`, `start`: catch up the idle receiver with `restore_with_preparation`, then measure `prompt` to journaled `Started`. The binding read between publication and catch-up is outside both timers. This staged path does not measure `activate_native` as a whole.
+
+## Resume a guardian review from a specialist’s joined result
+
+Run the [native example](src/specialist_review/main.rs) on Linux with a fresh private directory. All three provider calls use the in-process fixture. No credentials are needed.
+
+```sh
+state=$(mktemp -d)
+scripts/aw-cargo run --locked --offline -p aw-store --features pipelines,routing \
+  --example specialist_review -- "$state" --pause
+```
+
+At the pause, one planner call and one specialist Turn have settled. The parent prints the planner operation ID and the digest of the joined answer. Press Enter within the example’s five-minute delegation budget. A fresh process opens the same Store in trusted local direct mode and supplies the parent coordinates, the saved join ID and digest, and the guardian’s fixed routing revision. The Store reconstructs the bounded answer from the child’s original Session and admits the review. A second fresh process reads the same review operation. The parent checks the release receipt before printing the answer.
+
+The expected counters are one child and three settled provider attempts, with nine input and six output tokens in total from the fixture. Omit `--pause` to run unattended. Keep the parent process open through review. Admission checks the original active Turn, writer, provider identity and Store process lease. The example leaves its SQLite Store in the supplied directory.
