@@ -74,6 +74,12 @@ Enable `--server-control-turn-history` and negotiate `turn_timeline`. Check the 
 
 A first request fixes page membership. Resume by passing the opaque `next_cursor` as `cursor` on the same live registration. The Store rechecks disclosure and the original writer even for an empty page. Replacing the registration or reopening the owner requires a fresh listing. Turn observation and finite child listing have independent capabilities. Check `jobs_list_finite` for the latter on a new owner. Older profiles can still use their original finite request when offered. [Rust and MCP workflow](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
 
+### Page a published private child’s Turn history
+
+Select `--server-control-child-history` on the owner. When the native Hello offers `control-child-history`, send `attach_child_history` with the parent `origin` and original `creation_key`. The upgraded greeting names one Agent in `jobs_list_child_turns`. Use `jobs.list` with `scope: "turns"` and that exact child ref. The other methods are `system.describe` and parent-scoped `operations.get`.
+
+Each page uses the original timeline pager with the parent and child registrations. It checks current access to both Agents and the Turn history. A cursor resumes the same set of Turns across client disconnects while the registrations remain live. It cannot be used on a sibling or after registration replacement. Listing never starts a child worker. [MCP Inspect example](../../crates/aw-mcp/README.md#page-a-private-childs-turn-history)
+
 ## Discover the active Turn on the bound Agent
 
 Start the Linux owner with `--server-control --server-control-agent`. After the Job-target upgrade, check `jobs_get_agent` in the greeting and `jobs.get` in discovery. Call `jobs.get` with the attachment’s exact Agent ref. A readable active run has a decimal-string `value.agent.active_turn`. Combine it with `value.agent.agent_ref` to get the canonical Turn ref, for example `/d:local/i:alice/p:repo/a:main/t:7`. The field is omitted while idle, before admission, or when the reader lacks access to the active Turn’s source. The optional queue activity has its own disclosure requirements. Its `current_turn` can refer to the next allocation while idle. Use `active_turn` to identify an admitted execution.

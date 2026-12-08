@@ -247,6 +247,19 @@ let run = reader.agent(&child)
 
 After the same Session reopens with writes disabled, receipt recovery and a selected settled-Turn read still work. On an owner offering child send, explicitly replaying the same send key and text recovers the original submission even when the child worker is cold. A fresh send needs the original live worker. The separate create authority can reactivate it by replaying the original creation request and key.
 
+### Page a private child's Turn history
+
+Enable `--server-control --server-control-child-history` on the running Linux owner. Select the child with its creation key at the original parent. The greeting identifies the target in `selected_child_history_agent()`. Use the existing `jobs_list_turns` request to page that child's visible Turn refs, newest admission first.
+
+```rust
+let mut reader = aw_client::Client::connect(&socket).await?
+    .into_control_for_child_history(&parent, &create_key).await?;
+let child = reader.selected_child_history_agent().expect("selected child").clone();
+let page = reader.jobs_list_turns(aw_client::contracts::ListTurnsRequest::new(child, 16)).await?;
+```
+
+On reconnect to the same live registrations, pass `page.next_cursor` as the next request’s `cursor`. A cursor fixes the original membership and belongs to that child. A new registration needs a fresh listing. Selecting child history starts no worker. Open a separately authorized Turn reader to inspect a result.
+
 ### Cancel one private child Turn
 
 On the running Linux owner, select `--server-control --server-control-writes jobs.cancel --server-control-child-cancel`. Reconnect to the original parent with its saved creation key. For a follow-up Turn, also pass the original send key. For the initial Turn, pass `None`. The owner verifies which Turn admitted that Input.

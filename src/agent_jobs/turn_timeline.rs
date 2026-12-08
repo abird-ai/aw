@@ -9,34 +9,56 @@ use std::fmt::Write;
 
 const UNAVAILABLE: Error = Error::Denied("Turn timeline unavailable");
 
+/// Registration IDs are minted by the original Router and retire with that Service.
+pub(super) struct TimelineOwner {
+    live: super::LiveOwner,
+    binding: AgentExecutionBinding,
+    registration: [u8; 32],
+}
+
+impl TimelineOwner {
+    fn writer(&self) -> u64 {
+        self.live.owner.bound_peer_scope().4
+    }
+}
+
+pub(super) fn registered_owner(router: &Router, target: &str) -> Result<TimelineOwner> {
+    let live = router.live_owner(target)?;
+    if !live.owner.supports_list_tools(&live.wake_authority) {
+        return Err(UNAVAILABLE);
+    }
+    let binding = router.service_binding(target, &live.owner)?;
+    live.owner.verify_rpc_state()?;
+    let registration = live.registration_id()?;
+    Ok(TimelineOwner {
+        live,
+        binding,
+        registration,
+    })
+}
+
 pub(super) fn bound_owner(
     router: &Router,
     store: &aw_store::SessionStore,
     context: aw_host::service::CallContext<'_>,
-) -> Result<(super::LiveOwner, AgentExecutionBinding, [u8; 32])> {
-    let caller = context.caller();
-    let origin = context.current_agent_ref();
-    if !router.supports_host_finite_jobs(store, caller) {
+) -> Result<TimelineOwner> {
+    if !router.supports_host_finite_jobs(store, context.caller()) {
         return Err(UNAVAILABLE);
     }
-    let live = router.live_owner(origin)?;
-    if live.owner.bound_peer_scope().0 != caller
-        || !live.owner.supports_list_tools(&live.wake_authority)
-    {
+    let origin = registered_owner(router, context.current_agent_ref())?;
+    if origin.live.owner.bound_peer_scope().0 != context.caller() {
         return Err(UNAVAILABLE);
     }
-    let binding = router.service_binding(origin, &live.owner)?;
-    live.owner.verify_rpc_state()?;
-    let registration = live.registration_id()?;
-    Ok((live, binding, registration))
+    Ok(origin)
 }
 
-/// Exact references fit in the bounded Control page. Its single Store read
-/// therefore authorizes the whole result, including the continuation or EOF.
-pub(super) fn list_bound(
+/// Reconnect through the same parent registration. Exact refs and their continuation
+/// fit in the bounded reply, so a single Store transaction authorizes all returned data.
+pub(super) fn list(
     router: &Router,
     store: &aw_store::SessionStore,
     context: aw_host::service::CallContext<'_>,
+    child_key: Option<&aw_control::OperationKey>,
     request: &aw_control::ListTurnsRequest,
     stop: &aw_agent_core::CancellationToken,
 ) -> Result<aw_control::AgentTurns> {
@@ -44,40 +66,59 @@ pub(super) fn list_bound(
         return Err(Error::Cancelled);
     }
     request.params().map_err(|_| UNAVAILABLE)?;
-    if request.agent.as_str() != context.current_agent_ref() {
-        return Err(UNAVAILABLE);
-    }
-    let (live, binding, registration) =
-        bound_owner(router, store, context).map_err(|_| UNAVAILABLE)?;
-    let page = router
-        .root_pages
-        .turn_timeline_page(
+    let origin = bound_owner(router, store, context).map_err(|_| UNAVAILABLE)?;
+    let paging = AgentJobListRequest {
+        limit: usize::from(request.limit),
+        cursor: request.cursor.clone(),
+        authority_fingerprint: origin.registration,
+    };
+    let (page, child) = if let Some(key) = child_key {
+        // The private publication was verified before routing. The pager checks it
+        // again in the same transaction as both Views, writers and the original cut.
+        let target = registered_owner(router, request.agent.as_str()).map_err(|_| UNAVAILABLE)?;
+        let page = router.root_pages.private_child_turn_timeline_page(
             store,
             context.caller(),
-            &binding,
-            None,
-            AgentJobListRequest {
-                limit: usize::from(request.limit),
-                cursor: request.cursor.clone(),
-                authority_fingerprint: registration,
-            },
-            Some(live.owner.bound_peer_scope().4),
+            &origin.binding,
+            (&target.binding, target.registration, target.writer()),
+            key,
+            paging,
+            origin.writer(),
             stop,
-        )
-        .map_err(|e| {
-            if matches!(e, Error::Cancelled) {
-                e
-            } else {
-                UNAVAILABLE
-            }
-        })?;
+        );
+        (page, Some(target))
+    } else {
+        if request.agent.as_str() != context.current_agent_ref() {
+            return Err(UNAVAILABLE);
+        }
+        let page = router.root_pages.turn_timeline_page(
+            store,
+            context.caller(),
+            &origin.binding,
+            None,
+            paging,
+            Some(origin.writer()),
+            stop,
+        );
+        (page, None)
+    };
+    let page = page.map_err(|error| {
+        if matches!(error, Error::Cancelled) {
+            error
+        } else {
+            UNAVAILABLE
+        }
+    })?;
     let turns = page
         .items
         .into_iter()
         .map(|item| aw_control::TurnRef::new(item.reference).map_err(|_| UNAVAILABLE))
         .collect::<Result<Vec<_>>>()?;
-    // Replacement may race the Store read, even with the identical Service.
-    live.registration_id().map_err(|_| UNAVAILABLE)?;
+    // Replacement can race the Store read, even when it installs the same Service.
+    if let Some(target) = child {
+        target.live.registration_id().map_err(|_| UNAVAILABLE)?;
+    }
+    origin.live.registration_id().map_err(|_| UNAVAILABLE)?;
     if stop.is_cancelled() {
         return Err(Error::Cancelled);
     }

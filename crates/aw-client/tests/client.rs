@@ -449,7 +449,11 @@ async fn reject_changed_control_origin(profile: Option<ControlProfile>) {
         creation_key: aw_client::contracts::OperationKey::new("create-reviewer").unwrap(),
         send_key: None,
     };
-    for command in [child_upgrade, cancel_upgrade] {
+    let history_upgrade = Command::AttachChildHistory {
+        origin: origin.clone(),
+        creation_key: aw_client::contracts::OperationKey::new("create-reviewer").unwrap(),
+    };
+    for command in [child_upgrade, cancel_upgrade, history_upgrade] {
         assert!(matches!(
             client.call::<Value>(command).await,
             Err(Error::Protocol(_))

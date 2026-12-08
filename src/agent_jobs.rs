@@ -2226,7 +2226,28 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         request: &aw_control::ListTurnsRequest,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::AgentTurns> {
-        turn_timeline::list_bound(self, store, context, request, stop)
+        turn_timeline::list(self, store, context, None, request, stop)
+    }
+
+    fn supports_child_turn_timeline(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        child: &aw_control::AgentRef,
+    ) -> bool {
+        turn_timeline::bound_owner(self, store, context).is_ok()
+            && turn_timeline::registered_owner(self, child.as_str()).is_ok()
+    }
+
+    fn list_child_turns(
+        &self,
+        store: &SessionStore,
+        context: aw_host::service::CallContext<'_>,
+        creation_key: &aw_control::OperationKey,
+        request: &aw_control::ListTurnsRequest,
+        stop: &aw_agent_core::CancellationToken,
+    ) -> Result<aw_control::AgentTurns> {
+        turn_timeline::list(self, store, context, Some(creation_key), request, stop)
     }
 
     fn list_turn_children(

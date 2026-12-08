@@ -11,7 +11,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --child-history CREATE_KEY LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -29,6 +29,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let socket = Client::connect(&socket).await?;
     let mut client = match options.as_slice() {
+        [action, key, ..] if action == "--child-history" && turn.is_none() => {
+            socket
+                .into_control_for_child_history(&origin, &OperationKey::new(key)?)
+                .await?
+        }
         [action, creation, keys @ ..] if action == "--cancel-child" && turn.is_none() => {
             let send = match keys {
                 [_] => None,
@@ -78,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let history = options
         .first()
-        .is_some_and(|action| action == "--turn-history");
+        .is_some_and(|action| matches!(action.as_str(), "--turn-history" | "--child-history"));
     let result = match (turn, options.as_slice()) {
         (None, [action, key, title, args @ ..]) if action == "--create-agent" => {
             let mut spec = AgentSpec::new(title);
@@ -209,14 +214,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let run = client.agent(&target).resume_run(&operation, wait).await?;
             serde_json::to_string(&run)?
         }
-        (None, [_, limit, cursor @ ..]) if history && cursor.len() <= 1 => {
-            if !client.supports_turn_timeline() {
-                return Err(
-                    "owner does not export bound Agent Turn history on this attachment".into(),
-                );
-            }
-            let mut request = ListTurnsRequest::new(origin, limit.parse()?);
-            request.cursor = cursor.first().cloned();
+        (None, [action, args @ ..]) if history => {
+            let (agent, page) = match (action.as_str(), args) {
+                ("--turn-history", page) => {
+                    if !client.supports_turn_timeline() {
+                        return Err(
+                            "owner does not export bound Agent Turn history on this attachment"
+                                .into(),
+                        );
+                    }
+                    (origin, page)
+                }
+                ("--child-history", [_, page @ ..]) => (
+                    client
+                        .selected_child_history_agent()
+                        .ok_or("missing child history target")?
+                        .clone(),
+                    page,
+                ),
+                _ => return Err(USAGE.into()),
+            };
+            let (limit, cursor) = match page {
+                [limit] => (limit, None),
+                [limit, cursor] => (limit, Some(cursor.clone())),
+                _ => return Err(USAGE.into()),
+            };
+            let mut request = ListTurnsRequest::new(agent, limit.parse()?);
+            request.cursor = cursor;
             let page = client.jobs_list_turns(request).await?;
             serde_json::to_string(&page)?
         }

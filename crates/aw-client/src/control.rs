@@ -139,13 +139,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
 
     /// Whether jobs.list offers direct finite children. Older owners offered only this scope.
     pub fn supports_finite_list(&self) -> bool {
-        self.greeting
-            .jobs_list_finite
-            .unwrap_or(!self.greeting.jobs_list_turns)
-            && self
-                .description
-                .capabilities
-                .supports(aw_control::Method::JobsList)
+        self.greeting.jobs_list_finite.unwrap_or(
+            !self.greeting.jobs_list_turns && self.greeting.jobs_list_child_turns.is_none(),
+        ) && self
+            .description
+            .capabilities
+            .supports(aw_control::Method::JobsList)
     }
 
     /// Whether the local socket offers the bound Agent's Turn timeline.
@@ -155,6 +154,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .description
                 .capabilities
                 .supports(aw_control::Method::JobsList)
+    }
+
+    /// The private child whose Turn history this connection can page.
+    pub fn selected_child_history_agent(&self) -> Option<&AgentRef> {
+        self.greeting.jobs_list_child_turns.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::JobsList)
+        })
     }
 
     /// Whether the local socket advertises conditional jobs.get on its bound Agent.
@@ -683,7 +691,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
 
     /// Read a bounded page of Turn refs in the original Agent timeline.
     pub async fn jobs_list_turns(&mut self, request: ListTurnsRequest) -> Result<AgentTurns> {
-        if !self.supports_turn_timeline() {
+        if let Some(child) = self.selected_child_history_agent() {
+            if child != &request.agent {
+                return Err(Error::Protocol("Turn history requires the selected child"));
+            }
+        } else if !self.supports_turn_timeline() {
             return Err(Error::Protocol(
                 "owner does not advertise Agent Turn history",
             ));
@@ -1145,6 +1157,7 @@ struct GreetingCapabilities {
     jobs_watch_lifecycle: bool,
     #[serde(default)]
     jobs_list_turns: bool,
+    jobs_list_child_turns: Option<AgentRef>,
     jobs_list_finite: Option<bool>,
     #[serde(default)]
     jobs_get_agent: bool,

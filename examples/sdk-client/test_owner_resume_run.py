@@ -327,6 +327,33 @@ def exercise(root, aw, observer, provider):
         assert provider.calls == calls, "observing the Input called the provider"
         return settled
 
+    def history_connection(create):
+        return mcp_connection([*mcp, "--mcp-profile", "inspect", "--mcp-child-history", create], root, env)
+
+    def resume_child_history(create, first_page, turns, sibling_key, sibling):
+        target, cursor = first_page["agent"], first_page["next_cursor"]
+        assert cursor and first_page["turns"] == [turns[1]] and first_page["after"] is None
+        with history_connection(create) as (read, _, _):
+            catalog = {t["name"]: t for t in read("tools/list", {})["result"]["tools"]}
+            assert set(catalog) == {"aw_system_describe", "aw_operations_get", "aw_jobs_list"}, catalog
+            schema = catalog["aw_jobs_list"]["inputSchema"]
+            assert schema["properties"]["ref"]["const"] == target and schema["properties"]["scope"]["const"] == "turns"
+            page = tool(read, "aw_jobs_list", ref=target, scope="turns", limit=8, cursor=cursor)
+            assert page == {"agent": target, "after": cursor, "limit": 8, "turns": turns[:1], "next_cursor": None}, page
+            fresh = tool(read, "aw_jobs_list", ref=target, scope="turns", limit=8)
+            assert fresh["turns"] == turns[::-1] and fresh["next_cursor"] is None, fresh
+            for outside in ({"ref": sibling, "scope": "turns"}, {"ref": turns[-1]}):
+                denied = read("tools/call", {"name": "aw_jobs_list", "arguments": {**outside, "limit": 1}})
+                assert denied.get("error") or denied["result"]["isError"], denied
+        with history_connection(sibling_key) as (read, _, _):
+            page = tool(read, "aw_jobs_list", ref=sibling, scope="turns", limit=1)
+            assert page["turns"] == [f"{sibling}/t:2"] and page["next_cursor"], page
+            last = json.loads(run([*rust, "--child-history", sibling_key, "8", page["next_cursor"]]))
+            assert last["turns"] == [f"{sibling}/t:1"] and last["next_cursor"] is None, last
+            crossed = read("tools/call", {"name": "aw_jobs_list", "arguments": {
+                "ref": sibling, "scope": "turns", "limit": 1, "cursor": cursor}})["result"]
+            assert crossed["isError"] and crossed["structuredContent"]["effect_state"] == "not_started", crossed
+
     def cancel_child_inputs(lookup, owner_pid):
         create = "review-to-cancel"
         work_cancel = [*mcp, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel"]
@@ -379,6 +406,7 @@ def exercise(root, aw, observer, provider):
 
         previous = None
         workers_before = worker_threads(owner_pid)
+        turns = []
         inputs = [(None, "stop-initial-review"), ("follow-up-to-cancel", "stop-follow-up"),
                   ("finish-review", None)]
         for number, (send_key, stop) in enumerate(inputs, start=9):
@@ -396,6 +424,7 @@ def exercise(root, aw, observer, provider):
                     assert len(workers - workers_before) == 1, "creation did not start exactly one child worker"
                 resumed = json.loads(run([*rust, "--resume-child", *keys]))
                 turn = resumed["turn"]["execution_ref"]
+                turns.append(turn)
                 assert resumed["agent_ref"] == created["agent_ref"]
                 assert turn == f"{created['agent_ref']}/t:{resumed['submission']['turn_id']}"
                 with mcp_connection([*mcp, *select], root, env) as (inspect, _, _):
@@ -422,23 +451,29 @@ def exercise(root, aw, observer, provider):
                         if send_key is None:
                             lost_stop = saved_stop
                         previous = (keys, stop, saved_stop["value"]["value"])
+                if len(turns) == 2:
+                    first_page = json.loads(run([*rust, "--child-history", create, "1"]))
                 assert provider.calls == number, provider.calls
                 assert worker_threads(owner_pid) == workers, "cancellation or replay replaced the child worker"
             finally:
                 release.set()
-        return create, lost_stop
+        return create, lost_stop, first_page, turns
 
     # Recover both original child Inputs while their provider calls are held open.
     first_key = "review-with-initial-input"
     first_spec = {"title": "First-turn reviewer", "task": "Review this task."}
     with foreground("agents.send,agents.create,jobs.cancel", "--server-control-create-task",
                     "--server-control-child-turns", "--server-control-child-send", "--server-control-child-cancel",
+                    "--server-control-child-history",
                     "--session-id", session_id) as owner:
         cold_workers = worker_threads(owner.pid)
         assert len(cold_workers) == len(original_workers)
         assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
         assert len(worker_threads(owner.pid) - cold_workers) == 1
         calls_before = provider.calls
+        empty = json.loads(run([*rust, "--child-history", saved["operation_key"], "1"]))
+        assert empty == {"agent": child["agent_ref"], "after": None, "limit": 1, "turns": [], "next_cursor": None}, empty
+        run([*rust, "--turn-history", "1"], denied="owner does not export bound Agent Turn history")
         previous_workers = worker_threads(owner.pid)
         with mcp_connection(create_work, root, env) as (lookup, _, _):
             # Owner permission alone cannot select the optional task for a Work connection.
@@ -497,7 +532,10 @@ def exercise(root, aw, observer, provider):
         assert worker_threads(owner.pid) - previous_workers == task_workers, "task replay replaced the worker"
         assert provider.calls == calls_before + 2, provider.calls
         with mcp_connection(mcp, root, env) as (lookup, _, _):
-            cancel_creation, lost_stop = cancel_child_inputs(lookup, owner.pid)
+            cancel_creation, lost_stop, history_page, turns = cancel_child_inputs(lookup, owner.pid)
+        workers = worker_threads(owner.pid)
+        resume_child_history(cancel_creation, history_page, turns, first_key, first["agent_ref"])
+        assert worker_threads(owner.pid) == workers and provider.calls == 11
         with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
             detail = check("tasks/get", handle)["result"]
             assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
@@ -552,6 +590,20 @@ def exercise(root, aw, observer, provider):
         assert fact["status"] == "completed" and fact["result"]["answer"] == "Job started.", fact
         assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
         assert len(worker_threads(owner.pid)) == len(original_workers), "observation activated a worker"
+    # The original registration owns the listing. A cold read leaves the worker stopped.
+    with foreground("agents.create", "--server-control-create-task", "--server-control-child-history",
+                    "--session-id", session_id, parent_turns=False) as owner:
+        workers = worker_threads(owner.pid)
+        run([*rust, "--child-history", cancel_creation, "1"], denied="local Control binding unavailable")
+        assert worker_threads(owner.pid) == workers
+        reopened = json.loads(run([*rust, "--create-agent", cancel_creation, "Cancellable reviewer", "Review this task."]))
+        assert reopened["agent_ref"] == history_page["agent"]
+        with history_connection(cancel_creation) as (read, _, _):
+            args = {"ref": reopened["agent_ref"], "scope": "turns", "limit": 8}
+            stale = read("tools/call", {"name": "aw_jobs_list", "arguments": {
+                **args, "cursor": history_page["next_cursor"]}})["result"]
+            assert stale["isError"] and stale["structuredContent"]["effect_state"] == "not_started", stale
+            assert tool(read, "aw_jobs_list", **args)["turns"] == turns[::-1]
     # Inspect durable publications through the ordinary Project reader after owner shutdown.
     with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", "--session-id", session_id,
                          *owner_args], root, env, expect_resources=True) as (inspect, _, _):
@@ -579,4 +631,5 @@ if __name__ == "__main__":
             provider.shutdown()
     print("The taskless child used zero provider calls. Rust and MCP observed the initial and follow-up Turns "
           "from admission through settlement. Exact child cancellation and replay preserved a running successor, "
-          "with one provider call per Input. Worker retirement and Task cancellation passed.")
+          "with one provider call per Input. Rust and MCP resumed the same child's Turn history after disconnect, "
+          "and a reactivated child started a fresh listing.")

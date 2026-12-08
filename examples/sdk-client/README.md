@@ -68,6 +68,21 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child "$CREATE_KEY" \
 
 On MCP Inspect, call `aw_jobs_get` for the Turn ref selected by the send receipt. To recover a task supplied at creation, use the one-key command above. The [runnable reviewer](test_owner_harness.py) checks both answers, their admitted harness and the prior conversation seen by the second Turn.
 
+## Page a private child’s Turn history
+
+Start the Linux owner with `--server-control --server-control-child-history`. Save the original parent Agent ref and the private child’s creation key. While the child is registered on that owner, list its Turns newest first.
+
+```sh
+"$observe" "$SOCKET" "$origin" --child-history "$CREATE_KEY" 1
+"$observe" "$SOCKET" "$origin" --child-history "$CREATE_KEY" 8 "$NEXT_CURSOR"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
+  --mcp-child-history "$CREATE_KEY" "$origin"
+```
+
+Call `aw_jobs_list` with `scope: "turns"`, the exact child `ref` in its schema and a `limit` from 1 to 64. Save the returned `next_cursor` and pass it as `cursor` on either transport. A null continuation marks the final page. Reconnecting to the same child registration preserves the first page’s membership, even if more Turns have since run. A new first page includes those later Turns.
+
+The list returns canonical Turn refs. Use the separately authorized child Turn reader to observe an execution. Listing starts no child worker. If the owner has restarted, an authorized caller can replay the original creation to reactivate that child, then start a fresh listing. [Runnable Rust and MCP workflow](test_owner_resume_run.py)
+
 ## Cancel one private child Turn
 
 Start the parent owner with `--server-control --server-control-writes jobs.cancel --server-control-child-cancel`. Save a fresh cancellation key and the keys of the Input to stop. The initial Input needs its creation key. A follow-up needs the same creation key and its own send key.

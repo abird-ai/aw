@@ -18,6 +18,8 @@ pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 pub const CONTROL_CHILD_SEND: &str = "control-child-send";
 /// The owner can observe an exact private child Agent selected by its creation key.
 pub const CONTROL_CHILD_AGENT: &str = "control-child-agent";
+/// The owner can page the registered private child's original Turn timeline.
+pub const CONTROL_CHILD_HISTORY: &str = "control-child-history";
 /// The owner offers keyed harness activation on a child selected by its creation key.
 pub const CONTROL_CHILD_HARNESS: &str = "control-child-harness";
 /// The owner can select a child's admitted follow-up Turn using both original operation keys.
@@ -83,6 +85,11 @@ pub enum Command {
     },
     /// Observe a private child Agent through the original parent.
     AttachChildAgent {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
+    },
+    /// Select one private child's Turn history by its parent-bound creation key.
+    AttachChildHistory {
         origin: aw_control::AgentRef,
         creation_key: aw_control::OperationKey,
     },
@@ -210,6 +217,7 @@ impl Command {
             | Self::AttachChild { origin, .. }
             | Self::AttachChildCancel { origin, .. }
             | Self::AttachChildAgent { origin, .. }
+            | Self::AttachChildHistory { origin, .. }
             | Self::AttachChildHarness { origin, .. } => {
                 Some((origin, Some(ControlProfile::TurnTimeline)))
             }

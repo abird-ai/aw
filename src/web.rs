@@ -1048,6 +1048,7 @@ pub struct LocalControlOptions {
     create_harness: bool,
     child_turns: bool,
     child_agents: bool,
+    child_history: bool,
     child_send: bool,
     child_cancel: bool,
     agent_send: bool,
@@ -1131,6 +1132,12 @@ impl LocalControlOptions {
     /// Allow jobs.get on the private child Agent selected by its parent's creation key.
     pub fn with_child_agents(mut self, enabled: bool) -> Self {
         self.child_agents = enabled;
+        self
+    }
+
+    /// Allow jobs.list to page one private child's Turn history by its parent's creation key.
+    pub fn with_child_history(mut self, enabled: bool) -> Self {
+        self.child_history = enabled;
         self
     }
 
@@ -1332,6 +1339,7 @@ where
         // A supplied creator can own live children even when this socket cannot create.
         if !(selection.agent_create
             || selection.harness_activate
+            || selection.child_history
             || (selection.child_cancel && cancel))
             || !control.has_persistent_store()
             || control.child_worker_owner().is_none()

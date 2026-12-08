@@ -68,6 +68,7 @@ impl Projection {
 #[derive(Clone, Copy)]
 pub(super) enum ChildAgentMethod {
     Observe,
+    History,
     Send,
     Activate,
 }
@@ -81,6 +82,7 @@ impl ChildAgentMethod {
         match self {
             Self::Observe | Self::Send => control.created_child(key),
             Self::Activate => control.created_harness_child(key),
+            Self::History => control.history_child(key),
         }
     }
 }
@@ -187,6 +189,9 @@ impl ChildSelection {
     fn allows(&self, call: &Call) -> bool {
         match call {
             Call::SystemDescribe(_) | Call::OperationsGet(_) => true,
+            Call::JobsListTurns(list) => {
+                matches!(self, Self::Agent { method: ChildAgentMethod::History, agent, .. } if agent == &list.agent)
+            }
             Call::AgentsSend(send) => {
                 matches!(self, Self::Agent { method: ChildAgentMethod::Send, agent, .. } if agent == &send.agent_ref)
             }
@@ -221,6 +226,8 @@ pub(super) struct Capabilities {
     jobs_cancel_child_turn: Option<TurnRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     jobs_child_agent: Option<AgentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs_list_child_turns: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agents_send_child: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +271,7 @@ impl Capabilities {
             if let ChildSelection::Agent { method, agent, .. } = child {
                 let target = match method {
                     ChildAgentMethod::Observe => &mut capabilities.jobs_child_agent,
+                    ChildAgentMethod::History => &mut capabilities.jobs_list_child_turns,
                     ChildAgentMethod::Send => &mut capabilities.agents_send_child,
                     ChildAgentMethod::Activate => &mut capabilities.harnesses_activate_child,
                 };
@@ -288,6 +296,7 @@ impl Capabilities {
             jobs_child_turn: child_turn,
             jobs_cancel_child_turn: None,
             jobs_child_agent: None,
+            jobs_list_child_turns: None,
             agents_send_child: None,
             harnesses_activate_child: None,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
@@ -366,14 +375,21 @@ pub(super) async fn binding_for_child_agent(
     creation_key: OperationKey,
     method: ChildAgentMethod,
 ) -> ApiResult<Binding> {
-    bind(app, Some(origin), projection, false, move |control| {
-        let agent = method.target(control, &creation_key)?;
-        Ok(Some(ChildSelection::Agent {
-            method,
-            creation_key,
-            agent,
-        }))
-    })
+    let require_persistent = matches!(method, ChildAgentMethod::History);
+    bind(
+        app,
+        Some(origin),
+        projection,
+        require_persistent,
+        move |control| {
+            let agent = method.target(control, &creation_key)?;
+            Ok(Some(ChildSelection::Agent {
+                method,
+                creation_key,
+                agent,
+            }))
+        },
+    )
     .await
 }
 
@@ -678,7 +694,11 @@ async fn dispatch_selected(
                 && sub.subject.file_change_source().is_some()
         }
         call if !projection.owner.methods.writes.allows_call(call) => false,
-        Call::JobsListTurns(list) => projection.turn_history && list.agent == *origin,
+        Call::JobsListTurns(list) => {
+            projection.turn_history && list.agent == *origin
+                || projection.owner.child_history
+                    && child.is_some_and(|child| child.allows(&request.call))
+        }
         Call::JobsGet(get) => bound_read || matches!(get.target, JobTarget::Finite(_)),
         Call::JobsCancel(cancel) => match &cancel.target {
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
@@ -769,6 +789,14 @@ async fn dispatch_selected(
             }
             let control = binding.as_ref().expect("checked binding held");
             let mut response = match (child.as_ref(), &request.call) {
+                (
+                    Some(ChildSelection::Agent {
+                        method: ChildAgentMethod::History,
+                        creation_key,
+                        ..
+                    }),
+                    Call::JobsListTurns(_),
+                ) => control.dispatch_child_history(request, creation_key),
                 (Some(ChildSelection::Agent { creation_key, .. }), Call::AgentsSend(_)) => {
                     control.dispatch_child_send(request, creation_key)
                 }
@@ -813,6 +841,12 @@ async fn dispatch_selected(
                             .capabilities
                             .methods
                             .push(Method::HarnessesActivate.as_str().into());
+                    }
+                    if capabilities.jobs_list_child_turns.is_some() {
+                        description
+                            .capabilities
+                            .methods
+                            .push(Method::JobsList.as_str().into());
                     }
                     if capabilities.jobs_cancel_child_turn.is_some() {
                         description

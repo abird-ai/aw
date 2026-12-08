@@ -57,6 +57,9 @@ pub(crate) enum Action {
             requires = "child"
         )]
         child_send_turn: Option<aw_control::OperationKey>,
+        /// Page one private child's Turn history on Inspect by its parent-bound creation key.
+        #[arg(long = "mcp-child-history", value_name = "CREATE_KEY", conflicts_with_all = ["turn", "turn_history", "child", "child_turn", "child_cancel"])]
+        child_history: Option<aw_control::OperationKey>,
         /// Select cancellation of the exact initial or follow-up child Turn on Work with jobs.cancel.
         #[arg(long = "mcp-child-cancel")]
         child_cancel: bool,

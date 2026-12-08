@@ -699,6 +699,63 @@ where
             .map_err(|error| host_error(error, EffectState::NotStarted))
     }
 
+    /// Select the original private publication only when its timeline route is live.
+    pub fn history_child(
+        &self,
+        creation_key: &aw_control::OperationKey,
+    ) -> std::result::Result<aw_control::AgentRef, ControlError> {
+        self.scoped_context()
+            .read(|origin| {
+                let child = self.service.store.created_child(
+                    origin.caller,
+                    origin.current_agent_ref,
+                    creation_key,
+                )?;
+                if self.finite_jobs.as_ref().is_some_and(|runtime| {
+                    runtime.supports_child_turn_timeline(&self.service.store, origin, &child)
+                }) {
+                    Ok(child)
+                } else {
+                    Err(Error::Unavailable("no live private child Turn timeline"))
+                }
+            })
+            .map_err(|error| host_error(error, EffectState::NotStarted))
+    }
+
+    /// Read one page through the child's existing registration at the original parent.
+    pub fn dispatch_child_history(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+    ) -> Response {
+        let context = match self.enter(&request, None) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let Call::JobsListTurns(list) = &request.call else {
+            return Response::error(request.id, invalid_request());
+        };
+        let result = context
+            .read(|origin| {
+                let store = &self.service.store;
+                if store.created_child(origin.caller, origin.current_agent_ref, creation_key)?
+                    != list.agent
+                {
+                    return Err(Error::Denied(
+                        "Turn history target differs from original creation",
+                    ));
+                }
+                let stop = context.cancellation().cloned().unwrap_or_default();
+                self.finite_jobs
+                    .as_ref()
+                    .ok_or(Error::Unavailable("no private child Turn timeline owner"))?
+                    .list_child_turns(store, origin, creation_key, list, &stop)
+            })
+            .map(|page| ResultValue::JobsList(page.into()))
+            .map_err(|error| host_error(error, EffectState::NotStarted));
+        self.finish(request, result, context)
+    }
+
     /// Send through the selected child's live Actor. Keyed replay precedes live lookup.
     pub fn dispatch_child_send(
         &self,

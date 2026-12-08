@@ -903,7 +903,7 @@ fn tool_definition(
     let description = if method == Method::JobsList {
         match (attached.history_agent, finite.list) {
             (None, _) => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
-            (Some(_), false) => "Page the bound Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
+            (Some(_), false) => "Page the selected Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",
             (Some(_), true) => "List finite children of a Turn, or use scope=turns to page the bound Agent's Turn refs newest first. Pass next_cursor as cursor to continue the same listing.",
         }
     } else if method == Method::AgentsCreate && attached.create_harness {

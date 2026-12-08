@@ -146,6 +146,50 @@ async fn advertised_stream_read_preserves_raw_offsets_and_live_end() {
 }
 
 #[tokio::test]
+async fn child_history_greeting_selects_only_the_published_agents_timeline() {
+    let child = AgentRef::new(OTHER).unwrap();
+    let request = ListTurnsRequest::new(child.clone(), 4);
+    let (stream, server) = duplex(4096);
+    let expected = request.clone();
+    let peer = tokio::spawn(async move {
+        let mut reader = handshake_with_capabilities(
+            server,
+            &[Method::JobsList],
+            json!({"control_v2":true,"jobs_list_child_turns": OTHER}),
+        )
+        .await;
+        let request = next_request(&mut reader).await;
+        assert_eq!(request.call, Call::JobsListTurns(expected.clone()));
+        let page = AgentTurns {
+            agent: expected.agent,
+            after: expected.cursor,
+            limit: expected.limit,
+            turns: Vec::new(),
+            next_cursor: None,
+        };
+        write_json(
+            reader.get_mut(),
+            &Response::success(request.id, ResultValue::JobsList(page.into())),
+        )
+        .await;
+    });
+    let (read, write) = split(stream);
+    let mut client = StdioClient::attach_to(read, write, &origin())
+        .await
+        .unwrap();
+    assert_eq!(client.selected_child_history_agent(), Some(&child));
+    assert!(!client.supports_finite_list() && !client.supports_turn_timeline());
+    assert!(matches!(
+        client
+            .jobs_list_turns(ListTurnsRequest::new(origin(), 4))
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert_eq!(client.jobs_list_turns(request).await.unwrap().agent, child);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn advertised_alarm_round_trips_the_key_deadline_and_source_job() {
     let turn = TurnRef::new(format!("{ORIGIN}/t:1")).unwrap();
     let job = format!("{turn}/j:src_{}", "a".repeat(32));

@@ -108,15 +108,65 @@ impl JobRootPager {
         caller_writer: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<JobListPage> {
+        self.reference_page(
+            store,
+            viewer,
+            ChildrenAuthority {
+                caller,
+                foreign,
+                caller_writer,
+            },
+            request,
+            cancel,
+            None,
+        )
+    }
+
+    /// Reference page for a routed child published privately by this caller at this parent.
+    /// Recheck the original creation key in the same snapshot as membership and disclosure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn private_child_turn_timeline_page(
+        &self,
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        caller: &AgentExecutionBinding,
+        child: (&AgentExecutionBinding, [u8; 32], u64),
+        creation_key: &aw_control::OperationKey,
+        request: JobListRequest,
+        caller_writer: u64,
+        cancel: &CancellationToken,
+    ) -> Result<JobListPage> {
+        self.reference_page(
+            store,
+            viewer,
+            ChildrenAuthority {
+                caller,
+                foreign: Some(child),
+                caller_writer: Some(caller_writer),
+            },
+            request,
+            cancel,
+            Some(creation_key),
+        )
+    }
+
+    fn reference_page(
+        &self,
+        store: &SessionStore,
+        viewer: &PrincipalId,
+        authority: ChildrenAuthority<'_>,
+        request: JobListRequest,
+        cancel: &CancellationToken,
+        creation_key: Option<&aw_control::OperationKey>,
+    ) -> Result<JobListPage> {
         let page = self.project_turn_page(
             store,
             viewer,
-            caller,
-            foreign,
+            authority,
             request,
-            caller_writer,
             cancel,
             b"aw-turn-timeline-page-v1\0",
+            creation_key,
             |_, _| Ok(|_: &OrderedTurn| Ok(())),
         )?;
         Ok(JobListPage {
@@ -192,12 +242,15 @@ impl JobRootPager {
         let page = self.project_turn_page(
             store,
             viewer,
-            caller,
-            foreign,
+            ChildrenAuthority {
+                caller,
+                foreign,
+                caller_writer,
+            },
             request,
-            caller_writer,
             cancel,
             METADATA_DOMAIN,
+            None,
             |tx, dest| {
                 let rev = agent_owner::revision(tx, dest)?;
                 let store_id = StoreId::load(tx)?;
@@ -212,12 +265,11 @@ impl JobRootPager {
         &self,
         store: &SessionStore,
         viewer: &PrincipalId,
-        caller: &AgentExecutionBinding,
-        foreign: Option<(&AgentExecutionBinding, [u8; 32], u64)>,
+        authority: ChildrenAuthority<'_>,
         request: JobListRequest,
-        caller_writer: Option<u64>,
         cancel: &CancellationToken,
         domain: &[u8],
+        creation_key: Option<&aw_control::OperationKey>,
         prepare: impl FnOnce(&rusqlite::Connection, AgentKey<'_>) -> Result<F>,
     ) -> Result<ProjectedPage<T>>
     where
@@ -231,18 +283,24 @@ impl JobRootPager {
         let mut conn = store.connection()?;
         let tx = db(conn.transaction())?;
         let verified = (|| {
-            let (binding, scope) = self.children_authority_anchor(
+            let origin_ref = authority.caller.canonical_ref();
+            let (binding, mut scope) = self.children_authority_anchor(
                 &tx,
                 viewer,
-                ChildrenAuthority {
-                    caller,
-                    foreign,
-                    caller_writer,
-                },
+                authority,
                 request.authority_fingerprint,
                 domain,
                 cancel,
             )?;
+            let dest_ref = root_ref(&binding);
+            if let Some(key) = creation_key {
+                let child = crate::host_operation::created_child_in(&tx, viewer, origin_ref, key)?;
+                if child.as_str() != dest_ref {
+                    return Err(UNAVAILABLE);
+                }
+                scope.update(b"private-child-creation\0");
+                scope.update(key.as_str().as_bytes());
+            }
             let scope: [u8; 32] = scope.finalize().into();
             let previous = request
                 .cursor
@@ -261,7 +319,7 @@ impl JobRootPager {
                     proof: f.proof,
                 });
             let dest = AgentKey::new(&binding.session_id, &binding.branch_id);
-            let order = timeline_in(&tx, viewer, dest, &root_ref(&binding), mode, &check)?;
+            let order = timeline_in(&tx, viewer, dest, &dest_ref, mode, &check)?;
             let start = match previous {
                 None => 0,
                 Some(f) => {

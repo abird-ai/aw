@@ -26,6 +26,7 @@ enum ChildAttachment {
         send: Option<OperationKey>,
     },
     ObserveAgent(OperationKey),
+    TurnHistory(OperationKey),
     Activate(OperationKey),
     Send(OperationKey),
     FollowUpTurn {
@@ -39,6 +40,7 @@ impl ChildAttachment {
     fn exclusive_method(&self) -> Option<Method> {
         match self {
             Self::InitialTurn(_) => None,
+            Self::TurnHistory(_) => Some(Method::JobsList),
             Self::CancelTurn { .. } => Some(Method::JobsCancel),
             Self::Activate(_) => Some(Method::HarnessesActivate),
             Self::Send(_) => Some(Method::AgentsSend),
@@ -152,6 +154,14 @@ impl AttachedSelection {
     /// Select jobs.cancel for this exact child Turn on a Work connection.
     pub fn with_child_cancel(mut self, enabled: bool) -> Self {
         self.child_cancel = enabled;
+        self
+    }
+
+    /// Page one private child's Turn history on Inspect using its original creation key.
+    pub fn with_child_history(mut self, key: Option<OperationKey>) -> Self {
+        if let Some(key) = key {
+            self.child = Some(ChildAttachment::TurnHistory(key));
+        }
         self
     }
 
@@ -318,6 +328,9 @@ pub async fn serve_stdio_attached_with_selection(
         .and_then(ChildAttachment::exclusive_method);
     let selection = if let Some(method) = child_method {
         match method {
+            Method::JobsList if profile != AttachedProfile::Inspect => {
+                return Err(Error::Denied("child Turn history requires MCP Inspect"));
+            }
             Method::AgentsSend if profile != AttachedProfile::Work || !selection.agent_send => {
                 return Err(Error::Denied(
                     "sending to a selected child requires MCP Work with agents.send",
@@ -401,11 +414,25 @@ pub async fn serve_stdio_attached_with_selection(
         .map_err(|_| Error::Denied("local owner did not accept the requested Control origin"))?;
     let create_task = create_task && client.supports_create_task();
     let create_harness = create_harness && client.supports_create_harness();
-    if turn_history && !client.supports_turn_timeline() {
-        return Err(Error::Denied(
-            "local owner does not offer bound Agent Turn history",
-        ));
-    }
+    let history_agent = if child_method == Some(Method::JobsList) {
+        Some(
+            client
+                .selected_child_history_agent()
+                .cloned()
+                .ok_or(Error::Denied(
+                    "local owner did not select the child for Turn history",
+                ))?,
+        )
+    } else if turn_history {
+        if !client.supports_turn_timeline() {
+            return Err(Error::Denied(
+                "local owner does not offer bound Agent Turn history",
+            ));
+        }
+        Some(origin.clone())
+    } else {
+        None
+    };
     let observed_agent = if matches!(child, Some(ChildAttachment::ObserveAgent(_))) {
         Some(client.observed_child_agent().cloned().ok_or(Error::Denied(
             "local owner did not select the child for jobs.get",
@@ -527,7 +554,7 @@ pub async fn serve_stdio_attached_with_selection(
             return subscribe_watch;
         }
         if name == Method::JobsList.as_str() {
-            return finite.list || turn_history;
+            return finite.list || history_agent.is_some();
         }
         if name == Method::JobsGet.as_str() {
             return observed_agent.is_some()
@@ -588,7 +615,7 @@ pub async fn serve_stdio_attached_with_selection(
         child,
         send_agent,
         finite,
-        turn_history,
+        history_agent,
         observed_agent,
         turn,
         cancel_turn,
@@ -614,7 +641,7 @@ pub async fn serve_stdio_attached_with_selection(
             activate_agent: endpoint.activate_agent.as_ref(),
             send_agent: endpoint.send_agent.as_ref(),
             turn_agent: None,
-            history_agent: turn_history.then_some(origin),
+            history_agent: endpoint.history_agent.as_ref(),
             agent: endpoint.observed_agent.as_ref(),
             turn: endpoint.turn.as_ref(),
             cancel_turn: endpoint.cancel_turn.as_ref(),
@@ -700,6 +727,9 @@ async fn attach_control(
         }
         Some(ChildAttachment::Activate(key)) => {
             owner.into_control_for_child_harness(origin, key).await
+        }
+        Some(ChildAttachment::TurnHistory(key)) => {
+            owner.into_control_for_child_history(origin, key).await
         }
         Some(ChildAttachment::ObserveAgent(key)) => {
             owner.into_control_for_child_observation(origin, key).await
@@ -812,7 +842,7 @@ struct AttachedOwner {
     child: Option<ChildAttachment>,
     send_agent: Option<AgentRef>,
     finite: FiniteExports,
-    turn_history: bool,
+    history_agent: Option<AgentRef>,
     observed_agent: Option<AgentRef>,
     turn: Option<TurnRef>,
     cancel_turn: Option<TurnRef>,
@@ -848,6 +878,13 @@ impl AttachedOwner {
         {
             return Err(aw_client::Error::Protocol(
                 "original child cancellation target changed",
+            ));
+        }
+        if matches!(self.child, Some(ChildAttachment::TurnHistory(_)))
+            && client.selected_child_history_agent() != self.history_agent.as_ref()
+        {
+            return Err(aw_client::Error::Protocol(
+                "original child timeline target changed",
             ));
         }
         if matches!(self.child, Some(ChildAttachment::ObserveAgent(_)))
@@ -909,7 +946,7 @@ impl AttachedOwner {
                         == Some(subscribe.subject.as_str())
             }
             Call::JobsList(_) => self.finite.list,
-            Call::JobsListTurns(list) => self.turn_history && list.agent == self.origin,
+            Call::JobsListTurns(list) => self.history_agent.as_ref() == Some(&list.agent),
             Call::JobsGet(get) => match &get.target {
                 JobTarget::Agent(agent) => self.observed_agent.as_ref() == Some(agent),
                 JobTarget::Turn(turn) => self.turn.as_ref() == Some(turn),

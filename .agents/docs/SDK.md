@@ -16,6 +16,10 @@ Start the Linux owner with `--server-control --server-control-turn-history`. Che
 
 The page contains refs in original admission order, newest first. When exact Turn observation is also enabled, use `jobs_get(turn)` for the status, visible result and original harness selection of a listed Turn. MCP Inspect and Work select history with `--mcp-turn-history`. [Runnable example](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
 
+## Page a private child’s Turn history
+
+Enable `--server-control-child-history` on the running Linux owner. Call `Client::into_control_for_child_history(&parent, &creation_key)`, take the child ref from `selected_child_history_agent()`, and build the page with `ListTurnsRequest::new(child.clone(), limit)`. Reuse `jobs_list_turns` and its `next_cursor` after reconnecting to the same child on its original live registration. The parent’s creation key identifies the child even when several siblings have the same Turn numbers. [Attached MCP Inspect](../../crates/aw-mcp/README.md#page-a-private-childs-turn-history)
+
 ## Observe an exact Turn after reconnecting
 
 Enable `--server-control --server-control-turns` on the running Linux owner. Save the canonical `TurnRef` and the snapshot's opaque version. Reconnect to its issuing Agent, check `client.supports_turn_observation()` and call `client.jobs_get(turn)`. To compare with an earlier read, pass `after` and an optional bounded `wait_ms` on the same request. An attached MCP Inspect client selects that Turn with `--mcp-turn TURN_REF`.

@@ -77,6 +77,28 @@ pub trait FiniteJobsRuntime: Send + Sync {
         Err(Error::Unavailable("no bound Turn timeline owner"))
     }
 
+    /// Availability of the original live route for one verified private publication.
+    fn supports_child_turn_timeline(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _child: &aw_control::AgentRef,
+    ) -> bool {
+        false
+    }
+
+    /// List only this caller's private child with the original parent as observer.
+    fn list_child_turns(
+        &self,
+        _store: &SessionStore,
+        _context: super::CallContext<'_>,
+        _creation_key: &aw_control::OperationKey,
+        _request: &aw_control::ListTurnsRequest,
+        _stop: &CancellationToken,
+    ) -> Result<aw_control::AgentTurns> {
+        Err(Error::Unavailable("no private child Turn timeline owner"))
+    }
+
     fn list_turn_children(
         &self,
         store: &SessionStore,

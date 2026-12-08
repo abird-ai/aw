@@ -28,6 +28,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn-history "$origin"
 
 Call `aw_jobs_list` with `{"scope":"turns","ref":"<bound Agent>","limit":16}`. Resume a saved `next_cursor` as `cursor` on that live owner. The first page fixes which Turns can appear. A fresh listing includes later admissions. For a listed Turn’s status or original harness selection, enable Turn observation on the owner and select its exact ref with `--mcp-turn`. When finite child listing is available, the same tool’s schema also accepts the finite Turn request. [Runnable workflow](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
 
+### Page a private child’s Turn history
+
+Enable `--server-control-child-history` alongside `--server-control` on the running Linux owner. Attach Inspect at the original parent with the saved creation key.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
+  --mcp-child-history "$CREATE_KEY" "$origin"
+```
+
+Call `aw_jobs_list` with `scope: "turns"`, the exact child `ref` from its input schema, and a `limit` of 1–64. Save the returned `next_cursor`. After reconnecting to the same live parent and child, pass it as `cursor` to continue the original listing. A new listing includes Turns admitted since the first page. The catalog also offers discovery and the parent’s receipt lookup. Reading a listed Turn’s answer requires a separate Turn observation grant.
+
 ### Discover the bound Agent’s active Turn
 
 Start the owner with `--server-control --server-control-agent` and select its Agent snapshot on an Inspect or Work attachment.

@@ -300,6 +300,32 @@ impl Client {
         Ok(client)
     }
 
+    /// Page the published private child's history through its original parent and live registration.
+    pub async fn into_control_for_child_history(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+    ) -> Result<LocalControlClient> {
+        let command = Command::AttachChildHistory {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+        };
+        let (client, child, _) = self
+            .attach_published_child(
+                origin,
+                creation_key,
+                protocol::CONTROL_CHILD_HISTORY,
+                command,
+            )
+            .await?;
+        if client.selected_child_history_agent() != Some(&child) {
+            return Err(Error::Protocol(
+                "child history target differs from original creation",
+            ));
+        }
+        Ok(client)
+    }
+
     /// Select one private child for keyed harness activation through its original worker.
     pub async fn into_control_for_child_harness(
         self,

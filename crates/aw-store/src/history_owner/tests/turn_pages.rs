@@ -413,3 +413,76 @@ async fn turn_pages_budget_overflow_is_not_end_of_timeline() {
     denied(read(first.next_cursor.as_deref()));
     denied(read(None));
 }
+
+#[tokio::test]
+async fn private_child_turn_pages_require_the_original_publication_on_every_page() {
+    let store = SessionStore::in_memory().unwrap();
+    let viewer = PrincipalId::new("local").unwrap();
+    let (s, b) = store.create(&viewer, "parent", binding()).unwrap();
+    let parent = exec(&store, &b);
+    let origin = parent.canonical_ref();
+    let context = crate::AgentCreateContext {
+        current_project_ref: store.agent_get(&viewer, origin).unwrap().project_ref,
+        current_agent_ref: Some(origin.into()),
+        binding: s.binding,
+        auto_sandbox_ref: None,
+        request_id: None,
+        execution_site: "local".into(),
+    };
+    let key: aw_control::OperationKey = "create".parse().unwrap();
+    let created = store
+        .host_agent_create(&viewer, origin, key.as_str(), &context, Default::default())
+        .unwrap();
+    let child = store
+        .agent_execution_binding(&viewer, &created.canonical_ref)
+        .unwrap();
+    let (_, journal) = store
+        .activate(&viewer, child.session_id(), child.branch_id())
+        .unwrap();
+    for turn in 1..=2 {
+        start_turn(&journal, &viewer, turn).await;
+        finish_turn(&journal, &viewer, turn).await;
+    }
+
+    let cancel = CancellationToken::new();
+    let pager = JobRootPager::new("child-timeline".into()).unwrap();
+    let route = (&child, [9; 32], 1);
+    let selected = |cursor: Option<&str>| {
+        pager.private_child_turn_timeline_page(
+            &store,
+            &viewer,
+            &parent,
+            route,
+            &key,
+            request(cursor, 1),
+            1,
+            &cancel,
+        )
+    };
+    let routed = |cursor: Option<&str>| {
+        pager.turn_timeline_page(
+            &store,
+            &viewer,
+            &parent,
+            Some(route),
+            request(cursor, 1),
+            Some(1),
+            &cancel,
+        )
+    };
+    let first = selected(None).unwrap();
+    expect(&first, &child, &[2], true);
+    let next = first.next_cursor.as_deref();
+    expect(&selected(next).unwrap(), &child, &[1], false);
+    denied(routed(next));
+    denied(selected(routed(None).unwrap().next_cursor.as_deref()));
+
+    // Retain a usable live route and Turn membership while hiding only the
+    // original operation locator. An existing selection or cursor proves neither.
+    store.connection().unwrap().execute_batch(
+        "CREATE TEMP VIEW audit AS SELECT * FROM main.audit WHERE action != 'actor.host.operation'"
+    ).unwrap();
+    expect(&routed(None).unwrap(), &child, &[2], true);
+    denied(selected(None));
+    denied(selected(next));
+}

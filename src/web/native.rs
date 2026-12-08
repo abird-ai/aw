@@ -103,6 +103,9 @@ fn hello(
         if selection.child_agents && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_AGENT.into());
         }
+        if selection.child_history && control.has_persistent_store() {
+            capabilities.push(protocol::CONTROL_CHILD_HISTORY.into());
+        }
         if selection.child_turns && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_TURN.into());
             capabilities.push(protocol::CONTROL_CHILD_SEND_TURN.into());
@@ -320,6 +323,16 @@ async fn connection(
                     )
                     .await
                 }
+                Command::AttachChildHistory { creation_key, .. } if selection.child_history => {
+                    control::binding_for_child_agent(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        control::ChildAgentMethod::History,
+                    )
+                    .await
+                }
                 Command::AttachChildHarness { creation_key, .. } if selection.harness_activate => {
                     control::binding_for_child_agent(
                         &app,
@@ -334,6 +347,7 @@ async fn connection(
                 | Command::AttachChildTurn { .. }
                 | Command::AttachChildCancel { .. }
                 | Command::AttachChildAgent { .. }
+                | Command::AttachChildHistory { .. }
                 | Command::AttachChildHarness { .. } => Err(ApiError(
                     StatusCode::CONFLICT,
                     "selected child operation unavailable",
@@ -521,6 +535,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachChildHarness { .. }
         | Command::AttachChildCancel { .. }
         | Command::AttachChildAgent { .. }
+        | Command::AttachChildHistory { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,
