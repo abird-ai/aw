@@ -189,6 +189,121 @@ async fn child_history_greeting_selects_only_the_published_agents_timeline() {
     peer.await.unwrap();
 }
 
+async fn turn_history_peer(server: DuplexStream) -> BufReader<DuplexStream> {
+    handshake_with_capabilities(
+        server,
+        &[Method::JobsList],
+        json!({"control_v2":true, "jobs_list_turns":true}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn turn_history_pages_stop_at_the_budget_and_resume_from_the_processed_page() {
+    let (stream, server) = duplex(4096);
+    let peer = tokio::spawn(async move {
+        let mut reader = turn_history_peer(server).await;
+        for (after, limit, next) in [
+            (None, 1, Some("first")),
+            (Some("first"), 2, Some("second")),
+            (Some("second"), 2, None),
+        ] {
+            let request = next_request(&mut reader).await;
+            let Call::JobsListTurns(list) = request.call else {
+                panic!("expected a Turn page");
+            };
+            assert_eq!(list.agent, origin());
+            assert_eq!(list.cursor.as_deref(), after);
+            assert_eq!(list.limit, limit);
+            let page = AgentTurns {
+                agent: list.agent,
+                after: list.cursor,
+                limit,
+                turns: Vec::new(),
+                next_cursor: next.map(str::to_owned),
+            };
+            write_json(
+                reader.get_mut(),
+                &Response::success(request.id, ResultValue::JobsList(page.into())),
+            )
+            .await;
+        }
+        assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
+    });
+
+    let (read, write) = split(stream);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let first = ListTurnsRequest::new(origin(), 1);
+    assert!(client
+        .turn_history_pages(first.clone(), 0)
+        .next()
+        .await
+        .unwrap()
+        .is_none());
+    let mut pages = client.turn_history_pages(first, 1);
+    let saved = pages.next().await.unwrap().unwrap().next_cursor;
+    assert_eq!(saved.as_deref(), Some("first"));
+    assert!(pages.next().await.unwrap().is_none());
+
+    let mut resume = ListTurnsRequest::new(origin(), 2);
+    resume.cursor = saved;
+    let mut pages = client.turn_history_pages(resume, 4);
+    let middle = pages.next().await.unwrap().unwrap();
+    assert_eq!(middle.next_cursor.as_deref(), Some("second"));
+    assert!(pages.next().await.unwrap().unwrap().next_cursor.is_none());
+    assert!(pages.next().await.unwrap().is_none());
+    drop(client);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn turn_history_pages_end_after_a_denied_or_abandoned_pull() {
+    let (stream, server) = duplex(4096);
+    let (accepted, seen) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut reader = turn_history_peer(server).await;
+        let request = next_request(&mut reader).await;
+        assert!(
+            matches!(request.call, Call::JobsListTurns(list) if list.cursor.as_deref() == Some("saved"))
+        );
+        let denied = ControlError::new(
+            ErrorCode::PermissionDenied,
+            "revoked",
+            EffectState::NotStarted,
+        )
+        .unwrap();
+        write_json(reader.get_mut(), &Response::error(request.id, denied)).await;
+        let request = next_request(&mut reader).await;
+        assert!(matches!(request.call, Call::JobsListTurns(list) if list.cursor.is_none()));
+        accepted.send(()).unwrap();
+        assert_eq!(reader.read_line(&mut String::new()).await.unwrap(), 0);
+    });
+
+    let (read, write) = split(stream);
+    let mut client = StdioClient::attach(read, write).await.unwrap();
+    let mut resume = ListTurnsRequest::new(origin(), 1);
+    resume.cursor = Some("saved".into());
+    let mut pages = client.turn_history_pages(resume, 2);
+    assert!(
+        matches!(pages.next().await, Err(Error::Control(e)) if e.code == ErrorCode::PermissionDenied)
+    );
+    assert!(pages.next().await.unwrap().is_none());
+    assert!(client.is_connected());
+
+    let mut pages = client.turn_history_pages(ListTurnsRequest::new(origin(), 1), 2);
+    {
+        let pull = pages.next();
+        tokio::pin!(pull);
+        tokio::select! {
+            result = &mut pull => panic!("in-flight page completed: {result:?}"),
+            result = seen => result.unwrap(),
+        }
+    }
+    assert!(pages.next().await.unwrap().is_none());
+    assert!(!client.is_connected());
+    peer.await.unwrap();
+}
+
 #[tokio::test]
 async fn advertised_alarm_round_trips_the_key_deadline_and_source_job() {
     let turn = TurnRef::new(format!("{ORIGIN}/t:1")).unwrap();

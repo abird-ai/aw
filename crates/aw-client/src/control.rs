@@ -22,7 +22,7 @@ pub use candidate::{Candidate, Harnesses};
 mod creation;
 pub use creation::{AgentCreation, Agents};
 mod jobs;
-pub use jobs::JobWindow;
+pub use jobs::{JobWindow, TurnHistoryPages};
 mod run;
 pub use run::{AgentRun, RunWait};
 

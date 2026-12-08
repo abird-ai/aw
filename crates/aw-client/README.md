@@ -258,6 +258,8 @@ let child = reader.selected_child_history_agent().expect("selected child").clone
 let page = reader.jobs_list_turns(aw_client::contracts::ListTurnsRequest::new(child, 16)).await?;
 ```
 
+For a bound parent or a selected child, `reader.turn_history_pages(request, max_pages)` reads one page on each `next().await?`. Process the returned refs and save the page’s `next_cursor` with those results. A null cursor on a processed page marks completion. A page budget can end while that page still has a continuation.
+
 On reconnect to the same live registrations, pass `page.next_cursor` as the next request’s `cursor`. A cursor fixes the original membership and belongs to that child. A new registration needs a fresh listing. Selecting child history starts no worker. Open a separately authorized Turn reader to inspect a result.
 
 ### Cancel one private child Turn

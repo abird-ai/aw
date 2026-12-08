@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
     use aw_client::{
         contracts::{
             AgentRef, CancelJobRequest, DiffHarnessRequest, GetJobRequest, HarnessRevisionRef,
@@ -11,7 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --child-history CREATE_KEY LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] [--max-pages N] | --child-history CREATE_KEY LIMIT [CURSOR] [--max-pages N] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -234,6 +236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 _ => return Err(USAGE.into()),
             };
+            let (page, max_pages) = match page {
+                [page @ .., flag, count] if flag == "--max-pages" => (page, count.parse()?),
+                _ => (page, 1),
+            };
             let (limit, cursor) = match page {
                 [limit] => (limit, None),
                 [limit, cursor] => (limit, Some(cursor.clone())),
@@ -241,8 +247,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut request = ListTurnsRequest::new(agent, limit.parse()?);
             request.cursor = cursor;
-            let page = client.jobs_list_turns(request).await?;
-            serde_json::to_string(&page)?
+            let mut pages = client.turn_history_pages(request, max_pages);
+            while let Some(page) = pages.next().await? {
+                let mut out = std::io::stdout().lock();
+                serde_json::to_writer(&mut out, &page)?;
+                writeln!(out)?;
+                out.flush()?;
+            }
+            return Ok(());
         }
         _ if history => return Err(USAGE.into()),
         (turn, [action, args @ ..]) if matches!(action.as_str(), "--cancel" | "--cancel-child") => {

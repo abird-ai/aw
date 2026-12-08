@@ -340,8 +340,15 @@ def exercise(root, aw, observer, provider):
             assert schema["properties"]["ref"]["const"] == target and schema["properties"]["scope"]["const"] == "turns"
             page = tool(read, "aw_jobs_list", ref=target, scope="turns", limit=8, cursor=cursor)
             assert page == {"agent": target, "after": cursor, "limit": 8, "turns": turns[:1], "next_cursor": None}, page
+            assert json.loads(run([*rust, "--child-history", create, "8", cursor, "--max-pages", "2"])) == page
             fresh = tool(read, "aw_jobs_list", ref=target, scope="turns", limit=8)
             assert fresh["turns"] == turns[::-1] and fresh["next_cursor"] is None, fresh
+            output = run([*rust, "--child-history", create, "1", "--max-pages", "2"])
+            newest, prior = map(json.loads, output.splitlines())
+            assert newest["turns"] == [turns[2]] and prior["turns"] == [turns[1]], (newest, prior)
+            assert prior["after"] == newest["next_cursor"] and prior["next_cursor"], prior
+            tail = tool(read, "aw_jobs_list", ref=target, scope="turns", limit=1, cursor=prior["next_cursor"])
+            assert tail["turns"] == [turns[0]] and tail["next_cursor"] is None, tail
             for outside in ({"ref": sibling, "scope": "turns"}, {"ref": turns[-1]}):
                 denied = read("tools/call", {"name": "aw_jobs_list", "arguments": {**outside, "limit": 1}})
                 assert denied.get("error") or denied["result"]["isError"], denied
@@ -452,7 +459,7 @@ def exercise(root, aw, observer, provider):
                             lost_stop = saved_stop
                         previous = (keys, stop, saved_stop["value"]["value"])
                 if len(turns) == 2:
-                    first_page = json.loads(run([*rust, "--child-history", create, "1"]))
+                    first_page = json.loads(run([*rust, "--child-history", create, "1", "--max-pages", "1"]))
                 assert provider.calls == number, provider.calls
                 assert worker_threads(owner_pid) == workers, "cancellation or replay replaced the child worker"
             finally:

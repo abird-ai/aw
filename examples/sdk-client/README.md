@@ -74,14 +74,14 @@ Start the Linux owner with `--server-control --server-control-child-history`. Sa
 
 ```sh
 "$observe" "$SOCKET" "$origin" --child-history "$CREATE_KEY" 1
-"$observe" "$SOCKET" "$origin" --child-history "$CREATE_KEY" 8 "$NEXT_CURSOR"
+"$observe" "$SOCKET" "$origin" --child-history "$CREATE_KEY" 8 "$NEXT_CURSOR" --max-pages 3
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
   --mcp-child-history "$CREATE_KEY" "$origin"
 ```
 
 Call `aw_jobs_list` with `scope: "turns"`, the exact child `ref` in its schema and a `limit` from 1 to 64. Save the returned `next_cursor` and pass it as `cursor` on either transport. A null continuation marks the final page. Reconnecting to the same child registration preserves the first page’s membership, even if more Turns have since run. A new first page includes those later Turns.
 
-The list returns canonical Turn refs. Use the separately authorized child Turn reader to observe an execution. Listing starts no child worker. If the owner has restarted, an authorized caller can replay the original creation to reactivate that child, then start a fresh listing. [Runnable Rust and MCP workflow](test_owner_resume_run.py)
+The Rust example accepts the same [page budget and checkpoint](#page-the-bound-agents-turn-history) for a child as for the bound Agent. The list returns canonical Turn refs. Use the separately authorized child Turn reader to observe an execution. Listing starts no child worker. If the owner has restarted, an authorized caller can replay the original creation to reactivate that child, then start a fresh listing. [Runnable Rust and MCP workflow](test_owner_resume_run.py)
 
 ## Cancel one private child Turn
 
@@ -241,11 +241,11 @@ scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_tur
 observe=target/debug/examples/observe_turn
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 "$observe" "$SOCKET" "$origin" --turn-history 1
-"$observe" "$SOCKET" "$origin" --turn-history 1 "$NEXT_CURSOR"
+"$observe" "$SOCKET" "$origin" --turn-history 1 "$NEXT_CURSOR" --max-pages 3
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn-history "$origin"
 ```
 
-Save `next_cursor` from the first page as `NEXT_CURSOR`. Stop when it is `null`. Rust and MCP can resume each other’s pages on the same live owner. In MCP, use `aw_jobs_list` with `scope: "turns"`, the exact Agent `ref`, `limit` and the optional `cursor`. A new Turn admitted between requests appears on a fresh first page. After owner restart, start fresh and use saved canonical refs to recognize Turns already processed.
+Each Rust command prints one JSON page per line. The default is one page. `--max-pages N` reads up to N pages (0–255) and stops early at the end. Process each complete page and save its `next_cursor` together with your application changes. A non-null cursor resumes the listing from that page on a new connection. A null cursor marks completion. Rust and MCP can resume each other’s pages on the same live owner. In MCP, use `aw_jobs_list` with `scope: "turns"`, the exact Agent `ref`, `limit` and the optional `cursor`. A new Turn admitted between requests appears on a fresh first page. After owner restart, start fresh and use saved canonical refs to recognize Turns already processed.
 
 ## Discover the active Turn
 

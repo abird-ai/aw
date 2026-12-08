@@ -20,6 +20,24 @@ The page contains refs in original admission order, newest first. When exact Tur
 
 Enable `--server-control-child-history` on the running Linux owner. Call `Client::into_control_for_child_history(&parent, &creation_key)`, take the child ref from `selected_child_history_agent()`, and build the page with `ListTurnsRequest::new(child.clone(), limit)`. Reuse `jobs_list_turns` and its `next_cursor` after reconnecting to the same child on its original live registration. The parent’s creation key identifies the child even when several siblings have the same Turn numbers. [Attached MCP Inspect](../../crates/aw-mcp/README.md#page-a-private-childs-turn-history)
 
+## Process a bounded number of Turn-history pages
+
+On either timeline attachment, `turn_history_pages(request, max_pages)` borrows the client. Each `next().await?` fetches at most one page. For example, this reads up to four pages of 16 Turns starting at the supplied cursor.
+
+```rust
+use aw_client::contracts::ListTurnsRequest;
+
+let mut request = ListTurnsRequest::new(agent, 16);
+request.cursor = saved_cursor;
+let mut pages = client.turn_history_pages(request, 4);
+while let Some(page) = pages.next().await? {
+    // Application transaction: apply the refs and save the continuation together.
+    apply_and_checkpoint(&page.turns, page.next_cursor.as_deref())?;
+}
+```
+
+Record completion when a processed page has `next_cursor == None`. If the budget runs out with a continuation, pass that cursor to a new pager on the same live timeline. A zero-page budget leaves the checkpoint untouched. If processing fails, discard the pager and resume from the last committed continuation. Until the first page is committed, starting over takes a fresh listing. [Stock consumer](../../examples/sdk-client/README.md#page-the-bound-agents-turn-history)
+
 ## Observe an exact Turn after reconnecting
 
 Enable `--server-control --server-control-turns` on the running Linux owner. Save the canonical `TurnRef` and the snapshot's opaque version. Reconnect to its issuing Agent, check `client.supports_turn_observation()` and call `client.jobs_get(turn)`. To compare with an earlier read, pass `after` and an optional bounded `wait_ms` on the same request. An attached MCP Inspect client selects that Turn with `--mcp-turn TURN_REF`.

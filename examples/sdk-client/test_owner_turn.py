@@ -238,11 +238,13 @@ def exercise(root, aw, consumer, provider):
             observation = completed["value"]["job"]["observation"]
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started.", observation
 
-        # This new client saw neither Turn run. Save a page before a new admission.
-        page = rust(origin, "--turn-history", "1")
+        # The consumer finishes the first page and exits before applying the second.
+        output = run([consumer, socket, origin, "--turn-history", "1", "--max-pages", "2"])
+        page, unprocessed = map(json.loads, output.splitlines())
         assert page["agent"] == origin and page["turns"] == [second] and page["after"] is None, page
-        cursor = page["next_cursor"]
-        assert cursor
+        assert unprocessed["turns"] == [first] and unprocessed["after"] == page["next_cursor"], unprocessed
+        checkpoint = root / "processed-turns.cursor"
+        checkpoint.write_text(page["next_cursor"])
 
         def list_turns(ref, limit, **args):
             return {"name": "aw_jobs_list", "arguments": {"scope": "turns", "ref": ref, "limit": limit, **args}}
@@ -265,8 +267,10 @@ def exercise(root, aw, consumer, provider):
             for outside in (list_turns(origin + "-other", 1), children):
                 denied = read("tools/call", outside)["result"]
                 assert denied["isError"] and denied["structuredContent"]["code"] == "unsupported", denied
-            resumed = read("tools/call", list_turns(origin, 8, cursor=cursor))["result"]["structuredContent"]
+            cursor = checkpoint.read_text()
+            resumed = rust(origin, "--turn-history", "8", cursor, "--max-pages", "2")
             assert resumed["turns"] == [first] and resumed["after"] == cursor and resumed["next_cursor"] is None, resumed
+            assert read("tools/call", list_turns(origin, 8, cursor=cursor))["result"]["structuredContent"] == resumed
             current = read("tools/call", list_turns(origin, 8))["result"]["structuredContent"]
             assert current["turns"] == [third, second, first], current
         recovered = current["turns"][1]
