@@ -37,14 +37,14 @@ To create a private child with one initial Input, start its parent owner with `-
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create --mcp-create-task "$origin"
 ```
 
-The worker runs the initial Input under the child's configured harness. After a lost reply, poll `aw_operations_get` or run `--recover-create` with the original creation key. Once `initial_input.state` is `settled`, the receipt identifies the child and the Turn allocated to that Input. To read that Turn, enable `--server-control-child-turns` on the parent owner. A read-only reopen of the original parent Session can also serve it.
+The worker runs the initial Input under the child's configured harness. After a lost reply, poll `aw_operations_get` or run `--recover-create` with the original creation key. Enable `--server-control-child-turns` on the parent owner to read the running Turn once its journal links it to the accepted Input. A queued Input can still be recovered by key while it waits for admission. After settlement, a read-only reopen of the same parent Session can serve the Turn.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --resume-child "$CREATE_KEY"
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child-turn "$CREATE_KEY" "$origin"
 ```
 
-The Rust command returns the submission, Turn and harness admitted for that Turn. On MCP Inspect use `aw_jobs_get` with the selected Turn ref. This selection grants observation of the initial Turn under current child visibility. It carries no authority to cancel the Turn or delegate further spending.
+While the child runs, the Rust command returns the original submission, the running Turn and its admitted harness. On MCP Inspect, call `aw_jobs_get` with the selected Turn ref. To wait for a change, pass the snapshot’s `version` as `after` with a bounded `wait_ms`. The same connection can read the completed Turn and its visible answer. Cancellation and delegation require separate authority.
 
 ## Send a follow-up to the same child
 
@@ -58,7 +58,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes 
 
 On MCP Work, call `aw_agents_send` with the selected child’s `agent_ref`, the follow-up text and the send key. The live child’s Actor accepts the Input. After a lost reply, use `aw_operations_get` with the send key on the original parent. Repeating the send with the same key and text returns its receipt, including after a same-Session reopen. A fresh send requires the child’s live worker.
 
-To read the answer, enable `--server-control-child-turns` on the parent. Wait for the send receipt to settle, then supply both saved keys. This also works after reopening the parent with writes disabled.
+To follow the original send from admission through settlement, enable `--server-control-child-turns` on the parent and supply both saved keys. A fresh attachment after a read-only reopen can recover the settled Turn.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --resume-child "$CREATE_KEY" "$SEND_KEY"
@@ -194,7 +194,7 @@ target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
 
 The example uses the bound Agent as both origin and target. It looks up the original key, then reads the exact Turn if the receipt is settled and Turn observation is available. On a receipt-only connection the returned submission still identifies the Input. Use the reported `admitted_harness` for the revision recorded on that Turn. For MCP Inspect, recover the same key with `aw_operations_get`, then open an attachment with `--mcp-turn TURN_REF` and call `aw_jobs_get`.
 
-Run the complete recovery example against a local fixture provider from the repository root.
+Run the recovery example from the repository root. It holds each child provider call open while Rust and MCP read the initial and follow-up Turns, then compares each settled result on the same keys.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw

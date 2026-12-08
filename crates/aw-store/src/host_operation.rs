@@ -881,13 +881,23 @@ pub(crate) fn created_child_in(
     let (_, locator) = origin_locator_in(connection, caller, origin_ref, creation_key.as_str())?
         .filter(|(_, l)| l.kind == HostOperationKind::Create)
         .ok_or_else(missing)?;
+    private_child_in(connection, caller, origin_ref, &locator)
+}
+
+fn private_child_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    locator: &Locator,
+) -> Result<aw_control::AgentRef> {
+    let missing = || Error::Denied("original private child unavailable");
     let (published, private) =
-        create::published_child_in(connection, &locator)?.ok_or_else(missing)?;
+        create::published_child_in(connection, locator)?.ok_or_else(missing)?;
     let agent = aw_control::AgentRef::new(published)
         .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
     if !private
         || Some(agent.project_ref()) != origin_ref.rsplit_once("/a:").map(|(p, _)| p)
-        || agent.as_str() != authorized_target_ref(connection, caller, &locator)?
+        || agent.as_str() != authorized_target_ref(connection, caller, locator)?
     {
         return Err(missing());
     }
@@ -917,13 +927,43 @@ pub(crate) fn child_turn_in(
     if first.payload_ref != latest.payload_ref || first.payload_sha256 != latest.payload_sha256 {
         return Err(unavailable());
     }
-    aw_control::InputSubmission::from(ActorQueueView::from(&latest))
-        .settled_turn(&child)
-        .map_err(|_| Error::Storage("invalid settled child send"))?
-        .ok_or_else(unavailable)
+    original_input_turn_in(
+        connection,
+        &locator,
+        &child,
+        ActorQueueView::from(&latest).into(),
+    )
 }
 
-pub(crate) fn created_turn_in(
+fn original_input_turn_in(
+    connection: &Connection,
+    locator: &Locator,
+    agent: &aw_control::AgentRef,
+    input: aw_control::InputSubmission,
+) -> Result<aw_control::TurnRef> {
+    use aw_control::QueueState::{Accepted, Settled};
+    const UNAVAILABLE: Error = Error::Denied("original child Input Turn unavailable");
+    let turn = input.turn_id.ok_or(UNAVAILABLE)?;
+    if !matches!(input.state, Accepted | Settled) {
+        return Err(UNAVAILABLE);
+    }
+    let proof = crate::queue_execution::run_matches_input_in(
+        connection,
+        &locator.target_session,
+        &locator.target_branch,
+        turn.get(),
+        &input.request_id,
+    )?;
+    // Older and unreserved Runs retain their original settlement-only projection.
+    if !proof.unwrap_or(input.state == Settled) {
+        return Err(UNAVAILABLE);
+    }
+    agent
+        .turn_ref(turn)
+        .map_err(|_| Error::Storage("invalid original child Turn"))
+}
+
+fn created_turn_in(
     connection: &Connection,
     caller: &PrincipalId,
     origin_ref: &str,
@@ -937,16 +977,16 @@ pub(crate) fn created_turn_in(
     let receipt = create::receipt_in(connection, caller, &session, &locator)?;
     let agent = aw_control::AgentRef::new(receipt.agent_ref.ok_or_else(unavailable)?)
         .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
-    receipt
-        .initial_input
-        .ok_or_else(unavailable)?
-        .settled_turn(&agent)
-        .map_err(|_| Error::Storage("invalid settled initial Input"))?
-        .ok_or_else(unavailable)
+    let input = receipt.initial_input.ok_or_else(unavailable)?;
+    if input.state == aw_control::QueueState::Accepted {
+        // Broader constructors retain their existing settled-only receipt projection.
+        private_child_in(connection, caller, origin_ref, &locator)?;
+    }
+    original_input_turn_in(connection, &locator, &agent, input)
 }
 
 impl SessionStore {
-    /// Resolve the original caller's creation receipt to its settled initial Turn.
+    /// Resolve the original caller's creation receipt to its admitted or settled initial Turn.
     pub fn created_turn(
         &self,
         caller: &PrincipalId,
@@ -977,7 +1017,7 @@ impl SessionStore {
         Ok(child)
     }
 
-    /// Resolve an original creation or follow-up send to its settled child Turn.
+    /// Select the original admitted or settled child Turn under its current source disclosure.
     pub fn child_turn(
         &self,
         caller: &PrincipalId,
@@ -987,6 +1027,13 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
         let turn = child_turn_in(&transaction, caller, origin_ref, keys)?;
+        let authority = crate::turn_observation::authorize_read_in(
+            &transaction,
+            caller,
+            origin_ref,
+            turn.agent_ref(),
+        )?;
+        crate::turn_observation::metadata_in(&transaction, caller, &authority, turn.turn_id())?;
         db(transaction.commit())?;
         Ok(turn)
     }

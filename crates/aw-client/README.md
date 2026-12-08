@@ -146,7 +146,7 @@ Register before scanning the initial directory contents. Apply each subsequent p
 
 On the running Linux owner, select `--server-control --server-control-writes agents.create`. Save `client.operation_ref(&create_key)` and call `client.agents().create(&create_key, AgentSpec::new("Reviewer"))` to create a private Agent with no initial task. After reconnecting to the saved parent origin, `client.agents().recover_create(&original)` reads the same publication receipt. Recovery also works with socket writes disabled. [Socket contract](../../.agents/docs/LOCAL-PROTOCOL.md#create-a-private-agent-and-recover-its-receipt)
 
-For a child with an initial Input, also select `--server-control-create-task` and supply `spec.task`. Poll the original creation receipt until `settled_initial_turn()` returns a Turn. On a socket offering `--server-control-child-turns`, open a fresh `Client`, call `into_control_for_creation(&parent, &create_key)`, then recover the creation and bind its child. `resume_run(&original, wait)` on the bound child reads its first Turn and authorized answer. This works after a same-Session reopen with writes disabled.
+For a child with an initial Input, also select `--server-control-create-task` and supply `spec.task`. To observe the Turn, enable `--server-control-child-turns`. Once the owner proves admission for that Input, open a fresh `Client`, call `into_control_for_creation(&parent, &create_key)`, then recover the creation and bind its child. On that attachment, `resume_run(&original, wait)` can return a running Turn. Read again to obtain its final status and authorized answer. A settled Turn remains readable after a same-Session reopen with writes disabled.
 
 To prepare and select a revision on that owner, include `harnesses.prepare` in its write list and enable `--server-control-create-harness`. Check `client.supports_create_harness()`. Use a separate preparation key for `client.harnesses().prepare(&prepare_key, definition)` and keep the returned candidate’s revision. The create helper performs one create and one original receipt lookup. It returns the operation ref, receipt and published Agent view.
 
@@ -198,7 +198,7 @@ if let Some(creation) = creation {
 }
 ```
 
-An absent initial Input indicates that the lookup supplied no visible Queue receipt. A claimed or accepted Input can have a provisional Turn number. Wait for Queue settlement before using its exact Turn. The common operation receipt then carries that execution ref, while its disposition continues to describe publication of the child.
+An absent initial Input indicates that the lookup supplied no visible Queue receipt. A claimed or accepted Input may carry a provisional Turn number. The common operation receipt exposes the execution ref only after Queue settlement, when `settled_initial_turn()` returns the exact Turn. Its disposition continues to describe publication of the child.
 
 The single-call wire wrapper `client.create(key, spec)` returns the published `AgentView`. Both entry points use the host’s existing execution binding and activation route.
 
@@ -236,7 +236,7 @@ let original_send = writer.operation_ref(&send_key);
 let accepted = writer.agent(&child).send("Review the revision", send_key.clone()).await?;
 ```
 
-If the reply was lost, recover the send through `operations.get` under its saved parent origin and send key. To read the result, wait for a settled Queue receipt and open a fresh connection to an owner offering `--server-control-child-turns`. Pass both keys to select the Turn for this particular follow-up. This connection advertises `jobs.get` for that exact Turn, alongside discovery and operation lookup.
+If the reply was lost, recover the send through `operations.get` under its saved parent origin and send key. To read the follow-up while it runs, open a fresh connection to an owner offering `--server-control-child-turns`. Pass both keys. The owner must prove that the Turn admitted the original Input before granting the selection. The reader can use `resume_run` or `jobs_get` on its `selected_child_turn()`. Use the returned snapshot’s version for conditional `jobs_get` on that same Turn through settlement.
 
 ```rust
 let mut reader = aw_client::Client::connect(&socket).await?
@@ -345,7 +345,7 @@ To continue after a lost response, reconnect to the same trusted host and princi
 
 The default window permits 40 reads and waits 250 ms between repeated receipt lookups. A call may return earlier, and transport time adds to elapsed time. With `max_reads: 0`, `run` returns the submission immediately. Recovery needs at least one read. With `poll_interval_ms: 0`, the client checks the receipt once and can read a confirmed Turn with any remaining credit.
 
-Only a settled Input confirms which Turn executed it. A claimed Input can carry a prospective Turn number. When the window ends, inspect `run.submission.state` and `run.turn`. A confirmed Turn’s observation holds its execution status, attachment, retained result and provider uncertainty. `run.admitted_harness` comes from the same authorized Turn snapshot. It is `None` before a Turn read. A read reports the original bound revision, `unbound` or `unavailable`. Code constructing `AgentRun` with a struct literal must supply this field. Work on the owner can continue after the client stops observing.
+An ordinary run waits for Queue settlement before reading a Turn. A keyed child Turn attachment can read earlier because the owner also checks the original Input’s admission in the Turn journal. When the window ends, inspect `run.submission.state` and `run.turn`. A confirmed Turn’s observation holds its execution status, attachment, retained result and provider uncertainty. `run.admitted_harness` comes from the same authorized Turn snapshot. It is `None` before a Turn read. A read reports the original bound revision, `unbound` or `unavailable`. Code constructing `AgentRun` with a struct literal must supply this field. Work on the owner can continue after the client stops observing.
 
 ### Observe execution and its public result
 

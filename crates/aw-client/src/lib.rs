@@ -151,9 +151,8 @@ impl Client {
         StdioClient::attach_to(reader, writer, origin).await
     }
 
-    /// Attach to the original parent and select its child's settled initial Turn for observation.
-    /// The owner checks the caller's current View of the child. While the initial Input is
-    /// pending, use `operations.get` on an ordinary attachment to read its Queue receipt.
+    /// Attach to the original parent and select its child's admitted initial Turn.
+    /// Before the owner can prove admission, observe the Queue receipt with `operations.get`.
     pub async fn into_control_for_creation(
         self,
         origin: &contracts::AgentRef,
@@ -181,22 +180,23 @@ impl Client {
             .recover_create(&operation)
             .await?
             .ok_or(Error::Protocol("original creation receipt unavailable"))?;
-        let settled = creation
+        let child = creation
             .receipt
-            .settled_initial_turn()
-            .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
-            .ok_or(Error::Protocol("initial Input has no settled Turn"))?;
-        if settled.agent_ref() == origin.as_str() || client.selected_child_turn() != Some(&settled)
-        {
-            return Err(Error::Protocol(
-                "child Turn differs from original creation receipt",
-            ));
-        }
+            .agent_ref
+            .as_ref()
+            .filter(|child| *child != origin)
+            .ok_or(Error::Protocol("original creation did not publish a child"))?;
+        let input = creation
+            .receipt
+            .initial_input
+            .as_ref()
+            .ok_or(Error::Protocol("original initial Input unavailable"))?;
+        client.bind_child_input(contracts::Method::AgentsCreate, key, child, input)?;
         Ok(client)
     }
 
     /// Select a private child under its original parent. Omit `send_key` to send a
-    /// new Input, or supply its original send key to observe just that settled Turn.
+    /// new Input, or supply its original send key to observe its admitted Turn.
     pub async fn into_control_for_child(
         self,
         origin: &contracts::AgentRef,
@@ -223,17 +223,12 @@ impl Client {
             else {
                 return Err(Error::Protocol("original child send unavailable"));
             };
-            let turn = send
-                .receipt
-                .settled_turn(&child)
-                .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
-                .ok_or(Error::Protocol("child send has no settled Turn"))?;
-            if send.agent_ref != child || client.selected_child_turn() != Some(&turn) {
+            if send.agent_ref != child {
                 return Err(Error::Protocol(
-                    "child Turn differs from original send receipt",
+                    "original send belongs to a different child",
                 ));
             }
-            client.child_send_key = Some(key.clone());
+            client.bind_child_input(contracts::Method::AgentsSend, key, &child, &send.receipt)?;
         } else if client.selected_child_agent() != Some(&child) {
             return Err(Error::Protocol(
                 "child send target differs from original creation",

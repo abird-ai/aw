@@ -1127,7 +1127,7 @@ impl LocalControlOptions {
         self
     }
 
-    /// Allow a child's settled initial or follow-up Turn to be selected by its original keys.
+    /// Allow a child's admitted initial or follow-up Turn to be selected by its original keys.
     pub fn with_child_turns(mut self, enabled: bool) -> Self {
         self.child_turns = enabled;
         self

@@ -50,9 +50,12 @@ def exercise(root, aw, observer, provider):
     attach = [aw, "attach", "--server-socket", path]
     mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", path]
 
-    def run(argv):
+    def run(argv, *, denied=None):
         p = subprocess.run(argv, cwd=root, env=env, input=b"", capture_output=True, timeout=10)
-        assert p.returncode == 0, (argv, p.stderr)
+        if denied is not None:
+            assert p.returncode != 0 and denied in p.stderr, (argv, p.stderr)
+        else:
+            assert p.returncode == 0, (argv, p.stderr)
         return p.stdout
 
     @contextmanager
@@ -81,7 +84,7 @@ def exercise(root, aw, observer, provider):
         assert queued["state"] == "pending" and queued.get("turn_id") is None, queued
 
     receipts = {}
-    with foreground("agents.create", "--server-control-create-task") as owner:
+    with foreground("agents.create", "--server-control-create-task", "--server-control-child-turns") as owner:
         origin = run([*attach, "--attach-control-origin"]).decode().strip()
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         work = [*mcp, origin, "--mcp-profile", "work", "--mcp-writes", "agents.create", "--mcp-create-task"]
@@ -101,6 +104,12 @@ def exercise(root, aw, observer, provider):
 
                 receipts["reviewer"] = rust("--create-agent", "reviewer")
                 pending(receipts["reviewer"])
+                running = rust("--resume-child", "writer")
+                assert running["submission"]["request_id"] == receipts["writer"]["initial_input"]["request_id"]
+                assert running["turn"]["execution_ref"] == f"{receipts['writer']['agent_ref']}/t:{running['submission']['turn_id']}"
+                assert running["turn"]["observation"]["status"] == "running", running
+                run([observer, path, origin, "--resume-child", "reviewer"], denied=b"local Control binding unavailable")
+                run([*mcp, origin, "--mcp-child-turn", "reviewer"], denied=b"local owner did not accept the requested Control origin")
                 b_worker, = worker_threads(owner.pid) - before - {a_worker}
                 assert receipt(write, "reviewer") == rust("--create-agent", "reviewer") == receipts["reviewer"]
                 assert provider.calls == 2

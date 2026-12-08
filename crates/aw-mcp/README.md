@@ -171,9 +171,9 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
 
 Call `aw_agents_create` with a saved `operation_key` and an optional `title`. The new Agent uses private access, the parent's Project and the owner's automatic Sandbox, with no initial Input. If the response is lost, reconnect to the same origin and use `aw_operations_get` with that key. The applied receipt contains the published Agent ref. The lookup also works on Inspect under current authority. [Local protocol](../../.agents/docs/LOCAL-PROTOCOL.md#create-a-private-agent-and-recover-its-receipt)
 
-For an initial Input, add `--server-control-create-task` on the owner and `--mcp-create-task` on the Work connection. Its `aw_agents_create` schema then accepts `task`. Use the creation key to poll `aw_operations_get` until the initial Input has settled.
+For an initial Input, add `--server-control-create-task` on the owner and `--mcp-create-task` on the Work connection. Its `aw_agents_create` schema then accepts `task`. Use the creation key with `aw_operations_get` to recover the child and its initial Input receipt.
 
-For the answer, the owner must separately offer `--server-control-child-turns`. Select that one creation key on an Inspect or Work connection. The Turn reference offered by `aw_jobs_get` is the published child’s exact first Turn.
+To follow the initial Turn while it runs, enable `--server-control-child-turns` on the owner and select the creation key on Inspect or Work. The attachment becomes available when the original journal admits that Input. Call `aw_jobs_get` with the exact Turn ref from its tool schema. During execution, `value.job.observation.status` is `running`. Use the snapshot’s `version` as `after` with a bounded `wait_ms` to follow changes, then read the completed answer under current authority.
 
 ```sh
 aw mcp attach --stdio --server-socket "$SOCKET" \
@@ -213,7 +213,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
 
 Call `aw_agents_send` with the child’s exact `agent_ref` from the tool schema, the new `operation_key`, and `text`. A fresh send uses the child’s live worker. After a lost reply, `aw_operations_get` at the original parent with the send key returns the submission receipt. An exact replay returns that same submission. After shutdown, an explicitly authorized replay of the original create can reopen the child for fresh work.
 
-When the send has settled, an owner with `--server-control-child-turns` can serve its Turn on a read-only attachment. Provide **both keys**. Call `aw_jobs_get` with the Turn ref in its advertised schema to read the answer and admitted harness under current authority.
+To observe the follow-up as soon as its Input is admitted, enable `--server-control-child-turns` and supply **both keys** on Inspect. `aw_jobs_get` uses the same Turn ref while the child runs and after it settles. It returns the admitted harness and any answer visible to the caller. While the Input is pending, use `aw_operations_get` with the send key to inspect its queue state.
 
 ```sh
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \

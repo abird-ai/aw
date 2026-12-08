@@ -285,11 +285,49 @@ def exercise(root, aw, observer, provider):
             observation = result["turn"]["observation"]
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started."
             assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
-    # Reopen for task-bearing creation and optional observation of a settled child Turn.
+
+    def observe_through_settlement(lookup, keys, target, accepted, other_turn, release):
+        key = keys[-1]
+        method = "agents.create" if len(keys) == 1 else "agents.send"
+        select = ["--mcp-child-turn", keys[0]] if len(keys) == 1 else [
+            "--mcp-child", keys[0], "--mcp-child-send-turn", key]
+        resume = [*rust, "--resume-child", *keys]
+        turn = f"{target}/t:{accepted['turn_id']}"
+        assert accepted["state"] == "accepted" and turn != other_turn, accepted
+        calls = provider.calls
+        with mcp_connection([*mcp, *select], root, env) as (inspect, watch, receive):
+            running = tool(inspect, "aw_jobs_get", ref=turn)
+            result = json.loads(run(resume))
+            assert result["operation_ref"] == {"origin_agent_ref": origin, "operation_key": key}, result
+            assert result["agent_ref"] == target and result["submission"] == accepted, result
+            job = running["value"]["job"]
+            assert job == result["turn"] and job["execution_ref"] == turn, job
+            assert job["observation"]["status"] == "running" and job["observation"]["result"] is None, job
+            assert result["admitted_harness"] == running["value"]["admitted_harness"], result
+            denied = inspect("tools/call", {"name": "aw_jobs_get", "arguments": {"ref": other_turn}})
+            assert denied.get("error") or denied["result"]["isError"], denied
+            waiting = watch("tools/call", {"name": "aw_jobs_get", "arguments": {
+                "ref": turn, "after": running["version"], "wait_ms": 15000}})
+            release.set()
+            changed = receive(waiting)["result"]["structuredContent"]
+            assert changed["status"] == "snapshot" and changed["version"] != running["version"], changed
+            assert changed["value"]["job"]["execution_ref"] == turn, changed
+            settled = settled_input(lookup, key, method)
+            assert settled["request_id"] == accepted["request_id"] and settled["turn_id"] == accepted["turn_id"]
+            final = tool(inspect, "aw_jobs_get", ref=turn)["value"]
+            resumed = json.loads(run(resume))
+            assert resumed["submission"] == settled and resumed["turn"] == final["job"], resumed
+            assert final["job"]["execution_ref"] == turn and final["job"]["observation"]["status"] == "completed"
+            assert final["job"]["observation"]["result"]["answer"] == "Job started.", final
+            assert resumed["admitted_harness"] == final["admitted_harness"] == result["admitted_harness"]
+        assert provider.calls == calls, "observing the Input called the provider"
+        return settled
+
+    # Recover both original child Inputs while their provider calls are held open.
     first_key = "review-with-initial-input"
     first_spec = {"title": "First-turn reviewer", "task": "Review this task."}
     with foreground("agents.send,agents.create,jobs.cancel", "--server-control-create-task",
-                    "--server-control-child-turns", "--session-id", session_id) as owner:
+                    "--server-control-child-turns", "--server-control-child-send", "--session-id", session_id) as owner:
         cold_workers = worker_threads(owner.pid)
         assert len(cold_workers) == len(original_workers)
         assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
@@ -314,11 +352,10 @@ def exercise(root, aw, observer, provider):
                         "agents.create", first_key, first_spec, ready=lambda r: r.get("initial_input"))
                     assert entered.wait(5)
                     partial = tool(lookup, "aw_operations_get", operation_key=first_key)["operation"]["value"]
-                    assert partial["initial_input"]["state"] == "accepted", partial
-                    run([*rust, "--resume-child", first_key], denied="local Control binding unavailable")
+                    initial = observe_through_settlement(lookup, [first_key], partial["agent_ref"],
+                                                         partial["initial_input"], task_turn, release)
                 finally:
                     release.set()
-            initial = settled_input(lookup, first_key, "agents.create")
             assert initial["request_id"] == first["initial_input"]["request_id"], first
             first = {**first, "initial_input": initial}
             turn = f"{first['agent_ref']}/t:{initial['turn_id']}"
@@ -331,6 +368,20 @@ def exercise(root, aw, observer, provider):
                 failure = json.loads(reader.readline())["error"]
                 assert failure["code"] == "unsupported" and failure["effect_state"] == "not_started", failure
             assert tool(lookup, "aw_operations_get", operation_key="cancel-child")["operation"] is None
+
+            send_key = "second-review-input"
+            entered, release = provider.gates[8]
+            try:
+                sent = json.loads(run([*rust, "--send-child", first_key, send_key, "Continue the review."]))
+                assert entered.wait(5)
+                accepted = tool(lookup, "aw_operations_get", operation_key=send_key)["operation"]["value"]["receipt"]
+                assert accepted["request_id"] == sent["request_id"] and accepted["turn_id"] != initial["turn_id"]
+                run([*rust, "--resume-child", saved["operation_key"], send_key], denied="local Control binding unavailable")
+                previous = json.loads(run([*rust, "--resume-child", first_key]))
+                assert previous["turn"]["execution_ref"] == turn and previous["turn"]["observation"]["status"] == "completed"
+                observe_through_settlement(lookup, [first_key, send_key], first["agent_ref"], accepted, turn, release)
+            finally:
+                release.set()
         assert first["agent_ref"] not in (origin, child["agent_ref"]) and first["state"] == "applied", first
         task_workers = worker_threads(owner.pid) - previous_workers
         assert len(task_workers) == 1, task_workers
@@ -338,7 +389,7 @@ def exercise(root, aw, observer, provider):
         assert json.loads(run([*rust, "--recover-create", first_key])) == first
         assert json.loads(run([*rust, "--create-agent", first_key, first_spec["title"], first_spec["task"]])) == first
         assert worker_threads(owner.pid) - previous_workers == task_workers, "task replay replaced the worker"
-        assert provider.calls == calls_before + 1, provider.calls
+        assert provider.calls == calls_before + 2, provider.calls
         with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
             detail = check("tasks/get", handle)["result"]
             assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
@@ -382,7 +433,7 @@ def exercise(root, aw, observer, provider):
         assert children == [child["agent_ref"]], children
         initial_children = [agent["agent_ref"] for agent in page["agents"] if agent["title"] == first_spec["title"]]
         assert initial_children == [target], initial_children
-    assert provider.calls == 7, provider.calls
+    assert provider.calls == 8, provider.calls
 
 
 if __name__ == "__main__":
@@ -392,11 +443,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-resume-") as directory, HTTPServer(("127.0.0.1", 0), TurnProvider) as provider:
         provider.calls = 0
-        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6, 7)}
+        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6, 7, 8)}
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("Recovered one taskless child with zero provider calls and one initial-task child with one call. "
-          "Rust and MCP observed its exact Turn after reopen. Worker retirement and Task cancellation passed.")
+    print("The taskless child used zero provider calls. Rust and MCP observed the initial and follow-up Turns "
+          "from admission through settlement, with one provider call per Input. Worker retirement and Task cancellation passed.")

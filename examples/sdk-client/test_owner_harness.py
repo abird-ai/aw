@@ -229,6 +229,8 @@ def exercise(root, aw, observer, provider):
                 assert sent["agent_ref"] == child
                 running = json.loads(run([*observe, after["version"]]))
                 assert running["value"]["agent"]["active_turn"] == "2", running
+                run([*rust, "--resume-child", key, send_key], denied=True)
+                run([*mcp, "--mcp-child", key, "--mcp-child-send-turn", send_key], denied=True)
                 assert running["value"]["selected_harness"] == after["value"]["selected_harness"]
                 # Replaying the committed operation during the active Turn cannot reinstall it.
                 assert json.loads(run(replay_activation)) == changed

@@ -934,6 +934,20 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
                     .unwrap(),
                 ("Default instructions".into(), "contending default".into())
             );
+            // The replacement is running, even with identical text and Queue ID.
+            // Its original send key cannot select it before or after settlement.
+            assert_eq!(
+                service
+                    .jobs()
+                    .get(&context, contender_turn.as_str())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                aw_store::TurnStatus::Running
+            );
+            assert!(control
+                .sent_child_turn(&key("new-default"), &key("contending-default"))
+                .is_err());
             release.notify_one();
             let resumed = attached
                 .agent(&first.agent_ref)

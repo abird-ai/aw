@@ -52,6 +52,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Transport<R, W> = (BufReader<R>, W);
 
+struct ChildTurnInput {
+    method: aw_control::Method,
+    key: OperationKey,
+    request_id: String,
+}
+
 /// A typed, ordered connection to an already selected durable stdio host.
 ///
 /// This owns the supplied pipes, not the host process or its runtime. Dropping
@@ -61,7 +67,7 @@ pub struct StdioClient<R, W> {
     transport: Option<Transport<R, W>>,
     description: SystemDescription,
     greeting: GreetingCapabilities,
-    pub(super) child_send_key: Option<OperationKey>,
+    child_turn_input: Option<ChildTurnInput>,
     next_id: u64,
 }
 
@@ -97,7 +103,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
             transport: Some(transport),
             description,
             greeting,
-            child_send_key: None,
+            child_turn_input: None,
             next_id: 2,
         })
     }
@@ -203,6 +209,39 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
                 .capabilities
                 .supports(aw_control::Method::JobsGet)
         })
+    }
+
+    // The owner proved admission for the keyed attachment. Compare the original receipt
+    // to that selection. An Accepted Queue coordinate alone is provisional.
+    fn confirm_child_turn(&self, child: &AgentRef, input: &InputSubmission) -> Result<&TurnRef> {
+        self.selected_child_turn()
+            .filter(|turn| {
+                matches!(
+                    input.state,
+                    aw_control::QueueState::Accepted | aw_control::QueueState::Settled
+                ) && turn.agent_ref() == child.as_str()
+                    && input.turn_id == Some(turn.turn_id().into())
+            })
+            .ok_or(Error::Protocol(
+                "selected child Turn differs from original Input",
+            ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_child_input(
+        &mut self,
+        method: aw_control::Method,
+        key: &OperationKey,
+        agent: &AgentRef,
+        input: &InputSubmission,
+    ) -> Result<()> {
+        self.confirm_child_turn(agent, input)?;
+        self.child_turn_input = Some(ChildTurnInput {
+            method,
+            key: key.clone(),
+            request_id: input.request_id.clone(),
+        });
+        Ok(())
     }
 
     /// Whether this local owner accepts an initial task on a private child creation.

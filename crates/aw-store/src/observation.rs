@@ -20,7 +20,7 @@ pub enum SnapshotContent {
     Status,
 }
 
-/// Keys in the original caller and parent origin for one child's settled Input.
+/// Keys in the original caller and parent origin for one child's original Input.
 #[derive(Clone, Copy)]
 pub struct ChildTurnKeys<'a> {
     pub creation: &'a aw_control::OperationKey,
@@ -35,7 +35,7 @@ pub enum ChildObservation<'a> {
     Turn(ChildTurnKeys<'a>),
 }
 
-/// Authenticated observer, optionally restricted to a published child or its settled Input.
+/// Authenticated observer, optionally restricted to a published child or one of its original Inputs.
 #[derive(Clone, Copy)]
 pub struct ObservationCaller<'a> {
     principal: &'a PrincipalId,

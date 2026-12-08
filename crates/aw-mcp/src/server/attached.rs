@@ -126,13 +126,13 @@ impl AttachedSelection {
         self
     }
 
-    /// Observe the settled initial Turn of one child created at this origin.
+    /// Observe the admitted initial Turn of one child created at this origin.
     pub fn with_child_turn(mut self, key: Option<OperationKey>) -> Self {
         self.child = key.map(ChildAttachment::InitialTurn);
         self
     }
 
-    /// Select a created child for Inspect, a Work send, Harness activation or a settled Turn read.
+    /// Select a created child for Inspect, a Work send, Harness activation or a follow-up Turn read.
     pub fn with_child(mut self, selection: Option<(OperationKey, Option<OperationKey>)>) -> Self {
         if let Some((creation, send)) = selection {
             self.child = Some(match send {

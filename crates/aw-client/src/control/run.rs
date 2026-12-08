@@ -16,7 +16,7 @@ pub struct RunWait {
     /// Maximum reads after sending, or including the initial lookup when resuming.
     pub max_reads: u8,
     /// Delay between consecutive Queue lookups, up to 30 seconds. Zero takes one
-    /// immediate lookup. An observed settlement can still trigger the exact Turn read.
+    /// immediate lookup. A confirmed Turn can still be read with the remaining budget.
     pub poll_interval_ms: u32,
 }
 
@@ -108,7 +108,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
 
     /// Observe an earlier send or the initial Input of this Agent's creation using its
     /// original operation ref. Requires at least one read. Returns `None` when
-    /// the lookup has no visible submission (including a taskless creation).
+    /// the lookup has no visible submission (including a taskless creation). A keyed
+    /// child Turn attachment can observe its admitted Turn while the Input is still accepted.
     pub async fn resume_run(
         &mut self,
         operation_ref: &OperationRef,
@@ -183,6 +184,40 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
         Ok(run)
     }
 
+    fn observable_turn(
+        &self,
+        method: Method,
+        run: &AgentRun,
+    ) -> Result<Option<aw_control::TurnRef>> {
+        if let Some(selected) = self.client.child_turn_input.as_ref().filter(|selected| {
+            selected.method == method && selected.key == run.operation_ref.operation_key
+        }) {
+            if selected.request_id != run.submission.request_id {
+                return Err(Error::Protocol("original submission identity changed"));
+            }
+            return self
+                .client
+                .confirm_child_turn(self.reference, &run.submission)
+                .cloned()
+                .map(Some);
+        }
+        let Some(turn) = run
+            .submission
+            .settled_turn(self.reference)
+            .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
+        else {
+            return Ok(None);
+        };
+        // An already-upgraded stdio stream can offer a settled initial Turn without the key.
+        let selected_creation = self.client.child_turn_input.is_none()
+            && method == Method::AgentsCreate
+            && self.client.selected_child_turn() == Some(&turn);
+        if !selected_creation && !self.can_observe_run_turn() {
+            return Err(Error::Protocol("owner cannot observe this Agent's Turns"));
+        }
+        Ok(Some(turn))
+    }
+
     async fn read_outcome(
         &mut self,
         run: &mut AgentRun,
@@ -191,24 +226,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
         mut just_polled: bool,
     ) -> Result<()> {
         for _ in 0..wait.max_reads {
-            if let Some(reference) = run
-                .submission
-                .settled_turn(self.reference)
-                .map_err(|_| Error::Protocol("invalid original Turn allocation"))?
-            {
-                // Only the original Queue settlement confirms this Input's exact Turn.
-                let selected_child = self.client.selected_child_turn() == Some(&reference)
-                    && match method {
-                        Method::AgentsSend => {
-                            self.client.child_send_key.as_ref()
-                                == Some(&run.operation_ref.operation_key)
-                        }
-                        Method::AgentsCreate => self.client.child_send_key.is_none(),
-                        _ => false,
-                    };
-                if !selected_child && !self.can_observe_run_turn() {
-                    return Err(Error::Protocol("owner cannot observe this Agent's Turns"));
-                }
+            if let Some(reference) = self.observable_turn(method, run)? {
                 let snapshot = self.client.jobs_get(reference).await?;
                 let JobSnapshot::Snapshot {
                     value:
@@ -249,5 +267,74 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> BoundAgent<'_, R, W> {
             just_polled = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::StdioClient;
+    use aw_control::{SystemDescription, TurnRef};
+
+    #[test]
+    fn selected_child_requires_its_original_input() {
+        let origin = AgentRef::new("/d:local/i:alice/p:repo/a:main").unwrap();
+        let child = AgentRef::new("/d:local/i:alice/p:repo/a:child").unwrap();
+        let turn = child.turn_ref(7.into()).unwrap();
+        let key = OperationKey::new("initial-input").unwrap();
+        let mut client = StdioClient::<tokio::io::Empty, tokio::io::Sink> {
+            transport: None,
+            description: SystemDescription::baseline(origin.clone()),
+            greeting: serde_json::from_value(serde_json::json!({
+                "jobs_child_turn": turn, "jobs_turn_observation": false
+            }))
+            .unwrap(),
+            child_turn_input: None,
+            next_id: 2,
+        };
+        let mut run = AgentRun {
+            agent_ref: child.clone(),
+            operation_ref: client.operation_ref(&key),
+            submission: InputSubmission {
+                request_id: "queue-entry".into(),
+                state: QueueState::Accepted,
+                revision: 3.into(),
+                turn_id: Some(7.into()),
+            },
+            turn: None,
+            admitted_harness: None,
+        };
+        client
+            .bind_child_input(Method::AgentsCreate, &key, &child, &run.submission)
+            .unwrap();
+        let agent = client.agent(&child);
+        let selected = |run: &AgentRun| -> Result<Option<TurnRef>> {
+            agent.observable_turn(Method::AgentsCreate, run)
+        };
+        assert_eq!(selected(&run).unwrap().as_ref(), Some(&turn));
+        assert_eq!(
+            agent.observable_turn(Method::AgentsSend, &run).unwrap(),
+            None
+        );
+        run.operation_ref.operation_key = OperationKey::new("other-input").unwrap();
+        assert_eq!(selected(&run).unwrap(), None);
+        run.operation_ref.operation_key = key;
+        run.submission.request_id = "other-queue-entry".into();
+        assert!(selected(&run).is_err());
+        run.submission.request_id = "queue-entry".into();
+        run.submission.turn_id = Some(8.into());
+        assert!(selected(&run).is_err());
+        run.submission.turn_id = Some(7.into());
+        for state in [
+            QueueState::Claimed,
+            QueueState::Inspected,
+            QueueState::Deleted,
+        ] {
+            run.submission.state = state;
+            assert!(selected(&run).is_err());
+        }
+        run.submission.state = QueueState::Settled;
+        assert_eq!(selected(&run).unwrap().as_ref(), Some(&turn));
+        assert!(client.confirm_child_turn(&origin, &run.submission).is_err());
     }
 }

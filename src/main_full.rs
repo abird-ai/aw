@@ -750,7 +750,7 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
     server_control_child_agents: bool,
-    /// Allow observation of a private child's settled initial or follow-up Turn by its original keys.
+    /// Allow observation of a private child's admitted initial or follow-up Turn by its original keys.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
     server_control_child_turns: bool,

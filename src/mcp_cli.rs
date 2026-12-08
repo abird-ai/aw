@@ -40,7 +40,7 @@ pub(crate) enum Action {
         /// Allow Work's agents.create to select a prepared harness revision when the owner permits it.
         #[arg(long = "mcp-create-harness")]
         create_harness: bool,
-        /// Observe one child's settled initial Turn by its parent-bound creation key.
+        /// Observe one child's admitted initial Turn by its parent-bound creation key.
         #[arg(
             long = "mcp-child-turn",
             value_name = "CREATE_KEY",
@@ -50,7 +50,7 @@ pub(crate) enum Action {
         /// Select a private child by creation key for Inspect observation, Work sending or Harness activation.
         #[arg(long = "mcp-child", value_name = "CREATE_KEY", conflicts_with_all = ["turn", "child_turn"])]
         child: Option<aw_control::OperationKey>,
-        /// Read that child's settled follow-up Turn by the original send key.
+        /// Read that child's admitted follow-up Turn by the original send key.
         #[arg(
             long = "mcp-child-send-turn",
             value_name = "SEND_KEY",

@@ -258,11 +258,32 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         identity: who.clone(),
     };
 
+    let admitted = |target: &(SessionInfo, BranchInfo), request: &str| {
+        super::run_matches_input_in(
+            &store.connection().unwrap(),
+            &target.0.id,
+            &target.1.id,
+            1,
+            request,
+        )
+        .unwrap()
+    };
     let permit = reserve_with_identity(&store, &a, "input-a", &who)
         .unwrap()
         .unwrap();
+    assert_eq!(admitted(&a, "input-a"), None);
     b_journal.begin(start.clone()).await.unwrap();
     permit.run(a_journal.begin(start)).await.unwrap();
+    // The same Turn number and prompt on the other root have no queued admission.
+    assert_eq!(admitted(&a, "input-a"), Some(true));
+    assert_eq!(admitted(&a, "input-b"), Some(false));
+    assert_eq!(admitted(&b, "input-a"), None);
+    let public = store.commit_event_page_after(&actor, 0, 512).unwrap();
+    assert!(public
+        .events
+        .iter()
+        .any(|e| e.kind == "llm.attempt_admitted"));
+    assert!(public.events.iter().all(|e| e.kind != super::RUN_ADMITTED));
     let roots: usize = store
         .connection()
         .unwrap()
@@ -273,6 +294,145 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         )
         .unwrap();
     assert_eq!(roots, 2);
+}
+
+#[tokio::test]
+async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> {
+    use crate::InputAdmissionState::{Accepted, Dispatching, Prepared};
+
+    let state = StateDir::new();
+    let store = SessionStore::open(&state.0)?;
+    let actor = PrincipalId::new("local")?;
+    let source_owner = PrincipalId::new("internal:fixture:source-owner")?;
+    let (source, _) = store.create(&source_owner, "Source", binding(&state.0))?;
+    store.grant(&source_owner, &source.id, &actor, Some(false))?;
+    let (parent, _, origin) = crate::harness_binding::tests::create(&store, &actor, &state.0);
+    let key: aw_control::OperationKey = "initial".parse().unwrap();
+    let child = store.host_agent_create(
+        &actor,
+        &origin,
+        key.as_str(),
+        &crate::AgentCreateContext {
+            current_project_ref: store.agent_get(&actor, &origin)?.project_ref,
+            current_agent_ref: Some(origin.clone()),
+            binding: parent.binding,
+            auto_sandbox_ref: None,
+            request_id: None,
+            execution_site: "local".into(),
+        },
+        crate::AgentCreateRequest {
+            task: Some("original".into()),
+            ..Default::default()
+        },
+    )?;
+    let selected = || store.created_turn(&actor, &origin, &key);
+    assert!(selected().is_err());
+    let bound = store.agent_execution_binding(&actor, &child.canonical_ref)?;
+    let target = {
+        let c = store.connection()?;
+        (
+            crate::session_in(&c, bound.session_id())?,
+            crate::branch_in(&c, bound.session_id(), bound.branch_id())?,
+        )
+    };
+    let (session, branch) = &target;
+    let epoch = store
+        .workspace_writer(&actor, None, &session.workspace_id)?
+        .writer_epoch;
+    let recipient = "r9g1a2g1";
+    let queued = store
+        .actor_queue_claim_next(&actor, &session.id, &branch.id, "local", recipient, epoch)?
+        .unwrap()
+        .fact;
+    let claim = queued.claim.as_ref().unwrap();
+    let input = crate::ActorInputAdmission {
+        request_id: crate::queued_input_request_id(&session.id, &queued.request.request_id),
+        session_id: session.id.clone(),
+        branch_id: branch.id.clone(),
+        branch_head: branch.head.clone(),
+        branch_revision: branch.revision,
+        writer_epoch: epoch,
+        turn_id: claim.turn_id,
+        sender: recipient.into(),
+        target: recipient.into(),
+        message_id: claim.message_id,
+        payload_sha256: queued.payload_sha256.clone(),
+        priority: queued.request.priority,
+        participant: None,
+    };
+    store.actor_input_prepare(&actor, input.clone())?;
+    store.actor_input_transition(&actor, &input, Prepared, Accepted)?;
+    store.actor_queue_ack(&actor, &queued)?;
+    store.actor_input_transition(&actor, &input, Accepted, Dispatching)?;
+    let who = identity(&actor);
+    let permit = reserve_with_identity(&store, &target, &queued.request.request_id, &who)?.unwrap();
+    assert!(
+        selected().is_err(),
+        "Queue acceptance precedes journal admission"
+    );
+    let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    permit
+        .run(journal.begin(TurnStart {
+            turn_id: claim.turn_id,
+            prompt: "original".into(),
+            identity: who,
+        }))
+        .await?;
+    // A retained source dependency is checked separately from ownership of this child and Input.
+    store
+        .connection()?
+        .execute(
+            "INSERT INTO node_dependencies(node_id,source_session,source_node)
+         SELECT prompt_node,?2,?3 FROM runs WHERE session_id=?1 AND turn_id=?4",
+            rusqlite::params![session.id, source.id, source.root_node, claim.turn_id],
+        )
+        .unwrap();
+    let turn = selected()?;
+    assert_eq!(turn.agent_ref(), child.canonical_ref);
+    let observer = crate::ObservationCaller::new(&actor, Some(&key));
+    let read = || {
+        store.observation_read(
+            crate::SnapshotContent::Full,
+            observer,
+            &origin,
+            turn.as_str(),
+            None,
+        )
+    };
+    let crate::ObservationOutcome::Snapshot { cursor, .. } = read()? else {
+        panic!("expected the running Turn");
+    };
+    let wait = store.observation_watch(
+        crate::SnapshotContent::Full,
+        observer,
+        &origin,
+        turn.as_str(),
+        &cursor,
+        10_000,
+    );
+    let (response, revoked) = tokio::join!(biased; tokio::time::timeout(Duration::from_secs(2), wait),
+        async { store.grant(&source_owner, &source.id, &actor, None) });
+    revoked?;
+    assert!(matches!(
+        response.unwrap(),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    assert!(matches!(selected(), Err(aw_agent_core::Error::Denied(_))));
+    assert!(matches!(read(), Err(aw_agent_core::Error::Denied(_))));
+    let Some(crate::HostOperationReceipt::Create(receipt)) =
+        store.host_operation_get(&actor, &origin, key.as_str())?
+    else {
+        panic!("expected the original creation receipt");
+    };
+    assert_eq!(
+        receipt.initial_input.unwrap().state,
+        aw_control::QueueState::Accepted
+    );
+    assert_eq!(
+        receipt.agent_ref.as_deref(),
+        Some(child.canonical_ref.as_str())
+    );
+    Ok(())
 }
 
 #[test]

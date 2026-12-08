@@ -1385,6 +1385,9 @@ impl SessionHandle {
                 event_causal.as_ref().map(|scope| scope.parent_event_hop),
             ],
         ))?;
+        if let Some(proof) = queue_execution {
+            proof.record_run_in(&tx, &txid, &run)?;
+        }
         crate::harness_binding::record_constraint_in(&tx, &run, &harness_constraint)?;
         #[cfg(feature = "pipelines")]
         if let Some(pipeline) = pipeline_binding.as_deref() {

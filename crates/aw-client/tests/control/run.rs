@@ -45,7 +45,13 @@ async fn run_follows_original_receipt_without_reading_a_prospective_turn() {
     let key = OperationKey::new("run-key").unwrap();
     let (channel, server) = duplex(4096);
     let peer = tokio::spawn(async move {
-        let mut reader = handshake(server).await;
+        // Even a matching coordinate in a raw greeting lacks this send's selected key.
+        let mut reader = handshake_with_capabilities(
+            server,
+            &[],
+            json!({"control_v2": true, "jobs_child_turn": format!("{OTHER}/t:17")}),
+        )
+        .await;
         let request = next_request(&mut reader).await;
         assert!(
             matches!(&request.call, Call::AgentsSend(p) if p.agent_ref.as_str() == OTHER && p.text == "review")

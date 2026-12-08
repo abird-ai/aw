@@ -12,7 +12,7 @@ pub const MCP_TASKS: &str = "mcp-tasks";
 pub const CONTROL_JOB_TARGETS: &str = "control-job-targets";
 /// The client understands separate finite-child and Agent-timeline list capabilities.
 pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
-/// The owner can scope observation to the settled initial Turn of one creation.
+/// The owner can scope observation to the admitted initial Turn of one creation.
 pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 /// The owner can route a keyed send to a private child selected by its creation key.
 pub const CONTROL_CHILD_SEND: &str = "control-child-send";
@@ -20,7 +20,7 @@ pub const CONTROL_CHILD_SEND: &str = "control-child-send";
 pub const CONTROL_CHILD_AGENT: &str = "control-child-agent";
 /// The owner offers keyed harness activation on a child selected by its creation key.
 pub const CONTROL_CHILD_HARNESS: &str = "control-child-harness";
-/// The owner can select a child's settled follow-up Turn using both original operation keys.
+/// The owner can select a child's admitted follow-up Turn using both original operation keys.
 pub const CONTROL_CHILD_SEND_TURN: &str = "control-child-send-turn";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +65,7 @@ pub enum Command {
         origin: aw_control::AgentRef,
         creation_key: aw_control::OperationKey,
     },
-    /// Select a child for sending, or supply an original send key to observe its settled Turn.
+    /// Select a child for sending, or supply an original send key to observe its admitted Turn.
     AttachChild {
         origin: aw_control::AgentRef,
         creation_key: aw_control::OperationKey,

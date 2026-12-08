@@ -820,7 +820,7 @@ where
         })
     }
 
-    /// Resolve a settled direct send under its original parent and private child.
+    /// Resolve a direct send's admitted Turn under its original parent and private child.
     pub fn sent_child_turn(
         &self,
         creation_key: &aw_control::OperationKey,
@@ -863,7 +863,7 @@ where
         self.dispatch_with_child(request, Some(child))
     }
 
-    /// Read only the exact Turn proven by the original settled creation Input.
+    /// Read only the exact Turn proven by the original creation Input.
     pub async fn dispatch_created_turn(
         &self,
         request: Request,

@@ -6,7 +6,7 @@ use super::{
     db, key, now, session_in, LocalCoordinationLease, SessionStore,
 };
 use aw_agent_core::{Error, InvocationIdentity, InvocationScope, Result, TurnStart};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -191,6 +191,27 @@ impl QueueExecutionProof {
             && self.reservation.turn == turn
     }
 
+    /// Only a permit consumed by this Run's admission transaction can record its Input.
+    pub(crate) fn record_run_in(&self, tx: &Transaction<'_>, txid: &str, run: &str) -> Result<()> {
+        let request = self
+            .reservation
+            .lease
+            .run_id
+            .as_deref()
+            .ok_or(Error::Storage(
+                "queued Input reservation lost its request ID",
+            ))?;
+        crate::durability::commit_event(
+            tx,
+            txid,
+            RUN_ADMITTED,
+            "run",
+            run,
+            Some(&self.reservation.identity.actor),
+            serde_json::json!({"sync_scope":"local","request_id":request}),
+        )
+    }
+
     pub(crate) fn committed(&self) {
         self.consumed.store(true, Ordering::Release);
     }
@@ -202,6 +223,31 @@ impl QueueExecutionProof {
         coordination::settle_scope_lease_in(&tx, &process, &self.reservation.lease, false)?;
         db(tx.commit())
     }
+}
+
+const RUN_ADMITTED: &str = "actor.queue.run_admitted";
+
+/// None for legacy or unreserved Runs. A different witnessed Input never matches.
+pub(crate) fn run_matches_input_in(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    turn: u64,
+    request: &str,
+) -> Result<Option<bool>> {
+    db(connection
+        .query_row(
+            "SELECT count(*)=1 AND count(*) FILTER (
+             WHERE c.store_id=(SELECT value FROM store_meta WHERE key='store_id')
+               AND json_extract(c.payload_json,'$.request_id')=?4
+               AND json_extract(c.payload_json,'$.sync_scope')='local')=1
+         FROM runs r JOIN commit_log c ON c.entity_type='run' AND c.entity_id=r.id
+         WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3 AND c.kind=?5
+         GROUP BY r.id",
+            params![session, branch, turn, request, RUN_ADMITTED],
+            |row| row.get(0),
+        )
+        .optional())
 }
 
 pub(crate) fn admit_journal_in(
