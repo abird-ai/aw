@@ -22,6 +22,8 @@ pub const CONTROL_CHILD_AGENT: &str = "control-child-agent";
 pub const CONTROL_CHILD_HARNESS: &str = "control-child-harness";
 /// The owner can select a child's admitted follow-up Turn using both original operation keys.
 pub const CONTROL_CHILD_SEND_TURN: &str = "control-child-send-turn";
+/// The owner offers keyed cancellation of one admitted private child Turn.
+pub const CONTROL_CHILD_CANCEL: &str = "control-child-cancel";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +69,13 @@ pub enum Command {
     },
     /// Select a child for sending, or supply an original send key to observe its admitted Turn.
     AttachChild {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_key: Option<aw_control::OperationKey>,
+    },
+    /// Select the admitted initial or follow-up Turn for keyed cancellation through its parent.
+    AttachChildCancel {
         origin: aw_control::AgentRef,
         creation_key: aw_control::OperationKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +208,7 @@ impl Command {
             Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
             Self::AttachChildTurn { origin, .. }
             | Self::AttachChild { origin, .. }
+            | Self::AttachChildCancel { origin, .. }
             | Self::AttachChildAgent { origin, .. }
             | Self::AttachChildHarness { origin, .. } => {
                 Some((origin, Some(ControlProfile::TurnTimeline)))

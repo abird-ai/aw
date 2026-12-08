@@ -746,6 +746,10 @@ pub(crate) struct OwnerCliArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
     server_control_child_send: bool,
+    /// Allow jobs.cancel on one admitted private child Turn selected by its original operation keys.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(long, requires = "server_control")]
+    server_control_child_cancel: bool,
     /// Allow jobs.get on a private child Agent selected by its parent's creation key.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(long, requires = "server_control")]
@@ -833,6 +837,8 @@ impl Default for OwnerCliArgs {
             server_control_child_turns: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_send: false,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_cancel: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1271,6 +1277,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_send: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_child_cancel: bool,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_agents: bool,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_child_turns: bool,
@@ -1456,6 +1464,8 @@ impl RunArgs {
             server_control_child_turns: owner.server_control_child_turns,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_child_send: owner.server_control_child_send,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_cancel: owner.server_control_child_cancel,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_watch_events: owner.server_control_watch_events,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -2028,6 +2038,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 child_turn,
                 child,
                 child_send_turn,
+                child_cancel,
                 watch,
                 register_watch,
                 alarm,
@@ -2056,6 +2067,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     .with_create_harness(create_harness)
                     .with_child_turn(child_turn)
                     .with_child(child.map(|key| (key, child_send_turn)))
+                    .with_child_cancel(child_cancel)
                     .with_agent_send(mcp_writes.control.agent_send)
                     .with_watch_subscription(mcp_writes.control.subscribe)
                     .with_alarm(alarm)
@@ -2272,6 +2284,12 @@ fn run_agent_with_shell_containment(
     if args.server_control_child_send && !args.server_control_writes.control.agent_send {
         return Err(Error::Config(
             "--server-control-child-send requires agents.send in --server-control-writes".into(),
+        ));
+    }
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    if args.server_control_child_cancel && !args.server_control_writes.control.jobs.cancel {
+        return Err(Error::Config(
+            "--server-control-child-cancel requires jobs.cancel in --server-control-writes".into(),
         ));
     }
     #[cfg(all(feature = "web", target_os = "linux"))]
@@ -3327,6 +3345,7 @@ fn run_agent_with_shell_containment(
                 .with_child_turns(args.server_control_child_turns)
                 .with_child_agents(args.server_control_child_agents)
                 .with_child_send(args.server_control_child_send)
+                .with_child_cancel(args.server_control_child_cancel)
                 .with_agent_send(args.server_control_writes.control.agent_send)
                 .with_watch_subscription(args.server_control_writes.control.subscribe)
                 .with_alarm_registration(args.server_control_register_alarm)

@@ -44,7 +44,7 @@ With `--server-control --server-control-register-watch` and the original native 
 
 To replay an existing directory watch on the same socket, start the owner with `--server-control-watch-events` alongside `--server-control` and its original file read grant. Recover the registration using its saved operation key and use `events_read` with the exact `stream.subject`. On the first run use `stream.after`. On subsequent runs use the checkpoint committed with the application changes. [SQLite watch consumer](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite)
 
-The SDK negotiates watch Job targets when the local owner offers them. Rust servers matching the raw v1 `protocol::Command` exhaustively must handle `AttachControl`, `AttachControlWith` and `AttachChildTurn`. `Command::control_upgrade()` exposes their common origin and optional accepted profile. `AttachChildTurn` additionally requires validation of its creation key before the upgrade. With `client.supports_watch_lifecycle()`, pass the registration's Source Job ref to `client.jobs_get` or `client.watch_job`. With `jobs.cancel` selected by the owner, `client.jobs_cancel` accepts the same watch ref. Keep the original registration key for its stream and a separate cancellation key for its receipt. Read the terminal status and drain retained Events under the original read grant. [Watch status and cancellation](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
+The SDK negotiates watch Job targets when the local owner offers them. For raw native v1, `Command::control_upgrade()` returns the origin and accepted profile of each Control upgrade. A server accepting a child upgrade must also verify the original operation keys and the authority for the selected method before acknowledging it. With `client.supports_watch_lifecycle()`, pass the registration's Source Job ref to `client.jobs_get` or `client.watch_job`. With `jobs.cancel` selected by the owner, `client.jobs_cancel` accepts the same watch ref. Keep the original registration key for its stream and a separate cancellation key for its receipt. Read the terminal status and drain retained Events under the original read grant. [Watch status and cancellation](../../examples/sdk-client/README.md#observe-and-retire-a-directory-watch)
 
 For future delivery from that watch, the owner also selects `events.subscribe` in `--server-control-writes`. Pass the registration’s exact subject and the bound Agent to `client.events_subscribe` with `enabled: true` and a saved operation key. A fresh key with `enabled: false` withdraws the subscription. Each update has its own recoverable receipt. Use `events_read` from your saved checkpoint to process the files. [Enable, withdraw and recover](../../examples/sdk-client/README.md#deliver-future-changes-to-the-issuing-agent)
 
@@ -246,6 +246,24 @@ let run = reader.agent(&child)
 ```
 
 After the same Session reopens with writes disabled, receipt recovery and a selected settled-Turn read still work. On an owner offering child send, explicitly replaying the same send key and text recovers the original submission even when the child worker is cold. A fresh send needs the original live worker. The separate create authority can reactivate it by replaying the original creation request and key.
+
+### Cancel one private child Turn
+
+On the running Linux owner, select `--server-control --server-control-writes jobs.cancel --server-control-child-cancel`. Reconnect to the original parent with its saved creation key. For a follow-up Turn, also pass the original send key. For the initial Turn, pass `None`. The owner verifies which Turn admitted that Input.
+
+```rust
+let mut writer = aw_client::Client::connect(&socket).await?
+    .into_control_for_child_cancel(&parent, &create_key, Some(&send_key)).await?;
+let turn = writer.selected_child_cancel_turn().expect("selected child Turn").clone();
+let original_cancel = writer.operation_ref(&cancel_key);
+// Persist original_cancel before calling jobs_cancel.
+let receipt = writer.jobs_cancel(cancel_key, aw_client::contracts::CancelJobRequest {
+    target: turn.into(),
+    expected_revision: None,
+}).await?;
+```
+
+After a lost reply, use `operation_receipt(&original_cancel)` on a fresh parent connection. An applied receipt records the cancellation request for that exact Turn. Replaying the same key and arguments recovers the same receipt even if the child has moved on to another Input. To observe execution or read its answer, open a separate child Turn reader under `--server-control-child-turns`.
 
 ### Read or deliver Events
 

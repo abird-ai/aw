@@ -161,7 +161,7 @@ struct AttachedExports<'a> {
     history_agent: Option<&'a aw_control::AgentRef>,
     agent: Option<&'a aw_control::AgentRef>,
     turn: Option<&'a aw_control::TurnRef>,
-    cancel_turn: bool,
+    cancel_turn: Option<&'a aw_control::TurnRef>,
     watch_subject: Option<&'a aw_control::events::EventSubject>,
     watch_job: Option<&'a aw_control::SourceJobRef>,
     alarm_job: Option<&'a aw_control::SourceJobRef>,
@@ -893,7 +893,7 @@ fn tool_definition(
                     .watch_job
                     .into_iter()
                     .chain(attached.alarm_job.filter(|_| attached.cancel_alarm)),
-                attached.turn.filter(|_| attached.cancel_turn),
+                attached.cancel_turn,
             )
         }
         Method::JobsCancel if finite.cancel => aw_control::tool_arguments::schema(method),

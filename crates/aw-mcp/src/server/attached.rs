@@ -21,6 +21,10 @@ type Connection = StdioClient<OwnedReadHalf, OwnedWriteHalf>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChildAttachment {
     InitialTurn(OperationKey),
+    CancelTurn {
+        creation: OperationKey,
+        send: Option<OperationKey>,
+    },
     ObserveAgent(OperationKey),
     Activate(OperationKey),
     Send(OperationKey),
@@ -35,6 +39,7 @@ impl ChildAttachment {
     fn exclusive_method(&self) -> Option<Method> {
         match self {
             Self::InitialTurn(_) => None,
+            Self::CancelTurn { .. } => Some(Method::JobsCancel),
             Self::Activate(_) => Some(Method::HarnessesActivate),
             Self::Send(_) => Some(Method::AgentsSend),
             Self::ObserveAgent(_) | Self::FollowUpTurn { .. } => Some(Method::JobsGet),
@@ -74,6 +79,7 @@ pub struct AttachedSelection {
     create_task: bool,
     create_harness: bool,
     child: Option<ChildAttachment>,
+    child_cancel: bool,
     agent_send: bool,
     turn_history: bool,
     observe_agent: bool,
@@ -140,6 +146,12 @@ impl AttachedSelection {
                 None => ChildAttachment::Send(creation),
             });
         }
+        self
+    }
+
+    /// Select jobs.cancel for this exact child Turn on a Work connection.
+    pub fn with_child_cancel(mut self, enabled: bool) -> Self {
+        self.child_cancel = enabled;
         self
     }
 
@@ -264,6 +276,28 @@ pub async fn serve_stdio_attached_with_selection(
     if selection.turn.is_some() && selection.child.is_some() {
         return Err(Error::Denied("select one bound Turn or child creation key"));
     }
+    if selection.child_cancel {
+        if profile != AttachedProfile::Work || !selection.options.writes.cancel {
+            return Err(Error::Denied(
+                "child cancellation requires MCP Work with jobs.cancel",
+            ));
+        }
+        selection.child = Some(match selection.child {
+            Some(ChildAttachment::InitialTurn(creation)) => ChildAttachment::CancelTurn {
+                creation,
+                send: None,
+            },
+            Some(ChildAttachment::FollowUpTurn { creation, send }) => ChildAttachment::CancelTurn {
+                creation,
+                send: Some(send),
+            },
+            _ => {
+                return Err(Error::Denied(
+                    "child cancellation requires an initial or follow-up Turn selection",
+                ))
+            }
+        });
+    }
     selection.child = match (profile, selection.child, selection.harness_activate) {
         (AttachedProfile::Harness, Some(ChildAttachment::Send(creation)), true) => {
             Some(ChildAttachment::Activate(creation))
@@ -300,7 +334,10 @@ pub async fn serve_stdio_attached_with_selection(
         AttachedSelection {
             child: selection.child,
             options: AttachedOptions {
-                writes: JobWrites::NONE,
+                writes: JobWrites {
+                    cancel: method == Method::JobsCancel,
+                    ..JobWrites::NONE
+                },
                 watch: None,
             },
             ..Default::default()
@@ -335,6 +372,7 @@ pub async fn serve_stdio_attached_with_selection(
         create_task,
         create_harness,
         child,
+        child_cancel: _,
         agent_send,
         turn_history,
         observe_agent,
@@ -424,8 +462,19 @@ pub async fn serve_stdio_attached_with_selection(
         Some(key) => Some(select_alarm(&mut client, &key).await?),
         None => None,
     };
-    let cancel_turn =
-        !child_turn_read && writes.cancel && turn.is_some() && client.supports_turn_cancel();
+    let cancel_turn = if child_method == Some(Method::JobsCancel) {
+        Some(
+            client
+                .selected_child_cancel_turn()
+                .cloned()
+                .ok_or(Error::Denied(
+                    "local owner did not select the child Turn for jobs.cancel",
+                ))?,
+        )
+    } else {
+        turn.clone()
+            .filter(|_| !child_turn_read && writes.cancel && client.supports_turn_cancel())
+    };
     let cancel_alarm = writes.cancel && alarm_job.is_some() && client.supports_alarm_cancel();
     let mut description = client.description().clone();
     let supports = |method| description.capabilities.supports(method);
@@ -435,7 +484,8 @@ pub async fn serve_stdio_attached_with_selection(
         list: finite_list,
         get: finite_list && supports(Method::JobsGet),
         // Sockets predating source lifecycle offered cancellation for finite roots only.
-        cancel: writes.cancel
+        cancel: child_method.is_none()
+            && writes.cancel
             && client.supports_finite_cancel().unwrap_or_else(|| {
                 !watch_lifecycle
                     && !client.supports_alarm_lifecycle()
@@ -488,7 +538,7 @@ pub async fn serve_stdio_attached_with_selection(
         }
         if name == Method::JobsCancel.as_str() {
             return finite.cancel
-                || cancel_turn
+                || cancel_turn.is_some()
                 || cancel_alarm
                 || writes.cancel && watch_job.is_some();
         }
@@ -567,7 +617,7 @@ pub async fn serve_stdio_attached_with_selection(
             history_agent: turn_history.then_some(origin),
             agent: endpoint.observed_agent.as_ref(),
             turn: endpoint.turn.as_ref(),
-            cancel_turn,
+            cancel_turn: endpoint.cancel_turn.as_ref(),
             watch_subject: endpoint.watch_subject.as_ref(),
             watch_job: endpoint.watch_job.as_ref(),
             alarm_job: endpoint.alarm_job.as_ref(),
@@ -642,6 +692,11 @@ async fn attach_control(
     match child {
         Some(ChildAttachment::InitialTurn(key)) => {
             owner.into_control_for_creation(origin, key).await
+        }
+        Some(ChildAttachment::CancelTurn { creation, send }) => {
+            owner
+                .into_control_for_child_cancel(origin, creation, send.as_ref())
+                .await
         }
         Some(ChildAttachment::Activate(key)) => {
             owner.into_control_for_child_harness(origin, key).await
@@ -760,7 +815,7 @@ struct AttachedOwner {
     turn_history: bool,
     observed_agent: Option<AgentRef>,
     turn: Option<TurnRef>,
-    cancel_turn: bool,
+    cancel_turn: Option<TurnRef>,
     watch_subject: Option<EventSubject>,
     watch_job: Option<SourceJobRef>,
     alarm_job: Option<SourceJobRef>,
@@ -787,6 +842,13 @@ impl AttachedOwner {
         let client = attach_control(owner, &self.origin, self.child.as_ref()).await?;
         if self.child.is_some() && client.selected_child_turn() != self.turn.as_ref() {
             return Err(aw_client::Error::Protocol("original child Turn changed"));
+        }
+        if matches!(self.child, Some(ChildAttachment::CancelTurn { .. }))
+            && client.selected_child_cancel_turn() != self.cancel_turn.as_ref()
+        {
+            return Err(aw_client::Error::Protocol(
+                "original child cancellation target changed",
+            ));
         }
         if matches!(self.child, Some(ChildAttachment::ObserveAgent(_)))
             && client.observed_child_agent() != self.observed_agent.as_ref()
@@ -858,9 +920,7 @@ impl AttachedOwner {
                 }
             },
             Call::JobsCancel(cancel) => match &cancel.target {
-                CancellableJobRef::Turn(turn) => {
-                    self.cancel_turn && self.turn.as_ref() == Some(turn)
-                }
+                CancellableJobRef::Turn(turn) => self.cancel_turn.as_ref() == Some(turn),
                 CancellableJobRef::Finite(_) => self.finite.cancel,
                 CancellableJobRef::Source(source) => {
                     self.writes.cancel && self.watch_job.as_ref() == Some(source)

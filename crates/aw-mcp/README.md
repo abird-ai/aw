@@ -220,6 +220,25 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
   --mcp-child "$CREATE_KEY" --mcp-child-send-turn "$SEND_KEY" "$origin"
 ```
 
+### Cancel an admitted private child Turn
+
+Enable `--server-control-child-cancel` and include `jobs.cancel` in the Linux owner's `--server-control-writes`. Attach Work at the original parent. For the initial task, use its creation key.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-writes jobs.cancel --mcp-child-cancel --mcp-child-turn "$CREATE_KEY" "$origin"
+```
+
+For a follow-up, supply the creation key and the original send key.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-writes jobs.cancel --mcp-child-cancel --mcp-child "$CREATE_KEY" \
+  --mcp-child-send-turn "$SEND_KEY" "$origin"
+```
+
+Save a new cancellation key, then call `aw_jobs_cancel` with that `operation_key` and the exact Turn `ref` from its tool schema. After reply loss, `aw_operations_get` at the original parent returns the cancellation receipt. Replaying the cancellation key on the original selection leaves subsequent Turns alone. To observe settlement or read the answer, open a separately authorized child Turn reader.
+
 ### Submit text to the running Agent
 
 Enable `--server-control --server-control-writes agents.send` on the owner. On the attachment, select `--mcp-profile work --mcp-writes agents.send`. The `aw_agents_send` tool schema fixes `agent_ref` to the attachment's origin. Supply `text` and a saved `operation_key`. Use `aw_operations_get` after a disconnect and `aw_jobs_get` on the settled Input’s exact Turn to read its outcome. [Runnable Rust and MCP workflow](../../examples/sdk-client/README.md#submit-to-the-running-agent)

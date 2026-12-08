@@ -107,6 +107,12 @@ fn hello(
             capabilities.push(protocol::CONTROL_CHILD_TURN.into());
             capabilities.push(protocol::CONTROL_CHILD_SEND_TURN.into());
         }
+        if selection.child_cancel
+            && selection.methods.writes.cancel
+            && control.has_persistent_store()
+        {
+            capabilities.push(protocol::CONTROL_CHILD_CANCEL.into());
+        }
         if selection.agent_send && selection.child_send && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_SEND.into());
         }
@@ -256,6 +262,7 @@ async fn connection(
                         projection,
                         creation_key.clone(),
                         None,
+                        control::ChildTurnMethod::Observe,
                     )
                     .await
                 }
@@ -270,6 +277,7 @@ async fn connection(
                         projection,
                         creation_key.clone(),
                         Some(send_key.clone()),
+                        control::ChildTurnMethod::Observe,
                     )
                     .await
                 }
@@ -284,6 +292,21 @@ async fn connection(
                         projection,
                         creation_key.clone(),
                         control::ChildAgentMethod::Send,
+                    )
+                    .await
+                }
+                Command::AttachChildCancel {
+                    creation_key,
+                    send_key,
+                    ..
+                } if selection.child_cancel && selection.methods.writes.cancel => {
+                    control::binding_for_child_turn(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        send_key.clone(),
+                        control::ChildTurnMethod::Cancel,
                     )
                     .await
                 }
@@ -309,6 +332,7 @@ async fn connection(
                 }
                 Command::AttachChild { .. }
                 | Command::AttachChildTurn { .. }
+                | Command::AttachChildCancel { .. }
                 | Command::AttachChildAgent { .. }
                 | Command::AttachChildHarness { .. } => Err(ApiError(
                     StatusCode::CONFLICT,
@@ -495,6 +519,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachChildTurn { .. }
         | Command::AttachChild { .. }
         | Command::AttachChildHarness { .. }
+        | Command::AttachChildCancel { .. }
         | Command::AttachChildAgent { .. }
         | Command::AttachMcpTasks { .. }
         | Command::Follow { .. } => Err(ApiError(

@@ -213,28 +213,70 @@ impl Client {
             creation_key: creation_key.clone(),
             send_key: send_key.cloned(),
         };
-        let (mut client, child) = self
+        let (mut client, child, _) = self
             .attach_published_child(origin, creation_key, capability, command)
             .await?;
         if let Some(key) = send_key {
-            let operation = client.operation_ref(key);
-            let receipt = client.operation_receipt(&operation).await?;
-            let Some(contracts::OperationView::AgentsSend(send)) = receipt.and_then(|r| r.value)
-            else {
-                return Err(Error::Protocol("original child send unavailable"));
-            };
-            if send.agent_ref != child {
-                return Err(Error::Protocol(
-                    "original send belongs to a different child",
-                ));
-            }
-            client.bind_child_input(contracts::Method::AgentsSend, key, &child, &send.receipt)?;
+            let input = Self::child_send_input(&mut client, &child, key).await?;
+            client.bind_child_input(contracts::Method::AgentsSend, key, &child, &input)?;
         } else if client.selected_child_agent() != Some(&child) {
             return Err(Error::Protocol(
                 "child send target differs from original creation",
             ));
         }
         Ok(client)
+    }
+
+    /// Select one admitted private child Turn for keyed cancellation. Supply the original
+    /// send key for a follow-up Input, or omit it for the creation's initial Input.
+    /// Save the cancellation key separately for receipt recovery through the parent.
+    pub async fn into_control_for_child_cancel(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+        send_key: Option<&contracts::OperationKey>,
+    ) -> Result<LocalControlClient> {
+        let command = Command::AttachChildCancel {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+            send_key: send_key.cloned(),
+        };
+        let (mut client, child, initial_input) = self
+            .attach_published_child(
+                origin,
+                creation_key,
+                protocol::CONTROL_CHILD_CANCEL,
+                command,
+            )
+            .await?;
+        let input = match send_key {
+            Some(key) => Self::child_send_input(&mut client, &child, key).await?,
+            None => initial_input.ok_or(Error::Protocol("original initial Input unavailable"))?,
+        };
+        LocalControlClient::confirmed_input_turn(
+            client.selected_child_cancel_turn(),
+            &child,
+            &input,
+        )?;
+        Ok(client)
+    }
+
+    async fn child_send_input(
+        client: &mut LocalControlClient,
+        child: &contracts::AgentRef,
+        key: &contracts::OperationKey,
+    ) -> Result<contracts::InputSubmission> {
+        let operation = client.operation_ref(key);
+        let receipt = client.operation_receipt(&operation).await?;
+        let Some(contracts::OperationView::AgentsSend(send)) = receipt.and_then(|r| r.value) else {
+            return Err(Error::Protocol("original child send unavailable"));
+        };
+        if &send.agent_ref != child {
+            return Err(Error::Protocol(
+                "original send belongs to a different child",
+            ));
+        }
+        Ok(send.receipt)
     }
 
     /// Observe the published child's current Agent snapshot, including its selected harness.
@@ -247,7 +289,7 @@ impl Client {
             origin: origin.clone(),
             creation_key: creation_key.clone(),
         };
-        let (client, child) = self
+        let (client, child, _) = self
             .attach_published_child(origin, creation_key, protocol::CONTROL_CHILD_AGENT, command)
             .await?;
         if client.observed_child_agent() != Some(&child) {
@@ -268,7 +310,7 @@ impl Client {
             origin: origin.clone(),
             creation_key: creation_key.clone(),
         };
-        let (client, child) = self
+        let (client, child, _) = self
             .attach_published_child(
                 origin,
                 creation_key,
@@ -290,7 +332,11 @@ impl Client {
         creation_key: &contracts::OperationKey,
         capability: &str,
         command: Command,
-    ) -> Result<(LocalControlClient, contracts::AgentRef)> {
+    ) -> Result<(
+        LocalControlClient,
+        contracts::AgentRef,
+        Option<contracts::InputSubmission>,
+    )> {
         if !self.hello.capabilities.iter().any(|c| c == capability) {
             return Err(Error::Protocol(
                 "local owner does not offer this child selection",
@@ -311,7 +357,7 @@ impl Client {
                 creation.receipt.state == contracts::AgentCreateState::Applied && child != origin
             })
             .ok_or(Error::Protocol("original creation did not publish a child"))?;
-        Ok((client, child))
+        Ok((client, child, creation.receipt.initial_input))
     }
 
     /// Upgrade a verified socket for a byte relay. Its first unread line is the Control greeting.

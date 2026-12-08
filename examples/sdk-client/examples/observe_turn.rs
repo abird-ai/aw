@@ -11,7 +11,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AgentSpec, Client, RunWait,
     };
 
-    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY]]\n\
+    const USAGE: &str = "observe_turn SOCKET AGENT_REF [AFTER [WAIT_MS] | --active-turn | --turn-history LIMIT [CURSOR] | --send KEY TEXT | --resume-run KEY | --create-agent KEY TITLE [--harness REV] [TASK] | --recover-prepare KEY | --list-candidates LIMIT [AFTER] | --get-candidate PREPARE_KEY | --diff-candidates BEFORE_REV AFTER_REV | --recover-create KEY | --observe-child CREATE_KEY [AFTER [WAIT_MS]] | --operation KEY | --activate-child CREATE_KEY ACTIVATION_KEY EXPECTED_BINDING REV | --send-child CREATE_KEY SEND_KEY TEXT | --resume-child CREATE_KEY [SEND_KEY] | --cancel-child CREATE_KEY [SEND_KEY] CANCEL_KEY]\n\
                          observe_turn SOCKET TURN_REF [AFTER [WAIT_MS] | --cancel KEY | --receipt KEY]";
     let mut args = std::env::args_os().skip(1);
     let socket = std::path::PathBuf::from(args.next().ok_or(USAGE)?);
@@ -29,6 +29,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let socket = Client::connect(&socket).await?;
     let mut client = match options.as_slice() {
+        [action, creation, keys @ ..] if action == "--cancel-child" && turn.is_none() => {
+            let send = match keys {
+                [_] => None,
+                [send, _] => Some(OperationKey::new(send)?),
+                _ => return Err(USAGE.into()),
+            };
+            socket
+                .into_control_for_child_cancel(
+                    &origin,
+                    &OperationKey::new(creation)?,
+                    send.as_ref(),
+                )
+                .await?
+        }
         [action, key] if action == "--resume-child" && turn.is_none() => {
             socket
                 .into_control_for_creation(&origin, &OperationKey::new(key)?)
@@ -207,6 +221,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::to_string(&page)?
         }
         _ if history => return Err(USAGE.into()),
+        (turn, [action, args @ ..]) if matches!(action.as_str(), "--cancel" | "--cancel-child") => {
+            let (turn, key) = match (turn, action.as_str(), args) {
+                (Some(turn), "--cancel", [key]) => {
+                    if !client.supports_turn_cancel() {
+                        return Err(
+                            "owner does not export Turn cancellation on this attachment".into()
+                        );
+                    }
+                    (turn, key)
+                }
+                (None, "--cancel-child", [_, key] | [_, _, key]) => (
+                    client
+                        .selected_child_cancel_turn()
+                        .ok_or("missing selected child cancellation target")?
+                        .clone(),
+                    key,
+                ),
+                _ => return Err(USAGE.into()),
+            };
+            let request = CancelJobRequest {
+                target: turn.into(),
+                expected_revision: None,
+            };
+            serde_json::to_string(&client.jobs_cancel(OperationKey::new(key)?, request).await?)?
+        }
         (None, _) if !client.supports_agent_observation() => {
             return Err("owner does not export bound Agent observation on this attachment".into());
         }
@@ -219,17 +258,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("expected an initial snapshot of the bound Agent".into());
             };
             serde_json::to_string(&agent.active_turn_ref()?)?
-        }
-        (turn, [action, key]) if action == "--cancel" => {
-            let turn = turn.ok_or("cancellation requires a selected Turn ref")?;
-            if !client.supports_turn_cancel() {
-                return Err("owner does not export Turn cancellation on this attachment".into());
-            }
-            let request = CancelJobRequest {
-                target: turn.into(),
-                expected_revision: None,
-            };
-            serde_json::to_string(&client.jobs_cancel(OperationKey::new(key)?, request).await?)?
         }
         (turn, [action, key]) if action == "--receipt" => {
             let turn = turn.ok_or("receipt lookup requires the original Turn ref")?;

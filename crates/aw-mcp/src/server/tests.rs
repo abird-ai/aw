@@ -582,11 +582,12 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
     let alarm_ref =
         aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "c".repeat(32))).unwrap();
     for method in [Method::JobsGet, Method::JobsCancel] {
-        for (finite_roots, cancel_alarm, cancel_turn, observe_agent) in [
-            (false, false, true, true),
-            (false, true, false, false),
-            (true, false, false, false),
-            (true, true, true, true),
+        for (finite_roots, cancel_alarm, observe_turn, cancel_turn, observe_agent) in [
+            (false, false, true, true, true),
+            (false, false, false, true, false),
+            (false, true, true, false, false),
+            (true, false, true, false, false),
+            (true, true, true, true, true),
         ] {
             let tool = tool_definition(
                 method,
@@ -599,8 +600,8 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 },
                 AttachedExports {
                     agent: observe_agent.then_some(&bound_agent),
-                    turn: Some(&selected_turn),
-                    cancel_turn,
+                    turn: observe_turn.then_some(&selected_turn),
+                    cancel_turn: cancel_turn.then_some(&selected_turn),
                     watch_job: Some(&selected),
                     alarm_job: Some(&alarm_ref),
                     cancel_alarm,
@@ -622,7 +623,14 @@ fn catalog_arguments_preserve_control_identity_and_explicit_revocation() {
                 ),
                 (format!("{turn}/j:src_{}", "b".repeat(32)), false),
                 (format!("{turn}/j:build"), finite_roots),
-                (turn.to_owned(), method == Method::JobsGet || cancel_turn),
+                (
+                    turn.to_owned(),
+                    if method == Method::JobsGet {
+                        observe_turn
+                    } else {
+                        cancel_turn
+                    },
+                ),
                 ("/d:local/i:alice/p:repo/a:root/t:8".to_owned(), false),
             ] {
                 let mut args = json!({"ref": reference});

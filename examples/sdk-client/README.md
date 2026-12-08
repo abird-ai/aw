@@ -68,6 +68,22 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-child "$CREATE_KEY" \
 
 On MCP Inspect, call `aw_jobs_get` for the Turn ref selected by the send receipt. To recover a task supplied at creation, use the one-key command above. The [runnable reviewer](test_owner_harness.py) checks both answers, their admitted harness and the prior conversation seen by the second Turn.
 
+## Cancel one private child Turn
+
+Start the parent owner with `--server-control --server-control-writes jobs.cancel --server-control-child-cancel`. Save a fresh cancellation key and the keys of the Input to stop. The initial Input needs its creation key. A follow-up needs the same creation key and its own send key.
+
+```sh
+"$observe" "$SOCKET" "$origin" --cancel-child "$CREATE_KEY" "$CANCEL_KEY"
+"$observe" "$SOCKET" "$origin" --cancel-child "$CREATE_KEY" "$SEND_KEY" "$CANCEL_KEY"
+
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes jobs.cancel \
+  --mcp-child-cancel --mcp-child-turn "$CREATE_KEY" "$origin"
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes jobs.cancel \
+  --mcp-child-cancel --mcp-child "$CREATE_KEY" --mcp-child-send-turn "$SEND_KEY" "$origin"
+```
+
+On MCP Work, call `aw_jobs_cancel` with the exact Turn `ref` advertised in the tool schema and the saved `operation_key`. An applied receipt identifies the original Turn. After a lost reply, use `--operation "$CANCEL_KEY"` or `aw_operations_get` on the original parent. A same-key replay for that Turn returns the original receipt even while a later Turn is running or after the same Session reopens with the child worker stopped. Receipt lookup on that Session also works with writes disabled. Use the independently authorized child Turn observation commands above to see the Turn settle as cancelled.
+
 ## Select a prepared harness for a private child
 
 On the running parent, enable `--server-control --server-control-writes harnesses.prepare,agents.create --server-control-create-harness`. Enable `--server-control-harness-reads` to review candidate definitions and `--server-control-create-task` to run a task at creation. Open the Harness connection below and call `aw_harnesses_prepare` with an operation key and a native-compatible `definition`. Save its `revision` and `digest`. After a lost reply, `--recover-prepare` and MCP `aw_operations_get` return the original publication receipt.
@@ -194,7 +210,7 @@ target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
 
 The example uses the bound Agent as both origin and target. It looks up the original key, then reads the exact Turn if the receipt is settled and Turn observation is available. On a receipt-only connection the returned submission still identifies the Input. Use the reported `admitted_harness` for the revision recorded on that Turn. For MCP Inspect, recover the same key with `aw_operations_get`, then open an attachment with `--mcp-turn TURN_REF` and call `aw_jobs_get`.
 
-Run the recovery example from the repository root. It holds each child provider call open while Rust and MCP read the initial and follow-up Turns, then compares each settled result on the same keys.
+Run the recovery example from the repository root. It holds child provider calls open for observation and cancellation, recovers the original receipts and checks that replay leaves the next Turn running through completion.
 
 ```sh
 scripts/aw-cargo build --locked -p aw-cli --bin aw

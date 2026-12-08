@@ -57,6 +57,9 @@ pub(crate) enum Action {
             requires = "child"
         )]
         child_send_turn: Option<aw_control::OperationKey>,
+        /// Select cancellation of the exact initial or follow-up child Turn on Work with jobs.cancel.
+        #[arg(long = "mcp-child-cancel")]
+        child_cancel: bool,
         /// Allow jobs.get on the bound Agent to discover its running Turn.
         #[arg(long = "mcp-observe-agent")]
         observe_agent: bool,

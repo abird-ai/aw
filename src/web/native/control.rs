@@ -85,6 +85,27 @@ impl ChildAgentMethod {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ChildTurnMethod {
+    Observe,
+    Cancel,
+}
+
+impl ChildTurnMethod {
+    fn target(
+        self,
+        control: &LocalControl,
+        creation: &OperationKey,
+        send: Option<&OperationKey>,
+    ) -> std::result::Result<TurnRef, aw_control::ControlError> {
+        match (self, send) {
+            (Self::Observe, Some(key)) => control.sent_child_turn(creation, key),
+            (Self::Observe, None) => control.created_turn(creation),
+            (Self::Cancel, send) => control.cancellable_child_turn(creation, send),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ChildSelection {
     Agent {
@@ -93,6 +114,7 @@ enum ChildSelection {
         agent: AgentRef,
     },
     Turn {
+        method: ChildTurnMethod,
         creation_key: OperationKey,
         send_key: Option<OperationKey>,
         turn: TurnRef,
@@ -102,7 +124,14 @@ enum ChildSelection {
 impl ChildSelection {
     // The original initial-Turn upgrade also offers the parent's selected methods.
     fn exclusive(&self) -> bool {
-        !matches!(self, Self::Turn { send_key: None, .. })
+        !matches!(
+            self,
+            Self::Turn {
+                method: ChildTurnMethod::Observe,
+                send_key: None,
+                ..
+            }
+        )
     }
 
     fn available(&self, control: &LocalControl) -> bool {
@@ -113,15 +142,15 @@ impl ChildSelection {
                 agent,
             } => method.target(control, creation_key).as_ref() == Ok(agent),
             Self::Turn {
+                method,
                 creation_key,
                 send_key,
                 turn,
             } => {
-                let current = match send_key {
-                    Some(key) => control.sent_child_turn(creation_key, key),
-                    None => control.created_turn(creation_key),
-                };
-                current.as_ref() == Ok(turn)
+                method
+                    .target(control, creation_key, send_key.as_ref())
+                    .as_ref()
+                    == Ok(turn)
             }
         }
     }
@@ -141,6 +170,7 @@ impl ChildSelection {
             ) if agent == target => Some(ChildObservation::Agent(creation_key)),
             (
                 Self::Turn {
+                    method: ChildTurnMethod::Observe,
                     creation_key,
                     send_key,
                     turn,
@@ -163,6 +193,9 @@ impl ChildSelection {
             Call::HarnessesActivate(activate) => {
                 matches!(self, Self::Agent { method: ChildAgentMethod::Activate, agent, .. } if agent == &activate.agent_ref)
             }
+            Call::JobsCancel(cancel) => matches!((self, &cancel.target),
+                (Self::Turn { method: ChildTurnMethod::Cancel, turn, .. }, CancellableJobRef::Turn(target)) if turn == target
+            ),
             _ => self.observation(call).is_some(),
         }
     }
@@ -185,6 +218,8 @@ pub(super) struct Capabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     jobs_child_turn: Option<TurnRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    jobs_cancel_child_turn: Option<TurnRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     jobs_child_agent: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agents_send_child: Option<AgentRef>,
@@ -205,7 +240,11 @@ impl Capabilities {
         child: Option<&ChildSelection>,
     ) -> Self {
         let child_turn = match child {
-            Some(ChildSelection::Turn { turn, .. }) => Some(turn.clone()),
+            Some(ChildSelection::Turn {
+                method: ChildTurnMethod::Observe,
+                turn,
+                ..
+            }) => Some(turn.clone()),
             _ => None,
         };
         if let Some(child) = child.filter(|child| child.exclusive()) {
@@ -214,6 +253,14 @@ impl Capabilities {
                 jobs_child_turn: child_turn,
                 ..Self::default()
             };
+            if let ChildSelection::Turn {
+                method: ChildTurnMethod::Cancel,
+                turn,
+                ..
+            } = child
+            {
+                capabilities.jobs_cancel_child_turn = Some(turn.clone());
+            }
             if let ChildSelection::Agent { method, agent, .. } = child {
                 let target = match method {
                     ChildAgentMethod::Observe => &mut capabilities.jobs_child_agent,
@@ -239,6 +286,7 @@ impl Capabilities {
                 && projection.owner.create_harness
                 && control.supports_initial_harness(),
             jobs_child_turn: child_turn,
+            jobs_cancel_child_turn: None,
             jobs_child_agent: None,
             agents_send_child: None,
             harnesses_activate_child: None,
@@ -281,7 +329,7 @@ pub(super) async fn binding(
     expected: Option<&AgentRef>,
     projection: Projection,
 ) -> ApiResult<Binding> {
-    bind(app, expected, projection, |_| Ok(None)).await
+    bind(app, expected, projection, false, |_| Ok(None)).await
 }
 
 pub(super) async fn binding_for_child_turn(
@@ -290,18 +338,24 @@ pub(super) async fn binding_for_child_turn(
     projection: Projection,
     creation_key: OperationKey,
     send_key: Option<OperationKey>,
+    method: ChildTurnMethod,
 ) -> ApiResult<Binding> {
-    bind(app, Some(origin), projection, move |control| {
-        let turn = match send_key.as_ref() {
-            Some(key) => control.sent_child_turn(&creation_key, key),
-            None => control.created_turn(&creation_key),
-        }?;
-        Ok(Some(ChildSelection::Turn {
-            creation_key,
-            send_key,
-            turn,
-        }))
-    })
+    let require_persistent = matches!(method, ChildTurnMethod::Cancel);
+    bind(
+        app,
+        Some(origin),
+        projection,
+        require_persistent,
+        move |control| {
+            let turn = method.target(control, &creation_key, send_key.as_ref())?;
+            Ok(Some(ChildSelection::Turn {
+                method,
+                creation_key,
+                send_key,
+                turn,
+            }))
+        },
+    )
     .await
 }
 
@@ -312,7 +366,7 @@ pub(super) async fn binding_for_child_agent(
     creation_key: OperationKey,
     method: ChildAgentMethod,
 ) -> ApiResult<Binding> {
-    bind(app, Some(origin), projection, move |control| {
+    bind(app, Some(origin), projection, false, move |control| {
         let agent = method.target(control, &creation_key)?;
         Ok(Some(ChildSelection::Agent {
             method,
@@ -327,6 +381,7 @@ async fn bind(
     app: &AppState,
     expected: Option<&AgentRef>,
     projection: Projection,
+    require_persistent: bool,
     select: impl FnOnce(
             &LocalControl,
         ) -> std::result::Result<Option<ChildSelection>, aw_control::ControlError>
@@ -342,6 +397,7 @@ async fn bind(
             .as_ref()
             .filter(|control| {
                 auth_alive(&app)
+                    && (!require_persistent || control.has_persistent_store())
                     && expected
                         .as_ref()
                         .is_none_or(|id| id.as_str() == control.origin_agent_ref())
@@ -628,9 +684,11 @@ async fn dispatch_selected(
             CancellableJobRef::Source(_) => projection.watch_jobs || projection.alarm_jobs,
             CancellableJobRef::Finite(_) => true,
             CancellableJobRef::Turn(turn) => {
-                projection.turn_jobs
-                    && turn.agent_ref() == origin.as_str()
-                    && control.has_foreground_turn_cancellation()
+                (projection.owner.child_cancel
+                    && child.is_some_and(|child| child.allows(&request.call)))
+                    || (projection.turn_jobs
+                        && turn.agent_ref() == origin.as_str()
+                        && control.has_foreground_turn_cancellation())
             }
         },
         Call::JobsSend(send) => matches!(send, SendJobRequest::Process { .. }),
@@ -717,6 +775,15 @@ async fn dispatch_selected(
                 (Some(ChildSelection::Agent { creation_key, .. }), Call::HarnessesActivate(_)) => {
                     control.dispatch_child_harness_activation(request, creation_key)
                 }
+                (
+                    Some(ChildSelection::Turn {
+                        method: ChildTurnMethod::Cancel,
+                        creation_key,
+                        send_key,
+                        ..
+                    }),
+                    Call::JobsCancel(_),
+                ) => control.dispatch_child_cancel(request, creation_key, send_key.as_ref()),
                 (Some(selected), _) => match selected.observation(&request.call) {
                     Some(observation) => {
                         control.dispatch_child_observation_now(request, observation)
@@ -746,6 +813,12 @@ async fn dispatch_selected(
                             .capabilities
                             .methods
                             .push(Method::HarnessesActivate.as_str().into());
+                    }
+                    if capabilities.jobs_cancel_child_turn.is_some() {
+                        description
+                            .capabilities
+                            .methods
+                            .push(Method::JobsCancel.as_str().into());
                     }
                     return response;
                 }
@@ -812,4 +885,37 @@ async fn dispatch_selected(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_turn_cancel_selects_one_target_and_has_no_observation_grant() {
+        let turn = TurnRef::new("/d:local/i:owner/p:app/a:child/t:1").unwrap();
+        let later = TurnRef::new("/d:local/i:owner/p:app/a:child/t:2").unwrap();
+        let cancel = |turn: TurnRef| {
+            Call::JobsCancel(aw_control::CancelJobRequest {
+                target: turn.into(),
+                expected_revision: None,
+            })
+        };
+        for send_key in [None, Some(OperationKey::new("follow-up").unwrap())] {
+            let selection = |method| ChildSelection::Turn {
+                method,
+                creation_key: OperationKey::new("child").unwrap(),
+                send_key: send_key.clone(),
+                turn: turn.clone(),
+            };
+            let writer = selection(ChildTurnMethod::Cancel);
+            assert!(writer.exclusive());
+            assert!(writer.allows(&cancel(turn.clone())));
+            assert!(!writer.allows(&cancel(later.clone())));
+            assert!(!writer.allows(&Call::JobsGet(turn.clone().into())));
+            let reader = selection(ChildTurnMethod::Observe);
+            assert!(reader.allows(&Call::JobsGet(turn.clone().into())));
+            assert!(!reader.allows(&cancel(turn.clone())));
+        }
+    }
 }

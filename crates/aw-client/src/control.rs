@@ -211,10 +211,27 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         })
     }
 
+    /// The exact child Turn this connection can cancel through its original parent.
+    pub fn selected_child_cancel_turn(&self) -> Option<&TurnRef> {
+        self.greeting.jobs_cancel_child_turn.as_ref().filter(|_| {
+            self.description
+                .capabilities
+                .supports(aw_control::Method::JobsCancel)
+        })
+    }
+
     // The owner proved admission for the keyed attachment. Compare the original receipt
     // to that selection. An Accepted Queue coordinate alone is provisional.
     fn confirm_child_turn(&self, child: &AgentRef, input: &InputSubmission) -> Result<&TurnRef> {
-        self.selected_child_turn()
+        Self::confirmed_input_turn(self.selected_child_turn(), child, input)
+    }
+
+    pub(super) fn confirmed_input_turn<'a>(
+        selected: Option<&'a TurnRef>,
+        child: &AgentRef,
+        input: &InputSubmission,
+    ) -> Result<&'a TurnRef> {
+        selected
             .filter(|turn| {
                 matches!(
                     input.state,
@@ -1134,6 +1151,7 @@ struct GreetingCapabilities {
     #[serde(default, deserialize_with = "advertised_bool")]
     jobs_turn_observation: Option<bool>,
     jobs_child_turn: Option<TurnRef>,
+    jobs_cancel_child_turn: Option<TurnRef>,
     jobs_child_agent: Option<AgentRef>,
     agents_send_child: Option<AgentRef>,
     harnesses_activate_child: Option<AgentRef>,

@@ -1,4 +1,4 @@
-"""Recover child creations and observe direct Inputs through stock Linux owner attachments."""
+"""Recover child creations, observe Inputs and cancel exact child Turns on the stock Linux owner."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -286,11 +286,15 @@ def exercise(root, aw, observer, provider):
             assert observation["status"] == "completed" and observation["result"]["answer"] == "Job started."
             assert result["admitted_harness"] == value["admitted_harness"] == {"status": "unbound"}
 
+    def child_turn_selector(keys):
+        if len(keys) == 1:
+            return ["--mcp-child-turn", keys[0]]
+        return ["--mcp-child", keys[0], "--mcp-child-send-turn", keys[1]]
+
     def observe_through_settlement(lookup, keys, target, accepted, other_turn, release):
         key = keys[-1]
         method = "agents.create" if len(keys) == 1 else "agents.send"
-        select = ["--mcp-child-turn", keys[0]] if len(keys) == 1 else [
-            "--mcp-child", keys[0], "--mcp-child-send-turn", key]
+        select = child_turn_selector(keys)
         resume = [*rust, "--resume-child", *keys]
         turn = f"{target}/t:{accepted['turn_id']}"
         assert accepted["state"] == "accepted" and turn != other_turn, accepted
@@ -323,11 +327,113 @@ def exercise(root, aw, observer, provider):
         assert provider.calls == calls, "observing the Input called the provider"
         return settled
 
+    def cancel_child_inputs(lookup, owner_pid):
+        create = "review-to-cancel"
+        work_cancel = [*mcp, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel"]
+
+        def replay_while_running(previous, turn):
+            old_keys, old_stop, old_receipt = previous
+            old_turn = old_receipt["ref"]
+            assert old_turn != turn
+            assert json.loads(run([*rust, "--cancel-child", *old_keys, old_stop])) == old_receipt
+            with mcp_connection([*work_cancel, "--mcp-child-cancel", *child_turn_selector(old_keys)],
+                                root, env) as (replay, _, _):
+                assert tool(replay, "aw_jobs_cancel", ref=old_turn, operation_key=old_stop) == old_receipt
+                wrong = replay("tools/call", {"name": "aw_jobs_cancel", "arguments": {
+                    "ref": turn, "operation_key": "wrong-child-turn"}})
+                assert wrong.get("error") or wrong["result"]["isError"], wrong
+                assert tool(lookup, "aw_operations_get", operation_key="wrong-child-turn")["operation"] is None
+                late = replay("tools/call", {"name": "aw_jobs_cancel", "arguments": {
+                    "ref": old_turn, "operation_key": "late-child-cancel"}})["result"]
+                assert late["isError"] and late["structuredContent"]["effect_state"] == "not_started", late
+                assert tool(lookup, "aw_operations_get", operation_key="late-child-cancel")["operation"] is None
+
+        def cancel_and_recover(keys, stop, turn, select):
+            run([*mcp, "--mcp-profile", "work", "--mcp-writes", "none", "--mcp-child-cancel", *select],
+                denied="child cancellation requires MCP Work with jobs.cancel")
+            # A Work reader with the write name alone retains its original read selection.
+            with mcp_connection([*work_cancel, *select], root, env) as (read, _, _):
+                catalog = {t["name"] for t in read("tools/list", {})["result"]["tools"]}
+                assert "aw_jobs_cancel" not in catalog and "aw_jobs_get" in catalog, catalog
+                denied = read("tools/call", {"name": "aw_jobs_cancel", "arguments": {
+                    "ref": turn, "operation_key": stop}})
+                assert denied.get("error") or denied["result"]["isError"], denied
+                assert tool(lookup, "aw_operations_get", operation_key=stop)["operation"] is None
+            with mcp_connection([*work_cancel, "--mcp-child-cancel", *select], root, env) as (write, send, _):
+                catalog = {t["name"]: t for t in write("tools/list", {})["result"]["tools"]}
+                assert {"aw_agents_send", "aw_agents_create", "aw_jobs_get"}.isdisjoint(catalog), catalog
+                refs = catalog["aw_jobs_cancel"]["inputSchema"]["properties"]["ref"]
+                assert {v["const"] for v in refs.get("anyOf", [refs])} == {turn}, refs
+                if len(keys) > 1:
+                    receipt = json.loads(run([*rust, "--cancel-child", *keys, stop]))
+                else:
+                    receipt = submit_losing_reply(send, lambda key: tool(lookup, "aw_operations_get",
+                                                  operation_key=key), "jobs.cancel", stop, {"ref": turn})
+            assert receipt["state"] == "applied" and receipt["ref"] == turn, receipt
+            saved_stop = json.loads(run([*rust, "--operation", stop]))
+            assert saved_stop["operation_ref"] == {"origin_agent_ref": origin, "operation_key": stop}
+            assert saved_stop["disposition"] == "applied", saved_stop
+            assert saved_stop["value"] == tool(lookup, "aw_operations_get", operation_key=stop)["operation"]
+            assert saved_stop["value"] == {"method": "jobs.cancel", "value": receipt}, saved_stop
+            return saved_stop
+
+        previous = None
+        workers_before = worker_threads(owner_pid)
+        inputs = [(None, "stop-initial-review"), ("follow-up-to-cancel", "stop-follow-up"),
+                  ("finish-review", None)]
+        for number, (send_key, stop) in enumerate(inputs, start=9):
+            keys = [create, send_key] if send_key else [create]
+            select = child_turn_selector(keys)
+            entered, release = provider.gates[number]
+            try:
+                if send_key:
+                    run([*rust, "--send-child", *keys, "Continue the review."])
+                else:
+                    created = json.loads(run([*rust, "--create-agent", create, "Cancellable reviewer", "Review this task."]))
+                assert entered.wait(5), f"provider never received child Input {number}"
+                if send_key is None:
+                    workers = worker_threads(owner_pid)
+                    assert len(workers - workers_before) == 1, "creation did not start exactly one child worker"
+                resumed = json.loads(run([*rust, "--resume-child", *keys]))
+                turn = resumed["turn"]["execution_ref"]
+                assert resumed["agent_ref"] == created["agent_ref"]
+                assert turn == f"{created['agent_ref']}/t:{resumed['submission']['turn_id']}"
+                with mcp_connection([*mcp, *select], root, env) as (inspect, _, _):
+                    def job():
+                        return tool(inspect, "aw_jobs_get", ref=turn)["value"]["job"]
+                    running = job()
+                    assert running == resumed["turn"] and running["observation"]["status"] == "running", running
+                    if previous:
+                        replay_while_running(previous, turn)
+                        assert job()["observation"]["status"] == "running", "replay cancelled the successor"
+                    if send_key and stop:
+                        run([*rust, "--cancel-child", saved["operation_key"], send_key, "wrong-child-input"],
+                            denied="local Control binding unavailable")
+                        assert tool(lookup, "aw_operations_get", operation_key="wrong-child-input")["operation"] is None
+                    if stop is None:
+                        release.set()
+                        settled_input(lookup, send_key)
+                        final = job()["observation"]
+                        assert final["status"] == "completed" and final["result"]["answer"] == "Job started.", final
+                    else:
+                        saved_stop = cancel_and_recover(keys, stop, turn, select)
+                        settled_input(lookup, keys[-1], "agents.send" if send_key else "agents.create")
+                        assert job()["observation"]["status"] == "cancelled", turn
+                        if send_key is None:
+                            lost_stop = saved_stop
+                        previous = (keys, stop, saved_stop["value"]["value"])
+                assert provider.calls == number, provider.calls
+                assert worker_threads(owner_pid) == workers, "cancellation or replay replaced the child worker"
+            finally:
+                release.set()
+        return create, lost_stop
+
     # Recover both original child Inputs while their provider calls are held open.
     first_key = "review-with-initial-input"
     first_spec = {"title": "First-turn reviewer", "task": "Review this task."}
     with foreground("agents.send,agents.create,jobs.cancel", "--server-control-create-task",
-                    "--server-control-child-turns", "--server-control-child-send", "--session-id", session_id) as owner:
+                    "--server-control-child-turns", "--server-control-child-send", "--server-control-child-cancel",
+                    "--session-id", session_id) as owner:
         cold_workers = worker_threads(owner.pid)
         assert len(cold_workers) == len(original_workers)
         assert json.loads(run([*rust, "--create-agent", saved["operation_key"], title])) == child
@@ -390,6 +496,8 @@ def exercise(root, aw, observer, provider):
         assert json.loads(run([*rust, "--create-agent", first_key, first_spec["title"], first_spec["task"]])) == first
         assert worker_threads(owner.pid) - previous_workers == task_workers, "task replay replaced the worker"
         assert provider.calls == calls_before + 2, provider.calls
+        with mcp_connection(mcp, root, env) as (lookup, _, _):
+            cancel_creation, lost_stop = cancel_child_inputs(lookup, owner.pid)
         with mcp_connection(tasks, root, env, tasks=True, owner_exits=True) as (check, _, _):
             detail = check("tasks/get", handle)["result"]
             assert detail["status"] == "completed" and detail["createdAt"] == seed["createdAt"], detail
@@ -400,11 +508,31 @@ def exercise(root, aw, observer, provider):
             assert owner.returncode == 0, owner.stderr.read()
     # Parent Turn observation and receipt access alone cannot disclose the settled child Turn.
     with foreground("none", "--session-id", session_id):
+        assert json.loads(run([*rust, "--operation", lost_stop["operation_ref"]["operation_key"]])) == lost_stop
         assert json.loads(run([*rust, "--recover-create", first_key])) == first
         run([*rust, "--resume-child", first_key], denied="does not offer child Turn observation")
+    # Factual replay under cancellation alone also works without a live worker.
+    with foreground("jobs.cancel", "--server-control-child-cancel", "--session-id", session_id,
+                    parent_turns=False) as owner:
+        cold_workers = worker_threads(owner.pid)
+        assert len(cold_workers) == len(original_workers)
+        stop_key = lost_stop["operation_ref"]["operation_key"]
+        assert json.loads(run([*rust, "--cancel-child", cancel_creation, stop_key])) == lost_stop["value"]["value"]
+        run([*rust, "--resume-child", cancel_creation], denied="does not offer child Turn observation")
+        work_cancel = [*mcp, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel",
+                       "--mcp-child-cancel", "--mcp-child-turn", cancel_creation]
+        with mcp_connection(work_cancel, root, env) as (write, _, _):
+            turn = lost_stop["value"]["value"]["ref"]
+            late = write("tools/call", {"name": "aw_jobs_cancel", "arguments": {
+                "ref": turn, "operation_key": "cold-child-cancel"}})["result"]
+            assert late["isError"] and late["structuredContent"]["effect_state"] == "not_started", late
+            assert tool(write, "aw_operations_get", operation_key="cold-child-cancel")["operation"] is None
+        assert worker_threads(owner.pid) == cold_workers, "cold cancellation activated a worker"
     # Read the first child Turn after a cold reopen with writes disabled.
     with foreground("none", "--server-control-child-turns", "--session-id", session_id,
                     parent_turns=False) as owner:
+        run([*rust, "--cancel-child", first_key, "withheld-child-cancel"], denied="does not offer this child selection")
+        assert json.loads(run([*rust, "--operation", "withheld-child-cancel"])) is None
         run([*rust, "--resume-child", saved["operation_key"]], denied="local Control binding unavailable")
         result = json.loads(run([*rust, "--resume-child", first_key]))
         initial = first["initial_input"]
@@ -433,7 +561,7 @@ def exercise(root, aw, observer, provider):
         assert children == [child["agent_ref"]], children
         initial_children = [agent["agent_ref"] for agent in page["agents"] if agent["title"] == first_spec["title"]]
         assert initial_children == [target], initial_children
-    assert provider.calls == 8, provider.calls
+    assert provider.calls == 11, provider.calls
 
 
 if __name__ == "__main__":
@@ -443,11 +571,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-resume-") as directory, HTTPServer(("127.0.0.1", 0), TurnProvider) as provider:
         provider.calls = 0
-        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6, 7, 8)}
+        provider.gates = {n: (threading.Event(), threading.Event()) for n in (2, 3, 6, 7, 8, 9, 10, 11)}
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
             exercise(Path(directory), args.aw.resolve(), args.observer.resolve(), provider)
         finally:
             provider.shutdown()
     print("The taskless child used zero provider calls. Rust and MCP observed the initial and follow-up Turns "
-          "from admission through settlement, with one provider call per Input. Worker retirement and Task cancellation passed.")
+          "from admission through settlement. Exact child cancellation and replay preserved a running successor, "
+          "with one provider call per Input. Worker retirement and Task cancellation passed.")

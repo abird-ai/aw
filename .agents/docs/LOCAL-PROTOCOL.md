@@ -50,6 +50,12 @@ Select `agents.send` in the owner’s write list and enable `--server-control-ch
 
 To follow the Turn, enable `--server-control-child-turns` and supply both `creation_key` and `send_key` in the upgrade. The Store resolves the send’s unedited Input and proves which journal Run admitted it. The selected `jobs.get` takes that exact Turn ref and checks current authority during execution and after settlement. A later Input on the same child has its own key and Turn. [Follow-up commands](../../examples/sdk-client/README.md#send-a-follow-up-to-the-same-child)
 
+### Cancel the initial or follow-up child Turn
+
+Select `--server-control-child-cancel` and the `jobs.cancel` write on the persistent Linux owner. When the native Hello offers `control-child-cancel`, negotiate `attach_child_cancel` with the parent `origin`, original `creation_key` and, for a follow-up, its original `send_key`. The Control greeting’s `jobs_cancel_child_turn` names the one admitted Turn. This attachment offers `system.describe`, `jobs.cancel` and parent-scoped `operations.get`.
+
+Save a distinct cancellation key. Fresh cancellation requires the journal’s admission record for the original Input. Older Runs without that record retain their existing settled observation. The original Actor checks the exact active Turn, its queued Input and current Control authority before signaling. After reply loss, use the saved key at the parent to recover the receipt. A later Input has its own Turn and remains eligible to run on the same worker. A separately granted child Turn reader can observe how each Turn settled. [MCP Work commands](../../crates/aw-mcp/README.md#cancel-an-admitted-private-child-turn)
+
 ## Submit text to the bound foreground Agent
 
 Select `agents.send` in `--server-control-writes`. Supply the exact bound `agent_ref`, text and a saved operation key. Optional `expected_revision` compares the Agent revision. The original Actor queues the Input with the current writer and Submit grant. A busy foreground Session or earlier eligible Input can refuse fresh acceptance with `conflict/not_started`. The request can then be retried with the same key. An accepted receipt stays in original queue custody across disconnects. The owner retries temporary Store or execution-root contention for that Input. If another Input takes priority between acceptance and claim, the accepted Input stays pending. A lost grant, shutdown or uncertain claim can also leave work pending or requiring inspection. Reconnecting or replaying the key reads the receipt without driving another Turn.

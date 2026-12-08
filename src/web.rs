@@ -1049,6 +1049,7 @@ pub struct LocalControlOptions {
     child_turns: bool,
     child_agents: bool,
     child_send: bool,
+    child_cancel: bool,
     agent_send: bool,
     register_watch: bool,
     subscribe_watch: bool,
@@ -1118,6 +1119,12 @@ impl LocalControlOptions {
     /// Allow agents.send to target a child selected by its original creation key.
     pub fn with_child_send(mut self, enabled: bool) -> Self {
         self.child_send = enabled;
+        self
+    }
+
+    /// Allow jobs.cancel on one admitted private child Turn selected by its original Input.
+    pub fn with_child_cancel(mut self, enabled: bool) -> Self {
+        self.child_cancel = enabled;
         self
     }
 
@@ -1322,8 +1329,10 @@ where
                 cancel && selection.observe_alarms,
             )
             .with_turn_history(selection.turn_history);
-        // A supplied creator may already own live children on an activation-only socket.
-        if !(selection.agent_create || selection.harness_activate)
+        // A supplied creator can own live children even when this socket cannot create.
+        if !(selection.agent_create
+            || selection.harness_activate
+            || (selection.child_cancel && cancel))
             || !control.has_persistent_store()
             || control.child_worker_owner().is_none()
         {

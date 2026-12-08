@@ -742,6 +742,71 @@ where
         self.finish(request, result, context)
     }
 
+    /// Resolve cancellation selection without disclosing the child's Turn contents.
+    pub fn cancellable_child_turn(
+        &self,
+        creation_key: &aw_control::OperationKey,
+        send_key: Option<&aw_control::OperationKey>,
+    ) -> std::result::Result<aw_control::TurnRef, ControlError> {
+        self.scoped_context()
+            .read(|context| {
+                self.service.store.cancellable_child_turn(
+                    context.caller,
+                    context.current_agent_ref,
+                    ChildTurnKeys {
+                        creation: creation_key,
+                        send: send_key,
+                    },
+                )
+            })
+            .map_err(|err| host_error(err, EffectState::NotStarted))
+    }
+
+    /// Cancel only this parent's selected private child Input. Factual replay
+    /// precedes live lookup; a fresh request goes to the original child Actor.
+    pub fn dispatch_child_cancel(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+        send_key: Option<&aw_control::OperationKey>,
+    ) -> Response {
+        let context = match self.enter(&request, None) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let result = (|| {
+            let (Call::JobsCancel(params), Some(key)) =
+                (&request.call, request.operation_key.as_ref())
+            else {
+                return Err(invalid_request());
+            };
+            let aw_control::CancellableJobRef::Turn(turn) = &params.target else {
+                return Err(invalid_request());
+            };
+            let start = self
+                .service
+                .store
+                .child_cancel_prepare(
+                    context.origin.caller,
+                    context.origin.current_agent_ref,
+                    ChildTurnKeys {
+                        creation: creation_key,
+                        send: send_key,
+                    },
+                    key,
+                    turn,
+                    params.expected_revision.map(DecimalU64::get),
+                )
+                .map_err(foreground_prepare_error)?;
+            let receipt = super::Jobs::finish_cancel(context, self.runtime.as_ref(), start)
+                .map_err(foreground_admission_error)?;
+            cancel_receipt(turn.agent_ref(), receipt)
+                .map(ResultValue::JobsCancel)
+                .map_err(|err| host_error(err, EffectState::Unknown))
+        })();
+        self.finish(request, result, context)
+    }
+
     /// Select an adopted private child on an attachment to this parent.
     pub fn created_harness_child(
         &self,

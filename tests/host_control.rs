@@ -794,6 +794,9 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     assert_eq!(parked.submission.request_id, contender.request_id);
     assert_eq!(parked.submission.state, aw_control::QueueState::Pending);
     assert!(parked.submission.turn_id.is_none());
+    let original_contender =
+        || control.cancellable_child_turn(&key("new-default"), Some(&key("contending-default")));
+    assert!(original_contender().is_err());
     // A same-text revision keeps the request ID and digest, but replaces the
     // original encrypted payload. Only general Jobs authority may see its Turn.
     let original = router
@@ -948,6 +951,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             assert!(control
                 .sent_child_turn(&key("new-default"), &key("contending-default"))
                 .is_err());
+            assert!(original_contender().is_err());
             release.notify_one();
             let resumed = attached
                 .agent(&first.agent_ref)
@@ -959,6 +963,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
             assert_eq!(resumed.submission.state, aw_control::QueueState::Settled);
             let settled = resumed.turn.unwrap();
             assert_eq!(settled.execution_ref, contender_turn);
+            assert!(original_contender().is_err());
             assert_eq!(settled.observation.unwrap().status, TurnStatus::Completed);
             let denied = control.dispatch_child_turn_now(
                 request(
@@ -1333,6 +1338,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     .await
     .unwrap();
     worker.close().unwrap();
+    assert!(control.cancellable_child_turn(&creation_key, None).is_err());
     let get = |target: TurnRef, after, wait_ms| {
         request(
             "child-turn",

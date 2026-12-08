@@ -296,24 +296,29 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
     assert_eq!(roots, 2);
 }
 
-#[tokio::test]
-async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> {
-    use crate::InputAdmissionState::{Accepted, Dispatching, Prepared};
+struct PrivateChildInput {
+    origin: String,
+    key: aw_control::OperationKey,
+    child: crate::AgentSnapshot,
+    target: (SessionInfo, BranchInfo),
+    queue_id: String,
+    input: crate::ActorInputAdmission,
+}
 
-    let state = StateDir::new();
-    let store = SessionStore::open(&state.0)?;
-    let actor = PrincipalId::new("local")?;
-    let source_owner = PrincipalId::new("internal:fixture:source-owner")?;
-    let (source, _) = store.create(&source_owner, "Source", binding(&state.0))?;
-    store.grant(&source_owner, &source.id, &actor, Some(false))?;
-    let (parent, _, origin) = crate::harness_binding::tests::create(&store, &actor, &state.0);
+fn accept_private_child_input(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    root: &Path,
+) -> aw_agent_core::Result<PrivateChildInput> {
+    use crate::InputAdmissionState::{Accepted, Dispatching, Prepared};
+    let (parent, _, origin) = crate::harness_binding::tests::create(store, actor, root);
     let key: aw_control::OperationKey = "initial".parse().unwrap();
     let child = store.host_agent_create(
-        &actor,
+        actor,
         &origin,
         key.as_str(),
         &crate::AgentCreateContext {
-            current_project_ref: store.agent_get(&actor, &origin)?.project_ref,
+            current_project_ref: store.agent_get(actor, &origin)?.project_ref,
             current_agent_ref: Some(origin.clone()),
             binding: parent.binding,
             auto_sandbox_ref: None,
@@ -325,9 +330,18 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
             ..Default::default()
         },
     )?;
-    let selected = || store.created_turn(&actor, &origin, &key);
+    let selected = || store.created_turn(actor, &origin, &key);
+    let keys = crate::ChildTurnKeys {
+        creation: &key,
+        send: None,
+    };
+    let cancellable = || store.cancellable_child_turn(actor, &origin, keys);
     assert!(selected().is_err());
-    let bound = store.agent_execution_binding(&actor, &child.canonical_ref)?;
+    assert!(
+        cancellable().is_err(),
+        "a pending Input has no control target"
+    );
+    let bound = store.agent_execution_binding(actor, &child.canonical_ref)?;
     let target = {
         let c = store.connection()?;
         (
@@ -337,11 +351,11 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
     };
     let (session, branch) = &target;
     let epoch = store
-        .workspace_writer(&actor, None, &session.workspace_id)?
+        .workspace_writer(actor, None, &session.workspace_id)?
         .writer_epoch;
     let recipient = "r9g1a2g1";
     let queued = store
-        .actor_queue_claim_next(&actor, &session.id, &branch.id, "local", recipient, epoch)?
+        .actor_queue_claim_next(actor, &session.id, &branch.id, "local", recipient, epoch)?
         .unwrap()
         .fact;
     let claim = queued.claim.as_ref().unwrap();
@@ -360,34 +374,117 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
         priority: queued.request.priority,
         participant: None,
     };
-    store.actor_input_prepare(&actor, input.clone())?;
-    store.actor_input_transition(&actor, &input, Prepared, Accepted)?;
-    store.actor_queue_ack(&actor, &queued)?;
-    store.actor_input_transition(&actor, &input, Accepted, Dispatching)?;
+    store.actor_input_prepare(actor, input.clone())?;
+    store.actor_input_transition(actor, &input, Prepared, Accepted)?;
+    store.actor_queue_ack(actor, &queued)?;
+    store.actor_input_transition(actor, &input, Accepted, Dispatching)?;
+    Ok(PrivateChildInput {
+        origin,
+        key,
+        child,
+        target,
+        queue_id: queued.request.request_id,
+        input,
+    })
+}
+
+#[tokio::test]
+async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> {
+    use crate::InputAdmissionState::{Dispatching, Settled};
+
+    let state = StateDir::new();
+    let store = SessionStore::open(&state.0)?;
+    let actor = PrincipalId::new("local")?;
+    let source_owner = PrincipalId::new("internal:fixture:source-owner")?;
+    let (source, _) = store.create(&source_owner, "Source", binding(&state.0))?;
+    store.grant(&source_owner, &source.id, &actor, Some(false))?;
+    let PrivateChildInput {
+        origin,
+        key,
+        child,
+        target,
+        queue_id,
+        input,
+    } = accept_private_child_input(&store, &actor, &state.0)?;
+    let (session, branch) = &target;
+    let keys = crate::ChildTurnKeys {
+        creation: &key,
+        send: None,
+    };
+    let selected = || store.created_turn(&actor, &origin, &key);
+    let cancellable = || store.cancellable_child_turn(&actor, &origin, keys);
+    let group =
+        store.create_principal_group(&actor, None, "Readers", std::slice::from_ref(&actor))?;
+    store.agent_access_set_ref(
+        &actor,
+        &child.canonical_ref,
+        &group.reference,
+        Some(crate::AgentPermissions::VIEW_ONLY),
+        store.agent_get(&actor, &child.canonical_ref)?.rev,
+    )?;
     let who = identity(&actor);
-    let permit = reserve_with_identity(&store, &target, &queued.request.request_id, &who)?.unwrap();
+    let permit = reserve_with_identity(&store, &target, &queue_id, &who)?.unwrap();
     assert!(
         selected().is_err(),
         "Queue acceptance precedes journal admission"
     );
     let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
-    permit
-        .run(journal.begin(TurnStart {
-            turn_id: claim.turn_id,
-            prompt: "original".into(),
-            identity: who,
-        }))
-        .await?;
+    assert!(
+        cancellable().is_err(),
+        "queue acceptance alone cannot select cancellation"
+    );
+    let start = TurnStart {
+        turn_id: input.turn_id,
+        prompt: "original".into(),
+        identity: who,
+    };
+    permit.run(journal.begin(start.clone())).await?;
+
+    let turn = cancellable()?;
+    let cancel_key: aw_control::OperationKey = "stop-original".parse().unwrap();
+    let prepare = |key| store.child_cancel_prepare(&actor, &origin, keys, key, &turn, None);
+    let crate::AgentCancelStart::Prepared(stale) = prepare(&cancel_key)? else {
+        panic!("unexpected replay")
+    };
+    let control = crate::ActorControlAdmission {
+        request_id: stale.request_id().to_owned(),
+        input_request_id: input.request_id.clone(),
+        session_id: session.id.clone(),
+        branch_id: branch.id.clone(),
+        writer_epoch: input.writer_epoch,
+        turn_id: input.turn_id,
+        sender: input.sender.clone(),
+        target: input.target.clone(),
+        message_id: input.message_id + 1,
+        action: crate::ActorControlAction::CancelTurn,
+    };
+    // Revoke an ACL entry after read-only preflight. The original Actor must
+    // reject the stale Control generation even though the owner still has Control.
+    store.agent_access_set_ref(
+        &actor,
+        turn.agent_ref(),
+        &group.reference,
+        None,
+        store.agent_get(&actor, turn.agent_ref())?.rev,
+    )?;
+    assert!(matches!(
+        store.actor_control_prepare_host(&actor, &stale, control.clone()),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, cancel_key.as_str())?
+        .is_none());
+
     // A retained source dependency is checked separately from ownership of this child and Input.
     store
         .connection()?
         .execute(
             "INSERT INTO node_dependencies(node_id,source_session,source_node)
          SELECT prompt_node,?2,?3 FROM runs WHERE session_id=?1 AND turn_id=?4",
-            rusqlite::params![session.id, source.id, source.root_node, claim.turn_id],
+            rusqlite::params![session.id, source.id, source.root_node, input.turn_id],
         )
         .unwrap();
-    let turn = selected()?;
+    assert_eq!(selected()?, turn);
     assert_eq!(turn.agent_ref(), child.canonical_ref);
     let observer = crate::ObservationCaller::new(&actor, Some(&key));
     let read = || {
@@ -432,6 +529,111 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
         receipt.agent_ref.as_deref(),
         Some(child.canonical_ref.as_str())
     );
+
+    // Control has independent authority from reading Turn contents. Even while
+    // source access is withdrawn, only the original Dispatching Input can enter.
+    let crate::AgentCancelStart::Prepared(prepared) = prepare(&cancel_key)? else {
+        panic!("unexpected replay")
+    };
+    let mismatch = crate::ActorControlAdmission {
+        input_request_id: "other-input".into(),
+        ..control.clone()
+    };
+    assert!(store
+        .actor_control_prepare_host(&actor, &prepared, mismatch)
+        .is_err());
+    assert!(matches!(
+        store.actor_control_prepare_host(&actor, &prepared, control.clone())?,
+        crate::HostControlStart::Prepared(_)
+    ));
+    assert!(
+        prepare(&cancel_key).is_err(),
+        "unresolved custody cannot admit another signal"
+    );
+    store.actor_control_transition(
+        &actor,
+        &control,
+        crate::ActorControlState::Prepared,
+        crate::ActorControlState::Applied,
+    )?;
+
+    let fresh = "fresh-after-settlement".parse().unwrap();
+    let crate::AgentCancelStart::Prepared(late) = prepare(&fresh)? else {
+        panic!("unexpected replay of a fresh key")
+    };
+    journal
+        .finish(crate::harness_binding::tests::completed(&start))
+        .await?;
+    store.actor_input_transition(&actor, &input, Dispatching, Settled)?;
+    store.actor_queue_finalize(&actor, &input)?;
+    assert_eq!(cancellable()?, turn);
+    let crate::AgentCancelStart::Replay(replay) = prepare(&cancel_key)? else {
+        panic!("a settled Turn cannot accept another signal")
+    };
+    assert!(
+        matches!(store.host_operation_get(&actor, &origin, cancel_key.as_str())?, Some(crate::HostOperationReceipt::Cancel { receipt, .. }) if receipt == replay)
+    );
+    let late_control = crate::ActorControlAdmission {
+        request_id: late.request_id().to_owned(),
+        message_id: control.message_id + 1,
+        ..control
+    };
+    assert!(matches!(
+        store.actor_control_prepare_host(&actor, &late, late_control),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    assert!(matches!(
+        prepare(&fresh),
+        Err(aw_agent_core::Error::Denied(_))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, fresh.as_str())?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreserved_child_turn_preserves_only_settled_observation() -> aw_agent_core::Result<()> {
+    let state = StateDir::new();
+    let store = SessionStore::open(&state.0)?;
+    let actor = PrincipalId::new("local")?;
+    let PrivateChildInput {
+        origin, key, input, ..
+    } = accept_private_child_input(&store, &actor, &state.0)?;
+    let (_, journal) = store.activate(&actor, &input.session_id, &input.branch_id)?;
+    let start = TurnStart {
+        turn_id: input.turn_id,
+        prompt: "original".into(),
+        identity: identity(&actor),
+    };
+    let keys = crate::ChildTurnKeys {
+        creation: &key,
+        send: None,
+    };
+    let cancellable = || store.cancellable_child_turn(&actor, &origin, keys);
+    // Older Runs lack a committed link to the original queue reservation.
+    journal.begin(start.clone()).await?;
+    assert!(store.created_turn(&actor, &origin, &key).is_err());
+    assert!(cancellable().is_err());
+    journal
+        .finish(crate::harness_binding::tests::completed(&start))
+        .await?;
+    store.actor_input_transition(
+        &actor,
+        &input,
+        crate::InputAdmissionState::Dispatching,
+        crate::InputAdmissionState::Settled,
+    )?;
+    store.actor_queue_finalize(&actor, &input)?;
+    let settled = store.created_turn(&actor, &origin, &key)?;
+    assert!(cancellable().is_err());
+    let cancel_key = "legacy-cancel".parse().unwrap();
+    assert!(store
+        .child_cancel_prepare(&actor, &origin, keys, &cancel_key, &settled, None)
+        .is_err());
+    assert!(store
+        .host_operation_get(&actor, &origin, cancel_key.as_str())?
+        .is_none());
     Ok(())
 }
 

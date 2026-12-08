@@ -283,6 +283,8 @@ pub struct PreparedAgentCancel {
 struct CancelInputGuard {
     scope: StoreScope,
     expected_input_request_id: String,
+    // The selected child Queue must still be Accepted at the original Actor's write fence.
+    child_queue_id: Option<String>,
 }
 
 // Both guards bind the same Actor Input. A Task also proves the original Queue custody.
@@ -326,6 +328,23 @@ impl PreparedAgentCancel {
             return Err(Error::Denied(
                 "original Agent cancellation authority changed",
             ));
+        }
+        if let Some(queue_id) = self
+            .input_guard
+            .as_ref()
+            .and_then(|guard| guard.child_queue_id.as_deref())
+        {
+            let (_, latest, _, _) = send_receipt::queue_span_by_id_in(
+                connection,
+                self.session_id(),
+                self.branch_id(),
+                queue_id,
+            )?;
+            if latest.state != crate::QueueState::Accepted
+                || latest.claim.as_ref().map(|claim| claim.turn_id) != Some(self.turn_id)
+            {
+                return Err(Error::Denied("original child Input is no longer active"));
+            }
         }
         self.operation.require_revision_in(connection)
     }
@@ -765,6 +784,33 @@ impl HostOperation {
         Ok(Some(receipt))
     }
 
+    fn cancel_start_in(
+        self,
+        connection: &Connection,
+        turn_id: u64,
+        input_guard: Option<CancelInputGuard>,
+        active: Result<()>,
+    ) -> Result<AgentCancelStart> {
+        if let Some(receipt) = self.control_replay_in(
+            connection,
+            turn_id,
+            Error::Conflict("host cancellation outcome is unresolved or inspected; do not replay"),
+        )? {
+            return Ok(AgentCancelStart::Replay(receipt));
+        }
+        active?;
+        let control_generation =
+            self.authorize_generation_in(connection, AgentPermission::Control)?;
+        self.require_revision_in(connection)?;
+        self.require_capacity_in(connection)?;
+        Ok(AgentCancelStart::Prepared(PreparedAgentCancel {
+            operation: self,
+            turn_id,
+            control_generation,
+            input_guard,
+        }))
+    }
+
     fn require_capacity_in(&self, connection: &Connection) -> Result<()> {
         require_capacity_in(connection, &self.origin_session)
     }
@@ -910,42 +956,59 @@ pub(crate) fn child_turn_in(
     origin_ref: &str,
     keys: crate::ChildTurnKeys<'_>,
 ) -> Result<aw_control::TurnRef> {
-    let Some(send) = keys.send else {
-        return created_turn_in(connection, caller, origin_ref, keys.creation);
-    };
-    let child = created_child_in(connection, caller, origin_ref, keys.creation)?;
-    let unavailable = || Error::Denied("original child send Turn unavailable");
-    let (_, locator) = origin_locator_in(connection, caller, origin_ref, send.as_str())?
-        .filter(|(_, l)| l.kind == HostOperationKind::Send)
-        .ok_or_else(unavailable)?;
-    let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
-    if agent_owner::canonical_ref(connection, target)? != child.as_str() {
-        return Err(unavailable());
-    }
-    agent_owner::authorize_permission(connection, caller, target, AgentPermission::Manage)?;
-    let (first, latest, _, _) = send_receipt::queue_endpoints_in(connection, &locator)?;
-    if first.payload_ref != latest.payload_ref || first.payload_sha256 != latest.payload_sha256 {
-        return Err(unavailable());
-    }
-    original_input_turn_in(
-        connection,
-        &locator,
-        &child,
-        ActorQueueView::from(&latest).into(),
-    )
+    Ok(child_input_turn_in(connection, caller, origin_ref, keys, ChildInputUse::Observe)?.0)
 }
 
-fn original_input_turn_in(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildInputUse {
+    Observe,
+    Cancel,
+}
+
+// Cancellation and observation share original Input custody. Only observation
+// supports legacy settled Runs and the settled projection of broader constructors.
+fn child_input_turn_in(
     connection: &Connection,
-    locator: &Locator,
-    agent: &aw_control::AgentRef,
-    input: aw_control::InputSubmission,
-) -> Result<aw_control::TurnRef> {
+    caller: &PrincipalId,
+    origin_ref: &str,
+    keys: crate::ChildTurnKeys<'_>,
+    usage: ChildInputUse,
+) -> Result<(aw_control::TurnRef, aw_control::InputSubmission)> {
     use aw_control::QueueState::{Accepted, Settled};
-    const UNAVAILABLE: Error = Error::Denied("original child Input Turn unavailable");
-    let turn = input.turn_id.ok_or(UNAVAILABLE)?;
+    let missing = || Error::Denied("original child Input Turn unavailable");
+    let (locator, agent, input) = if let Some(send) = keys.send {
+        let child = created_child_in(connection, caller, origin_ref, keys.creation)?;
+        let (_, locator) = origin_locator_in(connection, caller, origin_ref, send.as_str())?
+            .filter(|(_, l)| l.kind == HostOperationKind::Send)
+            .ok_or_else(missing)?;
+        let target = agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+        if agent_owner::canonical_ref(connection, target)? != child.as_str() {
+            return Err(missing());
+        }
+        agent_owner::authorize_permission(connection, caller, target, AgentPermission::Manage)?;
+        let (first, latest, _, _) = send_receipt::queue_endpoints_in(connection, &locator)?;
+        if first.payload_ref != latest.payload_ref || first.payload_sha256 != latest.payload_sha256
+        {
+            return Err(missing());
+        }
+        (locator, child, ActorQueueView::from(&latest).into())
+    } else {
+        let (session, locator) =
+            origin_locator_in(connection, caller, origin_ref, keys.creation.as_str())?
+                .filter(|(_, l)| l.kind == HostOperationKind::Create)
+                .ok_or_else(missing)?;
+        let receipt = create::receipt_in(connection, caller, &session, &locator)?;
+        let agent = aw_control::AgentRef::new(receipt.agent_ref.ok_or_else(missing)?)
+            .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
+        let input = receipt.initial_input.ok_or_else(missing)?;
+        if usage == ChildInputUse::Cancel || input.state == Accepted {
+            private_child_in(connection, caller, origin_ref, &locator)?;
+        }
+        (locator, agent, input)
+    };
+    let turn = input.turn_id.ok_or_else(missing)?;
     if !matches!(input.state, Accepted | Settled) {
-        return Err(UNAVAILABLE);
+        return Err(missing());
     }
     let proof = crate::queue_execution::run_matches_input_in(
         connection,
@@ -954,35 +1017,13 @@ fn original_input_turn_in(
         turn.get(),
         &input.request_id,
     )?;
-    // Older and unreserved Runs retain their original settlement-only projection.
-    if !proof.unwrap_or(input.state == Settled) {
-        return Err(UNAVAILABLE);
+    if !proof.unwrap_or(usage == ChildInputUse::Observe && input.state == Settled) {
+        return Err(missing());
     }
-    agent
+    let turn = agent
         .turn_ref(turn)
-        .map_err(|_| Error::Storage("invalid original child Turn"))
-}
-
-fn created_turn_in(
-    connection: &Connection,
-    caller: &PrincipalId,
-    origin_ref: &str,
-    creation_key: &aw_control::OperationKey,
-) -> Result<aw_control::TurnRef> {
-    let unavailable = || Error::Denied("original child initial Turn unavailable");
-    let (session, locator) =
-        origin_locator_in(connection, caller, origin_ref, creation_key.as_str())?
-            .filter(|(_, locator)| locator.kind == HostOperationKind::Create)
-            .ok_or_else(unavailable)?;
-    let receipt = create::receipt_in(connection, caller, &session, &locator)?;
-    let agent = aw_control::AgentRef::new(receipt.agent_ref.ok_or_else(unavailable)?)
-        .map_err(|_| Error::Storage("invalid published child Agent reference"))?;
-    let input = receipt.initial_input.ok_or_else(unavailable)?;
-    if input.state == aw_control::QueueState::Accepted {
-        // Broader constructors retain their existing settled-only receipt projection.
-        private_child_in(connection, caller, origin_ref, &locator)?;
-    }
-    original_input_turn_in(connection, &locator, &agent, input)
+        .map_err(|_| Error::Storage("invalid original child Turn"))?;
+    Ok((turn, input))
 }
 
 impl SessionStore {
@@ -1035,6 +1076,21 @@ impl SessionStore {
         )?;
         crate::turn_observation::metadata_in(&transaction, caller, &authority, turn.turn_id())?;
         db(transaction.commit())?;
+        Ok(turn)
+    }
+
+    /// Resolve only a private child's journal-proven original Turn. A settled
+    /// selection permits factual recovery; fresh control checks active custody.
+    pub fn cancellable_child_turn(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        keys: crate::ChildTurnKeys<'_>,
+    ) -> Result<aw_control::TurnRef> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let (turn, _) = child_input_turn_in(&tx, caller, origin_ref, keys, ChildInputUse::Cancel)?;
+        db(tx.commit())?;
         Ok(turn)
     }
 
@@ -1293,6 +1349,52 @@ impl SessionStore {
         )
     }
 
+    /// Prepare cancellation against a private child's original constructor or send Input.
+    /// The independent cancellation key belongs to the original caller and parent.
+    pub fn child_cancel_prepare(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        keys: crate::ChildTurnKeys<'_>,
+        cancel_key: &aw_control::OperationKey,
+        turn: &aw_control::TurnRef,
+        expected_rev: Option<u64>,
+    ) -> Result<AgentCancelStart> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let (original, input) =
+            child_input_turn_in(&tx, caller, origin_ref, keys, ChildInputUse::Cancel)?;
+        if original != *turn {
+            return Err(Error::Denied("cancellation targets a different child Turn"));
+        }
+        let operation = HostOperation::prepare(
+            self,
+            &tx,
+            caller,
+            origin_ref,
+            turn.agent_ref().to_owned(),
+            turn.as_str(),
+            cancel_key.as_str(),
+            &format!("child:{}", input.request_id),
+            expected_rev,
+            HostOperationKind::Cancel,
+        )?;
+        let guard = CancelInputGuard {
+            scope: StoreScope::load(&tx)?,
+            expected_input_request_id: actor_queue::queued_input_request_id(
+                &operation.locator.target_session,
+                &input.request_id,
+            ),
+            child_queue_id: Some(input.request_id),
+        };
+        let active = (input.state == aw_control::QueueState::Accepted)
+            .then_some(())
+            .ok_or(Error::Denied("original child Input is no longer active"));
+        let start = operation.cancel_start_in(&tx, turn.turn_id(), Some(guard), active)?;
+        db(tx.commit())?;
+        Ok(start)
+    }
+
     fn agent_cancel_prepare_inner(
         &self,
         caller: &PrincipalId,
@@ -1357,35 +1459,20 @@ impl SessionStore {
                 (Some((id, StoreScope::load(&tx)?)), live)
             }
         };
-        if let Some(receipt) = operation.control_replay_in(
-            &tx,
-            turn_id,
-            Error::Conflict("host cancellation outcome is unresolved or inspected; do not replay"),
-        )? {
-            db(tx.commit())?;
-            return Ok(AgentCancelStart::Replay(receipt));
-        }
-        if !can_signal {
-            return Err(Error::Conflict("original direct send is no longer active"));
-        }
-        let control_generation =
-            operation.authorize_generation_in(&tx, AgentPermission::Control)?;
-        operation.require_revision_in(&tx)?;
-        operation.require_capacity_in(&tx)?;
-        db(tx.commit())?;
-        let input_guard = guard.map(|(id, scope)| CancelInputGuard {
+        let guard = guard.map(|(id, scope)| CancelInputGuard {
             scope,
             expected_input_request_id: actor_queue::queued_input_request_id(
                 &operation.locator.target_session,
                 id,
             ),
+            child_queue_id: None,
         });
-        Ok(AgentCancelStart::Prepared(PreparedAgentCancel {
-            operation,
-            turn_id,
-            control_generation,
-            input_guard,
-        }))
+        let active = can_signal
+            .then_some(())
+            .ok_or(Error::Conflict("original direct send is no longer active"));
+        let start = operation.cancel_start_in(&tx, turn_id, guard, active)?;
+        db(tx.commit())?;
+        Ok(start)
     }
 
     /// Recover original accepted text custody without requiring a surviving
