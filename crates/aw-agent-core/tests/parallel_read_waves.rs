@@ -1224,9 +1224,22 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         callbacks[0], 4,
         "each original registration cached one spec"
     );
-    let selection_a = Arc::new(authority.select_tools(&["a"]).unwrap());
+    let registered = |source: &ToolSource, effect: &ToolEffect| {
+        authority
+            .select_registered_tools(&["a", "missing"], source, effect)
+            .unwrap()
+    };
+    let selection_a = Arc::new(registered(&ToolSource::trusted_host(), &ToolEffect::Read));
     let selection_b = Arc::new(authority.select_tools(&["b"]).unwrap());
+    assert_eq!(selection_a.specs().len(), 1);
     assert_eq!(selection_a.specs()[0].name, "a");
+    assert!(registered(&ToolSource::trusted_host(), &ToolEffect::Write)
+        .specs()
+        .is_empty());
+    let foreign_source = ToolSource::new(SourceKind::Mcp, "fixture", 1).unwrap();
+    assert!(registered(&foreign_source, &ToolEffect::Read)
+        .specs()
+        .is_empty());
     assert_eq!(selection_b.specs()[0].name, "b");
     selection_a.revalidate().unwrap();
     selection_b.revalidate().unwrap();
@@ -1388,6 +1401,38 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     authority
         .permitted_binding(&actor, "hidden")
         .expect("omitted registration is still callable outside this Hook scope");
+
+    let restored = HarnessExecutionPin {
+        revision: "native-host-toolset".into(),
+        digest: "5".repeat(64),
+        binding_revision: 3,
+    };
+    let foreign = tool::ToolBindingAuthority::default();
+    assert!(agent
+        .prepare_frozen_harness_replacement(&next, restored.clone(), String::new(), limits)
+        .unwrap()
+        .with_native_toolset(
+            &harness::NativeToolset::Host(foreign.downgrade()),
+            Arc::new(())
+        )
+        .is_err());
+    assert_eq!(agent.harness_execution_pin(), Some(&next));
+    assert!(agent.tool_specs().is_empty());
+    agent
+        .prepare_frozen_harness_replacement(&next, restored, String::new(), limits)
+        .unwrap()
+        .with_native_toolset(
+            &harness::NativeToolset::Host(authority.downgrade()),
+            Arc::new(()),
+        )
+        .unwrap()
+        .install();
+    let declared: Vec<_> = agent
+        .tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(declared, ["a", "hidden"]);
 }
 
 #[tokio::test]

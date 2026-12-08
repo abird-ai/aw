@@ -207,6 +207,43 @@ struct SnapshotComponents {
 }
 
 #[test]
+fn fixed_host_toolset_can_only_resolve_an_unclaimed_dependency_free_slot() {
+    let owner = ToolBindingAuthority::default();
+    let prepare = |graph: HarnessDefinition| {
+        FrozenComponents::new(graph.components.clone(), ())
+            .unwrap()
+            .prepare(graph)
+            .unwrap()
+            .prepared
+            .unwrap()
+    };
+    let prepared = prepare(definition());
+    let selected = Arc::new(owner.select_tools(&[]).unwrap());
+    assert!(prepared
+        .clone()
+        .with_toolset(selected.clone())
+        .unwrap()
+        .with_host_toolset(&owner)
+        .is_err());
+    assert!(prepared
+        .with_host_toolset(&owner)
+        .unwrap()
+        .with_toolset(selected.clone())
+        .is_err());
+    let mut graph = definition();
+    graph
+        .components
+        .iter_mut()
+        .find(|binding| binding.component == graph.toolset)
+        .unwrap()
+        .dependencies
+        .push(graph.context.clone());
+    let prepared = prepare(graph);
+    assert!(prepared.clone().with_toolset(selected).is_err());
+    assert!(prepared.with_host_toolset(&owner).is_err());
+}
+
+#[test]
 fn checked_vault_custody_survives_the_snapshot_but_not_the_installation() {
     use aw_agent_core::{DriverKey, DriverVersion, VaultProjection};
     let root = ExtensionRegistry::new();

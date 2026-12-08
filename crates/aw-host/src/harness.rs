@@ -12,6 +12,7 @@ pub mod inference;
 pub mod strategy;
 
 use crate::ResolvedDefinition;
+use aw_agent_core::{harness::NativeToolset, tool::ToolBindingAuthority};
 use aw_agent_core::{
     ComponentVersion, ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, Error,
     EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
@@ -292,7 +293,13 @@ impl<T> FrozenComponents<T> {
             missing.push(strategy_ref.clone());
         }
         let toolset_ref = &metadata.definition.as_definition().toolset;
-        let toolset = self.inner.selections.toolsets.get(toolset_ref).cloned();
+        let toolset = self
+            .inner
+            .selections
+            .toolsets
+            .get(toolset_ref)
+            .cloned()
+            .map(NativeToolset::Selected);
         if checked && toolset.is_none() {
             missing.push(toolset_ref.clone());
         }
@@ -871,7 +878,7 @@ pub struct PreparedHarness<T> {
     pub(crate) ordered_hooks: Option<Arc<[Arc<dyn Extension>]>>,
     pub(crate) context_program: Option<Arc<dyn ContextProgram>>,
     pub(crate) loop_strategy: Option<Arc<LoopStrategy>>,
-    pub(crate) toolset: Option<Arc<ToolSelection>>,
+    pub(crate) toolset: Option<NativeToolset>,
     pub(crate) route: Option<ProviderSelection>,
 }
 
@@ -897,6 +904,35 @@ impl<T> PreparedHarness<T> {
 
     pub fn digest(&self) -> &str {
         &self.definition.digest
+    }
+
+    /// Resolve the dependency-free Toolset of a fixed host preparation to an
+    /// exact subset of its receiver's registrations. Selection grants no tools.
+    pub fn with_toolset(self, selection: Arc<ToolSelection>) -> Result<Self> {
+        selection.revalidate()?;
+        self.with_attested_toolset(NativeToolset::Selected(selection))
+    }
+
+    /// Resolve the dependency-free Toolset of a fixed host preparation to the
+    /// receiver's original dynamic registry under its current policy.
+    pub fn with_host_toolset(self, owner: &ToolBindingAuthority) -> Result<Self> {
+        self.with_attested_toolset(NativeToolset::Host(owner.downgrade()))
+    }
+
+    fn with_attested_toolset(mut self, toolset: NativeToolset) -> Result<Self> {
+        let graph = self.definition();
+        if !matches!(self.installed.bundle, Bundle::Attested(_))
+            || self.toolset.is_some()
+            || !graph.components.iter().any(|binding| {
+                binding.component == graph.toolset && binding.dependencies.is_empty()
+            })
+        {
+            return Err(Error::Conflict(
+                "Toolset requires an unresolved dependency-free fixed host slot",
+            ));
+        }
+        self.toolset = Some(toolset);
+        Ok(self)
     }
 
     /// Enroll one selected Write Tool against a direct, checked State dependency.

@@ -124,13 +124,48 @@ If the client loses the revision references, enable `--server-control-harness-li
 "$observe" "$SOCKET" "$origin" --list-candidates 1 "$NEXT_AFTER"
 ```
 
-The stock child's Context, Strategy, Route and Toolset slots use `aw.cli / created-agent / fixed-v1`. The runnable example checks that the derived revision adds one instruction and keeps the same slots. It supplies that reviewed revision as `harness_revision` on MCP Work. After a lost create response, it recovers the child with `aw_operations_get` under the original creation key. The initial Turn receives the derived instructions. Between Turns the client restores the base revision on that same child. The follow-up receives the base instructions and the first answer in its conversation history. Each Turn retains its own revision and digest.
+The runnable example supplies a derived revision as `harness_revision` on MCP Work. It includes the application’s review instructions and a read-only Toolset. After losing the create reply, the application recovers the same child with `aw_operations_get` at the parent. The Rust observer checks the creation receipt and the admitted revision. Between Turns the application switches that child back to a base revision with no tools. The follow-up retains the first answer in its conversation history.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$DERIVED_REVISION" 'Review the change.'
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work --mcp-writes agents.create \
   --mcp-create-harness --mcp-create-task "$origin"
 ```
+
+### Choose the child's tools
+
+The stock child uses component owner `aw.cli`, id `created-agent` and contract version `1`. Its Context, Strategy and Route use `fixed-v1`. Choose one of these revisions for its Toolset.
+
+| Toolset revision | Tools the model can use |
+| --- | --- |
+| `fixed-v1` | The child's original host registry, subject to current grants and availability. This is the existing default. |
+| `read-only-v1` | The registered native filesystem readers the host permits for this child. The possible names are `ls`, `find`, `grep`, `read` and `bread`. With a host grant of `read,write`, the child sees only `read`. |
+| `none-v1` | An empty tool declaration. The child can still answer an Input with its configured provider. |
+
+To derive a candidate from the stock default, call `aw_harnesses_prepare` on the Harness connection. Supply the exact existing pin as `expected`.
+
+```json
+{
+  "operation_key": "prepare-child-reads",
+  "from": "<base-revision>",
+  "changes": {
+    "repin": {
+      "expected": {"role": "toolset", "owner": "aw.cli", "id": "created-agent", "revision": "fixed-v1", "contract_version": 1},
+      "revision": "read-only-v1"
+    }
+  }
+}
+```
+
+In Rust, start with a local copy of the base definition.
+
+```rust
+let previous = draft.toolset.clone();
+draft.repin_component(&previous, "read-only-v1")?;
+let candidate = client.harnesses().prepare(&prepare_key, draft).await?;
+```
+
+Use the resulting revision at creation or activate it between Turns. The child's workspace root, permissions and Turn limits still apply. A model-only host can accept the read-only revision and offer zero tools. Switching to `fixed-v1` restores the host selection under its current grants. [Change the same child between Turns](#change-the-same-child-between-turns)
 
 ### Observe a private child Agent
 
@@ -155,7 +190,7 @@ Include `harnesses.activate` in the parent owner's `--server-control-writes`. Ob
 
 For MCP, attach with `--mcp-profile harness --mcp-writes harnesses.activate --mcp-child "$CREATE_KEY"`. Call `aw_harnesses_activate` with the selected `agent_ref`, candidate `revision`, decimal-string `expected_binding`, `boundary: "next_turn"`, and the new `operation_key`. After a lost reply, `aw_operations_get` at the parent returns the committed child binding. A fresh activation needs the live, idle child worker and a revision within its original execution limits. A same-key replay returns the historical receipt even after later switches. After owner restart, explicit replay of the original creation can restore the child at its current binding.
 
-Run the complete reviewer against the stock owner and Rust observer.
+Run the application’s reviewer against the stock owner and Rust observer. The fixture reads a workspace file, attempts an undeclared write, checks the original file contents and exercises both tool selection changes across a restart.
 
 ```sh
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
@@ -177,7 +212,7 @@ The stock workflow runs a writer, reviewer and editor. The writer edits an actua
 
 ## Select a harness for an owner-funded child
 
-On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example runs twice with a loopback provider. The caller supplies review instructions in one Store and planning instructions in another. Both children use the same constructor and a zero tool-call limit, and each receives one child model attempt.
+On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example runs twice with a loopback provider. The caller supplies review instructions in one Store and planning instructions in another. Both children use the same constructor, receive one child model attempt and have a positive tool-call limit. The owner sets `--subagent-tools off`. Even when the application requests `read-only-v1`, the funded child receives zero tool declarations.
 
 ```sh
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn

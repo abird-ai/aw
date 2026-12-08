@@ -29,9 +29,10 @@ PLAN = RoleExample("planner", "Give an ordered plan with a check for each step."
                    "Plan the boundary fix.", "1. Reproduce the empty input. 2. Fix and rerun the case.")
 
 
-def child_definition(example):
+def child_definition(example, *, toolset="fixed-v1"):
     slots = {role: {"role": role, "owner": "aw.cli", "id": "created-agent", "revision": "fixed-v1",
                     "contract_version": 1} for role in ("context", "strategy", "route", "toolset")}
+    slots["toolset"]["revision"] = toolset
     return {"definition_schema": 1, "name": example.name, "instructions": [example.instruction],
             **slots, "components": [{"component": slot} for slot in slots.values()],
             "limits": {"max_model_rounds": 1, "max_tool_calls": 0, "max_children": 64,
@@ -46,7 +47,9 @@ class DelegationProvider(Provider):
         last = messages[-1]
         if number == 1:
             assert last["role"] == "user" and example.parent_task() in last["content"], last
-            self.completion(tool=("harness", {"operation_key": f"prepare-{example.name}", "definition": child_definition(example)}))
+            definition = child_definition(example, toolset=self.server.toolset)
+            definition["limits"]["max_tool_calls"] = 1
+            self.completion(tool=("harness", {"operation_key": f"prepare-{example.name}", "definition": definition}))
         elif number == 2:
             assert last["role"] == "tool", last
             candidate = json.loads(last["content"])
@@ -55,6 +58,9 @@ class DelegationProvider(Provider):
         elif number == 3:
             assert last["role"] == "user" and example.task in last["content"], last
             assert any(example.instruction in m["content"] for m in messages if m["role"] == "system"), messages
+            if self.server.toolset == "read-only-v1":
+                # A nonzero call budget and a read Toolset still require a child filesystem grant.
+                assert not request.get("tools"), request.get("tools")
             self.completion(answer=example.answer, usage={"prompt_tokens": 6, "completion_tokens": 4})
         else:
             assert number == 4 and last["role"] == "tool" and example.answer in last["content"], last
@@ -144,9 +150,9 @@ if __name__ == "__main__":
     parser.add_argument("--aw", required=True, type=Path)
     parser.add_argument("--observer", required=True, type=Path)
     args = parser.parse_args()
-    for example in (REVIEW, PLAN):
+    for example, toolset in ((REVIEW, "fixed-v1"), (PLAN, "read-only-v1")):
         with tempfile.TemporaryDirectory(prefix="aw-delegate-") as tmp, HTTPServer(("127.0.0.1", 0), DelegationProvider) as server:
-            server.example, server.calls = example, 0
+            server.example, server.toolset, server.calls = example, toolset, 0
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 exercise(Path(tmp), args.aw.resolve(), args.observer.resolve(), server)

@@ -3492,11 +3492,10 @@ impl Tool for AgentConstructor {
                     owner.canonical_ref(),
                     revision.as_str(),
                 )?;
-                aw::agent_lifecycle::prepare_fixed_creation_harness(
+                aw::agent_lifecycle::validate_creation_harness(
                     candidate.definition,
                     &aw_agent_core::ToolPolicy::default(),
                     self.service.inner.settings.max_output_bytes,
-                    (),
                 )?;
             }
             // Reserve the live-worker slot before creating any child Session.
@@ -6527,7 +6526,8 @@ mod tests {
             parent_binding.branch_id.clone(),
         )
         .unwrap();
-        let components = aw::agent_lifecycle::fixed_creation_components();
+        let mut components = aw::agent_lifecycle::fixed_creation_components();
+        components[3].component.revision = "none-v1".into();
         let candidate = store
             .host_harness_prepare(
                 &actor,
@@ -6606,6 +6606,45 @@ mod tests {
             "harness_revision":candidate.revision,
             "from":"."
         });
+        let definition = store
+            .host_harness_get(&actor, &parent_canonical, candidate.revision.as_str())
+            .unwrap()
+            .definition;
+        assert!(aw::agent_lifecycle::prepare_fixed_creation_harness(
+            definition.clone(),
+            &aw_agent_core::ToolPolicy::default(),
+            4096,
+            (),
+        )
+        .is_err());
+        for (key, owner, revision) in [
+            ("unknown-toolset", "aw.cli", "unavailable-v1"),
+            ("foreign-toolset", "other", "read-only-v1"),
+        ] {
+            let mut invalid = definition.clone();
+            let binding = invalid
+                .components
+                .iter_mut()
+                .find(|binding| binding.component == invalid.toolset)
+                .unwrap();
+            binding.component.owner = owner.into();
+            binding.component.revision = revision.into();
+            invalid.toolset = binding.component.clone();
+            let bad = store
+                .host_harness_prepare(&actor, &parent_canonical, key, invalid)
+                .unwrap();
+            let mut rejected_args = args.clone();
+            rejected_args["harness_revision"] = json!(bad.revision);
+            assert!(matches!(
+                constructor.execute(ctx.clone(), &rejected_args).await,
+                Err(Error::Unavailable(_))
+            ));
+        }
+        assert!(store
+            .subagents_for_parent(&actor, &parent.id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let output = constructor.execute(ctx.clone(), &args).await.unwrap();
         assert!(!output.is_error, "{}", output.content);
         assert_eq!(calls.load(Ordering::SeqCst), 1);

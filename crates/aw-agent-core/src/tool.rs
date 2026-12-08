@@ -1910,21 +1910,42 @@ impl ToolBindingAuthority {
     /// Empty is explicit; duplicate or unknown names refuse. This reads no actor
     /// grants and invokes no Tool callbacks, including availability discovery.
     pub fn select_tools(&self, names: &[&str]) -> Result<ToolSelection> {
+        self.select_registrations(names, None)
+    }
+
+    /// Capture only registered members of a host-defined name set whose cached
+    /// source and effect match. Absent or mismatched entries are omitted. This
+    /// performs no availability callbacks or grant checks.
+    pub fn select_registered_tools(
+        &self,
+        names: &[&str],
+        source: &ToolSource,
+        effect: &ToolEffect,
+    ) -> Result<ToolSelection> {
+        self.select_registrations(names, Some((source, effect)))
+    }
+
+    fn select_registrations(
+        &self,
+        names: &[&str],
+        filter: Option<(&ToolSource, &ToolEffect)>,
+    ) -> Result<ToolSelection> {
         if names.len() > 32 {
             return Err(Error::Limit("at most 32 selected tools"));
         }
-        let view = self
-            .inner
-            .view
-            .read()
-            .map_err(|_| Error::Denied("tool binding authority poisoned"))?;
+        let view = self.view()?;
         let mut entries = BTreeMap::new();
         for name in names {
-            let entry = view
-                .registry
-                .tools
-                .get(*name)
-                .ok_or(Error::Denied("selected Tool is not registered"))?;
+            let entry = match (view.registry.tools.get(*name), filter) {
+                (Some(entry), None) => entry,
+                (Some(entry), Some((source, effect)))
+                    if &entry.source == source && &entry.spec.effect == effect =>
+                {
+                    entry
+                }
+                (_, Some(_)) => continue,
+                (None, None) => return Err(Error::Denied("selected Tool is not registered")),
+            };
             if entries.insert((*name).to_owned(), entry.clone()).is_some() {
                 return Err(Error::Conflict("duplicate selected Tool"));
             }

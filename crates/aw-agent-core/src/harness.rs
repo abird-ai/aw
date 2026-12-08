@@ -103,6 +103,15 @@ pub(crate) struct HarnessLoopStrategy {
     _custody: Arc<dyn Send + Sync>,
 }
 
+/// Tool declaration resolved by a trusted native host for one receiver.
+#[derive(Clone, Debug)]
+pub enum NativeToolset {
+    /// Use the exact captured registrations under their current grants.
+    Selected(Arc<ToolSelection>),
+    /// Resume the original registry's dynamic, policy-filtered declarations.
+    Host(crate::tool::WeakToolBindingAuthority),
+}
+
 #[derive(Clone)]
 pub(crate) struct HarnessToolset {
     pub selection: Arc<ToolSelection>,
@@ -230,6 +239,26 @@ impl FrozenHarnessInstallation<'_> {
         self.agent.validate_toolset(&selection)?;
         self.harness.toolset = Some(HarnessToolset { selection, custody });
         Ok(self)
+    }
+
+    /// Stage an exact subset or the explicit original host declaration.
+    pub fn with_native_toolset(
+        mut self,
+        toolset: &NativeToolset,
+        custody: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        match toolset {
+            NativeToolset::Selected(selection) => self.with_toolset(selection.clone(), custody),
+            NativeToolset::Host(owner) => {
+                if !owner.belongs_to(&self.agent.tool_binding_authority()) {
+                    return Err(Error::Denied(
+                        "host Toolset belongs to another authority owner",
+                    ));
+                }
+                self.harness.toolset = None;
+                Ok(self)
+            }
+        }
     }
 
     /// Stage a model-only Route within the exact original account registration.

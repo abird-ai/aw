@@ -3,7 +3,7 @@
 
 use super::{ScopedCall, Service};
 use crate::ResolvedDefinition;
-use aw_agent_core::{Error, Result};
+use aw_agent_core::{harness::NativeToolset, Error, Result};
 use aw_control::{
     ComponentRole, HarnessDefinition, HarnessDiff, HarnessPrepareReceipt, HarnessRevision,
 };
@@ -21,7 +21,7 @@ pub struct NativeHarnessPreparation {
     hooks: Option<Arc<[Arc<dyn aw_agent_core::Extension>]>>,
     context_program: Option<Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<Arc<aw_agent_core::LoopStrategy>>,
-    toolset: Option<Arc<aw_agent_core::ToolSelection>>,
+    toolset: Option<NativeToolset>,
     route: Option<aw_agent_core::ProviderSelection>,
     custody: Arc<dyn Send + Sync>,
 }
@@ -92,7 +92,7 @@ struct NativePreparation<'a> {
     hooks: Option<&'a [Arc<dyn aw_agent_core::Extension>]>,
     context_program: Option<&'a Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<&'a Arc<aw_agent_core::LoopStrategy>>,
-    toolset: Option<&'a Arc<aw_agent_core::ToolSelection>>,
+    toolset: Option<&'a NativeToolset>,
     route: Option<&'a aw_agent_core::ProviderSelection>,
     custody: Arc<dyn Send + Sync>,
 }
@@ -236,7 +236,7 @@ impl Harnesses<'_> {
             installation = installation.with_loop_strategy(strategy.clone(), prepared.custody())?;
         }
         if let Some(toolset) = prepared.toolset.as_ref() {
-            installation = installation.with_toolset(toolset.clone(), prepared.custody())?;
+            installation = installation.with_native_toolset(toolset, prepared.custody())?;
         }
         if let Some(route) = prepared.route.as_ref() {
             installation = installation.with_route(route.clone(), prepared.custody())?;
@@ -595,7 +595,7 @@ impl Harnesses<'_> {
             ..
         }) = prepared.as_ref().filter(|_| replace_toolset)
         {
-            installation = installation.with_toolset((*toolset).clone(), custody.clone())?;
+            installation = installation.with_native_toolset(toolset, custody.clone())?;
         }
         if let Some(NativePreparation {
             route: Some(route),

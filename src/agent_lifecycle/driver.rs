@@ -35,7 +35,10 @@ enum HarnessOperation {
 
 enum DriverResolution {
     Installed,
-    Created(creation_harness::CreationCeiling),
+    Created(
+        creation_harness::CreationCeiling,
+        aw_agent_core::tool::WeakToolBindingAuthority,
+    ),
     Native(Arc<dyn aw_host::HarnessResolver>),
 }
 
@@ -59,10 +62,18 @@ impl DriverHarnessActivator {
         };
         let resolver = match &self.resolution {
             DriverResolution::Installed => return Ok(None),
-            DriverResolution::Created(ceiling) => {
-                // The installation service also requires the original fixed component closure.
-                ceiling.check(&read(&activation.next_pin().revision)?.definition)?;
-                return Ok(None);
+            DriverResolution::Created(ceiling, authority) => {
+                let candidate = read(&activation.next_pin().revision)?;
+                let previous = read(&activation.expected_pin().revision)?;
+                if previous.definition.toolset == candidate.definition.toolset {
+                    ceiling.check(&candidate.definition)?;
+                    return Ok(None);
+                }
+                return Ok(Some(
+                    ceiling
+                        .prepare(candidate.definition, &authority.upgrade()?, ())?
+                        .into(),
+                ));
             }
             DriverResolution::Native(resolver) => resolver,
         };
@@ -687,7 +698,9 @@ pub(super) fn activate(
     )? {
         return Ok(None);
     }
-    let resolution = ceiling.map_or(DriverResolution::Installed, DriverResolution::Created);
+    let resolution = ceiling.map_or(DriverResolution::Installed, |ceiling| {
+        DriverResolution::Created(ceiling, agent.tool_binding_authority().downgrade())
+    });
     BoundAgentDriver::spawn_registered(agent, selection, close, wake, receiver, resolution)
         .map(Some)
 }

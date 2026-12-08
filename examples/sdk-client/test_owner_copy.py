@@ -38,10 +38,10 @@ class Provider(BaseHTTPRequestHandler):
     def respond(self, request, number):
         self.completion(tool=self.tool_call(number))
 
-    def completion(self, *, tool=None, answer="Job started.", usage=None):
+    def completion(self, *, tool=None, answer="Job started.", usage=None, allow_undeclared=False):
         if tool:
             name, args = tool
-            assert name in self.offered
+            assert allow_undeclared or name in self.offered
             delta = {"tool_calls": [{"index": 0, "id": f"call_{name}_{self.server.calls}", "type": "function",
                                      "function": {"name": name, "arguments": json.dumps(args)}}]}
             finish = "tool_calls"

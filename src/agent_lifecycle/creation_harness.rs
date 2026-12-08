@@ -1,10 +1,12 @@
 //! Initial installation on the host-created receiver, before Router publication.
 use super::*;
+use aw_agent_core::{tool::ToolBindingAuthority, ToolEffect, ToolSource};
 use aw_control::{ComponentBinding, ComponentRef, ComponentRole};
+use aw_tools::filesystem::{access::Action, schema::Tool};
 
-/// The fixed CLI child loop: original context, scheduling, configured account and
-/// configured tools. These roles do not select another account or register a tool.
-/// A candidate can change instructions and narrow ceilings over these exact slots.
+/// The original CLI child context, strategy, route and dynamic host Toolset.
+/// A candidate may select the same Toolset slot at `read-only-v1` (the child's
+/// registered native filesystem read leaves) or `none-v1` (no tools).
 pub fn fixed_creation_components() -> [ComponentBinding; 4] {
     [
         ComponentRole::Context,
@@ -64,11 +66,11 @@ pub fn install_creation_harness(
         ));
     }
     let candidate = harnesses.get(&context, &binding.revision)?;
-    let prepared = prepare_fixed_creation_harness(
+    let authority = agent.tool_binding_authority();
+    let prepared = CreationCeiling::new(ceiling, agent.options().max_output_bytes).prepare(
         candidate.definition,
-        ceiling,
-        agent.options().max_output_bytes,
-        (selection.clone(), agent.tool_binding_authority()),
+        &authority,
+        (selection.clone(), authority.clone()),
     )?;
     harnesses.bind_native(&context, target, &binding.revision, &prepared, agent)?;
     let installed = agent
@@ -119,20 +121,82 @@ impl CreationCeiling {
         }
         Ok(())
     }
+
+    fn attest<T>(
+        &self,
+        definition: aw_control::HarnessDefinition,
+        custody: T,
+    ) -> Result<aw_host::PreparedHarness<T>> {
+        self.check(&definition)?;
+        let mut components = fixed_creation_components();
+        match definition.toolset.revision.as_str() {
+            "fixed-v1" | "read-only-v1" | "none-v1" => {
+                components[3]
+                    .component
+                    .revision
+                    .clone_from(&definition.toolset.revision);
+            }
+            _ => return Err(Error::Unavailable("unknown creation Toolset revision")),
+        }
+        aw_host::FrozenComponents::new(components.into(), custody)?
+            .prepare(definition)?
+            .prepared
+            .ok_or(Error::Unavailable(
+                "exact creation harness components are not installed",
+            ))
+    }
+
+    pub(super) fn prepare<T>(
+        &self,
+        definition: aw_control::HarnessDefinition,
+        authority: &ToolBindingAuthority,
+        custody: T,
+    ) -> Result<aw_host::PreparedHarness<T>> {
+        let prepared = self.attest(definition, custody)?;
+        let tools = match prepared.definition().toolset.revision.as_str() {
+            "fixed-v1" => return prepared.with_host_toolset(authority),
+            "none-v1" => authority.select_tools(&[])?,
+            "read-only-v1" => {
+                let reads: Vec<_> = Tool::ALL
+                    .into_iter()
+                    .filter(|tool| tool.action() == Action::Read)
+                    .map(Tool::name)
+                    .collect();
+                authority.select_registered_tools(
+                    &reads,
+                    &ToolSource::trusted_host(),
+                    &ToolEffect::Read,
+                )?
+            }
+            _ => return Err(Error::Unavailable("unknown creation Toolset revision")),
+        };
+        prepared.with_toolset(Arc::new(tools))
+    }
 }
 
-/// Resolve and validate the fixed child composition without starting or funding work.
+/// Check portable compatibility before a model delegation allocates a child.
+/// Executable tools are selected only on the built child's registry.
+pub fn validate_creation_harness(
+    definition: aw_control::HarnessDefinition,
+    ceiling: &aw_agent_core::ToolPolicy,
+    max_output_bytes: usize,
+) -> Result<()> {
+    CreationCeiling::new(ceiling, max_output_bytes)
+        .attest(definition, ())
+        .map(drop)
+}
+
+/// Prepare the original fixed composition without starting or funding work.
 pub fn prepare_fixed_creation_harness<T>(
     definition: aw_control::HarnessDefinition,
     ceiling: &aw_agent_core::ToolPolicy,
     max_output_bytes: usize,
     custody: T,
 ) -> Result<aw_host::PreparedHarness<T>> {
-    CreationCeiling::new(ceiling, max_output_bytes).check(&definition)?;
-    aw_host::FrozenComponents::new(fixed_creation_components().into(), custody)?
-        .prepare(definition)?
-        .prepared
-        .ok_or(Error::Unavailable(
-            "exact creation harness components are not installed",
-        ))
+    if definition.toolset.revision != "fixed-v1" {
+        return Err(Error::Unavailable(
+            "selected Toolset requires the created Agent's registry",
+        ));
+    }
+    CreationCeiling::new(ceiling, max_output_bytes).attest(definition, custody)
 }

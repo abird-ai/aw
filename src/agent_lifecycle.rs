@@ -8,6 +8,7 @@ mod creation_harness;
 mod driver;
 pub use creation_harness::{
     fixed_creation_components, install_creation_harness, prepare_fixed_creation_harness,
+    validate_creation_harness,
 };
 pub use driver::{BoundAgentDriver, ChildAgentWorkers};
 #[cfg(all(test, feature = "mcp-server"))]
