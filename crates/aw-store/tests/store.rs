@@ -1483,9 +1483,91 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
     );
 }
 
+#[cfg(all(feature = "pipelines", feature = "routing"))]
+fn attach_shared_note(
+    store: &SessionStore,
+    identity: &InvocationIdentity,
+    target: &BranchInfo,
+) -> (PrincipalId, SessionInfo) {
+    let source_owner = PrincipalId::new("internal:fixture:release-note-owner").unwrap();
+    let (note, note_branch) = store
+        .create(&source_owner, "Release note", binding())
+        .unwrap();
+    let note_branch = store
+        .checkpoint(
+            &source_owner,
+            &note.id,
+            &note_branch.id,
+            note_branch.revision,
+            "Inspection note",
+        )
+        .unwrap();
+    store
+        .context_grant_read(
+            &source_owner,
+            &note.id,
+            &identity.actor,
+            true,
+            vec![identity.account_id.clone()],
+        )
+        .unwrap();
+    let plan = store
+        .context_prepare(
+            &identity.actor,
+            PrepareContext {
+                target: target.into(),
+                sources: vec![SourceSelection {
+                    session_id: note.id.clone(),
+                    branch: note_branch.id.clone(),
+                    head: None,
+                    selection: Selection::Standalone,
+                }],
+                kind: PlanKind::Import,
+                focus: "Inspection note".into(),
+                max_input_bytes: 8192,
+                max_output_bytes: 1024,
+                timeout_seconds: 10,
+            },
+        )
+        .unwrap();
+    let artifact = store
+        .context_manual(
+            &identity.actor,
+            &plan.id,
+            "inspection-note",
+            "Inspect the note.",
+            None,
+        )
+        .unwrap();
+    store
+        .context_apply(
+            &identity.actor,
+            ApplyContext {
+                artifact_id: artifact.id,
+                target: target.into(),
+                mode: ApplyMode::Append,
+                request_id: "attach-note".into(),
+                confirmed_disclosure: true,
+            },
+        )
+        .unwrap();
+    (source_owner, note)
+}
+
 #[cfg(feature = "pipelines")]
 #[tokio::test]
 async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_receipts() {
+    exercise_team_guardian(false).await;
+}
+
+#[cfg(all(feature = "pipelines", feature = "routing"))]
+#[tokio::test]
+async fn team_guardian_rechecks_member_source_before_reserving_a_provider_attempt() {
+    exercise_team_guardian(true).await;
+}
+
+#[cfg(feature = "pipelines")]
+async fn exercise_team_guardian(_withdraw_source: bool) {
     let (store, parent, branch, agent, _) = setup();
     let actor = agent.actor().clone();
     let identity = agent.default_identity().unwrap();
@@ -1535,6 +1617,8 @@ async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_rece
         )
         .unwrap();
 
+    #[cfg(feature = "routing")]
+    let mut source = None;
     let mut joined = Vec::new();
     for (member_id, role, answer, imported_prefix) in [
         (
@@ -1569,6 +1653,10 @@ async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_rece
             )
             .unwrap();
         store.mark_subagent_running(&actor, &relation.id).unwrap();
+        #[cfg(feature = "routing")]
+        if _withdraw_source && member_id == "analysis" {
+            source = Some(attach_shared_note(&store, &identity, &child_branch));
+        }
         let (_, child_handle) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
         child_handle
             .begin(TurnStart {
@@ -1689,6 +1777,26 @@ async fn team_all_required_join_uses_durable_child_sessions_and_digest_only_rece
             )
             .unwrap();
         let review_journal = store.review_journal(actor.clone(), &review.id).unwrap();
+        if let Some((source_owner, note)) = source {
+            store
+                .context_grant_read(&source_owner, &note.id, &actor, false, vec![])
+                .unwrap();
+            assert!(matches!(
+                review_journal.begin(&review_input, &identity).await,
+                Err(Error::Denied(_))
+            ));
+            let root = store.delegation_root(&actor, &review.root_id).unwrap();
+            assert_eq!(root.model_attempts_started, 0);
+            assert_eq!(
+                store
+                    .review_status(&actor, &review.id)
+                    .unwrap()
+                    .operation
+                    .state,
+                "admitted"
+            );
+            return;
+        }
         review_journal
             .begin(&review_input, &identity)
             .await
@@ -1834,6 +1942,7 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
         .planner_start_task(&actor, &operation.id, "implement")
         .is_err());
 
+    let mut source = None;
     let mut joined = Vec::new();
     for (task_id, role, answer, imported_prefix) in [
         (
@@ -1868,6 +1977,9 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
             )
             .unwrap();
         store.mark_subagent_running(&actor, &relation.id).unwrap();
+        if task_id == "inspect" {
+            source = Some(attach_shared_note(&store, &identity, &child_branch));
+        }
         let (_, child_handle) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
         child_handle
             .begin(TurnStart {
@@ -1972,6 +2084,23 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
         },
         timeout_seconds: 30,
     };
+    let mut other_guardian = identity.clone();
+    other_guardian.account_id = "other-guardian".into();
+    assert!(matches!(
+        store.review_admit(
+            &actor,
+            &parent.id,
+            &branch.id,
+            1,
+            &operation.id,
+            &identity,
+            &review_input,
+            &other_guardian
+        ),
+        Err(Error::Denied(
+            "summary account is outside the source owner's explicit release"
+        ))
+    ));
     let review = store
         .review_admit(
             &actor,
@@ -2060,6 +2189,21 @@ async fn planner_attempt_uses_root_budget_and_joins_authoritative_child_sessions
             &changed_parent_identity,
         )
         .is_err());
+    // An original receipt remains inspectable when the source owner withdraws access.
+    let (source_owner, note) = source.unwrap();
+    store
+        .context_grant_read(&source_owner, &note.id, &actor, false, vec![])
+        .unwrap();
+    assert!(matches!(
+        store.review_release(&actor, &review.id, &parent.id, &branch.id, &identity),
+        Err(Error::Denied(_))
+    ));
+    let historical = store
+        .review_status(&actor, &review.id)
+        .unwrap()
+        .release
+        .unwrap();
+    assert_eq!(historical, released.release);
     let root = store
         .delegation_root_for_session(&actor, &parent.id)
         .unwrap()

@@ -1475,17 +1475,7 @@ fn authorize_model_context_after_append_authorized(
     crate::history_owner::source::require_context_dispatch(c, session)?;
     authorize_node(c, session, &branch.head, &identity.actor)?;
     materialized::authorize_projected_for_model(c, &identity.actor, session, branch)?;
-    let mut refs = Vec::new();
-    let authority = authority(c)?;
-    for (session_id, node_id) in dependencies(c, &branch.head)? {
-        let n = node_in(c, &session_id, &node_id)?;
-        refs.push(EvidenceRef {
-            authority: authority.clone(),
-            session_id,
-            node_id,
-            sha256: digest(&n)?,
-        });
-    }
+    let mut refs = node_dependency_refs(c, &branch.head)?;
     let pending = match scope {
         ModelContextScope::Pending => {
             let pending = apply::pending_context(c, &identity.actor, session, branch)?;
@@ -1514,11 +1504,35 @@ fn authorize_model_context_after_append_authorized(
     if refs.len() > MAX_DEPENDENCIES * 2 {
         return Err(Error::Limit("model source closure exceeded"));
     }
-    check_sources(c, &identity.actor, &refs)?;
-    source_use(c, &identity.actor, &refs, Some(&identity.account_id))?;
-    ensure_reviewed_sources(c, &refs)?;
+    authorize_model_sources(c, &identity.actor, &refs, &identity.account_id)?;
     Ok(pending)
 }
+pub(crate) fn node_dependency_refs(c: &Connection, node: &str) -> Result<Vec<EvidenceRef>> {
+    let mut refs = Vec::new();
+    let authority = authority(c)?;
+    for (session_id, node_id) in dependencies(c, node)? {
+        let n = node_in(c, &session_id, &node_id)?;
+        refs.push(EvidenceRef {
+            authority: authority.clone(),
+            session_id,
+            node_id,
+            sha256: digest(&n)?,
+        });
+    }
+    Ok(refs)
+}
+
+pub(crate) fn authorize_model_sources(
+    c: &Connection,
+    actor: &PrincipalId,
+    refs: &[EvidenceRef],
+    account: &str,
+) -> Result<()> {
+    check_sources(c, actor, refs)?;
+    source_use(c, actor, refs, Some(account))?;
+    ensure_reviewed_sources(c, refs)
+}
+
 pub(crate) fn ensure_reviewed_sources(c: &Connection, refs: &[EvidenceRef]) -> Result<()> {
     for s in refs {
         let review: bool = db(c.query_row(

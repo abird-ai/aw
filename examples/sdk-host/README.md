@@ -51,3 +51,34 @@ scripts/aw-cargo run --locked --offline -p aw-store --features pipelines,routing
 At the pause, one planner call and one specialist Turn have settled. The parent prints the planner operation ID and the digest of the joined answer. Press Enter within the example’s five-minute delegation budget. A fresh process opens the same Store in trusted local direct mode and supplies the parent coordinates, the saved join ID and digest, and the guardian’s fixed routing revision. The Store reconstructs the bounded answer from the child’s original Session and admits the review. A second fresh process reads the same review operation. The parent checks the release receipt before printing the answer.
 
 The expected counters are one child and three settled provider attempts, with nine input and six output tokens in total from the fixture. Omit `--pause` to run unattended. Keep the parent process open through review. Admission checks the original active Turn, writer, provider identity and Store process lease. The example leaves its SQLite Store in the supplied directory.
+
+## Decide a specialist review after the owner exits
+
+On Linux, run the example with `--human` and an empty private Store. The guardian asks for human review. The parent finishes its Turn and exits with a JSON record containing the review ID, parent Session, branch and digest. The joined text stays in the Store.
+
+```sh
+scripts/aw-cargo build --locked --offline -p aw-cli --bin aw
+scripts/aw-cargo build --locked --offline -p aw-store --features pipelines,routing \
+  --example specialist_review
+aw=target/debug/aw
+host=target/debug/examples/specialist_review
+state=$(mktemp -d)
+ticket=$(mktemp)
+"$host" "$state" --human > "$ticket"
+review=$(jq -r .review_id "$ticket")
+session=$(jq -r .session_id "$ticket")
+branch=$(jq -r .branch_id "$ticket")
+
+"$aw" review pending "$session" "$branch" --state-dir "$state" --output-json
+"$aw" review approve "$review" --state-dir "$state" --output-json
+"$aw" review show "$review" --state-dir "$state" --output-json
+"$host" release "$state" "$review" "$session" "$branch"
+```
+
+Use `deny` in place of `approve` to withhold the evidence. A fresh CLI process authenticates the original OS user for each command. If the decision reply is lost, `review show` returns the recorded `approval.state`, deciding user and timestamp. Approval leaves the release field empty until the parent requests the evidence. The native host supplies its configured parent invocation identity and the saved Session and branch to `review_release`. While the source remains readable, repeating the release returns the same receipt and the exact joined text. If the source owner withdraws access to an imported note, the receipt remains visible through `review show` and the Store withholds the derived text.
+
+Run both outcomes and discard real decision and release replies with the [consumer check](test_specialist_review.py). Each Store records one child and three fixture calls, all before the original owner exits.
+
+```sh
+python3 -B examples/sdk-host/test_specialist_review.py --aw "$aw" --example "$host"
+```

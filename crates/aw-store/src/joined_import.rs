@@ -1,4 +1,58 @@
+use crate::{agent_owner::AgentKey, branch_in, context, history_owner, session_in};
+use aw_agent_core::{Error, Outcome, PrincipalId, Result};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+
+/// Read the single completed answer under the current viewer's authority. Only the
+/// contributing Turn carries evidence into the join, even if its branch later moves.
+pub(super) fn completed_answer(
+    c: &Connection,
+    actor: &PrincipalId,
+    guardian_account: Option<&str>,
+    child_session_id: &str,
+) -> Result<String> {
+    let session = session_in(c, child_session_id)?;
+    let branch = branch_in(c, child_session_id, "main")?;
+    if guardian_account.is_some() {
+        history_owner::source::require_context_dispatch(c, child_session_id)?;
+    }
+    let mut result_node = None;
+    let mut history = history_owner::effective_history(c, &session, &branch, |source, nodes| {
+        for node in nodes.iter().filter(|node| node.kind == "turn") {
+            if result_node.is_some() {
+                return Err(Error::Conflict("joined child has multiple answers"));
+            }
+            result_node = Some((node.id.clone(), source.is_some()));
+        }
+        Ok(())
+    })?;
+    let turn = history
+        .turns
+        .pop()
+        .filter(|turn| turn.outcome == Outcome::Completed);
+    let (Some((node, inherited)), Some(turn)) = (result_node, turn) else {
+        return Err(Error::Conflict(
+            "joined child requires a single completed answer",
+        ));
+    };
+    if inherited {
+        // A sealed prefix is read through the destination's HistoryGrant.
+        history_owner::turn_children_origin(
+            c,
+            actor,
+            AgentKey::new(child_session_id, &branch.id),
+            turn.id,
+            &|| Ok(()),
+        )?;
+    } else {
+        context::authorize_node(c, child_session_id, &node, actor)?;
+    }
+    if let Some(account) = guardian_account {
+        let refs = context::node_dependency_refs(c, &node)?;
+        context::authorize_model_sources(c, actor, &refs, account)?;
+    }
+    Ok(turn.answer)
+}
 
 /// Recover the exact bytes accepted at member/task completion. Receipts store the
 /// digest and truncation flag, but older native callers could choose any strict

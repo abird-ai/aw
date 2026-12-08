@@ -805,6 +805,8 @@ impl SessionStore {
     #[cfg(feature = "routing")]
     pub(crate) fn reconstruct_team_join_in(
         c: &rusqlite::Connection,
+        actor: &PrincipalId,
+        guardian_account: Option<&str>,
         run_id: &str,
     ) -> Result<TeamJoinReceipt> {
         let run = team_run_row(c, run_id)?;
@@ -827,19 +829,14 @@ impl SessionStore {
                 .child_session_id
                 .as_deref()
                 .ok_or(Error::Storage("team member lost child Session provenance"))?;
-            let child_session = session_in(c, child_session_id)?;
-            let child_branch = branch_in(c, child_session_id, "main")?;
-            let child_history = history_in(c, &child_session, &child_branch)?;
-            if child_history.turns.len() != 1
-                || child_history.turns[0].outcome != Outcome::Completed
-            {
-                return Err(Error::Conflict(
-                    "team member child has no single authoritative completed answer",
-                ));
-            }
-            let authoritative = &child_history.turns[0].answer;
+            let authoritative = crate::joined_import::completed_answer(
+                c,
+                actor,
+                guardian_account,
+                child_session_id,
+            )?;
             let answer = crate::joined_import::recover(
-                authoritative,
+                &authoritative,
                 stored.answer_truncated,
                 stored.answer_sha256.as_deref(),
                 MAX_TEAM_MEMBER_IMPORT_BYTES,

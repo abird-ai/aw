@@ -12,6 +12,7 @@ pub(super) const ROLE: &str = "specialist";
 pub(super) const TASK: &str = "Report the scrollbar fix from the release note.";
 pub(super) const ANSWER: &str = "The release note identifies the corrected scrollbar.";
 pub(super) const POLICY: &str = "Pass only if the specialist identified the corrected scrollbar.";
+pub(super) const HUMAN_POLICY: &str = "Require the release owner to approve publication.";
 const DESTINATION: &str = "specialist review example in-process provider";
 
 struct Fixture;
@@ -48,13 +49,23 @@ impl Provider for Fixture {
                         .map_err(|_| Error::Protocol("invalid guardian fixture input"))?;
                     if evidence.source_kind != ReviewSourceKind::Planner
                         || evidence.objective != OBJECTIVE
-                        || evidence.policy != POLICY
                         || evidence.evidence != format!("### {ROLE} [inspect]\n{ANSWER}")
                         || evidence.source_sha256 != text_sha256(&evidence.evidence)
                     {
                         return Err(Error::Protocol("unexpected guardian fixture evidence"));
                     }
-                    serde_json::json!({"decision": "pass", "reason_code": "verified", "summary": "The specialist identified the corrected scrollbar."}).to_string()
+                    match evidence.policy.as_str() {
+                        POLICY => serde_json::json!({
+                            "decision": "pass", "reason_code": "verified",
+                            "summary": "The specialist identified the corrected scrollbar.",
+                        }),
+                        HUMAN_POLICY => serde_json::json!({
+                            "decision": "needs_human", "reason_code": "publication_approval",
+                            "summary": "The release owner must approve publication.",
+                        }),
+                        _ => return Err(Error::Protocol("unexpected guardian fixture policy")),
+                    }
+                    .to_string()
                 }
                 _ => {
                     return Err(Error::Protocol(

@@ -6,10 +6,10 @@
 //! original human user principal; this host adapter narrows further to one
 //! currently bound Runtime Actor/Session/branch and immutable source digest.
 use crate::{actor_owner::Service, Error, Result};
-use aw_store::{ReviewApprovalInfo, SessionStore};
+use aw_store::{PendingReviewApproval, ReviewApprovalInfo, SessionStore};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_VISIBLE_REVIEWS: usize = 32;
+pub use aw_store::MAX_PENDING_REVIEW_APPROVALS as MAX_VISIBLE_REVIEWS;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardianApprovalCard {
@@ -32,30 +32,18 @@ fn sanitized(text: &str) -> String {
 }
 /// This is presentation data; the guardian verdict is untrusted evidence,
 /// NOT a policy grant. Never render raw policy/evidence/Account/Tool content.
-fn card(status: &aw_store::ReviewStatusInfo) -> Result<GuardianApprovalCard> {
-    let op = &status.operation;
-    let approval = status.approval.as_ref().ok_or(Error::Denied(
-        "guardian review is not requesting human approval",
-    ))?;
-    if op.state != "waiting_human" || approval.state != "waiting" || op.parent_turn_id == 0 {
-        return Err(Error::Denied(
-            "guardian review is not currently awaiting this human",
-        ));
+fn card(session: &str, branch: &str, review: PendingReviewApproval) -> GuardianApprovalCard {
+    GuardianApprovalCard {
+        review_id: review.review_id,
+        session_id: session.into(),
+        branch_id: branch.into(),
+        turn_id: review.turn_id,
+        evidence_sha256: review.evidence_sha256,
+        guardian_reason: sanitized(&review.verdict.reason_code),
+        guardian_summary: sanitized(&review.verdict.summary),
+        state: "waiting".into(),
+        requested_at: review.requested_at,
     }
-    let verdict = op.verdict.as_ref().ok_or(Error::Storage(
-        "human-review guardian has no immutable verdict",
-    ))?;
-    Ok(GuardianApprovalCard {
-        review_id: op.id.clone(),
-        session_id: op.parent_session_id.clone(),
-        branch_id: op.parent_branch_id.clone(),
-        turn_id: op.parent_turn_id,
-        evidence_sha256: op.source_sha256.clone(),
-        guardian_reason: sanitized(&verdict.reason_code),
-        guardian_summary: sanitized(&verdict.summary),
-        state: approval.state.clone(),
-        requested_at: approval.created_at,
-    })
 }
 fn binding(owner: &Service) -> Result<(&aw_agent_core::PrincipalId, &str, &str)> {
     owner.verify_rpc_state()?;
@@ -73,36 +61,11 @@ pub fn pending_for_user(
     session: &str,
     branch: &str,
 ) -> Result<Vec<GuardianApprovalCard>> {
-    store.session(principal, session)?;
-    if !store
-        .branches(principal, session)?
-        .iter()
-        .any(|b| b.id == branch)
-    {
-        return Err(Error::Denied(
-            "review approval list requires canonical owner-owned Session branch",
-        ));
-    }
-    let mut cards = Vec::new();
-    for status in store.reviews(principal)? {
-        if status.operation.parent_session_id != session
-            || status.operation.parent_branch_id != branch
-            || status.operation.state != "waiting_human"
-            || status
-                .approval
-                .as_ref()
-                .is_none_or(|a| a.state != "waiting")
-        {
-            continue;
-        }
-        cards.push(card(&status)?);
-        if cards.len() > MAX_VISIBLE_REVIEWS {
-            return Err(Error::Limit(
-                "too many pending guardian approvals; inspect exact review IDs",
-            ));
-        }
-    }
-    Ok(cards)
+    Ok(store
+        .pending_review_approvals(principal, session, branch)?
+        .into_iter()
+        .map(|review| card(session, branch, review))
+        .collect())
 }
 
 pub fn pending(store: &SessionStore, owner: &Service) -> Result<Vec<GuardianApprovalCard>> {
@@ -124,7 +87,28 @@ pub fn inspect(
             "guardian review belongs to another parent branch or Session",
         ));
     }
-    let result = card(&status)?;
+    let op = status.operation;
+    let approval = status.approval.ok_or(Error::Denied(
+        "guardian review is not requesting human approval",
+    ))?;
+    if op.state != "waiting_human" || approval.state != "waiting" || op.parent_turn_id == 0 {
+        return Err(Error::Denied(
+            "guardian review is not currently awaiting this human",
+        ));
+    }
+    let result = card(
+        session,
+        branch,
+        PendingReviewApproval {
+            review_id: op.id,
+            turn_id: op.parent_turn_id,
+            evidence_sha256: op.source_sha256,
+            verdict: op.verdict.ok_or(Error::Storage(
+                "human-review guardian has no immutable verdict",
+            ))?,
+            requested_at: approval.created_at,
+        },
+    );
     owner.verify_rpc_state()?;
     Ok(result)
 }

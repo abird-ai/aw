@@ -780,6 +780,10 @@ aw net --help
 `/resume SESSION [BRANCH]`, Session-tree clicks and command-palette Session selection reactivate the selected durable Agent in its own saved working directory/tool root/profile/model binding. They do not reinterpret that Session under the currently active Agent's root. Real binding changes still require an explicit new/import/transfer flow; ordinary caller-supplied resume under a different root continues to fail closed.
 
 
+### Decide a pending guardian review
+
+After the native owner exits, run `aw review pending SESSION BRANCH --state-dir DIR` as the requesting OS user. Use `aw review approve REVIEW` or `aw review deny REVIEW` with the same state directory. If the reply is lost, `aw review show REVIEW --state-dir DIR --output-json` returns the saved decision and any later release receipt. The parent host separately requests the evidence. [Runnable example](../../examples/sdk-host/README.md#decide-a-specialist-review-after-the-owner-exits)
+
 ### Historical planner/team/guardian model routes
 
 The unified Jobs + Agent hard cutover removes the old `team`, `plan`, `review_release` and `subagent` model routes and their route-specific CLI activation flags. Durable team/planner/review records and typed administrative review commands may remain available for inspection/history, but they do not add model tools or release evidence into a later model turn. Model-directed child work is exposed only through the canonical `agent` constructor; routing, provider/account/model, tools, worktree, depth and budgets remain host-owned.

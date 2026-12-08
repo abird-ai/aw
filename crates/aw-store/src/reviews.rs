@@ -57,7 +57,7 @@ pub struct ReviewApprovalInfo {
     pub decided_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewReleaseInfo {
     pub review_operation_id: String,
@@ -74,6 +74,18 @@ pub struct ReviewStatusInfo {
     pub approval: Option<ReviewApprovalInfo>,
     pub release: Option<ReviewReleaseInfo>,
 }
+
+/// Bounded metadata for a decision still awaiting its requesting user.
+#[derive(Clone, Debug)]
+pub struct PendingReviewApproval {
+    pub review_id: String,
+    pub turn_id: u64,
+    pub evidence_sha256: String,
+    pub verdict: ReviewVerdict,
+    pub requested_at: i64,
+}
+
+pub const MAX_PENDING_REVIEW_APPROVALS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct ReleasedReviewEvidence {
@@ -306,6 +318,8 @@ fn review_release_row(c: &Connection, id: &str) -> Result<Option<ReviewReleaseIn
 
 fn review_source_in(
     c: &Connection,
+    actor: &PrincipalId,
+    guardian_account: Option<&str>,
     kind: ReviewSourceKind,
     source_id: &str,
     (session, branch, turn): (&str, &str, u64),
@@ -337,7 +351,8 @@ fn review_source_in(
             let root_id = root_id.ok_or(Error::Storage(
                 "joined team review source lost its delegation root",
             ))?;
-            let receipt = SessionStore::reconstruct_team_join_in(c, source_id)?;
+            let receipt =
+                SessionStore::reconstruct_team_join_in(c, actor, guardian_account, source_id)?;
             Ok(ReviewSource {
                 root_id,
                 joined_text: receipt.joined_text,
@@ -359,7 +374,8 @@ fn review_source_in(
             if state != "joined" {
                 return Err(Error::Conflict("planner review source is not joined"));
             }
-            let receipt = SessionStore::reconstruct_planner_join_in(c, source_id)?;
+            let receipt =
+                SessionStore::reconstruct_planner_join_in(c, actor, guardian_account, source_id)?;
             Ok(ReviewSource {
                 root_id,
                 joined_text: receipt.joined_text,
@@ -529,7 +545,14 @@ impl SessionStore {
             .as_deref()
             .ok_or(Error::Conflict("guardian parent is no longer running"))?;
         self.verify_review_parent(c, run, parent.0, parent_identity)?;
-        let source = review_source_in(c, kind, source_id, parent)?;
+        let source = review_source_in(
+            c,
+            actor,
+            Some(&guardian.account_id),
+            kind,
+            source_id,
+            parent,
+        )?;
         if source.joined_sha256 != expected_digest {
             return Err(Error::Conflict(
                 "guardian review evidence differs from the exact durable source join",
@@ -876,6 +899,68 @@ impl SessionStore {
             .collect()
     }
 
+    /// Pending human decisions in one canonical branch, under its current disclosure authority.
+    /// Newer reviews on other branches or already decided reviews do not consume the bound.
+    pub fn pending_review_approvals(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<Vec<PendingReviewApproval>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        context::authorize_tree(&tx, session, actor)?;
+        if branch_in(&tx, session, branch)?.id != branch {
+            return Err(Error::Denied(
+                "review approval list requires canonical owner-owned Session branch",
+            ));
+        }
+        let user = user_for_principal(&tx, actor)?;
+        let mut query = db(tx.prepare(
+            "SELECT r.id,r.parent_turn_id,r.source_sha256,r.verdict_json,a.created_at
+             FROM review_human_approvals a
+             JOIN review_operations r ON r.id=a.review_operation_id
+             JOIN sessions s ON s.id=r.parent_session_id
+             WHERE r.parent_session_id=?1 AND r.parent_branch_id=?2
+               AND r.state='waiting_human' AND a.state='waiting'
+               AND s.owner_user_id=?3 AND r.actor_user_id=?3 AND a.requested_by_user_id=?3
+             ORDER BY r.created_at DESC,r.id DESC LIMIT ?4",
+        ))?;
+        let mut rows = db(query.query(params![
+            session,
+            branch,
+            user,
+            MAX_PENDING_REVIEW_APPROVALS + 1
+        ]))?;
+        let mut pending = Vec::new();
+        while let Some(row) = db(rows.next())? {
+            if pending.len() == MAX_PENDING_REVIEW_APPROVALS {
+                return Err(Error::Limit(
+                    "too many pending guardian approvals; inspect exact review IDs",
+                ));
+            }
+            let turn_id = db(row.get(1))?;
+            if turn_id == 0 {
+                return Err(Error::Denied(
+                    "guardian review is not currently awaiting this human",
+                ));
+            }
+            pending.push(PendingReviewApproval {
+                review_id: db(row.get(0))?,
+                turn_id,
+                evidence_sha256: db(row.get(2))?,
+                verdict: decode(db(row.get_ref(3))?.as_str().map_err(|_| {
+                    Error::Storage("human-review guardian has no immutable verdict")
+                })?)?,
+                requested_at: db(row.get(4))?,
+            });
+        }
+        drop(rows);
+        drop(query);
+        db(tx.commit())?;
+        Ok(pending)
+    }
+
     pub fn review_status(&self, actor: &PrincipalId, review_id: &str) -> Result<ReviewStatusInfo> {
         let c = self.connection()?;
         let operation = review_operation_row(&c, review_id)?;
@@ -968,6 +1053,8 @@ impl SessionStore {
         };
         let source = review_source_in(
             &tx,
+            actor,
+            None,
             op.source_kind,
             &op.source_id,
             (
@@ -1128,6 +1215,8 @@ impl ReviewJournalHandle {
         }
         let source = review_source_in(
             c,
+            &self.actor,
+            Some(&identity.account_id),
             op.source_kind,
             &op.source_id,
             (
@@ -1630,6 +1719,61 @@ mod tests {
         }
     }
 
+    // Fill the owner's recent history from a settled fixture without creating model work.
+    fn check_pending_approval_window(
+        store: &SessionStore,
+        owner: &PrincipalId,
+        original: &ReviewOperationInfo,
+    ) {
+        let pending = || {
+            store.pending_review_approvals(
+                owner,
+                &original.parent_session_id,
+                &original.parent_branch_id,
+            )
+        };
+        {
+            let mut c = store.connection().unwrap();
+            let tx = c.transaction().unwrap();
+            tx.execute(
+                "WITH RECURSIVE batch(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM batch WHERE n<1024)
+                 INSERT INTO review_operations(
+                    id,root_id,actor_user_id,parent_session_id,parent_branch_id,parent_turn_id,
+                    source_kind,source_id,source_sha256,strategy_revision_id,parent_identity_json,
+                    guardian_identity_json,input_sha256,policy_sha256,policy_text,objective_sha256,
+                    state,verdict_sha256,verdict_json,created_at,started_at,settled_at)
+                 SELECT 'pending-fixture-'||n,root_id,actor_user_id,parent_session_id,parent_branch_id,
+                    parent_turn_id,source_kind,'pending-source-'||n,source_sha256,strategy_revision_id,
+                    parent_identity_json,guardian_identity_json,input_sha256,policy_sha256,policy_text,
+                    objective_sha256,state,verdict_sha256,verdict_json,created_at+n,started_at+n,settled_at+n
+                 FROM review_operations,batch WHERE id=?1",
+                [&original.id],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO review_human_approvals(
+                    review_operation_id,state,requested_by_user_id,created_at,decided_by_user_id,decided_at)
+                 SELECT id,CASE WHEN active THEN 'waiting' ELSE 'denied' END,actor_user_id,settled_at,
+                    CASE WHEN NOT active THEN actor_user_id END,CASE WHEN NOT active THEN settled_at+1 END
+                 FROM (SELECT *,created_at<=?1 AS active FROM review_operations WHERE id GLOB 'pending-fixture-*')",
+                [original.created_at + MAX_PENDING_REVIEW_APPROVALS as i64],
+            ).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(matches!(pending(), Err(Error::Limit(_))));
+        for n in 1..=MAX_PENDING_REVIEW_APPROVALS {
+            store
+                .review_decide_human(owner, &format!("pending-fixture-{n}"), false)
+                .unwrap();
+            if n == 1 {
+                assert_eq!(pending().unwrap().len(), MAX_PENDING_REVIEW_APPROVALS);
+            }
+        }
+        let oldest = pending().unwrap();
+        assert_eq!(oldest.len(), 1);
+        assert_eq!(oldest[0].review_id, original.id);
+        assert_eq!(oldest[0].evidence_sha256, original.source_sha256);
+    }
+
     #[tokio::test]
     async fn reviewer_retains_native_source_and_paid_custody_after_parent_finishes() {
         let temp = PrivateTemp::new();
@@ -2107,6 +2251,14 @@ mod tests {
             .unwrap();
         assert!(store.tree(&reader, &session.id).is_ok());
         assert!(store
+            .pending_review_approvals(&reader, &session.id, &branch.id)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .pending_review_approvals(&owner, &session.id, &branch.name)
+            .is_err());
+        check_pending_approval_window(&store, &owner, &fixed_operation);
+        assert!(store
             .review_harness_admission(&reader, &operation.id)
             .is_err());
         assert!(store
@@ -2127,6 +2279,10 @@ mod tests {
         assert!(store
             .review_decide_human(&owner, &fixed_operation.id, true)
             .is_err());
+        assert!(store
+            .pending_review_approvals(&owner, &session.id, &branch.id)
+            .unwrap()
+            .is_empty());
         let released = store
             .review_release(
                 &owner,
