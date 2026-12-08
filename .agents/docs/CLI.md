@@ -196,7 +196,7 @@ Then explicitly grant one server tool when starting a native single-user Agent:
 
 Names are namespaced as mcp__files__read, never inherited from built-in read grants. --mcp-arg files=ARG is a repeatable literal argument, not a shell; --mcp-pass-env files=ENV_NAME forwards an explicitly allowed environment variable to the child. The child starts with a clear environment. --mcp-auth-env and --mcp-ca-file reference explicit HTTP bearer and optional bounded HTTPS PEM trust bundle, respectively. External URL userinfo/query/fragment, remote HTTP without TLS, unknown grants and incomplete JSON Schema are refused. All remote effect hints are untrusted/Unknown, and tool arguments are validated locally before dispatch. No automatic restart/tool replay on uncertain external effects.
 
-The source/client supports modern MCP 2026-07-28, initialized Streamable HTTP MCP 2025-11-25 and explicit legacy HTTP+SSE. MCP data commands share the same grants; browser/owner multi-user MCP is deliberately rejected pending separate grants. No implicit MCP authority restored from saved Session context.
+The source/client supports modern MCP 2026-07-28, initialized Streamable HTTP MCP 2025-11-25 and explicit legacy HTTP+SSE. On a Linux owner, add `--server-control-child-mcp CREATE_KEY` with the `agents.create` socket write to offer the explicitly granted MCP tools to that private child. The parent and other children keep their own grants. The owner opens the transport at startup and retires it when the original Session binding ends. [Select the tools through Rust or MCP](../../examples/sdk-client/README.md#give-one-child-an-external-mcp-tool)
 
 ### R5b opt-in legacy MCP 2024 HTTP+SSE (2026-10-09)
 

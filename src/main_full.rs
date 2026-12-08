@@ -726,6 +726,14 @@ pub(crate) struct OwnerCliArgs {
         requires = "server_control"
     )]
     server_control_writes: Option<aw_client::local::LocalWriteSelection>,
+    /// Grant the selected --mcp-allow tools to the private child created under this key.
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[arg(
+        long = "server-control-child-mcp",
+        value_name = "CREATE_KEY",
+        requires = "server_control"
+    )]
+    server_control_child_mcp: Option<aw_control::OperationKey>,
     /// Expose one registered skill's instruction text to harnesses.prepare on this socket. Repeatable.
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[arg(
@@ -836,6 +844,8 @@ impl Default for OwnerCliArgs {
             server_control: false,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: None,
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_mcp: None,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_skills: Vec::new(),
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -1284,6 +1294,8 @@ pub(crate) struct RunArgs {
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_writes: aw_client::local::LocalWriteSelection,
     #[cfg(all(feature = "web", target_os = "linux"))]
+    server_control_child_mcp: Option<aw_control::OperationKey>,
+    #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_skills: Vec<skills::SkillSpec>,
     #[cfg(all(feature = "web", target_os = "linux"))]
     server_control_harness_list: bool,
@@ -1471,6 +1483,8 @@ impl RunArgs {
             server_control: owner.server_control,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_writes: owner.server_control_writes.unwrap_or_default(),
+            #[cfg(all(feature = "web", target_os = "linux"))]
+            server_control_child_mcp: owner.server_control_child_mcp,
             #[cfg(all(feature = "web", target_os = "linux"))]
             server_control_skills: owner.server_control_skills,
             #[cfg(all(feature = "web", target_os = "linux"))]
@@ -2283,9 +2297,30 @@ fn run_agent_with_shell_containment(
             "--subagent-enabled requires the native single-user CLI",
         ));
     }
-    if wants_host && !args.mcp.is_empty() {
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    let child_mcp = args.server_control_child_mcp.is_some();
+    #[cfg(not(all(feature = "web", target_os = "linux")))]
+    let child_mcp = false;
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    if child_mcp {
+        if !wants_owner || !args.server_control || !args.server_control_writes.agent_create {
+            return Err(Error::Config(
+                "--server-control-child-mcp requires aw agent with the agents.create socket write"
+                    .into(),
+            ));
+        }
+        if args.mcp.allow.is_empty()
+            || !args.mcp.resource_allow.is_empty()
+            || args.mcp.execution_site.is_some()
+        {
+            return Err(Error::Config(
+                "--server-control-child-mcp accepts explicit --mcp-allow tool grants only".into(),
+            ));
+        }
+    }
+    if wants_host && !args.mcp.is_empty() && !child_mcp {
         return Err(Error::Denied(
-            "R5 MCP connections require native single-user Agent mode; not web/owner",
+            "external MCP on an owner requires --server-control-child-mcp",
         ));
     }
     if wants_host && !args.extensions.is_empty() {
@@ -3355,6 +3390,7 @@ fn run_agent_with_shell_containment(
             let workspace = None;
             #[cfg(target_os = "linux")]
             if wants_owner {
+                let owner_runtime = runtime()?;
                 let http = if wants_web {
                     Some(
                         args.listen
@@ -3402,6 +3438,17 @@ fn run_agent_with_shell_containment(
                         let control = host.control_port.take().ok_or(Error::Denied(
                             "--server-control requires the original durable SQLite Agent",
                         ))?;
+                        if let Some(key) = args.server_control_child_mcp {
+                            let workers = host
+                                .agent_create_owner
+                                .as_ref()
+                                .and_then(|creator| creator.child_workers.as_ref())
+                                .ok_or(Error::Denied(
+                                    "selected child MCP requires managed child workers",
+                                ))?;
+                            let tools = owner_runtime.block_on(aw_mcp::prepare_tools(&args.mcp))?;
+                            workers.offer_mcp_tools(key, tools)?;
+                        }
                         Some(Arc::new(
                             Arc::unwrap_or_clone(control).with_harness_skills(control_skills),
                         ))
@@ -3467,7 +3514,7 @@ fn run_agent_with_shell_containment(
                 } else {
                     None
                 };
-                runtime()?.block_on(async {
+                owner_runtime.block_on(async {
                     #[cfg(feature = "net")]
                     let remote_task = remote_control.map(|(store, state_dir, opts)| {
                         let owner_socket = owner_socket.clone();
@@ -5211,7 +5258,7 @@ fn parse_agent_create_request(params: &serde_json::Value) -> Result<aw_store::Ag
 impl StdioAgentCreatePort {
     // Resolve current trusted provider configuration for each call. Both legacy
     // and canonical control entry points reuse this original activation route.
-    fn creator(&self) -> Result<aw::agent_lifecycle::HostAgentCreator> {
+    fn creator(&self, creation_key: Option<&str>) -> Result<aw::agent_lifecycle::HostAgentCreator> {
         let stable_user = self.store.current_user(&self.caller)?;
         let child_actor = aw_store::stable_user_principal(&stable_user.user_id)?;
         let configured = aw::configured_provider_selection_for_actor(
@@ -5220,7 +5267,7 @@ impl StdioAgentCreatePort {
             self.store.clone(),
             self.account_selector.as_deref(),
         )?;
-        let activation = aw::agent_lifecycle::HostAgentActivation::new(
+        let mut activation = aw::agent_lifecycle::HostAgentActivation::new(
             self.store.clone(),
             child_actor,
             configured.selection,
@@ -5228,10 +5275,14 @@ impl StdioAgentCreatePort {
             self.tools.clone(),
             self.router.clone(),
         )?;
-        let activation = match &self.child_workers {
-            Some(workers) => activation.with_child_workers(workers.clone()),
-            None => activation,
-        };
+        if let Some(workers) = &self.child_workers {
+            if let Some(key) = creation_key {
+                if let Some(tools) = workers.mcp_tools_for(key)? {
+                    activation = activation.with_mcp_tools(tools);
+                }
+            }
+            activation = activation.with_child_workers(workers.clone());
+        }
         aw::agent_lifecycle::HostAgentCreator::new(
             self.store.clone(),
             self.caller.clone(),
@@ -5266,14 +5317,15 @@ impl aw_host::AgentCreator for StdioAgentCreatePort {
         operation_key: &str,
         request: aw_store::AgentCreateRequest,
     ) -> Result<aw_store::AgentSnapshot> {
-        self.creator()?.create_keyed(operation_key, request)
+        self.creator(Some(operation_key))?
+            .create_keyed(operation_key, request)
     }
 }
 
 impl aw::headless::AgentCreatePort for StdioAgentCreatePort {
     fn apply(&self, request_id: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         let created = self
-            .creator()?
+            .creator(None)?
             .create(request_id, parse_agent_create_request(&params)?)?;
         Ok(serde_json::json!({
             "ref":created.canonical_ref,

@@ -124,7 +124,7 @@ If the client loses the revision references, enable `--server-control-harness-li
 "$observe" "$SOCKET" "$origin" --list-candidates 1 "$NEXT_AFTER"
 ```
 
-The runnable example supplies a derived revision as `harness_revision` on MCP Work. It includes the application’s review instructions and an explicit list containing only `read`. After losing the create reply, the application recovers the same child with `aw_operations_get` at the parent. The Rust observer checks the creation receipt and the admitted revision. Between Turns the application switches that child back to a base revision with no tools. The follow-up retains the first answer in its conversation history.
+The runnable example supplies a derived revision as `harness_revision` on MCP Work. It requests the application’s review instructions, the native `read` tool and two tools from an external MCP server. The owner grants one of those external tools to this child. After losing the create reply, the application recovers the same child with `aw_operations_get` at the parent. The Rust observer checks the creation receipt and the admitted revision. Between Turns the application switches that child back to a base revision with no tools. The follow-up retains the first answer in its conversation history.
 
 ```sh
 "$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer' --harness "$DERIVED_REVISION" 'Review the change.'
@@ -162,6 +162,33 @@ let candidate = client.harnesses().prepare(&prepare_key, draft).await?;
 ```
 
 Use the resulting revision at creation or activate it between Turns. Previously saved definitions that used the `read-only-v1` and `none-v1` component pins retain their original restrictions and receipts. [Change the same child between Turns](#change-the-same-child-between-turns)
+
+### Give one child an external MCP tool
+
+Choose the child's creation key before starting the Linux owner. Configure the endpoint and grant the remote tool using the existing MCP client flags. This example uses a stdio server that advertises `lookup`.
+
+```sh
+CREATE_KEY="notes-child"
+aw agent --server-socket "$SOCKET" --server-control \
+  --server-control-writes harnesses.prepare,agents.create \
+  --server-control-create-harness --server-control-create-task \
+  --server-control-child-mcp "$CREATE_KEY" \
+  --mcp-stdio "notes=$NOTES_SERVER" --mcp-allow notes:lookup
+```
+
+Use the usual provider and Session options for the owner. `NOTES_SERVER` is the absolute executable path on that host. The owner connects and discovers tools at startup. The creation key scopes its grants to one private child at this parent. The application selects tool names on an ordinary harness revision, through either Rust or MCP.
+
+```json
+{
+  "operation_key": "prepare-notes-tools",
+  "from": "<base-revision>",
+  "changes": {"tools": ["mcp__notes__lookup"]}
+}
+```
+
+Create the child with `operation_key: "notes-child"` and the returned `harness_revision`. For an initial Input, include `task`. The child keeps its own registry and invokes the external tool under its own actor and original Turn journal. An empty tool list hides all declarations. An omitted list inherits the tools the owner grants to this child. A sibling can use the same revision and has only its own grants.
+
+Session replacement or owner shutdown retires the child workers and the external connection. After reopening the Session, Rust and MCP can recover the original receipts and revision. To use the external tool again, start the owner with the endpoint and grant for the same creation key. A saved tool name by itself grants no access.
 
 ### Select a registered Skill for one child
 
@@ -221,7 +248,7 @@ Include `harnesses.activate` in the parent owner's `--server-control-writes`. Ob
 
 For MCP, attach with `--mcp-profile harness --mcp-writes harnesses.activate --mcp-child "$CREATE_KEY"`. Call `aw_harnesses_activate` with the selected `agent_ref`, candidate `revision`, decimal-string `expected_binding`, `boundary: "next_turn"`, and the new `operation_key`. After a lost reply, `aw_operations_get` at the parent returns the committed child binding. A fresh activation needs the live, idle child worker and a revision within its original execution limits. A same-key replay returns the historical receipt even after later switches. After owner restart, explicit replay of the original creation can restore the child at its current binding.
 
-Run the application’s reviewer against the stock owner and Rust observer. The fixture reads a workspace file, attempts an undeclared write, checks the original file contents and exercises both tool selection changes across a restart.
+Run the application’s reviewer against the stock owner and Rust observer. The fixture reads a workspace file, invokes a separately running MCP server and checks an undeclared write. It also exercises a sibling using the same revision and restores the original child after the owner withdraws the external grant.
 
 ```sh
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn

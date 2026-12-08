@@ -674,6 +674,12 @@ pub async fn connect_remote_bridge(endpoint: &Endpoint) -> Result<RemoteBridge> 
     Ok(RemoteBridge { conn })
 }
 
+/// An already discovered handle bound to its server's descriptor revision.
+trait ImportedTool: Tool {
+    fn name(&self) -> &str;
+    fn check_revision(&self) -> Result<()>;
+}
+
 struct RemoteTool {
     spec: ToolSpec,
     revision: u64,
@@ -681,16 +687,25 @@ struct RemoteTool {
     validator: jsonschema::Validator,
     conn: Arc<Connection>,
 }
-impl Tool for RemoteTool {
-    fn spec(&self) -> ToolSpec {
-        self.spec.clone()
+impl ImportedTool for RemoteTool {
+    fn name(&self) -> &str {
+        &self.spec.name
     }
-    fn validate(&self, args: &Value) -> Result<()> {
+    fn check_revision(&self) -> Result<()> {
         if self.conn.revisions.tools.load(Ordering::Acquire) != self.revision {
             return Err(Error::Denied(
                 "MCP tool descriptor changed; reconnect and regrant",
             ));
         }
+        Ok(())
+    }
+}
+impl Tool for RemoteTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        self.check_revision()?;
         if !args.is_object()
             || serde_json::to_vec(args)
                 .map_err(|_| Error::Protocol("invalid MCP arguments"))?
@@ -746,14 +761,23 @@ struct RemoteResource {
     revision: u64,
     conn: Arc<Connection>,
 }
+impl ImportedTool for RemoteResource {
+    fn name(&self) -> &str {
+        &self.spec.name
+    }
+    fn check_revision(&self) -> Result<()> {
+        if self.conn.revisions.resources.load(Ordering::Acquire) != self.revision {
+            return Err(Error::Denied("MCP resource changed; reconnect and regrant"));
+        }
+        Ok(())
+    }
+}
 impl Tool for RemoteResource {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
     fn validate(&self, args: &Value) -> Result<()> {
-        if self.conn.revisions.resources.load(Ordering::Acquire) != self.revision {
-            return Err(Error::Denied("MCP resource changed; reconnect and regrant"));
-        }
+        self.check_revision()?;
         let Some(object) = args.as_object() else {
             return Err(Error::Denied("MCP resource arguments must be an object"));
         };
@@ -1181,12 +1205,53 @@ pub async fn inspect(options: &Options) -> Result<Vec<InspectedTool>> {
     Ok(rows)
 }
 
-/// Connect, discover, validate and explicitly admit current capabilities.
-/// No MCP protocol request occurs if no endpoint was selected.
-pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
+struct GrantedTool {
+    source: ToolSource,
+    tool: Arc<dyn ImportedTool>,
+}
+
+/// Host-selected handles from live MCP sessions. Clones share the sessions and source epochs.
+#[derive(Clone, Default)]
+pub struct PreparedTools {
+    grants: Arc<[GrantedTool]>,
+}
+
+impl PreparedTools {
+    /// Register each handle on this Agent and grant its exact source and effect to the Agent's actor.
+    pub fn install(&self, agent: &mut Agent) -> Result<usize> {
+        if self.grants.is_empty() {
+            return Ok(0);
+        }
+        let previous: BTreeSet<_> = agent.registered_tool_names().into_iter().collect();
+        if previous.len().saturating_add(self.grants.len()) > 32
+            || self
+                .grants
+                .iter()
+                .any(|grant| previous.contains(grant.tool.name()))
+        {
+            return Err(Error::Denied(
+                "MCP source batch collides with existing Agent tools or exceeds registry capacity",
+            ));
+        }
+        // A descriptor may have changed since discovery. Check the whole batch before registration.
+        for grant in self.grants.iter() {
+            grant.tool.check_revision()?;
+        }
+        let actor = agent.actor().clone();
+        for GrantedTool { source, tool } in self.grants.iter() {
+            agent.register_source_tool(tool.clone(), source.clone())?;
+            agent.permit_registered_source_tool(actor.clone(), tool.name(), source)?;
+        }
+        Ok(self.grants.len())
+    }
+}
+
+/// Discover the explicitly granted capabilities on the selected endpoints.
+/// Keep the Tokio runtime serving the transports alive while using the returned handles.
+pub async fn prepare_tools(options: &Options) -> Result<PreparedTools> {
     let (sources, grants) = options.parsed()?;
     if sources.is_empty() {
-        return Ok(0);
+        return Ok(PreparedTools::default());
     }
     let resource_grants: BTreeSet<(String, String)> = options
         .resource_allow
@@ -1288,64 +1353,41 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
             ));
         }
         let source = ToolSource::new(SourceKind::Mcp, spec.id(), epoch()?)?;
-        prepared.push((conn, source, offered_tools, resource_tool, tool_revision));
-    }
-    if grants.iter().any(|grant| !available.contains(grant)) {
-        return Err(Error::Denied("MCP grant names an undiscovered tool"));
-    }
-    // Preflight every selected capability against the existing bounded registry.
-    // A failed batch must not partially register any MCP grant.
-    let previous: BTreeSet<_> = agent.registered_tool_names().into_iter().collect();
-    let selected: Vec<_> = prepared
-        .iter()
-        .flat_map(|(_, _, items, resource, _)| {
-            items
-                .iter()
-                .map(|(_, desc, _)| desc.name.clone())
-                .chain(resource.iter().map(|(desc, _, _)| desc.name.clone()))
-        })
-        .collect();
-    let unique: BTreeSet<_> = selected.iter().collect();
-    if previous.len().saturating_add(selected.len()) > 32
-        || unique.len() != selected.len()
-        || selected.iter().any(|name| previous.contains(name))
-    {
-        return Err(Error::Denied(
-            "MCP source batch collides with existing Agent tools or exceeds registry capacity",
-        ));
-    }
-    let actor = agent.actor().clone();
-    let count = selected.len();
-    for (conn, source, tools, resource, tool_revision) in prepared {
-        for (remote, desc, validator) in tools {
-            let local = desc.name.clone();
-            agent.register_source_tool(
-                Arc::new(RemoteTool {
+        for (remote, desc, validator) in offered_tools {
+            prepared.push(GrantedTool {
+                source: source.clone(),
+                tool: Arc::new(RemoteTool {
                     spec: desc,
                     remote,
                     validator,
                     revision: tool_revision,
                     conn: conn.clone(),
                 }),
-                source.clone(),
-            )?;
-            agent.permit_registered_source_tool(actor.clone(), &local, &source)?;
+            });
         }
-        if let Some((desc, uris, revision)) = resource {
-            let local = desc.name.clone();
-            agent.register_source_tool(
-                Arc::new(RemoteResource {
+        if let Some((desc, uris, revision)) = resource_tool {
+            prepared.push(GrantedTool {
+                source,
+                tool: Arc::new(RemoteResource {
                     spec: desc,
                     allowed: uris,
                     revision,
-                    conn: conn.clone(),
+                    conn,
                 }),
-                source.clone(),
-            )?;
-            agent.permit_registered_source_tool(actor.clone(), &local, &source)?;
+            });
         }
     }
-    Ok(count)
+    if grants.iter().any(|grant| !available.contains(grant)) {
+        return Err(Error::Denied("MCP grant names an undiscovered tool"));
+    }
+    Ok(PreparedTools {
+        grants: prepared.into(),
+    })
+}
+
+/// Connect, discover and admit current capabilities on one Agent.
+pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
+    prepare_tools(options).await?.install(agent)
 }
 #[cfg(test)]
 mod tests {

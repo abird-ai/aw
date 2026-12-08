@@ -745,6 +745,7 @@ pub struct HostAgentActivation {
     selection: ProviderSelection,
     options: AgentOptions,
     tools: aw_tools_adapter::LocalToolOptions,
+    mcp_tools: Option<aw_mcp::PreparedTools>,
     router: Arc<agent_jobs::Router>,
     child_workers: Option<Arc<ChildAgentWorkers>>,
     #[cfg(feature = "workspace")]
@@ -786,11 +787,18 @@ impl HostAgentActivation {
             selection,
             options,
             tools,
+            mcp_tools: None,
             router,
             child_workers: None,
             #[cfg(feature = "workspace")]
             source_host: None,
         })
+    }
+
+    /// Install the host's live MCP grants on this source-free receiver at startup.
+    pub fn with_mcp_tools(mut self, tools: aw_mcp::PreparedTools) -> Self {
+        self.mcp_tools = Some(tools);
+        self
     }
 
     /// Retain the original child drivers until this creation binding retires.
@@ -904,6 +912,12 @@ impl HostAgentActivation {
         wake: StartupWake,
     ) -> Result<Option<BoundAgentDriver>> {
         let binding = self.binding_for(canonical_ref)?;
+        let native_source = self.uses_native_source();
+        if native_source && self.mcp_tools.is_some() {
+            return Err(Error::Denied(
+                "native source execution cannot install external MCP tools",
+            ));
+        }
         if self.router.has_live_owner(canonical_ref)? {
             if source_open.is_some() {
                 return Err(Error::Conflict("source Agent already has a live owner"));
@@ -919,7 +933,6 @@ impl HostAgentActivation {
         // gate before ambient tools are configured. The explicit native
         // route instead builds from read-only immutable Session metadata,
         // then activates its exact journal under the actual live policy.
-        let native_source = self.uses_native_source();
         if !native_source && source_open.is_some() {
             return Err(Error::Denied(
                 "explicit source opening requires a native host",
@@ -986,6 +999,9 @@ impl HostAgentActivation {
             creation_harness::CreationCeiling::new(&ceiling, agent.options().max_output_bytes)
         });
         if !native_source {
+            if let Some(tools) = &self.mcp_tools {
+                tools.install(&mut agent)?;
+            }
             install_creation_harness(
                 &self.store,
                 &self.actor,

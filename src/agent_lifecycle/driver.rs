@@ -557,6 +557,7 @@ pub struct ChildAgentWorkers(Mutex<Option<ChildDrivers>>);
 #[derive(Default)]
 struct ChildDrivers {
     drivers: Vec<BoundAgentDriver>,
+    mcp_tools: Option<(aw_control::OperationKey, aw_mcp::PreparedTools)>,
     failure: Option<Error>,
 }
 
@@ -567,16 +568,49 @@ impl Default for ChildAgentWorkers {
 }
 
 impl ChildAgentWorkers {
+    fn lock_children(&self) -> Result<std::sync::MutexGuard<'_, Option<ChildDrivers>>> {
+        self.0
+            .lock()
+            .map_err(|_| Error::Storage("child driver lock poisoned"))
+    }
+
+    /// Offer the already-connected tools to one child of this creation binding.
+    pub fn offer_mcp_tools(
+        &self,
+        key: aw_control::OperationKey,
+        tools: aw_mcp::PreparedTools,
+    ) -> Result<()> {
+        let mut slot = self.lock_children()?;
+        let children = slot
+            .as_mut()
+            .ok_or(Error::Unavailable("child worker owner retired"))?;
+        if children.mcp_tools.is_some() {
+            return Err(Error::Conflict("child MCP tools already configured"));
+        }
+        children.mcp_tools = Some((key, tools));
+        Ok(())
+    }
+
+    /// Look up the live offer under the child's original creation key.
+    pub fn mcp_tools_for(&self, key: &str) -> Result<Option<aw_mcp::PreparedTools>> {
+        let slot = self.lock_children()?;
+        let children = slot
+            .as_ref()
+            .ok_or(Error::Unavailable("child worker owner retired"))?;
+        Ok(children
+            .mcp_tools
+            .as_ref()
+            .filter(|(offered, _)| offered.as_str() == key)
+            .map(|(_, tools)| tools.clone()))
+    }
+
     pub(super) fn activate(
         &self,
         start: impl FnOnce() -> Result<Option<BoundAgentDriver>>,
     ) -> Result<Option<ActivatedHostAgent>> {
         // Serialize the live-owner probe, journal activation and driver handoff
         // with same-key retries and binding retirement.
-        let mut slot = self
-            .0
-            .lock()
-            .map_err(|_| Error::Storage("child driver lock poisoned"))?;
+        let mut slot = self.lock_children()?;
         let children = slot
             .as_mut()
             .ok_or(Error::Unavailable("child worker owner retired"))?;
@@ -609,9 +643,7 @@ impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
         // Clone the exact live port before waiting, so other workers and
         // retirement do not contend on this child's native preparation.
         let port = self
-            .0
-            .lock()
-            .map_err(|_| Error::Storage("child driver lock poisoned"))?
+            .lock_children()?
             .as_ref()
             .and_then(|children| {
                 children.drivers.iter().rev().find(|driver| {
@@ -631,18 +663,19 @@ impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
 
     fn retire(&self) -> Result<()> {
         let mut slot = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(ChildDrivers { drivers, failure }) = slot.take() else {
+        let Some(children) = slot.take() else {
             return Ok(());
         };
         drop(slot);
         // Signal all before waiting on any admitted Turn. Joining withdraws
         // only the matching live registrations and preserves Store custody.
-        for driver in &drivers {
+        for driver in &children.drivers {
             driver.wake.request_stop();
         }
-        drivers
+        children
+            .drivers
             .into_iter()
-            .fold(failure.map_or(Ok(()), Err), |result, driver| {
+            .fold(children.failure.map_or(Ok(()), Err), |result, driver| {
                 result.and(driver.shutdown())
             })
     }

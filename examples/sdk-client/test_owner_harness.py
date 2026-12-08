@@ -3,16 +3,23 @@ import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
 import json
+import os
+import select
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 
-from test_owner_copy import Provider, mcp_connection, native_connection, owner_env, stop_owner, submit_losing_reply, wait_for_socket
+from test_owner_copy import Provider, mcp_connection, native_connection, owner_env, reset_view, stop_owner, submit_losing_reply, wait_for_socket
 from test_owner_delegation import REVIEW, child_definition
 from test_owner_resume_run import settled_input, tool
 
 
+REMOTE_TOOL = "mcp__notes__aw_system_describe"
+UNGRANTED_TOOL = "mcp__notes__aw_operations_get"
+REQUESTED_TOOLS = ["read", REMOTE_TOOL, UNGRANTED_TOOL]
+SIBLING_TASK = "Which tools can the sibling use?"
+WITHDRAWN_TASK = "Which selected tools are still available?"
 SKILL_NAME = "concise-feedback"
 SKILL_TEXT = "Keep the review to one sentence."
 UPDATED_SKILL_TEXT = "Conclude with a paragraph of suggested changes."
@@ -36,35 +43,43 @@ class ReviewerProvider(Provider):
         last = messages[-1]
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         assert REVIEW.instruction in system, system
-        assert system.count(SKILL_TEXT) == (1 if number <= 3 or number == 6 else 0), system
         assert UPDATED_SKILL_TEXT not in system and PRIVATE_SKILL_TEXT not in system, system
-        if number <= 3:
-            assert self.offered == {"read"}, self.offered
+        if number <= 4:
+            assert system.count(SKILL_TEXT) == 1 and self.offered == {"read", REMOTE_TOOL}, (system, self.offered)
         if number == 1:
             assert last["role"] == "user" and REVIEW.task in last["content"], last
             self.completion(tool=("read", {"path": NOTE}))
         elif number == 2:
             assert last["role"] == "tool" and NOTE_TEXT in last["content"], last
-            # A provider can still propose a tool absent from its declarations.
-            self.completion(tool=("write", {"path": NOTE, "content": "changed"}), allow_undeclared=True)
+            self.completion(tool=(REMOTE_TOOL, {}))
         elif number == 3:
+            assert last["role"] == "tool", last
+            description, _ = json.JSONDecoder().raw_decode(last["content"])
+            assert description["api_version"] == 2 and "operations.get" in description["capabilities"]["methods"], description
+            self.server.peer_origin = description["origin_agent_ref"]
+            self.completion(tool=("write", {"path": NOTE, "content": "changed"}), allow_undeclared=True)
+        elif number == 4:
             assert last["role"] == "tool" and "not declared" in last["content"], last
             self.completion(answer=REVIEW.answer)
-        elif number == 4:
-            assert not self.offered, self.offered
-            assert last["role"] == "user" and FOLLOW_UP in last["content"], last
-            assert any(m["role"] == "assistant" and REVIEW.answer in m["content"] for m in messages), messages
-            self.server.entered.set()
-            assert self.server.release.wait(30), "follow-up did not finish"
-            self.completion(answer=FOLLOW_UP_ANSWER)
-        elif number == 5:
-            assert not self.offered, self.offered
-            assert last["role"] == "user" and COLD_TASK in last["content"], last
-            self.completion(answer=COLD_ANSWER)
         else:
-            assert number == 6 and last["role"] == "user" and RESTORED_TASK in last["content"], last
-            assert self.offered == {"ls", "read", "write"}, self.offered
-            self.completion(answer=RESTORED_ANSWER)
+            assert last["role"] == "user", last
+            prompt = last["content"]
+            if FOLLOW_UP in prompt:
+                assert not self.offered and SKILL_TEXT not in system
+                assert any(m["role"] == "assistant" and REVIEW.answer in m["content"] for m in messages), messages
+                self.server.entered.set()
+                assert self.server.release.wait(30), "follow-up did not finish"
+                self.completion(answer=FOLLOW_UP_ANSWER)
+            elif SIBLING_TASK in prompt or WITHDRAWN_TASK in prompt:
+                assert self.offered == {"read"} and system.count(SKILL_TEXT) == 1, (self.offered, system)
+                self.completion(answer="Only read is available.")
+            elif COLD_TASK in prompt:
+                assert not self.offered and SKILL_TEXT not in system
+                self.completion(answer=COLD_ANSWER)
+            else:
+                assert RESTORED_TASK in prompt and system.count(SKILL_TEXT) == 1, (last, system)
+                assert self.offered == {"ls", "read", "write"}, self.offered
+                self.completion(answer=RESTORED_ANSWER)
 
 
 def exercise(root, aw, observer, provider):
@@ -100,7 +115,7 @@ def exercise(root, aw, observer, provider):
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
             try:
                 wait_for_socket(owner, path)
-                yield run([*attach, "--attach-control-origin"]).decode().strip()
+                yield run([*attach, "--attach-control-origin"]).decode().strip(), owner
             finally:
                 stop_owner(owner)
 
@@ -113,6 +128,18 @@ def exercise(root, aw, observer, provider):
                 assert json.loads(stream.readline())["error"]["code"] == "unsupported"
 
     key, title = "create-reviewer", "Selected reviewer"
+    peer_state = root / "external-state"
+    peer_args = ["mcp", "serve", "--stdio", "--mcp-profile", "inspect", "--state-dir", peer_state,
+                 "--provider-profile", "llama", "--model-id", "fixture",
+                 "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
+    peer_options = ["--server-control-child-mcp", key, "--mcp-stdio", f"notes={aw}",
+                    # The revision selects describe, omits agents.get, and requests an ungranted operations.get.
+                    "--mcp-allow", "notes:aw_system_describe", "--mcp-allow", "notes:aw_agents_get"]
+    for arg in peer_args:
+        peer_options += ["--mcp-arg", f"notes={arg}"]
+    for var in env:
+        if var.startswith("XDG_") or var == "HOME":
+            peer_options += ["--mcp-pass-env", f"notes={var}"]
     listing = ("harnesses.list", {"limit": 1})
 
     def check_withheld(call, probe, spec):
@@ -123,7 +150,7 @@ def exercise(root, aw, observer, provider):
         assert tool(call, "aw_operations_get", operation_key=probe)["operation"] is None
 
     def skill_request(name):
-        return {"from": base["revision"], "changes": {"append_skill": name, "tools": ["read"]}}
+        return {"from": base["revision"], "changes": {"append_skill": name, "tools": REQUESTED_TOOLS}}
 
     def check_skill_withheld(call, op_key, name):
         denied = call("tools/call", {"name": "aw_harnesses_prepare", "arguments": {
@@ -143,7 +170,7 @@ def exercise(root, aw, observer, provider):
         assert before["definition"]["instructions"] == [REVIEW.instruction]
         assert before["definition"]["toolset"] == after["definition"]["toolset"]
         assert before["definition"]["tools"] == []
-        assert after["definition"]["tools"] == ["read"]
+        assert after["definition"]["tools"] == sorted(REQUESTED_TOOLS)
         assert after["definition"]["instructions"] == [REVIEW.instruction, SKILL_TEXT]
         assert str(skill_source) not in json.dumps(after["definition"])
         diff = tool(read, "aw_harnesses_diff", before=before["revision"], after=after["revision"])
@@ -154,7 +181,7 @@ def exercise(root, aw, observer, provider):
 
     with foreground("harnesses.prepare,harnesses.activate,agents.create,agents.send", "--server-control-create-task",
                     "--server-control-child-agents", "--server-control-create-harness", "--server-control-child-send", "--server-control-harness-reads",
-                    "--server-control-harness-list", "--server-control-skill", SKILL_NAME) as origin:
+                    "--server-control-harness-list", "--server-control-skill", SKILL_NAME, *peer_options) as (origin, owner):
         session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
         same_session = ["--session-id", session]
         rust = [observer, path, origin]
@@ -168,7 +195,7 @@ def exercise(root, aw, observer, provider):
             catalog = {t["name"] for t in author("tools/list", {})["result"]["tools"]}
             assert catalog == RECEIPT_TOOLS | HARNESS_READS | HARNESS_LIST | {"aw_harnesses_prepare"}, catalog
             empty = child_definition(REVIEW, tools=[])
-            empty["limits"].update(max_model_rounds=3, max_tool_calls=2)
+            empty["limits"].update(max_model_rounds=4, max_tool_calls=3)
 
             def prepare_losing_reply(operation_key, params):
                 with mcp_connection(harness, root, env) as (_, send, _):
@@ -180,7 +207,7 @@ def exercise(root, aw, observer, provider):
             assert json.loads(run([*rust, "--recover-prepare", "prepare"])) == base
             check_skill_withheld(author, "unexported-skill", "private-skill")
             candidate = prepare_losing_reply("alternative", skill_request(SKILL_NAME))
-            replay_skill = [*rust, "--prepare-skill", "alternative", base["revision"], SKILL_NAME, "read"]
+            replay_skill = [*rust, "--prepare-skill", "alternative", base["revision"], SKILL_NAME, *REQUESTED_TOOLS]
             assert json.loads(run(replay_skill)) == candidate
             assert base["scope_agent_ref"] == candidate["scope_agent_ref"] == origin
             assert base["revision"] != candidate["revision"] and base["digest"] != candidate["digest"]
@@ -212,7 +239,14 @@ def exercise(root, aw, observer, provider):
         assert original["initial_input"] == settled and original["agent_ref"] == published["agent_ref"]
         assert json.loads(run([*rust, "--recover-create", key])) == json.loads(run([*create, revision, REVIEW.task])) == original
         assert b"Conflict" in run([*create, base["revision"], REVIEW.task], denied=True)
-        assert provider.calls == 3 and note.read_text() == NOTE_TEXT
+        assert provider.calls == 4 and note.read_text() == NOTE_TEXT and provider.peer_origin != origin
+
+        # Keep the exact process identity across Session replacement.
+        children = {pid for entry in Path(f"/proc/{owner.pid}/task").glob("*/children")
+                    for pid in entry.read_text().split()}
+        peer_pid, = (pid for pid in children if os.fsencode(peer_state) in
+                     Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"))
+        peer_fd = os.pidfd_open(int(peer_pid))
 
         child = original["agent_ref"]
         check_raw_reads_withheld({"op": "attach_control", "origin": origin}, [
@@ -272,7 +306,7 @@ def exercise(root, aw, observer, provider):
         assert json.loads(run(replay_activation)) == changed
         assert b"Conflict" in run([*activate, "stale-binding", expected_binding, revision], denied=True)
         assert json.loads(run([*rust, "--operation", "stale-binding"])) is None
-        assert provider.calls == 3
+        assert provider.calls == 4
 
         send_key = "review-follow-up"
         child_work = [*mcp, "--mcp-profile", "work", "--mcp-writes", "agents.send", "--mcp-child", key]
@@ -308,7 +342,23 @@ def exercise(root, aw, observer, provider):
                 provider.release.set()
             follow_up = settled_input(selected, send_key)
             assert follow_up["request_id"] == replay["request_id"] and follow_up["turn_id"] == "2"
-            assert provider.calls == 4
+            assert provider.calls == 5
+
+        sibling_key = "sibling-with-same-revision"
+        sibling = json.loads(run([*rust, "--create-agent", sibling_key, "Sibling", "--harness", revision, SIBLING_TASK]))
+        with mcp_connection(work, root, env) as (lookup, _, _):
+            assert settled_input(lookup, sibling_key, "agents.create")["turn_id"] == "1"
+            assert sibling["agent_ref"] != child and provider.calls == 6
+            try:
+                assert not select.select([peer_fd], [], [], 0)[0], "peer exited before Session replacement"
+                snapshot = json.loads(run([*attach, "--attach-snapshot"]))
+                reset_view(path, snapshot["revision"])
+                assert select.select([peer_fd], [], [], 5)[0], "external MCP server survived Session replacement"
+                assert owner.poll() is None
+            finally:
+                os.close(peer_fd)
+            stale = lookup("tools/call", {"name": "aw_operations_get", "arguments": {"operation_key": key}})["result"]
+            assert stale["isError"] and stale["structuredContent"]["code"] == "unavailable", stale
 
     # The same registered name now has different bytes and later owners do not export it.
     skill_source.write_text(UPDATED_SKILL_TEXT)
@@ -316,7 +366,7 @@ def exercise(root, aw, observer, provider):
                    ("harnesses.diff", {"before": base["revision"], "after": revision}))
 
     with foreground("agents.create,agents.send,harnesses.activate", "--server-control-create-task",
-                    "--server-control-child-send", *same_session) as reopened:
+                    "--server-control-child-send", *same_session) as (reopened, _):
         assert reopened == origin
         assert json.loads(run(replay_activation)) == changed
         run([*activate, "cold-activate", "2", revision], denied=True)
@@ -339,7 +389,7 @@ def exercise(root, aw, observer, provider):
             check_withheld(limited, "withheld", spec)
 
     # Reopen with metadata-only Harness access; child inspection still has its own scope.
-    with foreground("none", "--server-control-harness-list", "--server-control-child-turns", *same_session) as reopened:
+    with foreground("none", "--server-control-harness-list", "--server-control-child-turns", *same_session) as (reopened, _):
         assert reopened == origin
         with mcp_connection(read_harness, root, env) as (read, _, _):
             assert {t["name"] for t in read("tools/list", {})["result"]["tools"]} == RECEIPT_TOOLS | HARNESS_LIST
@@ -348,10 +398,10 @@ def exercise(root, aw, observer, provider):
         check_raw_reads_withheld({"op": "attach_control", "origin": origin}, exact_reads)
         check_raw_reads_withheld({"op": "attach_child_turn", "origin": origin, "creation_key": key}, [listing])
         check_raw_reads_withheld({"op": "attach_child", "origin": origin, "creation_key": key, "send_key": send_key}, [listing])
-        assert provider.calls == 4
+        assert provider.calls == 6
 
     with foreground("none", "--server-control-child-turns", "--server-control-harness-reads",
-                    "--server-control-child-agents", *same_session) as reopened:
+                    "--server-control-child-agents", *same_session) as (reopened, _):
         assert reopened == origin
         cold = json.loads(run(observe))
         with mcp_connection(inspect_child, root, env) as (read, _, _):
@@ -366,7 +416,7 @@ def exercise(root, aw, observer, provider):
                 recovered = tool(read, "aw_operations_get", operation_key=prepare_key)["operation"]["value"]
                 assert recovered == json.loads(run([*rust, "--recover-prepare", prepare_key])) == receipt
             assert inspect_candidates(read, summaries) == reviewed
-            assert provider.calls == 4
+            assert provider.calls == 6
         check_raw_reads_withheld({"op": "attach_control", "origin": origin}, [listing])
         check_raw_reads_withheld({"op": "attach_child_turn", "origin": origin, "creation_key": key}, exact_reads)
         run_result = json.loads(run([*rust, "--resume-child", key]))
@@ -400,9 +450,9 @@ def exercise(root, aw, observer, provider):
     # Restore this exact child, then check its original host ceiling on the live worker.
     with foreground("agents.create,agents.send,harnesses.prepare,harnesses.activate", "--server-control-create-task",
                     "--server-control-create-harness", "--server-control-child-send", "--server-control-child-turns",
-                    *same_session) as reopened:
+                    *same_session) as (reopened, _):
         assert reopened == origin and json.loads(run([*create, revision, REVIEW.task])) == original
-        assert provider.calls == 4
+        assert provider.calls == 6
 
         def check_next_turn(send_key, task, turn_id, answer, binding):
             run([*rust, "--send-child", key, send_key, task])
@@ -413,6 +463,8 @@ def exercise(root, aw, observer, provider):
             assert final["admitted_harness"]["binding"] == binding
 
         check_next_turn("after-wake", COLD_TASK, "3", COLD_ANSWER, changed["binding"])
+        restored = json.loads(run([*activate, "reselect-remote", "2", revision]))
+        check_next_turn("without-remote", WITHDRAWN_TASK, "4", "Only read is available.", restored["binding"])
         with mcp_connection(harness, root, env) as (author, _, _):
             assert json.loads(run(replay_skill)) == candidate
             assert tool(author, "aw_operations_get", operation_key="alternative")["operation"]["value"] == candidate
@@ -423,21 +475,22 @@ def exercise(root, aw, observer, provider):
                             **{"from": candidate["revision"], "changes": {"tools": None, "limits": limits}})
             too_large = with_rounds(32)
             two_rounds = with_rounds(2)
-        run([*activate, "change-rounds", "2", too_large["revision"]], denied=True)
+        run([*activate, "change-rounds", "3", too_large["revision"]], denied=True)
         assert json.loads(run([*rust, "--operation", "change-rounds"])) is None
-        updated = json.loads(run([*activate, "change-rounds", "2", two_rounds["revision"]]))
-        assert updated["binding"] == {"agent_ref": child, "binding_revision": "3",
+        updated = json.loads(run([*activate, "change-rounds", "3", two_rounds["revision"]]))
+        assert updated["binding"] == {"agent_ref": child, "binding_revision": "4",
                                       "revision": two_rounds["revision"], "digest": two_rounds["digest"]}
         assert json.loads(run(replay_activation)) == changed
-        assert provider.calls == 5
-        check_next_turn("after-restore", RESTORED_TASK, "4", RESTORED_ANSWER, updated["binding"])
+        assert provider.calls == 8
+        check_next_turn("after-restore", RESTORED_TASK, "5", RESTORED_ANSWER, updated["binding"])
 
     with mcp_connection([aw, "mcp", "serve", "--stdio", "--mcp-profile", "inspect", *args, *same_session],
                         root, env, expect_resources=True) as (inspect, _, _):
         page = tool(inspect, "aw_agents_list", project_ref=origin.rsplit("/", 1)[0], limit=64)
         assert page["next_after"] is None, page
-        assert sorted(a["agent_ref"] for a in page["agents"]) == sorted([origin, original["agent_ref"]]), page
-    assert provider.calls == 6 and note.read_text() == NOTE_TEXT
+        assert [a["agent_ref"] for a in page["agents"] if a["title"] == title] == [child], page
+        assert [a["agent_ref"] for a in page["agents"] if a["title"] == "Sibling"] == [sibling["agent_ref"]], page
+    assert provider.calls == 9 and note.read_text() == NOTE_TEXT
 
 
 if __name__ == "__main__":
@@ -453,6 +506,6 @@ if __name__ == "__main__":
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("One child selected a registered skill and read, refused an undeclared write, and ran two Turns without "
-          "the skill or any tools. After restart it recovered the original skill text and host tools. "
-          "Four Turns, six fixture calls, zero from preparation, activation, replay or observation.")
+    print("One selected child called the external MCP tool. Its sibling used the same revision and saw only read. "
+          "Empty selection hid all tools; the saved revision respected withdrawal after restart. "
+          "Six Turns, nine fixture calls, zero from preparation, activation, replay or observation.")
