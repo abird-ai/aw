@@ -188,12 +188,15 @@ receipts. It cannot invoke providers/tools outside the original admission and
 journal boundary. Keep pipeline sequencing, Actor collaboration and finite
 batch Graph execution distinct, including the current nested-batch restriction.
 
-First workflows: plan/work/review with a bounded repair count; specialist
-delegation with an explicit join; route selection among authorized models.
-Use existing planner/reviewer and foundation action contracts. A genuinely new
-inner round-decision behavior may justify a narrow versioned capability at an
-existing safe point; it must not force a redesign of common service, registry,
-authority or lifecycle contracts. Do not prebuild a universal strategy framework.
+Exercise plan/work/review with an application-defined repair limit, specialist
+delegation with an explicit join, and routing among authorized models as SDK recipes.
+A reviewer is an ordinary Agent created with a selected harness. The user supplies
+its instructions, allowed tools and optional skills or MCP tools. The host grants
+access and enforces execution, disclosure and spending limits. The calling
+application interprets the answer and owns any approval or repair workflow.
+Use the same Agent, Input, Turn and receipt paths as other roles. Extend a shared
+primitive only when a concrete consumer exposes a missing capability. The
+historical guardian executor and its stored records have existing callers.
 
 Stop/continue decisions are bounded proposals at existing safe points.
 Hook Next/Defer semantics and the original continuation owner remain unchanged.
