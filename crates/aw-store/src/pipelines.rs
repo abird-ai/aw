@@ -1812,6 +1812,7 @@ mod tests {
         });
         let definition = HarnessDefinition {
             definition_schema: 1,
+            tools: None,
             hooks: None,
             name: "first".into(),
             instructions: vec!["private instruction".into()],

@@ -492,6 +492,7 @@ fn base_definition() -> HarnessDefinition {
     });
     HarnessDefinition {
         definition_schema: 2,
+        tools: None,
         hooks: Some(vec![]),
         name: "native precise assistant".into(),
         instructions: vec![

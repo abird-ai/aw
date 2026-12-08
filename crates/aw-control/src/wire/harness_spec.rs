@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(untagged)]
 pub enum HarnessSpec {
     Definition(Box<PrepareHarnessRequest>),
-    Derived(DeriveHarnessRequest),
+    Derived(Box<DeriveHarnessRequest>),
 }
 
 impl From<HarnessDefinition> for HarnessSpec {
@@ -26,7 +26,7 @@ impl From<PrepareHarnessRequest> for HarnessSpec {
 
 impl From<DeriveHarnessRequest> for HarnessSpec {
     fn from(request: DeriveHarnessRequest) -> Self {
-        Self::Derived(request)
+        Self::Derived(Box::new(request))
     }
 }
 
@@ -34,7 +34,7 @@ impl From<HarnessSpec> for Call {
     fn from(request: HarnessSpec) -> Self {
         match request {
             HarnessSpec::Definition(request) => Self::HarnessesPrepare(request),
-            HarnessSpec::Derived(request) => Self::HarnessesPrepareDerived(Box::new(request)),
+            HarnessSpec::Derived(request) => Self::HarnessesPrepareDerived(request),
         }
     }
 }
@@ -63,6 +63,18 @@ pub struct HarnessChanges {
     pub limits: Option<HarnessLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repin: Option<ComponentRepin>,
+    /// Omitted keeps the base ceiling, null restores inheritance, and an array
+    /// replaces the allowed model tool names.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "harness::deserialize_present"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::harness_tools_edit_schema")
+    )]
+    pub tools: Option<Option<Vec<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,9 +102,21 @@ impl HarnessChanges {
         if let Some(limits) = self.limits {
             limits.validate()?;
         }
+        if let Some(Some(tools)) = &self.tools {
+            harness::validate_tools(tools)?;
+        }
         if let Some(repin) = &self.repin {
             repin.expected.validate()?;
             super::values::identifier(&repin.revision, harness::MAX_COMPONENT_REVISION_BYTES)?;
+        }
+        Ok(())
+    }
+
+    /// Canonical edit intent for same-key replay before access to the base definition.
+    pub fn normalize(&mut self) -> Result<(), ValidationError> {
+        self.validate()?;
+        if let Some(Some(tools)) = &mut self.tools {
+            tools.sort_unstable();
         }
         Ok(())
     }
@@ -111,6 +135,9 @@ impl HarnessChanges {
         }
         if let Some(repin) = self.repin {
             base.repin_component(&repin.expected, &repin.revision)?;
+        }
+        if let Some(tools) = self.tools {
+            base.tools = tools;
         }
         Ok(base)
     }

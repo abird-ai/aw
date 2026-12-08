@@ -995,7 +995,7 @@ impl AttachedOwner {
                 .await
                 .map(ResultValue::HarnessesPrepare),
             (Call::HarnessesPrepareDerived(spec), Some(key)) => client
-                .harnesses_prepare(key, *spec)
+                .harnesses_prepare(key, aw_control::HarnessSpec::Derived(spec))
                 .await
                 .map(ResultValue::HarnessesPrepare),
             (Call::HarnessesActivate(activate), Some(key)) => client

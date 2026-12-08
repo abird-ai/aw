@@ -198,6 +198,12 @@ explicit project-owner authorization. Historical planner, team and review
 records support inspection. Exercise new roles through the same Agent, Input,
 Turn and receipt paths.
 
+A Toolset pin identifies the installed implementation. The application declares
+its model-facing policy as an optional list of tool names in the harness. An
+empty list selects none. Omission inherits the selected Toolset under current
+host grants. Keep named policy collections in application configuration.
+[Stock Rust and MCP example](../../../examples/sdk-client/README.md#choose-the-childs-tools)
+
 Stop/continue decisions are bounded proposals at existing safe points.
 Hook Next/Defer semantics and the original continuation owner remain unchanged.
 An incompatible continuation after code loss is unavailable, never a newly

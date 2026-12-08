@@ -383,6 +383,25 @@ pub(super) fn harness_hooks_schema(generator: &mut SchemaGenerator) -> Schema {
     schema
 }
 
+pub(super) fn harness_tools_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "maxItems": MAX_HARNESS_TOOLS,
+        "uniqueItems": true,
+        "items": {
+            "type": "string", "minLength": 1,
+            "maxLength": aw_agent_kernel::capability::MAX_NAME_BYTES,
+            "pattern": "^[A-Za-z0-9_.-]+$"
+        }
+    })
+}
+
+pub(super) fn harness_tools_edit_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = harness_tools_schema(generator);
+    schema.insert("type".into(), serde_json::json!(["array", "null"]));
+    schema
+}
+
 impl HarnessDefinition {
     /// Bounded portable authoring shape; normalization checks graph semantics.
     pub fn schema() -> Value {

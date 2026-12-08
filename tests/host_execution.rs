@@ -233,6 +233,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     });
     let definition = HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         name: "fresh child".into(),
         instructions: vec!["Use the child's instructions.".into()],
         components: [&context_root, &strategy, &route, &toolset]

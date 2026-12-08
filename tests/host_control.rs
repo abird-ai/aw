@@ -158,6 +158,7 @@ fn harness_definition() -> aw_control::HarnessDefinition {
     });
     HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         hooks: None,
         name: "private fixture".into(),
         instructions: vec![format!(
@@ -314,6 +315,7 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         route: components[2].component.clone(),
         toolset: components[3].component.clone(),
         definition_schema: 1,
+        tools: None,
         name: "fixed".into(),
         instructions: vec!["Default instructions".into()],
         hooks: None,

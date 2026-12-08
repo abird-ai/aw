@@ -433,7 +433,7 @@ impl DiffHarnessResult {
 
 impl HarnessDiff {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.fields.len() > 9
+        if self.fields.len() > 10
             || self.settings.len() > MAX_HARNESS_SETTINGS * 2
             || self.components.len() > MAX_HARNESS_COMPONENTS * 2
             || self
@@ -512,6 +512,7 @@ mod tests {
         });
         HarnessDefinition {
             definition_schema: 1,
+            tools: None,
             name: "candidate".into(),
             instructions: vec!["Preserve exact semantics.".into()],
             context: refs[0].clone(),

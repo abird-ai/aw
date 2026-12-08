@@ -29,14 +29,16 @@ PLAN = RoleExample("planner", "Give an ordered plan with a check for each step."
                    "Plan the boundary fix.", "1. Reproduce the empty input. 2. Fix and rerun the case.")
 
 
-def child_definition(example, *, toolset="fixed-v1"):
+def child_definition(example, *, tools=None):
     slots = {role: {"role": role, "owner": "aw.cli", "id": "created-agent", "revision": "fixed-v1",
                     "contract_version": 1} for role in ("context", "strategy", "route", "toolset")}
-    slots["toolset"]["revision"] = toolset
-    return {"definition_schema": 1, "name": example.name, "instructions": [example.instruction],
-            **slots, "components": [{"component": slot} for slot in slots.values()],
-            "limits": {"max_model_rounds": 1, "max_tool_calls": 0, "max_children": 64,
-                       "max_depth": 8, "max_output_bytes": 4096}}
+    definition = {"definition_schema": 1, "name": example.name, "instructions": [example.instruction],
+                  **slots, "components": [{"component": slot} for slot in slots.values()],
+                  "limits": {"max_model_rounds": 1, "max_tool_calls": 0, "max_children": 64,
+                             "max_depth": 8, "max_output_bytes": 4096}}
+    if tools is not None:
+        definition["tools"] = tools
+    return definition
 
 
 class DelegationProvider(Provider):
@@ -47,7 +49,7 @@ class DelegationProvider(Provider):
         last = messages[-1]
         if number == 1:
             assert last["role"] == "user" and example.parent_task() in last["content"], last
-            definition = child_definition(example, toolset=self.server.toolset)
+            definition = child_definition(example, tools=self.server.child_tools)
             definition["limits"]["max_tool_calls"] = 1
             self.completion(tool=("harness", {"operation_key": f"prepare-{example.name}", "definition": definition}))
         elif number == 2:
@@ -58,8 +60,8 @@ class DelegationProvider(Provider):
         elif number == 3:
             assert last["role"] == "user" and example.task in last["content"], last
             assert any(example.instruction in m["content"] for m in messages if m["role"] == "system"), messages
-            if self.server.toolset == "read-only-v1":
-                # A nonzero call budget and a read Toolset still require a child filesystem grant.
+            if self.server.child_tools is not None:
+                # Selecting a tool and budgeting a call cannot grant filesystem access.
                 assert not request.get("tools"), request.get("tools")
             self.completion(answer=example.answer, usage={"prompt_tokens": 6, "completion_tokens": 4})
         else:
@@ -150,9 +152,9 @@ if __name__ == "__main__":
     parser.add_argument("--aw", required=True, type=Path)
     parser.add_argument("--observer", required=True, type=Path)
     args = parser.parse_args()
-    for example, toolset in ((REVIEW, "fixed-v1"), (PLAN, "read-only-v1")):
+    for example, tools in ((REVIEW, None), (PLAN, ["read"])):
         with tempfile.TemporaryDirectory(prefix="aw-delegate-") as tmp, HTTPServer(("127.0.0.1", 0), DelegationProvider) as server:
-            server.example, server.toolset, server.calls = example, toolset, 0
+            server.example, server.child_tools, server.calls = example, tools, 0
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 exercise(Path(tmp), args.aw.resolve(), args.observer.resolve(), server)

@@ -3907,6 +3907,7 @@ pub(crate) fn fixture_harness_definition() -> aw_control::HarnessDefinition {
     });
     HarnessDefinition {
         definition_schema: 2,
+        tools: None,
         hooks: Some(vec![]),
         name: "native root driver".into(),
         instructions: vec!["Original driver instructions.".into()],

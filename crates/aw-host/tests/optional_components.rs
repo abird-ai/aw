@@ -187,6 +187,7 @@ fn graph() -> HarnessDefinition {
     .map(component);
     HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         name: "baseline".into(),
         instructions: vec!["Answer the case.".into()],
         context: roots[0].clone(),

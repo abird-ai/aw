@@ -1186,7 +1186,7 @@ impl ToolRegistry {
         self.tools.get(name).map(|item| item.registered_revision)
     }
     pub fn visible(&self, actor: &PrincipalId, policy: &ToolPolicy) -> Vec<ToolSpec> {
-        self.visible_selected(actor, policy, None)
+        self.visible_selected(actor, policy, None, u32::MAX)
     }
 
     pub(crate) fn visible_selected(
@@ -1194,14 +1194,17 @@ impl ToolRegistry {
         actor: &PrincipalId,
         policy: &ToolPolicy,
         selection: Option<&ToolSelection>,
+        visible_mask: u32,
     ) -> Vec<ToolSpec> {
         self.tools
             .values()
-            .filter(|item| {
-                selection.is_none_or(|selection| selection.entries.contains_key(&item.spec.name))
+            .enumerate()
+            .filter(|(index, item)| {
+                visible_mask & (1u32 << index) != 0
+                    && selection.is_none_or(|selected| selected.contains(&item.spec.name))
+                    && item.allowed(actor, policy)
             })
-            .filter(|item| item.allowed(actor, policy))
-            .map(|item| item.spec.clone())
+            .map(|(_, item)| item.spec.clone())
             .collect()
     }
     pub fn allows(&self, actor: &PrincipalId, policy: &ToolPolicy, name: &str) -> bool {
@@ -1408,13 +1411,41 @@ pub(crate) struct NativeToolVisibilityState {
 
 impl Default for NativeToolVisibilityState {
     fn default() -> Self {
-        Self {
-            mask: AtomicU32::new(u32::MAX),
-        }
+        Self::new(u32::MAX)
     }
 }
 
 impl NativeToolVisibilityState {
+    pub(crate) fn new(mask: u32) -> Self {
+        Self {
+            mask: AtomicU32::new(mask),
+        }
+    }
+
+    pub(crate) fn mask(&self) -> u32 {
+        self.mask.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn allowed_mask(registry: &ToolRegistry, names: Option<&[String]>) -> Result<u32> {
+        let Some(names) = names else {
+            return Ok(u32::MAX);
+        };
+        if names.len() > u32::BITS as usize {
+            return Err(Error::Limit("at most 32 allowed tools"));
+        }
+        let mut mask = 0;
+        for (index, name) in names.iter().enumerate() {
+            if !aw_agent_kernel::capability::valid_name(name) {
+                return Err(Error::Config("invalid allowed tool name".into()));
+            }
+            if names[..index].contains(name) {
+                return Err(Error::Conflict("duplicate allowed tool name"));
+            }
+            mask |= Self::bit(registry, name).unwrap_or(0);
+        }
+        Ok(mask)
+    }
+
     fn bit(registry: &ToolRegistry, name: &str) -> Option<u32> {
         registry
             .tools
@@ -1424,7 +1455,7 @@ impl NativeToolVisibilityState {
     }
 
     pub fn contains(&self, registry: &ToolRegistry, name: &str) -> bool {
-        Self::bit(registry, name).is_some_and(|bit| self.mask.load(Ordering::Acquire) & bit != 0)
+        Self::bit(registry, name).is_some_and(|bit| self.mask() & bit != 0)
     }
 }
 
@@ -1485,8 +1516,12 @@ impl NativeToolVisibility<'_> {
             if !inspection.scope.entries.contains_key(*name) {
                 return Err(Error::Denied("Tool is outside visibility scope"));
             }
-            if selected.is_some_and(|selection| !selection.entries.contains_key(*name)) {
-                return Err(Error::Denied("Tool is outside selected Toolset"));
+            let bit = NativeToolVisibilityState::bit(inspection.registry, name)
+                .ok_or(Error::Denied("Tool is not registered"))?;
+            if selected.is_some_and(|selection| !selection.contains(name))
+                || self.state.mask() & bit == 0
+            {
+                return Err(Error::Denied("Tool is outside current declaration"));
             }
             if !inspection.registry.allows_bound(
                 inspection.actor,
@@ -1496,8 +1531,6 @@ impl NativeToolVisibility<'_> {
             ) {
                 return Err(Error::Denied("Tool is not currently callable"));
             }
-            let bit = NativeToolVisibilityState::bit(inspection.registry, name)
-                .ok_or(Error::Denied("Tool is not registered"))?;
             if requested & bit != 0 {
                 return Err(Error::Conflict("duplicate Tool visibility name"));
             }

@@ -129,6 +129,8 @@ pub(crate) struct FrozenHarness {
     pub context: Option<HarnessContext>,
     pub loop_strategy: Option<HarnessLoopStrategy>,
     pub toolset: Option<HarnessToolset>,
+    // Bits follow this receiver's registry order, frozen for the harness lifetime.
+    pub allowed_tool_mask: u32,
     pub _route_custody: Option<Arc<dyn Send + Sync>>,
     // Exact fixed installation; invocation stays on the original typed owners.
     pub custody: Arc<dyn Send + Sync>,
@@ -238,6 +240,14 @@ impl FrozenHarnessInstallation<'_> {
     ) -> Result<Self> {
         self.agent.validate_toolset(&selection)?;
         self.harness.toolset = Some(HarnessToolset { selection, custody });
+        Ok(self)
+    }
+
+    /// Narrow the model's declaration to named registrations, independently of the
+    /// native Toolset and current grants. Absent names contribute nothing. An
+    /// omitted list restores the base declaration and an empty one hides all tools.
+    pub fn with_allowed_tools(mut self, names: Option<&[String]>) -> Result<Self> {
+        self.harness.allowed_tool_mask = self.agent.tool_allowlist_mask(names)?;
         Ok(self)
     }
 

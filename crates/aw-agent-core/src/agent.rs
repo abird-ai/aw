@@ -789,6 +789,7 @@ impl Agent {
                 context: None,
                 loop_strategy: None,
                 toolset: None,
+                allowed_tool_mask: u32::MAX,
                 _route_custody: None,
                 custody: custody.clone(),
                 _hook_custody: custody,
@@ -839,6 +840,7 @@ impl Agent {
             context: current.context.clone(),
             loop_strategy: current.loop_strategy.clone(),
             toolset: current.toolset.clone(),
+            allowed_tool_mask: current.allowed_tool_mask,
             _route_custody: current._route_custody.clone(),
             custody: current.custody.clone(),
             _hook_custody: current._hook_custody.clone(),
@@ -897,6 +899,16 @@ impl Agent {
             .as_ref()
             .and_then(|harness| harness.toolset.as_ref())
             .map(|toolset| toolset.selection.as_ref())
+    }
+
+    fn turn_tool_mask(&self) -> u32 {
+        self.frozen_harness
+            .as_ref()
+            .map_or(u32::MAX, |harness| harness.allowed_tool_mask)
+    }
+
+    pub(crate) fn tool_allowlist_mask(&self, names: Option<&[String]>) -> Result<u32> {
+        crate::tool::NativeToolVisibilityState::allowed_mask(&self.tools, names)
     }
 
     pub(crate) fn validate_toolset(&self, selection: &ToolSelection) -> Result<()> {
@@ -1166,8 +1178,12 @@ impl Agent {
         self.default_pool.clone()
     }
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .visible_selected(&self.default_actor, &self.tool_policy, self.turn_toolset())
+        self.tools.visible_selected(
+            &self.default_actor,
+            &self.tool_policy,
+            self.turn_toolset(),
+            self.turn_tool_mask(),
+        )
     }
     /// Host-only registration preflight. This includes ungranted tools so an
     /// external adapter can reject collisions/capacity *before* publishing any
@@ -1876,6 +1892,7 @@ impl Agent {
         };
         // Select pending attachments only before original admission. Later segments
         // reuse that exact selection under current authority, without rerunning the program.
+        let visibility = crate::tool::NativeToolVisibilityState::new(self.turn_tool_mask());
         let context_projection = if current_turn.is_none() {
             if let Some(program) = self.turn_context_program() {
                 if prepared_context.capture.is_none() {
@@ -1907,7 +1924,7 @@ impl Agent {
                         policy: &self.tool_policy,
                         declarations: crate::tool::NativeToolDeclarations::Prompt {
                             selected: self.turn_toolset(),
-                            visibility: None,
+                            visibility: Some(&visibility),
                         },
                         gate: step_gate,
                     }),
@@ -1946,7 +1963,6 @@ impl Agent {
         }
         self.conversation
             .check_retained_budget(input, self.options.max_output_bytes)?;
-        let visibility = crate::tool::NativeToolVisibilityState::default();
         messages = access
             .dispatch(
                 &mut reader,
@@ -1969,16 +1985,16 @@ impl Agent {
         }
         let specs = self
             .tools
-            .visible_selected(&identity.actor, &self.tool_policy, self.turn_toolset())
+            .visible_selected(
+                &identity.actor,
+                &self.tool_policy,
+                self.turn_toolset(),
+                visibility.mask(),
+            )
             .into_iter()
             .filter(|spec| {
-                visibility.contains(&self.tools, &spec.name)
-                    && self.tools.allows_bound(
-                        &identity.actor,
-                        &self.tool_policy,
-                        &spec.name,
-                        step_gate,
-                    )
+                self.tools
+                    .allows_bound(&identity.actor, &self.tool_policy, &spec.name, step_gate)
             })
             .collect::<Vec<_>>();
         let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;

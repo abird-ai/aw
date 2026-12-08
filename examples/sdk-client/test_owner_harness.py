@@ -1,4 +1,4 @@
-"""Give a private child read-only tools, then switch its harness on the same worker."""
+"""Choose a private child's tools, then change the selection on the same worker."""
 import argparse
 from contextlib import contextmanager
 from http.server import HTTPServer
@@ -24,7 +24,7 @@ NOTE_TEXT = "The boundary input is an empty line."
 COLD_TASK = "Which tools did the owner restore?"
 COLD_ANSWER = "No tools are available."
 RESTORED_TASK = "Which tools can you use now?"
-RESTORED_ANSWER = "The host offers read and write."
+RESTORED_ANSWER = "The host offers ls, read and write."
 
 
 class ReviewerProvider(Provider):
@@ -58,7 +58,7 @@ class ReviewerProvider(Provider):
             self.completion(answer=COLD_ANSWER)
         else:
             assert number == 6 and last["role"] == "user" and RESTORED_TASK in last["content"], last
-            assert self.offered == {"read", "write"}, self.offered
+            assert self.offered == {"ls", "read", "write"}, self.offered
             self.completion(answer=RESTORED_ANSWER)
 
 
@@ -72,7 +72,7 @@ def exercise(root, aw, observer, provider):
     args = ["--state-dir", root / "state", "--workspace-directory", workspace,
             "--provider-profile", "llama", "--model-id", "fixture",
             "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
-    file_grants = ["--tools-root", workspace, "--tools-mode", "workspace", "--tools-allow", "read,write"]
+    file_grants = ["--tools-root", workspace, "--tools-mode", "workspace", "--tools-allow", "ls,read,write"]
     attach = [aw, "attach", "--server-socket", path]
 
     def run(argv, *, denied=False):
@@ -119,14 +119,14 @@ def exercise(root, aw, observer, provider):
             views.append(revision)
         before, after = views
         assert before["definition"]["instructions"] == [REVIEW.instruction]
-        assert before["definition"]["toolset"]["revision"] == "none-v1"
-        assert after["definition"]["toolset"]["revision"] == "read-only-v1"
+        assert before["definition"]["toolset"] == after["definition"]["toolset"]
+        assert before["definition"]["tools"] == []
+        assert after["definition"]["tools"] == ["read"]
         assert after["definition"]["instructions"] == [REVIEW.instruction, REVIEW_CHANGE]
         diff = tool(read, "aw_harnesses_diff", before=before["revision"], after=after["revision"])
         assert diff == json.loads(run([*rust, "--diff-candidates", before["revision"], after["revision"]]))
         assert diff == {"before": before["revision"], "after": after["revision"],
-                        "diff": {"fields": ["instructions", "toolset"], "settings": [],
-                                 "components": [{"role": "toolset", "owner": "aw.cli", "id": "created-agent"}]}}
+                        "diff": {"fields": ["instructions", "tools"], "settings": [], "components": []}}
         return after
 
     with foreground("harnesses.prepare,harnesses.activate,agents.create,agents.send", "--server-control-create-task",
@@ -144,7 +144,7 @@ def exercise(root, aw, observer, provider):
         with mcp_connection(harness, root, env) as (author, _, _):
             catalog = {t["name"] for t in author("tools/list", {})["result"]["tools"]}
             assert catalog == RECEIPT_TOOLS | HARNESS_READS | HARNESS_LIST | {"aw_harnesses_prepare"}, catalog
-            empty = child_definition(REVIEW, toolset="none-v1")
+            empty = child_definition(REVIEW, tools=[])
             empty["limits"].update(max_model_rounds=3, max_tool_calls=2)
             with mcp_connection(harness, root, env) as (_, send, _):
                 base = submit_losing_reply(send, lambda k: tool(author, "aw_operations_get", operation_key=k),
@@ -154,7 +154,7 @@ def exercise(root, aw, observer, provider):
             candidate = tool(author, "aw_harnesses_prepare", operation_key="alternative",
                              **{"from": base["revision"], "changes": {
                                  "append_instruction": REVIEW_CHANGE,
-                                 "repin": {"expected": empty["toolset"], "revision": "read-only-v1"}}})
+                                 "tools": ["read"]}})
             assert base["scope_agent_ref"] == candidate["scope_agent_ref"] == origin
             assert base["revision"] != candidate["revision"] and base["digest"] != candidate["digest"]
         with mcp_connection(read_harness, root, env) as (read, _, _):
@@ -386,9 +386,9 @@ def exercise(root, aw, observer, provider):
         check_next_turn("after-wake", COLD_TASK, "3", COLD_ANSWER, changed["binding"])
         with mcp_connection(harness, root, env) as (author, _, _):
             def with_rounds(rounds):
-                definition = child_definition(REVIEW)
-                definition["limits"]["max_model_rounds"] = rounds
-                return tool(author, "aw_harnesses_prepare", operation_key=f"rounds-{rounds}", definition=definition)
+                limits = {**empty["limits"], "max_model_rounds": rounds}
+                return tool(author, "aw_harnesses_prepare", operation_key=f"rounds-{rounds}",
+                            **{"from": base["revision"], "changes": {"tools": None, "limits": limits}})
             too_large = with_rounds(32)
             two_rounds = with_rounds(2)
         run([*activate, "change-rounds", "2", too_large["revision"]], denied=True)
@@ -421,5 +421,5 @@ if __name__ == "__main__":
             exercise(Path(directory), options.aw.resolve(), options.observer.resolve(), provider)
         finally:
             provider.shutdown()
-    print("One child read the file, refused the undeclared write, ran with no tools after activation, "
+    print("One child selected only read from ls/read/write, refused an undeclared write, ran with no tools after activation, "
           "kept that selection after restart, and restored its host tools. Six fixture calls, zero from activation, replay or observation.")

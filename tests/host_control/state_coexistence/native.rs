@@ -206,6 +206,7 @@ fn definition(label: &str, state: &ComponentRef, hook: Option<&ComponentRef>) ->
     });
     HarnessDefinition {
         definition_schema: 2,
+        tools: None,
         name: "Shared counter".into(),
         instructions: vec![format!("Increment the counter ({label}).")],
         context,

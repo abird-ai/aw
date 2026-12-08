@@ -59,7 +59,9 @@ tests, release or external gates in current plans.
 - **Agent roles.** Authors supply each Agent's instructions and select its tools,
   permissions and optional skills or MCP integrations within the host's grants.
   Keep role-specific prompts, output formats and orchestration in consumers or
-  tests. A built-in application role requires explicit project-owner authorization.
+  tests. Express tool choices as policy data. Keep names for application policies
+  in consumer configuration. Component pins identify installed implementations.
+  A built-in application role requires explicit project-owner authorization.
 - **XDG project:** `abird/aw`.
 - **Local Cargo builds:** use the primary checkout's `scripts/aw-cargo` from linked
   worktrees and signed-source exports. Share the normal build cache, not raw

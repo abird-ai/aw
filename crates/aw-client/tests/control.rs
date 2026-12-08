@@ -1491,6 +1491,7 @@ async fn harness_candidates_and_activation_share_original_receipt_recovery() {
     });
     let definition = HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         hooks: None,
         name: "original".into(),
         instructions: vec!["Preserve scope.".into()],

@@ -1226,12 +1226,12 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     );
     let registered = |source: &ToolSource, effect: &ToolEffect| {
         authority
-            .select_registered_tools(&["a", "missing"], source, effect)
+            .select_registered_tools(&["a", "hidden", "missing"], source, effect)
             .unwrap()
     };
     let selection_a = Arc::new(registered(&ToolSource::trusted_host(), &ToolEffect::Read));
     let selection_b = Arc::new(authority.select_tools(&["b"]).unwrap());
-    assert_eq!(selection_a.specs().len(), 1);
+    assert_eq!(selection_a.specs().len(), 2);
     assert_eq!(selection_a.specs()[0].name, "a");
     assert!(registered(&ToolSource::trusted_host(), &ToolEffect::Write)
         .specs()
@@ -1247,6 +1247,8 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         .prepare_frozen_harness(first.clone(), String::new(), limits, ())
         .unwrap()
         .with_toolset(selection_a, Arc::new(()))
+        .unwrap()
+        .with_allowed_tools(Some(&["a".into(), "b".into(), "missing".into()]))
         .unwrap();
     assert_eq!(
         proof.tool_callbacks(),
@@ -1419,7 +1421,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     assert_eq!(agent.harness_execution_pin(), Some(&next));
     assert!(agent.tool_specs().is_empty());
     agent
-        .prepare_frozen_harness_replacement(&next, restored, String::new(), limits)
+        .prepare_frozen_harness_replacement(&next, restored.clone(), String::new(), limits)
         .unwrap()
         .with_native_toolset(
             &harness::NativeToolset::Host(authority.downgrade()),
@@ -1427,12 +1429,30 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         )
         .unwrap()
         .install();
-    let declared: Vec<_> = agent
-        .tool_specs()
-        .into_iter()
-        .map(|spec| spec.name)
-        .collect();
-    assert_eq!(declared, ["a", "hidden"]);
+    let declared = |agent: &Agent| {
+        agent
+            .tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        declared(&agent),
+        ["a"],
+        "restoring the native slot retains the caller's ceiling"
+    );
+    let inherited = HarnessExecutionPin {
+        revision: "native-host-unrestricted".into(),
+        digest: "6".repeat(64),
+        binding_revision: 4,
+    };
+    agent
+        .prepare_frozen_harness_replacement(&restored, inherited, String::new(), limits)
+        .unwrap()
+        .with_allowed_tools(None)
+        .unwrap()
+        .install();
+    assert_eq!(declared(&agent), ["a", "hidden"]);
 }
 
 #[tokio::test]

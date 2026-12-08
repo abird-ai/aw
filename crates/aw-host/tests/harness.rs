@@ -40,6 +40,7 @@ fn definition() -> HarnessDefinition {
     let view = component(ComponentRole::View, "project-summary", "projection-v1");
     HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         hooks: None,
         name: "project-helper".into(),
         instructions: vec![

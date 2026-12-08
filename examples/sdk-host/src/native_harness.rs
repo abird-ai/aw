@@ -45,6 +45,7 @@ fn default_definition() -> HarnessDefinition {
     HarnessDefinition {
         name: "SDK echo".into(),
         definition_schema: 2,
+        tools: None,
         hooks: Some(vec![]),
         instructions: vec![INSTRUCTION.into()],
         components: roots.map(leaf).into(),

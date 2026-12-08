@@ -6535,6 +6535,7 @@ mod tests {
                 "fork-revision",
                 aw_control::HarnessDefinition {
                     definition_schema: 1,
+                    tools: None,
                     name: "fork".into(),
                     instructions: vec!["Selected child instructions".into()],
                     context: components[0].component.clone(),

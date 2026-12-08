@@ -45,6 +45,11 @@ fn valid_label(text: &str, max: usize, symbols: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || symbols.contains(&b))
 }
 
+/// Whether a name can identify a registered Tool capability.
+pub fn valid_name(name: &str) -> bool {
+    valid_label(name, MAX_NAME_BYTES, b"_.-")
+}
+
 /// The revision is minted by the trusted host, never by untrusted capability text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source<'a> {
@@ -72,7 +77,7 @@ pub struct Capability<'a> {
 }
 impl<'a> Capability<'a> {
     pub fn new(name: &'a str, source: Source<'a>, effect: Effect) -> Result<Self, Error> {
-        if !valid_label(name, MAX_NAME_BYTES, b"_.-") {
+        if !valid_name(name) {
             return Err(Error::InvalidName);
         }
         let source = Source::new(source.kind, source.id, source.epoch)?;

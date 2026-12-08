@@ -1642,6 +1642,7 @@ pub(crate) mod tests {
         });
         HarnessDefinition {
             definition_schema: 1,
+            tools: None,
             hooks: None,
             name: "native adoption".into(),
             instructions: vec!["private native instructions".into()],

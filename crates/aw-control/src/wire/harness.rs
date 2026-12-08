@@ -12,6 +12,7 @@ use std::{
 /// Latest authoring schema; schema 1 remains readable without an ordered Hook selection.
 pub const HARNESS_DEFINITION_SCHEMA: u32 = 2;
 pub const MAX_HARNESS_HOOKS: usize = 32;
+pub const MAX_HARNESS_TOOLS: usize = 32;
 pub const MAX_HARNESS_COMPONENTS: usize = 64;
 pub const MAX_COMPONENT_DEPENDENCIES: usize = 32;
 pub const MAX_COMPONENT_ID_BYTES: usize = 128;
@@ -169,6 +170,18 @@ pub struct HarnessDefinition {
     pub strategy: ComponentRef,
     pub route: ComponentRef,
     pub toolset: ComponentRef,
+    /// A ceiling on the selected Toolset's model declarations. Omission inherits
+    /// that Toolset; an explicit empty set declares no tools.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "super::schema::harness_tools_schema")
+    )]
+    pub tools: Option<Vec<String>>,
     pub limits: HarnessLimits,
     #[serde(default, deserialize_with = "deserialize_settings")]
     #[cfg_attr(
@@ -266,6 +279,9 @@ impl HarnessDefinition {
                 ))?;
         }
         self.limits.validate()?;
+        if let Some(tools) = &self.tools {
+            validate_tools(tools)?;
+        }
         if self.settings.len() > MAX_HARNESS_SETTINGS {
             return Err(ValidationError("too many harness settings"));
         }
@@ -325,6 +341,9 @@ impl HarnessDefinition {
     pub fn normalize(mut self) -> Result<NormalizedHarness, ValidationError> {
         self.validate()?;
         sort_bindings(&mut self.components);
+        if let Some(tools) = &mut self.tools {
+            tools.sort_unstable();
+        }
         Ok(NormalizedHarness(self))
     }
 }
@@ -389,6 +408,7 @@ impl NormalizedHarness {
             (HarnessField::Strategy, before.strategy != after.strategy),
             (HarnessField::Route, before.route != after.route),
             (HarnessField::Toolset, before.toolset != after.toolset),
+            (HarnessField::Tools, before.tools != after.tools),
             (HarnessField::Hooks, before.hooks != after.hooks),
             (HarnessField::Limits, before.limits != after.limits),
         ]
@@ -446,6 +466,7 @@ pub enum HarnessField {
     Strategy,
     Route,
     Toolset,
+    Tools,
     Hooks,
     Limits,
 }
@@ -466,7 +487,7 @@ pub struct ComponentChange {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HarnessDiff {
-    #[cfg_attr(feature = "schema", schemars(length(max = 9), extend("uniqueItems" = true)))]
+    #[cfg_attr(feature = "schema", schemars(length(max = 10), extend("uniqueItems" = true)))]
     pub fields: Vec<HarnessField>,
     #[cfg_attr(feature = "schema", schemars(
         length(max = MAX_HARNESS_SETTINGS * 2), inner(length(min = 1, max = 64), regex(pattern = "^[A-Za-z0-9._:-]+$")),
@@ -573,6 +594,27 @@ fn visit(
     Ok(())
 }
 
+pub(super) fn validate_tools(tools: &[String]) -> Result<(), ValidationError> {
+    if tools.len() > MAX_HARNESS_TOOLS {
+        return Err(ValidationError("too many model tools"));
+    }
+    for (index, name) in tools.iter().enumerate() {
+        if !aw_agent_kernel::capability::valid_name(name) || tools[..index].contains(name) {
+            return Err(ValidationError("invalid or duplicate model tool name"));
+        }
+    }
+    Ok(())
+}
+
+/// Distinguish an omitted field from every explicit value accepted by T.
+pub(super) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 pub(super) fn validate_harness_name(value: &str) -> Result<(), ValidationError> {
     text(value, 128)?;
     if value.trim().is_empty() {
@@ -672,6 +714,7 @@ mod tests {
             .collect();
         HarnessDefinition {
             definition_schema: 1,
+            tools: None,
             name: "Native authoring".into(),
             instructions: vec![
                 "  Preserve this instruction.\n".into(),
@@ -691,6 +734,74 @@ mod tests {
             settings: BTreeMap::new(),
             components,
             hooks: None,
+        }
+    }
+
+    #[test]
+    fn model_tool_names_are_a_canonical_optional_ceiling() {
+        use crate::wire::HarnessChanges;
+        use serde_json::json;
+        let base = definition().normalize().unwrap();
+        let edit = |value| {
+            serde_json::from_value::<HarnessChanges>(value)
+                .unwrap()
+                .apply(base.as_definition().clone())
+                .unwrap()
+                .normalize()
+                .unwrap()
+        };
+        let subset = edit(json!({"tools":["write","read"]}));
+        assert_eq!(
+            subset.as_definition().tools.as_deref().unwrap(),
+            ["read", "write"]
+        );
+        assert_eq!(
+            subset.digest().unwrap(),
+            edit(json!({"tools":["read","write"]})).digest().unwrap()
+        );
+        assert_eq!(base.diff(&subset).fields, [HarnessField::Tools]);
+        let empty = edit(json!({"tools":[]}));
+        assert_ne!(base.digest().unwrap(), empty.digest().unwrap());
+        let keep: HarnessChanges = serde_json::from_value(json!({"name":"renamed"})).unwrap();
+        assert_eq!(
+            serde_json::to_string(&keep).unwrap(),
+            r#"{"name":"renamed"}"#
+        );
+        assert_eq!(
+            keep.apply(empty.as_definition().clone()).unwrap().tools,
+            Some(vec![])
+        );
+        let reset: HarnessChanges = serde_json::from_value(json!({"tools":null})).unwrap();
+        assert_eq!(serde_json::to_value(&reset).unwrap(), json!({"tools":null}));
+        assert_eq!(
+            reset.apply(subset.into_definition()).unwrap(),
+            base.as_definition().clone()
+        );
+        for tools in [
+            vec!["x", "x"],
+            vec!["a:b"],
+            vec![""],
+            vec!["a"; MAX_HARNESS_TOOLS + 1],
+        ] {
+            let changes: HarnessChanges = serde_json::from_value(json!({"tools":tools})).unwrap();
+            assert!(changes.validate().is_err());
+        }
+        let mut wire = serde_json::to_value(base.as_definition()).unwrap();
+        assert!(wire.get("tools").is_none());
+        wire["tools"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<HarnessDefinition>(wire).is_err());
+        #[cfg(feature = "schema")]
+        {
+            let schema = HarnessDefinition::schema();
+            let tools = &schema["properties"]["tools"];
+            assert_eq!(tools["type"], "array");
+            assert_eq!(tools["maxItems"], MAX_HARNESS_TOOLS);
+            assert_eq!(tools["uniqueItems"], true);
+            let changes = crate::wire::schema::input_schema::<HarnessChanges>();
+            assert_eq!(
+                changes["properties"]["tools"]["type"],
+                json!(["array", "null"])
+            );
         }
     }
 

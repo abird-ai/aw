@@ -46,6 +46,7 @@ fn definition(instruction: &str) -> HarnessDefinition {
     });
     HarnessDefinition {
         definition_schema: 1,
+        tools: None,
         name: "activation interruption".into(),
         instructions: vec![instruction.into()],
         components: [&context, &strategy, &route, &toolset]

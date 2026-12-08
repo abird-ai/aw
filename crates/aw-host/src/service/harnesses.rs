@@ -241,6 +241,7 @@ impl Harnesses<'_> {
         if let Some(route) = prepared.route.as_ref() {
             installation = installation.with_route(route.clone(), prepared.custody())?;
         }
+        installation = installation.with_allowed_tools(candidate.definition.tools.as_deref())?;
         context.check()?;
         let binding = self.store.host_harness_bind_installation(
             context.origin.caller,
@@ -604,6 +605,9 @@ impl Harnesses<'_> {
         }) = prepared.as_ref().filter(|_| replace_route)
         {
             installation = installation.with_route((*route).clone(), custody.clone())?;
+        }
+        if before.tools != after.tools {
+            installation = installation.with_allowed_tools(after.tools.as_deref())?;
         }
         Ok(installation)
     }

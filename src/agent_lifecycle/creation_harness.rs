@@ -2,12 +2,14 @@
 use super::*;
 use aw_agent_core::{tool::ToolBindingAuthority, ToolEffect, ToolSource};
 use aw_control::{ComponentBinding, ComponentRef, ComponentRole};
-use aw_tools::filesystem::{access::Action, schema::Tool};
 
 /// The original CLI child context, strategy, route and dynamic host Toolset.
-/// A candidate may select the same Toolset slot at `read-only-v1` (the child's
-/// registered native filesystem read leaves) or `none-v1` (no tools).
+/// Applications narrow model declarations with `HarnessDefinition::tools`.
 pub fn fixed_creation_components() -> [ComponentBinding; 4] {
+    creation_components("fixed-v1")
+}
+
+fn creation_components(toolset: &str) -> [ComponentBinding; 4] {
     [
         ComponentRole::Context,
         ComponentRole::Strategy,
@@ -19,7 +21,12 @@ pub fn fixed_creation_components() -> [ComponentBinding; 4] {
             role,
             owner: "aw.cli".into(),
             id: "created-agent".into(),
-            revision: "fixed-v1".into(),
+            revision: if role == ComponentRole::Toolset {
+                toolset
+            } else {
+                "fixed-v1"
+            }
+            .into(),
             contract_version: 1,
         },
         dependencies: vec![],
@@ -128,16 +135,9 @@ impl CreationCeiling {
         custody: T,
     ) -> Result<aw_host::PreparedHarness<T>> {
         self.check(&definition)?;
-        let mut components = fixed_creation_components();
-        match definition.toolset.revision.as_str() {
-            "fixed-v1" | "read-only-v1" | "none-v1" => {
-                components[3]
-                    .component
-                    .revision
-                    .clone_from(&definition.toolset.revision);
-            }
-            _ => return Err(Error::Unavailable("unknown creation Toolset revision")),
-        }
+        let revision = definition.toolset.revision.as_str();
+        legacy_toolset_names(revision)?;
+        let components = creation_components(revision);
         aw_host::FrozenComponents::new(components.into(), custody)?
             .prepare(definition)?
             .prepared
@@ -153,24 +153,28 @@ impl CreationCeiling {
         custody: T,
     ) -> Result<aw_host::PreparedHarness<T>> {
         let prepared = self.attest(definition, custody)?;
-        let tools = match prepared.definition().toolset.revision.as_str() {
-            "fixed-v1" => return prepared.with_host_toolset(authority),
-            "none-v1" => authority.select_tools(&[])?,
-            "read-only-v1" => {
-                let reads: Vec<_> = Tool::ALL
-                    .into_iter()
-                    .filter(|tool| tool.action() == Action::Read)
-                    .map(Tool::name)
-                    .collect();
-                authority.select_registered_tools(
-                    &reads,
+        match legacy_toolset_names(&prepared.definition().toolset.revision)? {
+            None => prepared.with_host_toolset(authority),
+            Some(names) => {
+                let selection = authority.select_registered_tools(
+                    names,
                     &ToolSource::trusted_host(),
                     &ToolEffect::Read,
-                )?
+                )?;
+                prepared.with_toolset(Arc::new(selection))
             }
-            _ => return Err(Error::Unavailable("unknown creation Toolset revision")),
-        };
-        prepared.with_toolset(Arc::new(tools))
+        }
+    }
+}
+
+// Earlier stock definitions encoded these two policies in their component pin.
+// Preserve their original native registrations and digests for replay and reopen.
+fn legacy_toolset_names(revision: &str) -> Result<Option<&'static [&'static str]>> {
+    match revision {
+        "fixed-v1" => Ok(None),
+        "read-only-v1" => Ok(Some(&["ls", "find", "grep", "read", "bread"])),
+        "none-v1" => Ok(Some(&[])),
+        _ => Err(Error::Unavailable("unknown creation Toolset revision")),
     }
 }
 

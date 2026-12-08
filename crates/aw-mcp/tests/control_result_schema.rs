@@ -64,6 +64,7 @@ fn definition() -> NormalizedHarness {
     });
     HarnessDefinition {
         definition_schema: 2,
+        tools: None,
         name: "test".into(),
         instructions: vec![],
         context: roots[0].clone(),
@@ -95,8 +96,11 @@ fn definition() -> NormalizedHarness {
 fn harness_prepare_accepts_one_constructor_shape_and_one_method() {
     let method = Method::HarnessesPrepare;
     let validator = jsonschema::draft202012::new(&method.params_schema()).unwrap();
-    let full = json!({"definition": definition().into_definition()});
-    let derived = json!({"from":"r1","changes":{"append_instruction":"Cite the source."}});
+    let mut full = json!({"definition": definition().into_definition()});
+    full["definition"]["tools"] = json!(["read"]);
+    let derived =
+        json!({"from":"r1","changes":{"tools":null,"append_instruction":"Cite the source."}});
+    assert!(!validator.is_valid(&json!({"from":"r1","changes":{"tools":["read","read"]}})));
     assert!(!validator.is_valid(&json!({"from":"r1","changes":{}})));
     for params in [&full, &derived] {
         assert!(validator.is_valid(params));

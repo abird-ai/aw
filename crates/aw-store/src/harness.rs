@@ -330,7 +330,7 @@ fn secret_ref() -> Result<String> {
 
 enum PrepareInput {
     Encoded(Zeroizing<Vec<u8>>),
-    Derived(aw_control::DeriveHarnessRequest),
+    Derived(Box<aw_control::DeriveHarnessRequest>),
 }
 
 fn encode_definition(definition: HarnessDefinition) -> Result<(Zeroizing<Vec<u8>>, String)> {
@@ -358,10 +358,10 @@ impl SessionStore {
                 let (bytes, digest) = encode_definition(request.definition)?;
                 (PrepareInput::Encoded(bytes), digest)
             }
-            HarnessSpec::Derived(request) => {
+            HarnessSpec::Derived(mut request) => {
                 request
                     .changes
-                    .validate()
+                    .normalize()
                     .map_err(|_| Error::Protocol("invalid harness changes"))?;
                 // Fingerprint the exact edit intent before touching the base or vault.
                 // Its resulting candidate still uses the normal complete-definition digest.
@@ -663,6 +663,7 @@ mod tests {
         });
         HarnessDefinition {
             definition_schema: 1,
+            tools: None,
             hooks: None,
             name: "private harness".into(),
             instructions: vec![format!("candidate-private-marker:{}", "☃".repeat(21_000))],
@@ -924,6 +925,20 @@ mod tests {
             .is_err());
         assert!(!master.exists());
         std::fs::rename(&parked, &master).unwrap();
+
+        // A name set has one edit intent even when sent in another order.
+        let mut selection = derive.clone();
+        selection.changes.tools = Some(Some(vec!["write".into(), "read".into()]));
+        let published = store
+            .host_harness_prepare(&owner, &origin, "selected-tools", selection.clone())
+            .unwrap();
+        selection.changes.tools = Some(Some(vec!["read".into(), "write".into()]));
+        assert_eq!(
+            store
+                .host_harness_prepare(&owner, &origin, "selected-tools", selection)
+                .unwrap(),
+            published
+        );
 
         // Agent View does not disclose another user's private candidate.
         let group = store

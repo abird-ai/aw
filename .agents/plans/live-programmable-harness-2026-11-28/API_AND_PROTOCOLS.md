@@ -1402,11 +1402,21 @@ below. Explicitly prepared ordered Hook replacement is the current native extens
 |---|---|
 | `ComponentRef` | Exact role, owner namespace, local registration/definition ID, owner-issued revision token and positive contract version |
 | `ComponentBinding` | One exact component plus its exact dependency references |
-| `HarnessDefinition` | Schema/name, ordered instruction text, context/strategy/route/toolset slots, original Budget limits, typed settings, complete declared component graph and schema-2 ordered Hook selection |
+| `HarnessDefinition` | Schema/name, ordered instruction text, context/strategy/route/toolset slots, an optional model tool allowlist, original Budget limits, typed settings, complete declared component graph and schema-2 ordered Hook selection |
 | `NormalizedHarness` | Validated immutable definition; borrowed inspection, canonical encoding and semantic diff |
 | `HarnessDiff` | Changed top-level fields, setting keys and logical components; dependency changes count |
 | `FrozenComponents<T>` | Trusted immutable installed descriptors with the host's original concrete native bundle |
 | `HarnessResolution<T>` | Normalized metadata and digest, exact missing references, and optional retained `PreparedHarness<T>` |
+
+The optional `tools` field narrows the model declarations from the selected
+Toolset. It accepts up to 32 distinct tool names in any order. Normalization
+sorts the names. An absent field preserves the original canonical encoding and
+inherits the host selection. An empty array selects no tools. In derived edits,
+omission retains the base policy and `changes.tools: null` restores inheritance.
+A policy-only diff reports the `tools` field and has no changed components.
+The receiver intersects names with its installed Toolset, its current grants
+and availability. A named composite tool keeps its own execution authority.
+[Authoring example](../../../examples/sdk-client/README.md#choose-the-childs-tools)
 
 The four primary slots reuse `ComponentRef`; validation enforces their roles.
 There is no universal component invocation trait. Existing pipeline and routing
