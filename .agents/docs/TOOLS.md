@@ -63,6 +63,10 @@ a Process (including current Unix process-group execution); invalid values
 fail startup. This does not grant tools, isolate the filesystem, or apply to
 MCP, extensions, remote tools, independent source routes or human terminals.
 
+On Linux, a Rust host can prepare `aw_tools::sandbox_linux::BwrapPlan` with a native Bubblewrap executable, a validated workspace and explicit read-only runtime mounts. After authorizing the operation, pass `plan.command().into()` to `aw_process::Process::spawn` or `spawn_with_containment`. The command retains the pinned files until execution, even if the plan is dropped. The Process owner handles pipes, cancellation and the terminal result. Check its exit status and captured stderr to distinguish a launcher refusal from a passing repository command.
+
+The [opt-in repository check](../../crates/aw-process/tests/sandbox_repository.rs) uses `AW_TEST_BWRAP`, `AW_TEST_BASH` and `AW_TEST_RUNTIME_DIRS`. The last is a colon-separated list of read-only runtime directories for Bash and its loader and libraries. On a Linux worker that permits the required namespaces and mounts, run `scripts/aw-cargo test --locked --offline -p aw-process --test sandbox_repository -- --ignored`. The ordinary `bash` tool still uses its configured trusted shell.
+
 ---
 
 # Historical native tool surface — shared toolset follow-up (2026-10-30)

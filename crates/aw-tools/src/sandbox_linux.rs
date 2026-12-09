@@ -14,6 +14,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command},
+    sync::Arc,
 };
 #[derive(Debug)]
 pub enum BwrapError {
@@ -114,10 +115,11 @@ impl Drop for BwrapChild {
 pub struct BwrapPlan {
     // Opened by openat2(NO_SYMLINKS); kernel file identity is retained even
     // when another actor renames the original pathname.
-    held: Vec<File>,
+    held: Arc<[File]>,
     args: Vec<OsString>,
 }
 impl BwrapPlan {
+    /// Pin the native Bubblewrap executable and the approved mounts.
     pub fn prepare(
         launcher: &Path,
         workspace: &ValidatedSandboxPolicy,
@@ -188,6 +190,7 @@ impl BwrapPlan {
             "--die-with-parent".into(),
             "--new-session".into(),
             "--unshare-all".into(),
+            "--unshare-user".into(), // Required by --disable-userns.
             "--clearenv".into(),
             "--cap-drop".into(),
             "ALL".into(),
@@ -269,34 +272,43 @@ impl BwrapPlan {
         args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
         args.push(executable.as_os_str().to_owned());
         args.extend(arguments.iter().cloned());
-        Ok(Self { held, args })
+        Ok(Self {
+            held: held.into(),
+            args,
+        })
     }
     pub fn arguments(&self) -> &[OsString] {
         &self.args
     }
-    /// Spawn only after the original AW host journals Process ToolStarted and
-    /// verifies the exact source/site/effect grant. The library does not
-    /// implement a standalone trust policy or automatic job durability.
-    pub fn spawn(&self) -> Result<BwrapChild, BwrapError> {
+    /// Build a command for the host's Process owner. It keeps every mount
+    /// and executable descriptor pinned even if the plan is dropped before spawn.
+    pub fn command(&self) -> Command {
         use std::os::unix::process::CommandExt;
         let pinned_exe = format!("/proc/self/fd/{}", self.held[0].as_raw_fd());
         let mut command = Command::new(pinned_exe);
         command.args(&self.args).env_clear();
-        let fds = self.held.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
-        // SAFETY: fcntl is async-signal-safe; pre_exec is the only child path
-        // that changes CLOEXEC on the already-open, pinned bwrap mount FDs.
+        let held = Arc::clone(&self.held);
+        // The kernel resolves the native launcher before CLOEXEC closes its FD.
+        // Only bind-fd operands must reach Bubblewrap. fcntl is async-signal-safe.
         unsafe {
             command.pre_exec(move || {
-                for fd in &fds {
-                    let flags = libc::fcntl(*fd, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                for file in held.iter().skip(1) {
+                    let fd = file.as_raw_fd();
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
                 Ok(())
             });
         }
-        let child = command.spawn().map_err(BwrapError::Io)?;
+        command
+    }
+
+    /// Spawn only after the original AW host journals Process ToolStarted and
+    /// verifies the exact source/site/effect grant.
+    pub fn spawn(&self) -> Result<BwrapChild, BwrapError> {
+        let child = self.command().spawn()?;
         Ok(BwrapChild {
             child: Some(child),
             finished: false,
@@ -529,8 +541,8 @@ mod tests {
         assert_eq!(argv[separator + 2], "--model-controlled-argument");
     }
     #[test]
-    fn validated_write_directory_keeps_original_inode_after_path_replacement() {
-        use std::os::unix::fs::MetadataExt;
+    fn prepared_command_keeps_original_descriptors_after_plan_drop() {
+        use std::os::unix::{fs::MetadataExt, process::CommandExt};
         let temp = Temp::new();
         let root = temp.dir("workspace");
         let write = temp.dir("workspace/src");
@@ -551,8 +563,11 @@ mod tests {
         let executable_file = runtime.join("bin/hello");
         fs::write(&executable_file, b"trusted").unwrap();
         fs::set_permissions(&executable_file, fs::Permissions::from_mode(0o700)).unwrap();
-        let plan = BwrapPlan::prepare(
-            &temp.launcher(),
+        // A native launcher lets us inspect the actual exec boundary without namespaces.
+        let launcher = temp.0.join("launcher");
+        fs::copy("/bin/sh", &launcher).unwrap();
+        let mut plan = BwrapPlan::prepare(
+            &launcher,
             &checked,
             &[RuntimeDirectory {
                 source: &runtime,
@@ -567,14 +582,30 @@ mod tests {
             .iter()
             .map(|value| value.to_string_lossy())
             .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--unshare-user"));
         let fd = args
             .windows(3)
             .find(|parts| parts[0] == "--bind-fd" && parts[2] == "/workspace/src")
             .unwrap()[1]
             .parse::<i32>()
             .unwrap();
-        let mounted = fs::metadata(format!("/proc/self/fd/{fd}")).unwrap().ino();
-        assert_eq!(mounted, original, "cannot substitute a new write directory");
+        let launcher_fd = plan.held[0].as_raw_fd();
+        plan.args = vec![
+            "-c".into(),
+            format!(
+                r#"[ /proc/self/fd/{fd} -ef "$1" ] && [ ! /proc/self/fd/{launcher_fd} -ef /proc/self/exe ] && exit 42
+exit 1"#
+            )
+            .into(),
+            "sh".into(),
+            root.join("old_src").into_os_string(),
+        ];
+        let mut command = plan.command();
+        command.arg0("sh");
+        drop(plan);
+        drop(checked);
+        fs::remove_file(launcher).unwrap();
+        assert_eq!(command.status().unwrap().code(), Some(42));
     }
     #[test]
     fn runtime_executable_must_exist_and_not_be_a_symlink() {
