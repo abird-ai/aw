@@ -214,9 +214,31 @@ all-target Clippy passed, and the stock CLI compiled.
 Partial or modified children remain unresolved rather than being discarded.
 See [SDK](../../docs/SDK.md#owner-managed-reviewed-derivation).
 
-Next: wire an explicit IDE/CLI consumer to this owner admission path;
-the trusted native host workflow is not yet a stock editor command.
-Full IDE interaction and hosted delivery remain open.
+#### Stock CLI reviewed derivation
+
+The existing offline `sandbox-derive` approval can explicitly select
+`reviewed_sources` for every required named parent source. The read-only
+`--review` command reuses the Store construction preflight and existing
+Git Review. `--review-digest` confirms the exact Store, parent revision,
+destination, request identity and reviewed content; missing or mismatched
+confirmation refuses creation before Prepared admission. Ordinary derive
+and original-key recovery retain their existing semantics.
+
+The [stock executable integration fixture](../../../tests/native_source_rpc/maintenance.rs)
+passed: preview distinct staged and working changes and the selected
+untracked file, refuse absent confirmation, another request and changed
+content, publish the original reviewed child, then recover its published
+receipt after owner exit and a parent edit. Original index bytes and
+excluded content remained untouched. Existing construction and retention
+workflows in the same fixture also passed. Strict affected Store/CLI
+Clippy passed. Unresolved post-materialization recovery is covered by
+the native owner fixture above; this CLI run exercises published replay.
+
+See [SDK](../../docs/SDK.md#offline-reviewed-handoff). Next: expose this
+explicit workflow in the thin IDE consumer without automatic saves,
+grants or Agent retargeting. The offline host requires a private ordinary
+parent checkout and an independently approved destination. Full IDE
+interaction and hosted delivery remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

@@ -695,6 +695,98 @@ impl SessionStore {
         )
     }
 
+    /// Read-only preflight of the same exact source construction admission.
+    /// The trusted callback still needs independent physical/disclosure authority.
+    /// No Prepared custody or permission to materialize is returned.
+    pub fn sandbox_review_derive_exact<T>(
+        &self,
+        actor: &PrincipalId,
+        project_ref: &str,
+        parent: &str,
+        parent_rev: u64,
+        binding: &SessionBinding,
+        request_id: &str,
+        review: impl FnOnce(&[VersionedSourceBinding]) -> Result<T>,
+    ) -> Result<T> {
+        let (_, boundary, _) = self.observe_sandbox_create(
+            actor,
+            project_ref,
+            binding,
+            SandboxCreateFrom::Parent(parent),
+            request_id,
+            Some(parent_rev),
+        )?;
+        let SandboxCreateSources::Parent(bindings) = boundary.input() else {
+            unreachable!("exact parent selection")
+        };
+        review(bindings)
+    }
+
+    fn observe_sandbox_create(
+        &self,
+        actor: &PrincipalId,
+        project_ref: &str,
+        binding: &SessionBinding,
+        from: SandboxCreateFrom<'_>,
+        request_id: &str,
+        expected_parent_rev: Option<u64>,
+    ) -> Result<(String, SandboxCreateBoundary, StoreScope)> {
+        owner(self)?;
+        let parent_ref = match &from {
+            SandboxCreateFrom::Parent(parent) => Some(*parent),
+            _ => None,
+        };
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let creator = require_new(&tx, actor, project_ref, parent_ref, request_id)?;
+        let project = parse_project_ref(project_ref)?;
+        authorize_project(&tx, actor, &project, true)?;
+        let writer_epoch = workspace_writer::writer_row(&tx, &project.project)?.writer_epoch;
+        require_fresh_layout_in(&tx, project_ref, binding)?;
+        let registry = self.inner.source_drivers.reader()?;
+        let (baseline, parent) = match from {
+            SandboxCreateFrom::Baseline(mut baseline) => {
+                baseline.admit(self.source_set_limit())?;
+                if baseline.anchors.is_empty() {
+                    return Err(Error::Denied(
+                        "effectful Sandbox baseline requires retained sources",
+                    ));
+                }
+                baseline
+                    .anchors
+                    .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+                (Some(baseline), None)
+            }
+            SandboxCreateFrom::Parent(reference) => (
+                None,
+                Some(observe_parent(
+                    &tx,
+                    project_ref,
+                    reference,
+                    &registry,
+                    self.source_set_limit(),
+                )?),
+            ),
+        };
+        if expected_parent_rev
+            .is_some_and(|rev| parent.as_ref().is_none_or(|parent| parent.rev != rev))
+        {
+            return Err(Error::Conflict("approved Sandbox parent revision changed"));
+        }
+        let boundary = SandboxCreateBoundary {
+            project_ref: project_ref.to_owned(),
+            writer_epoch,
+            layout_digest: layout(binding)?.digest,
+            baseline,
+            parent,
+        };
+        boundary.require_compatible(&registry)?;
+        boundary.input().mutation_set()?.require_unleased_in(&tx)?;
+        let scope = StoreScope::load(&tx)?;
+        db(tx.commit())?;
+        Ok((creator, boundary, scope))
+    }
+
     fn sandbox_prepare_create_in(
         &self,
         actor: &PrincipalId,
@@ -710,57 +802,14 @@ impl SessionStore {
             SandboxCreateFrom::Parent(parent) => Some(*parent),
             _ => None,
         };
-        let (creator, boundary, scope) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let creator = require_new(&tx, actor, project_ref, parent_ref, request_id)?;
-            let project = parse_project_ref(project_ref)?;
-            authorize_project(&tx, actor, &project, true)?;
-            let writer_epoch = workspace_writer::writer_row(&tx, &project.project)?.writer_epoch;
-            require_fresh_layout_in(&tx, project_ref, binding)?;
-            let registry = self.inner.source_drivers.reader()?;
-            let (baseline, parent) = match from {
-                SandboxCreateFrom::Baseline(mut baseline) => {
-                    baseline.admit(self.source_set_limit())?;
-                    if baseline.anchors.is_empty() {
-                        return Err(Error::Denied(
-                            "effectful Sandbox baseline requires retained sources",
-                        ));
-                    }
-                    baseline
-                        .anchors
-                        .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-                    (Some(baseline), None)
-                }
-                SandboxCreateFrom::Parent(reference) => (
-                    None,
-                    Some(observe_parent(
-                        &tx,
-                        project_ref,
-                        reference,
-                        &registry,
-                        self.source_set_limit(),
-                    )?),
-                ),
-            };
-            if expected_parent_rev
-                .is_some_and(|rev| parent.as_ref().is_none_or(|parent| parent.rev != rev))
-            {
-                return Err(Error::Conflict("approved Sandbox parent revision changed"));
-            }
-            let boundary = SandboxCreateBoundary {
-                project_ref: project_ref.to_owned(),
-                writer_epoch,
-                layout_digest: layout(binding)?.digest,
-                baseline,
-                parent,
-            };
-            boundary.require_compatible(&registry)?;
-            boundary.input().mutation_set()?.require_unleased_in(&tx)?;
-            let scope = StoreScope::load(&tx)?;
-            db(tx.commit())?;
-            (creator, boundary, scope)
-        };
+        let (creator, boundary, scope) = self.observe_sandbox_create(
+            actor,
+            project_ref,
+            binding,
+            from,
+            request_id,
+            expected_parent_rev,
+        )?;
         let candidate = ConstructionCandidate::Sandbox {
             sandbox: format!("{project_ref}/s:{}", id("sbx")?),
         };

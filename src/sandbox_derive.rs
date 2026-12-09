@@ -6,15 +6,19 @@ use crate::git_maintenance::{
     validate_named_locations, PinnedGitLayout,
 };
 use aw::{Error, PrincipalId, Result};
-use aw_agent_core::{CheckpointPolicy, DriverKey};
-use aw_git::source_driver::{GitSourceDriver, GitSourceLocation};
-use aw_host::source_checkpoint::GitCheckpointRestoreHost;
+use aw_agent_core::{CheckpointPolicy, DriverKey, SourceName};
+use aw_git::{
+    source_driver::{GitSourceDriver, GitSourceLocation, WorktreeHandoff},
+    RepoPath,
+};
+use aw_host::source_checkpoint::{GitCheckpointRestoreHost, GitRestoreFence};
 use aw_platform::DirectoryIdentity;
 use aw_store::{
     SandboxCreateSources, SandboxLifecycle, SandboxSnapshot, SessionBinding, SessionStore,
     VersionedSourceBinding,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -42,6 +46,12 @@ pub(crate) struct Args {
     /// the standalone CLI namespace. Requires recovery or abandonment.
     #[arg(long = "rpc-request")]
     rpc_request: bool,
+    /// Show the exact approved source selection and diffs without creating a Sandbox.
+    #[arg(long, conflicts_with_all = ["recover", "abandon", "rpc_request", "review_digest"])]
+    review: bool,
+    /// Confirm the exact digest returned by --review for this original request.
+    #[arg(long, conflicts_with_all = ["recover", "abandon", "rpc_request"])]
+    review_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +67,17 @@ struct Config {
     binding: SessionBinding,
     destination_identity: (u64, u64),
     repositories: Vec<GitSourceLocation>,
+    // Presence selects reviewed derivation; never fall back to ordinary capture.
+    #[serde(default)]
+    reviewed_sources: Option<Vec<ReviewSelection>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSelection {
+    name: SourceName,
+    // Explicit literal UTF-8 repository-relative paths; empty means tracked only.
+    selected_untracked: Vec<String>,
 }
 
 struct Approval {
@@ -133,6 +154,19 @@ impl Approval {
                 "derive approval must cover the complete named parent layout",
             ));
         }
+        if let Some(selections) = &mut config.reviewed_sources {
+            selections.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+            if selections.len() != config.repositories.len()
+                || selections
+                    .iter()
+                    .zip(&config.repositories)
+                    .any(|(selection, location)| selection.name != location.name)
+            {
+                return Err(Error::Denied(
+                    "reviewed selection must cover the complete named source set",
+                ));
+            }
+        }
         Ok(Self {
             config,
             directory: directory.to_owned(),
@@ -151,6 +185,74 @@ impl Approval {
             return Err(Error::Denied("derive cannot substitute a baseline"));
         };
         self.parent_fence(layout, bindings, recovery)
+    }
+
+    fn review_plans<'a>(
+        &'a self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        request_id: &str,
+    ) -> Result<(Vec<WorktreeHandoff>, PinnedGitLayout<'a>)> {
+        let c = &self.config;
+        let selections = c.reviewed_sources.as_ref().ok_or(Error::Denied(
+            "review requires explicit reviewed_sources in the private approval",
+        ))?;
+        let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
+        let driver = store.source_driver(&handle)?;
+        store.sandbox_review_derive_exact(
+            actor,
+            project(&c.parent)?,
+            &c.parent,
+            c.parent_rev,
+            &c.binding,
+            request_id,
+            |bindings| {
+                let fence = self.parent_fence(&c.binding, bindings, false)?;
+                let plans = bindings
+                    .iter()
+                    .zip(fence.locations())
+                    .zip(selections)
+                    .map(|((source, location), selection)| {
+                        let repo = driver.verify_materialization(
+                            &source.binding,
+                            &location.repository,
+                            location.repository_identity,
+                        )?;
+                        let paths = selection
+                            .selected_untracked
+                            .iter()
+                            .map(|path| {
+                                RepoPath::new(path.as_bytes().to_vec())
+                                    .map_err(|_| Error::Denied("invalid selected untracked path"))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        WorktreeHandoff::plan(&repo, &location.target, &paths)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((plans, fence))
+            },
+        )
+    }
+
+    fn review_digest(&self, request_id: &str, plans: &[WorktreeHandoff]) -> Result<String> {
+        let c = &self.config;
+        let identities: Vec<_> = plans.iter().map(WorktreeHandoff::identity).collect();
+        let encoded = serde_json::to_vec(&(
+            &c.store_id,
+            c.store_generation,
+            &c.manager,
+            &c.parent,
+            c.parent_rev,
+            &c.binding,
+            c.destination_identity,
+            request_id,
+            identities,
+        ))
+        .map_err(|_| Error::Storage("cannot encode reviewed Git identity"))?;
+        let mut hash = Sha256::new();
+        hash.update(b"aw-cli-reviewed-derive-v1\0");
+        hash.update(encoded);
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     fn parent_fence(
@@ -201,6 +303,49 @@ fn project(parent: &str) -> Result<&str> {
         .ok_or(Error::Denied("derive requires canonical parent Sandbox"))
 }
 
+fn review(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    approval: &Path,
+    parent: &str,
+    request_id: &str,
+) -> Result<serde_json::Value> {
+    let approval = Approval::open(store, actor, parent, approval)?;
+    let (plans, fence) = approval.review_plans(store, actor, request_id)?;
+    let mut remaining = aw_git::MAX_PATCH_BYTES;
+    let mut sources = Vec::with_capacity(plans.len());
+    for (plan, location) in plans.iter().zip(fence.locations()) {
+        let reviews = plan.reviews()?;
+        let mut changes = Vec::with_capacity(reviews.len());
+        for review in reviews {
+            remaining = remaining
+                .checked_sub(review.patch().len())
+                .ok_or(Error::Limit("Git review exceeds aggregate patch budget"))?;
+            if review.truncated_display {
+                return Err(Error::Limit(
+                    "Git review display is truncated; use a narrower approved source",
+                ));
+            }
+            changes.push(serde_json::json!({
+                "id": review.id, "basis": review.basis, "path": review.path_label,
+                "change": review.change, "binary": review.binary, "lines": review.lines,
+            }));
+        }
+        sources.push(serde_json::json!({
+            "name": location.name, "repository": location.repository,
+            "target": location.target, "base": plan.base(),
+            "selected_untracked": plan.selected_untracked().iter().map(RepoPath::label).collect::<Vec<_>>(),
+            "staged": plan.staged_fingerprint(), "working": plan.working_fingerprint(),
+            "changes": changes,
+        }));
+    }
+    Ok(serde_json::json!({
+        "review_digest": approval.review_digest(request_id, &plans)?,
+        "parent": approval.config.parent, "parent_rev": approval.config.parent_rev,
+        "sources": sources,
+    }))
+}
+
 pub(crate) fn derive(
     store: &SessionStore,
     actor: &PrincipalId,
@@ -208,6 +353,18 @@ pub(crate) fn derive(
     parent: &str,
     request_id: &str,
     recover: bool,
+) -> Result<SandboxSnapshot> {
+    derive_with_review(store, actor, approval, parent, request_id, recover, None)
+}
+
+fn derive_with_review(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    approval: &Path,
+    parent: &str,
+    request_id: &str,
+    recover: bool,
+    review_digest: Option<&str>,
 ) -> Result<SandboxSnapshot> {
     let project = project(parent)?;
     // Semantic replay is the original project/from/request identity. The
@@ -233,7 +390,30 @@ pub(crate) fn derive(
             c.parent_rev,
             |layout, input, _| approval.fence(layout, input, true),
         )
+    } else if c.reviewed_sources.is_some() {
+        let digest = review_digest.ok_or(Error::Denied(
+            "reviewed derivation requires --review-digest",
+        ))?;
+        let (plans, _fence) = approval.review_plans(store, actor, request_id)?;
+        if digest != approval.review_digest(request_id, &plans)? {
+            return Err(Error::Conflict("Git review changed; review again"));
+        }
+        host.derive_reviewed_sandbox_exact(
+            actor,
+            project,
+            parent,
+            request_id,
+            c.parent_rev,
+            &plans,
+            || Ok(c.binding.clone()),
+            |layout, bindings| approval.parent_fence(layout, bindings, false),
+        )
     } else {
+        if review_digest.is_some() {
+            return Err(Error::Denied(
+                "review digest requires explicit reviewed_sources",
+            ));
+        }
         host.derive_sandbox_exact(
             actor,
             project,
@@ -281,17 +461,20 @@ pub(crate) fn run(args: Args) -> Result<u8> {
     require_existing_store(&args.state_dir)?;
     let store = aw::sessions::open_sqlite_owner(&args.state_dir)?;
 
-    if args.abandon {
+    if args.review {
+        super::print_json(&review(&store, &actor, &args.approval, &args.parent, &id)?)?;
+    } else if args.abandon {
         abandon(&store, &actor, &args.approval, &args.parent, &id)?;
         super::print_json(&serde_json::json!({"status":"rejected"}))?;
     } else {
-        let result = derive(
+        let result = derive_with_review(
             &store,
             &actor,
             &args.approval,
             &args.parent,
             &id,
             args.recover,
+            args.review_digest.as_deref(),
         )?;
         super::print_json(&super::sandbox_snapshot_value(&result, true))?;
     }

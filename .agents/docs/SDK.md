@@ -709,7 +709,48 @@ Replace or retire an exact unchanged reviewed child via the existing
 managed source replacement/release/close lifecycle. A missing child is proven absent
 only when its original registration is also absent. Partial or
 changed materializations remain unresolved; no implicit discard.
-The IDE-facing command and stock CLI admission surface remain open.
+### Offline reviewed handoff
+
+Use the existing private `sandbox-derive` approval document, adding
+`reviewed_sources` with one named selection for every required parent
+source. Paths are literal UTF-8 repository-relative names, not globs:
+
+```json
+"reviewed_sources": [
+  {"name":"code","selected_untracked":["new_file.rs"]}
+]
+```
+
+An empty selection includes only tracked staged and working content.
+The other approval fields (Store, manager, exact parent revision, binding,
+repository identities and private destination) keep their existing meaning.
+Keep independent source and Git-backing authority; this offline profile
+still requires private ordinary parent checkouts and a fresh named layout.
+
+```sh
+aw sandbox-derive --state-dir "$STATE" "$APPROVAL" "$PARENT" "$REQUEST" --review
+# Inspect every source and change in the returned JSON.
+aw sandbox-derive --state-dir "$STATE" "$APPROVAL" "$PARENT" "$REQUEST" --review-digest "$DIGEST"
+```
+
+Preview uses the original read-only construction admission and Git Review.
+It discloses the independently approved source/target, base, selected paths,
+tree fingerprints and complete diff lines, under a 2 MiB aggregate patch
+budget; truncated reviews are refused. It creates no construction receipt,
+Git object, index change or worktree. Retain the returned `review_digest`
+and original request key. The digest binds the Store, manager, parent
+revision, destination/layout, request identity and exact source plans.
+Confirmation reconstructs the same plans and refuses a mismatch before
+Prepared admission. Reviewed approvals cannot take the ordinary derive
+path without confirmation; initial reviewed construction is offline CLI
+only, not an implicit stdio/model operation.
+
+Use the existing `--agent-recover` (or explicitly authorized
+`--agent-abandon`) on the original request; never generate a fresh key to
+resolve an uncertain outcome. Applied receipts replay without opening
+the approval again. Unresolved recovery uses the original owner recipe,
+not the current review or untracked selection. No editor buffers are
+implicitly saved or transferred. The IDE-facing consumer remains open.
 
 ## CLI subprocess integration
 

@@ -673,6 +673,121 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         fs::read(derived_root.join("code/tracked")).unwrap(),
         b"current parent version"
     );
+    // The stock offline CLI previews only the explicitly selected dirty
+    // source, then admits the exact digest through the original constructor.
+    let reviewed_root = root.join("reviewed");
+    aw_platform::ensure_private_dir(&reviewed_root).unwrap();
+    let reviewed_path = approvals.join("reviewed.json");
+    write_private(
+        &reviewed_path,
+        &approval(json!({
+            "parent":parent.canonical_ref,"parent_rev":parent.rev,
+            "binding":layout(&reviewed_root),"destination_identity":identity(&reviewed_root),
+            "repositories":[location],
+            "reviewed_sources":[{"name":name,"selected_untracked":["selected.txt"]}]
+        })),
+    );
+    fs::write(repo.join("tracked"), b"reviewed staged").unwrap();
+    git(&["add", "tracked"]);
+    let reviewed_index = fs::read(repo.join(".git/index")).unwrap();
+    fs::write(repo.join("tracked"), b"reviewed working").unwrap();
+    fs::write(repo.join("selected.txt"), b"selected content").unwrap();
+    fs::write(repo.join("private.txt"), b"excluded content").unwrap();
+    let reviewed = |id: &str, flags: &[&str]| {
+        offline(
+            "sandbox-derive",
+            &reviewed_path,
+            &parent.canonical_ref,
+            id,
+            flags,
+        )
+    };
+    let preview = reviewed("reviewed", &["--review"]);
+    assert!(
+        preview.status.success(),
+        "review preview: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let digest = preview["review_digest"].as_str().unwrap();
+    let changes = preview["sources"][0]["changes"].as_array().unwrap();
+    assert_eq!(preview["sources"][0]["base"], head);
+    assert_eq!(
+        preview["sources"][0]["selected_untracked"],
+        json!(["selected.txt"])
+    );
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["change"]["group"], "staged");
+    assert_eq!(changes[1]["change"]["group"], "unstaged");
+    assert_eq!(changes[2]["change"]["group"], "untracked");
+    let text = preview.to_string();
+    for expected in ["reviewed staged", "reviewed working", "selected content"] {
+        assert!(text.contains(expected));
+    }
+    assert!(!text.contains("excluded content"));
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), reviewed_index);
+    assert!(!reviewed("reviewed", &[]).status.success());
+    assert!(!reviewed("other-request", &["--review-digest", digest])
+        .status
+        .success());
+    fs::write(repo.join("tracked"), b"changed since review").unwrap();
+    assert!(!reviewed("reviewed", &["--review-digest", digest])
+        .status
+        .success());
+    assert_eq!(fs::read_dir(&reviewed_root).unwrap().count(), 0);
+    fs::write(repo.join("tracked"), b"reviewed working").unwrap();
+
+    let published = reviewed("reviewed", &["--review-digest", digest]);
+    assert!(
+        published.status.success(),
+        "reviewed derive: {}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let published: Value = serde_json::from_slice(&published.stdout).unwrap();
+    require_redacted(&published);
+    let child = reviewed_root.join("code");
+    assert_eq!(
+        fs::read(child.join("tracked")).unwrap(),
+        b"reviewed working"
+    );
+    let staged = Command::new(&executable)
+        .current_dir(&child)
+        .args(["show", ":tracked"])
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    assert_eq!(staged.stdout, b"reviewed staged");
+    assert_eq!(
+        fs::read(child.join("selected.txt")).unwrap(),
+        b"selected content"
+    );
+    assert!(!child.join("private.txt").exists());
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), reviewed_index);
+
+    // Original request replay after owner exit and parent edits. It needs no
+    // approval to read the already-published outcome and cannot rederive.
+    fs::write(repo.join("tracked"), b"current parent version").unwrap();
+    let replay = offline(
+        "sandbox-derive",
+        &absent,
+        &parent.canonical_ref,
+        "reviewed",
+        &["--agent-recover"],
+    );
+    assert!(
+        replay.status.success(),
+        "reviewed replay: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout).unwrap(),
+        published
+    );
+    // Restore the disposable fixture's original index and file inventory.
+    fs::write(repo.join(".git/index"), &index).unwrap();
+    fs::remove_file(repo.join("selected.txt")).unwrap();
+    fs::remove_file(repo.join("private.txt")).unwrap();
+
     let replay_options = constructors.map(|(flag, _)| (flag, absent.as_path()));
     let replay = invoke(&replay_options, &[], &[restore, create, derive]);
     assert_eq!(reply(&replay, "restore", "response"), &restored);
