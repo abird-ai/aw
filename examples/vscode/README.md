@@ -68,5 +68,20 @@ This runs the actual stock owner, CLI attachment, Node consumer, and loopback
 Responses provider. A small editor-port fixture substitutes only the editor
 transaction. It checks unsaved Unicode range disclosure, the strict result,
 one buffer replacement, conflict on concurrent typing, exact schema identity,
-receipt recovery after restart, and unchanged on-disk bytes. A real VS Code
-extension-host run is still required for UI and editor transaction qualification.
+receipt recovery after restart, and unchanged on-disk bytes.
+
+For the real desktop workflow, pass the VS Code desktop executable (not the
+shell launcher) and use a host with Xvfb:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py \
+  --aw target/debug/aw --vscode /absolute/path/to/VSCode-linux-x64/code
+```
+
+The optional run creates a disposable profile and development host with a
+loopback debugger. It exercises the extension's real instruction, consent,
+diff and apply commands on an unsaved document; the second review detects
+concurrent typing. The same owner fixture verifies both original receipts after
+restart. Keep this test in an isolated execution environment. Host-specific
+desktop flags can be supplied with `--vscode-arg=FLAG`; no desktop package or
+normal user configuration is changed. VS Code 1.149.0 passed on L5.

@@ -108,12 +108,28 @@ version, digest and schema. One reviewed replacement was applied to the
 fixture buffer; a second, after concurrent typing, was refused. The request
 to a stale owner instance was refused, and a changed schema under the same
 key conflicted. Both original receipts were recovered after restart with two
-fixture model requests and zero on-disk writes. The real VS Code extension
-host, full IDE interaction and multi-file/worktree handoff remain unqualified.
+fixture model requests and zero on-disk writes.
 The locked offline CLI build, 36 native client tests, 13 native web tests,
 strict affected Clippy and the existing browser structured recovery workflow
 passed. The reduced web/client build also passed with existing dead-code
 warnings.
+
+#### Real IDE selection review
+
+On L5, VS Code 1.149.0 in an isolated Xvfb development host ran the same
+[owner fixture](../../../examples/sdk-client/test_editor_selection.py) with
+its optional `--vscode` mode. The actual extension prompted for the
+instruction and consent, displayed both exact virtual diff documents, and
+applied the first replacement through the real editor's edit transaction.
+The second review refused a changed document version after concurrent typing.
+Both receipts and exact original requests were verified, including after the
+owner restarted. Two fixture model requests; the original on-disk document
+was unchanged. The ordinary Node fixture also passed. This optional desktop
+check uses a temporary test driver rather than shipping test hooks or adding
+dependencies. The L5 run used an ephemeral Fontconfig configuration and
+`--no-sandbox` inside the isolated execution runner; the normal editor
+configuration was untouched. Full IDE interaction, multi-file/worktree
+handoff and hosted delivery remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)
