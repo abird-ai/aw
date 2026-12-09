@@ -3,9 +3,11 @@
 //! barrier through publication. Dirty captures use two private-index trees;
 //! the original checkout, HEAD and index are never rewritten.
 
+mod handoff;
 mod restore;
 mod tree;
 
+pub use handoff::WorktreeHandoff;
 pub use restore::GitRestoreLocation;
 use tree::{PrivateIndexes, Snapshot};
 

@@ -589,6 +589,146 @@ fn prepared_git_capture_retains_exact_clean_head_and_never_replays() {
 
 #[cfg(feature = "source-driver")]
 #[test]
+fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
+    use aw_git::source_driver::WorktreeHandoff;
+
+    let f = Fixture::new();
+    f.write("removed.txt", b"base removal\n");
+    f.write(".gitignore", b"ignored.txt\n");
+    f.run(&["add", "."]);
+    f.run(&["commit", "-m", "handoff base", "--no-gpg-sign"]);
+    f.write("a.txt", b"staged version\n");
+    f.run(&["add", "a.txt"]);
+    f.write("a.txt", b"working version\n");
+    f.write("added.txt", b"new staged file\n");
+    f.run(&["add", "added.txt"]);
+    f.run(&["rm", "removed.txt"]);
+    f.write("removed.txt", b"recreated but not selected\n");
+    f.write("selected.bin", b"selected binary\0\xff");
+    f.write("private.txt", b"not selected");
+    f.write("ignored.txt", b"not eligible");
+    let repo = f.repo();
+    let parent = f.parent.join("handoffs");
+    aw_platform::ensure_private_dir(&parent).unwrap();
+    let target = parent.join("reviewed");
+    let selected = RepoPath::new(b"selected.bin".to_vec()).unwrap();
+    let ignored = RepoPath::new(b"ignored.txt".to_vec()).unwrap();
+    assert!(WorktreeHandoff::plan(&repo, &target, &[ignored]).is_err());
+    f.write("intent.txt", b"intent to add");
+    f.run(&["add", "-N", "intent.txt"]);
+    assert!(WorktreeHandoff::plan(&repo, &target, std::slice::from_ref(&selected)).is_err());
+    f.run(&["rm", "--cached", "intent.txt"]);
+    let missing = format!(
+        "100644,{},missing.txt",
+        "1".repeat(
+            String::from_utf8(f.run(&["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim()
+                .len()
+        )
+    );
+    f.run(&["update-index", "--add", "--cacheinfo", &missing]);
+    assert!(WorktreeHandoff::plan(&repo, &target, std::slice::from_ref(&selected)).is_err());
+    f.run(&["update-index", "--force-remove", "missing.txt"]);
+    let index_path = f.root.join(".git/index");
+    let index = std::fs::read(&index_path).unwrap();
+    let objects = f.run(&["count-objects", "-v"]).stdout;
+    let plan = WorktreeHandoff::plan(&repo, &target, std::slice::from_ref(&selected)).unwrap();
+    assert_ne!(plan.staged_fingerprint(), plan.working_fingerprint());
+    assert_eq!(plan.selected_untracked(), std::slice::from_ref(&selected));
+    assert_eq!(std::fs::read(&index_path).unwrap(), index);
+    assert_eq!(f.run(&["count-objects", "-v"]).stdout, objects);
+    assert!(!target.exists());
+
+    // Neither a stale tracked file nor a changed base may create a checkout.
+    f.write("a.txt", b"changed after review");
+    assert!(plan.execute().is_err());
+    assert!(!target.exists());
+    f.write("a.txt", b"working version\n");
+    f.write("selected.bin", b"changed selection");
+    assert!(plan.execute().is_err());
+    assert!(!target.exists());
+    f.write("selected.bin", b"selected binary\0\xff");
+    let base = plan.base().to_owned();
+    let next = f.run(&["commit-tree", "HEAD^{tree}", "-p", &base, "-m", "new base"]);
+    let next = String::from_utf8(next.stdout).unwrap();
+    let next = next.trim();
+    f.run(&["update-ref", "refs/heads/main", next, &base]);
+    assert!(plan.execute().is_err());
+    assert!(!target.exists());
+    let plan = WorktreeHandoff::plan(&repo, &target, &[selected]).unwrap();
+    assert_eq!(plan.base(), next);
+    assert!(plan.inspect().is_err());
+    let child = plan.execute().unwrap();
+    let git = |args: &[&str]| {
+        let out = f
+            .cmd()
+            .current_dir(child.root())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+        out.stdout
+    };
+    assert_eq!(
+        git(&["rev-parse", "HEAD"]),
+        f.run(&["rev-parse", "HEAD"]).stdout
+    );
+    assert_eq!(
+        git(&["ls-files", "--stage", "-z"]),
+        f.run(&["ls-files", "--stage", "-z"]).stdout
+    );
+    assert_eq!(git(&["show", ":a.txt"]), b"staged version\n");
+    assert_eq!(
+        std::fs::read(child.root().join("a.txt")).unwrap(),
+        b"working version\n"
+    );
+    assert_eq!(
+        std::fs::read(child.root().join("added.txt")).unwrap(),
+        b"new staged file\n"
+    );
+    assert_eq!(
+        std::fs::read(child.root().join("selected.bin")).unwrap(),
+        b"selected binary\0\xff"
+    );
+    for omitted in ["removed.txt", "private.txt", "ignored.txt"] {
+        assert!(!child.root().join(omitted).exists(), "{omitted}");
+    }
+    let status = child.status().unwrap();
+    assert_eq!(
+        status
+            .changes
+            .iter()
+            .filter(|c| c.group == ChangeGroup::Untracked)
+            .map(|c| c.path.label())
+            .collect::<Vec<_>>(),
+        ["selected.bin"]
+    );
+    assert_eq!(std::fs::read(&index_path).unwrap(), index);
+    assert_eq!(
+        std::fs::read(f.root.join("a.txt")).unwrap(),
+        b"working version\n"
+    );
+    assert_eq!(
+        std::fs::read(f.root.join("removed.txt")).unwrap(),
+        b"recreated but not selected\n"
+    );
+    assert!(plan.execute().is_err()); // Never replace the existing target.
+
+    // A lost success response is read from the retained plan, not a recapture.
+    f.write("a.txt", b"later original edit");
+    assert_eq!(plan.inspect().unwrap().root(), child.root());
+    std::fs::write(child.root().join("a.txt"), b"new work in child").unwrap();
+    assert!(plan.inspect().is_err());
+    assert_eq!(
+        std::fs::read(child.root().join("a.txt")).unwrap(),
+        b"new work in child"
+    );
+    assert_eq!(std::fs::read(&index_path).unwrap(), index);
+}
+
+#[cfg(feature = "source-driver")]
+#[test]
 fn prepared_git_capture_preserves_final_dirty_tree_and_exact_gitlinks() {
     use aw_agent_core::{
         CheckpointPolicy, PreparedSourceOperation, RecoveryInspection, SourceAccess, SourceName,

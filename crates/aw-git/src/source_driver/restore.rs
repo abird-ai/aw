@@ -456,7 +456,7 @@ impl RestoreTrees {
 
 // Host-selected destination must be an absent direct child of a private,
 // existing canonical directory. Bind the parent's identity across restart.
-fn parent_stamp(target: &Path) -> Result<String> {
+pub(super) fn parent_stamp(target: &Path) -> Result<String> {
     target_text(target)?;
     let parent = target
         .parent()
@@ -492,7 +492,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn check_fresh(repo: &Repository, target: &Path) -> Result<()> {
+pub(super) fn check_fresh(repo: &Repository, target: &Path) -> Result<()> {
     absent(target)?;
     check_destination(repo, target, false)
 }
@@ -550,9 +550,7 @@ fn lock_reason(prepared: &PreparedSourceOperation) -> String {
     format!("aw-restore-v1:{}", prepared.descriptor.prepared_identity)
 }
 
-fn check_target(plan: &RestorePlan) -> Result<()> {
-    plan.check_parent()?;
-    let target = &plan.target;
+pub(super) fn check_linked_target(target: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(target)?;
     if !meta.is_dir()
         || aw_platform::path_is_link_like(target)?
@@ -575,9 +573,25 @@ fn validate_restored_repo(
     plan: &RestorePlan,
     prepared: &PreparedSourceOperation,
 ) -> Result<()> {
-    check_target(plan)?;
+    plan.check_parent()?;
+    validate_linked_worktree(
+        origin,
+        repo,
+        &plan.target,
+        &plan.anchor.base_commit,
+        &lock_reason(prepared),
+    )
+}
+
+pub(super) fn validate_linked_worktree(
+    origin: &Repository,
+    repo: &Repository,
+    target: &Path,
+    base: &str,
+    marker: &str,
+) -> Result<()> {
+    check_linked_target(target)?;
     repo.validate_binding().map_err(git_error)?;
-    let target = &plan.target;
     let mut registered = origin
         .worktrees()
         .map_err(git_error)?
@@ -591,7 +605,7 @@ fn validate_restored_repo(
         || entry.prunable
         || !entry.locked
         || !entry.detached
-        || entry.head.as_deref() != Some(&plan.anchor.base_commit)
+        || entry.head.as_deref() != Some(base)
     {
         return Err(Error::Conflict(
             "Git restored worktree registration changed",
@@ -600,11 +614,11 @@ fn validate_restored_repo(
     if repo.root() != target
         || repo.common != origin.common
         || repo.git_dir.parent() != Some(origin.common.join("worktrees").as_path())
-        || head(repo)? != plan.anchor.base_commit
+        || head(repo)? != base
     {
         return Err(Error::Conflict("Git restored worktree binding changed"));
     }
-    let expected = format!("{}\n", lock_reason(prepared));
+    let expected = format!("{marker}\n");
     if !lock_matches(&repo.git_dir, &expected)? {
         return Err(Error::Conflict(
             "Git restored worktree belongs to another operation",
@@ -655,13 +669,17 @@ fn require_released_at(
 }
 
 fn require_marker_absent(origin: &Repository, prepared: &PreparedSourceOperation) -> Result<()> {
+    require_lock_absent(origin, &lock_reason(prepared))
+}
+
+pub(super) fn require_lock_absent(origin: &Repository, marker: &str) -> Result<()> {
     let admin = origin.common.join("worktrees");
     let entries = match fs::read_dir(&admin) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let expected = format!("{}\n", lock_reason(prepared));
+    let expected = format!("{marker}\n");
     for (index, entry) in entries.enumerate() {
         if index >= 1024 {
             return Err(Error::Limit("Git worktree administration count"));
@@ -684,17 +702,39 @@ fn restored_repo(
     plan: &RestorePlan,
     prepared: &PreparedSourceOperation,
 ) -> Result<Repository> {
-    check_target(plan)?;
+    plan.check_parent()?;
+    check_linked_target(&plan.target)?;
     let repo = Repository::discover(origin.git(), &plan.target).map_err(git_error)?;
     validate_restored_repo(origin, &repo, plan, prepared)?;
     Ok(repo)
 }
 
-fn materialize(
-    repo: &Repository,
-    plan: &RestorePlan,
-    prepared: &PreparedSourceOperation,
+pub(super) fn register_empty_worktree(
+    origin: &Repository,
+    target: &Path,
+    base: &str,
+    marker: &str,
 ) -> Result<()> {
+    let args = [
+        "worktree",
+        "add",
+        "--detach",
+        "--no-checkout",
+        "--lock",
+        "--reason",
+        marker,
+        target_text(target)?,
+        base,
+    ]
+    .map(OsString::from);
+    // No force, no checkout hooks, no submodule initialization or fetch.
+    run_os(origin, &args, None, None).map_err(|_| {
+        Error::Conflict("Git restore outcome uncertain; inspect the original operation")
+    })?;
+    Ok(())
+}
+
+pub(super) fn require_empty_checkout(repo: &Repository) -> Result<PathBuf> {
     repo.guard_managed_checkout().map_err(git_error)?;
     // A newly registered --no-checkout worktree contains only its .git file.
     // Never overwrite materialization or an index that is already present.
@@ -705,6 +745,26 @@ fn materialize(
     }
     let index = repo.git_dir.join("index");
     absent(&index)?;
+    absent(&repo.git_dir.join("index.lock"))?;
+    Ok(index)
+}
+
+pub(super) fn checkout_index(repo: &Repository, index: &Path) -> Result<()> {
+    run_os(
+        repo,
+        &["checkout-index".into(), "--all".into()],
+        None,
+        Some(index),
+    )?;
+    Ok(())
+}
+
+fn materialize(
+    repo: &Repository,
+    plan: &RestorePlan,
+    prepared: &PreparedSourceOperation,
+) -> Result<()> {
+    let index = require_empty_checkout(repo)?;
     let args = [
         "read-tree",
         "--no-sparse-checkout",
@@ -712,14 +772,6 @@ fn materialize(
     ]
     .map(OsString::from);
     run_os(repo, &args, None, Some(&index))?;
-    let checkout = |index: &Path| {
-        run_os(
-            repo,
-            &["checkout-index".into(), "--all".into()],
-            None,
-            Some(index),
-        )
-    };
     if plan.anchor.is_dirty() {
         let private = PrivateIndexes::create(repo, &prepared.descriptor.prepared_identity)?;
         let captured_index = private.index(1);
@@ -730,10 +782,10 @@ fn materialize(
         ]
         .map(OsString::from);
         run_os(repo, &args, None, Some(&captured_index))?;
-        checkout(&captured_index)?;
+        checkout_index(repo, &captured_index)?;
         private.finish()?;
     } else {
-        checkout(&index)?;
+        checkout_index(repo, &index)?;
     }
     Ok(())
 }
@@ -1031,22 +1083,12 @@ impl GitSourceDriver {
         let trees = plan.trees(&repo)?;
         check_fresh(&repo, &plan.target)?;
         plan.check_parent()?;
-        let args = [
-            "worktree",
-            "add",
-            "--detach",
-            "--no-checkout",
-            "--lock",
-            "--reason",
-            &lock_reason(prepared),
-            target_text(&plan.target)?,
+        register_empty_worktree(
+            &repo,
+            &plan.target,
             &plan.anchor.base_commit,
-        ]
-        .map(OsString::from);
-        // No force, no checkout hooks, no submodule initialization or fetch.
-        run_os(&repo, &args, None, None).map_err(|_| {
-            Error::Conflict("Git restore outcome uncertain; inspect the Prepared operation")
-        })?;
+            &lock_reason(prepared),
+        )?;
         let child = restored_repo(&repo, plan, prepared)?;
         materialize(&child, plan, prepared)?;
         inspect_binding(&repo, &child, plan, prepared, &trees)

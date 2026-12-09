@@ -147,14 +147,34 @@ replacements; concurrent typing in the second document refused both.
 Both original receipts and exact prompt identities were recovered after
 owner restart. Each run made two fixture model requests and zero disk edits.
 
-Next: reuse Git capture and managed checkout primitives for a reviewed
-worktree handoff. The current Git SourceDriver captures final allowed
-working-tree content, not a separate staged tree; its source checkpoint
-semantics must remain intact. Managed child creation currently requires
-a clean parent. Preserve the original index, distinguish staged from
-unstaged changes, and select untracked files explicitly rather than silently
-broadening either existing contract. Full IDE interaction and hosted delivery
-also remain open.
+#### Reviewed dirty-source handoff primitive
+
+`aw_git::source_driver::WorktreeHandoff` now plans a separate stage-0
+index and final Git-normalized working tree from a pinned base and selected
+untracked regular files. The trusted host explicitly executes the retained
+plan under source/destination fences. It reuses the existing Git tree
+observation, batched blob hashing, private-index construction, locked
+worktree registration and exact materialization checks. No checkpoint
+schema or clean-parent delegation contract changed.
+
+The real [Git fixture](../../../crates/aw-git/tests/repository.rs) verified
+that planning writes no objects/index, changed tracked or selected content
+and a changed base refuse creation, and a fresh locked detached checkout
+retains the exact staged tree with different working bytes. Only the
+selected untracked binary file was transferred; an excluded recreated
+staged deletion, private file and ignored file were omitted. The original
+index and checkout remained untouched. The retained plan inspected the
+original child after the parent changed, and refused inspection after new
+child work without overwriting it. The full aw-git suite with source-driver
+passed all 34 repository tests, including capture/restore/derive, and strict
+all-target Clippy passed. The no-default-features library check and the
+stock CLI check passed.
+
+The library contract is documented in [SDK](../../docs/SDK.md#reviewed-git-worktree-handoff).
+This is a host-side primitive, not yet an IDE or durable owner operation.
+Next: compose human Git Review with the retained plan in the IDE/owner;
+bind durable admission and recovery before using it for Agent handoff.
+Full IDE interaction and hosted delivery remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

@@ -612,6 +612,50 @@ aborted handle cannot resolve a later retry. Drop retained snapshots and other
 facades before exclusive driver maintenance. The Store still checks live users,
 retained artifacts and recovery compatibility. See the [native Host consumer](../../crates/aw-host/src/source_process.rs).
 
+## Reviewed Git worktree handoff
+
+With `aw-git/source-driver`, a trusted host can preserve staged changes
+separately from working changes in a new detached checkout. Use the existing
+Git status and Review API for human review, and retain the exact handoff
+plan through the apply decision:
+
+```rust
+use aw_git::{RepoPath, Repository, source_driver::WorktreeHandoff};
+
+let repo = Repository::discover(trusted_git, source_checkout)?;
+let selected = [RepoPath::new(b"new_file.rs".to_vec())?];
+let plan = WorktreeHandoff::plan(&repo, fresh_private_destination, &selected)?;
+// Show base, staged/working fingerprints, selected paths and reviewed diffs.
+// Obtain explicit confirmation for this exact plan and retain host fences.
+let child = plan.execute()?;
+assert_eq!(plan.inspect()?.root(), child.root());
+```
+
+Planning reads but does not write Git objects, refs, the original index or
+checkout. It pins the committed base, separate stage-0 and Git-normalized
+working trees, explicit untracked paths and a fresh canonical destination
+under a private parent. A changed base, staged tree or selected working
+content refuses the old plan. Selected untracked files must be eligible
+regular files; ignored or unselected files are not included. A staged
+deletion that reappears as an untracked path is excluded unless explicitly
+selected. Hidden/conflicted/intent-to-add index entries, missing staged
+blobs, executable filters and submodules are refused. Normal Git
+normalization applies to tracked content.
+
+Execution reuses the existing checked private-index and locked-worktree
+materialization; it writes approved blobs to the shared object database,
+creates only the specified child, preserves the original checkout and
+index, and verifies both child trees before returning. No automatic checkout
+selection, Agent binding, new branch, grant or publication occurs.
+The host must keep source, Git administration and destination writers
+excluded during review/capture, execution and inspection. The lock marker
+identifies the operation; it is not authority to use or remove the child.
+After an ambiguous result, inspect with the retained plan, never retry
+automatically. A modified child is not reported as the original result.
+The plan is in-memory; durable owner-managed admission/recovery and the IDE
+command remain follow-up work. The existing SourceDriver checkpoint
+contract and clean-parent managed delegation contract are unchanged.
+
 ## CLI subprocess integration
 
 SDK clients spawning aw now supply canonical long options only, including --provider-profile, --model-id, --provider-base-url, --state-memory-only, --tools-mode and RPC subcommand --agent-stdio. The standalone Rust and Python RPC examples were updated to use those exact aw arguments; their own example-client parameter naming is independent. All previous CLI long aliases have been dropped. The offline aw cli schema v2 is the supported machine-readable flag inventory, with NO old-name migration fields. No compatibility switch or argv rewrite helper is shipped.

@@ -335,19 +335,40 @@ impl Snapshot {
     }
 
     // Seed from committed HEAD and apply the exact final tree, not the user's
-    // staged contents. Remove paths first to handle directory/file transitions.
+    // staged contents.
     pub(super) fn write_tree(&self, repo: &Repository, index: &Path) -> Result<String> {
-        let args = ["read-tree", "--no-sparse-checkout", self.base.as_str()].map(OsString::from);
+        self.tree
+            .write_index(repo, &self.base, &self.base_tree, index)?;
+        let tree = object_id(&run_os(repo, &["write-tree".into()], None, Some(index))?)?;
+        if committed_tree(repo, &tree)? != self.tree {
+            return Err(Error::Conflict(
+                "Git private index differs from observed tree",
+            ));
+        }
+        Ok(tree)
+    }
+}
+
+impl Tree {
+    // Remove paths first to handle directory/file transitions.
+    pub(super) fn write_index(
+        &self,
+        repo: &Repository,
+        base: &str,
+        base_tree: &Tree,
+        index: &Path,
+    ) -> Result<()> {
+        let args = ["read-tree", "--no-sparse-checkout", base].map(OsString::from);
         run_os(repo, &args, None, Some(index))?;
         let mut input = Vec::new();
-        let zero = "0".repeat(self.base.len());
-        for path in self.base_tree.0.keys() {
-            if !self.tree.0.contains_key(path) {
+        let zero = "0".repeat(base.len());
+        for path in base_tree.0.keys() {
+            if !self.0.contains_key(path) {
                 index_line(&mut input, "0", &zero, path);
             }
         }
-        for (path, entry) in &self.tree.0 {
-            if self.base_tree.0.get(path) != Some(entry) {
+        for (path, entry) in &self.0 {
+            if base_tree.0.get(path) != Some(entry) {
                 index_line(&mut input, entry.mode.as_str(), &entry.oid, path);
             }
         }
@@ -358,13 +379,114 @@ impl Snapshot {
             let args = ["update-index", "-z", "--index-info"].map(OsString::from);
             run_os(repo, &args, Some(&input), Some(index))?;
         }
-        let tree = object_id(&run_os(repo, &["write-tree".into()], None, Some(index))?)?;
-        if committed_tree(repo, &tree)? != self.tree {
-            return Err(Error::Conflict(
-                "Git private index differs from observed tree",
+        Ok(())
+    }
+}
+
+/// Distinct stage-0 index and Git-normalized working tree for explicit handoff.
+/// Unlike checkpoint capture, paths removed from the index are untracked if
+/// still present, and only caller-selected untracked regular files are added.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HandoffTrees {
+    pub(super) base: String,
+    pub(super) base_tree: Tree,
+    pub(super) staged: Tree,
+    pub(super) working: Tree,
+}
+
+impl HandoffTrees {
+    pub(super) fn read(repo: &Repository, selected: &[RepoPath], write: bool) -> Result<Self> {
+        repo.guard_managed_checkout().map_err(git_error)?;
+        let base = head(repo)?;
+        let base_tree = committed_tree(repo, &base)?;
+        let staged = real_index(repo)?;
+        if base_tree
+            .0
+            .values()
+            .chain(staged.0.values())
+            .any(|entry| entry.mode == Mode::Gitlink)
+        {
+            return Err(Error::Denied(
+                "Git handoff requires separately managed submodules",
             ));
         }
-        Ok(tree)
+        // Intent-to-add is not an ordinary staged blob; real_index alone
+        // cannot distinguish the placeholder empty blob from a staged file.
+        let staged_diff = |mode| {
+            run(
+                repo,
+                &["diff", "--cached", "--raw", "-z", "--no-renames", mode],
+            )
+        };
+        if staged_diff("--ita-visible-in-index")? != staged_diff("--ita-invisible-in-index")? {
+            return Err(Error::Denied(
+                "Git handoff refuses intent-to-add index entries",
+            ));
+        }
+
+        // Base objects are verified by the planner. Check changed staged
+        // blobs in one bounded batch, including staged-only content.
+        let objects: BTreeSet<_> = staged
+            .0
+            .iter()
+            .filter(|(path, entry)| base_tree.0.get(*path) != Some(*entry))
+            .map(|(_, entry)| entry.oid.as_str())
+            .collect();
+        if !objects.is_empty() {
+            let mut input = Vec::new();
+            for oid in &objects {
+                input.extend_from_slice(oid.as_bytes());
+                input.push(b'\n');
+            }
+            let args = ["cat-file", "--batch-check=%(objecttype)"].map(OsString::from);
+            let types = run_os(repo, &args, Some(&input), None)?;
+            if types.len() != objects.len() * 5
+                || types.chunks_exact(5).any(|kind| kind != b"blob\n")
+            {
+                return Err(Error::Conflict(
+                    "Git handoff staged blob is missing or invalid",
+                ));
+            }
+        }
+
+        let listed = run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let untracked: BTreeSet<_> = records(&listed)?.collect();
+        let mut included = Vec::new();
+        for path in selected {
+            if !untracked.contains(path.bytes()) {
+                return Err(Error::Conflict(
+                    "selected Git path is no longer untracked and eligible",
+                ));
+            }
+            repo.guard_untracked(path).map_err(git_error)?;
+            repo.guard_attributes(path, true).map_err(git_error)?;
+            included.extend_from_slice(path.bytes());
+            included.push(0);
+        }
+        let working = observe_tree(repo, &staged, &staged, &included, write, 0)?;
+        // A disappearing or replaced selected file cannot silently vanish.
+        if selected.iter().any(|path| {
+            !working
+                .0
+                .get(path)
+                .is_some_and(|entry| entry.mode.regular())
+        }) {
+            return Err(Error::Conflict(
+                "selected untracked Git file changed during handoff",
+            ));
+        }
+        if head(repo)? != base || real_index(repo)? != staged {
+            return Err(Error::Conflict(
+                "Git base or staged tree changed during handoff",
+            ));
+        }
+        repo.validate_binding().map_err(git_error)?;
+        Ok(Self {
+            base,
+            base_tree,
+            staged,
+            working,
+        })
     }
 }
 
