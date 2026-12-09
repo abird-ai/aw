@@ -57,6 +57,9 @@ pub(crate) enum Action {
             requires = "child"
         )]
         child_send_turn: Option<aw_control::OperationKey>,
+        /// Restrict Work's agents.send to explicitly driving this child's original accepted Input.
+        #[arg(long = "mcp-resume-pending", value_name = "SEND_KEY", requires = "child", conflicts_with_all = ["child_send_turn", "child_cancel"])]
+        resume_pending: Option<aw_control::OperationKey>,
         /// Page one private child's Turn history on Inspect by its parent-bound creation key.
         #[arg(long = "mcp-child-history", value_name = "CREATE_KEY", conflicts_with_all = ["turn", "turn_history", "child", "child_turn", "child_cancel"])]
         child_history: Option<aw_control::OperationKey>,

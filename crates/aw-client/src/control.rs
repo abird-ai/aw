@@ -192,6 +192,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         })
     }
 
+    /// The one accepted send selected for explicit recovery on this child attachment.
+    pub fn selected_child_resume_key(&self) -> Option<&OperationKey> {
+        self.greeting
+            .agents_resume_input
+            .as_ref()
+            .filter(|_| self.selected_child_agent().is_some())
+    }
+
     /// The private child whose Agent snapshot this connection can read.
     pub fn observed_child_agent(&self) -> Option<&AgentRef> {
         self.greeting.jobs_child_agent.as_ref().filter(|_| {
@@ -641,6 +649,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> StdioClient<R, W> {
         operation_key: OperationKey,
         request: SendTextRequest,
     ) -> Result<InputSubmission> {
+        if self.selected_child_resume_key().is_some_and(|key| {
+            key != &operation_key || self.selected_child_agent() != Some(&request.agent_ref)
+        }) {
+            return Err(Error::Protocol(
+                "send differs from this child recovery selection",
+            ));
+        }
         match self
             .call(Call::AgentsSend(request), Some(operation_key))
             .await?
@@ -1167,6 +1182,7 @@ struct GreetingCapabilities {
     jobs_cancel_child_turn: Option<TurnRef>,
     jobs_child_agent: Option<AgentRef>,
     agents_send_child: Option<AgentRef>,
+    agents_resume_input: Option<OperationKey>,
     harnesses_activate_child: Option<AgentRef>,
     #[serde(default)]
     agents_create_task: bool,

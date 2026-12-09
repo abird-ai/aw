@@ -322,6 +322,8 @@ pub enum QueueDriverInput<'a> {
     /// Original Queue ID from this Agent's publication.
     Created(&'a str),
     Direct(&'a crate::PreparedAgentSend),
+    /// Explicit drive of a parent-bound send on an existing private child.
+    ChildSend(&'a crate::PendingChildSend),
 }
 
 /// Native queue admission. Root and Store contention retain an unclaimed Input.
@@ -395,7 +397,7 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     hash.update(entropy);
     Ok(format!("sec_{:x}", hash.finalize()))
 }
-fn hash_payload(payload: &[u8]) -> String {
+pub(crate) fn hash_payload(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
 }
 pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorQueueFact>> {
@@ -2052,9 +2054,22 @@ impl SessionStore {
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
         writer(&tx, owner, session, writer_epoch)?;
-        if let QueueDriverInput::Direct(send) = input {
-            send.require_bound_owner(self, &tx, owner, session, branch, process.store_generation)?;
-            send.require_queue_custody(&tx)?;
+        match input {
+            QueueDriverInput::Direct(send) => {
+                send.require_bound_owner(
+                    self,
+                    &tx,
+                    owner,
+                    session,
+                    branch,
+                    process.store_generation,
+                )?;
+                send.require_queue_custody(&tx)?;
+            }
+            QueueDriverInput::ChildSend(send) => {
+                send.require_receiver(self, &tx, owner, session, branch, process.store_generation)?;
+            }
+            _ => {}
         }
         // Model-origin future Agent pause is checked inside the ORIGINAL
         // queue Claim transaction, before custody/ref decryption or claim
@@ -2081,6 +2096,15 @@ impl SessionStore {
             QueueDriverInput::Next => None,
             QueueDriverInput::Created(id) => Some((id, "host:create")),
             QueueDriverInput::Direct(send) => Some((send.request_id(), recipient_actor)),
+            QueueDriverInput::ChildSend(send) => {
+                if selected.request.request_id != send.request_id() {
+                    return Ok(QueueAdmission::Idle);
+                }
+                // A cold receiver has a new ActorKey. The original audit fact binds
+                // the old sender, pristine revision, and exact encrypted payload.
+                send.require_original(selected)?;
+                None
+            }
         };
         if let Some((id, sender)) = original {
             if id != selected.request.request_id {

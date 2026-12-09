@@ -118,6 +118,9 @@ fn hello(
         }
         if selection.agent_send && selection.child_send && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_SEND.into());
+            if control.supports_child_send_resume() {
+                capabilities.push(protocol::CONTROL_CHILD_RESUME.into());
+            }
         }
         if selection.harness_activate && control.has_persistent_store() {
             capabilities.push(protocol::CONTROL_CHILD_HARNESS.into());
@@ -298,6 +301,20 @@ async fn connection(
                     )
                     .await
                 }
+                Command::AttachChildResume {
+                    creation_key,
+                    send_key,
+                    ..
+                } if selection.child_send && selection.agent_send => {
+                    control::binding_for_child_agent(
+                        &app,
+                        origin,
+                        projection,
+                        creation_key.clone(),
+                        control::ChildAgentMethod::Resume(send_key.clone()),
+                    )
+                    .await
+                }
                 Command::AttachChildCancel {
                     creation_key,
                     send_key,
@@ -344,6 +361,7 @@ async fn connection(
                     .await
                 }
                 Command::AttachChild { .. }
+                | Command::AttachChildResume { .. }
                 | Command::AttachChildTurn { .. }
                 | Command::AttachChildCancel { .. }
                 | Command::AttachChildAgent { .. }
@@ -532,6 +550,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachControlWith { .. }
         | Command::AttachChildTurn { .. }
         | Command::AttachChild { .. }
+        | Command::AttachChildResume { .. }
         | Command::AttachChildHarness { .. }
         | Command::AttachChildCancel { .. }
         | Command::AttachChildAgent { .. }

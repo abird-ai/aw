@@ -191,7 +191,7 @@ pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
     FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
     FiniteSendClaim, FiniteSendEnqueue, HostControlStart, HostOperationReceipt, PairedMember,
-    PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend, PreparedFiniteAck,
+    PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend, PreparedFiniteAck,
     PreparedFiniteCancel, PreparedFiniteSend, SendReceiptMetadata, SettledTrialFacts,
 };
 pub use identity_continuity::*;

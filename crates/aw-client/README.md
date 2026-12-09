@@ -247,6 +247,16 @@ let run = reader.agent(&child)
 
 After the same Session reopens with writes disabled, receipt recovery and a selected settled-Turn read still work. On an owner offering child send, explicitly replaying the same send key and text recovers the original submission even when the child worker is cold. A fresh send needs the original live worker. The separate create authority can reactivate it by replaying the original creation request and key.
 
+If the follow-up is still pending after a restart, reopen the parent with `--server-control-writes agents.create,agents.send --server-control-child-send` and the original harness selection. Replay the original taskless creation to restore its worker. To run that one accepted Input, select its saved send key and then submit the original request on the recovery connection.
+
+```rust
+let mut recovery = aw_client::Client::connect(&socket).await?
+    .into_control_for_child_resume(&parent, &create_key, &send_key).await?;
+let receipt = recovery.send(send_key.clone(), saved_send_request).await?;
+```
+
+`saved_send_request` is the original `SendTextRequest` including the child ref, text and optional revision precondition. Attachment reads the receipts. The explicit send can drive the unedited Input when it is next in queue order. Follow the Turn with the same send key.
+
 ### Page a private child's Turn history
 
 Enable `--server-control --server-control-child-history` on the running Linux owner. Select the child with its creation key at the original parent. The greeting identifies the target in `selected_child_history_agent()`. Use the existing `jobs_list_turns` request to page that child's visible Turn refs, newest admission first.

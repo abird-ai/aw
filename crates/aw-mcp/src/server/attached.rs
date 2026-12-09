@@ -29,6 +29,10 @@ enum ChildAttachment {
     TurnHistory(OperationKey),
     Activate(OperationKey),
     Send(OperationKey),
+    Resume {
+        creation: OperationKey,
+        send: OperationKey,
+    },
     FollowUpTurn {
         creation: OperationKey,
         send: OperationKey,
@@ -43,7 +47,7 @@ impl ChildAttachment {
             Self::TurnHistory(_) => Some(Method::JobsList),
             Self::CancelTurn { .. } => Some(Method::JobsCancel),
             Self::Activate(_) => Some(Method::HarnessesActivate),
-            Self::Send(_) => Some(Method::AgentsSend),
+            Self::Send(_) | Self::Resume { .. } => Some(Method::AgentsSend),
             Self::ObserveAgent(_) | Self::FollowUpTurn { .. } => Some(Method::JobsGet),
         }
     }
@@ -81,6 +85,7 @@ pub struct AttachedSelection {
     create_task: bool,
     create_harness: bool,
     child: Option<ChildAttachment>,
+    resume_pending: Option<OperationKey>,
     child_cancel: bool,
     agent_send: bool,
     turn_history: bool,
@@ -148,6 +153,12 @@ impl AttachedSelection {
                 None => ChildAttachment::Send(creation),
             });
         }
+        self
+    }
+
+    /// Restrict Work's child send to an explicit retry of one accepted Input.
+    pub fn with_child_resume(mut self, send: Option<OperationKey>) -> Self {
+        self.resume_pending = send;
         self
     }
 
@@ -273,6 +284,27 @@ pub async fn serve_stdio_attached_with_selection(
     profile: AttachedProfile,
     mut selection: AttachedSelection,
 ) -> Result<()> {
+    if let Some(send) = selection.resume_pending.take() {
+        let Some(ChildAttachment::Send(creation)) = selection.child.take() else {
+            return Err(Error::Denied(
+                "pending Input recovery requires a selected child",
+            ));
+        };
+        let send_only = AttachedSelection {
+            options: AttachedOptions {
+                writes: JobWrites::NONE,
+                watch: None,
+            },
+            agent_send: true,
+            ..Default::default()
+        };
+        if profile != AttachedProfile::Work || selection != send_only {
+            return Err(Error::Denied(
+                "pending Input recovery requires MCP Work with only agents.send",
+            ));
+        }
+        selection.child = Some(ChildAttachment::Resume { creation, send });
+    }
     if selection.harness_prepare && profile != AttachedProfile::Harness {
         return Err(Error::Denied("harnesses.prepare requires MCP Harness"));
     }
@@ -386,6 +418,7 @@ pub async fn serve_stdio_attached_with_selection(
         create_harness,
         child,
         child_cancel: _,
+        resume_pending: _,
         agent_send,
         turn_history,
         observe_agent,
@@ -640,6 +673,10 @@ pub async fn serve_stdio_attached_with_selection(
             harness_list_scope: endpoint.harness_profile.then_some(origin),
             activate_agent: endpoint.activate_agent.as_ref(),
             send_agent: endpoint.send_agent.as_ref(),
+            resume_key: match &endpoint.child {
+                Some(ChildAttachment::Resume { send, .. }) => Some(send),
+                _ => None,
+            },
             turn_agent: None,
             history_agent: endpoint.history_agent.as_ref(),
             agent: endpoint.observed_agent.as_ref(),
@@ -735,6 +772,11 @@ async fn attach_control(
             owner.into_control_for_child_observation(origin, key).await
         }
         Some(ChildAttachment::Send(key)) => owner.into_control_for_child(origin, key, None).await,
+        Some(ChildAttachment::Resume { creation, send }) => {
+            owner
+                .into_control_for_child_resume(origin, creation, send)
+                .await
+        }
         Some(ChildAttachment::FollowUpTurn { creation, send }) => {
             owner
                 .into_control_for_child(origin, creation, Some(send))
@@ -899,8 +941,10 @@ impl AttachedOwner {
                 "original child activation target changed",
             ));
         }
-        if matches!(self.child, Some(ChildAttachment::Send(_)))
-            && client.selected_child_agent() != self.send_agent.as_ref()
+        if matches!(
+            self.child,
+            Some(ChildAttachment::Send(_) | ChildAttachment::Resume { .. })
+        ) && client.selected_child_agent() != self.send_agent.as_ref()
         {
             return Err(aw_client::Error::Protocol(
                 "original child send target changed",
@@ -931,7 +975,10 @@ impl AttachedOwner {
                 self.agent_create
                     && spec.is_private_child_with(self.create_task, self.create_harness)
             }
-            Call::AgentsSend(send) => self.send_agent.as_ref() == Some(&send.agent_ref),
+            Call::AgentsSend(send) => {
+                self.send_agent.as_ref() == Some(&send.agent_ref)
+                    && !matches!(&self.child, Some(ChildAttachment::Resume { send: key, .. }) if request.operation_key.as_ref() != Some(key))
+            }
             Call::Alarm(alarm) => self.register_alarm && alarm.is_registration_for(&self.origin),
             Call::FsWatch(watch) => {
                 self.register_watch && watch.is_directory_registration_for(&self.origin)

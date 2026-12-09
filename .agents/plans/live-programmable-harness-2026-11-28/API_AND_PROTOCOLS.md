@@ -3998,6 +3998,14 @@ that exactly one input exists. A fresh send can therefore wake the driver to
 drain both earlier retained Pending input and the new input. Queue admission,
 settlement and observational replay remain with their original owners.
 
+For a private child, the local Linux owner can separately advertise
+`control-child-resume`. The application selects the original parent, creation
+key and send key in a read-only attachment. A subsequent `agents.send` with
+the saved request explicitly asks the live worker to claim that original Input.
+Normal mailbox ordering, current Submit authority and the original encrypted
+payload apply at claim. The original send receipt tracks execution.
+[Local protocol](../../docs/LOCAL-PROTOCOL.md#send-another-input-to-a-private-child)
+
 After the MCP transport drains entered Control calls, the CLI invokes
 `BoundAgentDriver::shutdown(self) -> Result<()>`: stop new Queue claims, finish
 the already-admitted Turn without implicit cancellation, join the worker, and

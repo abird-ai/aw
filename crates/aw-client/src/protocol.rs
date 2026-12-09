@@ -16,6 +16,8 @@ pub const CONTROL_TURN_TIMELINE: &str = "control-turn-timeline";
 pub const CONTROL_CHILD_TURN: &str = "control-child-turn";
 /// The owner can route a keyed send to a private child selected by its creation key.
 pub const CONTROL_CHILD_SEND: &str = "control-child-send";
+/// The owner can drive an accepted follow-up by its original parent-bound keys.
+pub const CONTROL_CHILD_RESUME: &str = "control-child-resume";
 /// The owner can observe an exact private child Agent selected by its creation key.
 pub const CONTROL_CHILD_AGENT: &str = "control-child-agent";
 /// The owner can page the registered private child's original Turn timeline.
@@ -75,6 +77,12 @@ pub enum Command {
         creation_key: aw_control::OperationKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_key: Option<aw_control::OperationKey>,
+    },
+    /// Select an existing child send for an explicit retry of its original Input.
+    AttachChildResume {
+        origin: aw_control::AgentRef,
+        creation_key: aw_control::OperationKey,
+        send_key: aw_control::OperationKey,
     },
     /// Select the admitted initial or follow-up Turn for keyed cancellation through its parent.
     AttachChildCancel {
@@ -215,6 +223,7 @@ impl Command {
             Self::AttachControlWith { origin, accept } => Some((origin, Some(*accept))),
             Self::AttachChildTurn { origin, .. }
             | Self::AttachChild { origin, .. }
+            | Self::AttachChildResume { origin, .. }
             | Self::AttachChildCancel { origin, .. }
             | Self::AttachChildAgent { origin, .. }
             | Self::AttachChildHistory { origin, .. }

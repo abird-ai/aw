@@ -245,6 +245,74 @@ impl PreparedAgentSend {
     }
 }
 
+/// Authority to drive one original, unedited pending send on a published private child.
+/// Bound to the live Store and current grants. Contains no submitted plaintext.
+pub struct PendingChildSend {
+    operation: HostOperation,
+    origin_ref: String,
+    creation_key: aw_control::OperationKey,
+    original: crate::ActorQueueFact,
+    submit_generation: [u8; 32],
+    store_generation: u64,
+}
+
+impl PendingChildSend {
+    pub fn agent_ref(&self) -> &str {
+        &self.operation.agent_ref
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.operation.locator.request_id
+    }
+
+    /// Recheck original parent, send, receive owner and Submit in the Queue claim.
+    pub(crate) fn require_receiver(
+        &self,
+        store: &SessionStore,
+        connection: &Connection,
+        receiver: &PrincipalId,
+        session: &str,
+        branch: &str,
+        store_generation: u64,
+    ) -> Result<()> {
+        let operation = &self.operation;
+        operation.require_store(store)?;
+        // Private child activation binds the caller's canonical stable user.
+        // Keep the original submitting principal for disclosure and Submit checks.
+        if receiver != &crate::stable_user_principal(&operation.locator.caller_user)?
+            || session != operation.locator.target_session
+            || branch != operation.locator.target_branch
+            || store_generation != self.store_generation
+        {
+            return Err(Error::Denied(
+                "pending child send belongs to another live receiver",
+            ));
+        }
+        let child = created_child_in(
+            connection,
+            &operation.caller,
+            &self.origin_ref,
+            &self.creation_key,
+        )?;
+        if child.as_str() != self.agent_ref() || !operation.exists_in(connection)? {
+            return Err(Error::Denied("original child send unavailable"));
+        }
+        if operation.authorize_generation_in(connection, AgentPermission::Submit)?
+            != self.submit_generation
+        {
+            return Err(Error::Denied("pending child send Submit authority changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_original(&self, selected: &crate::ActorQueueFact) -> Result<()> {
+        if selected != &self.original {
+            return Err(Error::Conflict("original pending child Input changed"));
+        }
+        Ok(())
+    }
+}
+
 /// Reduced projection of the original control receipt. Applied acknowledges the
 /// cancellation control, not terminal execution settlement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,6 +658,18 @@ fn record_outcome(
         outcome,
         Some(serde_json::json!({"request_id": op.locator.request_id})),
     )
+}
+
+fn send_target(agent_ref: &str, text: &str) -> Result<String> {
+    if text.is_empty()
+        || text.len() > 64 * 1024
+        || text
+            .chars()
+            .any(|v| v.is_control() && v != '\n' && v != '\t')
+    {
+        return Err(Error::Limit("Agent text must contain 1..65536 safe bytes"));
+    }
+    canonical_target(agent_ref, false).map(|(target, _)| target)
 }
 
 impl HostOperation {
@@ -1225,6 +1305,67 @@ impl SessionStore {
         )
     }
 
+    /// Recover a private child's original send for an explicit drive. Missing sends
+    /// are never created. A claimed or terminal Input has no further drive authority.
+    pub fn pending_child_send(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation_key: &aw_control::OperationKey,
+        send_key: &aw_control::OperationKey,
+        request: &aw_control::SendTextRequest,
+    ) -> Result<(ActorQueueView, Option<PendingChildSend>)> {
+        let canonical = send_target(request.agent_ref.as_str(), &request.text)?;
+        let mut connection = self.connection()?;
+        let generation = connection.process.as_ref().map(|p| p.store_generation);
+        let tx = db(connection.transaction())?;
+        if created_child_in(&tx, caller, origin_ref, creation_key)? != request.agent_ref {
+            return Err(Error::Denied("send targets a different child"));
+        }
+        let operation = HostOperation::prepare(
+            self,
+            &tx,
+            caller,
+            origin_ref,
+            canonical,
+            request.agent_ref.as_str(),
+            send_key.as_str(),
+            &request.text,
+            request.expected_revision.map(aw_control::DecimalU64::get),
+            HostOperationKind::Send,
+        )?;
+        if !operation.exists_in(&tx)? {
+            return Err(Error::Denied("original child send unavailable"));
+        }
+        let (first, latest, _, _) = send_receipt::queue_endpoints_in(&tx, &operation.locator)?;
+        if first.payload_sha256 != actor_queue::hash_payload(request.text.as_bytes())
+            || latest.payload_ref != first.payload_ref
+            || latest.payload_sha256 != first.payload_sha256
+        {
+            return Err(Error::Conflict("original child Input payload changed"));
+        }
+        let receipt = ActorQueueView::from(&latest);
+        let proof = if latest.state == crate::QueueState::Pending {
+            if latest != first {
+                return Err(Error::Conflict("original pending child Input changed"));
+            }
+            Some(PendingChildSend {
+                submit_generation: operation
+                    .authorize_generation_in(&tx, AgentPermission::Submit)?,
+                store_generation: generation
+                    .ok_or(Error::Denied("child drive requires a live Store owner"))?,
+                operation,
+                origin_ref: origin_ref.to_owned(),
+                creation_key: creation_key.clone(),
+                original: first,
+            })
+        } else {
+            None
+        };
+        db(tx.commit())?;
+        Ok((receipt, proof))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_prepare(
         &self,
@@ -1236,15 +1377,7 @@ impl SessionStore {
         expected_rev: Option<u64>,
         preflight: impl FnOnce(&Connection) -> Result<Option<Box<paired::PreparedMembership>>>,
     ) -> Result<AgentSendStart> {
-        if text.is_empty()
-            || text.len() > 64 * 1024
-            || text
-                .chars()
-                .any(|value| value.is_control() && value != '\n' && value != '\t')
-        {
-            return Err(Error::Limit("Agent text must contain 1..65536 safe bytes"));
-        }
-        let (canonical, _) = canonical_target(agent_ref, false)?;
+        let canonical = send_target(agent_ref, text)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         let mut operation = HostOperation::prepare(
@@ -1847,6 +1980,72 @@ mod tests {
                 .unwrap(),
             expected
         );
+
+        // A same-text manager edit after drive selection replaces the queued payload.
+        let creation = "private-child".parse().unwrap();
+        let send_key = "follow-up".parse().unwrap();
+        let child = store
+            .host_agent_create(
+                &owner,
+                &origin_ref,
+                "private-child",
+                &create_context,
+                Default::default(),
+            )
+            .unwrap();
+        let request = aw_control::SendTextRequest {
+            agent_ref: child.canonical_ref.parse().unwrap(),
+            text: "review output".into(),
+            expected_revision: None,
+        };
+        let AgentSendStart::Prepared(send) = store
+            .child_send_prepare(&owner, &origin_ref, &creation, &send_key, &request)
+            .unwrap()
+        else {
+            panic!("new child send unexpectedly replayed");
+        };
+        let accepted = store
+            .agent_send_accept(&owner, &send, queue_request(&send))
+            .unwrap();
+        let recover =
+            || store.pending_child_send(&owner, &origin_ref, &creation, &send_key, &request);
+        let (receipt, proof) = recover().unwrap();
+        assert_eq!(receipt, accepted);
+        let proof = proof.unwrap();
+        let canonical =
+            crate::stable_user_principal(&store.known_user(&owner).unwrap().user_id).unwrap();
+        {
+            let connection = store.connection().unwrap();
+            let verify = |receiver| {
+                proof.require_receiver(
+                    &store,
+                    &connection,
+                    receiver,
+                    send.session_id(),
+                    send.branch_id(),
+                    connection.process.as_ref().unwrap().store_generation,
+                )
+            };
+            verify(&canonical).unwrap();
+            assert!(matches!(verify(&owner), Err(Error::Denied(_))));
+            assert!(matches!(verify(&caller), Err(Error::Denied(_))));
+        }
+        let edited = store
+            .actor_queue_update(
+                &owner,
+                send.session_id(),
+                send.request_id(),
+                epoch,
+                receipt.revision,
+                &request.text,
+                receipt.priority,
+            )
+            .unwrap();
+        assert!(matches!(
+            proof.require_original(&edited),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(recover(), Err(Error::Conflict(_))));
 
         // A retained receipt survives grant changes and restore. Its earlier
         // preparation must never drive a Turn under replacement authority.

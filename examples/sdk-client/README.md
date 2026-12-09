@@ -266,11 +266,15 @@ scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-
 python3 -B examples/sdk-client/test_owner_siblings.py --aw target/debug/aw --observer target/debug/examples/observe_turn
 ```
 
-The stock workflow runs a writer, reviewer and editor. The writer edits an actual workspace file, the reviewer waits for the root and the editor stays queued across shutdown. Rust and MCP recover the three original Turns after a read-only reopen.
+The writer edits a workspace file. Once its Turn settles, the application reads its answer and saves it as the editor's initial task in SQLite, together with the source Turn, parent origin, creation key and selected harness revision. The reviewer is using the shared root when the editor is published. The application loses the editor's creation reply, and the owner shuts down with its initial Input still pending.
+
+A read-only reopen recovers the editor and pending Input by creation key. On a write-enabled reopen, the application submits the saved creation with the same title, task, key and harness revision. This requires `--server-control-create-task` and `--server-control-create-harness` alongside the `agents.create` write. The editor runs that original Input. A final read-only reopen recovers all three Turns in Rust and MCP.
 
 ## Recover a handoff between two children
 
-The application gives two private children their instructions. After the first Input settles, the coordinator reads the complete answer from its exact Turn. It commits the source Input ID, Turn ref and admitted harness together with the second child's creation key and full `agents.send` request in its own SQLite database. The coordinator exits before sending. A new process reconnects to the same running Linux owner and submits the saved target, text and operation key.
+The application gives two private children their instructions. After the first Input settles, the coordinator reads the complete answer from its exact Turn. It reads the reviewer’s Agent revision and selected harness binding in one `--observe-child` snapshot. In its own SQLite database it commits the source Input, Turn and admitted harness together with the reviewer’s creation key, exact binding and full `agents.send` request. The request carries the observed Agent revision as `expected_revision`. The coordinator exits before sending. A new process reconnects to the same running Linux owner and submits the saved target, text and operation key.
+
+The application preserves ordinary nonblank answers verbatim. A direct send cannot carry CRLF, NUL or several other control characters. The coordinator forwards those answers as a JSON string on the line after `Handoff text (JSON string)`. A blank answer or a literal answer starting with that marker plus a newline uses the same representation. The sibling initial task can carry literal CRLF and C1 characters. Both workflows check the final UTF-8 bytes against the owner’s advertised Input limit before saving their decision. The exact saved prompt is reused on restart. The owner also enforces the complete Control request limit.
 
 The example discards the send reply, recovers the accepted Input through `aw_operations_get` at the original parent, and reads the second Turn with the child’s creation key and the saved send key. Rust and MCP check the original children, Inputs, admitted revisions and Turns. The loopback provider handles one request per child. [Consumer source](test_owner_join.py)
 
@@ -278,6 +282,26 @@ The example discards the send reply, recovers the accepted Input through `aw_ope
 scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
 python3 -B examples/sdk-client/test_owner_join.py --aw target/debug/aw --observer target/debug/examples/observe_turn
 ```
+
+To exercise a concurrent change, run the [binding workflow](test_owner_join_binding.py) with the same binaries.
+
+```sh
+python3 -B examples/sdk-client/test_owner_join_binding.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+```
+
+One review Input is already queued when a second coordinator saves its decision. Another client switches the reviewer away and back to the same harness revision and digest. A fresh send from the second checkpoint gets a conflict. Its key has no receipt and the first Input is still the only one queued. When that Input runs, Rust and MCP can recover its answer. The first coordinator withholds the review because the Turn was admitted under the later binding generation.
+
+Checkpoint creation needs `--server-control-child-agents` for the destination snapshot. An explicit drive of an accepted Input checks its current binding before waking it. For release, the coordinator compares the **settled Turn’s admitted binding** with the checkpoint, including its binding revision. A live harness change after admission does not invalidate an earlier matching Turn. For an older checkpoint without a saved destination binding, use `--inspect` for its receipt and the Rust observer’s `--resume-child CREATE_KEY SEND_KEY` to inspect the factual Turn. That checkpoint has no recorded binding against which to release a review.
+
+Add `--restart-owner` to the Python command to exercise two graceful restarts of the same parent Session. The coordinator saves the destination's original taskless creation request and publication ID in its handoff. On the first reopen, it finds no receipt for the saved send key, verifies the original publication, then replays the exact creation key, title and harness revision before sending. This owner grants `agents.create` and `agents.send` with `--server-control-create-harness`, `--server-control-child-agents` and `--server-control-child-send`. After the Input settles, the fixture reopens the Session with writes disabled and `--server-control-child-turns`. The same coordinator recovers the send receipt and both clients read the original Turns. Each child receives one model call across both restarts.
+
+Use `--restart-pending --drive-pending` to stop the owner after it accepts the destination Input and then run that original Input on the restored child. The coordinator reads its saved request and replays the taskless creation. On an MCP Work connection selected with `--mcp-child CREATE_KEY --mcp-resume-pending SEND_KEY`, it calls `aw_agents_send` with the saved key, child ref and complete original text. The resulting Turn is readable from Rust and MCP after a final read-only reopen. The three fixture calls are the source plan, the source follow-up that held the shared Tool root, and the recovered review. To use that recovery step against an existing checkpoint, run the coordinator with `--resume --drive-pending` from the directory containing its `handoff.sqlite` and `owner.sock`.
+
+With `--restart-pending` alone, the application plans a separate reviewer task, “Name a verification step for this review.” It saves both requests and their distinct keys in the same SQLite transaction. A follow-up on the source child holds the shared Tool root while the reviewer Input is queued.
+
+On a read-only reopen, the coordinator runs `--inspect` from the directory containing its `handoff.sqlite` and `owner.sock`. It reads the saved send key once through `operations.get`. Its JSON includes the parent origin, destination Agent, send key and current receipt. Before submission the receipt is `null`. After acceptance the pending receipt carries the original `request_id` and omits `turn_id`.
+
+On the write-enabled reopen, the application replays the taskless creation and original send. The receipt still shows the same pending Input. The fresh verification request wakes the worker. It runs the original review first, then receives the verification prompt with the review in its history. On a final read-only reopen, Rust and MCP read both reviewer Turns by their individual send keys. The four loopback calls are the source plan, the source follow-up, the review, and the verification. When there is no further application work, the coordinator can report the pending receipt and stop.
 
 ## Select a harness for an owner-funded child
 

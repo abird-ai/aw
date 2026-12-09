@@ -55,6 +55,18 @@ pub trait ChildWorkerOwner: Send + Sync {
         Err(Error::Unavailable("child harness activation unavailable"))
     }
 
+    fn supports_pending_send_resume(&self) -> bool {
+        false
+    }
+
+    /// Ask the already-owned child worker to claim this original pending send.
+    /// Success acknowledges the claim attempt, including a deferred retry.
+    /// Return a conflict for an ineligible head and a storage error for uncertain custody.
+    /// Read the original send receipt for execution state.
+    fn resume_pending_send(&self, _send: aw_store::PendingChildSend) -> Result<()> {
+        Err(Error::Unavailable("child Input recovery unavailable"))
+    }
+
     fn retire(&self) -> Result<()>;
 }
 

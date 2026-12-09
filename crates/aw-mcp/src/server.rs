@@ -157,6 +157,7 @@ struct AttachedExports<'a> {
     harness_list_scope: Option<&'a aw_control::AgentRef>,
     activate_agent: Option<&'a aw_control::AgentRef>,
     send_agent: Option<&'a aw_control::AgentRef>,
+    resume_key: Option<&'a OperationKey>,
     turn_agent: Option<&'a aw_control::AgentRef>,
     history_agent: Option<&'a aw_control::AgentRef>,
     agent: Option<&'a aw_control::AgentRef>,
@@ -825,7 +826,7 @@ fn tool_definition(
     finite: FiniteExports,
     attached: AttachedExports<'_>,
 ) -> Result<Tool> {
-    let schema = match method {
+    let mut schema = match method {
         Method::AgentsCreate if attached.create_agent => {
             aw_control::tool_arguments::selected_private_create_schema(
                 attached.create_task,
@@ -900,7 +901,16 @@ fn tool_definition(
         _ => aw_control::tool_arguments::schema_for(method, capabilities),
     }
     .map_err(|_| Error::Protocol("AW tool arguments require an object schema"))?;
-    let description = if method == Method::JobsList {
+    let description = if let Some(key) =
+        attached.resume_key.filter(|_| method == Method::AgentsSend)
+    {
+        let operation_key = schema
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut("operation_key"))
+            .ok_or(Error::Protocol("agents.send requires an operation key"))?;
+        operation_key["const"] = serde_json::json!(key);
+        "Request execution of this child's original accepted Input. Supply its saved text, revision precondition and operation key. Read the original receipt with aw_operations_get."
+    } else if method == Method::JobsList {
         match (attached.history_agent, finite.list) {
             (None, _) => "List the direct published finite Jobs of an exact Turn. Pass next_cursor as cursor to continue, including after an empty page.",
             (Some(_), false) => "Page the selected Agent's Turn refs newest first with scope=turns. Pass next_cursor as cursor to continue the same listing.",

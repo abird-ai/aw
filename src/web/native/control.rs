@@ -65,22 +65,23 @@ impl Projection {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum ChildAgentMethod {
     Observe,
     History,
     Send,
+    Resume(OperationKey),
     Activate,
 }
 
 impl ChildAgentMethod {
     fn target(
-        self,
+        &self,
         control: &LocalControl,
         key: &OperationKey,
     ) -> std::result::Result<AgentRef, aw_control::ControlError> {
         match self {
-            Self::Observe | Self::Send => control.created_child(key),
+            Self::Observe | Self::Send | Self::Resume(_) => control.created_child(key),
             Self::Activate => control.created_harness_child(key),
             Self::History => control.history_child(key),
         }
@@ -193,7 +194,7 @@ impl ChildSelection {
                 matches!(self, Self::Agent { method: ChildAgentMethod::History, agent, .. } if agent == &list.agent)
             }
             Call::AgentsSend(send) => {
-                matches!(self, Self::Agent { method: ChildAgentMethod::Send, agent, .. } if agent == &send.agent_ref)
+                matches!(self, Self::Agent { method: ChildAgentMethod::Send | ChildAgentMethod::Resume(_), agent, .. } if agent == &send.agent_ref)
             }
             Call::HarnessesActivate(activate) => {
                 matches!(self, Self::Agent { method: ChildAgentMethod::Activate, agent, .. } if agent == &activate.agent_ref)
@@ -230,6 +231,8 @@ pub(super) struct Capabilities {
     jobs_list_child_turns: Option<AgentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agents_send_child: Option<AgentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents_resume_input: Option<OperationKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     harnesses_activate_child: Option<AgentRef>,
     jobs_get_agent: bool,
@@ -273,6 +276,10 @@ impl Capabilities {
                     ChildAgentMethod::Observe => &mut capabilities.jobs_child_agent,
                     ChildAgentMethod::History => &mut capabilities.jobs_list_child_turns,
                     ChildAgentMethod::Send => &mut capabilities.agents_send_child,
+                    ChildAgentMethod::Resume(key) => {
+                        capabilities.agents_resume_input = Some(key.clone());
+                        &mut capabilities.agents_send_child
+                    }
                     ChildAgentMethod::Activate => &mut capabilities.harnesses_activate_child,
                 };
                 *target = Some(agent.clone());
@@ -298,6 +305,7 @@ impl Capabilities {
             jobs_child_agent: None,
             jobs_list_child_turns: None,
             agents_send_child: None,
+            agents_resume_input: None,
             harnesses_activate_child: None,
             jobs_read_base64: description.capabilities.supports(Method::JobsRead)
                 && control.supports_finite_binary_read(),
@@ -375,13 +383,26 @@ pub(super) async fn binding_for_child_agent(
     creation_key: OperationKey,
     method: ChildAgentMethod,
 ) -> ApiResult<Binding> {
-    let require_persistent = matches!(method, ChildAgentMethod::History);
+    let require_persistent = matches!(
+        method,
+        ChildAgentMethod::History | ChildAgentMethod::Resume(_)
+    );
     bind(
         app,
         Some(origin),
         projection,
         require_persistent,
         move |control| {
+            if matches!(method, ChildAgentMethod::Resume(_))
+                && !control.supports_child_send_resume()
+            {
+                return Err(aw_control::ControlError::new(
+                    ErrorCode::Unsupported,
+                    "child Input recovery unavailable",
+                    aw_control::EffectState::NotStarted,
+                )
+                .expect("bounded static error"));
+            }
             let agent = method.target(control, &creation_key)?;
             Ok(Some(ChildSelection::Agent {
                 method,
@@ -797,9 +818,22 @@ async fn dispatch_selected(
                     }),
                     Call::JobsListTurns(_),
                 ) => control.dispatch_child_history(request, creation_key),
-                (Some(ChildSelection::Agent { creation_key, .. }), Call::AgentsSend(_)) => {
-                    control.dispatch_child_send(request, creation_key)
-                }
+                (
+                    Some(ChildSelection::Agent {
+                        method: ChildAgentMethod::Resume(key),
+                        creation_key,
+                        ..
+                    }),
+                    Call::AgentsSend(_),
+                ) => control.dispatch_child_send_resume(request, creation_key, key),
+                (
+                    Some(ChildSelection::Agent {
+                        method: ChildAgentMethod::Send,
+                        creation_key,
+                        ..
+                    }),
+                    Call::AgentsSend(_),
+                ) => control.dispatch_child_send(request, creation_key),
                 (Some(ChildSelection::Agent { creation_key, .. }), Call::HarnessesActivate(_)) => {
                     control.dispatch_child_harness_activation(request, creation_key)
                 }

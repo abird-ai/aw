@@ -231,6 +231,17 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile inspect \
   --mcp-child "$CREATE_KEY" --mcp-child-send-turn "$SEND_KEY" "$origin"
 ```
 
+### Resume a pending follow-up after owner restart
+
+Reopen the same parent with `--server-control --server-control-writes agents.create,agents.send --server-control-child-send` and the original harness selection. Recover the send receipt at the parent. If it is pending, restore the worker by replaying the original taskless creation. Select the original follow-up on a new Work attachment.
+
+```sh
+aw mcp attach --stdio --server-socket "$SOCKET" --mcp-profile work \
+  --mcp-writes agents.send --mcp-child "$CREATE_KEY" --mcp-resume-pending "$SEND_KEY" "$origin"
+```
+
+The `aw_agents_send` tool schema fixes both `agent_ref` and `operation_key`. Call it with the original text and optional revision precondition. The owner can claim that unedited Input when queue ordering selects it. Attachment and receipt lookup are read-only. Use the same send key on Inspect to observe its admitted Turn.
+
 ### Cancel an admitted private child Turn
 
 Enable `--server-control-child-cancel` and include `jobs.cancel` in the Linux owner's `--server-control-writes`. Attach Work at the original parent. For the initial task, use its creation key.

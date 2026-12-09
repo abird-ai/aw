@@ -2077,6 +2077,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 child_turn,
                 child,
                 child_send_turn,
+                resume_pending,
                 child_cancel,
                 child_history,
                 watch,
@@ -2107,6 +2108,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     .with_create_harness(create_harness)
                     .with_child_turn(child_turn)
                     .with_child(child.map(|key| (key, child_send_turn)))
+                    .with_child_resume(resume_pending)
                     .with_child_cancel(child_cancel)
                     .with_child_history(child_history)
                     .with_agent_send(mcp_writes.control.agent_send)

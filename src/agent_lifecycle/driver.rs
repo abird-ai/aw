@@ -11,11 +11,16 @@ const DRIVER_COMMAND_CAPACITY: usize = 16;
 enum QueueWork {
     Drain,
     Initial(String),
+    ChildSend(Box<aw_store::PendingChildSend>),
 }
 
 enum DriverCommand {
     Wake,
     Queue(QueueWork),
+    ResumeChild(
+        Box<aw_store::PendingChildSend>,
+        mpsc::SyncSender<Result<()>>,
+    ),
     Sources,
     Harness(Box<HarnessCommand>),
 }
@@ -173,7 +178,7 @@ impl DriverHarnessActivator {
         command_reply(
             receiver,
             sent,
-            "native activation reply was lost; recover the original operation key",
+            Error::Conflict("native activation reply was lost; recover the original operation key"),
         )
     }
 }
@@ -181,10 +186,10 @@ impl DriverHarnessActivator {
 fn command_reply<T>(
     receiver: mpsc::Receiver<Result<T>>,
     sent: std::result::Result<(), TrySendError<DriverCommand>>,
-    lost: &'static str,
+    lost: Error,
 ) -> Result<T> {
     match sent {
-        Ok(()) => receiver.recv().map_err(|_| Error::Conflict(lost))?,
+        Ok(()) => receiver.recv().map_err(|_| lost)?,
         Err(TrySendError::Full(_)) => Err(Error::Conflict("bound Agent command queue is full")),
         Err(TrySendError::Disconnected(_)) => {
             Err(Error::Conflict("bound Agent driver is unavailable"))
@@ -221,7 +226,7 @@ impl DriverWake {
             .map_err(|_| Error::Storage("live Agent cancellation state poisoned"))?
             .is_some()
         {
-            return Err(Error::Conflict("native activation requires an idle Agent"));
+            return Err(Error::Conflict("bound Agent driver is busy"));
         }
         Ok(())
     }
@@ -509,7 +514,11 @@ impl BoundAgentDriver {
                     preparation,
                 })))
         };
-        command_reply(receiver, sent, "native installation reply was lost")
+        command_reply(
+            receiver,
+            sent,
+            Error::Conflict("native installation reply was lost"),
+        )
     }
 
     /// Stop new claims and wait for the admitted Turn and owner withdrawal.
@@ -559,6 +568,18 @@ struct ChildDrivers {
     drivers: Vec<BoundAgentDriver>,
     mcp_tools: Option<(aw_control::OperationKey, aw_mcp::PreparedTools)>,
     failure: Option<Error>,
+}
+
+impl ChildDrivers {
+    fn live_worker(&self, agent_ref: &str) -> Option<&BoundAgentDriver> {
+        self.drivers.iter().rev().find(|driver| {
+            driver.canonical_ref == agent_ref
+                && driver
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+        })
+    }
 }
 
 impl Default for ChildAgentWorkers {
@@ -636,6 +657,35 @@ impl ChildAgentWorkers {
 }
 
 impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
+    fn supports_pending_send_resume(&self) -> bool {
+        true
+    }
+
+    fn resume_pending_send(&self, send: aw_store::PendingChildSend) -> Result<()> {
+        let (receiver, sent) = {
+            let slot = self.lock_children()?;
+            let children = slot
+                .as_ref()
+                .ok_or(Error::Unavailable("child worker owner retired"))?;
+            let worker = children
+                .live_worker(send.agent_ref())
+                .ok_or(Error::Unavailable("selected child worker unavailable"))?;
+            let _admission = worker.wake.lock_admission()?;
+            worker.wake.require_idle()?;
+            let (reply, receiver) = mpsc::sync_channel(1);
+            let sent = worker
+                .wake
+                .sender
+                .try_send(DriverCommand::ResumeChild(Box::new(send), reply));
+            (receiver, sent)
+        };
+        command_reply(
+            receiver,
+            sent,
+            Error::Storage("child resume reply was lost; inspect the original Input"),
+        )
+    }
+
     fn activate_harness(
         &self,
         activation: aw_store::PreparedHarnessActivation,
@@ -645,15 +695,7 @@ impl aw_host::service::ChildWorkerOwner for ChildAgentWorkers {
         let port = self
             .lock_children()?
             .as_ref()
-            .and_then(|children| {
-                children.drivers.iter().rev().find(|driver| {
-                    driver.canonical_ref == activation.agent_ref()
-                        && driver
-                            .worker
-                            .as_ref()
-                            .is_some_and(|worker| !worker.is_finished())
-                })
-            })
+            .and_then(|children| children.live_worker(activation.agent_ref()))
             .and_then(|driver| driver.harness_activator.clone())
             .ok_or(Error::Unavailable(
                 "selected child harness worker unavailable",
@@ -852,8 +894,8 @@ fn drive(
     // A signaled queue can wait for Store access or a live execution root.
     // Completed and uncertain claims never arm this timer.
     let mut queue_retry: Option<QueueRetry> = None;
-    // A creation hint stays scoped through contention. Only a separate queue
-    // wake authorizes the usual drain of all eligible pending Inputs.
+    // Keep a creation or send wake scoped through contention. An independent
+    // drain stays armed while an exact send is pending.
     let mut queue_work = None;
     let mut source_at = Instant::now();
     loop {
@@ -866,7 +908,9 @@ fn drive(
         let wake_at = queue_retry
             .as_ref()
             .map_or(source_at, |retry| retry.at.min(source_at));
-        let mut command =
+        let mut command = if queue_work.is_none() && wake.queue_woken.load(Ordering::Acquire) {
+            Some(DriverCommand::Wake)
+        } else {
             match receiver.recv_timeout(wake_at.saturating_duration_since(Instant::now())) {
                 Ok(DriverCommand::Sources) => {
                     wake.source_command_queued.store(false, Ordering::Release);
@@ -875,7 +919,8 @@ fn drive(
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(command) => Some(command),
-            };
+            }
+        };
         if command.is_none()
             && queue_retry
                 .as_ref()
@@ -914,6 +959,7 @@ fn drive(
                 // Wake producers do not hold admission. Bound draining so a
                 // continuous wake stream cannot starve the next Queue claim.
                 let mut queue_wake = false;
+                let mut resume_reply = None;
                 for _ in 0..=DRIVER_COMMAND_CAPACITY {
                     if wake.stopping.load(Ordering::Acquire) {
                         return Ok(());
@@ -928,6 +974,18 @@ fn drive(
                             command
                         }
                         DriverCommand::Wake => continue,
+                        DriverCommand::ResumeChild(send, reply) => {
+                            if queue_work.is_some() || wake.queue_woken.load(Ordering::Acquire) {
+                                let _ = reply.send(Err(Error::Conflict(
+                                    "child driver already has a queue wake",
+                                )));
+                            } else {
+                                queue_work = Some(QueueWork::ChildSend(send));
+                                queue_wake = true;
+                                resume_reply = Some(reply);
+                            }
+                            continue;
+                        }
                         DriverCommand::Queue(work) => {
                             queue_work = Some(work);
                             queue_wake = true;
@@ -964,7 +1022,8 @@ fn drive(
                 if wake.stopping.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                if wake.queue_woken.swap(false, Ordering::AcqRel) {
+                let scoped_send = matches!(queue_work, Some(QueueWork::ChildSend(_)));
+                if !scoped_send && wake.queue_woken.swap(false, Ordering::AcqRel) {
                     queue_work = Some(QueueWork::Drain);
                     queue_wake = true;
                 }
@@ -986,20 +1045,33 @@ fn drive(
                             }
                             Ok(false) => {} // Only the transaction can claim a ready root.
                             Err(_) => {
+                                if scoped_send {
+                                    queue_work = None;
+                                }
                                 queue_retry = None;
                                 break;
                             }
                         }
                     }
                 }
-                let Ok(installed) = agent.frozen_provider_selection() else {
-                    queue_retry = None;
-                    break;
+                let installed = match agent.frozen_provider_selection() {
+                    Ok(installed) => installed,
+                    Err(error) => {
+                        if let Some(reply) = resume_reply {
+                            let _ = reply.send(Err(error));
+                        }
+                        if scoped_send {
+                            queue_work = None;
+                        }
+                        queue_retry = None;
+                        break;
+                    }
                 };
                 let selected = installed.as_ref().unwrap_or(&selection);
                 let input = match work {
                     QueueWork::Drain => aw_store::QueueDriverInput::Next,
                     QueueWork::Initial(id) => aw_store::QueueDriverInput::Created(id),
+                    QueueWork::ChildSend(send) => aw_store::QueueDriverInput::ChildSend(send),
                 };
                 let permit = match close
                     .owner
@@ -1010,21 +1082,48 @@ fn drive(
                         permit
                     }
                     Ok(aw_store::QueueAdmission::Deferred(root)) => {
+                        if let Some(reply) = resume_reply {
+                            let _ = reply.send(Ok(()));
+                        }
                         QueueRetry::schedule(&mut queue_retry, Some(root));
                         break;
                     }
                     Ok(aw_store::QueueAdmission::StoreBusy(_)) => {
+                        if let Some(reply) = resume_reply {
+                            let _ = reply.send(Ok(()));
+                        }
                         QueueRetry::schedule(&mut queue_retry, None);
                         break;
                     }
                     Ok(aw_store::QueueAdmission::Idle) => {
+                        if let Some(reply) = resume_reply {
+                            let _ = reply.send(Err(Error::Conflict(
+                                "original child Input is not the next eligible queue entry",
+                            )));
+                        }
                         queue_work = None;
                         queue_retry = None;
                         break;
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if let (Some(reply), QueueWork::ChildSend(send)) = (resume_reply, work) {
+                            let error = if close
+                                .owner
+                                .queue_fact(send.request_id())
+                                .is_ok_and(|fact| fact.state == aw_store::QueueState::Pending)
+                            {
+                                error
+                            } else {
+                                Error::Storage("original child Input claim requires inspection")
+                            };
+                            let _ = reply.send(Err(error));
+                        }
                         // An installed harness can be stale. An explicit restore
                         // may retry the original wake, with its original scope.
+                        // A failed explicit send requires fresh authorization.
+                        if scoped_send {
+                            queue_work = None;
+                        }
                         queue_retry = None;
                         break;
                     }
@@ -1033,6 +1132,9 @@ fn drive(
                 // Turn cannot wait on this worker.
                 let token = CancellationToken::new();
                 let guard = wake.control.begin_turn(token.clone())?;
+                if let Some(reply) = resume_reply {
+                    let _ = reply.send(Ok(()));
+                }
                 (installed, permit, token, guard)
             };
             drop(native_custody);
@@ -1063,7 +1165,7 @@ fn drive(
                     &close.canonical_ref,
                 ),
             );
-            if matches!(queue_work, Some(QueueWork::Initial(_))) || ran.is_err() {
+            if !matches!(queue_work, Some(QueueWork::Drain)) || ran.is_err() {
                 queue_work = None;
                 break;
             }

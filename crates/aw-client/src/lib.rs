@@ -219,11 +219,45 @@ impl Client {
         if let Some(key) = send_key {
             let input = Self::child_send_input(&mut client, &child, key).await?;
             client.bind_child_input(contracts::Method::AgentsSend, key, &child, &input)?;
-        } else if client.selected_child_agent() != Some(&child) {
+        } else if client.selected_child_agent() != Some(&child)
+            || client.selected_child_resume_key().is_some()
+        {
             return Err(Error::Protocol(
-                "child send target differs from original creation",
+                "child send selection differs from the original request",
             ));
         }
+        Ok(client)
+    }
+
+    /// Select an accepted follow-up on an existing child. Attachment only reads its receipts.
+    /// Call `send` with the saved key and request to drive the original pending Input.
+    pub async fn into_control_for_child_resume(
+        self,
+        origin: &contracts::AgentRef,
+        creation_key: &contracts::OperationKey,
+        send_key: &contracts::OperationKey,
+    ) -> Result<LocalControlClient> {
+        let command = Command::AttachChildResume {
+            origin: origin.clone(),
+            creation_key: creation_key.clone(),
+            send_key: send_key.clone(),
+        };
+        let (mut client, child, _) = self
+            .attach_published_child(
+                origin,
+                creation_key,
+                protocol::CONTROL_CHILD_RESUME,
+                command,
+            )
+            .await?;
+        if client.selected_child_agent() != Some(&child)
+            || client.selected_child_resume_key() != Some(send_key)
+        {
+            return Err(Error::Protocol(
+                "child recovery selection differs from the original request",
+            ));
+        }
+        Self::child_send_input(&mut client, &child, send_key).await?;
         Ok(client)
     }
 

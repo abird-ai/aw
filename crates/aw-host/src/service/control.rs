@@ -809,6 +809,60 @@ where
         self.finish(request, result, context)
     }
 
+    pub fn supports_child_send_resume(&self) -> bool {
+        self.child_worker_owner()
+            .is_some_and(|workers| workers.supports_pending_send_resume())
+    }
+
+    /// Drive an existing send only through a connection that selected its original key.
+    /// This call cannot publish new input. A terminal receipt needs no worker.
+    pub fn dispatch_child_send_resume(
+        &self,
+        request: Request,
+        creation_key: &aw_control::OperationKey,
+        send_key: &aw_control::OperationKey,
+    ) -> Response {
+        let context = match self.enter(&request, None) {
+            Ok(context) => context,
+            Err(error) => return Response::error(request.id, error),
+        };
+        let result = (|| {
+            let Call::AgentsSend(params) = &request.call else {
+                return Err(invalid_request());
+            };
+            if request.operation_key.as_ref() != Some(send_key) {
+                return Err(invalid_request());
+            }
+            let (receipt, pending) = self
+                .service
+                .store
+                .pending_child_send(
+                    context.origin.caller,
+                    context.origin.current_agent_ref,
+                    creation_key,
+                    send_key,
+                    params,
+                )
+                .map_err(|err| host_error(err, EffectState::NotStarted))?;
+            if let Some(pending) = pending {
+                let workers = self.child_worker_owner().ok_or_else(|| {
+                    host_error(
+                        Error::Unavailable("child worker unavailable"),
+                        EffectState::NotStarted,
+                    )
+                })?;
+                context
+                    .admit_port()
+                    .map_err(|err| host_error(err, EffectState::NotStarted))?;
+                workers
+                    .resume_pending_send(pending)
+                    .map_err(foreground_admission_error)?;
+            }
+            Ok(ResultValue::AgentsSend(receipt.into()))
+        })();
+        self.finish(request, result, context)
+    }
+
     /// Resolve cancellation selection without disclosing the child's Turn contents.
     pub fn cancellable_child_turn(
         &self,
