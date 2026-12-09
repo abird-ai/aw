@@ -42,6 +42,8 @@ pub mod native_filesystem;
 pub mod process;
 pub mod question;
 mod shell;
+#[cfg(target_os = "linux")]
+pub use shell::BashSandbox;
 
 /// Transport-neutral canonical DL-150 schemas come from aw-tools;
 /// AW maps their access requirement into the original Agent effect type.
@@ -1039,7 +1041,7 @@ pub fn configure(
     actor: PrincipalId,
     options: &LocalToolOptions,
 ) -> Result<AgentBuilder> {
-    Ok(configure_inner(builder, actor, options, None)?.builder)
+    Ok(configure_inner(builder, actor, options, None, configured_shell)?.builder)
 }
 
 pub struct ConfiguredLocalTools {
@@ -1056,7 +1058,60 @@ pub fn configure_with_runtime(
     actor: PrincipalId,
     options: &LocalToolOptions,
 ) -> Result<ConfiguredLocalTools> {
-    configure_inner(builder, actor, options, None)
+    configure_inner(builder, actor, options, None, configured_shell)
+}
+
+/// Install the same pinned, network-denied Bash for direct calls, finite Jobs
+/// and Graph nodes. The caller explicitly selects `bash` and can grant other
+/// tools independently. Operation and Graph dispatch are bound locally at
+/// configuration time. Private host state must be outside every mounted tree.
+#[cfg(target_os = "linux")]
+pub fn configure_with_sandboxed_bash(
+    builder: AgentBuilder,
+    actor: PrincipalId,
+    options: &LocalToolOptions,
+    profile: &BashSandbox,
+) -> Result<ConfiguredLocalTools> {
+    if options.execution_site != "local"
+        || !options
+            .mode
+            .access()
+            .permits(aw_tools::filesystem::access::Action::Shell)
+        || !options.selected_tools.iter().any(|name| name == "bash")
+        || options.bash.is_some()
+    {
+        return Err(Error::Config(
+            "sandboxed Bash requires an explicit local bash grant using the prepared interpreter"
+                .into(),
+        ));
+    }
+    if !profile.matches_root(&options.root.canonicalize()?)? {
+        return Err(Error::Config(
+            "sandbox workspace differs from the local tool root".into(),
+        ));
+    }
+    if let Some(state) = &options.private_state_dir {
+        aw_platform::ensure_private_dir(state)?;
+        let mounts = std::iter::once(profile.root())
+            .chain(profile.runtime_sources().iter().map(PathBuf::as_path));
+        private_artifacts::validate_source_artifact_state(&state.canonicalize()?, mounts)?;
+    }
+    if options.operation_router.is_installed()? || options.graph_policy_router.current()?.is_some()
+    {
+        return Err(Error::Config(
+            "sandboxed Bash requires local operation and Graph dispatch".into(),
+        ));
+    }
+    // A later router installation on the caller's slots must not substitute an
+    // external executor for a command admitted under this profile.
+    let fixed = LocalToolOptions {
+        operation_router: Default::default(),
+        graph_policy_router: Default::default(),
+        ..options.clone()
+    };
+    configure_inner(builder, actor, &fixed, None, |_, _, limit| {
+        shell::NativeShell::sandboxed(profile, limit)
+    })
 }
 
 /// Apply metadata hooks and configured limits through the original AW Agent
@@ -1069,7 +1124,7 @@ pub fn configure_with_toolset(
 ) -> Result<AgentBuilder> {
     let mut configured = options.clone();
     configured.limits = options.limits.with_toolset(toolset);
-    Ok(configure_inner(builder, actor, &configured, Some(toolset))?.builder)
+    Ok(configure_inner(builder, actor, &configured, Some(toolset), configured_shell)?.builder)
 }
 /// Register only explicit canonical native tools. No ambient root, shell,
 /// Job or mutable router fallback.
@@ -1364,11 +1419,41 @@ pub const JOB_CONTROL_NAMES: &[&str] = &[
     "jobs_cancel",
 ];
 
+fn configured_shell(
+    options: &LocalToolOptions,
+    root: &Path,
+    max_output_bytes: usize,
+) -> Result<shell::NativeShell> {
+    #[cfg(unix)]
+    use shell::Bash as LocalShell;
+    #[cfg(windows)]
+    use shell::PowerShell as LocalShell;
+    #[cfg(unix)]
+    let (missing, invalid) = (
+        "trusted mode needs an absolute --tools-bash executable",
+        "bash must be an absolute executable file",
+    );
+    #[cfg(windows)]
+    let (missing, invalid) = (
+        "trusted mode needs an absolute --tools-powershell executable",
+        "powershell executable must be absolute",
+    );
+    let executable = options
+        .bash
+        .as_ref()
+        .ok_or_else(|| Error::Config(missing.into()))?;
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err(Error::Config(invalid.into()));
+    }
+    LocalShell::with_output_limit(root.to_owned(), executable.clone(), max_output_bytes)
+}
+
 fn configure_inner(
     mut builder: AgentBuilder,
     actor: PrincipalId,
     options: &LocalToolOptions,
     catalog: Option<&aw_tools::toolset::Toolset>,
+    make_shell: impl FnOnce(&LocalToolOptions, &Path, usize) -> Result<shell::NativeShell>,
 ) -> Result<ConfiguredLocalTools> {
     if options.mode == ToolMode::Off {
         if options.selected_tools.is_empty() {
@@ -1597,79 +1682,26 @@ fn configure_inner(
             };
         }
     }
-    if options
-        .mode
-        .access()
-        .permits(aw_tools::filesystem::access::Action::Shell)
-    {
+    if shell_enabled {
+        let shell = Arc::new(
+            make_shell(options, &root_path, limits.shell_stream_bytes)?
+                .requiring_containment(options.local_process_containment),
+        );
+        let direct: Arc<dyn Tool> = if let Some(runtime) = &job_runtime {
+            runtime.register_shell(shell.clone())?;
+            Arc::new(job_tools::JobShell::new(runtime.clone(), shell))
+        } else {
+            shell
+        };
+        builder = offer_shared(builder, direct, &mut offered)?;
+    } else {
         #[cfg(unix)]
+        if options
+            .mode
+            .access()
+            .permits(aw_tools::filesystem::access::Action::Shell)
         {
-            // The selected subset must not force an excluded shell to start.
-            if selected.is_empty() || selected.contains("bash") {
-                let bash = options.bash.clone().ok_or_else(|| {
-                    Error::Config("trusted mode needs an absolute --tools-bash executable".into())
-                })?;
-                if !bash.is_absolute() || !bash.is_file() {
-                    return Err(Error::Config(
-                        "bash must be an absolute executable file".into(),
-                    ));
-                }
-                let shell = Arc::new(
-                    shell::Bash::with_output_limit(
-                        options.root.canonicalize()?,
-                        bash,
-                        limits.shell_stream_bytes,
-                    )?
-                    .requiring_containment(options.local_process_containment),
-                );
-                if let Some(runtime) = &job_runtime {
-                    runtime.register_shell(shell.clone())?;
-                }
-                let direct: Arc<dyn Tool> = if let Some(runtime) = &job_runtime {
-                    Arc::new(job_tools::JobShell::new(runtime.clone(), shell.clone()))
-                } else {
-                    shell
-                };
-                builder = offer_shared(builder, direct, &mut offered)?;
-            } else {
-                offered.available.insert("bash".into());
-            }
-        }
-        #[cfg(windows)]
-        {
-            if selected.is_empty() || selected.contains("pwsh") || selected.contains("powershell") {
-                let executable = options.bash.clone().ok_or_else(|| {
-                    Error::Config(
-                        "trusted mode needs an absolute --tools-powershell executable".into(),
-                    )
-                })?;
-                if !executable.is_absolute() || !executable.is_file() {
-                    return Err(Error::Config(
-                        "powershell executable must be absolute".into(),
-                    ));
-                }
-                let shell = Arc::new(
-                    shell::PowerShell::with_output_limit(
-                        options.root.canonicalize()?,
-                        executable,
-                        limits.shell_stream_bytes,
-                    )?
-                    .requiring_containment(options.local_process_containment),
-                );
-                if let Some(runtime) = &job_runtime {
-                    runtime.register_shell(shell.clone())?;
-                }
-                // Exact prepared interpreter identity. A selected pwsh is
-                // never silently substituted with Windows PowerShell.
-                let direct: Arc<dyn Tool> = if let Some(runtime) = &job_runtime {
-                    Arc::new(job_tools::JobShell::new(runtime.clone(), shell.clone()))
-                } else {
-                    shell
-                };
-                builder = offer_shared(builder, direct, &mut offered)?;
-            } else {
-                // No shell requested in this selected-tool subset.
-            }
+            offered.available.insert("bash".into());
         }
     }
     // Seal the model-facing Graph schema only after every prepared interpreter

@@ -34,6 +34,9 @@ ignore = "=0.4.25"
 tokio = { version = "=1.48.0", features = ["rt", "macros", "process", "io-util", "time", "sync", "signal"] }
 futures-util = "=0.3.31"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+aw-tools = { path = "../aw-tools", version = "=0.15.0", default-features = false, features = ["sandbox"] }
+
 [dev-dependencies]
 aw-agent-kernel = { path = "../aw-agent-kernel", version = "=0.15.0", default-features = false, features = ["alloc"] }
 

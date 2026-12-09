@@ -21,6 +21,7 @@ Each checkbox represents a coherent deliverable, not an accessor or evidence art
 - [x] `f92dabe` and `abe5811` — Validate bounded media in `aw-tools`, send ordered input through compatible providers and check strict final answers in the Agent and one-shot CLI.
 - [x] `f25c48e` — Recover an application-owned two-child handoff and resume the original accepted send through Rust or MCP.
 - [x] `a172a9c` and `6150bd5` — Recover the original browser Turn, attachments and structured result. Steer it, queue a follow-up, answer questions and review a native write against the current file. The [local coding plan](CODEX_PARITY.md#l5-implementation-checkpoint) records the workflow results and remaining gates.
+- [x] `5efa054` — Hand the pinned Linux Bubblewrap command to the existing Process owner. The [repository check](../../../crates/aw-process/tests/sandbox_repository.rs) passed as UID 1000 in an L5 Linux guest with a working loopback control.
 
 ### 6 December 2026 — portable finite Jobs
 

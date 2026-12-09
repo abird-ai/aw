@@ -3,6 +3,7 @@
 //! unsandboxed execution. The host must journal Process intent first.
 
 use crate::sandbox::ValidatedSandboxPolicy;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
     ffi::{CString, OsString},
@@ -10,7 +11,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
-        unix::fs::PermissionsExt,
+        unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command},
@@ -112,11 +113,13 @@ impl Drop for BwrapChild {
         }
     }
 }
+#[derive(Debug)]
 pub struct BwrapPlan {
     // Opened by openat2(NO_SYMLINKS); kernel file identity is retained even
     // when another actor renames the original pathname.
     held: Arc<[File]>,
     args: Vec<OsString>,
+    binding: [u8; 32],
 }
 impl BwrapPlan {
     /// Pin the native Bubblewrap executable and the approved mounts.
@@ -272,11 +275,54 @@ impl BwrapPlan {
         args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
         args.push(executable.as_os_str().to_owned());
         args.extend(arguments.iter().cloned());
+        // Bind the host selection and the opened objects. Per-process FD numbers
+        // are intentionally absent so a fresh owner can verify a sealed Job.
+        let mut hash = Sha256::new();
+        hash.update(b"aw-bwrap-plan-v1\0");
+        hash.update([u8::from(workspace.network())]);
+        let mut add_bytes = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        add_bytes(launcher.as_os_str().as_bytes());
+        add_bytes(workspace.root().as_os_str().as_bytes());
+        add_bytes(executable.as_os_str().as_bytes());
+        add_bytes(&(runtime.len() as u64).to_le_bytes());
+        for dir in runtime {
+            add_bytes(dir.source.as_os_str().as_bytes());
+            add_bytes(dir.destination.as_os_str().as_bytes());
+        }
+        add_bytes(&(workspace.writable_roots().len() as u64).to_le_bytes());
+        for dir in workspace.writable_roots() {
+            add_bytes(dir.as_os_str().as_bytes());
+        }
+        add_bytes(&(arguments.len() as u64).to_le_bytes());
+        for arg in arguments {
+            add_bytes(arg.as_bytes());
+        }
+        for file in &held {
+            let metadata = file.metadata()?;
+            hash.update(metadata.dev().to_le_bytes());
+            hash.update(metadata.ino().to_le_bytes());
+        }
         Ok(Self {
             held: held.into(),
             args,
+            binding: hash.finalize().into(),
         })
     }
+    /// Compare a current workspace directory with this plan's open workspace.
+    pub fn matches_workspace(&self, path: &Path) -> Result<bool, BwrapError> {
+        let current = pin(path, true)?.metadata()?;
+        let captured = self.held[1].metadata()?;
+        Ok(current.dev() == captured.dev() && current.ino() == captured.ino())
+    }
+
+    /// Stable selection and filesystem identities for a host-sealed Process.
+    pub fn runtime_binding(&self) -> [u8; 32] {
+        self.binding
+    }
+
     pub fn arguments(&self) -> &[OsString] {
         &self.args
     }
@@ -539,6 +585,10 @@ mod tests {
         let separator = argv.iter().position(|s| s == "--").unwrap();
         assert_eq!(argv[separator + 1], "/usr/bin/echo");
         assert_eq!(argv[separator + 2], "--model-controlled-argument");
+        assert!(plan.matches_workspace(&root).unwrap());
+        fs::rename(&root, temp.0.join("original-workspace")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!plan.matches_workspace(&root).unwrap());
     }
     #[test]
     fn prepared_command_keeps_original_descriptors_after_plan_drop() {

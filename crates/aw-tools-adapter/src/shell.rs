@@ -1,12 +1,13 @@
-//! The foreground trusted Bash tool is a granted Process effect. Its actual
-//! subprocess uses the SAME host process lifecycle/capture service as other
-//! pipe-based process actors. No alternate Bash-specific reaper/capture loop.
-//! Same-UID trusted shell access is emphatically NOT an OS sandbox.
+//! Native shell backends use the same Process owner for foreground and Job execution.
+#[cfg(target_os = "linux")]
+mod sandbox;
 use crate::process::{
     ContainmentRequirement, Outcome as ProcessOutcome, PipeLaunchFailure, PipeProcess, PipeSpec,
     PreparedPipeLaunch, SourceJobProcessExecutor,
 };
 use aw_agent_core::*;
+#[cfg(target_os = "linux")]
+pub use sandbox::BashSandbox;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -68,6 +69,7 @@ impl ShellRegistry {
 pub(crate) struct NativeShell {
     root: PathBuf,
     backend: ShellBackend,
+    containment: ContainmentRequirement,
     tool_name: &'static str,
     max_output_bytes: usize,
 }
@@ -78,8 +80,9 @@ enum ShellBackend {
         executable: PathBuf,
         executable_identity: Arc<aw_platform::FileIdentity>,
         path: String,
-        containment: ContainmentRequirement,
     },
+    #[cfg(target_os = "linux")]
+    Sandbox(BashSandbox),
     Source {
         executor: std::sync::Weak<dyn SourceJobProcessExecutor>,
         binding: [u8; 32],
@@ -105,11 +108,7 @@ impl NativeShell {
         executable: PathBuf,
         max_output_bytes: usize,
     ) -> Result<Self> {
-        if !(1..=48 * 1024).contains(&max_output_bytes) {
-            return Err(Error::Config(
-                "trusted shell output ceiling must be within 1..=49152 bytes".into(),
-            ));
-        }
+        Self::validate_output_limit(max_output_bytes)?;
         let executable = executable.canonicalize().map_err(|_| {
             Error::Config("trusted shell executable cannot be canonicalized".into())
         })?;
@@ -145,17 +144,38 @@ impl NativeShell {
                 executable,
                 executable_identity,
                 path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-                containment: ContainmentRequirement::BestAvailable,
             },
+            containment: ContainmentRequirement::BestAvailable,
             tool_name,
             max_output_bytes,
         })
     }
 
-    pub(crate) fn requiring_containment(mut self, requirement: ContainmentRequirement) -> Self {
-        if let ShellBackend::Local { containment, .. } = &mut self.backend {
-            *containment = containment.intersect(requirement);
+    fn validate_output_limit(bytes: usize) -> Result<()> {
+        if !(1..=48 * 1024).contains(&bytes) {
+            return Err(Error::Config(
+                "shell output ceiling must be within 1..=49152 bytes".into(),
+            ));
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sandboxed(profile: &BashSandbox, max_output_bytes: usize) -> Result<Self> {
+        Self::validate_output_limit(max_output_bytes)?;
+        let shell = Self {
+            root: profile.root().to_owned(),
+            backend: ShellBackend::Sandbox(profile.clone()),
+            containment: ContainmentRequirement::BestAvailable,
+            tool_name: "bash",
+            max_output_bytes,
+        };
+        shell.revalidate()?;
+        Ok(shell)
+    }
+
+    pub(crate) fn requiring_containment(mut self, requirement: ContainmentRequirement) -> Self {
+        self.containment = self.containment.intersect(requirement);
         self
     }
 
@@ -184,6 +204,7 @@ impl NativeShell {
                 binding: executor.runtime_binding(),
                 executor: Arc::downgrade(&executor),
             },
+            containment: ContainmentRequirement::BestAvailable,
             tool_name: operation.model_name(),
             max_output_bytes,
         })
@@ -206,42 +227,45 @@ impl NativeShell {
     }
 
     pub(crate) fn runtime_binding(&self) -> Result<[u8; 32]> {
-        let ShellBackend::Local {
-            executable,
-            executable_identity,
-            containment,
-            ..
-        } = &self.backend
-        else {
-            let ShellBackend::Source { binding, .. } = &self.backend else {
-                unreachable!()
-            };
-            let mut hash = Sha256::new();
-            hash.update(b"aw-source-process-job-v1\0");
-            hash.update(binding);
-            hash.update(self.tool_name.as_bytes());
-            hash.update((self.max_output_bytes as u64).to_le_bytes());
-            return Ok(hash.finalize().into());
-        };
-        let (volume, object) = executable_identity
-            .identity()
-            .map_err(|_| Error::Denied("prepared shell executable identity unavailable"))?;
         let mut hash = Sha256::new();
-        hash.update(b"aw-native-shell-runtime-v1\0");
-        for value in [
-            self.tool_name,
-            executable.to_string_lossy().as_ref(),
-            self.root.to_string_lossy().as_ref(),
-        ] {
-            hash.update((value.len() as u64).to_le_bytes());
-            hash.update(value.as_bytes());
+        match &self.backend {
+            ShellBackend::Local {
+                executable,
+                executable_identity,
+                ..
+            } => {
+                let (volume, object) = executable_identity
+                    .identity()
+                    .map_err(|_| Error::Denied("prepared shell executable identity unavailable"))?;
+                hash.update(b"aw-native-shell-runtime-v1\0");
+                for value in [
+                    self.tool_name,
+                    executable.to_string_lossy().as_ref(),
+                    self.root.to_string_lossy().as_ref(),
+                ] {
+                    hash.update((value.len() as u64).to_le_bytes());
+                    hash.update(value.as_bytes());
+                }
+                hash.update(volume.to_le_bytes());
+                hash.update(object.to_le_bytes());
+            }
+            #[cfg(target_os = "linux")]
+            ShellBackend::Sandbox(profile) => {
+                hash.update(b"aw-bwrap-bash-job-v1\0");
+                hash.update(profile.plan().runtime_binding());
+            }
+            ShellBackend::Source { binding, .. } => {
+                hash.update(b"aw-source-process-job-v1\0");
+                hash.update(binding);
+                hash.update(self.tool_name.as_bytes());
+                hash.update((self.max_output_bytes as u64).to_le_bytes());
+                return Ok(hash.finalize().into());
+            }
         }
-        hash.update(volume.to_le_bytes());
-        hash.update(object.to_le_bytes());
         hash.update((self.max_output_bytes as u64).to_le_bytes());
         // Preserve legacy BestAvailable identities; a stricter sealed plan
         // must never execute against a weaker registered interpreter.
-        match containment {
+        match self.containment {
             ContainmentRequirement::BestAvailable => {}
             ContainmentRequirement::ClosedDescendants => hash.update(b"\0closed-descendants"),
         }
@@ -249,30 +273,37 @@ impl NativeShell {
     }
 
     pub(crate) fn revalidate(&self) -> Result<()> {
-        let ShellBackend::Local {
-            executable,
-            executable_identity,
-            ..
-        } = &self.backend
-        else {
-            let ShellBackend::Source { executor, binding } = &self.backend else {
-                unreachable!()
-            };
-            let executor = executor
-                .upgrade()
-                .ok_or(Error::Denied("source Process driver owner is gone"))?;
-            if executor.runtime_binding() != *binding {
-                return Err(Error::Denied("source Process route binding changed"));
+        match &self.backend {
+            ShellBackend::Local {
+                executable,
+                executable_identity,
+                ..
+            } => {
+                if !executable_identity
+                    .is_current(executable)
+                    .map_err(|_| Error::Denied("prepared shell executable cannot be revalidated"))?
+                {
+                    return Err(Error::Denied("prepared shell executable changed"));
+                }
+                Ok(())
             }
-            return executor.revalidate();
-        };
-        if !executable_identity
-            .is_current(executable)
-            .map_err(|_| Error::Denied("prepared shell executable cannot be revalidated"))?
-        {
-            return Err(Error::Denied("prepared shell executable changed"));
+            #[cfg(target_os = "linux")]
+            ShellBackend::Sandbox(profile) => {
+                if !profile.matches_root(&self.root)? {
+                    return Err(Error::Denied("isolated Bash workspace changed"));
+                }
+                Ok(())
+            }
+            ShellBackend::Source { executor, binding } => {
+                let executor = executor
+                    .upgrade()
+                    .ok_or(Error::Denied("source Process driver owner is gone"))?;
+                if executor.runtime_binding() != *binding {
+                    return Err(Error::Denied("source Process route binding changed"));
+                }
+                executor.revalidate()
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn footprint(
@@ -327,16 +358,7 @@ impl NativeShell {
         let args: Args = serde_json::from_value(v.clone())
             .map_err(|_| Error::Denied("invalid shell arguments"))?;
         let _ = args.parallel;
-        let ShellBackend::Local {
-            executable,
-            path,
-            containment,
-            ..
-        } = &self.backend
-        else {
-            let ShellBackend::Source { executor, .. } = &self.backend else {
-                unreachable!()
-            };
+        if let ShellBackend::Source { executor, .. } = &self.backend {
             return Ok(PreparedShell {
                 launch: ShellLaunch::Source(
                     executor
@@ -349,7 +371,7 @@ impl NativeShell {
                 max_output_bytes: args.max_output_bytes.unwrap_or(self.max_output_bytes),
                 writes: aw_tools::filesystem::write_hint::WriteHint::Unknown,
             });
-        };
+        }
         let cwd = if args.dir == "." {
             self.root.clone()
         } else {
@@ -379,36 +401,48 @@ impl NativeShell {
             "-Command".into(),
             args.command,
         ];
-        let environment = BTreeMap::from([
-            ("PATH".into(), path.clone()),
-            ("HOME".into(), self.root.to_string_lossy().into_owned()),
-            ("LANG".into(), "C.UTF-8".into()),
-        ]);
-        #[cfg(windows)]
-        let mut environment = environment;
-        #[cfg(windows)]
-        {
-            environment.insert(
-                "SystemRoot".into(),
-                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()),
-            );
-            environment.insert(
-                "USERPROFILE".into(),
-                self.root.to_string_lossy().into_owned(),
-            );
-        }
-        Ok(PreparedShell {
-            launch: ShellLaunch::Local(
+        let stdin_open = args.stdin.is_some() || args.interactive;
+        let launch = match &self.backend {
+            ShellBackend::Local {
+                executable, path, ..
+            } => {
+                let environment = BTreeMap::from([
+                    ("PATH".into(), path.clone()),
+                    ("HOME".into(), self.root.to_string_lossy().into_owned()),
+                    ("LANG".into(), "C.UTF-8".into()),
+                ]);
+                #[cfg(windows)]
+                let mut environment = environment;
+                #[cfg(windows)]
+                {
+                    environment.insert(
+                        "SystemRoot".into(),
+                        std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()),
+                    );
+                    environment.insert(
+                        "USERPROFILE".into(),
+                        self.root.to_string_lossy().into_owned(),
+                    );
+                }
                 PipeSpec {
                     root: cwd,
                     program: executable.clone(),
                     args: shell_args,
                     env: environment,
-                    stdin_open: args.stdin.is_some() || args.interactive,
+                    stdin_open,
                 }
                 .prepare()?
-                .requiring_containment(*containment),
-            ),
+            }
+            #[cfg(target_os = "linux")]
+            ShellBackend::Sandbox(profile) => {
+                let mut command = profile.plan().command();
+                command.args(shell_args);
+                PreparedPipeLaunch::from_trusted_command(command, stdin_open, ())
+            }
+            ShellBackend::Source { .. } => unreachable!("source Process returned above"),
+        };
+        Ok(PreparedShell {
+            launch: ShellLaunch::Local(launch.requiring_containment(self.containment)),
             stdin: args.stdin.map(String::into_bytes),
             interactive: args.interactive,
             timeout: Duration::from_secs(args.timeout_secs.unwrap_or(600)),
@@ -463,6 +497,11 @@ impl Tool for NativeShell {
             },"required":["command"],"additionalProperties":false}),
             effect:ToolEffect::Process
         };
+        #[cfg(target_os = "linux")]
+        if matches!(self.backend, ShellBackend::Sandbox(_)) {
+            spec.description = "Run Bash in the host-selected Linux sandbox. The workspace mounts at /workspace; host-selected write directories and read-only runtimes are available. Networking is disabled. Commands start at the workspace root; use cd inside the command for a subdirectory. Write hints apply to scheduling.".into();
+            spec.parameters["properties"]["dir"] = json!({"type":"string","const":"."});
+        }
         if self.source_backed() {
             spec.description = "Run a foreground Process Job through the independently approved source driver. The driver enforces actual source access and containment. No ambient shell, interactive, background or parallel execution.".into();
             let properties = spec.parameters["properties"]
@@ -498,6 +537,10 @@ impl Tool for NativeShell {
             return Err(Error::Denied("invalid or oversized bash command"));
         }
         if args.dir != "." {
+            #[cfg(target_os = "linux")]
+            if matches!(self.backend, ShellBackend::Sandbox(_)) {
+                return Err(Error::Denied("isolated Bash starts at the workspace root"));
+            }
             aw_platform::scoped_fs::validate_path(&args.dir)
                 .map_err(|_| Error::Denied("shell dir must be relative to granted root"))?;
         }
@@ -718,6 +761,40 @@ mod tests {
                 .unwrap()
         );
         a.revalidate().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_shell_binds_the_pinned_workspace_and_write_grant() {
+        use aw_tools::{sandbox::SandboxPolicy, sandbox_linux::RuntimeDirectory};
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let bash = executable().canonicalize().unwrap();
+        let directory = bash.parent().unwrap();
+        let runtime = [RuntimeDirectory {
+            source: directory,
+            destination: directory,
+        }];
+        let make = |writes: &[&std::path::Path]| {
+            let policy = SandboxPolicy {
+                root: &root,
+                writable_roots: writes,
+                allow_root_write: true,
+                network: false,
+            }
+            .validate()
+            .unwrap();
+            let profile = BashSandbox::prepare(&bash, &policy, &runtime, &bash).unwrap();
+            NativeShell::sandboxed(&profile, 1024).unwrap()
+        };
+        let read = make(&[]);
+        let binding = read.runtime_binding().unwrap();
+        assert_eq!(binding, make(&[]).runtime_binding().unwrap());
+        assert_ne!(binding, make(&[&root]).runtime_binding().unwrap());
+        let trusted = NativeShell::with_output_limit(root, bash, 1024).unwrap();
+        assert_ne!(binding, trusted.runtime_binding().unwrap());
+        assert!(read
+            .prepare(&json!({"command":"true","dir":"other"}))
+            .is_err());
     }
 
     #[test]
