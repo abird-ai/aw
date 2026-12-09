@@ -1,8 +1,17 @@
 //! Conservative media classification for bounded complete file bytes.
-//! File extensions and MIME hints are not authority. Only recognized magic
-//! signatures may be offered as image/audio; even those are NOT decoded or
-//! validated against a codec. Provider-native media requires a separate
-//! capability, adapter and format-specific validator.
+//! Packet metadata comes from file signatures, with optional track inspection
+//! for audio/video containers. Prompt admission decodes and bounds static images.
+
+#[cfg(feature = "prompt-media")]
+mod prompt_formats;
+#[cfg(feature = "prompt-image")]
+mod prompt_image;
+#[cfg(feature = "prompt-image")]
+pub use prompt_image::PromptImage;
+#[cfg(feature = "prompt-image")]
+mod prompt_media;
+#[cfg(feature = "prompt-image")]
+pub use prompt_media::PromptMedia;
 
 use sha2::{Digest as _, Sha256};
 
@@ -76,7 +85,7 @@ fn classify(data: &[u8]) -> (MediaKind, &'static str, bool) {
         Some((MediaKind::Audio, "audio/wav"))
     } else if starts(b"fLaC") {
         Some((MediaKind::Audio, "audio/flac"))
-    } else if starts(b"ID3") {
+    } else if starts(b"ID3") || starts_mp3_frame(data) {
         Some((MediaKind::Audio, "audio/mpeg"))
     } else if starts(b"OggS")
         && (data.windows(8).take(64).any(|s| s == b"OpusHead")
@@ -88,12 +97,26 @@ fn classify(data: &[u8]) -> (MediaKind, &'static str, bool) {
     } else if starts(b"PK\x03\x04") {
         Some((MediaKind::Resource, "application/zip"))
     } else {
-        None
+        #[cfg(feature = "prompt-media")]
+        {
+            prompt_formats::container_type(data)
+        }
+        #[cfg(not(feature = "prompt-media"))]
+        {
+            None
+        }
     };
     match recognized {
         Some((kind, mime)) => (kind, mime, true),
         None => (MediaKind::Resource, "application/octet-stream", false),
     }
+}
+
+// MPEG audio sync, Layer III, and non-reserved version, bitrate and sample rate.
+fn starts_mp3_frame(data: &[u8]) -> bool {
+    matches!(data, [0xff, version_layer, rate, _, ..]
+        if version_layer & 0xe6 == 0xe2 && version_layer & 0x18 != 0x08
+            && rate >> 4 != 0x0f && rate & 0x0c != 0x0c)
 }
 
 /// A complete, owned and bounded media packet. It is not itself an MCP
