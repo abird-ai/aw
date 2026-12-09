@@ -18,6 +18,7 @@ fn prompt() -> PromptInput {
         session_id: None,
         branch_id: None,
         retry_operation_id: None,
+        output_schema: None,
     }
 }
 fn frame(value: &impl serde::Serialize) -> Vec<u8> {
@@ -89,7 +90,23 @@ async fn reply_hello(
 }
 #[test]
 fn valid_prompt_contract() {
-    assert!(prompt().validate().is_ok());
+    let mut p = prompt();
+    assert!(p.validate().is_ok());
+    assert!(serde_json::to_value(&p)
+        .unwrap()
+        .get("output_schema")
+        .is_none());
+    p.output_schema = Some(json!({"type":"object"}));
+    assert!(p.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<PromptInput>(serde_json::to_value(&p).unwrap()).unwrap(),
+        p
+    );
+    p.output_schema = Some(Value::Null);
+    let supplied: PromptInput = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    assert!(supplied.validate().is_err());
+    p.output_schema = Some(json!({"description":"x".repeat(MAX_OUTPUT_SCHEMA_BYTES)}));
+    assert!(p.validate().is_err());
 }
 #[test]
 fn blank_prompt_refused() {

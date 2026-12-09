@@ -96,6 +96,8 @@ fn hello(
         "history-inspection".into(),
         "context-flow-v1".into(),
     ];
+    #[cfg(feature = "structured-output")]
+    capabilities.push("prompt-output-schema".into());
     if let Some(control) = control {
         capabilities.extend([
             protocol::CONTROL_V2.into(),
@@ -410,12 +412,24 @@ async fn connection(
         }
     }
 }
-fn prompt_command(p: PromptInput) -> PromptCommand {
-    PromptCommand {
+fn prompt_command(p: PromptInput) -> ApiResult<PromptCommand> {
+    #[cfg(not(feature = "structured-output"))]
+    if p.output_schema.is_some() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "structured answers unavailable in this build",
+        ));
+    }
+    Ok(PromptCommand {
         #[cfg(feature = "prompt-media")]
         attachments: Vec::new(),
         #[cfg(feature = "structured-output")]
-        output_schema: None,
+        output_schema: p
+            .output_schema
+            .as_ref()
+            .map(serde_json::value::to_raw_value)
+            .transpose()
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid output schema"))?,
         request_id: p.request_id,
         expected_revision: p.expected_revision,
         prompt: p.prompt,
@@ -424,7 +438,7 @@ fn prompt_command(p: PromptInput) -> PromptCommand {
         session_id: p.session_id,
         branch_id: p.branch_id,
         retry_operation_id: p.retry_operation_id,
-    }
+    })
 }
 async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Value> {
     if !auth_alive(app) {
@@ -474,7 +488,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         Command::Usage => as_value(stored_usage(State(app.clone())).await?.0),
         Command::Prompt(p) => {
             let (_, Json(receipt)) =
-                prompt(State(app.clone()), Ok(Json(prompt_command(p)))).await?;
+                prompt(State(app.clone()), Ok(Json(prompt_command(p)?))).await?;
             as_value(receipt)
         }
         Command::PromptStatus { original } => receipt_status(app, original).await,
@@ -575,29 +589,30 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
     }
 }
 async fn receipt_status(app: &AppState, p: PromptInput) -> ApiResult<serde_json::Value> {
-    let fingerprint = hash(
-        serde_json::to_vec(&(
-            p.expected_revision,
-            &p.prompt,
-            &p.account_id,
-            &p.model,
-            app.0.session.actor.as_str(),
-            &p.session_id,
-            &p.branch_id,
-            &p.retry_operation_id,
-        ))
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid receipt request"))?
-        .as_slice(),
-    );
+    let command = prompt_command(p)?;
+    let account = command
+        .account_id
+        .as_deref()
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "account required"))?;
+    let model = command
+        .model
+        .as_deref()
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "model required"))?;
+    let fingerprint =
+        prompt_input::fingerprint(&command, account, model, app.0.session.actor.as_str())?;
+    let (command, _, fingerprint) = prompt_input::prepare(command, fingerprint).await?;
     let digest = fingerprint
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let persistent = lock(&app.0.session.persistence).clone();
     if let Some(saved) = persistent {
-        let found =
-            store_work(move || saved.store.web_result(&saved.actor, &p.request_id, &digest))
-                .await?;
+        let found = store_work(move || {
+            saved
+                .store
+                .web_result(&saved.actor, &command.request_id, &digest)
+        })
+        .await?;
         return Ok(match found {
             Some((receipt, turn)) => {
                 serde_json::json!({"found":true,"receipt":receipt,"completion":turn.as_ref().map(|t|serde_json::json!({"turn_id":t.id,"outcome":t.outcome,"error":t.error,"needs_reconciliation":t.needs_reconciliation})),"turn":turn,"durable":true})
@@ -607,7 +622,7 @@ async fn receipt_status(app: &AppState, p: PromptInput) -> ApiResult<serde_json:
             }
         });
     }
-    let key = format!("{}:{}", app.0.session.actor.as_str(), p.request_id);
+    let key = format!("{}:{}", app.0.session.actor.as_str(), command.request_id);
     let state = lock(&app.0.session.state);
     match state.receipts.get(&key) {
         Some((prior, receipt)) if prior == &fingerprint => Ok(

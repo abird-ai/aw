@@ -834,8 +834,9 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [ ] Qualify image-only understanding on a live vision model.
 - [x] `0f7dba0` — Qualify the stock Linux CLI’s isolated repository command, cancellation of its observed descendant and inspection after loss of the running owner. [Executed workflows and recovery limits](CODEX_PARITY.md#isolated-bash-cancellation-and-owner-loss-9-december-2026)
 - [x] `38227a3` — Select a Bash sandbox on a private Linux Agent or standalone web owner. Recover the original result after restart and keep the pinned shell scoped to its owner. [Guest and private-child runs](CODEX_PARITY.md#isolated-bash-on-private-linux-owners-9-december-2026)
-- [x] Review the exact Bash command before launch. On the private Linux web owner, one decision released one Process. Declining the next command ended the same Turn. A fresh owner recovered both decisions. [Executed workflow](CODEX_PARITY.md#review-a-bash-command-before-launch)
-- [ ] Qualify the version-checked IDE edit and isolated hosted task with recoverable draft PR publication.
+- [x] `3d455d2` — Review the exact Bash command before launch. On the private Linux web owner, one decision released one Process. Declining the next command ended the same Turn. A fresh owner recovered both decisions. [Executed workflow](CODEX_PARITY.md#review-a-bash-command-before-launch)
+- [x] Submit and recover a strict replacement for one unsaved editor range through the stock native owner. Exercise the thin Node consumer with a versioned editor-port fixture. [Executed selection workflow](CODEX_PARITY.md#initial-ide-selection-review)
+- [ ] Qualify the real VS Code extension host, version-checked edit and IDE interaction/worktree handoff; qualify the isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.

@@ -41,6 +41,7 @@ pub enum ControlProfile {
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
+pub const MAX_OUTPUT_SCHEMA_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +181,17 @@ pub struct PromptInput {
     pub branch_id: Option<String>,
     #[serde(default)]
     pub retry_operation_id: Option<String>,
+    /// Optional strict final-answer schema for the original durable Turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub output_schema: Option<Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
 }
 
 /// A client-selected key for prompt submission and receipt recovery.
@@ -200,6 +212,13 @@ impl PromptInput {
         validate_prompt_id(&self.request_id)?;
         if self.prompt.trim().is_empty() || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("prompt outside byte limit");
+        }
+        if let Some(schema) = &self.output_schema {
+            if !schema.is_object()
+                || serde_json::to_vec(schema).map_or(true, |v| v.len() > MAX_OUTPUT_SCHEMA_BYTES)
+            {
+                return Err("invalid or oversized output schema");
+            }
         }
         label(&self.account_id, 128)?;
         label(&self.model, 256)?;
@@ -336,6 +355,8 @@ pub struct Receipt {
     pub run_id: u64,
     pub revision: u64,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema_sha256: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSelection {
@@ -379,6 +400,8 @@ pub struct Snapshot {
     /// Foreground occupancy when reported by the owner. Older owners only report web prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<bool>,
+    #[serde(default)]
+    pub structured_answers: bool,
     pub last_error: Option<String>,
     pub identity: Option<Value>,
     #[serde(default)]
@@ -436,6 +459,7 @@ impl Snapshot {
             session_id: self.saved.as_ref().map(|s| s.session_id.clone()),
             branch_id: self.saved.as_ref().map(|s| s.branch_id.clone()),
             retry_operation_id: None,
+            output_schema: None,
         };
         command.validate()?;
         Ok(command)

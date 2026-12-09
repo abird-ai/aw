@@ -1,5 +1,54 @@
 # Local owner protocol — Phase 7
 
+
+## Submit and observe an exact prompt
+
+The same-user v1 prompt supports an optional `output_schema` JSON object on
+a private durable Actor when the snapshot advertises `structured_answers`.
+It uses the browser's original Input, fingerprint, schema validation and
+receipt path. Text-only inputs retain their existing identities.
+The native hello advertises `prompt-output-schema` in builds with this support;
+the actual target must still admit the option.
+
+A machine consumer can obtain a snapshot with
+`aw attach --server-socket PATH --attach-snapshot`, then pipe one JSON object
+to `aw attach --server-socket PATH --attach-submit`:
+
+```json
+{
+  "expected_instance": "<snapshot.instance>",
+  "input": {
+    "request_id": "<new unique key>",
+    "expected_revision": 0,
+    "prompt": "Return a proposed replacement.",
+    "account_id": "<snapshot.identity.account_id>",
+    "model": "<snapshot.identity.model>",
+    "session_id": "<snapshot.saved.session_id>",
+    "branch_id": "<snapshot.saved.branch_id>",
+    "output_schema": {
+      "type": "object",
+      "properties": {"replacement": {"type": "string"}},
+      "required": ["replacement"],
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+Use the actual snapshot revision and identities, not the illustrative values.
+Submission returns the original acceptance receipt; it does not follow or
+replay a Turn. A replaced owner instance is refused before submission.
+Retain the request ID before sending. `--attach-receipt REQUEST_ID` reads the
+current authorized receipt, including a validated final answer when available.
+Add `--attach-wait` to observe the original accepted run using the native Follow
+stream and reread its receipt when observation ends. A missing or still
+accepted receipt does not prove non-execution. Detaching the client never
+cancels or repeats the owner's work. Native `prompt_status` also checks the
+complete original request, including the schema.
+
+The [VS Code selection consumer](../../examples/vscode/README.md) uses this
+path to review an unsaved range and apply one local version-checked edit.
+
 ## Finite Jobs over the same-user socket
 
 `aw agent --server-control` offers the `control-v2` capability on its existing Linux owner socket. A client completes the usual v1 Hello, peer UID and owner-instance checks. Native `control_origin` returns the currently bound Agent ref. The Control upgrade accepts that exact `origin` and echoes it in the v1 result. For `attach_control_with`, the SDK prefers `accept: "turn_timeline"` when the native hello offers `control-turn-timeline`, then `accept: "job_targets"` for `control-job-targets`. With neither capability it uses `attach_control`. The timeline profile includes the Job-target profile. Only after that result does the connection switch to ordered Control v2 JSONL with the usual `aw.rpc` greeting. Ordinary v1 connections continue to use length-prefixed frames.

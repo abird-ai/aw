@@ -22,6 +22,27 @@ pub(super) fn present_schema<'de, D: serde::Deserializer<'de>>(
     Box::<serde_json::value::RawValue>::deserialize(de).map(Some)
 }
 
+/// Shared base identity for browser and same-user native prompt admission/lookup.
+pub(super) fn fingerprint(
+    command: &PromptCommand,
+    account: &str,
+    model: &str,
+    actor: &str,
+) -> ApiResult<[u8; 32]> {
+    let bytes = serde_json::to_vec(&(
+        command.expected_revision,
+        &command.prompt,
+        account,
+        model,
+        actor,
+        &command.session_id,
+        &command.branch_id,
+        &command.retry_operation_id,
+    ))
+    .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid prompt"))?;
+    Ok(hash(&bytes))
+}
+
 pub(super) async fn prepare(
     command: PromptCommand,
     fingerprint: [u8; 32],

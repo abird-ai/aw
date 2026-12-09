@@ -3674,20 +3674,8 @@ async fn admit_prompt(
             "invalid account/model label",
         ));
     }
-    let fingerprint = hash(
-        serde_json::to_string(&(
-            command.expected_revision,
-            &command.prompt,
-            &account,
-            &model,
-            app.0.session.actor.as_str(),
-            &command.session_id,
-            &command.branch_id,
-            &command.retry_operation_id,
-        ))
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid prompt"))?
-        .as_bytes(),
-    );
+    let fingerprint =
+        prompt_input::fingerprint(&command, &account, &model, app.0.session.actor.as_str())?;
     let (command, options, fingerprint) = prompt_input::prepare(command, fingerprint).await?;
     let digest = fingerprint
         .iter()

@@ -13,7 +13,7 @@ use std::{
 #[derive(ClapArgs, Debug)]
 #[command(group(clap::ArgGroup::new("control_attachment")
     .args(["control_origin", "control_stdio"])
-    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt"])))]
+    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit"])))]
 pub(crate) struct Args {
     /// Explicit context command JSON file. Provider credentials remain at their executor.
     #[arg(long)]
@@ -29,6 +29,12 @@ pub(crate) struct Args {
     /// Look up a prompt receipt by its original request ID, including a settled structured answer.
     #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id"])]
     receipt: Option<String>,
+    /// Observe an accepted receipt on this owner until the original run ends.
+    #[arg(long, requires = "receipt")]
+    wait: bool,
+    /// Submit one exact owner-bound PromptInput JSON from stdin; print its acceptance receipt.
+    #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt"])]
+    submit: bool,
     /// Send one prompt. stdin is read only with --output-print and no --attach-send.
     #[arg(long, conflicts_with_all=["snapshot", "sessions", "tree", "inspect"])]
     send: Option<String>,
@@ -54,6 +60,32 @@ pub(crate) struct Args {
     #[arg(long, requires = "send")]
     request_id: Option<String>,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    expected_instance: String,
+    input: PromptInput,
+}
+
+fn read_submission() -> Result<Submission> {
+    if io::stdin().is_terminal() {
+        return Err(Error::Config(
+            "attach submission requires piped JSON".into(),
+        ));
+    }
+    let limit = aw_client::protocol::MAX_REQUEST_BYTES;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::Limit(
+            "attach submission exceeds native request limit",
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Config("invalid attach submission".into()))
+}
+
 fn convert(error: aw_client::Error) -> Error {
     match error {
         aw_client::Error::Io(e) => Error::Io(e),
@@ -501,11 +533,40 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
         relay_control(socket.into_std()?)?;
         return Ok(0);
     }
+    if args.submit {
+        let submission = read_submission()?;
+        let result: Receipt = rt
+            .block_on(async {
+                let mut client = Client::connect(&args.socket).await?;
+                if client.hello().instance != submission.expected_instance {
+                    return Err(aw_client::Error::Protocol(
+                        "original owner instance changed; submission not started",
+                    ));
+                }
+                client.call(Command::Prompt(submission.input)).await
+            })
+            .map_err(convert)?;
+        json(&result)?;
+        return Ok(0);
+    }
     if let Some(request_id) = args.receipt {
         let result: Value = rt
             .block_on(async {
                 let mut client = Client::connect(&args.socket).await?;
-                client.call(Command::PromptReceipt { request_id }).await
+                let command = Command::PromptReceipt { request_id };
+                let observed: Value = client.call(command.clone()).await?;
+                if args.wait && observed["receipt"]["state"] == "accepted" {
+                    let run = observed["receipt"]["run_id"]
+                        .as_u64()
+                        .filter(|id| *id != 0)
+                        .ok_or(aw_client::Error::Protocol(
+                            "invalid original receipt run ID",
+                        ))?;
+                    client.follow(run, |_| Ok(())).await?;
+                    client.call(command).await
+                } else {
+                    Ok(observed)
+                }
             })
             .map_err(convert)?;
         json(&result)?;

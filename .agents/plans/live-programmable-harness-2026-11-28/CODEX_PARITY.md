@@ -91,6 +91,30 @@ Use an explicitly configured MCP service for search and page reading. A provider
 
 ### Isolation, IDE and hosted delivery
 
+#### Initial IDE selection review
+
+A dependency-free [VS Code consumer](../../../examples/vscode/README.md)
+uses the stock same-user attachment. Native prompts now accept the existing
+strict answer schema through the same Actor admission and Store receipt as
+browser prompts. Machine submission pins the observed owner instance and
+revision; observation uses the original receipt and existing Follow stream.
+The application selects a tool-free owner and supplies the proposal schema.
+No editor role, buffer-write capability, or extra inference path enters core.
+
+The [stock owner workflow](../../../examples/sdk-client/test_editor_selection.py)
+passed on L5 with the Node consumer and a substituted editor transaction.
+The Responses fixture received the exact unsaved selection, UTF-16 positions,
+version, digest and schema. One reviewed replacement was applied to the
+fixture buffer; a second, after concurrent typing, was refused. The request
+to a stale owner instance was refused, and a changed schema under the same
+key conflicted. Both original receipts were recovered after restart with two
+fixture model requests and zero on-disk writes. The real VS Code extension
+host, full IDE interaction and multi-file/worktree handoff remain unqualified.
+The locked offline CLI build, 36 native client tests, 13 native web tests,
+strict affected Clippy and the existing browser structured recovery workflow
+passed. The reduced web/client build also passed with existing dead-code
+warnings.
+
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)
 - **Hosted workflow.** In one disposable test repository, pin the repository, base SHA, environment, execution identity and grants. Run the original Agent on an isolated worker, then recover its logs, test outcome and diff by their existing identities after detach or worker loss. Respect unknown process or publication outcomes. Keep repository setup credentials and external write permission with their executors. On explicit publication, resolve a lost response to the original draft PR, including its repository and head, before considering another publication. Test the deny/cancel path without publishing. Finish the existing two-node protected-read gate for cross-machine *browsing* when that is selected. A single hosted worker can qualify independently. [Machine capabilities](../../../src/awnet/machinelink.rs) · [Remote workspace gate](../workspace-views/TODO.md#uncommitted)

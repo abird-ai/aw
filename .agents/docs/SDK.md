@@ -37,6 +37,13 @@ let receipt = &reply["receipt"];
 
 `aw attach --server-socket PATH --attach-receipt REQUEST_ID` performs this same read. The owner advertises `prompt-receipt` in its native hello. [Browser submission and recovery](BROWSER-WORKSPACE.md#request-a-structured-final-answer)
 
+An eligible native attachment can also submit a strict schema on its original
+Actor Input. Check the owner snapshot's `structured_answers` flag. Prepare the
+ordinary `PromptInput`, set its optional `output_schema` JSON value, and submit
+through `Command::Prompt`. The same schema must be included in an exact
+`Command::PromptStatus` lookup. A missing field retains the text-only contract;
+a supplied null or unsupported schema is refused. [Native attachment and machine-readable submission](LOCAL-PROTOCOL.md#submit-and-observe-an-exact-prompt)
+
 ## Inspect a contract without starting a host
 
 With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. Check the bound host’s `system.describe` for method availability. On MCP, `tools/list` also describes the target kinds offered by this connection. A finite mutation checks the issuing Agent's current authority at the owner. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`.

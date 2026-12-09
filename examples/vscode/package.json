@@ -1,0 +1,39 @@
+{
+  "name": "aw-selection",
+  "displayName": "AW Selection Review",
+  "description": "Review a replacement for selected unsaved text on an explicitly chosen AW owner.",
+  "version": "0.15.0",
+  "publisher": "aw-local",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "extensionKind": ["workspace"],
+  "main": "./extension.cjs",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      { "command": "awSelection.review", "title": "AW: Review Selected Text" },
+      { "command": "awSelection.recover", "title": "AW: Check Original Selection Request" },
+      { "command": "awSelection.discard", "title": "AW: Discard Local Review" }
+    ],
+    "configuration": {
+      "title": "AW Selection Review",
+      "properties": {
+        "awSelection.executable": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the trusted AW executable on this extension host."
+        },
+        "awSelection.socket": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the explicitly running private AW owner's socket."
+        }
+      }
+    }
+  }
+}
