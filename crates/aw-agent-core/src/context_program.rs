@@ -53,18 +53,33 @@ impl<'a> ContextInput<'a> {
     }
 }
 
-/// Exact, nonempty UTF-8 byte prefix; no rounding or implicit clamping.
+/// An exact byte count for a nonempty UTF-8 prefix of a context block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextPrefix {
     bytes: usize,
 }
 
 impl ContextPrefix {
+    /// Use an exact size. UTF-8 boundaries and content are checked against the source text.
     pub fn new(bytes: usize) -> Result<Self> {
         if bytes == 0 || bytes > crate::context::MAX_SUMMARY_OUTPUT {
             return Err(Error::Limit("context prefix size is outside block bounds"));
         }
         Ok(Self { bytes })
+    }
+
+    /// Longest nonblank prefix within the byte budget and the context-block limit.
+    /// Ends on a UTF-8 character boundary and borrows the original text for validation.
+    pub fn fitting(text: &str, max_bytes: usize) -> Option<Self> {
+        let mut end = max_bytes
+            .min(text.len())
+            .min(crate::context::MAX_SUMMARY_OUTPUT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = Self::new(end).ok()?;
+        prefix.text(text).ok()?;
+        Some(prefix)
     }
 
     pub fn bytes(&self) -> usize {
@@ -239,10 +254,11 @@ pub trait ContextProgram: Send + Sync {
 /// Prefer whole pending attachments from one exact ordered evidence list (e.g.
 /// a prepared plan's dependencies). A pin is a filter, never a disclosure grant.
 ///
-/// Work backwards in the owner's capture order, skipping nonmatches and blocks
-/// whose complete UTF-8 text no longer fits. Emit the retained occurrences in
-/// capture order, including repeats. All others are **discarded at admission**,
-/// not deferred. An empty selection is valid. There is no clock or history scan.
+/// Work backwards in the owner's capture order. By default, skip nonmatches and
+/// any body that exceeds the remaining budget. [`Self::with_prefixes`] also
+/// admits fitting prefixes of matching blocks. Emit retained occurrences in
+/// capture order, including repeats. Admission discards the other occurrences.
+/// An empty selection is valid.
 ///
 /// The budget is for attachment bodies only. Labels, conversation, instructions
 /// and the final message budget remain the original Agent's responsibility.
@@ -259,6 +275,20 @@ pub trait ContextProgram: Send + Sync {
 pub struct RecentPinnedContext {
     sources: Vec<EvidenceRef>,
     max_text_bytes: usize,
+    allow_prefixes: bool,
+}
+
+/// The pinned recipe's decision for one occurrence in the owner's capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedContextDecision {
+    /// The complete UTF-8 body fits and consumes that many bytes.
+    Selected,
+    /// The retained prefix of this occurrence consumes its exact byte count.
+    SelectedPrefix(ContextPrefix),
+    /// The block's ordered evidence refs differ from the recipe's pin.
+    SourceMismatch,
+    /// The source matches, but the size policy admits none of this body's text.
+    OverBudget { remaining_bytes: usize },
 }
 
 impl RecentPinnedContext {
@@ -277,27 +307,72 @@ impl RecentPinnedContext {
         Ok(Self {
             sources,
             max_text_bytes,
+            allow_prefixes: false,
         })
+    }
+
+    /// Keep a literal UTF-8 prefix when a matching body exceeds the remaining budget.
+    /// Charge only the retained bytes. If no nonblank prefix fits, keep looking at older blocks.
+    #[must_use]
+    pub fn with_prefixes(mut self) -> Self {
+        self.allow_prefixes = true;
+        self
+    }
+
+    /// Project the owner's capture and observe each tentative decision, newest first.
+    /// A skipped block consumes no bytes, so an older, smaller block can still fit.
+    /// The returned projection preserves owner order. The observer borrows each
+    /// block before projection validation; the original Agent subsequently checks
+    /// the capture and authority at admission. Provider delivery is a later step.
+    pub fn project_with(
+        &self,
+        input: ContextInput<'_>,
+        mut observe: impl FnMut(&ContextBlock, PinnedContextDecision),
+    ) -> Result<ContextProjection> {
+        let mut remaining_bytes = self.max_text_bytes;
+        let (mut selected, mut discarded) = (Vec::new(), Vec::new());
+        let mut prefixes = Vec::new();
+        for block in input.blocks().iter().rev() {
+            let over_budget = PinnedContextDecision::OverBudget { remaining_bytes };
+            let decision = if block.sources != self.sources {
+                PinnedContextDecision::SourceMismatch
+            } else if block.text.len() <= remaining_bytes {
+                PinnedContextDecision::Selected
+            } else if self.allow_prefixes {
+                ContextPrefix::fitting(&block.text, remaining_bytes)
+                    .map_or(over_budget, PinnedContextDecision::SelectedPrefix)
+            } else {
+                over_budget
+            };
+            observe(block, decision);
+            let bytes = match decision {
+                PinnedContextDecision::Selected => block.text.len(),
+                PinnedContextDecision::SelectedPrefix(prefix) => {
+                    prefixes.push((block.node_id.as_str(), prefix));
+                    prefix.bytes()
+                }
+                PinnedContextDecision::OverBudget { .. }
+                | PinnedContextDecision::SourceMismatch => {
+                    discarded.push(block.node_id.clone());
+                    continue;
+                }
+            };
+            selected.push(block.node_id.clone());
+            remaining_bytes -= bytes;
+        }
+        selected.reverse();
+        discarded.reverse();
+        let mut projection = ContextProjection::with_discarded(selected, discarded)?;
+        for (id, prefix) in prefixes {
+            projection = projection.with_prefix(id, prefix)?;
+        }
+        Ok(projection)
     }
 }
 
 impl ContextProgram for RecentPinnedContext {
     fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
-        Box::pin(async move {
-            let mut remaining = self.max_text_bytes;
-            let (mut selected, mut discarded) = (Vec::new(), Vec::new());
-            for block in input.blocks().iter().rev() {
-                if block.sources == self.sources && block.text.len() <= remaining {
-                    remaining -= block.text.len();
-                    selected.push(block.node_id.clone());
-                } else {
-                    discarded.push(block.node_id.clone());
-                }
-            }
-            selected.reverse();
-            discarded.reverse();
-            ContextProjection::with_discarded(selected, discarded)
-        })
+        Box::pin(async move { self.project_with(input, |_, _| {}) })
     }
 }
 
@@ -453,6 +528,29 @@ mod tests {
             .apply(&mut blocks)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn fitting_prefix_respects_utf8_content_and_block_limits() {
+        let text = " 🦀ok";
+        for (budget, expected) in [
+            (0, None),
+            (1, None),
+            (4, None),
+            (5, Some(" 🦀")),
+            (usize::MAX, Some(text)),
+        ] {
+            let retained =
+                ContextPrefix::fitting(text, budget).map(|prefix| prefix.text(text).unwrap());
+            assert_eq!(retained, expected);
+        }
+
+        let limit = crate::context::MAX_SUMMARY_OUTPUT;
+        let text = "x".repeat(limit - 1) + "é";
+        assert_eq!(
+            ContextPrefix::fitting(&text, usize::MAX).unwrap().bytes(),
+            limit - 1
+        );
     }
 
     #[test]

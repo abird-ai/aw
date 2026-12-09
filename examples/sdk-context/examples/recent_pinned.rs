@@ -1,9 +1,10 @@
-//! Compare all one-shot attachments with a byte-bounded selection from a pinned
-//! source. Both branches inherit the same Turn. No project reads, tools or live model.
+//! Explain a pinned recipe's decisions and compare them with admitted Turn evidence
+//! and actual fixture messages. All three branches inherit the same Turn.
 //! Run: `scripts/aw-cargo run --locked --offline -j2 -p aw-context-example --example recent_pinned`.
 use aw_agent_core::{
-    context_program::RecentPinnedContext, Agent, AgentOptions, CompletionFuture, CompletionMeta,
-    DeltaSink, Message, Outcome, Provider, Result, Role, TurnJournal,
+    context_program::{PinnedContextDecision, RecentPinnedContext},
+    Agent, AgentOptions, CompletionFuture, CompletionMeta, ContextFuture, ContextInput,
+    ContextProgram, DeltaSink, Message, Outcome, Provider, Result, Role, TurnJournal,
 };
 use aw_store::{
     ApplyContext, ApplyMode, PlanKind, PrepareContext, Selection, SessionBinding, SessionStore,
@@ -37,6 +38,25 @@ impl Provider for Fixture {
     }
 }
 
+// This consumer runs one bounded Turn. Keep only its occurrence IDs and decisions.
+struct ExplainedRecipe {
+    recipe: RecentPinnedContext,
+    decisions: Mutex<Vec<(String, PinnedContextDecision)>>,
+}
+
+impl ContextProgram for ExplainedRecipe {
+    fn project<'a>(&'a self, input: ContextInput<'a>) -> ContextFuture<'a> {
+        Box::pin(async move {
+            let mut decisions = Vec::with_capacity(input.blocks().len());
+            let projection = self.recipe.project_with(input, |block, decision| {
+                decisions.push((block.node_id.clone(), decision));
+            })?;
+            *self.decisions.lock().unwrap() = decisions;
+            Ok(projection)
+        })
+    }
+}
+
 async fn compare() -> Result<()> {
     let store = SessionStore::in_memory()?;
     let fixture = Arc::new(Fixture::default());
@@ -63,6 +83,7 @@ async fn compare() -> Result<()> {
     let shared = store.context_target(&actor, &session.id, &branch.id)?;
     let baseline = store.fork(&actor, &session.id, "baseline", &shared.head)?;
     let bounded = store.fork(&actor, &session.id, "bounded", &shared.head)?;
+    let prefixed = store.fork(&actor, &session.id, "prefixed", &shared.head)?;
     source
         .prompt("Compare α and β", pending(), |_| Ok(()))
         .await?;
@@ -96,31 +117,42 @@ async fn compare() -> Result<()> {
     let pin = prepare(&shared, &reviewed)?;
     let mixed = prepare(&shared, &later)?; // Contains the pin plus a later Turn.
     let neighbor = prepare(&reviewed, &later)?; // Same session and ref count; wrong Turn.
-    let a = store.context_manual(&actor, &pin.id, "alpha", "Fix α.", None)?;
-    let b = store.context_manual(&actor, &pin.id, "beta", "Fix β.", None)?;
-    let long = store.context_manual(
-        &actor,
-        &pin.id,
-        "long",
-        "Neither alternative has been approved.",
-        None,
-    )?;
+    let old = store.context_manual(&actor, &pin.id, "older", "Still in review.", None)?;
+    let check = store.context_manual(&actor, &pin.id, "check", "✓.", None)?;
+    let status = store.context_manual(&actor, &pin.id, "status", "Ready.\n🧪OK", None)?;
     let both_turns = store.context_manual(&actor, &mixed.id, "mixed", "?", None)?;
     let wrong_turn = store.context_manual(&actor, &neighbor.id, "neighbor", "!", None)?;
-    // Three complete notes fit. Both off-pin notes would also fit the spare bytes.
-    let budget = 3 * a.text.len() + 2;
-    for (target, use_recipe) in [(&baseline, false), (&bounded, true)] {
+    let notes = [
+        &old,
+        &check,
+        &check,
+        &status,
+        &status,
+        &both_turns,
+        &wrong_turn,
+    ];
+    // One 13-byte status and two 4-byte checks fit whole. Both off-pin notes would also fit.
+    let budget = 23;
+    let recipe = RecentPinnedContext::new(pin.dependencies.clone(), budget)?;
+    for (target, recipe) in [
+        (&baseline, None),
+        (&bounded, Some(recipe.clone())),
+        (&prefixed, Some(recipe.with_prefixes())),
+    ] {
+        let explained = recipe.map(|recipe| {
+            Arc::new(ExplainedRecipe {
+                recipe,
+                decisions: Mutex::default(),
+            })
+        });
         let builder = builder();
-        let mut agent = if use_recipe {
-            builder.context_program(RecentPinnedContext::new(pin.dependencies.clone(), budget)?)
+        let mut agent = if let Some(explained) = &explained {
+            builder.shared_context_program(explained.clone())
         } else {
             builder
         }
         .build()?;
-        for (i, note) in [&a, &b, &a, &b, &long, &both_turns, &wrong_turn]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, note) in notes.iter().enumerate() {
             store.context_apply(
                 &actor,
                 ApplyContext {
@@ -138,22 +170,45 @@ async fn compare() -> Result<()> {
             .prepare_context_for_segment(&agent.default_identity()?, None)
             .await?;
         assert_eq!(capture.blocks.len(), 7);
-        let expected = if use_recipe {
+        let newest = |artifact: &str| {
             capture
                 .blocks
                 .iter()
-                .filter(|block| block.artifact_id == a.id || block.artifact_id == b.id)
-                .skip(1)
-                .collect::<Vec<_>>() // The last three eligible occurrences, repeats intact.
-        } else {
-            capture.blocks.iter().collect()
+                .rfind(|b| b.artifact_id == artifact)
+                .unwrap()
         };
+        let latest_status = &newest(&status.id).node_id;
+        let latest_check = &newest(&check.id).node_id;
+        // The newest status leaves 10 bytes. On its older copy that cap lands inside
+        // 🧪, so the 7-byte heading survives and the remaining 3 bytes can retain ✓.
+        let expected: Vec<_> = capture
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let body = if target.id == baseline.id
+                    || &block.node_id == latest_status
+                    || (target.id == bounded.id && block.artifact_id == check.id)
+                {
+                    block.text.as_str()
+                } else if target.id == prefixed.id && block.artifact_id == status.id {
+                    "Ready.\n"
+                } else if target.id == prefixed.id && &block.node_id == latest_check {
+                    "✓"
+                } else {
+                    return None;
+                };
+                Some((block, body))
+            })
+            .collect();
+        assert_eq!(expected.len(), if explained.is_some() { 3 } else { 7 });
         let mut messages = vec![
             (Role::User, "Review alternatives".into()),
             (Role::Assistant, "Fixture answer".into()),
         ];
-        for block in expected {
-            let m = block.message(0);
+        for &(block, body) in &expected {
+            let mut admitted = block.clone();
+            admitted.text = body.into();
+            let m = admitted.message(0);
             messages.push((m.role, m.content));
         }
         messages.push((Role::User, "Continue".into()));
@@ -180,17 +235,95 @@ async fn compare() -> Result<()> {
         assert_eq!(neighbor.dependencies.len(), 1);
         assert_eq!(
             derived.dependencies.contains(&neighbor.dependencies[0]),
-            !use_recipe
+            explained.is_none()
         );
+
+        // Re-read the authorized plan and select the exact settled Turn by its node.
+        let saved = store.context_plan(&actor, &derived.id)?;
+        let evidence = saved
+            .evidence
+            .iter()
+            .find(|entry| entry.source.node_id == view.branch.head)
+            .expect("settled Turn absent from the selected range");
+        let admitted = evidence.content["one_prompt_context"].as_array().unwrap();
+        assert_eq!(admitted.len(), expected.len());
+        for (item, &(block, body)) in admitted.iter().zip(&expected) {
+            assert_eq!(item["artifact_id"], block.artifact_id);
+            assert_eq!(item["text"], body);
+            if body == block.text {
+                assert!(item.get("prefix_bytes").is_none());
+            } else {
+                assert_eq!(item["prefix_bytes"].as_u64(), Some(body.len() as u64));
+            }
+            let sources = item["sources"].as_array().unwrap();
+            assert_eq!(sources.len(), block.sources.len());
+            for (source, pin) in sources.iter().zip(&block.sources) {
+                assert_eq!(source["authority"], pin.authority);
+                assert_eq!(source["session_id"], pin.session_id);
+                assert_eq!(source["node_id"], pin.node_id);
+                assert_eq!(source["sha256"], pin.sha256);
+            }
+        }
+        if let Some(explained) = explained {
+            let decisions = explained.decisions.lock().unwrap();
+            assert_eq!(decisions.len(), capture.blocks.len());
+            println!(
+                "{} on {} · {budget} attachment-body bytes · newest first",
+                target.name, view.branch.head
+            );
+            println!("Occurrence\tArtifact\tBytes\tDecision\tSource nodes");
+            let mut remaining = budget;
+            for (block, (id, decision)) in capture.blocks.iter().rev().zip(decisions.iter()) {
+                assert_eq!(id, &block.node_id);
+                let kept = expected
+                    .iter()
+                    .find_map(|&(b, body)| (&b.node_id == id).then_some(body));
+                let reason = match decision {
+                    PinnedContextDecision::Selected => {
+                        assert_eq!(kept, Some(block.text.as_str()));
+                        remaining -= block.text.len();
+                        "selected".into()
+                    }
+                    PinnedContextDecision::SelectedPrefix(prefix) => {
+                        let body = kept.expect("prefix must be admitted");
+                        assert!(body.len() < block.text.len());
+                        assert_eq!(prefix.bytes(), body.len());
+                        assert_eq!(prefix.text(&block.text)?, body);
+                        remaining -= prefix.bytes();
+                        format!("selected {}-byte prefix", prefix.bytes())
+                    }
+                    PinnedContextDecision::SourceMismatch => {
+                        assert!(kept.is_none());
+                        assert_ne!(block.sources, pin.dependencies);
+                        "different source pin".into()
+                    }
+                    PinnedContextDecision::OverBudget { remaining_bytes } => {
+                        assert!(kept.is_none());
+                        assert_eq!(block.sources, pin.dependencies);
+                        assert_eq!(*remaining_bytes, remaining);
+                        assert!(block.text.len() > *remaining_bytes);
+                        format!("over budget ({remaining_bytes} bytes left)")
+                    }
+                };
+                let nodes: Vec<_> = block.sources.iter().map(|s| s.node_id.as_str()).collect();
+                println!(
+                    "{id}\t{}\t{}\t{reason}\t{}",
+                    block.artifact_id,
+                    block.text.len(),
+                    nodes.join(", ")
+                );
+            }
+            assert_eq!(remaining, if target.id == prefixed.id { 0 } else { 2 });
+        }
     }
-    assert_eq!(store.usage(&actor, &session.id)?.model_calls, 5);
+    assert_eq!(store.usage(&actor, &session.id)?.model_calls, 6);
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     compare().await?;
-    println!("Fixture only: baseline sent seven one-shot notes; the pinned recipe sent three whole notes in capture order. One invocation per comparison Turn.");
+    println!("The fixture received all seven notes on the baseline Turn. With a 23-byte budget it received 21 bytes in whole-note mode and 23 in prefix mode. Each comparison Turn made one call.");
     Ok(())
 }
 
