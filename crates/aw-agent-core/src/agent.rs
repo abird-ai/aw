@@ -37,8 +37,9 @@ pub struct AgentExecutionBinding {
 }
 
 impl AgentExecutionBinding {
-    /// The host must derive canonical_ref from its authoritative Session store.
-    /// This validates only transport shape; it does not parse refs or mint authority.
+    /// The host derives the reference from its authoritative Session store, or
+    /// from its own private live Session when binding a verified memory-only Agent.
+    /// This validates transport shape; authorization stays with the host.
     pub fn from_trusted_host(
         canonical_ref: impl Into<String>,
         session_id: impl Into<String>,

@@ -897,6 +897,46 @@ impl JobRuntime {
         self.authority.downgrade().belongs_to(authority)
     }
 
+    /// Bind the original unjournaled Agent to this runtime's private live Session.
+    /// The random Session handle distinguishes separate memory-only executions.
+    pub fn bind_memory_owner(&self, agent: &mut aw_agent_core::Agent) -> Result<()> {
+        use aw_control::execution_ref::{AgentRef, Handle};
+        if agent.is_journaled() || !self.belongs_to_tools(&agent.tool_binding_authority()) {
+            return Err(Error::Denied(
+                "memory Jobs require their original unjournaled Agent",
+            ));
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Protocol("Job runtime state poisoned"))?;
+        let LiveScope::Memory { session, branch } = &state.scope else {
+            return Err(Error::Conflict(
+                "Job runtime already has a journaled Session",
+            ));
+        };
+        if state.closing {
+            return Err(Error::Denied("Agent finite-work admission is closing"));
+        }
+        let reference = AgentRef {
+            agent: Handle::new(session.clone())
+                .map_err(|_| Error::Protocol("invalid memory Session handle"))?,
+            ..AgentRef::defaults()
+        };
+        let owner =
+            AgentExecutionBinding::from_trusted_host(reference.canonical(), session, branch)?;
+        if agent
+            .execution_binding()
+            .is_some_and(|current| current != &owner)
+        {
+            return Err(Error::Conflict(
+                "Agent is already bound to another execution",
+            ));
+        }
+        state.host.bind_agent_ref(&owner)?;
+        agent.bind_execution_owner(owner)
+    }
+
     pub(crate) fn list_router_slot(&self) -> &crate::agent_jobs::AgentJobRouterSlot {
         &self.agent_jobs
     }
@@ -2763,17 +2803,18 @@ mod tests {
             AgentOptions::new("fixture", "model"),
         );
         let tools = LocalToolOptions::new(&root, ToolMode::ReadOnly);
-        let agent = configure(builder, actor.clone(), &tools)
-            .unwrap()
-            .build()
-            .unwrap();
-        let runtime = JobRuntime::new(
-            Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
-            agent.tool_binding_authority(),
-            Limits::default(),
+        let configured = crate::configure_with_runtime(builder, actor.clone(), &tools).unwrap();
+        let runtime = configured.job_runtime.unwrap();
+        let mut agent = configured.builder.build().unwrap();
+        let mut other = Agent::builder(
+            Arc::new(UnusedProvider),
+            AgentOptions::new("fixture", "model"),
         )
+        .build()
         .unwrap();
-        let (runtime_session, runtime_branch) = runtime.test_scope_identity();
+        assert!(runtime.bind_memory_owner(&mut other).is_err());
+        assert!(other.execution_binding().is_none());
+        runtime.bind_memory_owner(&mut agent).unwrap();
         let ctx = ToolContext {
             actor: actor.clone(),
             turn_id: 1,
@@ -2785,14 +2826,7 @@ mod tests {
             result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
             identity: agent.default_identity().unwrap(),
             scope: None,
-            execution_owner: Some(
-                aw_agent_core::AgentExecutionBinding::from_trusted_host(
-                    "/d:0/i:0/p:0/a:0",
-                    runtime_session,
-                    runtime_branch,
-                )
-                .unwrap(),
-            ),
+            execution_owner: agent.execution_binding().cloned(),
             execution_scope: None,
             live_step_gate: None,
         };
@@ -2820,6 +2854,7 @@ mod tests {
             )
             .unwrap();
         assert!(runtime.host_for(&ctx).is_err());
+        assert!(runtime.bind_memory_owner(&mut agent).is_err());
         let _ = fs::remove_dir_all(root);
     }
 

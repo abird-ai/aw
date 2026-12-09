@@ -134,7 +134,30 @@ an absolute trusted executable, not a sandbox. The shell tool supports
 `dir`, `stdin`, `timeout_secs` and `max_output_bytes` bounded by AW.
 Native Windows validation is pending.
 
-Canonical options are --tools-mode, --tools-allow, --tools-root, --tools-bash, --tools-parallel, --tools-parallel-limit, --tools-parallel-read-limit and --tools-parallel-bash-limit. Optional specific ceilings inherit the shared limit; none can raise it. MCP, extension and subagent flags retain their own integration-specific namespaces. A model cannot enable disabled tools, gain credential/root authority, or turn a Bash Process effect into Read merely by requesting parallel:true.
+### Run Bash in a Linux sandbox
+
+The full Linux CLI accepts an operator-selected Bash sandbox for a local one-shot Turn. Give the profile an absolute path outside the workspace and mounted runtimes. Its file and parent directory must be private to the invoking user.
+
+```sh
+aw --output-print --tools-mode full --tools-allow bash \
+  --tools-root "$PWD" --tools-bash-sandbox "$PROFILE" \
+  "Run the repository check and put its output under build/"
+```
+
+The JSON profile selects the native Bubblewrap launcher on the host, the Bash executable inside the sandbox, and the read-only runtime mounts. For example, the following layout assumes the operator has provided a runtime directory containing Bash and its dependencies. Add explicit mount entries for the loader and libraries at the paths the executable expects.
+
+```json
+{
+  "launcher": "/srv/aw/bin/bwrap",
+  "bash": "/runtime/bin/bash",
+  "runtime": [{"source": "/srv/aw/runtime", "destination": "/runtime"}],
+  "writable": ["build"]
+}
+```
+
+Bash starts at `/workspace` with networking disabled. Writable entries name existing directories relative to the tool root. Omit `writable` for a read-only workspace. An explicit `"."` grants writes to the whole workspace. The profile takes precedence over the ambient `AW_BASH` default. Grant `batch` alongside `bash` to run Bash nodes under that same policy. Other granted tools retain their own permissions. [Rust host API and Linux checks](TOOLS.md#local-shell-containment)
+
+Use `--tools-parallel`, `--tools-parallel-limit`, `--tools-parallel-read-limit` and `--tools-parallel-bash-limit` to configure concurrency. Optional specific ceilings inherit the shared limit; none can raise it. MCP, extension and subagent flags retain their own integration-specific namespaces. A model cannot enable disabled tools, gain credential/root authority, or turn a Bash Process effect into Read merely by requesting parallel:true.
 
 
 ---
@@ -149,7 +172,7 @@ Standard full and JSONL-minimal builds expose one typed CLI for independently co
     aw extension --extension-process box=/ABS/PATH/extension render box hello name=Alex
     aw --provider-profile llama --model-id MODEL --extension-process box=/ABS/PATH/extension --extension-allow box:echo --extension-hook box:before_prompt --output-print "Run extension"
 
-The child uses versioned JSONL v1 over stdin/stdout; --extension-arg box=LITERAL is not a shell. Process startup clears environment and child stderr. The C11 and Rust executable SDK examples run independently of aw's linked APIs. Discovery lists metadata but creates **no** tool or hook grant. Host --extension-allow approves an exact advertised ext__box__TOOL with SourceKind::Extension Unknown effect; --extension-hook separately approves advertised before_prompt/before_tool/after_tool gates. Both use the current Agent and its journal-before-effect/no-replay safety. Hook vetoes and process crashes fail closed. The executable has the OS user's rights unless independently sandboxed; aw does **not** claim process OS confinement, arbitrary extension provider adapters or full aw plugin parity.
+The current C11 and Rust examples use process protocol v2 over newline-delimited JSON on stdin/stdout. Each `--extension-arg box=LITERAL` supplies one literal argument to the child. Process startup clears environment and child stderr. The C11 and Rust executable SDK examples run independently of aw's linked APIs. Discovery lists metadata but creates **no** tool or hook grant. Host --extension-allow approves an exact advertised ext__box__TOOL with SourceKind::Extension Unknown effect; --extension-hook separately approves advertised before_prompt/before_tool/after_tool gates. Both use the current Agent and its journal-before-effect/no-replay safety. Hook vetoes and process crashes fail closed. The executable has the OS user's rights unless independently sandboxed; aw does **not** claim process OS confinement, arbitrary extension provider adapters or full aw plugin parity.
 
 ## R6 explicit MCP data commands (2026-10-09)
 

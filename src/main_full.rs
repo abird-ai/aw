@@ -2,6 +2,8 @@
 mod attach;
 #[cfg(feature = "net")]
 mod awnet;
+#[cfg(target_os = "linux")]
+mod bash_sandbox;
 #[cfg(feature = "workspace")]
 mod checkpoint_capture;
 #[cfg(feature = "workspace")]
@@ -992,6 +994,10 @@ impl From<TuiModeArg> for config::TuiMode {
 
 #[derive(clap::Args, Debug)]
 struct RootRunCliArgs {
+    /// Pin an operator-owned Linux Bash sandbox profile for one local coding Turn.
+    #[cfg(target_os = "linux")]
+    #[arg(long = "tools-bash-sandbox", value_name = "FILE", requires_all = ["print", "tool_root"])]
+    bash_sandbox: Option<PathBuf>,
     #[command(flatten)]
     turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
@@ -1268,6 +1274,8 @@ struct ActorRemoteCliOptions {
 
 #[derive(Debug)]
 pub(crate) struct RunArgs {
+    #[cfg(target_os = "linux")]
+    bash_sandbox: Option<PathBuf>,
     turn_options: PromptOptionsArgs,
     prompt: Vec<String>,
     print: bool,
@@ -1442,6 +1450,16 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
+    fn trusted_shell(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if self.bash_sandbox.is_some() {
+            return None;
+        }
+        self.bash
+            .clone()
+            .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
+    }
+
     #[allow(clippy::too_many_arguments)] // Compose receives already-typed argument groups from the single canonical Clap tree.
     fn compose(
         prompt: Vec<String>,
@@ -1460,6 +1478,8 @@ impl RunArgs {
         #[cfg(not(feature = "workspace"))]
         let _ = workspace_layout;
         Self {
+            #[cfg(target_os = "linux")]
+            bash_sandbox: None,
             prompt,
             print,
             output: aw::headless::Output::Text,
@@ -1676,6 +1696,10 @@ impl RootRunCliArgs {
             false,
             false,
         );
+        #[cfg(target_os = "linux")]
+        {
+            run.bash_sandbox = self.bash_sandbox;
+        }
         run.app_mode = self.mode;
         run.turn_options = self.turn_options;
         run.output = self.output;
@@ -2215,6 +2239,9 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
 }
 
 fn run() -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    let cli = cli_taxonomy::parse_checked::<Cli>(std::env::args_os(), bash_sandbox::check_matches);
+    #[cfg(not(target_os = "linux"))]
     let cli = cli_taxonomy::parse::<Cli>(std::env::args_os());
     if let Some(command) = cli.command {
         return run_top_command(command);
@@ -2234,10 +2261,8 @@ fn run_agent_with_shell_containment(
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
     let mcp_stdio = false;
-    let turn_options = match args.turn_options.load(args.no_state) {
-        Ok(options) => options,
-        Err(error) if args.print && args.output == aw::headless::Output::Jsonl => {
-            // No Session, provider or tool has been opened at this point.
+    let option_error = |error: Error| {
+        if args.print && args.output == aw::headless::Output::Jsonl {
             aw::headless::Emitter::new(io::stdout())
                 .diagnostics(args.diagnostics_protocol)
                 .emit(
@@ -2248,9 +2273,19 @@ fn run_agent_with_shell_containment(
                         "needs_inspection": false,
                     }),
                 )?;
-            return Ok(2);
+            Ok(2)
+        } else {
+            Err(error)
         }
-        Err(error) => return Err(error),
+    };
+    #[cfg(target_os = "linux")]
+    let bash_sandbox = match bash_sandbox::select(&args) {
+        Ok(profile) => profile,
+        Err(error) => return option_error(error),
+    };
+    let turn_options = match args.turn_options.load(args.no_state) {
+        Ok(options) => options,
+        Err(error) => return option_error(error),
     };
     if !turn_options.is_empty()
         && (!args.print
@@ -2760,6 +2795,14 @@ fn run_agent_with_shell_containment(
             "native source startup requires the exact saved Session ID",
         ));
     }
+    #[cfg(target_os = "linux")]
+    if let (Some(profile), Some(session)) = (&bash_sandbox, &saved) {
+        if !profile.matches_root(&session.binding.tool_root)? {
+            return Err(Error::Denied(
+                "sandbox workspace differs from the saved Session tool root",
+            ));
+        }
+    }
     if let (Some(s), Some(selector)) = (&store, args.workspace.as_deref()) {
         let d = match args.domain.as_deref() {
             Some(v) => Some(s.domain(&actor, v)?.id),
@@ -3043,10 +3086,7 @@ fn run_agent_with_shell_containment(
         selected_tools: args.tool_allow.clone(),
         require_write_approval: args.web_approve_write,
         execution_site,
-        bash: args
-            .bash
-            .clone()
-            .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from)),
+        bash: args.trusted_shell(),
         process_input: args.process_input,
         local_process_containment: local_shell_containment,
         agent_jobs: Default::default(),
@@ -3718,6 +3758,10 @@ fn run_agent_with_shell_containment(
         host.ui.theme_accent = theme.accent;
         host.ui.validate()?;
     }
+    #[cfg(target_os = "linux")]
+    {
+        host.bash_sandbox = bash_sandbox;
+    }
     host.next_turn_options = turn_options;
     host.pre_dispatch_retries = args.pre_dispatch_retries;
     host.project = project;
@@ -4266,6 +4310,8 @@ struct Host {
     config_persistence: crate::config_persistence::Service,
     context: ExecutionContext,
     tools: aw::LocalToolOptions,
+    #[cfg(target_os = "linux")]
+    bash_sandbox: Option<aw_tools_adapter::BashSandbox>,
     subagents_enabled: bool,
     subagent_tools: aw::ToolMode,
     subagent_max_created: u32,
@@ -6105,6 +6151,8 @@ impl Host {
             config_persistence,
             context,
             tools,
+            #[cfg(target_os = "linux")]
+            bash_sandbox: None,
             subagents_enabled,
             subagent_tools,
             subagent_max_created,
@@ -6427,6 +6475,14 @@ impl Host {
                 build_tools.mode = aw::ToolMode::Off;
             }
         }
+        let host_tools = aw_host::LocalTools::from(&build_tools);
+        #[cfg(target_os = "linux")]
+        let bash_sandbox = self.bash_sandbox.clone();
+        #[cfg(target_os = "linux")]
+        let host_tools = aw_host::LocalTools {
+            bash_sandbox: bash_sandbox.as_ref(),
+            ..host_tools
+        };
         let configured = if self.settings.profile.oauth_connector.is_some() {
             #[cfg(feature = "oidc")]
             {
@@ -6442,7 +6498,7 @@ impl Host {
                 aw::configured_oauth_execution_with_runtime(
                     &self.settings,
                     &self.context,
-                    &build_tools,
+                    host_tools,
                     store,
                     false,
                 )?
@@ -6454,7 +6510,7 @@ impl Host {
                 ));
             }
         } else {
-            aw::configured_execution_with_runtime(&self.settings, &self.context, &build_tools, web)?
+            aw::configured_execution_with_runtime(&self.settings, &self.context, host_tools, web)?
         };
         let job_runtime = configured.job_runtime;
         if mode == AgentHostMode::Foreground
@@ -6665,6 +6721,15 @@ impl Host {
             self.apply_persistence(&mut agent),
             "loading durable Session history",
         )?;
+        #[cfg(target_os = "linux")]
+        if self.state_dir.is_none() && self.bash_sandbox.is_some() {
+            job_runtime
+                .as_ref()
+                .ok_or(Error::Protocol(
+                    "sandboxed Bash requires its original Job runtime",
+                ))?
+                .bind_memory_owner(&mut agent)?;
+        }
         let remote_execution = self.mcp.execution_site_binding()?;
         let local_event_controls = remote_execution.is_none();
         if remote_execution.is_some() && self.persistent.is_none() {

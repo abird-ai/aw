@@ -622,18 +622,37 @@ pub async fn execute_with_strategy(
     }
 }
 
+/// Native tool selection for one Agent construction. A prepared shell belongs
+/// to the invoking host and is borrowed only while it builds this registry.
+#[derive(Clone, Copy)]
+pub struct LocalTools<'a> {
+    pub options: &'a LocalToolOptions,
+    #[cfg(target_os = "linux")]
+    pub bash_sandbox: Option<&'a aw_tools_adapter::BashSandbox>,
+}
+
+impl<'a> From<&'a LocalToolOptions> for LocalTools<'a> {
+    fn from(options: &'a LocalToolOptions) -> Self {
+        Self {
+            options,
+            #[cfg(target_os = "linux")]
+            bash_sandbox: None,
+        }
+    }
+}
+
 /// A local host constrained by ToolPolicy and the adapter's native resource grants.
 pub struct LocalHost<'a> {
     actor: PrincipalId,
-    tools: &'a LocalToolOptions,
+    tools: LocalTools<'a>,
     effective: EffectivePolicy,
 }
 
 impl<'a> LocalHost<'a> {
-    pub fn new(actor: PrincipalId, tools: &'a LocalToolOptions) -> Self {
+    pub fn new(actor: PrincipalId, tools: impl Into<LocalTools<'a>>) -> Self {
         Self {
             actor,
-            tools,
+            tools: tools.into(),
             effective: EffectivePolicy::local(),
         }
     }
@@ -671,7 +690,7 @@ impl<'a> LocalHost<'a> {
                 "policy context actor differs from local host principal",
             ));
         }
-        if context.operation.site != self.tools.execution_site {
+        if context.operation.site != self.tools.options.execution_site {
             return Err(Error::Denied(
                 "policy context execution site differs from local host site",
             ));
@@ -707,12 +726,12 @@ impl<'a> LocalHost<'a> {
         {
             return Err(Error::Denied("host route is not Local"));
         }
-        let concurrency = self.tools.concurrency.validate()?;
+        let concurrency = self.tools.options.concurrency.validate()?;
         let mut policy = builder.tool_policy_snapshot();
         let has_grants = policy.has_grants();
-        if policy.execution_site != self.tools.execution_site {
+        if policy.execution_site != self.tools.options.execution_site {
             if policy.execution_site == ToolPolicy::default().execution_site && !has_grants {
-                policy.execution_site = self.tools.execution_site.clone();
+                policy.execution_site = self.tools.options.execution_site.clone();
             } else {
                 return Err(Error::Config(
                     "host cannot retarget an existing tool execution site".into(),
@@ -737,11 +756,17 @@ impl<'a> LocalHost<'a> {
         if let Some(ceiling) = self.effective.max_model_rounds() {
             policy.max_model_rounds = policy.max_model_rounds.min(ceiling);
         }
-        aw_tools_adapter::configure_with_runtime(
-            builder.tool_policy(policy),
-            self.actor,
-            self.tools,
-        )
+        let builder = builder.tool_policy(policy);
+        #[cfg(target_os = "linux")]
+        if let Some(profile) = self.tools.bash_sandbox {
+            return aw_tools_adapter::configure_with_sandboxed_bash(
+                builder,
+                self.actor,
+                self.tools.options,
+                profile,
+            );
+        }
+        aw_tools_adapter::configure_with_runtime(builder, self.actor, self.tools.options)
     }
 }
 

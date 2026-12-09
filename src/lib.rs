@@ -462,10 +462,10 @@ pub fn configured_provider_selection_for_actor(
 }
 
 #[cfg(feature = "oidc")]
-pub fn configured_oauth_execution_with_runtime(
+pub fn configured_oauth_execution_with_runtime<'a>(
     settings: &config::Settings,
     _ctx: &context::ExecutionContext,
-    tool_options: &LocalToolOptions,
+    tool_options: impl Into<aw_host::LocalTools<'a>>,
     store: SessionStore,
     web_owner: bool,
 ) -> Result<ConfiguredExecution> {
@@ -601,10 +601,10 @@ pub fn configured_execution(
     Ok(configured_execution_with_runtime(settings, _ctx, tool_options, web_owner)?.agent)
 }
 
-pub fn configured_execution_with_runtime(
+pub fn configured_execution_with_runtime<'a>(
     settings: &config::Settings,
     _ctx: &context::ExecutionContext,
-    tool_options: &LocalToolOptions,
+    tool_options: impl Into<aw_host::LocalTools<'a>>,
     web_owner: bool,
 ) -> Result<ConfiguredExecution> {
     use std::collections::BTreeSet;

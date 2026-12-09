@@ -65,14 +65,17 @@ MCP, extensions, remote tools, independent source routes or human terminals.
 
 On Linux, a Rust host can prepare `aw_tools::sandbox_linux::BwrapPlan` with a native Bubblewrap executable, a validated workspace and explicit read-only runtime mounts. After authorizing the operation, pass `plan.command().into()` to `aw_process::Process::spawn` or `spawn_with_containment`. The command retains the pinned files until execution, even if the plan is dropped. The Process owner handles pipes, cancellation and the terminal result. Check its exit status and captured stderr to distinguish a launcher refusal from a passing repository command.
 
-For an ordinary Rust Agent, prepare `aw_tools_adapter::BashSandbox` with the launcher, a validated network-disabled policy, the runtime mounts and the Bash path **inside the sandbox**. Explicitly select `bash` in `LocalToolOptions`, leave `options.bash` empty and pass the profile to `configure_with_sandboxed_bash(builder, actor, &options, &profile)`. The resulting Agent runs direct Bash, background Bash Jobs and Bash nodes in a selected `batch` through the same Process owner. Commands start at `/workspace` and can use `cd` within the command. The host designates writable roots and keeps private state outside the workspace and runtime mounts. When supplying a journal and an execution owner, use the same Session and branch for both so the original Job can be exposed. Other tools have their own grants. The stock CLI's `--tools-bash` selects its trusted local executable.
+For an ordinary Rust Agent, prepare `aw_tools_adapter::BashSandbox` with the launcher, a validated network-disabled policy, the runtime mounts and the Bash path **inside the sandbox**. Explicitly select `bash` in `LocalToolOptions`, leave `options.bash` empty and pass the profile to `configure_with_sandboxed_bash(builder, actor, &options, &profile)`. The resulting Agent runs direct Bash, background Bash Jobs and Bash nodes in a selected `batch` through the same Process owner. Commands start at `/workspace` and can use `cd` within the command. The host designates writable roots and keeps private state outside the workspace and runtime mounts. When supplying a journal and an execution owner, use the same Session and branch for both so the original Job can be exposed. Other tools have their own grants. For a memory-only Rust Agent built with this runtime, the host can call `job_runtime.bind_memory_owner(&mut agent)` before the first Turn. The full Linux CLI exposes the prepared profile through [`--tools-bash-sandbox`](CLI.md#run-bash-in-a-linux-sandbox).
 
 The [Process check](../../crates/aw-process/tests/sandbox_repository.rs) and [Agent workflow](../../crates/aw-tools-adapter/tests/sandbox_bash.rs) use `AW_TEST_BWRAP`, `AW_TEST_BASH` and `AW_TEST_RUNTIME_DIRS`. Set the last to a colon-separated list of read-only runtime directories containing Bash, its loader and its libraries. Run these checks on a Linux worker that permits user namespaces and mounts.
 
 ```sh
 scripts/aw-cargo test --locked --offline -p aw-process --test sandbox_repository -- --ignored
 scripts/aw-cargo test --locked --offline -p aw-tools-adapter --test sandbox_bash -- --ignored
+python3 examples/sdk-client/test_sandbox_bash.py --aw target/debug/aw
 ```
+
+The stock CLI workflow uses a local provider fixture. It reopens a settled SQLite Turn from a fresh CLI and compares its original Bash result. Pass `--memory-only` to exercise the same command without creating a state store.
 
 ---
 

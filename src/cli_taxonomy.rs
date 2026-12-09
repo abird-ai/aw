@@ -336,16 +336,30 @@ pub fn normalize(command: Command) -> Command {
 #[cfg(feature = "durable")]
 const FULL_SCHEMA_STACK: usize = 32 * 1024 * 1024;
 
-fn typed_parse<T: CommandFactory + FromArgMatches>(values: Vec<OsString>) -> T {
+type CheckMatches = fn(&clap::ArgMatches) -> Result<(), clap::Error>;
+
+fn typed_parse<T: CommandFactory + FromArgMatches>(
+    values: Vec<OsString>,
+    check: CheckMatches,
+) -> T {
     let mut command = normalize(T::command());
     let mut matches = command
         .try_get_matches_from_mut(values)
         .unwrap_or_else(|error| error.exit());
+    check(&matches).unwrap_or_else(|error| error.format(&mut command).exit());
     T::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
 }
 
+#[cfg(any(test, not(all(target_os = "linux", feature = "durable"))))]
 pub fn parse<T: CommandFactory + FromArgMatches + Send + 'static>(
     values: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+) -> T {
+    parse_checked::<T>(values, |_| Ok(()))
+}
+
+pub fn parse_checked<T: CommandFactory + FromArgMatches + Send + 'static>(
+    values: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    check: CheckMatches,
 ) -> T {
     let values = values
         .into_iter()
@@ -356,7 +370,7 @@ pub fn parse<T: CommandFactory + FromArgMatches + Send + 'static>(
         let worker = std::thread::Builder::new()
             .name("aw-cli-parse".into())
             .stack_size(FULL_SCHEMA_STACK)
-            .spawn(move || typed_parse::<T>(values))
+            .spawn(move || typed_parse::<T>(values, check))
             .unwrap_or_else(|_| {
                 eprintln!("aw: cannot allocate bounded full CLI parser stack");
                 std::process::exit(2)
@@ -368,7 +382,7 @@ pub fn parse<T: CommandFactory + FromArgMatches + Send + 'static>(
     }
     #[cfg(not(feature = "durable"))]
     {
-        typed_parse::<T>(values)
+        typed_parse::<T>(values, check)
     }
 }
 
