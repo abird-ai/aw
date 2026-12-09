@@ -87,11 +87,19 @@ pub(super) fn bind_memory_jobs(
     Ok(execution)
 }
 
-/// The pinned workspace belongs to the invoking Agent. Preserve the child's
-/// other selected tools, including batch when it still has a native node.
+/// The pinned shell or browser approval belongs to the invoking Agent.
 pub(super) fn remove_owner_shell(tools: &mut aw::LocalToolOptions) {
     use aw_tools::filesystem::schema::Tool;
 
+    tools.bash = None;
+    tools.require_bash_approval = false;
+    if tools.mode != aw::ToolMode::Trusted {
+        return;
+    }
+    tools.mode = aw::ToolMode::Workspace;
+    if tools.selected_tools.is_empty() {
+        return; // Inherit all tools in the narrower mode.
+    }
     let has_graph_node = tools
         .selected_tools
         .iter()
@@ -103,11 +111,9 @@ pub(super) fn remove_owner_shell(tools: &mut aw::LocalToolOptions) {
         .selected_tools
         .retain(|name| name != "bash" && (name != "batch" || has_graph_node));
     // An empty allowlist would otherwise expose every tool in the mode.
-    tools.mode = if tools.selected_tools.is_empty() {
-        aw::ToolMode::Off
-    } else {
-        aw::ToolMode::Workspace
-    };
+    if tools.selected_tools.is_empty() {
+        tools.mode = aw::ToolMode::Off;
+    }
 }
 
 fn load(path: &Path, root: &Path) -> Result<BashSandbox> {

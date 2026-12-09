@@ -4778,6 +4778,7 @@ mod tests {
             mode: crate::ToolMode::Off,
             selected_tools: Vec::new(),
             require_write_approval: false,
+            require_bash_approval: false,
             execution_site: "local".into(),
             bash: None,
             process_input: false,

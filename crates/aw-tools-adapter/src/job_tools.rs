@@ -296,7 +296,12 @@ impl Tool for JobShell {
                 Some(rules) => runtime.prepare_initial_wake(&ctx, rules)?,
                 None => None,
             };
-            let semantic = semantic_constructor_arguments(arguments)?;
+            let mut semantic = semantic_constructor_arguments(arguments)?;
+            // Direct scheduling and approval use the complete call. The internal
+            // single-node Process plan carries only the shell arguments.
+            if let Some(node) = semantic.as_object_mut() {
+                node.remove("parallel");
+            }
             let direct_budget = ctx.result_budget(runtime.result_limit())?;
             let graph = json!({"ops":[[self.shell.spec().name, semantic]]});
             let decision = runtime.start_finite_replay(
@@ -1532,7 +1537,8 @@ mod tests {
         let output = tool
             .execute(
                 ctx.clone(),
-                &json!({"command":"printf direct-out; printf direct-err >&2"}),
+                &json!({"command":"IFS= read -r line && printf '%s' \"$line\"; printf direct-err >&2",
+                    "parallel":true, "stdin":"direct-out\n", "writes":["marker"]}),
             )
             .await
             .unwrap();

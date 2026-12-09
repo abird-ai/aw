@@ -1213,11 +1213,15 @@ impl Agent {
         )
     }
     /// Registration contract only. A current grant is still required for every dispatch.
-    pub fn requires_native_write_approval(&self, name: &str) -> bool {
+    pub fn requires_native_approval(&self, name: &str) -> bool {
         self.tools
             .tools
             .get(name)
-            .is_some_and(|tool| tool.requires_native_write_approval)
+            .is_some_and(|tool| tool.requires_native_approval)
+    }
+    pub fn requires_native_write_approval(&self, name: &str) -> bool {
+        self.requires_native_approval(name)
+            && self.tools.effect_of(name) == Some(&ToolEffect::Write)
     }
     /// Host-only registration preflight. This includes ungranted tools so an
     /// external adapter can reject collisions/capacity *before* publishing any
@@ -3174,6 +3178,7 @@ impl Agent {
                         for (call,tool,spec,authored) in pending.iter()
                             .take(self.tool_policy.max_parallel_bash){
                             let candidate=authored.is_none() && spec.effect==ToolEffect::Process
+                                && !self.requires_native_approval(&call.name)
                                 &&matches!(call.name.as_str(),
                                     "bash"|"pwsh"|"powershell")
                                 &&call.arguments.get("parallel")
@@ -3567,10 +3572,12 @@ impl Agent {
                     let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
                         original, revised: &call, spec: &spec, source, effect,
                     });
-                    let approved_grant = if spec.effect == ToolEffect::Write && self.requires_native_write_approval(&call.name) {
-                        let approval = tool.native_write_approval().ok_or(Error::Denied("registered native Write approval unavailable"))?;
+                    let approved_grant = if matches!(spec.effect, ToolEffect::Write | ToolEffect::Process)
+                        && self.requires_native_approval(&call.name)
+                    {
+                        let approval = tool.native_approval().ok_or(Error::Denied("registered native approval unavailable"))?;
                         Some(controlled(
-                            access.approve_native_write(approval, &mut selection_reader, &invocation_context, &call, revision),
+                            access.approve_native_call(approval, &mut selection_reader, &invocation_context, &call, revision),
                             cancel.as_mut(), deadline,
                         ).await?)
                     } else {
@@ -3667,16 +3674,21 @@ impl Agent {
                     } else {
                         controlled(async {
                             let context = entry(&mut selection_reader).await?;
-                            if context.effect == ToolEffect::Write
+                            if approved_grant.is_some() || (context.effect == ToolEffect::Write
                                 && self.frozen_harness.as_ref().is_none_or(|h| h.toolset.is_some())
                                 && self.journal.is_some() && context.source.is_trusted_host()
-                                && self.tools.claim_route_of(&call.name).is_none()
+                                && self.tools.claim_route_of(&call.name).is_none())
                             {
-                                tool.execute_write(NativeToolWrite {
+                                let port = NativeToolWrite {
                                     context, access: &access, reader: &mut selection_reader,
                                     name: &call.name, revision, deadline: tool_deadline,
                                     approved: approved_grant.as_ref().map(|_| (tool.as_ref(), &call.arguments)),
-                                }, &call.arguments).await
+                                };
+                                if approved_grant.is_some() {
+                                    tool.execute_approved(port, &call.arguments).await
+                                } else {
+                                    tool.execute_write(port, &call.arguments).await
+                                }
                             } else {
                                 tool.execute(context, &call.arguments).await
                             }

@@ -663,8 +663,8 @@ impl ToolClaimRoute {
     }
 }
 
-/// Host authorization for one validated, original native Write before its journal intent.
-pub trait NativeWriteApproval: Send + Sync {
+/// Host authorization for one validated native call before its journal intent.
+pub trait NativeToolApproval: Send + Sync {
     fn approve<'a>(
         &'a self,
         invocation: &'a crate::InvocationContext,
@@ -674,7 +674,13 @@ pub trait NativeWriteApproval: Send + Sync {
     ) -> crate::JournalFuture<'a, ()>;
 }
 
+pub use NativeToolApproval as NativeWriteApproval;
+
 pub trait Tool: Send + Sync {
+    /// An enrolled tool also refuses direct execution without its original dispatch.
+    fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
+        self.native_write_approval()
+    }
     /// An enrolled Write must also refuse direct execution without its original port.
     fn native_write_approval(&self) -> Option<&dyn NativeWriteApproval> {
         None
@@ -718,6 +724,23 @@ pub trait Tool: Send + Sync {
         _read: &'a mut crate::agent::NativeReadPort<'_>,
     ) -> ToolFuture<'a> {
         self.execute(ctx, arguments)
+    }
+    /// Called after this registration's exact approved call has a journaled intent.
+    /// Existing Write implementations receive their original Write callback.
+    fn execute_approved<'a>(
+        &'a self,
+        call: crate::NativeToolCall<'a>,
+        arguments: &'a Value,
+    ) -> ToolFuture<'a> {
+        if call.context().effect == ToolEffect::Write {
+            self.execute_write(call, arguments)
+        } else {
+            Box::pin(async {
+                Err(Error::Denied(
+                    "approved Process requires its original dispatch port",
+                ))
+            })
+        }
     }
     /// Journaled native Write, without a claim route or authored children.
     /// Other dispatch paths retain their original callback. A State-only Tool
@@ -1075,7 +1098,7 @@ pub(crate) struct RegisteredTool {
     registered_revision: u64,
     component_version: Option<ComponentVersion>,
     claim_route: Option<ToolClaimRoute>,
-    pub(crate) requires_native_write_approval: bool,
+    pub(crate) requires_native_approval: bool,
 }
 impl RegisteredTool {
     fn allowed(&self, actor: &PrincipalId, policy: &ToolPolicy) -> bool {
@@ -1112,14 +1135,14 @@ impl ToolRegistry {
     ) -> Result<String> {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
-        let requires_native_write_approval = tool.native_write_approval().is_some();
-        if requires_native_write_approval
+        let requires_native_approval = tool.native_approval().is_some();
+        if requires_native_approval
             && (!source.is_trusted_host()
-                || spec.effect != ToolEffect::Write
+                || !matches!(spec.effect, ToolEffect::Write | ToolEffect::Process)
                 || claim_route.is_some())
         {
             return Err(Error::Denied(
-                "approval requires an original trusted native Write",
+                "approval requires a trusted native Write or Process",
             ));
         }
         if claim_route.is_some()
@@ -1200,7 +1223,7 @@ impl ToolRegistry {
                 registered_revision: next_revision,
                 component_version,
                 claim_route,
-                requires_native_write_approval,
+                requires_native_approval,
             }),
         );
         self.revision = next_revision;

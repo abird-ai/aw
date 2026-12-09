@@ -2040,6 +2040,33 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
     );
     assert!(!names.contains("pwsh"));
     assert!(!names.contains("powershell"));
+
+    options.require_bash_approval = true;
+    options.selected_tools = ["bash", "batch", "read"].map(String::from).into();
+    let builder = aw_agent_core::Agent::builder(
+        Arc::new(ProviderFixture),
+        aw_agent_core::AgentOptions::new("fixture", "model"),
+    );
+    let reviewed =
+        configure_with_runtime(builder, PrincipalId::new("local").unwrap(), &options).unwrap();
+    let runtime = reviewed.job_runtime.unwrap();
+    let agent = reviewed.builder.build().unwrap();
+    assert!(agent.requires_native_approval("bash"));
+    let batch = agent
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "batch")
+        .unwrap();
+    assert_eq!(
+        batch.parameters["properties"]["ops"]["items"]["prefixItems"][0]["enum"],
+        json!(["read"])
+    );
+    assert!(runtime
+        .validate_graph(&json!({"ops":[["bash",{"command":"true"}]]}))
+        .is_err());
+    assert!(runtime
+        .validate_graph(&json!({"ops":[["read",{"path":"a"}]]}))
+        .is_ok());
 }
 
 #[test]

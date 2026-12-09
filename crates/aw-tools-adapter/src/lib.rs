@@ -812,6 +812,8 @@ pub struct LocalToolOptions {
     pub root: PathBuf,
     /// Require owner approval before every original native text `write`. Graph writes are unavailable.
     pub require_write_approval: bool,
+    /// Ask before dispatching a direct native Bash call on this owner.
+    pub require_bash_approval: bool,
     pub mode: ToolMode,
     pub execution_site: String,
     pub bash: Option<PathBuf>,
@@ -864,6 +866,7 @@ impl LocalToolOptions {
         Self {
             root: root.into(),
             require_write_approval: false,
+            require_bash_approval: false,
             mode,
             execution_site: "local".into(),
             bash: None,
@@ -1241,6 +1244,7 @@ fn configure_fixed_sources(
         || selected.len() != options.selected_tools.len()
         || options.process_input
         || (options.require_write_approval && selected.contains("write"))
+        || (options.require_bash_approval && selected.contains("bash"))
         || options.allow_agent_graph
         || options.allow_wake
         || builder.tool_policy_snapshot().has_grants()
@@ -1473,6 +1477,11 @@ fn configure_inner(
             ));
         }
     }
+    if options.require_bash_approval && options.execution_site != "local" {
+        return Err(Error::Config(
+            "Bash approval requires local execution".into(),
+        ));
+    }
     let concurrency = options.concurrency.validate()?;
     let selected = options
         .selected_tools
@@ -1570,19 +1579,17 @@ fn configure_inner(
         })
         .filter(|tool| selected.is_empty() || selected.contains(tool.name()))
         .collect::<Vec<_>>();
-    let graph_shell_available = shell_enabled;
+    let graph_available = !graph_native_tools.is_empty()
+        || (shell_enabled && !options.require_bash_approval)
+        || options.allow_agent_graph;
     if control_selected && !constructor_selected && !options.durable_jobs {
         return Err(Error::Denied(
             "selected finite Job controls require batch/shell",
         ));
     }
-    if !selected.is_empty()
-        && constructor_selected
-        && graph_native_tools.is_empty()
-        && !graph_shell_available
-    {
+    if selected.contains("batch") && !graph_available {
         return Err(Error::Denied(
-            "selected Job constructors require at least one explicitly selected, mode-permitted native or shell node",
+            "batch requires a selected node that can execute without individual approval",
         ));
     }
     // Exact node results reserve their captured semantic capacity before an
@@ -1594,7 +1601,7 @@ fn configure_inner(
             concurrency.graph_width.min(max_graph_nodes),
             max_graph_nodes,
             !graph_native_tools.is_empty(),
-            graph_shell_available,
+            shell_enabled,
         )?;
     }
     let mut offered = OfferContext {
@@ -1671,7 +1678,8 @@ fn configure_inner(
                 && core == aw_tools::filesystem::schema::Tool::Write
             {
                 // The approved operation executes only on the original local root.
-                let reviewed = approval::ReviewedWrite {
+                let reviewed = approval::ReviewedTool {
+                    shell: None,
                     tool: described_tool(tool, catalog)?,
                     root: root_path.clone(),
                     router: options.operation_router.clone(),
@@ -1683,17 +1691,31 @@ fn configure_inner(
         }
     }
     if shell_enabled {
-        let shell = Arc::new(
-            make_shell(options, &root_path, limits.shell_stream_bytes)?
-                .requiring_containment(options.local_process_containment),
-        );
+        let mut shell = make_shell(options, &root_path, limits.shell_stream_bytes)?
+            .requiring_containment(options.local_process_containment);
+        let review = if options.require_bash_approval {
+            Some(shell.require_approval()?)
+        } else {
+            None
+        };
+        let shell = Arc::new(shell);
         let direct: Arc<dyn Tool> = if let Some(runtime) = &job_runtime {
             runtime.register_shell(shell.clone())?;
             Arc::new(job_tools::JobShell::new(runtime.clone(), shell))
         } else {
             shell
         };
-        builder = offer_shared(builder, direct, &mut offered)?;
+        builder = if let Some(shell) = review {
+            let reviewed = approval::ReviewedTool {
+                tool: described_tool(direct, catalog)?,
+                root: root_path.clone(),
+                router: options.operation_router.clone(),
+                shell: Some(shell),
+            };
+            offer_unrouted_shared(builder, Arc::new(reviewed), &mut offered)?
+        } else {
+            offer_shared(builder, direct, &mut offered)?
+        };
     } else {
         #[cfg(unix)]
         if options
@@ -1708,7 +1730,7 @@ fn configure_inner(
     // has been attached to the shared runtime. Registering Batch earlier would
     // capture a native-only schema even though the direct shell constructor was
     // live on the same runtime.
-    if let Some(runtime) = &job_runtime {
+    if let Some(runtime) = job_runtime.as_ref().filter(|_| graph_available) {
         builder = offer(
             builder,
             job_tools::Batch::new(runtime.clone()),

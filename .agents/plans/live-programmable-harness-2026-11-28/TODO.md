@@ -833,8 +833,8 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] Pin a caller-selected final schema to the private Actor Input. Recover the original validated value or validation failure and all reported usage after owner restart through the browser and the attached Rust client. [Executed workflow](../../../examples/sdk-client/test_web_structured.py)
 - [ ] Qualify image-only understanding on a live vision model.
 - [x] `0f7dba0` — Qualify the stock Linux CLI’s isolated repository command, cancellation of its observed descendant and inspection after loss of the running owner. [Executed workflows and recovery limits](CODEX_PARITY.md#isolated-bash-cancellation-and-owner-loss-9-december-2026)
-- [x] Select a Bash sandbox on a private Linux Agent or standalone web owner. Recover the original result after restart and keep the pinned shell scoped to its owner. [Guest and private-child runs](CODEX_PARITY.md#isolated-bash-on-private-linux-owners-9-december-2026)
-- [ ] Review the proposed Bash command before launch and recover its approval or denial on the original call.
+- [x] `38227a3` — Select a Bash sandbox on a private Linux Agent or standalone web owner. Recover the original result after restart and keep the pinned shell scoped to its owner. [Guest and private-child runs](CODEX_PARITY.md#isolated-bash-on-private-linux-owners-9-december-2026)
+- [x] Review the exact Bash command before launch. On the private Linux web owner, one decision released one Process. Declining the next command ended the same Turn. A fresh owner recovered both decisions. [Executed workflow](CODEX_PARITY.md#review-a-bash-command-before-launch)
 - [ ] Qualify the version-checked IDE edit and isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
@@ -843,6 +843,8 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [ ] Remove proven duplicate paths and record actual implementation results/commits; publication is separately authorized.
 
 ## Tests and verification
+
+- [x] [Bash command review](CODEX_PARITY.md#review-a-bash-command-before-launch) passed in the unprivileged guest and Chrome 158. The Agent core passed 150 tests with one ignored, the tools adapter passed 363, and the direct Process regression passed with stdin and a parallel hint. All 203 frontend tests passed. The Rust web suite passed 176 with two ignored and the pre-existing sidebar-width assertion excluded.
 
 - [x] `75e8f17` — Unprivileged L5 Linux guest, stock CLI, SQLite and `--memory-only`. Each run made two loopback provider requests and one marker write. Fresh readers recovered the exact settled SQLite Turn and tool output. The memory run left the AW state directory absent. Six Rust libraries passed 991 tests with one ignored, all three CLI taxonomy tests and 203 web tests passed, and strict affected Clippy passed. [Commands, feature cuts and remaining checks](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#last-phase-and-its-revalidation)
 

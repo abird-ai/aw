@@ -1737,7 +1737,7 @@ impl JobHost {
         Ok(task)
     }
 
-    fn resolve_node(&self, name: &str) -> Option<NodeTool> {
+    fn resolve_node(&self, name: &str, kind: FiniteJobKind) -> Option<NodeTool> {
         let operation = aw_tools::OperationId::from_model_name(name)?;
         if operation == aw_tools::OperationId::Agent {
             return self
@@ -1754,7 +1754,7 @@ impl JobHost {
                 .contains(&native)
                 .then_some(NodeTool::Native(native));
         }
-        self.shells.resolve(operation.model_name())
+        self.shells.resolve(operation.model_name(), kind)
     }
 
     fn validate_node(&self, node: NodeTool, arguments: &Value) -> bool {
@@ -1942,10 +1942,10 @@ impl JobHost {
         .map_err(|_| Error::Denied("Job node preparation failed"))
     }
 
-    fn compile_graph(&self, graph_input: &Value) -> Result<Graph> {
+    fn compile_graph(&self, graph_input: &Value, kind: FiniteJobKind) -> Result<Graph> {
         let graph = Graph::compile_with(
             graph_input,
-            |name| self.resolve_node(name),
+            |name| self.resolve_node(name, kind),
             |node, arguments| self.validate_node(node, arguments),
         )
         .map_err(|_| Error::Denied("invalid canonical Job graph"))?;
@@ -1958,7 +1958,8 @@ impl JobHost {
     }
 
     pub fn validate_graph(&self, graph_input: &Value) -> Result<()> {
-        self.compile_graph(graph_input).map(|_| ())
+        self.compile_graph(graph_input, FiniteJobKind::Graph)
+            .map(|_| ())
     }
 
     /// Prepare a Graph, including when it contains only one shell node.
@@ -1983,7 +1984,7 @@ impl JobHost {
         kind: FiniteJobKind,
     ) -> Result<PreparedJob> {
         let task = self.task_identity(ctx)?;
-        let graph = self.compile_graph(graph_input)?;
+        let graph = self.compile_graph(graph_input, kind)?;
         let plans = self.plans_for_graph_with_overrides(ctx, &graph, overrides)?;
         let semantic_hash = semantic_hash(&graph, &plans)
             .map_err(|_| Error::Denied("Job semantic identity failed"))?;
@@ -2354,6 +2355,14 @@ impl JobHost {
         if graph.steps().len() > self.max_graph_nodes {
             return Err(Error::Limit(
                 "restart source Graph exceeds the configured node ceiling",
+            ));
+        }
+        if graph.steps().iter().any(|step| {
+            self.resolve_node(step.tool.name(), FiniteJobKind::Graph)
+                .is_none()
+        }) {
+            return Err(Error::Denied(
+                "restart requires currently eligible Graph nodes",
             ));
         }
         let plans = self.plans_for_graph(ctx, &graph)?;
@@ -4393,6 +4402,7 @@ mod tests {
             private_state_dir: None,
             selected_tools: Vec::new(),
             require_write_approval: false,
+            require_bash_approval: false,
             concurrency: crate::LocalToolConcurrency::default(),
             limits: crate::LocalToolLimits::default(),
         };

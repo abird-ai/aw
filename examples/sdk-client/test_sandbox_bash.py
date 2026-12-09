@@ -18,19 +18,27 @@ import time
 from uuid import uuid4
 
 from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, wait_for_socket
+from test_web_approval import ENDPOINT
 from test_web_steer import BrowserOwner, until
+
+
+CHECK_ARGS = {"command": "source ./check.sh"}
+DECLINED_ARGS = {"command": "printf declined >>build/result", "timeout_secs": 17}
 
 
 class SandboxProvider(Provider):
     def respond(self, request, number):
         server = self.server
         if number == 1:
-            args = {"command": "source ./check.sh"}
+            args = CHECK_ARGS.copy()
             if server.scenario in ("cancel", "owner-loss"):
                 args.update(background=True, timeout_secs=120)
             self.completion(tool=("bash", args))
             return
         server.outputs = [m["content"] for m in request["messages"] if m["role"] == "tool"]
+        if server.scenario == "approval" and number == 2:
+            self.completion(tool=("bash", DECLINED_ARGS))
+            return
         if server.scenario == "owner-loss" and number == 2:
             job = self.handed_off_job()
             self.completion(tool=("jobs_get", {"ref": job, "tail": 0}))
@@ -214,6 +222,74 @@ def exercise_web(aw, root, repo, env, provider, profile, marker):
           "two provider requests, one write.")
 
 
+def exercise_approval(aw, root, repo, env, provider, profile, marker):
+    result = repo / "build" / "result"
+    key = {"request_id": str(uuid4())}
+    lookups = []
+    with BrowserOwner(root, aw, provider, env, workspace=repo,
+                      extra_args=("--tools-bash-sandbox", profile, "--web-approve-bash")) as web:
+        view = web.api("session")
+        saved = view["saved"]
+        request = {**key, "session_id": saved["session_id"], "branch_id": saved["branch_id"],
+                   "expected_revision": view["revision"], "prompt": "Run the repository checks."}
+        run_id = web.api("prompts", request, status=202)["run_id"]
+        for index, (arguments, action) in enumerate(((CHECK_ARGS, "approve"), (DECLINED_ARGS, "decline")), start=1):
+            call_id = f"call_bash_{index}"
+
+            def waiting():
+                snap = web.api("session")
+                pending = snap["pending"]
+                if pending and (pending.get("approval") or {}).get("call_id") == call_id:
+                    return pending
+                if not snap["busy"]:
+                    raise AssertionError(("Turn ended before Bash approval", snap["turns"], snap["last_error"]))
+
+            pending = until(waiting, f"approval for {call_id}")
+            turn_id = pending["steer"]["turn_id"]
+            target = {**key, **pending["approval"]}
+            inspect = {**target, "action": "inspect"}
+            proposal = web.api(ENDPOINT, inspect)
+            assert proposal["tool"] == "bash" and proposal["sandboxed"] is True, proposal
+            assert proposal["arguments"] == arguments and Path(proposal["root"]) == repo, proposal
+            assert proposal["status"] == "pending" and provider.calls == index, proposal
+            assert all(record["call"]["id"] != call_id for record in pending["tool_records"])
+            decision = {**target, "action": action, "turn_id": turn_id, "run_id": run_id,
+                        "expected_instance": view["instance"]}
+            if action == "approve":
+                first_decision = decision
+                assert not result.exists()
+                web.api(ENDPOINT, decision, drop_reply=True)
+            else:
+                assert result.read_text() == marker + "\n"
+                assert first_decision["request_sha256"] != target["request_sha256"]
+                assert web.api(ENDPOINT, first_decision)["status"] == "consumed"
+                assert web.api(ENDPOINT, inspect)["status"] == "pending"
+                assert web.api(ENDPOINT, decision)["status"] == "declined"
+            lookups.append(inspect)
+
+        def settled():
+            snap = web.api("session")
+            return snap["turns"] if not snap["busy"] else None
+
+        turn, = until(settled, "the declined Bash call to finish the Turn")
+        tool, = turn["tool_records"]
+        assert (turn["id"], turn["outcome"]) == (turn_id, "failed")
+        assert (tool["call"]["id"], tool["call"]["name"], tool["status"]) == ("call_bash_1", "bash", "succeeded")
+        assert f"checked {marker}" in tool["output"]["content"] and result.read_text() == marker + "\n"
+        receipt = web.api("prompts/receipt", key)["receipt"]
+        assert receipt["state"] == "settled" and receipt["turn_id"] == turn_id
+    with BrowserOwner(root, aw, provider, env, workspace=repo, session_id=saved["session_id"],
+                      tools_allow="read") as restored:
+        for inspect, status in zip(lookups, ("consumed", "declined"), strict=True):
+            shown = restored.api(ENDPOINT, inspect)
+            assert shown["tool"] == "bash" and shown["status"] == status, shown
+        assert restored.api("prompts/receipt", key)["receipt"] == receipt
+        assert restored.api("session")["turns"] == [turn]
+    assert provider.calls == 2 and result.read_text() == marker + "\n"
+    print(f"Recovered {saved['session_id']} t:{turn_id}, call_bash_1 consumed and call_bash_2 declined; "
+          "two provider requests, one marker write.")
+
+
 def exercise(aw, root, provider):
     scenario = provider.scenario
     env = owner_env(root)
@@ -245,8 +321,9 @@ printf 'checked %s\n' "$(<build/result)"
         "writable": ["build"],
     }))
 
-    if scenario in ("paired", "standalone"):
-        exercise_web(aw, root, repo, env, provider, profile, marker)
+    if scenario in ("paired", "standalone", "approval"):
+        workflow = exercise_approval if scenario == "approval" else exercise_web
+        workflow(aw, root, repo, env, provider, profile, marker)
         assert seed.read_text() == marker and private.read_text() == "host only"
         return
 
@@ -377,6 +454,8 @@ def main():
                       help="Cancel a running isolated Bash Job")
     mode.add_argument("--owner-loss", dest="scenario", action="store_const", const="owner-loss",
                       help="Kill the owner with Bash running and inspect the original Job")
+    mode.add_argument("--web-approval", dest="scenario", action="store_const", const="approval",
+                      help="Approve one Bash command and decline the next in the same private browser Turn")
     mode.add_argument("--web", dest="scenario", nargs="?", choices=("paired", "standalone"), const="paired",
                       help="Run through the paired web Agent (default) or the standalone web owner")
     parser.set_defaults(scenario="complete")

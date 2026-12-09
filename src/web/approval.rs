@@ -1,4 +1,4 @@
-//! One private foreground Actor can review its original native write before dispatch.
+//! Review an original native ToolCall on its private foreground Actor before dispatch.
 use super::*;
 use aw_agent_core::{
     tool::{ToolBindingAuthority, ToolBindingSnapshot},
@@ -10,11 +10,12 @@ use aw_store::{
     PolicyAdmissionFact, PolicyAdmissionRequest, PolicyAdmissionState as Phase,
     PolicyAdmissionSubject, SessionParticipationAction, WebReceipt,
 };
-use aw_tools_adapter::approval::{with_responder, WriteApprovalResponder};
+use aw_tools_adapter::approval::{with_responder, ShellApprovalContext, ToolApprovalResponder};
 use std::{path::Path, time::SystemTime};
 use tokio::sync::Notify;
 
-const SCOPE: &str = "web.native-write.once.v1";
+const WRITE_SCOPE: &str = "web.native-write.once.v1";
+const BASH_SCOPE: &str = "web.native-bash.once.v1";
 const TTL: Duration = Duration::from_secs(300);
 
 fn micros(time: SystemTime) -> Result<i64> {
@@ -44,7 +45,9 @@ impl Responder {
     pub(super) fn new(app: &AppState, agent: &Agent, run: u64, request: &str) -> Option<Self> {
         if app.0.owned_sessions_only
             || app.0.session.store.is_none()
-            || !agent.requires_native_write_approval("write")
+            || !["write", "bash"]
+                .iter()
+                .any(|name| agent.requires_native_approval(name))
         {
             return None;
         }
@@ -75,6 +78,7 @@ impl Responder {
         turn: u64,
         owner: &AgentExecutionBinding,
         reference: ApprovalRef,
+        scope: &'static str,
         authority_sha256: String,
         expiry: i64,
     ) -> Result<PolicyAdmissionFact> {
@@ -88,7 +92,7 @@ impl Responder {
             &receipt.session_id,
             SessionParticipationAction::Submit,
         )?;
-        let policy_sha = format!("{:x}", Sha256::digest(SCOPE));
+        let policy_sha = format!("{:x}", Sha256::digest(scope));
         let claimed = store.policy_admission_claim(PolicyAdmissionRequest {
             session_id: receipt.session_id.clone(),
             branch_id: receipt.branch_id.clone(),
@@ -105,12 +109,12 @@ impl Responder {
             guardian_required: false,
             guardian_identity: None,
             guardian_site: None,
-            approval_scope: Some(SCOPE.into()),
+            approval_scope: Some(scope.into()),
             authorized_approvers: vec![actor.as_str().into()],
             approval_expires_at: Some(expiry),
         })?;
         // Exactly one claimant can move this original ToolCall into AskPending.
-        // No historical approval can install another waiter or start another write.
+        // A historical decision cannot install another waiter or repeat an effect.
         store.policy_admission_record_decision(
             &receipt.session_id,
             &claimed.id,
@@ -118,7 +122,7 @@ impl Responder {
                 decision: Decision::Ask,
                 route: Some(Strategy::Local),
                 revision: 1,
-                approval_scope: Some(SCOPE),
+                approval_scope: Some(scope),
                 narrow_ref: None,
             },
             &policy_sha,
@@ -137,6 +141,7 @@ pub(super) struct Waiting {
     reference: ApprovalRef,
     root: String,
     arguments: serde_json::Value,
+    shell: Option<ShellApprovalContext>,
     tools: ToolBindingAuthority,
     evidence: AuthenticatedToolGrantEvidence,
     browser: bool,
@@ -215,52 +220,67 @@ impl Drop for Registered<'_> {
     }
 }
 
-impl WriteApprovalResponder for Responder {
-    fn approve<'a>(
+impl ToolApprovalResponder for Responder {
+    fn approve_tool<'a>(
         &'a self,
         root: &'a Path,
         invocation: &'a InvocationContext,
         owner: &'a AgentExecutionBinding,
         call: &'a ToolCall,
         binding: &'a ToolBindingSnapshot,
+        shell: Option<ShellApprovalContext>,
     ) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             authorized(&self.app)?;
             let session = &self.app.0.session;
             let root = root
                 .to_str()
-                .ok_or(Error::Denied("write root cannot be displayed exactly"))?;
+                .ok_or(Error::Denied("workspace root cannot be displayed exactly"))?;
+            let (scope, domain) = match (call.name.as_str(), &binding.effect, shell) {
+                ("write", aw_agent_core::tool::ToolEffect::Write, None) => {
+                    (WRITE_SCOPE, "filesystem")
+                }
+                ("bash", aw_agent_core::tool::ToolEffect::Process, Some(_)) => {
+                    (BASH_SCOPE, "process")
+                }
+                _ => return Err(Error::Denied("unsupported native approval target")),
+            };
             if invocation.identity.actor != session.actor
                 || !matches!(invocation.purpose, aw_agent_core::InvocationPurpose::Chat)
                 || invocation.scope.as_ref().is_none_or(|scope| {
                     scope.session_id != owner.session_id() || scope.branch_id != owner.branch_id()
                 })
-                || call.name != "write"
-                || binding.name != "write"
-                || binding.effect != aw_agent_core::tool::ToolEffect::Write
+                || binding.name != call.name
                 || binding.source.kind_label() != "host"
             {
                 return Err(Error::Denied(
-                    "approval requires the original private native write",
+                    "approval requires the original private native tool",
                 ));
             }
 
-            // Bind the exact post-hook native arguments, including optional preconditions.
             let mut hash = Sha256::new();
-            serde_json::to_writer(&mut hash, &(SCOPE, &self.request, root, call))
-                .map_err(|_| Error::Protocol("cannot identify the original write"))?;
+            let proposal = (scope, &self.request, root, call);
+            match shell {
+                // Preserve the original write receipt encoding.
+                None => serde_json::to_writer(&mut hash, &proposal),
+                Some(shell) => serde_json::to_writer(
+                    &mut hash,
+                    &(proposal, shell.sandboxed, shell.runtime_binding),
+                ),
+            }
+            .map_err(|_| Error::Protocol("cannot identify the original tool proposal"))?;
             let digest = format!("{:x}", hash.finalize());
             let evidence = AuthenticatedToolGrantEvidence::capture(
                 &self.tools,
                 &session.actor,
                 &call.name,
-                "write",
-                "filesystem",
+                &call.name,
+                domain,
                 &digest,
-                SCOPE,
+                scope,
             )?;
             if evidence.binding() != binding {
-                return Err(Error::Denied("original write binding changed"));
+                return Err(Error::Denied("original tool binding changed"));
             }
             let now = Instant::now();
             let mut deadline = self.turn_deadline.min(now + TTL);
@@ -284,7 +304,7 @@ impl WriteApprovalResponder for Responder {
                     reference.clone(),
                     evidence.authority_sha256(),
                 );
-                move || worker.claim(turn, &owner, reference, authority, expiry)
+                move || worker.claim(turn, &owner, reference, scope, authority, expiry)
             };
             let fact = tokio::task::spawn_blocking(claim)
                 .await
@@ -296,6 +316,7 @@ impl WriteApprovalResponder for Responder {
                     reference,
                     root: root.into(),
                     arguments: call.arguments.clone(),
+                    shell,
                     tools: self.tools.clone(),
                     evidence,
                     browser,
@@ -390,7 +411,9 @@ async fn read_review_base(
         )
     };
     // The Tool grant identifies the proposal. The independent Files grant reads its original.
-    if host.root() != Path::new(&wait.root) || wait.arguments["create_only"].as_bool() == Some(true)
+    if wait.shell.is_some()
+        || host.root() != Path::new(&wait.root)
+        || wait.arguments["create_only"].as_bool() == Some(true)
     {
         return None;
     }
@@ -456,8 +479,12 @@ fn perform(
             &cmd.call_id,
             &cmd.request_sha256,
         )?
-        .filter(|f| f.request.approval_scope.as_deref() == Some(SCOPE))
-        .ok_or(Error::Denied("original write approval unavailable"))?;
+        .ok_or(Error::Denied("original tool approval unavailable"))?;
+    let tool = match fact.request.approval_scope.as_deref() {
+        Some(WRITE_SCOPE) => "write",
+        Some(BASH_SCOPE) => "bash",
+        _ => return Err(Error::Denied("original tool approval unavailable")),
+    };
     let decision = match cmd.action {
         Action::Inspect
             if cmd.expected_instance.is_some() || cmd.run_id.is_some() || cmd.turn_id.is_some() =>
@@ -475,7 +502,7 @@ fn perform(
             || cmd.run_id != Some(receipt.run_id)
             || cmd.turn_id != Some(turn)
         {
-            return Err(Error::Conflict("original write approval target changed"));
+            return Err(Error::Conflict("original tool approval target changed"));
         }
         match fact.state {
             Phase::AskApproved | Phase::Consumed if approve => {}
@@ -493,7 +520,7 @@ fn perform(
             }
             _ => {
                 return Err(Error::Conflict(
-                    "write approval is closed or already decided differently",
+                    "tool approval is closed or already decided differently",
                 ))
             }
         }
@@ -511,22 +538,27 @@ fn perform(
         _ => "closed",
     };
     let mut reply = serde_json::json!({
-        "status":status, "call_id":cmd.call_id, "request_sha256":cmd.request_sha256,
+        "status":status, "tool":tool, "call_id":cmd.call_id, "request_sha256":cmd.request_sha256,
         "expires_at":fact.request.approval_expires_at,
     });
     if let Some(wait) = wait.filter(|_| status == "pending") {
-        if let Some((_, base)) = review.filter(|(original, _)| Arc::ptr_eq(&wait, original)) {
-            wait.evidence.revalidate(&wait.tools)?;
-            reply["review_base"] = base;
-        }
+        wait.evidence.revalidate(&wait.tools)?;
         reply["root"] = wait.root.as_str().into();
-        reply["path"] = wait.arguments["path"].clone();
-        reply["content"] = wait.arguments["content"].clone();
-        reply["create_only"] = wait.arguments["create_only"]
-            .as_bool()
-            .unwrap_or(false)
-            .into();
-        reply["expected_sha256"] = wait.arguments["expected_sha256"].clone();
+        if let Some(shell) = wait.shell {
+            reply["sandboxed"] = shell.sandboxed.into();
+            reply["arguments"] = wait.arguments.clone();
+        } else {
+            if let Some((_, base)) = review.filter(|(original, _)| Arc::ptr_eq(&wait, original)) {
+                reply["review_base"] = base;
+            }
+            reply["path"] = wait.arguments["path"].clone();
+            reply["content"] = wait.arguments["content"].clone();
+            reply["create_only"] = wait.arguments["create_only"]
+                .as_bool()
+                .unwrap_or(false)
+                .into();
+            reply["expected_sha256"] = wait.arguments["expected_sha256"].clone();
+        }
     }
     Ok(reply)
 }

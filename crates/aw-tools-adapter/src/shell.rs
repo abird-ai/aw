@@ -48,19 +48,33 @@ impl ShellRegistry {
             .cloned()
     }
 
-    pub(crate) fn resolve(&self, name: &str) -> Option<aw_tools::filesystem::batch::NodeTool> {
+    pub(crate) fn resolve(
+        &self,
+        name: &str,
+        kind: aw_tools::filesystem::job_manager::FiniteJobKind,
+    ) -> Option<aw_tools::filesystem::batch::NodeTool> {
         self.inner
             .read()
             .ok()?
             .iter()
-            .find(|shell| shell.tool_name == name)
+            .find(|shell| {
+                shell.tool_name == name
+                    && (!shell.reviewed
+                        || kind == aw_tools::filesystem::job_manager::FiniteJobKind::Process)
+            })
             .map(|shell| shell.node_tool())
     }
 
     pub(crate) fn node_tools(&self) -> Vec<aw_tools::filesystem::batch::NodeTool> {
         self.inner
             .read()
-            .map(|shells| shells.iter().map(|shell| shell.node_tool()).collect())
+            .map(|shells| {
+                shells
+                    .iter()
+                    .filter(|shell| !shell.reviewed)
+                    .map(|shell| shell.node_tool())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -71,6 +85,7 @@ pub(crate) struct NativeShell {
     backend: ShellBackend,
     containment: ContainmentRequirement,
     tool_name: &'static str,
+    reviewed: bool,
     max_output_bytes: usize,
 }
 
@@ -146,6 +161,7 @@ impl NativeShell {
                 path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
             },
             containment: ContainmentRequirement::BestAvailable,
+            reviewed: false,
             tool_name,
             max_output_bytes,
         })
@@ -167,6 +183,7 @@ impl NativeShell {
             root: profile.root().to_owned(),
             backend: ShellBackend::Sandbox(profile.clone()),
             containment: ContainmentRequirement::BestAvailable,
+            reviewed: false,
             tool_name: "bash",
             max_output_bytes,
         };
@@ -205,8 +222,24 @@ impl NativeShell {
                 executor: Arc::downgrade(&executor),
             },
             containment: ContainmentRequirement::BestAvailable,
+            reviewed: false,
             tool_name: operation.model_name(),
             max_output_bytes,
+        })
+    }
+
+    pub(crate) fn require_approval(&mut self) -> Result<crate::approval::ShellApprovalContext> {
+        if self.tool_name != "bash" || self.source_backed() {
+            return Err(Error::Denied("approval requires native Bash"));
+        }
+        self.reviewed = true;
+        #[cfg(target_os = "linux")]
+        let sandboxed = matches!(self.backend, ShellBackend::Sandbox(_));
+        #[cfg(not(target_os = "linux"))]
+        let sandboxed = false;
+        Ok(crate::approval::ShellApprovalContext {
+            runtime_binding: self.runtime_binding()?,
+            sandboxed,
         })
     }
 
@@ -710,10 +743,19 @@ mod tests {
         let registry = ShellRegistry::default();
         registry.register(shell.clone()).unwrap();
         assert_eq!(
-            registry.resolve("bash"),
+            registry.resolve(
+                "bash",
+                aw_tools::filesystem::job_manager::FiniteJobKind::Graph
+            ),
             Some(aw_tools::filesystem::batch::NodeTool::Bash)
         );
-        assert_eq!(registry.resolve("pwsh"), None);
+        assert_eq!(
+            registry.resolve(
+                "pwsh",
+                aw_tools::filesystem::job_manager::FiniteJobKind::Graph
+            ),
+            None
+        );
         let prepared = shell
             .prepare(&json!({"command":"true","writes":[]}))
             .unwrap();

@@ -34,7 +34,7 @@ function CodeDiff(props) {
 import { createTurnInput } from "./steering.js";
 import { TurnQuestions } from "./questions.jsx";
 import { createSideQuestion, sideCommand, SideQuestion } from "./side-question.jsx";
-import { createWriteApproval, WriteApproval } from "./write-approval.jsx";
+import { createToolApproval, ToolApproval } from "./tool-approval.jsx";
 import { downloadAttachment, encodeAttachment, PromptAttachments, preservePromptNumbers, readAnswerSchema, StructuredAnswerReceipt } from "./prompt-attachments.jsx";
 import { acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
 import "./styles.css";
@@ -1125,7 +1125,7 @@ function ReviewLayout(props) {
           <TurnQuestions target={active() && props.questionTarget()} sequence={props.snapshot()?.sequence}
             calls={props.questionCalls()} waiting={props.waitingQuestion()}
             online={props.online()} expire={props.expire} />
-          <WriteApproval active={active()} approval={props.approval} />
+          <ToolApproval active={active()} approval={props.approval} />
           <SideQuestion active={active()} side={props.side} />
           {props.promptFileControls()}
           <form class="review-composer" onSubmit={event => { event.preventDefault(); void props.send(); }}>
@@ -2537,7 +2537,7 @@ function App() {
     steering.reset();
     followup.reset();
     sideQuestion.clear();
-    writeApproval.clear();
+    toolApproval.clear();
     setDraftFiles({ media: [], schema: null });
     setAcknowledging(false);
     observationLifetime = {};
@@ -3057,7 +3057,7 @@ function App() {
     });
     listen("context_revoked", () => {
       sideQuestion.clear();
-      writeApproval.clear();
+      toolApproval.clear();
       promptLookup = null;
       setPromptReceipt(null);
       void inspectPromptReceipt();
@@ -3795,7 +3795,7 @@ function App() {
     locked={filesLocked()} add={addFiles} remove={removeFile}
     schemaEnabled={schemaEnabled()} schema={draftFiles().schema} selectSchema={selectSchema} />;
   const steerTarget = () => privateComposer() ? actorTarget() : null;
-  const writeApproval = createWriteApproval({
+  const toolApproval = createToolApproval({
     snapshot, target: actorTarget, visible: () => paired() && privateComposer(), online, expire: expireBrowserAccess,
   });
   const sideGeneration = createMemo(() => snapshot()?.pending?.side_generation);
@@ -4316,7 +4316,7 @@ function App() {
                 <TurnQuestions target={activeTab() === "chat" && paired() && steerTarget()} sequence={snapshot()?.sequence}
                   calls={questionCalls()} waiting={waitingQuestion()}
                   online={online()} expire={expireBrowserAccess} />
-                <WriteApproval active={activeTab() === "chat"} approval={writeApproval} />
+                <ToolApproval active={activeTab() === "chat"} approval={toolApproval} />
                 <SideQuestion active={activeTab() === "chat"} side={sideQuestion} />
                 <form class="composer" onSubmit={send}>
                   <textarea
@@ -4403,7 +4403,7 @@ function App() {
               ui={presentationUi}
               prompt={prompt}
               promptFileControls={promptFileControls} pasteFiles={pasteFiles}
-              posting={posting} side={sideQuestion} approval={writeApproval}
+              posting={posting} side={sideQuestion} approval={toolApproval}
               questionTarget={() => paired() && steerTarget()} questionCalls={questionCalls} waitingQuestion={waitingQuestion}
               online={online} expire={expireBrowserAccess}
               steerTarget={steerTarget}

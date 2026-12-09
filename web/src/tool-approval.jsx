@@ -5,20 +5,24 @@ const CodeDiff = lazy(() => import("./code-surface.jsx").then(({ CodeDiff }) => 
 
 const endpoint = "/api/prompts/approval";
 const storageKey = "aw.prompt.approval";
-const statuses = {
-  pending: "Review file write",
-  approved: "File write approved once.",
-  declined: "File write declined.",
-  consumed: "The tool used this approval.",
-  expired: "File write approval expired.",
-  closed: "File write approval closed.",
-};
+function statusText({status, tool}) {
+  const bash = tool === "bash";
+  const subject = bash ? "Bash command" : "File write";
+  switch (status) {
+    case "pending": return bash ? "Review Bash command" : "Review file write";
+    case "approved": return subject + " approved once.";
+    case "declined": return subject + " declined.";
+    case "consumed": return "The tool used this approval.";
+    case "expired": return subject + " approval expired.";
+    case "closed": return subject + " approval closed.";
+  }
+}
 
 function idsOf({request_id, call_id, request_sha256}) {
   return {request_id, call_id, request_sha256};
 }
 
-export function createWriteApproval({ snapshot, target, visible, online, expire }) {
+export function createToolApproval({ snapshot, target, visible, online, expire }) {
   let saved;
   try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
   const [receipt, setReceipt] = createSignal(null);
@@ -62,9 +66,14 @@ export function createWriteApproval({ snapshot, target, visible, online, expire 
       const result = await api(endpoint, {action: "inspect", ...idsOf(original)});
       if (token !== version || source() !== original) return;
       if (result.call_id !== original.call_id || result.request_sha256 !== original.request_sha256 ||
-          !Object.hasOwn(statuses, result.status)) throw new Error("Unrecognized file write receipt.");
-      if (result.status === "pending" && ![result.path, result.root, result.content].every(v => typeof v === "string"))
-        throw new Error("The complete file proposal is unavailable.");
+          !statusText(result) || !["write", "bash"].includes(result.tool ?? "write"))
+        throw new Error("Unrecognized tool approval receipt.");
+      if (result.status === "pending") {
+        const complete = result.tool === "bash"
+          ? typeof result.sandboxed === "boolean" && typeof result.arguments?.command === "string"
+          : typeof result.path === "string" && typeof result.content === "string";
+        if (!complete || typeof result.root !== "string") throw new Error("The complete proposal is unavailable.");
+      }
       const base = result.review_base;
       if (base != null) {
         const status = result.expected_sha256 ? "matched" : "observed";
@@ -120,9 +129,13 @@ export function createWriteApproval({ snapshot, target, visible, online, expire 
 
 // JSON preserves exact line endings, trailing spaces and tabs. Escape invisible format controls too.
 const hidden = /[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/u;
-function quoted(text) {
-  return JSON.stringify(text).replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/gu, char =>
+function escapeHidden(text) {
+  return text.replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/gu, char =>
     char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
+}
+
+function quoted(text) {
+  return escapeHidden(JSON.stringify(text));
 }
 
 // Keep line endings visible while preserving the line structure of the comparison.
@@ -130,7 +143,7 @@ function escapedLines(text) {
   return (text.match(/[^\n]*\n|[^\n]+$/gu) || []).map(quoted).join("\n");
 }
 
-function Proposal(props) {
+function FileProposal(props) {
   const proposal = props.proposal;
   const base = proposal.review_base;
   const addition = proposal.create_only && !proposal.expected_sha256;
@@ -144,7 +157,6 @@ function Proposal(props) {
     before: escaped() ? escapedLines(before) : before,
     after: escaped() ? escapedLines(proposal.content) : proposal.content,
   } : null);
-  const expires = new Date(proposal.expires_at / 1000);
   return <>
     <dl>
       <dt>Workspace root</dt><dd><code>{quoted(proposal.root)}</code></dd>
@@ -184,24 +196,57 @@ function Proposal(props) {
         </div>
       </Show>
     </Show>
+  </>;
+}
+
+function BashProposal(props) {
+  const proposal = props.proposal;
+  const {command, ...options} = proposal.arguments;
+  const [escaped, setEscaped] = createSignal(hidden.test(command) || /[\x00-\x1f]|\s$/u.test(command));
+  return <>
+    <dl>
+      <dt>Execution</dt><dd>{proposal.sandboxed ? "Linux sandbox" : "Local Bash with the owner’s OS permissions"}</dd>
+      <dt>Workspace root</dt><dd><code>{quoted(proposal.root)}</code></dd>
+      <dt>Working directory</dt><dd>{proposal.sandboxed ? <code>/workspace</code> :
+        <code>{quoted(options.dir ?? ".")} (relative to workspace root)</code>}</dd>
+    </dl>
+    <div class="approval-content-label">
+      <strong>Command</strong>
+      <label><input type="checkbox" checked={escaped()} onChange={e => setEscaped(e.currentTarget.checked)} />Show escaped text</label>
+    </div>
+    <pre dir="ltr">{escaped() ? quoted(command) : command}</pre>
+    <Show when={Object.keys(options).length}>
+      <strong>Additional Bash arguments</strong>
+      <pre dir="ltr">{escapeHidden(JSON.stringify(options, null, 2))}</pre>
+    </Show>
+  </>;
+}
+
+function Proposal(props) {
+  const proposal = props.proposal;
+  const expires = new Date(proposal.expires_at / 1000);
+  return <>
+    <Show when={proposal.tool === "bash"} fallback={<FileProposal {...props} />}>
+      <BashProposal proposal={proposal} />
+    </Show>
     <div class="question-actions">
       <Show when={Number.isFinite(expires.getTime())}><span>Expires {expires.toLocaleTimeString()}</span></Show>
       <Show when={props.approval.source()?.actor}>
         <button type="button" disabled={props.approval.busy()} onClick={() => props.approval.decide("decline", proposal)}>Decline</button>
-        <button type="button" class="send" disabled={props.approval.busy() || changed}
+        <button type="button" class="send" disabled={props.approval.busy() || proposal.review_base?.status === "changed"}
           onClick={() => props.approval.decide("approve", proposal)}>Approve once</button>
       </Show>
     </div>
   </>;
 }
 
-export function WriteApproval(props) {
+export function ToolApproval(props) {
   const approval = props.approval;
   return <Show when={props.active && approval.source() && (approval.receipt() || approval.error())}>
-    <section class="turn-questions" aria-label="File write approval">
-      <div class="turn-question write-approval">
+    <section class="turn-questions" aria-label={approval.receipt()?.tool === "bash" ? "Bash command approval" : "File write approval"}>
+      <div class="turn-question tool-approval">
         <Show when={approval.receipt()} keyed>{result => <>
-          <strong role="status">{statuses[result.status]}</strong>
+          <strong role="status">{statusText(result)}</strong>
           <Show when={result.status === "pending"}><Proposal approval={approval} proposal={result} /></Show>
         </>}</Show>
         <Show when={approval.error()}>{error => <div class="question-actions" role="status">

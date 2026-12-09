@@ -710,6 +710,9 @@ pub(crate) struct WebCliArgs {
     /// Require browser approval for each native write tool call on this owner.
     #[arg(long)]
     web_approve_write: bool,
+    /// Review each direct local Bash command before it can start.
+    #[arg(long)]
+    web_approve_bash: bool,
     /// Grant the browser Files/Git workspace view over the selected local root.
     #[arg(long)]
     web_workspace: bool,
@@ -1409,6 +1412,7 @@ pub(crate) struct RunArgs {
     subagent_route_revision: Option<String>,
     allow_web_tools: bool,
     web_approve_write: bool,
+    web_approve_bash: bool,
     web_workspace: bool,
     allow_web_terminals: bool,
     web_sites: Vec<String>,
@@ -1617,6 +1621,7 @@ impl RunArgs {
             subagent_route_revision: tools.subagent_route_revision,
             allow_web_tools: web_options.allow_web_tools,
             web_approve_write: web_options.web_approve_write,
+            web_approve_bash: web_options.web_approve_bash,
             web_workspace: web_options.web_workspace,
             allow_web_terminals: web_options.allow_web_terminals,
             web_sites: web_options.web_sites,
@@ -2363,14 +2368,14 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
-    if args.web_approve_write
+    if (args.web_approve_write || args.web_approve_bash)
         && (!cfg!(all(feature = "web", target_os = "linux"))
             || !wants_web
             || args.no_state
             || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite)
     {
         return Err(Error::Config(
-            "--web-approve-write requires a private Linux web owner with SQLite state".into(),
+            "web tool approval requires a private Linux web owner with SQLite state".into(),
         ));
     }
     if wants_host && args.subagents {
@@ -3084,6 +3089,7 @@ fn run_agent_with_shell_containment(
         mode: args.tools,
         selected_tools: args.tool_allow.clone(),
         require_write_approval: args.web_approve_write,
+        require_bash_approval: args.web_approve_bash,
         execution_site,
         bash: model_shell.map(Path::to_owned),
         process_input: args.process_input,
@@ -6892,7 +6898,7 @@ impl Host {
                 let mut child_tools = build_tools.clone();
                 child_tools.process_input = false;
                 #[cfg(target_os = "linux")]
-                if self.bash_sandbox.is_some() {
+                if self.bash_sandbox.is_some() || child_tools.require_bash_approval {
                     bash_sandbox::remove_owner_shell(&mut child_tools);
                 }
                 let creator = Arc::new(StdioAgentCreatePort {

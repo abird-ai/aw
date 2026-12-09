@@ -125,6 +125,19 @@ After a successful repair, open **Git → Changes** and select the file under **
 
 The launch flag applies to the stock local text `write` tool. Other granted tools, including `edit`, `patch`, binary writes and shell commands, retain their own authority. With approval enabled, a Graph cannot submit a nested `write`. Choose the tool list accordingly. [Owner workflow](../../examples/sdk-client/test_web_approval.py)
 
+## Approve a Bash command
+
+Start a private Linux web owner with SQLite and add `--web-approve-bash` to its Bash grant. This example uses the sandbox profile selected by the operator.
+
+```sh
+aw web --web-allow-tools --tools-mode full --tools-allow bash \
+  --tools-root "$PWD" --tools-bash-sandbox "$PROFILE" --web-approve-bash
+```
+
+Chat and Review show the command, working directory, and all supplied arguments, including initial stdin. The card identifies trusted host Bash or the selected Linux sandbox. **Approve once** releases that call. **Decline** ends the Turn before that command starts. A new command in the same Turn needs its own decision. After a lost response or restart, inspect the original receipt for the decision and the Turn’s Bash result for the execution outcome.
+
+The option applies to direct Bash calls, including background Jobs. While review is enabled, Bash is unavailable inside `batch` and accepts only the stdin supplied with the proposal. Other tools keep their own grants. Use `--web-approve-write` as well to review native text writes. [Linux sandbox profile](CLI.md#run-bash-in-a-linux-sandbox)
+
 ## Ask a side question while a Turn works
 
 In Chat or Review on a private Linux web Actor, select **Side question** or enter `/btw QUESTION` while the foreground Turn is running. The button opens a separate draft. The side request uses the original provider and receives the committed public conversation plus the foreground prompt text. Media bytes and in-progress tool output stay with the foreground Turn. The side question has its own recorded model attempt, and its answer stays in the side panel. The original command keeps running.

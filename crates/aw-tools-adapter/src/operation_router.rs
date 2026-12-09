@@ -419,14 +419,17 @@ impl std::fmt::Debug for OperationRouterSlot {
 }
 
 impl OperationRouterSlot {
-    pub(crate) fn require_reviewed_local_write(&self, execution_site: &str) -> Result<()> {
-        let write = OperationId::Fs(aw_tools::filesystem::schema::Tool::Write);
+    pub(crate) fn require_reviewed_local(
+        &self,
+        operation: OperationId,
+        execution_site: &str,
+    ) -> Result<()> {
         if self
             .current()?
-            .is_some_and(|router| !router.is_local_passthrough(write, execution_site))
+            .is_some_and(|router| !router.is_local_passthrough(operation, execution_site))
         {
             return Err(Error::Denied(
-                "configured operation route cannot admit a reviewed local write",
+                "configured operation route cannot admit this reviewed local tool",
             ));
         }
         Ok(())
@@ -776,7 +779,12 @@ mod tests {
             seen: seen.clone(),
         });
         slot.replace(router.clone()).unwrap();
-        assert!(slot.require_reviewed_local_write("local").is_err());
+        assert!(slot
+            .require_reviewed_local(
+                OperationId::Fs(aw_tools::filesystem::schema::Tool::Write),
+                "local"
+            )
+            .is_err());
         let fixed = RoutedTool::fixed(
             Arc::new(Echo {
                 calls: original_calls.clone(),
@@ -802,7 +810,11 @@ mod tests {
         );
 
         slot.clear().unwrap();
-        slot.require_reviewed_local_write("local").unwrap();
+        slot.require_reviewed_local(
+            OperationId::Fs(aw_tools::filesystem::schema::Tool::Write),
+            "local",
+        )
+        .unwrap();
         routed.execute(context(), &args).await.unwrap();
         assert_eq!(router_calls.load(Ordering::SeqCst), 1);
         assert_eq!(original_calls.load(Ordering::SeqCst), 2);

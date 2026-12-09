@@ -147,7 +147,7 @@ aw web --web-allow-tools --tools-mode full --tools-allow bash \
   --tools-root "$PWD" --tools-bash-sandbox "$PROFILE"
 ```
 
-For a paired owner, use `aw agent --web-serve` with the same web and tool flags. The owner prepares the profile at startup and reuses it across Turns in that workspace. Private child Agents keep their other selected tools. A browser terminal requires its own grant and uses the host shell.
+For a paired owner, use `aw agent --web-serve` with the same web and tool flags. The owner prepares the profile at startup and reuses it across Turns in that workspace. Private child Agents keep their other selected tools. A browser terminal requires its own grant and uses the host shell. Add `--web-approve-bash` to review each direct command on a private SQLite-backed web Turn. [Command review](BROWSER-WORKSPACE.md#approve-a-bash-command)
 
 The JSON profile selects the native Bubblewrap launcher on the host, the Bash executable inside the sandbox, and the read-only runtime mounts. For example, the following layout assumes the operator has provided a runtime directory containing Bash and its dependencies. Add explicit mount entries for the loader and libraries at the paths the executable expects.
 

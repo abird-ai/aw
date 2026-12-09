@@ -35,6 +35,7 @@ fn read_fixture_with_storage(durable: bool) -> ReadFixture {
         mode: crate::ToolMode::Off,
         selected_tools: vec![],
         require_write_approval: false,
+        require_bash_approval: false,
         execution_site: "local".into(),
         bash: None,
         process_input: false,

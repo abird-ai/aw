@@ -162,9 +162,9 @@ impl Agent {
 }
 
 impl TurnAccess<'_> {
-    pub(super) async fn approve_native_write(
+    pub(super) async fn approve_native_call(
         &self,
-        approval: &dyn crate::tool::NativeWriteApproval,
+        approval: &dyn crate::tool::NativeToolApproval,
         reader: &mut SelectionReader,
         invocation: &crate::InvocationContext,
         call: &crate::ToolCall,
@@ -180,9 +180,7 @@ impl TurnAccess<'_> {
                     .as_ref()
                     .is_some_and(|scope| owner.matches_scope(scope))
             })
-            .ok_or(Error::Denied(
-                "native Write approval requires its original owner",
-            ))?;
+            .ok_or(Error::Denied("native approval requires its original owner"))?;
         let authority = &agent.binding_authority;
         let actor = &self.identity.actor;
         let grant = CapturedToolGrant::capture(authority, actor, &call.name)?;
@@ -193,18 +191,20 @@ impl TurnAccess<'_> {
                 .frozen_harness
                 .as_ref()
                 .is_some_and(|h| h.toolset.is_none())
-            || binding.effect != ToolEffect::Write
+            || !matches!(binding.effect, ToolEffect::Write | ToolEffect::Process)
             || !binding.source.is_trusted_host()
             || binding.claim_route.is_some()
         {
-            return Err(Error::Denied("approval requires a journaled native Write"));
+            return Err(Error::Denied(
+                "approval requires a journaled native Write or Process",
+            ));
         }
         self.check(reader).await?;
         self.check_tool(&call.name, revision)?;
         tokio::select! {
             biased;
             () = authority.wait_until_not_live(actor, binding) =>
-                return Err(Error::Denied("native Write grant revoked during approval")),
+                return Err(Error::Denied("native tool grant revoked during approval")),
             decision = approval.approve(invocation, owner, call, binding) => decision?,
         }
         self.check(reader).await?;
@@ -214,8 +214,8 @@ impl TurnAccess<'_> {
     }
 }
 
-/// Borrowed from one original Write after its Tool intent is acknowledged.
-/// Not clonable; submitting a replacement consumes the callback's write port.
+/// Borrowed from one original native dispatch after the Tool intent is acknowledged.
+/// Publishing State requires a separate enrolled Write grant.
 pub struct NativeToolWrite<'a> {
     pub(super) context: ToolContext,
     pub(super) access: &'a TurnAccess<'a>,
@@ -240,7 +240,7 @@ impl NativeToolWrite<'_> {
         if !self.approved.is_some_and(|(registered, approved)| {
             std::ptr::addr_eq(registered, tool) && std::ptr::eq(approved, arguments)
         }) {
-            return Err(Error::Denied("original approved native Write required"));
+            return Err(Error::Denied("original approved native call required"));
         }
         Ok(self.context)
     }

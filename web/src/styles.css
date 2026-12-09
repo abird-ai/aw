@@ -1029,13 +1029,13 @@ body.resizing-sidebar {
 .review-composer:has(.side-toggle) textarea { flex-basis: 16ch; }
 .side-question { overflow-wrap: anywhere; }
 .side-question .message-body { margin-block: 6px; }
-.write-approval dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; }
-.write-approval dd { margin: 0; overflow-wrap: anywhere; }
+.tool-approval dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; }
+.tool-approval dd { margin: 0; overflow-wrap: anywhere; }
 .approval-content-label { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
 .approval-content-label label { display: inline-flex; align-items: center; gap: 4px; }
 .approval-diff { margin-block: 6px; }
 .approval-diff > .code-document { height: clamp(9rem, 22vh, 17rem); margin-top: 4px; border: 1px solid var(--border); }
-.write-approval pre { max-height: 12em; overflow: auto; padding: 6px; background: var(--page); white-space: pre; tab-size: 4; }
+.tool-approval pre { max-height: 12em; overflow: auto; padding: 6px; background: var(--page); white-space: pre; tab-size: 4; }
 .review-agent-pane > .turn-questions { padding: 0 8px; flex-shrink: 0; }
 .collab-panel {
   pointer-events: auto;

@@ -56,6 +56,8 @@ pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOpt
 pub use agent::{
     NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolWrite,
 };
+/// Borrowed original dispatch for a journaled native call requiring approval.
+pub type NativeToolCall<'a> = NativeToolWrite<'a>;
 pub use auxiliary::{
     AuxiliaryExecutor, AuxiliaryHookStages, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind,
     AuxiliaryPrompt, AuxiliaryResult, LiveAuxiliaryContext, MAX_AUXILIARY_OUTPUT,
@@ -64,8 +66,6 @@ pub use aw_agent_kernel::capability::{Effect as CapabilityEffect, SourceKind};
 pub use aw_agent_kernel::hook_contract::{HookFlow, Stage as HookStage};
 #[cfg(feature = "prompt-image")]
 pub use aw_tools::media::{PromptImage, PromptMedia};
-#[cfg(feature = "prompt-image")]
-pub use provider::PromptPart;
 pub use cancellation::CancellationToken;
 pub use compaction::{
     CompactionPlan, CompactionPolicy, Decision as CompactionDecision, Mode as CompactionMode,
@@ -104,6 +104,8 @@ pub use loop_strategy_registry::{
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
     LoopStrategyRegistryReader,
 };
+#[cfg(feature = "prompt-image")]
+pub use provider::PromptPart;
 pub use provider::{CompletionFuture, DeltaSink, Provider, TurnOptions};
 pub use provider::{
     DelegatedBinding, InvocationContext, InvocationScope, InvocationScopeLifecycle, ModelFuture,
