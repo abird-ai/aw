@@ -832,7 +832,8 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] Attach or paste media on the private browser Actor, recover its original Turn after a lost response, and download the same bytes after owner restart. [Stock check](../../../examples/sdk-client/test_web_attachments.py)
 - [x] Pin a caller-selected final schema to the private Actor Input. Recover the original validated value or validation failure and all reported usage after owner restart through the browser and the attached Rust client. [Executed workflow](../../../examples/sdk-client/test_web_structured.py)
 - [ ] Qualify image-only understanding on a live vision model.
-- [ ] Qualify an isolated Linux repository command, version-checked IDE edit and isolated hosted task with recoverable draft PR publication.
+- [x] Qualify the stock Linux CLI’s isolated repository command, cancellation of its observed descendant and inspection after loss of the running owner. [Executed workflows and recovery limits](CODEX_PARITY.md#isolated-bash-cancellation-and-owner-loss-9-december-2026)
+- [ ] Qualify the version-checked IDE edit and isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.
