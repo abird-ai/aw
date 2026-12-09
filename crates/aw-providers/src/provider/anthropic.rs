@@ -124,11 +124,17 @@ fn private_blocks(message: &Message, model: &str, profile: &Profile) -> Result<V
     Ok(parts.clone())
 }
 
-pub(super) fn body(
+#[cfg(test)]
+fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]) -> Result<Value> {
+    body_with_parts(profile, messages, model, tools, None)
+}
+
+pub(super) fn body_with_parts(
     profile: &Profile,
     messages: &[Message],
     model: &str,
     tools: &[ToolSpec],
+    mut input: Option<super::UserParts>,
 ) -> Result<Value> {
     let mut system = Vec::new();
     let mut requests = Vec::new();
@@ -140,10 +146,10 @@ pub(super) fn body(
                 }
             }
             Role::User => {
-                requests.push(json!({
-                    "role": "user",
-                    "content": [{"type":"text", "text":message.content}]
-                }));
+                let mut user = json!({"role":"user"});
+                user["content"] = super::take_user_parts(&mut input, message)
+                    .unwrap_or_else(|| json!([{"type":"text", "text":message.content}]));
+                requests.push(user);
             }
             Role::Tool => {
                 let id = message
@@ -196,9 +202,9 @@ pub(super) fn body(
     let mut body = json!({
         "model": model,
         "max_tokens": profile.max_tokens.unwrap_or(4096),
-        "stream": true,
-        "messages": requests
+        "stream": true
     });
+    body["messages"] = Value::Array(requests);
     if !system.is_empty() {
         body["system"] = json!(system.join("\n\n"));
     }

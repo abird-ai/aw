@@ -1,0 +1,268 @@
+"""Verify native ordered media delivery and strict answers through the stock CLI."""
+import argparse
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import struct
+import subprocess
+import tempfile
+import threading
+import wave
+import zlib
+
+from test_owner_copy import owner_env
+
+
+SCHEMA = {"type": "object", "properties": {"marker": {"type": "string"}},
+          "required": ["marker"], "additionalProperties": False}
+PROMPT = "Inspect the attached image and read the marker file."
+
+
+def png():
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload)))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(b"\0" + secrets.token_bytes(3))) + chunk(b"IEND", b""))
+
+
+# One lossless red WebP pixel. PNG and WAV samples vary on each run.
+WEBP = base64.b64decode("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")
+
+
+def wav(size=320):
+    data = io.BytesIO()
+    with wave.open(data, "wb") as output:
+        output.setparams((1, 2, 16000, 0, "NONE", ""))
+        output.writeframes(secrets.token_bytes(size))
+    return data.getvalue()
+
+
+class Responses(BaseHTTPRequestHandler):
+    def events(self, request):
+        server = self.server
+        if server.mode == "audio":
+            assert self.path == "/v1/chat/completions", self.path
+            (user,) = [m for m in request["messages"] if m["role"] == "user"]
+            (audio,) = user["content"]
+            assert audio["type"] == "input_audio" and audio["input_audio"]["format"] == "wav", audio
+            assert base64.b64decode(audio["input_audio"]["data"], validate=True) == server.wav
+            yield {"choices": [{"delta": {"content": "Received."}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 7, "completion_tokens": 2}}
+            yield "[DONE]"
+            return
+        if server.mode == "video":
+            assert self.path == "/v1beta/models/fixture:streamGenerateContent?alt=sse", self.path
+            (user,) = [m for m in request["contents"] if m["role"] == "user"]
+            video, text = user["parts"]
+            assert text == {"text": "What changed?"}
+            assert video["inlineData"]["mimeType"] == "video/webm"
+            assert base64.b64decode(video["inlineData"]["data"], validate=True) == server.video
+            yield {"candidates": [{"content": {"role": "model", "parts": [{"text": "Received."}]},
+                                   "finishReason": "STOP"}],
+                   "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2}}
+            return
+        assert self.path == "/v1/responses", self.path
+        assert request["model"] == "fixture" and request["store"] is False
+        if server.mode == "image_only":
+            assert "format" not in request.get("text", {})
+        else:
+            fmt = request["text"]["format"]
+            assert fmt["type"] == "json_schema" and fmt["strict"] is True and fmt["schema"] == SCHEMA
+        users = [item for item in request["input"] if item.get("role") == "user"]
+        assert len(users) == 1
+        if server.mode == "schema_only":
+            assert users[0]["content"] == "Return a marker."
+        else:
+            text, image, *tail = users[0]["content"]
+            assert text == {"type": "input_text", "text": PROMPT}, text
+
+            def check_image(part, mime, expected):
+                prefix, encoded = part["image_url"].split(",", 1)
+                assert part["type"] == "input_image" and prefix == f"data:{mime};base64"
+                assert base64.b64decode(encoded, validate=True) == expected
+
+            check_image(image, "image/png", server.png)
+            if server.mode == "read":
+                between, second, end = tail
+                assert between == {"type": "input_text", "text": "Compare it with this image."}
+                check_image(second, "image/webp", WEBP)
+                assert end == {"type": "input_text", "text": "Then read the marker."}
+            else:
+                assert not tail
+            assert sum(isinstance(i.get("content"), list) for i in request["input"]) == 1
+        assert [tool["name"] for tool in request["tools"]] == ["read"]
+        results = [i for i in request["input"] if i.get("type") == "function_call_output"]
+        if server.mode == "image_only":
+            assert not results
+            yield {"type": "response.output_text.delta", "delta": "Image received."}
+        elif server.mode == "large":
+            answer = json.dumps({"marker": "x" * (360 * 1024)})
+            for start in range(0, len(answer), 8192):
+                yield {"type": "response.output_text.delta", "delta": answer[start:start + 8192]}
+        elif server.mode in ("read", "web_read") and not results:
+            assert server.calls == 1
+            yield {"type": "response.output_text.delta", "delta": "Reading the file."}
+            yield {"type": "response.output_item.added", "output_index": 0,
+                   "item": {"type": "function_call", "call_id": "read-marker", "name": "read",
+                            "arguments": json.dumps({"path": "marker.txt"})}}
+        else:
+            if server.mode in ("read", "web_read"):
+                assert len(results) == 1 and results[0]["call_id"] == "read-marker"
+                assert server.marker in results[0]["output"]
+                answer = {"marker": server.marker}
+            else:
+                assert server.mode in ("invalid", "schema_only") and not results
+                answer = {"marker": 14}
+            yield {"type": "response.output_text.delta", "delta": json.dumps(answer)}
+        yield {"type": "response.completed",
+               "response": {"status": "completed", "usage": {"input_tokens": 7, "output_tokens": 2}}}
+
+    def do_POST(self):
+        self.server.calls += 1
+        try:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            lines = (event if isinstance(event, str) else json.dumps(event) for event in self.events(request))
+            body = "".join(f"data: {line}\n\n" for line in lines).encode()
+        except Exception as error:
+            self.server.failure = error
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def exercise(aw, root, server):
+    env = owner_env(root)
+    server.calls, server.mode, server.failure = 0, "read", None
+    server.marker, server.png = secrets.token_hex(12), png()
+    (root / "marker.txt").write_text(server.marker)
+    schema = root / "schema.json"
+    schema.write_text(json.dumps(SCHEMA))
+    image = root / "pixel.png"
+    image.write_bytes(server.png)
+
+    second_image = root / "pixel.webp"
+    second_image.write_bytes(WEBP)
+
+    def run(image_path=None, profile="openai-responses", with_schema=True, parts=(), prompt=PROMPT,
+            stdin=subprocess.DEVNULL):
+        base = f"http://127.0.0.1:{server.server_port}/" + ("v1beta" if profile == "gemini" else "v1")
+        args = [aw, "--state-memory-only", "--output-print", "--output-format", "jsonl",
+                "--provider-profile", profile, "--provider-base-url", base,
+                "--model-id", "fixture", "--tools-mode", "read-only", "--tools-allow", "read",
+                "--tools-root", root, *parts]
+        if image_path is not None:
+            args.extend(["--agent-input-image", image_path])
+        if profile == "gemini":
+            args.extend(["--auth-api-key-env", "AW_FIXTURE_KEY"])
+        if with_schema:
+            args.extend(["--output-schema", schema])
+        if prompt is not None:
+            args.append(prompt)
+        proc = subprocess.run(args, cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"}, stdin=stdin,
+                              capture_output=True, timeout=20)
+        if server.failure is not None:
+            raise server.failure
+        return proc
+
+    def settled(proc, expected_code):
+        assert proc.returncode == expected_code, (proc.returncode, proc.stderr.decode(), proc.stdout.decode())
+        frames = [json.loads(line) for line in proc.stdout.splitlines()]
+        frame = frames[-1]
+        assert frame["type"] == "settled", frame
+        result = frame["data"]["result"]
+        attempts = [event["data"] for event in frames if event["type"] == "attempt_finished"]
+        assert len(attempts) == len(result["attempts"])
+        for attempt in attempts:
+            assert attempt["usage"] == {"input_tokens": 7, "output_tokens": 2}, attempt
+            assert attempt["outcome"] == "response_received" and attempt["usage_verified"] is False
+        return result
+
+    ordered = ["--agent-input-media", image, "--agent-input-text", "Compare it with this image.",
+               "--agent-input-media", second_image, "--agent-input-text=Then read the marker."]
+    result = settled(run(parts=ordered), 0)
+    assert server.calls == 2 and result["outcome"] == "completed", result
+    assert "answer" not in result
+    assert result["structured_answer"] == {"status": "validated", "value": {"marker": server.marker}}
+    assert len(result["attempts"]) == 2
+
+    server.mode = "invalid"
+    result = settled(run(image), 1)
+    assert server.calls == 3 and result["outcome"] == "failed", result
+    assert result["structured_answer"] == {"status": "invalid"}, result
+    assert len(result["attempts"]) == 1, result
+
+    # These inputs must not reach a provider, even when a valid PNG signature is present.
+    for damaged in (server.png[:24], server.png + b"extra"):
+        image.write_bytes(damaged)
+        proc = run(image)
+        assert proc.returncode == 2 and server.calls == 3
+        error = json.loads(proc.stdout)
+        assert error["v"] == 1 and error["type"] == "error"
+        assert error["data"] == {"code": "invalid_configuration", "needs_inspection": False}
+    image.write_bytes(server.png)
+    proc = run(image, profile="llama")
+    assert proc.returncode == 2 and server.calls == 3
+    frame = json.loads(proc.stdout.splitlines()[-1])
+    assert frame["type"] == "error" and frame["data"]["code"] == "unavailable", frame
+
+    server.mode = "image_only"
+    result = settled(run(image, with_schema=False), 0)
+    assert server.calls == 4 and result["answer"] == "Image received."
+    assert "structured_answer" not in result
+
+    server.mode = "large"
+    result = settled(run(image), 0)
+    assert server.calls == 5 and "answer" not in result
+    assert result["structured_answer"] == {"status": "validated", "value": {"marker": "x" * (360 * 1024)}}
+
+    recording = root / "sample.wav"
+    server.wav = wav()
+    recording.write_bytes(server.wav)
+    audio = ["--agent-input-media", recording]
+    proc = run(with_schema=False, parts=audio, prompt=None)
+    assert proc.returncode == 2 and server.calls == 5
+    assert json.loads(proc.stdout.splitlines()[-1])["data"]["code"] == "unavailable"
+    server.mode = "audio"
+    # An inherited but open stdin must not hold up a complete, media-only prompt.
+    reader, writer = os.pipe()
+    try:
+        result = settled(run(profile="llama", with_schema=False, parts=audio, prompt=None, stdin=reader), 0)
+    finally:
+        os.close(reader)
+        os.close(writer)
+    assert server.calls == 6 and result["answer"] == "Received."
+
+    server.mode = "video"
+    clip = Path(__file__).resolve().parent / "fixtures" / "pixel.webm"
+    server.video = clip.read_bytes()
+    video = ["--agent-input-media", clip, "--agent-input-text", "What changed?"]
+    result = settled(run(profile="gemini", with_schema=False, parts=video, prompt=None), 0)
+    assert server.calls == 7 and result["answer"] == "Received."
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aw", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="aw-responses-") as directory, HTTPServer(("127.0.0.1", 0), Responses) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            exercise(args.aw.resolve(), Path(directory), server)
+        finally:
+            server.shutdown()
+    print("Verified ordered PNG, text and WebP across a workspace read, Chat WAV and Gemini WebM delivery, "
+          "legacy PNG input, strict answers and pre-dispatch refusals.")

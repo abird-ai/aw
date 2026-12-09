@@ -156,11 +156,17 @@ fn validate_part(part: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn body(
+#[cfg(test)]
+fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]) -> Result<Value> {
+    body_with_parts(profile, messages, model, tools, None)
+}
+
+pub(super) fn body_with_parts(
     profile: &Profile,
     messages: &[Message],
     model: &str,
     tools: &[ToolSpec],
+    mut input: Option<super::UserParts>,
 ) -> Result<Value> {
     let mut instructions = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
@@ -178,7 +184,10 @@ pub(super) fn body(
                         "Gemini tool results missing before user turn",
                     ));
                 }
-                contents.push(json!({"role":"user","parts":[{"text":message.content}]}));
+                let mut user = json!({"role":"user"});
+                user["parts"] = super::take_user_parts(&mut input, message)
+                    .unwrap_or_else(|| json!([{"text":message.content}]));
+                contents.push(user);
             }
             Role::Assistant => {
                 if !pending.is_empty() {
@@ -260,7 +269,8 @@ pub(super) fn body(
             "Gemini cannot request next model step with pending tool results",
         ));
     }
-    let mut body = json!({"contents":contents});
+    let mut body = json!({});
+    body["contents"] = Value::Array(contents);
     if !instructions.is_empty() {
         body["systemInstruction"] = json!({"parts":[{"text":instructions.join("\n\n")}]});
     }

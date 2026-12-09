@@ -47,6 +47,8 @@ default = ["full"]
 # remain excluded. The JSONL journal is the durable effect boundary.
 minimal = ["jsonl"]
 
+structured-output = ["aw-agent-core/structured-output"]
+
 # Full durable control-plane backend. Today this selects SQLite because Domain,
 # coordination, multi-user and distributed-resource commands require its full
 # capability set. Session-only JSONL is a separate lightweight backend.
@@ -56,6 +58,8 @@ jsonl = ["dep:aw-store-jsonl", "dep:aw-store-api", "session-interop"]
 session-interop = ["dep:aw-session-format"]
 
 # Product surfaces.
+prompt-media = ["prompt-image", "aw-agent-core/prompt-media", "aw-providers/prompt-media"]
+prompt-image = ["aw-agent-core/prompt-image", "aw-providers/prompt-image"]
 mcp-server = ["durable", "aw-mcp/server"]
 web = ["durable", "dep:aw-client", "dep:axum", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
 surfaces = ["dep:aw-surfaces"]
@@ -77,8 +81,9 @@ oidc = ["durable", "dep:reqwest", "dep:ring", "dep:url", "dep:base64", "dep:getr
 # Compatibility/release aggregate. Normal/default builds use the complete product;
 # --no-default-features remains the intentionally tiny stateless agent.
 full = [
+  "prompt-media",
   "web-workspace", "workspace", "client", "device", "team", "net", "oidc", "mcp-server",
-  "jsonl", "session-interop", "coordination", "multiuser", "multiplayer", "pipelines", "routing"
+  "structured-output", "jsonl", "session-interop", "coordination", "multiuser", "multiplayer", "pipelines", "routing"
 ]
 
 [dependencies]

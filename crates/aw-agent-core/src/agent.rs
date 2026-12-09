@@ -1801,7 +1801,46 @@ impl Agent {
     {
         // One pinned Turn state; avoid moving the large loop future through
         // each embedded/hosted async caller's stack.
-        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, None)).await
+        self.prompt_as_with_options(
+            selected,
+            prompt,
+            &crate::TurnOptions::default(),
+            cancel,
+            on_event,
+        )
+        .await
+    }
+
+    /// Supply options for this invocation of the ordinary Agent loop.
+    pub async fn prompt_with_options<C, F>(
+        &mut self,
+        prompt: impl Into<String>,
+        options: &crate::TurnOptions,
+        cancel: C,
+        on_event: F,
+    ) -> Result<Turn>
+    where
+        C: Future<Output = ()> + Send,
+        F: FnMut(&AgentEvent) -> Result<()> + Send,
+    {
+        let selected = self.default_selection()?;
+        self.prompt_as_with_options(&selected, prompt, options, cancel, on_event)
+            .await
+    }
+
+    pub async fn prompt_as_with_options<C, F>(
+        &mut self,
+        selected: &ProviderSelection,
+        prompt: impl Into<String>,
+        options: &crate::TurnOptions,
+        cancel: C,
+        on_event: F,
+    ) -> Result<Turn>
+    where
+        C: Future<Output = ()> + Send,
+        F: FnMut(&AgentEvent) -> Result<()> + Send,
+    {
+        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, None, options)).await
     }
     /// One Actor admission adapter over the SAME Agent turn loop. The optional
     /// trusted host step gate only interrupts or parks at existing safe phases;
@@ -1818,7 +1857,15 @@ impl Agent {
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         let selection = self.default_selection()?;
-        Box::pin(self.prompt_as_inner(&selection, prompt, cancel, on_event, Some(gate))).await
+        Box::pin(self.prompt_as_inner(
+            &selection,
+            prompt,
+            cancel,
+            on_event,
+            Some(gate),
+            &crate::TurnOptions::default(),
+        ))
+        .await
     }
     /// Hosted Actor controller over the existing explicitly selected model
     /// lease. This never clones the Agent loop or relaxes owner/account/route.
@@ -1835,7 +1882,15 @@ impl Agent {
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         selected.revalidate()?;
-        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, Some(gate))).await
+        Box::pin(self.prompt_as_inner(
+            selected,
+            prompt,
+            cancel,
+            on_event,
+            Some(gate),
+            &crate::TurnOptions::default(),
+        ))
+        .await
     }
     async fn prepare_provider_projection(
         &self,
@@ -2026,6 +2081,7 @@ impl Agent {
         cancel: C,
         mut on_event: F,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
+        options: &crate::TurnOptions,
     ) -> Result<Turn>
     where
         C: Future<Output = ()> + Send,
@@ -2038,10 +2094,23 @@ impl Agent {
             .frozen_harness
             .as_ref()
             .map_or_else(|| selected.clone(), |harness| harness.selection.clone());
+        if self.journal.is_some() && !options.is_empty() {
+            return Err(Error::Unavailable(
+                "journaled Turns require original durable input and schema evidence",
+            ));
+        }
+        let id = self.conversation.next_turn_id();
+        let prompt = prompt.into();
+        #[cfg(feature = "prompt-image")]
+        let (prompt, normalized) = options.prepare_input(prompt)?;
+        #[cfg(feature = "prompt-image")]
+        let options = normalized.as_ref();
+        if !options.is_empty() {
+            active_selection.validate_turn_options(options)?;
+        }
         let mut identity = active_selection.identity().clone();
         let mut selection_reader = active_selection.reader()?;
         let mut sink_reader = active_selection.reader()?;
-        let prompt = prompt.into();
         let deadline = Instant::now() + self.options.request_timeout;
         // The original causal owner also controls native/embedded execution.
         // Keep the caller's cancellation and the bound owner independent.
@@ -2056,7 +2125,6 @@ impl Agent {
             owner_cancel.as_mut().as_pin_mut(),
         );
         tokio::pin!(cancel);
-        let id = self.conversation.next_turn_id();
         macro_rules! hook_context {
             () => {
                 HookContext::new(id, &identity)
@@ -2227,6 +2295,11 @@ impl Agent {
                             evidence.validate()?;
                             match evidence.identity.as_ref() {
                                 Some(expected) if expected != &identity => {
+                                    if !options.is_empty() {
+                                        return Err(Error::Denied(
+                                            "Turn options require the admitted provider identity",
+                                        ));
+                                    }
                                     self.require_unfrozen_harness()?;
                                     let next = self.default_pool.select(
                                         &expected.actor,
@@ -2293,6 +2366,10 @@ impl Agent {
                 debug_assert_eq!(machine.rounds(), round + 1);
                 selection_reader.revalidate()?;
                 validate_messages(&messages)?;
+                #[cfg(feature = "prompt-image")]
+                if options.has_input_parts() {
+                    options.projected_user_message(id, &messages)?;
+                }
                 // A model ROUND has one context, but can have more than one
                 // distinct journaled PROVIDER attempt only when an adapter
                 // positively attests no request was ever dispatched. Generic
@@ -2405,12 +2482,13 @@ impl Agent {
                                 access.check(&mut selection_reader).await?;
                                 active_selection
                                     .provider()
-                                    .invoke(
+                                    .invoke_with_options(
                                         &invocation_context,
                                         &messages,
                                         &identity.model,
                                         &specs,
                                         &mut sink,
+                                        options,
                                     )
                                     .await
                             },
@@ -2515,13 +2593,28 @@ impl Agent {
                     Ordering::Relaxed,
                 );
                 if reply.tool_calls.is_empty() {
+                    #[cfg(feature = "structured-output")]
+                    if let Some(schema) = &options.output_schema {
+                        // Text emitted during tool rounds is progress, outside the final JSON value.
+                        turn.answer.clone_from(&assistant.content);
+                        if reply.meta.complete() {
+                            if let Err(error) = schema.parse_answer(&turn.answer) {
+                                turn.context_messages.push(assistant);
+                                return Err(error);
+                            }
+                        }
+                    }
                     portable_trace.push(portable_step(
                         machine.complete_text(reply.meta.complete(), !turn.answer.is_empty()),
                     )?);
                     turn.context_messages.push(assistant);
                     if !reply.meta.complete() || turn.answer.is_empty() {
                         turn.outcome = Outcome::Incomplete;
-                        turn.error = Some("provider did not complete a text answer".into());
+                        turn.error = Some(match reply.meta.finish_reason.as_str() {
+                            "refusal" => "provider refused the requested structured answer",
+                            "incomplete" => "provider returned an incomplete response",
+                            _ => "provider did not complete a text answer",
+                        }.into());
                     } else {
                         turn.outcome = Outcome::Completed;
                     }

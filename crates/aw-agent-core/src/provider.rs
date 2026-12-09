@@ -1,5 +1,9 @@
 //! Object-safe, transport-independent generation boundary.
+#[cfg(feature = "prompt-image")]
+mod input;
 pub mod target;
+#[cfg(feature = "prompt-image")]
+pub use input::PromptPart;
 
 use crate::{
     tool::{ToolCall, ToolSpec},
@@ -15,6 +19,61 @@ pub struct ModelReply {
     #[serde(skip)]
     pub provider_context: Option<String>,
 }
+/// Caller-owned options for a single admitted Turn. Auxiliary calls and later Turns
+/// keep their own independent input and output contracts.
+#[derive(Debug, Default, Clone)]
+pub struct TurnOptions {
+    #[cfg(feature = "structured-output")]
+    pub output_schema: Option<crate::OutputSchema>,
+    #[cfg(feature = "prompt-image")]
+    pub image: Option<aw_tools::media::PromptImage>,
+    /// Explicit parts in caller order. A nonempty ordinary prompt precedes them.
+    /// Use either these parts or the legacy single PNG field.
+    #[cfg(feature = "prompt-image")]
+    pub parts: Vec<PromptPart>,
+}
+
+impl TurnOptions {
+    pub fn output_schema(&self) -> Option<&serde_json::Value> {
+        #[cfg(feature = "structured-output")]
+        return self.output_schema.as_ref().map(crate::OutputSchema::schema);
+        #[cfg(not(feature = "structured-output"))]
+        None
+    }
+
+    pub fn has_image(&self) -> bool {
+        #[cfg(feature = "prompt-image")]
+        {
+            self.image.is_some()
+                || self
+                    .media()
+                    .any(|media| media.mime_type().starts_with("image/"))
+        }
+        #[cfg(not(feature = "prompt-image"))]
+        {
+            false
+        }
+    }
+
+    pub fn has_input_parts(&self) -> bool {
+        #[cfg(feature = "prompt-image")]
+        return self.image.is_some() || !self.parts.is_empty();
+        #[cfg(not(feature = "prompt-image"))]
+        false
+    }
+
+    /// Check local input budgets before admitting or encoding a caller's parts.
+    pub fn validate_input_parts(&self) -> Result<()> {
+        #[cfg(feature = "prompt-image")]
+        self.check_parts("")?;
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_input_parts() && self.output_schema().is_none()
+    }
+}
+
 /// Secret-free, per-model-round identity supplied by the actual journaled loop.
 /// Session-scoped delegation refuses calls made through unscoped legacy helpers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +142,36 @@ pub trait Provider: Send + Sync {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         self.stream_tools(messages, model, tools, sink)
+    }
+
+    /// Preflight without credentials, network or inference.
+    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        if options.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Unavailable(
+                "selected provider does not support the requested Turn options",
+            ))
+        }
+    }
+
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        if !options.is_empty() {
+            return Box::pin(async {
+                Err(Error::Unavailable(
+                    "provider cannot dispatch these Turn options",
+                ))
+            });
+        }
+        self.invoke(context, messages, model, tools, sink)
     }
 
     /// Opt-in protocol capability, not a claim that every configured model supports tools.

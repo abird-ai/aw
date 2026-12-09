@@ -171,9 +171,17 @@ impl OpenAiDecoder {
 #[derive(Default)]
 pub struct ResponsesDecoder {
     pub meta: CompletionMeta,
+    pub(super) structured_answer: bool,
+    refused: bool,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
     reasoning: Vec<Value>,
+}
+
+fn message_refuses(item: &Value) -> bool {
+    item["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
 }
 
 impl ResponsesDecoder {
@@ -200,14 +208,28 @@ impl ResponsesDecoder {
             .and_then(Value::as_str)
             .ok_or(Error::Protocol("Responses API event has no type"))?;
         match kind {
-            "response.output_text.delta" | "response.refusal.delta" => Ok(Decoded {
-                text: text(event.get("delta"))?,
-                done: false,
-            }),
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.refused |= kind == "response.refusal.delta";
+                Ok(Decoded {
+                    text: text(event.get("delta"))?,
+                    done: false,
+                })
+            }
+            "response.content_part.added" | "response.content_part.done"
+                if self.structured_answer =>
+            {
+                self.refused |= event["part"]["type"] == "refusal";
+                Ok(Decoded::default())
+            }
+            "response.refusal.done" => {
+                self.refused = true;
+                Ok(Decoded::default())
+            }
             "response.output_item.added" => {
                 let Some(item) = event.get("item") else {
                     return Err(Error::Protocol("Responses output item missing"));
                 };
+                self.refused |= self.structured_answer && message_refuses(item);
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     if !self.allow_tools {
                         return Err(Error::Protocol("tools not enabled"));
@@ -249,6 +271,7 @@ impl ResponsesDecoder {
             }
             "response.output_item.done" => {
                 if let Some(item) = event.get("item") {
+                    self.refused |= self.structured_answer && message_refuses(item);
                     if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                         let encoded = serde_json::to_vec(item)
                             .map_err(|_| Error::Protocol("invalid Responses reasoning item"))?;
@@ -290,7 +313,9 @@ impl ResponsesDecoder {
                 }
                 Ok(Decoded::default())
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete"
+                if kind == "response.completed" || self.structured_answer =>
+            {
                 let response = event
                     .get("response")
                     .ok_or(Error::Protocol("Responses completion missing response"))?;
@@ -300,7 +325,30 @@ impl ResponsesDecoder {
                     self.meta.usage.output_tokens =
                         usage.get("output_tokens").and_then(Value::as_u64);
                 }
-                self.meta.finish_reason = if self.calls.is_empty() {
+                if self.structured_answer
+                    && (!response.is_object()
+                        || response
+                            .get("status")
+                            .is_some_and(|status| status != "completed" && status != "incomplete"))
+                {
+                    return Err(Error::Protocol(
+                        "Responses terminal status is inconsistent with completion",
+                    ));
+                }
+                let refused = self.structured_answer
+                    && (self.refused
+                        || response["output"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(message_refuses)));
+                self.meta.finish_reason = if self.structured_answer
+                    && (kind == "response.incomplete" || response["status"] == "incomplete")
+                {
+                    self.calls.clear();
+                    "incomplete".into()
+                } else if refused {
+                    self.calls.clear();
+                    "refusal".into()
+                } else if self.calls.is_empty() {
                     "stop".into()
                 } else {
                     "tool_calls".into()
@@ -532,6 +580,46 @@ mod tests {
         assert_eq!(reply.meta.usage.input_tokens, Some(7));
         assert_eq!(reply.meta.usage.output_tokens, Some(2));
         assert_eq!(reply.meta.finish_reason, "stop");
+    }
+
+    #[test]
+    fn responses_structured_refusal_and_incomplete_preserve_usage_without_tool_execution() {
+        for (terminal, reason) in [
+            (
+                r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}],"usage":{"input_tokens":13,"output_tokens":2}}}"#,
+                "refusal",
+            ),
+            (
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":13,"output_tokens":2}}}"#,
+                "incomplete",
+            ),
+        ] {
+            let mut decoder = ResponsesDecoder::with_tools(true);
+            decoder.structured_answer = true;
+            decoder.event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c0","name":"read","arguments":""}}"#).unwrap();
+            assert!(decoder.event(terminal).unwrap().done);
+            let reply = decoder.finish().unwrap();
+            assert!(reply.tool_calls.is_empty());
+            assert_eq!(reply.meta.finish_reason, reason);
+            assert_eq!(reply.meta.usage.input_tokens, Some(13));
+            assert_eq!(reply.meta.usage.output_tokens, Some(2));
+        }
+    }
+
+    #[test]
+    fn responses_structured_terminal_requires_a_consistent_status() {
+        let mut decoder = ResponsesDecoder::with_tools(false);
+        decoder.structured_answer = true;
+        assert!(decoder
+            .event(r#"{"type":"response.completed","response":{"status":"failed"}}"#)
+            .is_err());
+        decoder
+            .event(r#"{"type":"response.content_part.done","part":{"type":"refusal"}}"#)
+            .unwrap();
+        decoder
+            .event(r#"{"type":"response.completed","response":{"status":"completed"}}"#)
+            .unwrap();
+        assert_eq!(decoder.finish().unwrap().meta.finish_reason, "refusal");
     }
 
     #[test]

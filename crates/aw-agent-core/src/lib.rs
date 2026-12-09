@@ -28,6 +28,10 @@ pub mod instructions;
 pub mod journal;
 pub mod limits;
 pub mod loop_strategy_registry;
+#[cfg(feature = "structured-output")]
+mod output_schema;
+#[cfg(feature = "structured-output")]
+pub use output_schema::{OutputSchema, StructuredAnswer};
 pub mod provider;
 /// Hosted immutable publication with explicitly owned concurrent readers.
 pub mod publication;
@@ -58,6 +62,10 @@ pub use auxiliary::{
 };
 pub use aw_agent_kernel::capability::{Effect as CapabilityEffect, SourceKind};
 pub use aw_agent_kernel::hook_contract::{HookFlow, Stage as HookStage};
+#[cfg(feature = "prompt-image")]
+pub use aw_tools::media::{PromptImage, PromptMedia};
+#[cfg(feature = "prompt-image")]
+pub use provider::PromptPart;
 pub use cancellation::CancellationToken;
 pub use compaction::{
     CompactionPlan, CompactionPolicy, Decision as CompactionDecision, Mode as CompactionMode,
@@ -96,7 +104,7 @@ pub use loop_strategy_registry::{
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
     LoopStrategyRegistryReader,
 };
-pub use provider::{CompletionFuture, DeltaSink, Provider};
+pub use provider::{CompletionFuture, DeltaSink, Provider, TurnOptions};
 pub use provider::{
     DelegatedBinding, InvocationContext, InvocationScope, InvocationScopeLifecycle, ModelFuture,
     ModelReply,

@@ -3,6 +3,8 @@ mod anthropic;
 pub mod decode;
 pub mod framing;
 mod gemini;
+#[cfg(feature = "prompt-image")]
+mod media;
 
 use crate::{
     config::{Profile, ProviderKind, TokenField},
@@ -17,7 +19,7 @@ use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
-use aw_agent_core::{Role, ToolSpec};
+use aw_agent_core::{InvocationContext, Role, ToolSpec, TurnOptions};
 
 pub struct HttpProvider {
     client: reqwest::Client,
@@ -30,6 +32,18 @@ pub struct HttpProvider {
     idle_timeout: Duration,
 }
 const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Encoded content belongs to exactly one original user message across tool rounds.
+struct UserParts {
+    message_id: u64,
+    content: Vec<Value>,
+}
+
+fn take_user_parts(parts: &mut Option<UserParts>, message: &Message) -> Option<Value> {
+    parts
+        .take_if(|input| input.message_id == message.id)
+        .map(|input| Value::Array(input.content))
+}
 
 impl HttpProvider {
     /// Construct at first admitted request, not while displaying --help/profiles.
@@ -111,7 +125,12 @@ impl HttpProvider {
         Ok(key)
     }
 
-    fn responses_body(&self, messages: &[Message], model: &str) -> Value {
+    fn responses_body(
+        &self,
+        messages: &[Message],
+        model: &str,
+        mut parts: Option<UserParts>,
+    ) -> Value {
         let mut input = Vec::new();
         let mut instructions = Vec::new();
         for message in messages {
@@ -136,10 +155,10 @@ impl HttpProvider {
                 }
             }
             if !message.content.is_empty() || message.tool_calls.is_empty() {
-                input.push(json!({
-                    "role": message.role,
-                    "content": message.content,
-                }));
+                let mut entry = json!({"role": message.role});
+                entry["content"] =
+                    take_user_parts(&mut parts, message).unwrap_or_else(|| json!(message.content));
+                input.push(entry);
             }
             for call in &message.tool_calls {
                 input.push(json!({
@@ -152,10 +171,10 @@ impl HttpProvider {
         }
         let mut body = json!({
             "model": model,
-            "input": input,
             "stream": true,
             "store": false,
         });
+        body["input"] = Value::Array(input);
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions.join("\n\n"));
         }
@@ -176,19 +195,31 @@ impl HttpProvider {
     }
 
     pub fn body(&self, messages: &[Message], model: &str) -> Value {
-        if self.profile.kind == ProviderKind::Gemini {
-            return gemini::body(&self.profile, messages, model, &[]).unwrap_or(Value::Null);
-        }
-        if self.profile.kind == ProviderKind::Anthropic {
-            // Diagnostic/test convenience only. Execution calls the fallible
-            // builder and refuses invalid provider-private continuation.
-            return anthropic::body(&self.profile, messages, model, &[]).unwrap_or(Value::Null);
-        }
-        if self.profile.kind == ProviderKind::OpenaiResponses {
-            return self.responses_body(messages, model);
+        // Diagnostic convenience. Real execution preserves body construction errors.
+        self.request_body(messages, model, &[], None)
+            .unwrap_or(Value::Null)
+    }
+
+    fn request_body(
+        &self,
+        messages: &[Message],
+        model: &str,
+        tools: &[ToolSpec],
+        mut parts: Option<UserParts>,
+    ) -> Result<Value> {
+        match self.profile.kind {
+            ProviderKind::Gemini => {
+                return gemini::body_with_parts(&self.profile, messages, model, tools, parts)
+            }
+            ProviderKind::Anthropic => {
+                return anthropic::body_with_parts(&self.profile, messages, model, tools, parts)
+            }
+            ProviderKind::OpenaiResponses => return Ok(self.responses_body(messages, model, parts)),
+            ProviderKind::Openai | ProviderKind::Ollama => {}
         }
         let messages:Vec<Value>=messages.iter().map(|m| {
-            let mut value=json!({"role":m.role,"content":m.content});
+            let mut value=json!({"role":m.role});
+            value["content"] = take_user_parts(&mut parts, m).unwrap_or_else(|| json!(m.content));
             if !m.tool_calls.is_empty() {
                 value["tool_calls"]=Value::Array(m.tool_calls.iter().enumerate().map(|(index,c)|match self.profile.kind {
                     ProviderKind::Openai=>json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}}),
@@ -212,7 +243,8 @@ impl HttpProvider {
             }
             value
         }).collect();
-        let mut body = json!({"model":model,"messages":messages,"stream":true});
+        let mut body = json!({"model":model,"stream":true});
+        body["messages"] = Value::Array(messages);
         match self.profile.kind {
             ProviderKind::Openai => {
                 if let Some(n) = self.profile.max_tokens {
@@ -267,7 +299,7 @@ impl HttpProvider {
                 body["think"] = json!(think);
             }
         }
-        body
+        Ok(body)
     }
 
     async fn execute(
@@ -276,15 +308,29 @@ impl HttpProvider {
         model: &str,
         tools: &[ToolSpec],
         sink: &mut DeltaSink<'_>,
+        turn: Option<(&InvocationContext, &TurnOptions)>,
     ) -> Result<ModelReply> {
         aw_agent_core::validate_messages(messages)?;
-        let mut body = if self.profile.kind == ProviderKind::Gemini {
-            gemini::body(&self.profile, messages, model, tools)?
-        } else if self.profile.kind == ProviderKind::Anthropic {
-            anthropic::body(&self.profile, messages, model, tools)?
-        } else {
-            self.body(messages, model)
+        if let Some((_, options)) = turn {
+            validate_options(&self.profile, options)?;
+        }
+        let output_schema = turn.and_then(|(_, options)| options.output_schema());
+        #[cfg(feature = "prompt-image")]
+        let parts = match turn {
+            Some((context, options)) if options.has_input_parts() => Some(media::user_parts(
+                self.profile.kind,
+                messages,
+                context.turn_id,
+                options,
+            )?),
+            _ => None,
         };
+        #[cfg(not(feature = "prompt-image"))]
+        let parts = None;
+        let mut body = self.request_body(messages, model, tools, parts)?;
+        if let Some(schema) = output_schema {
+            body["text"] = json!({"format": {"type":"json_schema","name":"answer","strict":true,"schema":schema}});
+        }
         if !tools.is_empty()
             && !matches!(
                 self.profile.kind,
@@ -339,6 +385,7 @@ impl HttpProvider {
             .client
             .post(self.profile.inference_endpoint(model)?)
             .json(&body);
+        drop(body);
         if self.profile.kind == ProviderKind::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
@@ -406,6 +453,7 @@ impl HttpProvider {
         let mut sse = Sse::default();
         let mut openai = OpenAiDecoder::with_tools(!tools.is_empty());
         let mut responses = ResponsesDecoder::with_tools(!tools.is_empty());
+        responses.structured_answer = output_schema.is_some();
         let mut ollama = OllamaDecoder::with_tools(!tools.is_empty());
         let mut claude = anthropic::Decoder::new(!tools.is_empty(), model, &self.profile);
         let mut google = gemini::Decoder::new(!tools.is_empty(), model, &self.profile);
@@ -474,7 +522,46 @@ fn emit(item: Decoded, sink: &mut DeltaSink<'_>) -> Result<bool> {
     }
     Ok(item.done)
 }
+fn validate_options(profile: &Profile, options: &TurnOptions) -> Result<()> {
+    options.validate_input_parts()?;
+    if options.is_empty() {
+        return Ok(());
+    }
+    if profile.oauth_connector.is_some() {
+        return Err(Error::Unavailable(
+            "Turn options are unavailable for this OAuth adapter",
+        ));
+    }
+    if options.output_schema().is_some() && profile.kind != ProviderKind::OpenaiResponses {
+        return Err(Error::Unavailable(
+            "strict final schemas require the Responses adapter",
+        ));
+    }
+    if options.has_input_parts() {
+        #[cfg(feature = "prompt-image")]
+        media::validate(profile.kind, options)?;
+        #[cfg(not(feature = "prompt-image"))]
+        return Err(Error::Unavailable(
+            "this provider build cannot encode prompt parts",
+        ));
+    }
+    Ok(())
+}
 impl Provider for HttpProvider {
+    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        validate_options(&self.profile, options)
+    }
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        Box::pin(self.execute(messages, model, tools, sink, Some((context, options))))
+    }
     fn supports_tools(&self) -> bool {
         true
     }
@@ -485,7 +572,7 @@ impl Provider for HttpProvider {
         tools: &'a [ToolSpec],
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
-        Box::pin(self.execute(messages, model, tools, sink))
+        Box::pin(self.execute(messages, model, tools, sink, None))
     }
     fn stream<'a>(
         &'a self,
@@ -493,7 +580,7 @@ impl Provider for HttpProvider {
         model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
-        Box::pin(async move { Ok(self.execute(messages, model, &[], sink).await?.meta) })
+        Box::pin(async move { Ok(self.execute(messages, model, &[], sink, None).await?.meta) })
     }
 }
 
@@ -515,6 +602,31 @@ impl LazyHttpProvider {
     }
 }
 impl Provider for LazyHttpProvider {
+    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        validate_options(&self.profile, options)
+    }
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.validate_turn_options(options)?;
+            let client = self
+                .client
+                .get_or_try_init(|| async {
+                    HttpProvider::new(self.profile.clone(), self.idle_timeout)
+                })
+                .await?;
+            client
+                .invoke_with_options(context, messages, model, tools, sink, options)
+                .await
+        })
+    }
     fn supports_tools(&self) -> bool {
         true
     }

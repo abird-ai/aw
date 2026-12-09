@@ -186,6 +186,11 @@ pub trait AgentVaultPort: Send + Sync {
 }
 
 pub trait Driver {
+    /// Options selected for the next one-shot Turn, before the driver consumes them.
+    fn next_turn_options(&self) -> Option<&aw_agent_core::TurnOptions> {
+        None
+    }
+
     /// Must execute using aw's existing, exactly selected Agent/journal.
     fn prompt(
         &mut self,
@@ -1515,13 +1520,33 @@ pub fn emit_print<D: Driver, W: Write + Send>(
     let mut out = Emitter::new(writer).diagnostics(diagnostics);
     let cancel = CancellationToken::new();
     let mut event = |e: &AgentEvent| out.event(None, e);
+    let options = driver.next_turn_options();
+    let selected_options = options.is_some_and(|options| !options.is_empty());
+    #[cfg(feature = "structured-output")]
+    let schema = options.and_then(|options| options.output_schema.clone());
     let outcome = driver.prompt(prompt, cancel, &mut event);
     match outcome {
         Ok(turn) => {
+            let result = public_turn(&turn);
+            #[cfg(feature = "structured-output")]
+            let result = match schema.and_then(|schema| schema.answer(&turn)) {
+                Some(answer) => {
+                    let mut result = result;
+                    if matches!(answer, aw_agent_core::StructuredAnswer::Validated(_)) {
+                        // Carry the value once so a large valid answer fits the result frame.
+                        if let Some(fields) = result.as_object_mut() {
+                            fields.remove("answer");
+                        }
+                    }
+                    result["structured_answer"] = json!(answer);
+                    result
+                }
+                None => result,
+            };
             out.emit(
                 "settled",
                 None,
-                json!({"result":public_turn(&turn),
+                json!({"result":result,
                 "needs_reconciliation":turn.needs_reconciliation}),
             )?;
             Ok(if turn.outcome == Outcome::Completed {
@@ -1531,11 +1556,12 @@ pub fn emit_print<D: Driver, W: Write + Send>(
             })
         }
         Err(e) => {
-            out.emit(
-                "error",
-                None,
-                json!({"code":error_code(&e),"needs_inspection":true}),
-            )?;
+            let code = if selected_options && matches!(e, Error::Unavailable(_)) {
+                "unavailable"
+            } else {
+                error_code(&e)
+            };
+            out.emit("error", None, json!({"code":code,"needs_inspection":true}))?;
             Ok(2)
         }
     }

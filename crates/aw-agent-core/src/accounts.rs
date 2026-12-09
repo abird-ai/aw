@@ -527,6 +527,25 @@ impl ProviderSelection {
         facts
     }
 
+    /// Check the selected adapter and its recorded model capabilities locally.
+    /// Applications can use this before choosing a media conversion or another
+    /// explicit selection. Unknown model facts still permit a provider refusal.
+    pub fn validate_turn_options(&self, options: &crate::TurnOptions) -> Result<()> {
+        let mut reader = self.reader()?;
+        reader.revalidate()?;
+        options.validate_input_parts()?;
+        let result = self.provider.validate_turn_options(options);
+        reader.revalidate()?;
+        result?;
+        #[cfg(feature = "prompt-image")]
+        if options.image.is_some() || options.media().next().is_some() {
+            if let Some(facts) = self.recorded_inference()? {
+                options.check_model_input(&facts)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn supports_tools(&self) -> bool {
         self.provider.supports_tools()
     }

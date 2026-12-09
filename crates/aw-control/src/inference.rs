@@ -191,6 +191,10 @@ pub struct InferenceCapabilities {
     pub supports_tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_video_input: Option<bool>,
     /// Resume only with the original receipt, compatible target and current authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_continuation: Option<bool>,

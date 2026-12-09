@@ -1,5 +1,31 @@
 # Rust SDK
 
+## Submit ordered text and media in Rust
+
+Enable `prompt-media` on `aw-agent-core` and `aw-providers` for stock HTTP delivery. Construct each `PromptMedia` from original file bytes. Cloning it shares the same immutable payload. For a PNG-only build, the `prompt-image` feature and the original `TurnOptions.image` field remain available without the extra image and container readers.
+
+```rust
+use aw_agent_core::{PromptMedia, PromptPart, TurnOptions};
+
+let options = TurnOptions {
+    parts: vec![
+        PromptPart::Media(PromptMedia::from_bytes(before_jpeg)?),
+        PromptPart::Text("Here is the updated screen.".into()),
+        PromptPart::Media(PromptMedia::from_bytes(after_webp)?),
+    ],
+    ..Default::default()
+};
+let turn = agent.prompt_with_options(
+    "Compare the two screenshots.", &options, std::future::pending(), |_| Ok(())
+).await?;
+```
+
+A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-first message. The provider receives those parts on the original user message on each model round of the Turn. A custom provider can locate it with `options.projected_user_message(context.turn_id, messages)` after context hooks have run. Text history contains the explicit text and a MIME label for each media part. The original bytes are scoped to this Turn. Supply them again to give a later Turn access. SDK callers using exhaustive struct literals should add the new fields or use `..Default::default()` for `TurnOptions` and `ModelFacts`.
+
+`selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.prompt_as_with_options` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
+
+With the optional `structured-output` feature and a compatible Responses target, set `TurnOptions.output_schema` using `OutputSchema::from_slice(schema_bytes)`. Keep the selected schema and call `schema.answer(&turn)` to read the validated JSON or distinguish a refusal, incomplete response or validation failure. The invocation records retain reported usage.
+
 ## Inspect a contract without starting a host
 
 With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. Check the bound host’s `system.describe` for method availability. On MCP, `tools/list` also describes the target kinds offered by this connection. A finite mutation checks the issuing Agent's current authority at the owner. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`.

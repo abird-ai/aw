@@ -10,10 +10,15 @@ publish = false
 
 [features]
 default = []
+structured-output = ["dep:jsonschema"]
+prompt-media = ["prompt-image", "aw-tools/prompt-media"]
+prompt-image = ["dep:aw-tools"]
 native-ui = ["dep:aw-ui-extension"]
 routing = ["dep:aw-routing"]
 
 [dependencies]
+aw-tools = { version = "=0.15.0", path = "../aw-tools", default-features = false, features = ["prompt-image"], optional = true }
+jsonschema = { version = "=0.58.6", default-features = false, optional = true }
 left-right = "=0.11.8"
 aw-ui-extension = { version = "=0.15.0", path = "../aw-ui-extension", optional = true }
 aw-agent-kernel = { version = "=0.15.0", path = "../aw-agent-kernel" }

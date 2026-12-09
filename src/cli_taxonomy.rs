@@ -396,7 +396,7 @@ pub fn command_tree<T: CommandFactory + 'static>() -> Command {
     }
 }
 
-fn command_paths(cmd: &Command, path: String, out: &mut Vec<String>) {
+pub(super) fn command_paths(cmd: &Command, path: String, out: &mut Vec<String>) {
     out.push(path.clone());
     for sub in cmd.get_subcommands() {
         command_paths(sub, format!("{path} {}", sub.get_name()), out);

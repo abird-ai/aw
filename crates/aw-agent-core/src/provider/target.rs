@@ -23,6 +23,8 @@ pub struct ModelFacts {
     pub pin: ModelPin,
     pub supports_tools: Option<bool>,
     pub supports_image_input: Option<bool>,
+    pub supports_audio_input: Option<bool>,
+    pub supports_video_input: Option<bool>,
     pub supports_continuation: Option<bool>,
     pub supports_remote_cancel: Option<bool>,
     pub reports_token_usage: Option<bool>,

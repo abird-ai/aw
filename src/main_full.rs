@@ -17,6 +17,8 @@ mod native_source_recovery;
 #[cfg(feature = "workspace")]
 mod native_source_root;
 mod private_approval;
+mod prompt_options_args;
+use prompt_options_args::PromptOptionsArgs;
 mod resource_cli_args;
 mod resources_cli;
 #[cfg(feature = "routing")]
@@ -987,6 +989,8 @@ impl From<TuiModeArg> for config::TuiMode {
 
 #[derive(clap::Args, Debug)]
 struct RootRunCliArgs {
+    #[command(flatten)]
+    turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
     #[arg(value_name="PROMPT",num_args=0..)]
     prompt: Vec<String>,
@@ -1261,6 +1265,7 @@ struct ActorRemoteCliOptions {
 
 #[derive(Debug)]
 pub(crate) struct RunArgs {
+    turn_options: PromptOptionsArgs,
     prompt: Vec<String>,
     print: bool,
     output: aw::headless::Output,
@@ -1454,6 +1459,7 @@ impl RunArgs {
             prompt,
             print,
             output: aw::headless::Output::Text,
+            turn_options: PromptOptionsArgs::default(),
             rpc_stdio: false,
             #[cfg(feature = "mcp-server")]
             mcp_profile: None,
@@ -1666,6 +1672,7 @@ impl RootRunCliArgs {
             false,
         );
         run.app_mode = self.mode;
+        run.turn_options = self.turn_options;
         run.output = self.output;
         run.diagnostics_protocol = self.diagnostics_protocol;
         run.tui_mode_override = self.tui_mode.map(Into::into);
@@ -2222,6 +2229,37 @@ fn run_agent_with_shell_containment(
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
     let mcp_stdio = false;
+    let turn_options = match args.turn_options.load(args.no_state) {
+        Ok(options) => options,
+        Err(error) if args.print && args.output == aw::headless::Output::Jsonl => {
+            // No Session, provider or tool has been opened at this point.
+            aw::headless::Emitter::new(io::stdout())
+                .diagnostics(args.diagnostics_protocol)
+                .emit(
+                    "error",
+                    None,
+                    serde_json::json!({
+                        "code": aw::headless::error_code(&error),
+                        "needs_inspection": false,
+                    }),
+                )?;
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
+    };
+    if !turn_options.is_empty()
+        && (!args.print
+            || args.rpc_stdio
+            || mcp_stdio
+            || args.web
+            || args.agent_mode
+            || args.open_workspace_ui
+            || args.app_mode != AppModeArg::Agent)
+    {
+        return Err(Error::Denied(
+            "per-Turn input parts and answer schema require a local one-shot Agent",
+        ));
+    }
     if args.process_input && args.tools != aw::ToolMode::Trusted {
         return Err(Error::Config(
             "--tools-process-input requires --tools-mode full".into(),
@@ -3662,6 +3700,7 @@ fn run_agent_with_shell_containment(
         host.ui.theme_accent = theme.accent;
         host.ui.validate()?;
     }
+    host.next_turn_options = turn_options;
     host.pre_dispatch_retries = args.pre_dispatch_retries;
     host.project = project;
     host.resources = args.resources.clone();
@@ -3869,7 +3908,24 @@ fn run_agent_with_shell_containment(
         }
         return interactive(returned.host, profiles, None, returned.draft);
     }
-    if !io::stdin().is_terminal() {
+    let piped = !io::stdin().is_terminal();
+    #[cfg(feature = "prompt-media")]
+    let piped = if host.next_turn_options.parts.is_empty() {
+        piped
+    } else if initial.as_deref() == Some("-") {
+        if !piped {
+            return Err(Error::Config(
+                "a leading '-' with input parts requires piped stdin".into(),
+            ));
+        }
+        initial = None;
+        true
+    } else {
+        // Explicit parts form a complete prompt; an inherited open pipe must not stall it.
+        initial.get_or_insert_with(String::new);
+        false
+    };
+    if piped {
         let mut raw = Vec::new();
         io::stdin()
             .take((config::MAX_PROMPT_BYTES + 1) as u64)
@@ -3889,7 +3945,7 @@ fn run_agent_with_shell_containment(
     }
     if args.print || !tty || args.output == aw::headless::Output::Jsonl {
         let prompt = initial.ok_or_else(|| {
-            Error::Config("--output-print/--output-format requires a prompt or piped stdin".into())
+            Error::Config("--output-print/--output-format requires prompt input".into())
         })?;
         // Machine-readable mode must report even provider/Session preflight
         // failures as a versioned error line, never a human-only stderr error.
@@ -3903,6 +3959,13 @@ fn run_agent_with_shell_containment(
         }
         host.ensure(false, &prompt)?;
         host.describe()?;
+        if host.next_turn_options.output_schema().is_some() {
+            let turn = host.prompt_with(prompt, aw::CancellationToken::new(), |_| Ok(()))?;
+            if turn.outcome == Outcome::Completed {
+                writeln!(io::stdout(), "{}", turn.answer)?;
+            }
+            return Ok(report(&turn));
+        }
         let result = host.prompt(prompt);
         writeln!(io::stdout())?;
         return result.map(|turn| report(&turn));
@@ -4244,6 +4307,7 @@ struct Host {
     extensions: aw_extensions::Options,
     runtime: Option<tokio::runtime::Runtime>,
     next_retry_operation: Option<String>,
+    next_turn_options: aw_agent_core::TurnOptions,
     last_performance: Option<tui::performance::PerformanceStats>,
     session_performance: tui::performance::SessionPerformance,
     #[cfg(feature = "workspace")]
@@ -6082,6 +6146,7 @@ impl Host {
             extensions: aw_extensions::Options::default(),
             runtime: None,
             next_retry_operation: None,
+            next_turn_options: Default::default(),
             last_performance: None,
             session_performance: tui::performance::SessionPerformance::default(),
             #[cfg(feature = "workspace")]
@@ -6839,6 +6904,12 @@ impl Host {
         cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
+        let options = std::mem::take(&mut self.next_turn_options);
+        if !options.is_empty() && self.agent_jobs_owner.is_some() {
+            return Err(Error::Denied(
+                "durable Actor dispatch cannot retain per-Turn input parts or schema",
+            ));
+        }
         #[cfg(feature = "jsonl")]
         self.maybe_compact_jsonl()?;
         self.last_performance = None;
@@ -7019,14 +7090,20 @@ impl Host {
                 ))
             })
         } else if let Some(selected) = selected {
-            runtime.block_on(agent.prompt_as(
+            runtime.block_on(agent.prompt_as_with_options(
                 &selected,
                 text,
+                &options,
                 cancelled(cancel.clone()),
                 &mut event,
             ))
         } else {
-            runtime.block_on(agent.prompt(text, cancelled(cancel.clone()), &mut event))
+            runtime.block_on(agent.prompt_with_options(
+                text,
+                &options,
+                cancelled(cancel.clone()),
+                &mut event,
+            ))
         };
         if let Some(canonical) = event_owner.as_deref() {
             let _ = runtime.block_on(self.tools.agent_jobs.deliver_source_events(canonical));
@@ -7812,6 +7889,10 @@ async fn interrupt() {
     }
 }
 impl aw::headless::Driver for Host {
+    fn next_turn_options(&self) -> Option<&aw_agent_core::TurnOptions> {
+        Some(&self.next_turn_options)
+    }
+
     fn control_port(&self) -> Option<Arc<dyn aw::headless::ControlPort>> {
         self.control_port
             .as_ref()
@@ -10785,21 +10866,25 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                 assert_eq!(run.parallel_graph_limit, 1);
             }
             let cmd = cli_taxonomy::command_tree::<Cli>();
+            let mut command_paths = Vec::new();
+            cli_taxonomy::command_paths(&cmd, "aw".into(), &mut command_paths);
+            // schema() already compares every exported flag with its original typed argument.
             let schema = cli_taxonomy::schema(cmd);
-            if cfg!(feature = "full") {
-                if cfg!(target_os = "linux") {
-                    assert_eq!(schema.counts.flags, 1800);
-                    assert_eq!(
-                        schema.counts.command_paths,
-                        257 + 7 * usize::from(cfg!(all(feature = "workspace", unix)))
-                    );
-                } else {
-                    assert_eq!(schema.counts.flags, 1725);
-                    assert_eq!(
-                        schema.counts.command_paths,
-                        247 + 5 * usize::from(cfg!(all(feature = "workspace", unix)))
-                    );
-                }
+            assert_eq!(schema.counts.flags, schema.flags.len());
+            assert_eq!(schema.counts.command_paths, command_paths.len());
+            assert_eq!(schema.commands, command_paths);
+            for (name, enabled) in [
+                ("--agent-input-image", cfg!(feature = "prompt-image")),
+                ("--agent-input-media", cfg!(feature = "prompt-media")),
+                ("--agent-input-text", cfg!(feature = "prompt-media")),
+            ] {
+                let mut owners = schema
+                    .flags
+                    .iter()
+                    .filter(|flag| flag.canonical == name)
+                    .map(|flag| flag.command.as_str());
+                assert_eq!(owners.next(), enabled.then_some("aw"));
+                assert_eq!(owners.next(), None);
             }
         })
         .expect("spawn small outer proof thread");

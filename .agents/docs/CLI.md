@@ -34,6 +34,36 @@ For one model turn without human terminal output:
 
     aw --output-format jsonl --output-print "Explain this code"
 
+The full CLI accepts ordered text and media in a memory-only one-shot Turn. Use a model that accepts the selected inputs. Each `--agent-input-media FILE` sends the original bytes. Repeat it and `--agent-input-text TEXT` in the order the model should see them.
+
+    aw --state-memory-only --provider-profile openai-responses --model-id MODEL \
+      --output-print --agent-input-media before.jpg \
+      --agent-input-text "Compare this with the next screenshot." \
+      --agent-input-media after.webp
+
+    aw --state-memory-only --provider-profile gemini --model-id MODEL \
+      --output-print --agent-input-media recording.webm \
+      --agent-input-text "What was on screen when the alarm sounded?"
+
+The ordinary positional prompt, when supplied, is the first text part. Ordered inputs can stand alone. With ordered inputs, use a lone positional `-` to read leading UTF-8 text from stdin. The earlier `--agent-input-image FILE` continues to accept one static PNG with an ordinary prompt. On the OpenAI-compatible Responses profile, `--output-schema FILE` independently requests a strict final answer.
+
+| AW provider adapter | Image input | Audio input | Video input |
+|---|---|---|---|
+| OpenAI-compatible Responses (API profile) | PNG, JPEG, WebP, GIF | — | — |
+| OpenAI-compatible Chat Completions | PNG, JPEG, WebP, GIF | WAV, MP3 | — |
+| Anthropic Messages | PNG, JPEG, WebP, GIF | — | — |
+| Gemini GenerateContent | PNG, JPEG, WebP | WAV, MP3, Ogg, FLAC, audio-only MP4/M4A or WebM | MP4, WebM |
+
+These adapters use their API profiles. Native Ollama and the OAuth connector profiles currently decline ordered media. Images must be static. AW limits one Turn to 32 parts including the positional prompt, 8 MiB per static image and 32 MiB of media in total. The media reader checks image dimensions and decodes the image at admission. It identifies audio and video by their container or codec signature and reads the track metadata in MP4 and WebM. A voice-only WebM reaches Gemini as `audio/webm`. A clip with a video track reaches it as `video/webm`. The selected endpoint and model determine playable codecs and may impose smaller limits. Applications choose any conversion, transcription or frame extraction.
+
+    aw --state-memory-only --provider-profile openai-responses --model-id MODEL \
+      --agent-input-image screenshot.png --output-schema answer.schema.json \
+      --output-format jsonl --output-print "Describe the marked region."
+
+For example, a schema can require a single string field with `{"type":"object","properties":{"description":{"type":"string"}},"required":["description"],"additionalProperties":false}`. Plain print writes the validated JSON to stdout on success. JSONL includes `data.result.structured_answer` on the settled frame with a `status` of `validated`, `refused`, `incomplete` or `invalid` when the corresponding outcome exists. Only `validated` carries a typed `value`. This value occupies the settled result once. The ordinary text stream stays available through the delta events. Each `attempt_finished` frame carries the provider's available usage. Tool-round progress stays outside the final value.
+
+Image dimensions are limited to 16,384 pixels per side and 32 million pixels total. The schema ceiling is 64 KiB. Use a closed root object with all its properties required. Nested objects, arrays, scalar types, enums and nested `anyOf` are supported. Native Process Jobs such as `bash` need a bound owner. A memory-only schema/image Turn can use a granted file read. [Runnable loopback check](../../examples/sdk-client/test_responses_input.py)
+
 Full binary stdio RPC, with provider, tool, model and Session flags after the RPC subcommand:
 
     aw rpc --agent-stdio --provider-profile llama --model-id MODEL --provider-base-url URL --state-memory-only

@@ -71,6 +71,8 @@ pub fn inspect(
         },
         supports_tools: facts.supports_tools,
         supports_image_input: facts.supports_image_input,
+        supports_audio_input: facts.supports_audio_input,
+        supports_video_input: facts.supports_video_input,
         supports_continuation: facts.supports_continuation,
         supports_remote_cancel: facts.supports_remote_cancel,
         reports_token_usage: facts.reports_token_usage,
