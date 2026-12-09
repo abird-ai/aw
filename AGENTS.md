@@ -39,6 +39,27 @@ follow the markers below.
   or uncommitted work — without explicit user confirmation for each action. A
   request to "commit" or "apply" is not authorization to push.
 
+## Store hygiene (Nix)
+
+- Never pass a filesystem path to `builtins.getFlake`. `"path:/abs/repo"`,
+  `"/abs/repo"` and `(toString ./.)` take the path fetcher, which copies the
+  entire working tree into the store — `.git/`, `target/`, and every
+  git-ignored file — on each call. Because that content changes, each call
+  hashes differently: nothing deduplicates, caches or is reused, and every
+  copy survives until a manual GC. Measured here: 13-86 GiB per call, roughly
+  200 GiB/day during a per-host eval loop.
+  - Use `"git+file:///abs/repo"` (tracked files only, stable hash), or pass the
+    flake's own `self` from inside the flake.
+  - CLI refs are different and safe: `nix build .`, `nix build /abs/repo` and
+    `nix flake metadata <path>` auto-detect a git work tree.
+  - Keep build output out of the flake tree (e.g. `CARGO_TARGET_DIR` outside the
+    repository) so a slip cannot copy gigabytes of `target/`.
+- Do not leave build-result symlinks inside a repository's `target/`
+  (`target/<name> -> /nix/store/...`). They are indirect GC roots: they pin
+  store paths indefinitely, `du -sh` reports their target's size, and
+  mtime-based cleanup never selects them (they carry the store's
+  `1970-01-01` timestamp).
+
 <!-- END common -->
 
 <!-- BEGIN repo-specific -->
