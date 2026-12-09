@@ -10250,9 +10250,10 @@ mod tests {
         assert_eq!(read.result_ceiling_bytes(), 2048);
         assert_eq!(list.spec().parameters["properties"]["limit"]["maximum"], 10);
         assert!(get.spec().description.contains("256 raw bytes combined"));
-        get.validate(&json!({"tail":384,"wait_ms":1200})).unwrap();
-        assert!(get.validate(&json!({"tail":385})).is_err());
-        assert!(get.validate(&json!({"wait_ms":1201})).is_err());
+        get.validate(&json!({"ref":"j:1","tail":384,"wait_ms":1200}))
+            .unwrap();
+        assert!(get.validate(&json!({"ref":"j:1","tail":385})).is_err());
+        assert!(get.validate(&json!({"ref":"j:1","wait_ms":1201})).is_err());
         assert!(read.validate(&json!({"wait_ms":1})).is_err());
         read.validate(&json!({"limit":2048})).unwrap();
         assert!(read.validate(&json!({"limit":2049})).is_err());
@@ -10276,11 +10277,13 @@ mod tests {
             aw_agent_core::tool::MAX_TOOL_RESULT_BYTES
         );
         get.validate(&json!({})).unwrap();
-        get.validate(&json!({"tail":0})).unwrap();
-        get.validate(&json!({"tail":1024})).unwrap();
-        assert!(get.validate(&json!({"tail":1025})).is_err());
-        assert!(get.validate(&json!({"tail":-1})).is_err());
-        assert!(get.validate(&json!({"tail_bytes":512})).is_err());
+        get.validate(&json!({"ref":"j:1","tail":0})).unwrap();
+        get.validate(&json!({"ref":"j:1","tail":1024})).unwrap();
+        assert!(get.validate(&json!({"ref":"j:1","tail":1025})).is_err());
+        assert!(get.validate(&json!({"ref":"j:1","tail":-1})).is_err());
+        assert!(get
+            .validate(&json!({"ref":"j:1","tail_bytes":512}))
+            .is_err());
         assert!(read.spec().parameters["properties"]["offset"]
             .get("minimum")
             .is_none());
