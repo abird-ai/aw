@@ -234,11 +234,220 @@ workflows in the same fixture also passed. Strict affected Store/CLI
 Clippy passed. Unresolved post-materialization recovery is covered by
 the native owner fixture above; this CLI run exercises published replay.
 
-See [SDK](../../docs/SDK.md#offline-reviewed-handoff). Next: expose this
-explicit workflow in the thin IDE consumer without automatic saves,
-grants or Agent retargeting. The offline host requires a private ordinary
-parent checkout and an independently approved destination. Full IDE
-interaction and hosted delivery remain open.
+See [SDK](../../docs/SDK.md#offline-reviewed-handoff).
+
+#### Real IDE worktree handoff
+
+The existing dependency-free [VS Code consumer](../../../examples/vscode/README.md#review-a-worktree-handoff)
+renders the stock CLI's complete reviewed changes, bases and named
+destinations in a readonly virtual document. Explicit confirmation
+submits the exact original UUID/digest using the shared bounded JSON
+subprocess transport. User/machine settings select the existing private
+offline Store and host approval; workspace settings cannot retarget
+them. The editor refuses dirty text buffers before preview and confirm,
+never saves, changes workspace, selects an Agent, or grants source access.
+Recovery uses the original key and existing CLI inspection route.
+
+The optional desktop branch of the existing real Git/SQLite maintenance
+fixture passed in VS Code 1.149.0: refused dirty buffers at both boundaries,
+showed distinct staged/unstaged and selected untracked changes, refused
+a changed disk digest, created the reviewed child and recovered it by
+the original UUID after CLI owner exit. The fixture verified exact child
+index/working content, excluded files and unchanged original index.
+The existing Node and real desktop multi-file buffer workflow also passed.
+Both desktop workflows share the existing isolated Xvfb runner and
+workbench interaction helpers; routine tests require no editor.
+The isolated desktop runner used a temporary font configuration and
+test-only no-sandbox/disable-dev-shm-usage flags.
+
+This is the offline approved handoff profile, not an automatic operation
+on a running attached owner. The parent must be a private ordinary
+checkout, and the operator must independently exclude external writers.
+Unsaved buffers are not implicitly transferred.
+
+#### Live IDE message observation
+
+`aw-client::Client::observe_prompt` composes exact `PromptStatus` with
+native Follow. It checks the original saved Input, only forwards matching
+live snapshots/deltas on the original owner instance, and returns the
+authoritative linked Turn. A replacement owner is lookup-only; old run
+numbers are never followed there. The stock `--attach-observe` adapter
+emits existing Packet envelopes as bounded JSON lines. No new wire
+operation, execution loop, storage, or receipt ledger.
+
+The VS Code consumer's **Send Message** confirms the selected Session,
+model and enabled tools, then submits once. A readonly turn document
+projects the live answer and tool names/states, coalesces display updates,
+and replaces incomplete text with the authoritative result.
+**Check Original Message** retains the exact original input for
+observation after detach; cancellation of observation does not cancel
+the Turn. The same preparation/receipt helpers serve selection review.
+
+The existing [editor fixture](../../../examples/sdk-client/test_editor_selection.py)
+passed in Node and VS Code 1.149.0 with actual flushed SSE. The provider
+withholds the final chunk until the consumer observes the partial answer.
+The Node consumer detaches the real CLI observer and recovers the same
+Input; the real desktop displays the partial answer before settlement.
+Both recover the exact final result after the original owner restarts.
+The two preceding selection reviews still produce one multi-file edit
+transaction and one stale refusal; three total fixture model calls and
+zero disk edits. The initially buffered SSE fixture was corrected before
+this qualification. All 56 aw-client tests and three doc tests passed,
+strict affected Clippy passed, and the reduced web/client build passed
+with the existing dead-code warnings.
+
+This is ordinary live prompt observation, not full IDE parity. The
+editor retains unresolved Input metadata in memory.
+See [protocol](../../docs/LOCAL-PROTOCOL.md#submit-and-observe-an-exact-prompt).
+
+#### Read-only IDE history and same-Turn steering
+
+A single instance-pinned `--attach-command` JSON adapter uses the
+ordinary typed native SDK command path; it does not relay stream upgrades
+or add authority. `Command::Steer` shares the existing browser
+`ComposerCommand` and original Actor's staged Input service, with the
+same gesture namespace, exact admission, required-question guard and
+Add/Send/delivery receipt lookup. No separate runtime, queue, receipt
+store or dependency.
+
+The editor browses the bounded authorized Session/branch catalog and
+retained history without switching the active owner. Steering uses a
+separate authenticated command while the original conversation observer
+remains active; explicit confirmation pins the original request, run,
+Turn and Input plan revision. Checking the gesture is lookup-only.
+
+The existing [same-Turn Process fixture](../../../examples/sdk-client/test_web_steer.py)
+passed through the browser and stock native CLI, including stale
+instance/Turn refusal, original receipt recovery, exact replay, changed
+payload refusal, MCP Turn observation and cold lookup. The native
+fixture discards the first returned Send result; the browser fixture
+also exercises a dropped response. Real VS Code 1.149.0 passed: send
+and observe the original message, steer while its Process is running,
+observe the same Turn settle, inspect applied delivery, then browse the
+original branch with a different branch active. The original receipt
+and applied steer are recovered after owner restart. Each scenario uses
+one Process, one Turn and two fixture model requests. The existing Node
+selection/conversation workflow passed. All 56 aw-client tests and three
+doc tests passed, strict affected Clippy passed and the reduced web/client
+build passed with the existing two dead-code warnings.
+
+The editor's unresolved request/gesture metadata is still in memory.
+The history view is a bounded retained ancestry, not the full journal.
+
+#### IDE queued follow-ups and question decisions
+
+Native `Command::Followup(ComposerCommand)` and
+`Command::Question(QuestionCommand)` expose the existing owner handlers,
+with capability negotiation and the same instance-pinned CLI adapter.
+The question request schema is shared between browser and SDK. Existing
+original-Actor Add/Send, foreground handoff/resume and required-question
+gates remain authoritative. No new queue, storage or dependency.
+
+The editor shares the same composer target and confirmation helpers:
+queue and inspect the original follow-up, explicitly resume only a
+pristine pending Input on the selected idle Agent, and inspect/answer/
+skip the exact question call. Answers support suggestions and free text.
+No implicit retry or new Turn for a question decision.
+
+The existing [follow-up fixture](../../../examples/sdk-client/test_web_followup.py)
+passed through the stock native CLI with uninterrupted handoff (two
+Turns, four provider requests) and cold resume (same original pending
+Input, three provider requests). It rejects stale targets, changed
+payloads and a repeated resume. Real VS Code 1.149.0 passed queue,
+separate admitted Turn, settlement observation, refusal to resume that
+settled Input, and cold receipt lookup.
+
+The existing [question fixture](../../../examples/sdk-client/test_web_question.py)
+passed optional questions and required answer/skip through the stock
+native CLI. Real VS Code 1.149.0 passed both required decisions:
+independent Process completion during the wait, no premature dependent
+write, exactly one original Turn, four provider calls for answer and
+two for skip. Original queue/question status recovered after restart.
+The native fixtures discard a returned response; browser fixtures retain
+their actual dropped-reply path. Desktop qualification uses the shared
+isolated Xvfb runner and the same Process/provider fixtures. The browser
+follow-up and required-answer regressions and prior native/real-editor
+steering passed. All 56 aw-client tests and three doc tests passed;
+strict affected Clippy, full CLI build and reduced web/client build
+passed (the reduced build retains its two existing dead-code warnings).
+
+Positive cold resume is qualified through the CLI, not an editor reload.
+Local request metadata remains in memory.
+
+#### Native and IDE tool approval
+
+`Command::Approval(ApprovalCommand)` and optional `Pending::approval`
+share the existing browser request/reference schema. The private
+durable owner advertises `prompt-approval`; the ordinary instance-pinned
+CLI adapter invokes the same original admission handler. The original
+grant, call digest, expiry, one-time consumption, and independent Files
+review-base checks are unchanged. No new authority, policy engine,
+effect path, receipt ledger or dependency.
+
+The editor opens the complete readonly Write/Bash proposal, then
+requires an explicit decision on the active reviewed document.
+Inspecting the original reference recovers its receipt, never executes
+or approves it again. Separating review from confirmation avoids
+notification buttons disappearing while the proposal is being reviewed.
+
+The existing [write approval fixture](../../../examples/sdk-client/test_web_approval.py)
+passed through the browser, native CLI and real VS Code 1.149.0:
+repair and passing test, declined revert, stale conditional write
+preserving the concurrent edit, all three original decisions recovered
+after owner restart. The native/browser branches additionally verify
+stale Turn/digest refusal, opposite-decision refusal and original
+Git Review recovery. Each scenario uses seven fixture provider calls.
+
+The existing [Bash approval fixture](../../../examples/sdk-client/test_sandbox_bash.py)
+passed in its trusted local shell profile through the native CLI and
+real VS Code 1.149.0: one approved Process, one declined call, one
+marker write, two provider requests, both receipts recovered after
+restart. The earlier sandbox guest qualification remains separate;
+the sandboxed native/IDE route was not physically rerun here.
+All 56 aw-client tests and three doc tests passed, strict affected
+Clippy and the full CLI build passed, and the reduced web/client
+build passed with its two existing dead-code warnings.
+
+#### Typed IDE Job observation and control
+
+The one-shot `--attach-control-command ORIGIN` adapter accepts the existing
+Control request and pinned instance; it uses the typed SDK list/get/read,
+send/cancel and operations.get methods. No new Job runtime, protocol,
+ledger, output credit or mutation route.
+
+The editor selects authorized Turn/finite Job refs, uses bounded
+conditional snapshots and raw byte offsets, and shows state, retained
+output, truncation and completion separately. Process stdin/EOF and
+Graph node input are explicit keyed gestures; cancellation addresses
+the original root/Turn, with settlement separately observed. An
+unresolved operation cannot silently be replaced. Follow-up observation
+selects the admitted Turn from its original queue receipt.
+The preview is bounded (1 MiB raw bytes, 64 comparisons), lossy UTF-8
+with controls escaped; no output is acknowledged. A refused stream is
+discarded; a denied/stale root comparison ends observation. Explicit
+root inspection retains the exact ref and does not reopen the stream.
+
+The existing [interactive Process/Graph fixture](../../../examples/sdk-client/test_owner_copy.py)
+passed in real VS Code 1.149.0: two Turns, four fixture provider calls,
+Process and Graph-node text/EOF, exact 32,771-byte binary output across
+page boundaries, live Graph output, cancellation, explicit terminal
+root read after node output authority was lost, and five keyed
+operation receipts recovered after owner restart with Control writes
+withdrawn. The original fixture's SDK/MCP mode remains unchanged.
+The existing desktop follow-up fixture also passed with typed observation
+of the admitted running Turn and its exact settled result.
+Strict affected Clippy and full/reduced CLI builds passed; the reduced
+build retains two existing dead-code warnings. The desktop runner uses
+the existing isolated Xvfb and temporary font configuration.
+
+Remaining IDE limits: in-memory recovery metadata, bounded local
+inspection rather than a durable output sink or complete journal
+browser, one-shot SDK subprocess per conditional read. The initial
+typed Job surface is qualified for the tested Linux owner profiles;
+full product parity is not claimed.
+
+Next: isolated hosted execution and recoverable draft PR publication
+under the original owner and explicit external write authority.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

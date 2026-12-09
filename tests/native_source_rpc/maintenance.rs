@@ -737,7 +737,48 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     assert_eq!(fs::read_dir(&reviewed_root).unwrap().count(), 0);
     fs::write(repo.join("tracked"), b"reviewed working").unwrap();
 
-    let published = reviewed("reviewed", &["--review-digest", digest]);
+    // Optional real desktop consumer on the same fixture; the default
+    // routine test has no editor or Node dependency.
+    let (published, reviewed_id) = if let Some(vscode) = std::env::var_os("AW_TEST_VSCODE") {
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/sdk-client/test_editor_handoff.py");
+        let output = Command::new("python3")
+            .arg(runner)
+            .arg("--aw")
+            .arg(env!("CARGO_BIN_EXE_aw"))
+            .arg("--state")
+            .arg(&state)
+            .arg("--approval")
+            .arg(&reviewed_path)
+            .arg("--workspace")
+            .arg(&repo)
+            .arg("--target")
+            .arg(&reviewed_root)
+            .arg("--parent")
+            .arg(&parent.canonical_ref)
+            .arg("--vscode")
+            .arg(vscode)
+            .env("AW_GIT", &executable)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "desktop handoff: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let observed: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        println!("VS Code {}: reviewed handoff passed", observed["version"]);
+        let key = observed["request_id"].as_str().unwrap().to_owned();
+        (reviewed(&key, &["--agent-recover"]), key)
+    } else {
+        (
+            reviewed("reviewed", &["--review-digest", digest]),
+            "reviewed".to_owned(),
+        )
+    };
     assert!(
         published.status.success(),
         "reviewed derive: {}",
@@ -771,7 +812,7 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         "sandbox-derive",
         &absent,
         &parent.canonical_ref,
-        "reviewed",
+        &reviewed_id,
         &["--agent-recover"],
     );
     assert!(

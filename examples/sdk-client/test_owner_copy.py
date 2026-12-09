@@ -224,7 +224,7 @@ def stop_owner(owner):
             owner.wait()
 
 
-def exercise(root, aw, copy_finite, provider):
+def exercise(root, aw, copy_finite, provider, vscode=None, extra=()):
     payload = bytes(range(256)) * 128 + b"\xff\x00!"
     (root / "payload").write_bytes(payload)
     env = owner_env(root)
@@ -237,6 +237,45 @@ def exercise(root, aw, copy_finite, provider):
               "--tools-mode", "trusted", "--tools-allow", "bash,batch", "--tools-process-input",
               "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
+
+    if vscode:
+        from vscode_host import run_vscode
+
+        # Same Process/Graph provider and workspace, with Turn history/read
+        # capability enabled only for the editor scenario.
+        server.extend(["--server-control-turn-history", "--server-control-turns"])
+        with subprocess.Popen(server, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
+            try:
+                wait_for_socket(owner, socket_path)
+                observed = run_vscode(root, env, root, vscode, extra,
+                                      settings={"awSelection.executable": str(aw), "awSelection.socket": str(socket_path)},
+                                      test_host="test_jobs_host.cjs",
+                                      test_env={"AW_IDE_EXECUTABLE": str(aw), "AW_IDE_SOCKET": str(socket_path)})
+                assert provider.calls == 4
+            finally:
+                stop_owner(owner)
+        # Reopen with all Control writes withdrawn; lookup only.
+        server[server.index("jobs.cancel,jobs.send,jobs.ack")] = "none"
+        server.extend(["--session-id", observed["session_id"]])
+        with subprocess.Popen(server, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:
+            try:
+                wait_for_socket(owner, socket_path)
+                snap = json.loads(subprocess.check_output(attach + ["--attach-snapshot"], cwd=root, env=env))
+                for receipt in observed["receipts"]:
+                    command = {"expected_instance": snap["instance"], "request": {
+                        "v": 2, "id": "fixture", "method": "operations.get",
+                        "params": {"operation_key": receipt["key"]}}}
+                    result = json.loads(subprocess.check_output(
+                        attach + ["--attach-control-command", observed["origin"]],
+                        input=json.dumps(command).encode(), cwd=root, env=env, timeout=15))
+                    assert result["value"]["operation"] == receipt["result"], result
+                assert provider.calls == 4
+            finally:
+                stop_owner(owner)
+        print("PASS: real IDE Process/Graph observation, exact raw output, stdin/EOF, cancellation and cold operation lookup.")
+        return
 
     def run(args, data=b"", ok=True):
         proc = subprocess.run(args, input=data, capture_output=True, timeout=20, cwd=root, env=env)
@@ -453,13 +492,19 @@ def exercise(root, aw, copy_finite, provider):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", type=Path, required=True)
-    parser.add_argument("--copy", type=Path, required=True)
+    parser.add_argument("--copy", type=Path, help="Rust finite-copy binary (ordinary SDK/MCP fixture)")
+    parser.add_argument("--vscode", type=Path, help="Optional real desktop Job workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if not args.copy and not args.vscode:
+        parser.error("Select --copy or --vscode")
     with tempfile.TemporaryDirectory(prefix="aw-owner-") as directory, HTTPServer(("127.0.0.1", 0), Provider) as provider:
         provider.calls = 0
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         try:
-            exercise(Path(directory), args.aw.resolve(), args.copy.resolve(), provider)
+            exercise(Path(directory), args.aw.resolve(), args.copy.resolve() if args.copy else None, provider,
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg)
         finally:
             provider.shutdown()
-    print("stock owner attachment: 32,771-byte copy, interactive Process/Graph stdin, cancellation and lost replies verified")
+    if not args.vscode:
+        print("stock owner attachment: 32,771-byte copy, interactive Process/Graph stdin, cancellation and lost replies verified")

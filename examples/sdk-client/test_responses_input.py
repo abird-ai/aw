@@ -45,6 +45,8 @@ def wav(size=320):
 
 
 class Responses(BaseHTTPRequestHandler):
+    stream_events = False
+
     def events(self, request):
         server = self.server
         if server.mode == "audio":
@@ -126,13 +128,26 @@ class Responses(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.calls += 1
+        started = False
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             lines = (event if isinstance(event, str) else json.dumps(event) for event in self.events(request))
-            body = "".join(f"data: {line}\n\n" for line in lines).encode()
+            chunks = (f"data: {line}\n\n".encode() for line in lines)
+            if self.stream_events:
+                # HTTP/1.0 close-delimited SSE; flush before the next event.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                started = True
+                for chunk in chunks:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                return
+            body = b"".join(chunks)
         except Exception as error:
             self.server.failure = error
-            self.send_error(400)
+            if not started:
+                self.send_error(400)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

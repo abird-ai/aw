@@ -841,8 +841,14 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] `913acb0` — Implement and qualify the explicit Git handoff primitive preserving base, staged and working trees plus selected untracked files without rewriting the original. [Real Git workflow](CODEX_PARITY.md#reviewed-dirty-source-handoff-primitive)
 - [x] `d1a674f` — Bind the existing Git Review set to the exact handoff delta and verify cold inspection using a serialized descriptor after dropping the live plan. [Real Git workflow](CODEX_PARITY.md#exact-review-and-cold-handoff-inspection)
 - [x] `662de13` — Bind explicitly reviewed derivation to the existing Sandbox Prepared custody and cold inspection/publication path. [Native host workflow](CODEX_PARITY.md#owner-managed-reviewed-derivation)
-- [x] Qualify the stock offline CLI's exact reviewed preview, confirmation, stale refusal, materialization and original receipt replay. [Stock executable workflow](CODEX_PARITY.md#stock-cli-reviewed-derivation)
-- [ ] Complete full IDE interaction, including the explicit reviewed handoff consumer; qualify the isolated hosted task with recoverable draft PR publication.
+- [x] `84b2e7f` — Qualify the stock offline CLI's exact reviewed preview, confirmation, stale refusal, materialization and original receipt replay. [Stock executable workflow](CODEX_PARITY.md#stock-cli-reviewed-derivation)
+- [x] Expose and qualify the reviewed disk-state handoff in the real VS Code consumer, including dirty-buffer/stale refusal and original-key recovery. [Desktop workflow](CODEX_PARITY.md#real-ide-worktree-handoff)
+- [x] `35de7ee` (shared SDK/CLI) — Observe an exact ordinary saved Input in the SDK, stock CLI and real editor; qualify live SSE, detach and exact-result recovery after owner restart. [Executed workflow](CODEX_PARITY.md#live-ide-message-observation)
+- [x] Browse the exact saved ancestry without retargeting, and qualify original-Turn steering in the shared browser/native command path and real VS Code. [Executed workflow](CODEX_PARITY.md#read-only-ide-history-and-same-turn-steering)
+- [x] Expose and qualify native/real-editor queued follow-ups and exact question decisions; native cold resume and original receipt recovery. [Executed workflows](CODEX_PARITY.md#ide-queued-follow-ups-and-question-decisions)
+- [x] Expose the existing exact native tool approval decisions in the SDK/CLI and real editor; qualify write repair, decline, stale conditional write, trusted Bash and cold receipt lookup. [Executed workflows](CODEX_PARITY.md#native-and-ide-tool-approval)
+- [x] Qualify typed IDE Turn/Process/Graph observation, finite output inspection, keyed stdin/EOF/cancellation, admitted follow-up Turn and cold operation recovery. [Executed workflows](CODEX_PARITY.md#typed-ide-job-observation-and-control)
+- [ ] Qualify the isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.

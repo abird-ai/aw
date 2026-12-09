@@ -9,7 +9,7 @@ import threading
 from uuid import uuid4
 
 from test_owner_copy import mcp_connection, owner_env
-from test_web_steer import BrowserOwner, CodingProvider, PROMPT, until, workspace
+from test_web_steer import BrowserOwner, CodingProvider, PROMPT, composer_api, run_composer_ide, until, workspace
 
 
 FOLLOWUP = "Read the separate follow-up marker in a new Turn."
@@ -30,20 +30,38 @@ class FollowupProvider(CodingProvider):
         self.completion(answer=marker.group() if marker else "Follow-up marker missing.")
 
 
-def exercise(root, aw, provider, restart):
+def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
     env = owner_env(root)
+    action = composer_api(root, aw, env, native)
     first_marker = workspace(root)
     second_marker = "AW-FOLLOW-" + secrets.token_hex(12)
     (root / "followup-marker").write_text(second_marker + "\n")
     (root / "followup.sh").write_text(
         "set -eu\nprintf run >>followup-started\n"
         "while [ ! -f release-followup ]; do sleep 0.1; done\ncat followup-marker\n")
+    if vscode:
+        with BrowserOwner(root, aw, provider, env) as client:
+            observed = run_composer_ide(root, aw, env, vscode, extra, AW_IDE_MODE="followup",
+                                        AW_IDE_PROMPT=PROMPT, AW_IDE_FOLLOWUP=FOLLOWUP,
+                                        AW_IDE_MARKER=first_marker, AW_IDE_SECOND_MARKER=second_marker)
+            inspect = {"action": "inspect", "request_id": observed["request_id"], "key": observed["key"]}
+            original = action(client, "prompts/followup", inspect)
+            assert original["queue"]["state"] == "settled" and original["queue"]["turn_id"] == observed["turn_id"]
+            assert provider.calls == 4
+            assert (root / "followup-started").read_text() == (root / "tool-started").read_text() == "run"
+            assert [m["content"] for m in provider.transcript[-1] if m["role"] == "user"] == [PROMPT, FOLLOWUP]
+        with BrowserOwner(root, aw, provider, env, session_id=observed["session_id"]) as reopened:
+            assert action(reopened, "prompts/followup", inspect) == original
+            assert provider.calls == 4
+        print("PASS: real IDE queued follow-up, two exact Turns, one Process per Turn, cold receipt lookup.")
+        return
+
     request_id = str(uuid4())
     inspect = {"action": "inspect", "request_id": request_id, "key": str(uuid4())}
     path = "prompts/followup"
 
     def queue(client):
-        return client.api(path, inspect)["queue"]
+        return action(client, path, inspect)["queue"]
 
     def completed(client):
         item = queue(client)
@@ -66,7 +84,7 @@ def exercise(root, aw, provider, restart):
             assert running["state"] == "accepted" and running["request_id"] == pending["request_id"], running
             assert running["turn_id"] is not None and running["turn_id"] != first_turn, running
             assert observe(running["turn_id"])["status"] == "running"
-            client.api(path, send, status=409)
+            action(client, path, send, status=409)
         finally:
             (root / "release-followup").touch()
         item = until(lambda: completed(client), "original follow-up to settle")
@@ -84,7 +102,7 @@ def exercise(root, aw, provider, restart):
         assert (root / "followup-started").read_text() == (root / "tool-started").read_text() == "run"
         resume = {**inspect, "action": "resume", "expected_instance": snapshot["instance"],
                   "expected_revision": snapshot["revision"]}
-        client.api(path, resume, status=409)
+        action(client, path, resume, status=409)
         assert queue(client) == item and provider.calls == calls
 
     def ready_snapshot(client):
@@ -99,21 +117,21 @@ def exercise(root, aw, provider, restart):
                            "prompt": PROMPT}, status=202)
         until(lambda: (root / "tool-started").exists(), "first foreground Process")
         first_turn = client.api("session")["pending"]["steer"]["turn_id"]
-        status = client.api(path, inspect)
+        status = action(client, path, inspect)
         assert status["queue"] is None and status["add"] is None and status["send"] is None
         send = {**inspect, "action": "send", "expected_instance": snap["instance"], "turn_id": first_turn,
                 "run_id": first["run_id"], "inputs_revision": status["inputs_revision"], "text": FOLLOWUP}
-        client.api(path, {**send, "turn_id": first_turn + 1}, status=409)
-        assert client.api(path, inspect)["add"] is None
-        client.api(path, send, drop_reply=True)
-        status = client.api(path, inspect)
+        action(client, path, {**send, "turn_id": first_turn + 1}, status=409)
+        assert action(client, path, inspect)["add"] is None
+        action(client, path, send, drop_reply=True)
+        status = action(client, path, inspect)
         pending = status["queue"]
         origin = status["send"]["agent_ref"]
         assert pending["state"] == "pending" and pending["turn_id"] is None, pending
         assert (status["session_id"], status["branch_id"]) == (saved["session_id"], saved["branch_id"])
-        assert client.api("prompts/steer", inspect)["send"] is None
-        assert client.api(path, send)["queue"] == pending
-        client.api(path, {**send, "text": "replace the queued instruction"}, status=409)
+        assert action(client, "prompts/steer", inspect)["send"] is None
+        assert action(client, path, send)["queue"] == pending
+        action(client, path, {**send, "text": "replace the queued instruction"}, status=409)
         assert provider.calls == 1 and not (root / "followup-started").exists()
         if restart:
             client.api("cancel", {"expected_instance": snap["instance"], "run_id": first["run_id"]})
@@ -128,7 +146,7 @@ def exercise(root, aw, provider, restart):
             view = other.api("session")
             assert view["saved"]["session_id"] != saved["session_id"]
             assert queue(other) == pending
-            other.api(path, {**inspect, "action": "resume", "expected_instance": view["instance"],
+            action(other, path, {**inspect, "action": "resume", "expected_instance": view["instance"],
                              "expected_revision": view["revision"]}, status=409)
             assert provider.calls == 1
         with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"]) as reopened:
@@ -137,7 +155,7 @@ def exercise(root, aw, provider, restart):
             assert snap["needs_reconciliation"], "a stopped Process must retain its inspection gate"
             blocked = {**inspect, "action": "resume", "expected_instance": snap["instance"],
                        "expected_revision": snap["revision"]}
-            reopened.api(path, blocked, status=409)
+            action(reopened, path, blocked, status=409)
             assert observe(first_turn)["status"] == "cancelled"
             assert (root / "tool-started").read_text() == "run"
             assert not (root / "release-tool").exists() and not (root / "followup-started").exists()
@@ -153,10 +171,10 @@ def exercise(root, aw, provider, restart):
             assert not snap["needs_reconciliation"]
             resume = {**inspect, "action": "resume", "expected_instance": snap["instance"],
                       "expected_revision": snap["revision"]}
-            reopened.api(path, {**resume, "expected_instance": send["expected_instance"]}, status=409)
-            reopened.api(path, {**resume, "expected_revision": snap["revision"] + 1}, status=409)
+            action(reopened, path, {**resume, "expected_instance": send["expected_instance"]}, status=409)
+            action(reopened, path, {**resume, "expected_revision": snap["revision"] + 1}, status=409)
             assert queue(reopened) == pending and provider.calls == 1
-            reopened.api(path, resume, drop_reply=True)
+            action(reopened, path, resume, drop_reply=True)
             verify(reopened)
     print(f"PASS ({'cold resume' if restart else 'browser disconnect'}): two separate Turns, "
           f"one queued Input, one follow-up Process, {provider.calls} provider requests, matching MCP result.")
@@ -166,13 +184,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", required=True, type=Path)
     parser.add_argument("--restart", action="store_true", help="Stop the parent, restart, then resume the original queue entry.")
+    parser.add_argument("--native", action="store_true", help="Exercise the stock native composer command")
+    parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.vscode and args.restart:
+        parser.error("Use the native restart fixture separately from the desktop workflow")
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), FollowupProvider) as provider:
         provider.calls, provider.transcript = 0, []
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         try:
-            exercise(Path(tmp), args.aw.resolve(), provider, args.restart)
+            exercise(Path(tmp), args.aw.resolve(), provider, args.restart, args.native or bool(args.vscode),
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg)
         finally:
             provider.shutdown()
             thread.join()

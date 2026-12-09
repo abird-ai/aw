@@ -11,7 +11,7 @@ import threading
 from uuid import uuid4
 
 from test_owner_copy import Provider, mcp_connection, owner_env
-from test_web_steer import BrowserClient, BrowserOwner, until, workspace
+from test_web_steer import BrowserClient, BrowserOwner, composer_api, run_composer_ide, until, workspace
 
 
 PROMPT = "Ask how to format the result, then run the workspace worker while waiting for my answer."
@@ -40,14 +40,15 @@ class QuestionProvider(Provider):
             self.completion(answer=f"{marker.group()} {answer.group()}" if marker and answer else "Missing result or answer.")
 
 
-def exercise(root, aw, provider):
+def exercise(root, aw, provider, native=False):
     env = owner_env(root)
+    action = composer_api(root, aw, env, native)
     marker = workspace(root)
     answer = "AW-ANSWER-" + secrets.token_hex(8)
     request_id = str(uuid4())
 
     def lookup(client, call_id):
-        return client.api(ENDPOINT, {"action": "inspect", "request_id": request_id, "call_id": call_id})
+        return action(client, ENDPOINT, {"action": "inspect", "request_id": request_id, "call_id": call_id})
 
     with BrowserOwner(root, aw, provider, env, tools_allow="ask_user,bash") as client:
         snap = client.api("session")
@@ -67,20 +68,20 @@ def exercise(root, aw, provider):
             assert found["question"] == {"question": QUESTION, "options": OPTIONS}, found
             assert found["status"] == lookup(reconnected, second)["status"] == "pending"
             shell, = [r["call"]["id"] for r in pending["tool_records"] if r.get("call", {}).get("name") == "bash"]
-            reconnected.api(ENDPOINT, {"action": "inspect", "request_id": request_id, "call_id": shell}, status=403)
+            action(reconnected, ENDPOINT, {"action": "inspect", "request_id": request_id, "call_id": shell}, status=403)
             assert provider.calls == 3
             turn = pending["steer"]["turn_id"]
             reply = {"action": "answer", "request_id": request_id, "call_id": first,
                      "expected_instance": snap["instance"], "run_id": original["run_id"],
                      "turn_id": turn, "inputs_revision": found["inputs_revision"], "text": answer}
-            reconnected.api(ENDPOINT, {**reply, "text": "å" * 2049}, status=413)
-            reconnected.api(ENDPOINT, {**reply, "turn_id": turn + 1}, status=409)
-            reconnected.api(ENDPOINT, {**reply, "expected_instance": "expired-instance"}, status=409)
+            action(reconnected, ENDPOINT, {**reply, "text": "å" * 2049}, status=413)
+            action(reconnected, ENDPOINT, {**reply, "turn_id": turn + 1}, status=409)
+            action(reconnected, ENDPOINT, {**reply, "expected_instance": "expired-instance"}, status=409)
             assert lookup(reconnected, first)["status"] == "pending"
-            reconnected.api(ENDPOINT, reply, drop_reply=True)
+            action(reconnected, ENDPOINT, reply, drop_reply=True)
             assert lookup(reconnected, first)["status"] == "accepted"
-            assert reconnected.api(ENDPOINT, reply)["status"] == "accepted"
-            reconnected.api(ENDPOINT, {**reply, "text": "A different reply"}, status=409)
+            assert action(reconnected, ENDPOINT, reply)["status"] == "accepted"
+            action(reconnected, ENDPOINT, {**reply, "text": "A different reply"}, status=409)
             assert lookup(reconnected, second)["status"] == "pending" and provider.calls == 3
         finally:
             (root / "release-tool").touch()
@@ -93,7 +94,7 @@ def exercise(root, aw, provider):
         assert result["id"] == turn and result["answer"] == f"{marker} {answer}", result["answer"]
         assert lookup(client, first)["status"] == "applied"
         assert lookup(client, second)["status"] == "closed"
-        client.api(ENDPOINT, {**reply, "call_id": second}, status=409)
+        action(client, ENDPOINT, {**reply, "call_id": second}, status=409)
         users = [m["content"] for m in provider.transcript[-1] if m["role"] == "user"]
         assert len(users) == 2 and users[0] == PROMPT and users[1].count(answer) == 1
         assert json.loads(users[1]) == {"question_call_id": first, "answer": answer}
@@ -134,12 +135,32 @@ class RequiredProvider(Provider):
             self.completion(answer="Report written.")
 
 
-def exercise_required(root, aw, provider, resolution="answer"):
+def exercise_required(root, aw, provider, resolution="answer", native=False, vscode=None, extra=()):
     env = owner_env(root)
+    action = composer_api(root, aw, env, native)
     marker = workspace(root)
     text = "AW-ANSWER-" + secrets.token_hex(8)
     request_id = str(uuid4())
     tool_grants = "ask_user,bash,write"
+    if vscode:
+        with BrowserOwner(root, aw, provider, env, tools_allow=tool_grants) as client:
+            observed = run_composer_ide(root, aw, env, vscode, extra, AW_IDE_MODE="question",
+                                        AW_IDE_PROMPT=REQUIRED_PROMPT, AW_IDE_QUESTION=QUESTION,
+                                        AW_IDE_ANSWER=OPTIONS[0], AW_IDE_RESOLUTION=resolution, AW_IDE_MARKER=marker)
+            inspect = {"action": "inspect", "request_id": observed["request_id"], "call_id": observed["call_id"]}
+            final = action(client, ENDPOINT, inspect)
+            assert final["status"] == ("applied" if resolution == "answer" else "skipped")
+            assert provider.calls == (4 if resolution == "answer" else 2)
+            assert (root / "tool-started").read_text() == "run"
+            if resolution == "answer":
+                users = [m["content"] for m in provider.transcript[-1] if m["role"] == "user"]
+                assert len(users) == 2 and users[0] == REQUIRED_PROMPT
+                assert json.loads(users[1]) == {"question_call_id": observed["call_id"], "answer": OPTIONS[0]}
+        with BrowserOwner(root, aw, provider, env, session_id=observed["session_id"], tools_allow=tool_grants) as reopened:
+            assert action(reopened, ENDPOINT, inspect) == final
+            assert provider.calls == (4 if resolution == "answer" else 2)
+        print(f"PASS: real IDE required question {resolution}, independent Process, exact original call and cold lookup.")
+        return
     with BrowserOwner(root, aw, provider, env, tools_allow=tool_grants) as client:
         view = client.api("session")
         saved = view["saved"]
@@ -156,7 +177,7 @@ def exercise_required(root, aw, provider, resolution="answer"):
             for record in pending["tool_records"]:
                 if record["call"]["name"] == "ask_user" and record["status"] == "running":
                     key = {"request_id": request_id, "call_id": record["call"]["id"]}
-                    result = tab.api(ENDPOINT, {"action": "inspect", **key})
+                    result = action(tab, ENDPOINT, {"action": "inspect", **key})
                     if result["status"] == "waiting":
                         return key, result, pending["steer"]["turn_id"]
             return None
@@ -170,22 +191,22 @@ def exercise_required(root, aw, provider, resolution="answer"):
         output = root / "independent-result"
         until(lambda: output.exists() and output.read_text().strip() == marker, "independent Process completion")
         lookup = {"action": "inspect", **key}
-        assert tab.api(ENDPOINT, lookup)["status"] == "waiting" and provider.calls == 2
+        assert action(tab, ENDPOINT, lookup)["status"] == "waiting" and provider.calls == 2
         report, premature = root / "report.txt", root / "premature.txt"
         assert not report.exists() and not premature.exists()
         target = {**key, "expected_instance": view["instance"], "run_id": run_id, "turn_id": turn}
         steer = {"action": "inspect", "request_id": request_id, "key": str(uuid4())}
-        tab.api("prompts/steer", {**steer, "action": "send", "expected_instance": view["instance"],
+        action(tab, "prompts/steer", {**steer, "action": "send", "expected_instance": view["instance"],
                                   "run_id": run_id, "turn_id": turn, "inputs_revision": question["inputs_revision"],
                                   "text": "Competing steer"}, status=409)
-        held = tab.api("prompts/steer", steer)
+        held = action(tab, "prompts/steer", steer)
         assert held["add"] is None and held["send"] is None, held
         reply = {**target, "action": "answer", "text": text, "inputs_revision": question["inputs_revision"]}
-        tab.api(ENDPOINT, {**reply, "turn_id": turn + 1}, status=409)
+        action(tab, ENDPOINT, {**reply, "turn_id": turn + 1}, status=409)
         if resolution == "answer":
-            tab.api(ENDPOINT, reply, drop_reply=True)
+            action(tab, ENDPOINT, reply, drop_reply=True)
         elif resolution == "skip":
-            tab.api(ENDPOINT, {**target, "action": "skip"}, drop_reply=True)
+            action(tab, ENDPOINT, {**target, "action": "skip"}, drop_reply=True)
         elif resolution == "cancel":
             tab.api("cancel", {"expected_instance": view["instance"], "run_id": run_id})
 
@@ -209,18 +230,18 @@ def exercise_required(root, aw, provider, resolution="answer"):
             users = [m["content"] for m in provider.transcript[-1] if m["role"] == "user"]
             assert len(users) == 2 and users[0] == REQUIRED_PROMPT
             assert json.loads(users[1]) == {"question_call_id": key["call_id"], "answer": text}
-            assert tab.api(ENDPOINT, reply)["status"] == "applied"
-            tab.api(ENDPOINT, {**reply, "text": "Changed after settlement"}, status=409)
+            assert action(tab, ENDPOINT, reply)["status"] == "applied"
+            action(tab, ENDPOINT, {**reply, "text": "Changed after settlement"}, status=409)
         else:
             expected = "cancelled" if resolution == "cancel" else "failed"
             assert result["outcome"] == expected and result["needs_reconciliation"], result
             assert tab.api("session")["needs_reconciliation"] and provider.calls == 2
             assert not report.exists()
-            tab.api(ENDPOINT, reply, status=409)
-        final_status = tab.api(ENDPOINT, lookup)["status"]
+            action(tab, ENDPOINT, reply, status=409)
+        final_status = action(tab, ENDPOINT, lookup)["status"]
         assert final_status == {"answer": "applied", "skip": "skipped", "cancel": "closed", "expire": "expired"}[resolution], final_status
     with BrowserOwner(root, aw, provider, env, tools_allow=tool_grants, session_id=saved["session_id"]) as restored:
-        assert restored.api(ENDPOINT, lookup)["status"] == final_status
+        assert action(restored, ENDPOINT, lookup)["status"] == final_status
         assert restored.api("prompts", original, status=202)["run_id"] == run_id
         assert provider.calls == (4 if resolution == "answer" else 2)
     print(f"PASS: required question {resolution}, independent Process finished during wait, "
@@ -232,7 +253,12 @@ def main():
     parser.add_argument("--aw", type=Path, required=True)
     parser.add_argument("--required", choices=["answer", "skip", "cancel", "expire"],
                         help="Exercise the required question with this resolution.")
+    parser.add_argument("--native", action="store_true", help="Exercise the stock native composer command")
+    parser.add_argument("--vscode", type=Path, help="Optional real required-question desktop workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.vscode and args.required not in ("answer", "skip"):
+        parser.error("Desktop workflow requires --required answer or skip")
     aw = args.aw.resolve()
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), RequiredProvider if args.required else QuestionProvider) as provider:
         provider.calls, provider.transcript = 0, []
@@ -240,9 +266,10 @@ def main():
         thread.start()
         try:
             if args.required:
-                exercise_required(Path(tmp), aw, provider, args.required)
+                exercise_required(Path(tmp), aw, provider, args.required, args.native or bool(args.vscode),
+                                  args.vscode.resolve() if args.vscode else None, args.vscode_arg)
             else:
-                exercise(Path(tmp), aw, provider)
+                exercise(Path(tmp), aw, provider, args.native)
         finally:
             provider.shutdown()
             thread.join()

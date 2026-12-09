@@ -1,7 +1,7 @@
 {
   "name": "aw-selection",
   "displayName": "AW Selection Review",
-  "description": "Review replacements for selected unsaved text on an explicitly chosen AW owner.",
+  "description": "Review unsaved selections and explicitly approved isolated Git handoffs with AW.",
   "version": "0.15.0",
   "publisher": "aw-local",
   "private": true,
@@ -18,7 +18,28 @@
       { "command": "awSelection.collect", "title": "AW: Add Selected Text to Review" },
       { "command": "awSelection.reviewCollected", "title": "AW: Review Collected Selections" },
       { "command": "awSelection.recover", "title": "AW: Check Original Selection Request" },
-      { "command": "awSelection.discard", "title": "AW: Discard Local Review" }
+      { "command": "awSelection.discard", "title": "AW: Discard Local Review" },
+      { "command": "awSelection.reviewHandoff", "title": "AW: Review Worktree Handoff" },
+      { "command": "awSelection.recoverHandoff", "title": "AW: Check Original Worktree Handoff" },
+      { "command": "awSelection.sendMessage", "title": "AW: Send Message" },
+      { "command": "awSelection.recoverConversation", "title": "AW: Check Original Message" },
+      { "command": "awSelection.history", "title": "AW: Browse Saved History" },
+      { "command": "awSelection.steer", "title": "AW: Steer Running Turn" },
+      { "command": "awSelection.checkSteer", "title": "AW: Check Original Steer" },
+      { "command": "awSelection.followup", "title": "AW: Queue Follow-up" },
+      { "command": "awSelection.checkFollowup", "title": "AW: Check Original Follow-up" },
+      { "command": "awSelection.resumeFollowup", "title": "AW: Resume Original Follow-up" },
+      { "command": "awSelection.answerQuestion", "title": "AW: Answer or Skip Question" },
+      { "command": "awSelection.checkQuestion", "title": "AW: Check Original Question" },
+      { "command": "awSelection.reviewApproval", "title": "AW: Review Tool Approval" },
+      { "command": "awSelection.decideApproval", "title": "AW: Decide Reviewed Approval" },
+      { "command": "awSelection.checkApproval", "title": "AW: Check Original Approval" },
+      { "command": "awSelection.browseJobs", "title": "AW: Browse Jobs" },
+      { "command": "awSelection.inspectJob", "title": "AW: Inspect Selected Job State" },
+      { "command": "awSelection.observeFollowupTurn", "title": "AW: Observe Original Follow-up Turn" },
+      { "command": "awSelection.cancelJob", "title": "AW: Cancel Selected Job" },
+      { "command": "awSelection.sendJobInput", "title": "AW: Send Selected Job Input" },
+      { "command": "awSelection.checkJobOperation", "title": "AW: Check Original Job Operation" }
     ],
     "configuration": {
       "title": "AW Selection Review",
@@ -34,6 +55,24 @@
           "default": "",
           "scope": "machine",
           "description": "Absolute path to the explicitly running private AW owner's socket."
+        },
+        "awSelection.handoffStateDir": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the existing private, offline AW Store."
+        },
+        "awSelection.handoffApproval": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the independent private reviewed sandbox-derive approval."
+        },
+        "awSelection.handoffParent": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Exact canonical parent Sandbox ref for offline handoff."
         }
       }
     }

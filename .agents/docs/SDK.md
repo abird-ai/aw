@@ -749,8 +749,12 @@ Use the existing `--agent-recover` (or explicitly authorized
 `--agent-abandon`) on the original request; never generate a fresh key to
 resolve an uncertain outcome. Applied receipts replay without opening
 the approval again. Unresolved recovery uses the original owner recipe,
-not the current review or untracked selection. No editor buffers are
-implicitly saved or transferred. The IDE-facing consumer remains open.
+not the current review or untracked selection. The local
+[VS Code consumer](../../examples/vscode/README.md#review-a-worktree-handoff)
+renders the complete preview and confirms its original digest through this
+same CLI. It refuses dirty text buffers, retains the original request key
+and never saves or switches the editor workspace. The offline profile
+does not attach or activate a running Agent.
 
 ## CLI subprocess integration
 

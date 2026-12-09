@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, wait_for_socket
 from test_web_approval import ENDPOINT
-from test_web_steer import BrowserOwner, until
+from test_web_steer import BrowserOwner, composer_api, until
 
 
 CHECK_ARGS = {"command": "source ./check.sh"}
@@ -223,11 +223,39 @@ def exercise_web(aw, root, repo, env, provider, profile, marker):
 
 
 def exercise_approval(aw, root, repo, env, provider, profile, marker):
+    approval_api = composer_api(root, aw, env, provider.native)
+    options = ("--web-approve-bash",)
+    if profile is not None:
+        options += ("--tools-bash-sandbox", profile)
     result = repo / "build" / "result"
+    if provider.vscode:
+        from vscode_host import run_vscode
+
+        with BrowserOwner(root, aw, provider, env, workspace=repo, extra_args=options) as web:
+            observed = run_vscode(root, env, repo, provider.vscode, provider.vscode_args,
+                                  settings={"awSelection.executable": str(aw), "awSelection.socket": str(root / "owner.sock")},
+                                  test_host="test_approval_host.cjs",
+                                  test_env={"AW_IDE_EXECUTABLE": str(aw), "AW_IDE_SOCKET": str(root / "owner.sock"),
+                                            "AW_IDE_MODE": "bash", "AW_IDE_PROPOSALS": json.dumps([CHECK_ARGS, DECLINED_ARGS]),
+                                            "AW_IDE_MARKER": marker})
+            receipts = []
+            for decision in observed["decisions"]:
+                inspect = {k: v for k, v in decision["inspect"].items() if k != "op"}
+                receipt = approval_api(web, ENDPOINT, inspect)
+                assert receipt["status"] == decision["final"]
+                receipts.append((inspect, receipt))
+            assert len(receipts) == 2 and provider.calls == 2
+        with BrowserOwner(root, aw, provider, env, workspace=repo, session_id=observed["session_id"],
+                          tools_allow="read") as restored:
+            for inspect, receipt in receipts:
+                assert approval_api(restored, ENDPOINT, inspect) == receipt
+            assert provider.calls == 2 and result.read_text() == marker + "\n"
+        print("PASS: real IDE trusted Bash review, one approved Process and one declined call; cold original receipts.")
+        return
     key = {"request_id": str(uuid4())}
     lookups = []
     with BrowserOwner(root, aw, provider, env, workspace=repo,
-                      extra_args=("--tools-bash-sandbox", profile, "--web-approve-bash")) as web:
+                      extra_args=options) as web:
         view = web.api("session")
         saved = view["saved"]
         request = {**key, "session_id": saved["session_id"], "branch_id": saved["branch_id"],
@@ -248,8 +276,8 @@ def exercise_approval(aw, root, repo, env, provider, profile, marker):
             turn_id = pending["steer"]["turn_id"]
             target = {**key, **pending["approval"]}
             inspect = {**target, "action": "inspect"}
-            proposal = web.api(ENDPOINT, inspect)
-            assert proposal["tool"] == "bash" and proposal["sandboxed"] is True, proposal
+            proposal = approval_api(web, ENDPOINT, inspect)
+            assert proposal["tool"] == "bash" and proposal["sandboxed"] == (profile is not None), proposal
             assert proposal["arguments"] == arguments and Path(proposal["root"]) == repo, proposal
             assert proposal["status"] == "pending" and provider.calls == index, proposal
             assert all(record["call"]["id"] != call_id for record in pending["tool_records"])
@@ -258,13 +286,13 @@ def exercise_approval(aw, root, repo, env, provider, profile, marker):
             if action == "approve":
                 first_decision = decision
                 assert not result.exists()
-                web.api(ENDPOINT, decision, drop_reply=True)
+                approval_api(web, ENDPOINT, decision, drop_reply=True)
             else:
                 assert result.read_text() == marker + "\n"
                 assert first_decision["request_sha256"] != target["request_sha256"]
-                assert web.api(ENDPOINT, first_decision)["status"] == "consumed"
-                assert web.api(ENDPOINT, inspect)["status"] == "pending"
-                assert web.api(ENDPOINT, decision)["status"] == "declined"
+                assert approval_api(web, ENDPOINT, first_decision)["status"] == "consumed"
+                assert approval_api(web, ENDPOINT, inspect)["status"] == "pending"
+                assert approval_api(web, ENDPOINT, decision)["status"] == "declined"
             lookups.append(inspect)
 
         def settled():
@@ -281,7 +309,7 @@ def exercise_approval(aw, root, repo, env, provider, profile, marker):
     with BrowserOwner(root, aw, provider, env, workspace=repo, session_id=saved["session_id"],
                       tools_allow="read") as restored:
         for inspect, status in zip(lookups, ("consumed", "declined"), strict=True):
-            shown = restored.api(ENDPOINT, inspect)
+            shown = approval_api(restored, ENDPOINT, inspect)
             assert shown["tool"] == "bash" and shown["status"] == status, shown
         assert restored.api("prompts/receipt", key)["receipt"] == receipt
         assert restored.api("session")["turns"] == [turn]
@@ -293,7 +321,8 @@ def exercise_approval(aw, root, repo, env, provider, profile, marker):
 def exercise(aw, root, provider):
     scenario = provider.scenario
     env = owner_env(root)
-    env["AW_BASH"] = str(root / "absent-ambient-bash")
+    if not provider.trusted:
+        env["AW_BASH"] = str(root / "absent-ambient-bash")
     repo, state = root / "repo", Path(env["XDG_STATE_HOME"]) / "abird" / "aw"
     repo.mkdir()
     build = repo / "build"
@@ -307,19 +336,21 @@ def exercise(aw, root, provider):
     if interrupted:
         prepare_descendant(repo, marker)
     else:
-        (repo / "check.sh").write_text(CHECK_WORKSPACE + r"""
+        (repo / "check.sh").write_text(("set -eu\n" if provider.trusted else CHECK_WORKSPACE) + r"""
 printf '%s\n' "$(<seed)" >>build/result
 printf 'checked %s\n' "$(<build/result)"
 """)
-    runtime = [Path(p) for p in os.environ["AW_TEST_RUNTIME_DIRS"].split(os.pathsep)]
-    profile = root / "sandbox.json"
-    profile.touch(mode=0o600)
-    profile.write_text(json.dumps({
-        "launcher": str(Path(os.environ["AW_TEST_BWRAP"]).resolve(strict=True)),
-        "bash": os.environ["AW_TEST_BASH"],
-        "runtime": [{"source": str(p.resolve(strict=True)), "destination": str(p)} for p in runtime],
-        "writable": ["build"],
-    }))
+    profile = None
+    if not provider.trusted:
+        runtime = [Path(p) for p in os.environ["AW_TEST_RUNTIME_DIRS"].split(os.pathsep)]
+        profile = root / "sandbox.json"
+        profile.touch(mode=0o600)
+        profile.write_text(json.dumps({
+            "launcher": str(Path(os.environ["AW_TEST_BWRAP"]).resolve(strict=True)),
+            "bash": os.environ["AW_TEST_BASH"],
+            "runtime": [{"source": str(p.resolve(strict=True)), "destination": str(p)} for p in runtime],
+            "writable": ["build"],
+        }))
 
     if scenario in ("paired", "standalone", "approval"):
         workflow = exercise_approval if scenario == "approval" else exercise_web
@@ -456,13 +487,26 @@ def main():
                       help="Kill the owner with Bash running and inspect the original Job")
     mode.add_argument("--web-approval", dest="scenario", action="store_const", const="approval",
                       help="Approve one Bash command and decline the next in the same private browser Turn")
+    mode.add_argument("--trusted-approval", dest="scenario", action="store_const", const="trusted-approval",
+                      help="Run the same approval fixture with trusted local Bash, without sandbox requirements")
     mode.add_argument("--web", dest="scenario", nargs="?", choices=("paired", "standalone"), const="paired",
                       help="Run through the paired web Agent (default) or the standalone web owner")
     parser.set_defaults(scenario="complete")
+    parser.add_argument("--native", action="store_true", help="Use native approval commands for the approval fixture")
+    parser.add_argument("--vscode", type=Path, help="Optional trusted Bash desktop approval workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.vscode and args.scenario != "trusted-approval":
+        parser.error("The desktop fixture requires --trusted-approval")
+    if args.native and args.scenario not in ("approval", "trusted-approval"):
+        parser.error("--native selects the approval command path")
     with tempfile.TemporaryDirectory(prefix="aw-sandbox-cli-") as tmp, HTTPServer(("127.0.0.1", 0), SandboxProvider) as server:
         server.calls = 0
-        server.scenario = args.scenario
+        server.trusted = args.scenario == "trusted-approval"
+        server.scenario = "approval" if server.trusted else args.scenario
+        server.native = args.native or bool(args.vscode)
+        server.vscode = args.vscode.resolve() if args.vscode else None
+        server.vscode_args = args.vscode_arg
         server.ready = threading.Event()
         server.release = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)

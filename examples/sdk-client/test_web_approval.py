@@ -1,6 +1,7 @@
 """Review a real test repair, a declined revert, and a write racing a local editor."""
 import argparse
 import hashlib
+import json
 from http.server import HTTPServer
 from pathlib import Path
 import secrets
@@ -11,7 +12,7 @@ import threading
 from uuid import uuid4
 
 from test_owner_copy import Provider, owner_env
-from test_web_steer import BrowserClient, BrowserOwner, until
+from test_web_steer import BrowserClient, BrowserOwner, composer_api, until
 
 
 ENDPOINT = "prompts/approval"
@@ -58,8 +59,9 @@ def review_repair(client, path, before, after):
     return scope, review
 
 
-def exercise(root, aw, provider):
+def exercise(root, aw, provider, native=False, vscode=None, extra=()):
     env = owner_env(root)
+    approval_api = composer_api(root, aw, env, native)
     env["AW_GIT"] = shutil.which("git")
     assert env["AW_GIT"], "git is required for workspace Review"
     path = root / "calc.py"
@@ -81,6 +83,30 @@ def exercise(root, aw, provider):
          "expected_sha256": hashlib.sha256(fixed.encode()).hexdigest()},
     ]
     options = {"tools_allow": "write,bash", "extra_args": ("--web-approve-write", "--web-workspace")}
+    if vscode:
+        from vscode_host import run_vscode
+
+        with BrowserOwner(root, aw, provider, env, **options) as browser:
+            observed = run_vscode(root, env, root, vscode, extra,
+                                  settings={"awSelection.executable": str(aw), "awSelection.socket": str(root / "owner.sock")},
+                                  test_host="test_approval_host.cjs",
+                                  test_env={"AW_IDE_EXECUTABLE": str(aw), "AW_IDE_SOCKET": str(root / "owner.sock"),
+                                            "AW_IDE_PROPOSALS": json.dumps(proposals), "AW_IDE_MARKER": provider.marker})
+            receipts = []
+            for decision in observed["decisions"]:
+                lookup = {k: v for k, v in decision["inspect"].items() if k != "op"}
+                receipt = approval_api(browser, ENDPOINT, lookup)
+                assert receipt["status"] == decision["final"]
+                receipts.append((lookup, receipt))
+            assert provider.calls == 7 and len(receipts) == 3
+        with BrowserOwner(root, aw, provider, env, session_id=observed["session_id"], **options) as restored:
+            for lookup, receipt in receipts:
+                assert approval_api(restored, ENDPOINT, lookup) == receipt
+            assert provider.calls == 7
+            assert path.read_text() == fixed + "# concurrent workspace edit\n"
+        print("PASS: real IDE approved repair, declined revert and stale conditional write; all original decisions recovered after restart.")
+        return
+
     decisions = []
     with BrowserOwner(root, aw, provider, env, **options) as browser:
         scenarios = [("repair", "Fix the failing addition test.", 2),
@@ -110,7 +136,7 @@ def exercise(root, aw, provider):
             turn = pending["steer"]["turn_id"]
             key = {"request_id": original["request_id"], **pending["approval"]}
             lookup = {"action": "inspect", **key}
-            shown = tab.api(ENDPOINT, lookup)
+            shown = approval_api(tab, ENDPOINT, lookup)
             assert shown["status"] == "pending" and shown["path"] == path.name, shown
             assert shown["content"] == proposal["content"] and Path(shown["root"]) == root, shown
             assert shown.get("expected_sha256") == proposal.get("expected_sha256"), shown
@@ -120,19 +146,19 @@ def exercise(root, aw, provider):
             assert not any(r["call"]["name"] == "write" for r in pending["tool_records"])
             decision = {**key, "action": action, "expected_instance": snap["instance"],
                         "run_id": run, "turn_id": turn}
-            tab.api(ENDPOINT, {**decision, "turn_id": turn + 1}, status=409)
+            approval_api(tab, ENDPOINT, {**decision, "turn_id": turn + 1}, status=409)
             if decisions:
                 old = decisions[0][1]["request_sha256"]
                 assert old != key["request_sha256"]
-                tab.api(ENDPOINT, {**decision, "action": "approve", "request_sha256": old}, status=409)
-            assert path.read_bytes() == expected_bytes and tab.api(ENDPOINT, lookup)["status"] == "pending"
+                approval_api(tab, ENDPOINT, {**decision, "action": "approve", "request_sha256": old}, status=409)
+            assert path.read_bytes() == expected_bytes and approval_api(tab, ENDPOINT, lookup)["status"] == "pending"
             if scenario == "stale":
                 expected_bytes += b"# concurrent workspace edit\n"
                 path.write_bytes(expected_bytes)
                 expected_version = file_version(path)
-                assert tab.api(ENDPOINT, lookup)["review_base"] == {"status": "changed"}
+                assert approval_api(tab, ENDPOINT, lookup)["review_base"] == {"status": "changed"}
                 # A second tab can still submit the decision from its earlier matching view.
-            tab.api(ENDPOINT, decision, drop_reply=True)
+            approval_api(tab, ENDPOINT, decision, drop_reply=True)
 
             def settled():
                 view = browser.api("session")
@@ -154,11 +180,11 @@ def exercise(root, aw, provider):
                 assert records == [("write", "failed")] and result["answer"] == "The file changed.", result
             assert path.read_bytes() == expected_bytes
             assert file_version(path) == expected_version
-            final = browser.api(ENDPOINT, lookup)["status"]
+            final = approval_api(browser, ENDPOINT, lookup)["status"]
             assert final == ("consumed" if action == "approve" else "declined"), final
-            assert browser.api(ENDPOINT, decision)["status"] == final
+            assert approval_api(browser, ENDPOINT, decision)["status"] == final
             opposite = "approve" if action == "decline" else "decline"
-            browser.api(ENDPOINT, {**decision, "action": opposite}, status=409)
+            approval_api(browser, ENDPOINT, {**decision, "action": opposite}, status=409)
             decisions.append((original, lookup, final, run))
 
         assert workspace_view(tab, scope, op="review", review_id=review["id"]) == review
@@ -166,7 +192,7 @@ def exercise(root, aw, provider):
     assert provider.calls == 7
     with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"], **options) as restored:
         for original, lookup, final, run in decisions:
-            assert restored.api(ENDPOINT, lookup)["status"] == final
+            assert approval_api(restored, ENDPOINT, lookup)["status"] == final
             assert restored.api("prompts", original, status=202)["run_id"] == run
         assert provider.calls == 7 and path.read_bytes() == expected_bytes
         assert file_version(path) == expected_version
@@ -178,13 +204,18 @@ def exercise(root, aw, provider):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", type=Path, required=True)
-    aw = parser.parse_args().aw.resolve()
+    parser.add_argument("--native", action="store_true", help="Exercise the native approval command")
+    parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
+    args = parser.parse_args()
+    aw = args.aw.resolve()
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), WriteProvider) as provider:
         provider.calls = 0
         worker = threading.Thread(target=provider.serve_forever, daemon=True)
         worker.start()
         try:
-            exercise(Path(tmp), aw, provider)
+            exercise(Path(tmp), aw, provider, args.native or bool(args.vscode),
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg)
         finally:
             provider.shutdown()
             worker.join()

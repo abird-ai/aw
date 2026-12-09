@@ -123,12 +123,39 @@ def workspace(root):
     return marker
 
 
-def exercise(root, aw, provider):
+def native_command(root, aw, env, instance, command, *, status=200, drop_reply=False):
+    result = subprocess.run(
+        [aw, "attach", "--server-socket", root / "owner.sock", "--attach-command"],
+        input=json.dumps({"expected_instance": instance, "command": command}).encode(),
+        cwd=root, env=env, capture_output=True, timeout=15)
+    if status != 200:
+        assert result.returncode and f"owner rejected request ({status})" in result.stderr.decode(errors="replace"), result.stderr
+        return None
+    assert not result.returncode, result.stderr.decode(errors="replace")
+    return None if drop_reply else json.loads(result.stdout)
+
+
+def composer_api(root, aw, env, native):
+    def action(client, path, data, **options):
+        if native:
+            return native_command(root, aw, env, client.api("session")["instance"],
+                                  {"op": path.rsplit("/", 1)[-1], **data}, **options)
+        return client.api(path, data, **options)
+    return action
+
+
+def exercise(root, aw, provider, native=False):
     env = owner_env(root)
     marker = workspace(root)
     request_id, key = str(uuid4()), str(uuid4())
     ids = {"request_id": request_id, "key": key}
     inspect = {"action": "inspect", **ids}
+
+    action = composer_api(root, aw, env, native)
+
+    def steer(client, data, **options):
+        return action(client, "prompts/steer", data, **options)
+
     with BrowserOwner(root, aw, provider, env) as client:
         snap = client.api("session")
         command = {"request_id": request_id, "expected_revision": snap["revision"], "prompt": PROMPT,
@@ -148,17 +175,17 @@ def exercise(root, aw, provider):
             lookup = {"request_id": request_id}
             receipt = client.api("prompts/receipt", lookup)["receipt"]
             assert receipt["input_id"] and receipt["turn_id"] == target["turn_id"], receipt
-            status = client.api("prompts/steer", inspect)
+            status = steer(client, inspect)
             assert status["add"] is None and status["send"] is None and status["delivery"] is None, status
             send = {**ids, **target, "action": "send", "expected_instance": snap["instance"],
                     "run_id": pending["run_id"], "inputs_revision": status["inputs_revision"], "text": STEER}
-            client.api("prompts/steer", {**send, "turn_id": target["turn_id"] + 1}, status=409)
-            client.api("prompts/steer", {**send, "expected_instance": "old-owner"}, status=409)
-            assert client.api("prompts/steer", inspect)["add"] is None
-            client.api("prompts/steer", send, drop_reply=True)
+            steer(client, {**send, "turn_id": target["turn_id"] + 1}, status=409)
+            steer(client, {**send, "expected_instance": "old-owner"}, status=409)
+            assert steer(client, inspect)["add"] is None
+            steer(client, send, drop_reply=True)
 
             def accepted_steer():
-                found = client.api("prompts/steer", inspect)
+                found = steer(client, inspect)
                 return found if found["delivery"] == "accepted" else None
 
             ack = until(accepted_steer, "lost steer reply to become observable")
@@ -175,9 +202,9 @@ def exercise(root, aw, provider):
                     return job["observation"]
 
             assert observe_turn()["status"] == "running"
-            replay = client.api("prompts/steer", send)
+            replay = steer(client, send)
             assert ack == replay, (ack, replay)
-            client.api("prompts/steer", {**send, "text": "a different steer"}, status=409)
+            steer(client, {**send, "text": "a different steer"}, status=409)
             assert provider.calls == 1
         finally:
             (root / "release-tool").touch()
@@ -188,7 +215,7 @@ def exercise(root, aw, provider):
 
         original = until(settled, "original Turn to settle")
         assert original["input_id"] == receipt["input_id"] and original["turn_id"] == receipt["turn_id"]
-        delivered = client.api("prompts/steer", inspect)
+        delivered = steer(client, inspect)
         assert delivered["delivery"] == "applied", delivered
         turn, = client.api("session")["turns"]
         assert turn["id"] == target["turn_id"] and turn["answer"] == marker, (turn["outcome"], turn["answer"])
@@ -200,24 +227,69 @@ def exercise(root, aw, provider):
         assert users == [PROMPT, STEER], users
     with BrowserOwner(root, aw, provider, env) as restored:
         assert restored.api("prompts/receipt", lookup)["receipt"] == original
-        assert restored.api("prompts/steer", inspect) == delivered
-        restored.api("prompts/steer", send, status=409)
+        assert steer(restored, inspect) == delivered
+        steer(restored, send, status=409)
         assert restored.api("prompts", command, status=202)["run_id"] == original["run_id"]
         assert provider.calls == 2 and (root / "tool-started").read_text() == "run"
-    print("PASS: one original Input, one applied steer, one Turn, one real Process, two model requests; "
-          "lost send reply, exact replay, stale target rejection, applied steer, MCP observation, cold lookup.")
+    print("PASS (" + ("native CLI" if native else "browser") + "): one original Input, one applied steer, one Turn, "
+          "one real Process, two model requests; original send receipt recovery, exact replay, stale target rejection, "
+          "applied steer, MCP observation, cold lookup.")
+
+
+def run_composer_ide(root, aw, env, vscode, extra, **settings):
+    from vscode_host import run_vscode
+
+    return run_vscode(root, env, root, vscode, extra,
+                      settings={"awSelection.executable": str(aw), "awSelection.socket": str(root / "owner.sock")},
+                      test_host="test_composer_host.cjs",
+                      test_env={"AW_IDE_EXECUTABLE": str(aw), "AW_IDE_SOCKET": str(root / "owner.sock"),
+                                **settings})
+
+
+def exercise_ide(root, aw, provider, vscode, extra):
+    from vscode_host import run_vscode
+
+    env = owner_env(root)
+    marker = workspace(root)
+    with BrowserOwner(root, aw, provider, env) as client:
+        observed = run_vscode(root, env, root, vscode, extra,
+                              settings={"awSelection.executable": str(aw), "awSelection.socket": str(root / "owner.sock")},
+                              test_host="test_steer_host.cjs",
+                              test_env={"AW_IDE_EXECUTABLE": str(aw), "AW_IDE_SOCKET": str(root / "owner.sock"),
+                                        "AW_IDE_PROMPT": PROMPT, "AW_IDE_STEER": STEER, "AW_IDE_MARKER": marker})
+        lookup = {"request_id": observed["request_id"]}
+        command = {"op": "steer", "action": "inspect", **lookup, "key": observed["key"]}
+        receipt = client.api("prompts/receipt", lookup)["receipt"]
+        assert receipt["state"] == "settled" and receipt["turn_id"] == observed["turn_id"]
+        delivered = native_command(root, aw, env, client.api("session")["instance"], command)
+        assert delivered["delivery"] == "applied"
+        assert provider.calls == 2
+        assert [m["content"] for m in provider.transcript[-1] if m["role"] == "user"] == [PROMPT, STEER]
+        assert (root / "tool-started").read_text() == "run"
+    with BrowserOwner(root, aw, provider, env, session_id=observed["session_id"]) as restored:
+        assert restored.api("prompts/receipt", lookup)["receipt"] == receipt
+        assert native_command(root, aw, env, restored.api("session")["instance"], command) == delivered
+        assert provider.calls == 2 and (root / "tool-started").read_text() == "run"
+    print("PASS: real IDE concurrent steer, same original Turn and Process, read-only branch browsing, and cold receipt lookup.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", type=Path, required=True)
-    aw = parser.parse_args().aw.resolve()
+    parser.add_argument("--native", action="store_true", help="Use stock native CLI steering instead of browser actions")
+    parser.add_argument("--vscode", type=Path, help="Optional real editor workflow")
+    parser.add_argument("--vscode-arg", action="append", default=[])
+    args = parser.parse_args()
+    aw = args.aw.resolve()
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), CodingProvider) as provider:
         provider.calls, provider.transcript = 0, []
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         try:
-            exercise(Path(tmp), aw, provider)
+            if args.vscode:
+                exercise_ide(Path(tmp), aw, provider, args.vscode.resolve(), args.vscode_arg)
+            else:
+                exercise(Path(tmp), aw, provider, args.native)
         finally:
             provider.shutdown()
             thread.join()

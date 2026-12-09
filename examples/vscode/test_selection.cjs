@@ -1,7 +1,9 @@
 // Run through test_editor_selection.py against a real AW owner.
 // Only the editor transaction is substituted.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const { Owner } = require("./owner.cjs");
+const { preparePrompt, Conversation } = require("./conversation.cjs");
 const { captureSelection, prepareReview, acceptReceipt, reviewResult, applyReview } = require("./selection.cjs");
 
 const prefix = "🕊 ";
@@ -18,7 +20,7 @@ function buffer(path, text, eol) {
 }
 
 async function main() {
-  const [executable, socket, marker] = process.argv.slice(2);
+  const [executable, socket, marker, release] = process.argv.slice(2);
   const client = new Owner(executable, socket);
   const files = [buffer("example.txt", "unsaved-" + marker, 2), buffer("helper.txt", "helper-" + marker, 1)];
   const capture = () => files.map(f => captureSelection(f.editor, f.path));
@@ -63,7 +65,29 @@ async function main() {
   await assert.rejects(applyReview(result, transact), /document changed.*helper.txt/);
   assert.deepEqual(contents(), concurrent);
   assert.equal(transactions, 1);
-  process.stdout.write(JSON.stringify({ requests: [first, second], receipts: [firstReceipt, secondReceipt] }));
+  const request = preparePrompt(await client.snapshot(), "Stream an ordinary answer.");
+  const conversation = new Conversation(request);
+  conversation.accept(await client.submit(request));
+  // Detach the actual observing subprocess while the original Turn is live.
+  const abort = new AbortController();
+  let partial = false;
+  await assert.rejects(client.observe(request, { signal: abort.signal, onPacket(packet) {
+    conversation.packet(packet);
+    if (conversation.answer === "stream-start-" + marker) {
+      partial = true;
+      abort.abort();
+    }
+  }}));
+  assert(partial, "must observe the partial answer before settlement");
+  fs.writeFileSync(release, "observed");
+  conversation.reset();
+  const settled = await client.observe(request, { onPacket: packet => conversation.packet(packet) });
+  assert(conversation.finish(settled));
+  assert.equal(conversation.answer, "stream-start-" + marker + "\nstream-end-" + marker);
+  // Exact status lookup refuses a changed Input even with the original key.
+  await assert.rejects(client.observe({ ...request, input: { ...request.input, prompt: "Other" } }), /owner rejected request \(409\)/);
+  process.stdout.write(JSON.stringify({ requests: [first, second], receipts: [firstReceipt, secondReceipt],
+    conversation: { request, result: settled } }));
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
