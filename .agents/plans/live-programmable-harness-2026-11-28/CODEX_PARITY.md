@@ -189,12 +189,34 @@ inspects the exact child. A different destination, an unexpected ignored
 file or later child edit fails inspection without modifying either
 checkout. The descriptor exposes no recovery-time execution operation.
 
-This is the review and cold-inspection SDK boundary, not yet a durable
-owner admission or IDE command. Next: persist the approved descriptor
-under the existing owner-managed construction lifecycle and compose the
-explicit user-facing handoff; do not introduce an independent receipt
-database or repurpose automatic clean-parent delegation. Full IDE
-interaction and hosted delivery remain open.
+#### Owner-managed reviewed derivation
+
+The existing `GitCheckpointRestoreHost::derive_reviewed_sandbox_exact`
+path admits the complete explicitly reviewed parent source set through the
+same Sandbox construction receipt, source mutation barrier, and held
+publication fence. Git recovery schema 5 retains the base and review
+digest bound to the original source and destination, not tree bytes or
+another receipt ledger. Only live reviewed plans permit first-attempt
+execution. Cold recovery uses the ordinary derive inspector and verifies
+the exact reconstructed child commitment and complete physical namespace.
+Older Git recovery schemas and ordinary derivation remain unchanged.
+
+The existing real Git/SQLite [host fixture](../../../crates/aw-host/src/source_checkpoint.rs)
+interrupts publication after materializing both reviewed sources, checks
+distinct staged/working content and selected untracked files, discards
+the live plans, changes the parent, and reopens the Store to recover and
+publish the original child. It verifies original request replay,
+unchanged parent staging, no extra Session or checkpoint, refusal of
+generic recipe-only execution, replacement by an independently retained
+baseline, and exact managed retirement. The complete host lifecycle test
+passed (192.50 s), all 34 Git repository tests passed, strict affected
+all-target Clippy passed, and the stock CLI compiled.
+Partial or modified children remain unresolved rather than being discarded.
+See [SDK](../../docs/SDK.md#owner-managed-reviewed-derivation).
+
+Next: wire an explicit IDE/CLI consumer to this owner admission path;
+the trusted native host workflow is not yet a stock editor command.
+Full IDE interaction and hosted delivery remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

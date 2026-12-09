@@ -675,9 +675,41 @@ anything. Missing, partial, modified or mismatched results require
 inspection; never automatically retry creation. Retain current source,
 destination and Git administration authority through review, execution,
 inspection and publication. A descriptor or Git lock marker is not a
-grant. The host owns durable Prepared custody; owner-managed admission
-and the IDE handoff command remain follow-up work. The existing
-SourceDriver checkpoint and clean-parent delegation contracts are unchanged.
+grant. This direct library path leaves durable Prepared custody to the
+caller. For managed Sandbox construction, use the owner below.
+
+### Owner-managed reviewed derivation
+
+With `aw-host/git-source-effects`, use the existing
+`GitCheckpointRestoreHost::derive_reviewed_sandbox_exact` with the exact
+open parent Sandbox revision, fresh layout, stable original request key
+and all live human-approved `WorktreeHandoff` plans in canonical named
+source order. The independent `GitRestoreFence` covers the original
+parent sources, destination and Git backing through publication. Only
+the exclusive Store owner can admit this effect.
+
+The normal Sandbox constructor retains the review commitment in the
+Git driver's recovery schema 5 before writing any child. The receipt
+contains the pinned base, review digest, original binding and target;
+it does not duplicate file contents or the selected-path list. Only
+the live first-attempt plans permit execution. The original key's
+published result is a read-only receipt replay, not a new selection.
+
+After an uncertain result, reopen the same Store and use the existing
+`resume_sandbox_derive_exact` with the original parent/revision,
+request key, layout and renewed independent approval. Inspection
+reconstructs the exact reviewed commitment from the child, verifies
+its complete physical namespace, operation marker and binding, and
+publishes through the original source barrier and held fence. Do not
+recapture or replay the parent. Ordinary derivation, older recovery
+schemas, checkpoint semantics and automatic clean-parent delegation
+are unchanged. No new SQLite schema or operation ledger.
+
+Replace or retire an exact unchanged reviewed child via the existing
+managed source replacement/release/close lifecycle. A missing child is proven absent
+only when its original registration is also absent. Partial or
+changed materializations remain unresolved; no implicit discard.
+The IDE-facing command and stock CLI admission surface remain open.
 
 ## CLI subprocess integration
 

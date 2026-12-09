@@ -5,7 +5,10 @@ use super::{
     restored_repo, DerivePlan, GitRestoreLocation, GitSourceAnchor, GitSourceDriver,
     PrivateIndexes, RestorePlan,
 };
-use crate::Repository;
+use crate::{
+    source_driver::reviewed_derive::{is_reviewed, ReviewedDerivePlan},
+    Repository,
+};
 use aw_agent_core::{Error, PreparedSourceOperation, Result, SourceBinding, SourceOperationKind};
 use std::fs;
 
@@ -15,6 +18,9 @@ impl GitSourceDriver {
         prepared: &PreparedSourceOperation,
         binding: &SourceBinding,
     ) -> Result<Repository> {
+        if is_reviewed(prepared) {
+            return ReviewedDerivePlan::decode(prepared)?.releasable(self, prepared, binding);
+        }
         if prepared.operation == SourceOperationKind::Derive {
             let plan = DerivePlan::decode(prepared)?;
             plan.require_binding(binding)?;
@@ -31,6 +37,11 @@ impl GitSourceDriver {
         old: &PreparedSourceOperation,
         anchor: &GitSourceAnchor,
     ) -> Result<()> {
+        if is_reviewed(old) {
+            // Reviewed derivation owns no private checkpoint retention.
+            ReviewedDerivePlan::decode(old)?;
+            return Ok(());
+        }
         if old.operation == SourceOperationKind::Derive {
             let plan = DerivePlan::decode(old)?;
             // Releasing the old child removes its own retention. An
@@ -154,7 +165,11 @@ impl GitSourceDriver {
         new_plan: &RestorePlan,
         new_origin: &Repository,
     ) -> Result<()> {
-        let (origin, target) = if old.operation == SourceOperationKind::Derive {
+        let (origin, target) = if is_reviewed(old) {
+            let plan = ReviewedDerivePlan::decode(old)?;
+            plan.require_binding(old_binding)?;
+            (plan.repository(self)?, plan.target().to_owned())
+        } else if old.operation == SourceOperationKind::Derive {
             let plan = DerivePlan::decode(old)?;
             plan.require_binding(old_binding)?;
             let (origin, retained) = plan.retained(self)?;

@@ -6,7 +6,9 @@ use aw_agent_core::{
     PrincipalId, RecoveryInspection, Result, SourceAnchor, SourceBinding, SourceDriverHandle,
     SourceName, SourceOperationKind, SourcePublicationFence, SourcePublicationProof, SourceSet,
 };
-use aw_git::source_driver::{GitRestoreLocation, GitSourceAnchor, GitSourceDriver};
+use aw_git::source_driver::{
+    GitRestoreLocation, GitSourceAnchor, GitSourceDriver, WorktreeHandoff,
+};
 use aw_store::{
     CheckpointRestoreLayout, CheckpointRestoreRequest, CheckpointRestoreResult,
     InspectedCheckpointRestore, InspectedSandboxAttachment, InspectedSandboxCreate,
@@ -389,9 +391,15 @@ fn plan(
     input: SandboxCreateSources<'_>,
     fence: &impl GitRestoreFence,
     prepare_id: &str,
+    reviews: Option<&[WorktreeHandoff]>,
 ) -> Result<PreparedSourceSet> {
     let (operation, sources) = match input {
         SandboxCreateSources::Baseline(anchors) => {
+            if reviews.is_some() {
+                return Err(Error::Denied(
+                    "reviewed Git derivation requires parent sources",
+                ));
+            }
             let anchors = approved_anchors(anchors, fence)?;
             (
                 SourceOperationKind::Restore,
@@ -409,19 +417,34 @@ fn plan(
         }
         SandboxCreateSources::Parent(bindings) => {
             approved_parent(bindings, fence)?;
+            if reviews.is_some_and(|reviews| reviews.len() != bindings.len()) {
+                return Err(Error::Denied(
+                    "reviewed Git derivation requires the complete parent source set",
+                ));
+            }
             (
                 SourceOperationKind::Derive,
                 bindings
                     .iter()
                     .zip(fence.locations())
-                    .map(|(source, location)| {
-                        Ok(NamedPreparedSource {
-                            name: source.binding.name.clone(),
-                            prepared: driver.plan_derive_approved(
+                    .enumerate()
+                    .map(|(index, (source, location))| {
+                        let prepared = match reviews {
+                            Some(reviews) => driver.plan_reviewed_derive_approved(
+                                location,
+                                &source.binding,
+                                prepare_id,
+                                &reviews[index],
+                            )?,
+                            None => driver.plan_derive_approved(
                                 location,
                                 &source.binding,
                                 prepare_id,
                             )?,
+                        };
+                        Ok(NamedPreparedSource {
+                            name: source.binding.name.clone(),
+                            prepared,
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -507,12 +530,25 @@ fn execute(
     input: SandboxCreateSources<'_>,
     prepared: &PreparedSourceSet,
     fence: &impl GitRestoreFence,
+    reviews: Option<&[WorktreeHandoff]>,
 ) -> Result<()> {
     require_locations(driver, input, prepared, fence)?;
-    for source in &prepared.sources {
+    if reviews.is_some_and(|reviews| {
+        reviews.len() != prepared.sources.len() || prepared.operation != SourceOperationKind::Derive
+    }) {
+        return Err(Error::Conflict(
+            "reviewed Git plans differ from Prepared source set",
+        ));
+    }
+    for (index, source) in prepared.sources.iter().enumerate() {
         match input {
             SandboxCreateSources::Baseline(_) => driver.execute_restore(&source.prepared)?,
-            SandboxCreateSources::Parent(_) => driver.execute_derive(&source.prepared)?,
+            SandboxCreateSources::Parent(_) => match reviews {
+                Some(reviews) => {
+                    driver.execute_reviewed_derive(&source.prepared, &reviews[index])?
+                }
+                None => driver.execute_derive(&source.prepared)?,
+            },
         };
     }
     Ok(())
@@ -692,6 +728,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
                     SandboxCreateSources::Baseline(anchors),
                     &approval,
                     prepare_id,
+                    None,
                 )?;
                 fence = Some(approval);
                 Ok(sources)
@@ -707,6 +744,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
                 SandboxCreateSources::Baseline(prepared.anchors()),
                 prepared.sources(),
                 &fence,
+                None,
             )
         })();
         if let Err(error) = executed {
@@ -880,6 +918,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             None,
             request_id,
             None,
+            None,
             || {
                 let (layout, baseline) = select()?;
                 Ok((layout, SandboxCreateFrom::Baseline(baseline)))
@@ -957,10 +996,45 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             Some(parent),
             request_id,
             parent_rev,
+            None,
             || Ok((select_layout()?, SandboxCreateFrom::Parent(parent))),
             |layout, input| {
                 let SandboxCreateSources::Parent(bindings) = input else {
                     return Err(Error::Conflict("expected parent sources"));
+                };
+                authorize(layout, bindings)
+            },
+        )
+    }
+
+    /// Explicit human-approved derivation, preserving each original staged
+    /// and working tree and only its reviewed untracked paths. Plans follow
+    /// the canonical named source order. The original request key retrieves
+    /// only the original result; cold recovery uses resume_sandbox_derive_exact.
+    /// No review or stored receipt is an independent physical grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_reviewed_sandbox_exact<F: GitRestoreFence>(
+        &self,
+        actor: &PrincipalId,
+        project_ref: &str,
+        parent: &str,
+        request_id: &str,
+        parent_rev: u64,
+        reviews: &[WorktreeHandoff],
+        select_layout: impl FnOnce() -> Result<SessionBinding>,
+        authorize: impl FnOnce(&SessionBinding, &[VersionedSourceBinding]) -> Result<F>,
+    ) -> Result<SandboxSnapshot> {
+        self.create_sandbox_selected(
+            actor,
+            project_ref,
+            Some(parent),
+            request_id,
+            Some(parent_rev),
+            Some(reviews),
+            || Ok((select_layout()?, SandboxCreateFrom::Parent(parent))),
+            |layout, input| {
+                let SandboxCreateSources::Parent(bindings) = input else {
+                    return Err(Error::Conflict("expected reviewed parent sources"));
                 };
                 authorize(layout, bindings)
             },
@@ -975,6 +1049,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         from: Option<&str>,
         request_id: &str,
         parent_rev: Option<u64>,
+        reviews: Option<&[WorktreeHandoff]>,
         select: impl FnOnce() -> Result<(SessionBinding, SandboxCreateFrom<'b>)>,
         authorize: impl FnOnce(&SessionBinding, SandboxCreateSources<'_>) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
@@ -990,7 +1065,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         let prepare = |prepare_id: &str, _: &str, input: SandboxCreateSources<'_>| {
             let approval = authorize(&layout, input)?;
             require_derive_layout(&layout, input, &approval)?;
-            let sources = plan(&driver, input, &approval, prepare_id)?;
+            let sources = plan(&driver, input, &approval, prepare_id, reviews)?;
             fence = Some(approval);
             Ok(sources)
         };
@@ -1016,7 +1091,13 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         let fence = fence.expect("successful Sandbox preparation called planner");
         let executed = (|| {
             prepared.revalidate(&layout)?;
-            execute(&driver, prepared.input(), prepared.sources(), &fence)
+            execute(
+                &driver,
+                prepared.input(),
+                prepared.sources(),
+                &fence,
+                reviews,
+            )
         })();
         if let Err(error) = executed {
             prepared.mark_unknown()?;
@@ -2839,6 +2920,168 @@ mod tests {
                 .unwrap()
         };
         let checkpoints_before = checkpoint_count();
+
+        // The same owner constructor retains a reviewed derive recipe.
+        // Simulate loss after Git succeeds but before Sandbox publication.
+        let reviewed_root = root.join("reviewed-derive");
+        private_dir(&reviewed_root);
+        fs::write(parent_code.join("tracked"), b"reviewed staged").unwrap();
+        git(&executable, &parent_code, &["add", "tracked"]);
+        fs::write(parent_code.join("tracked"), b"reviewed working").unwrap();
+        let reviewed_index = git(&executable, &parent_code, &["ls-files", "--stage"]);
+        let reviews = child_locations(&reviewed_root)
+            .iter()
+            .enumerate()
+            .map(|(index, location)| {
+                let repo = aw_git::Repository::discover(&executable, &location.repository).unwrap();
+                let selected = if index == 0 {
+                    vec![aw_git::RepoPath::new(b"new-child-input".to_vec()).unwrap()]
+                } else {
+                    Vec::new()
+                };
+                let plan = WorktreeHandoff::plan(&repo, &location.target, &selected).unwrap();
+                plan.reviews().unwrap();
+                plan
+            })
+            .collect::<Vec<_>>();
+        let reviewed_request = "fixture:reviewed-derive";
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fixture_fail_reviewed_derive BEFORE INSERT ON sandboxes_current
+             BEGIN SELECT RAISE(ABORT,'fixture reviewed publish failure'); END;",
+            )
+            .unwrap();
+        assert!(host
+            .derive_reviewed_sandbox_exact(
+                &actor,
+                &project,
+                parent_ref,
+                reviewed_request,
+                standalone.rev,
+                &reviews,
+                || Ok(layout(&reviewed_root)),
+                |_, sources| {
+                    assert_eq!(sources.len(), reviews.len());
+                    Ok(fence(child_locations(&reviewed_root), 4))
+                },
+            )
+            .is_err());
+        assert_eq!(
+            fs::read(reviewed_root.join("code/tracked")).unwrap(),
+            b"reviewed working"
+        );
+        assert_eq!(
+            git(
+                &executable,
+                &reviewed_root.join("code"),
+                &["show", ":tracked"]
+            ),
+            b"reviewed staged"
+        );
+        assert_eq!(
+            git(&executable, &parent_code, &["ls-files", "--stage"]),
+            reviewed_index
+        );
+        assert_eq!(
+            fs::read(reviewed_root.join("code/new-child-input")).unwrap(),
+            b"untracked parent content"
+        );
+        assert!(!reviewed_root.join("code/untracked").exists());
+        assert!(!reviewed_root.join("data/untracked").exists());
+        drop(reviews);
+        drop(store);
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fixture_fail_reviewed_derive;")
+            .unwrap();
+
+        // Recover original custody without the live plans or original bytes.
+        fs::write(parent_code.join("tracked"), b"later parent edit").unwrap();
+        let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
+        let host = GitCheckpointRestoreHost::new(&store, &driver);
+        let reviewed_child = host
+            .resume_sandbox_derive_exact(
+                &actor,
+                &project,
+                parent_ref,
+                reviewed_request,
+                &layout(&reviewed_root),
+                standalone.rev,
+                |_, _, prepared| {
+                    assert!(prepared
+                        .sources
+                        .iter()
+                        .all(|s| s.prepared.descriptor.recovery_schema == 5));
+                    Ok(fence(child_locations(&reviewed_root), 4))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reviewed_child.parent_sandbox_ref.as_deref(),
+            Some(parent_ref.as_str())
+        );
+        assert_eq!(
+            store
+                .sandbox_replay_create(&actor, &project, Some(parent_ref), reviewed_request)
+                .unwrap(),
+            Some(reviewed_child.clone())
+        );
+        assert_eq!(count_sessions(), sessions_before);
+        assert_eq!(checkpoint_count(), checkpoints_before);
+        // Replacement and retirement use the same original source custody.
+        let reviewed_replacement_locations = || {
+            let mut locations = child_locations(&reviewed_root);
+            locations[0].repository = source_root.join("code");
+            locations[0].repository_identity = identity(&locations[0].repository);
+            locations
+        };
+        let replaced = host
+            .replace_sandbox_source(
+                &actor,
+                &reviewed_child.canonical_ref,
+                reviewed_child.rev,
+                "fixture:reviewed-replacement",
+                baseline.anchors[0].clone(),
+                |_| {
+                    Ok(ReplacementFence {
+                        retained: fence(reviewed_replacement_locations(), 4),
+                        original: child_locations(&reviewed_root).remove(0),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(reviewed_root.join("code/tracked")).unwrap(),
+            b"code"
+        );
+        store
+            .sandbox_close(&actor, &replaced.canonical_ref, Some(replaced.rev))
+            .unwrap();
+        let retained = store
+            .sandbox_materialization_preparations(&actor, &replaced.canonical_ref)
+            .unwrap();
+        let implementation = store.source_driver(&driver).unwrap();
+        assert!(implementation
+            .execute_derive(&retained[1].prepared)
+            .is_err());
+        host.reconcile_closed_sandbox(&actor, &replaced.canonical_ref, |_, _, _| {
+            Ok(fence(reviewed_replacement_locations(), 4))
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&reviewed_root).unwrap().count(), 0);
+        // Restore this disposable fixture to the ordinary derive scenario.
+        git(
+            &executable,
+            &parent_code,
+            &["restore", "--staged", "tracked"],
+        );
+        fs::write(parent_code.join("tracked"), b"parent changed").unwrap();
+        assert_eq!(
+            git(&executable, &parent_code, &["ls-files", "--stage"]),
+            parent_index
+        );
+
         let derived_request = "fixture:derive-standalone";
         assert!(host
             .derive_sandbox::<Fence<'_>>(
@@ -2866,7 +3109,7 @@ mod tests {
                 "fixture:abandoned-derive",
                 |prepare_id, _, input| {
                     let implementation = store.source_driver(&driver)?;
-                    plan(&implementation, input, &approval, prepare_id)
+                    plan(&implementation, input, &approval, prepare_id, None)
                 },
             )
             .unwrap();
@@ -3918,7 +4161,7 @@ mod tests {
                 "fixture:abandoned-standalone",
                 |prepare_id, _, anchors| {
                     let implementation = store.source_driver(&driver)?;
-                    plan(&implementation, anchors, &approval, prepare_id)
+                    plan(&implementation, anchors, &approval, prepare_id, None)
                 },
             )
             .unwrap();

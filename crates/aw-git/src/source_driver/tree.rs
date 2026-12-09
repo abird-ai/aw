@@ -424,6 +424,34 @@ impl HandoffTrees {
 
     pub(super) fn read(repo: &Repository, selected: &[RepoPath], write: bool) -> Result<Self> {
         repo.guard_managed_checkout().map_err(git_error)?;
+        let listed = Self::list_untracked(repo)?;
+        Self::read_listed(repo, selected, write, &listed)
+    }
+
+    /// Cold inspection has no selection authority of its own. Read the
+    /// actual child selection; the retained digest must match exactly.
+    pub(super) fn read_materialized(repo: &Repository) -> Result<(Self, Vec<RepoPath>)> {
+        repo.guard_managed_checkout().map_err(git_error)?;
+        let listed = Self::list_untracked(repo)?;
+        let mut selected = records(&listed)?
+            .map(|path| RepoPath::new(path.to_vec()).map_err(git_error))
+            .collect::<Result<Vec<_>>>()?;
+        selected.sort_unstable();
+        super::handoff::validate_selection(&selected)?;
+        let trees = Self::read_listed(repo, &selected, false, &listed)?;
+        Ok((trees, selected))
+    }
+
+    fn list_untracked(repo: &Repository) -> Result<Vec<u8>> {
+        run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
+    }
+
+    fn read_listed(
+        repo: &Repository,
+        selected: &[RepoPath],
+        write: bool,
+        listed: &[u8],
+    ) -> Result<Self> {
         let base = head(repo)?;
         let base_tree = committed_tree(repo, &base)?;
         let staged = real_index(repo)?;
@@ -485,8 +513,7 @@ impl HandoffTrees {
             }
         }
 
-        let listed = run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-        let untracked: BTreeSet<_> = records(&listed)?.collect();
+        let untracked: BTreeSet<_> = records(listed)?.collect();
         let mut included = Vec::new();
         for path in selected {
             if !untracked.contains(path.bytes()) {

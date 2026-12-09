@@ -5,6 +5,7 @@
 
 mod handoff;
 mod restore;
+mod reviewed_derive;
 mod tree;
 
 pub use handoff::{WorktreeHandoff, WorktreeHandoffDescriptor};
@@ -33,6 +34,7 @@ const ANCHOR_SCHEMA: u32 = 2;
 const CAPTURE_RECOVERY_SCHEMA: u32 = 2;
 const RESTORE_RECOVERY_SCHEMA: u32 = 3;
 const DERIVE_RECOVERY_SCHEMA: u32 = 4;
+const REVIEWED_DERIVE_RECOVERY_SCHEMA: u32 = 5;
 
 fn key() -> DriverKey {
     DriverKey {
@@ -52,7 +54,7 @@ fn schemas() -> SourceDriverSchemas {
     SourceDriverSchemas {
         binding: schema(BINDING_SCHEMA),
         anchor: schema(ANCHOR_SCHEMA),
-        recovery: schema(DERIVE_RECOVERY_SCHEMA),
+        recovery: schema(REVIEWED_DERIVE_RECOVERY_SCHEMA),
     }
 }
 

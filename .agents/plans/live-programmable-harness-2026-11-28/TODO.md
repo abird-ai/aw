@@ -839,8 +839,9 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] `74981fc` — Qualify the real VS Code extension host, exact diff preview and version-checked buffer edit. [Executed desktop workflow](CODEX_PARITY.md#real-ide-selection-review)
 - [x] `1a72a15` — Review two unsaved ranges in distinct files on one original Turn, apply one versioned WorkspaceEdit, and refuse both changes when one document becomes stale. [Executed Node and desktop workflows](CODEX_PARITY.md#multi-file-ide-review)
 - [x] `913acb0` — Implement and qualify the explicit Git handoff primitive preserving base, staged and working trees plus selected untracked files without rewriting the original. [Real Git workflow](CODEX_PARITY.md#reviewed-dirty-source-handoff-primitive)
-- [x] Bind the existing Git Review set to the exact handoff delta and verify cold inspection using a serialized descriptor after dropping the live plan. [Real Git workflow](CODEX_PARITY.md#exact-review-and-cold-handoff-inspection)
-- [ ] Complete full IDE interaction, including explicit reviewed handoff and durable owner admission/publication using the retained descriptor; qualify the isolated hosted task with recoverable draft PR publication.
+- [x] `d1a674f` — Bind the existing Git Review set to the exact handoff delta and verify cold inspection using a serialized descriptor after dropping the live plan. [Real Git workflow](CODEX_PARITY.md#exact-review-and-cold-handoff-inspection)
+- [x] Bind explicitly reviewed derivation to the existing Sandbox Prepared custody and cold inspection/publication path. [Native host workflow](CODEX_PARITY.md#owner-managed-reviewed-derivation)
+- [ ] Complete full IDE interaction, including the explicit reviewed handoff consumer and stock owner admission surface; qualify the isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.

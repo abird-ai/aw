@@ -45,7 +45,7 @@ pub struct GitRestoreLocation {
 }
 
 impl GitRestoreLocation {
-    fn check_directories(&self) -> Result<()> {
+    pub(super) fn check_directories(&self) -> Result<()> {
         target_text(&self.target)?;
         let parent = self
             .target
@@ -73,6 +73,9 @@ pub(super) fn validate_retained_materialization(
     binding: &SourceBinding,
 ) -> Result<()> {
     match prepared.operation {
+        SourceOperationKind::Derive if super::reviewed_derive::is_reviewed(prepared) => {
+            super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?.require_binding(binding)
+        }
         SourceOperationKind::Derive => DerivePlan::decode(prepared)?.require_binding(binding),
         SourceOperationKind::Restore => RestorePlan::decode(prepared)?.require_binding(binding),
         SourceOperationKind::Capture => Err(Error::Conflict(
@@ -97,6 +100,10 @@ pub(super) fn validate_derive_input(
     prepared: &PreparedSourceOperation,
     binding: &SourceBinding,
 ) -> Result<()> {
+    if super::reviewed_derive::is_reviewed(prepared) {
+        return super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?
+            .require_input(binding);
+    }
     if DerivePlan::decode(prepared)?.capture.binding != *binding {
         return Err(Error::Conflict(
             "Git derive descriptor differs from original binding",
@@ -546,7 +553,7 @@ fn check_destination(repo: &Repository, target: &Path, exact_occupant: bool) -> 
     Ok(())
 }
 
-fn lock_reason(prepared: &PreparedSourceOperation) -> String {
+pub(super) fn lock_reason(prepared: &PreparedSourceOperation) -> String {
     format!("aw-restore-v1:{}", prepared.descriptor.prepared_identity)
 }
 
@@ -654,7 +661,7 @@ fn require_released(
     require_released_at(origin, &plan.target, &plan.parent_stamp, prepared)
 }
 
-fn require_released_at(
+pub(super) fn require_released_at(
     origin: &Repository,
     target: &Path,
     expected_parent: &str,
@@ -813,6 +820,16 @@ fn remove_verified_restore(
     plan: &RestorePlan,
     prepared: &PreparedSourceOperation,
 ) -> Result<()> {
+    remove_verified_worktree(origin, child, &plan.target, &plan.parent_stamp, prepared)
+}
+
+pub(super) fn remove_verified_worktree(
+    origin: &Repository,
+    child: &Repository,
+    target: &Path,
+    expected_parent: &str,
+    prepared: &PreparedSourceOperation,
+) -> Result<()> {
     let admin = child.git_dir.clone();
     // Keep the original lock marker until Git removes the worktree.
     // Git requires two force flags for a locked checkout (and a dirty
@@ -825,15 +842,14 @@ fn remove_verified_restore(
         "--force",
         "--force",
         "--",
-        target_text(&plan.target)?,
+        target_text(target)?,
     ]
     .map(OsString::from);
     run_os(origin, &args, None, None).map_err(|_| {
         Error::Conflict("Git restore retirement uncertain; inspect original materialization")
     })?;
-    plan.check_parent()?;
     absent(&admin)?;
-    require_released(origin, plan, prepared)
+    require_released_at(origin, target, expected_parent, prepared)
 }
 
 impl GitSourceDriver {
@@ -912,6 +928,11 @@ impl GitSourceDriver {
         prepared: &PreparedSourceOperation,
         binding: &SourceBinding,
     ) -> Result<()> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            let plan = super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?;
+            plan.require_binding(binding)?;
+            return plan.verify_location(self, location);
+        }
         if prepared.operation == SourceOperationKind::Derive {
             let plan = DerivePlan::decode(prepared)?;
             plan.require_binding(binding)?;
@@ -991,6 +1012,11 @@ impl GitSourceDriver {
         binding: &SourceBinding,
         prepared: &PreparedSourceOperation,
     ) -> Result<()> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            let plan = super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?;
+            plan.require_input(binding)?;
+            return plan.verify_location(self, location);
+        }
         let plan = DerivePlan::decode(prepared)?;
         if plan.capture.binding != *binding {
             return Err(Error::Denied(
@@ -1003,6 +1029,11 @@ impl GitSourceDriver {
     /// First attempt only. Both effects belong to the original descriptor;
     /// a retained capture or partial child is never permission to retry.
     pub fn execute_derive(&self, prepared: &PreparedSourceOperation) -> Result<SourceBinding> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            return Err(Error::Denied(
+                "reviewed Git derivation requires its live first-attempt plan",
+            ));
+        }
         let plan = DerivePlan::decode(prepared)?;
         plan.check_parent()?;
         let repo = self.binding_repository(&plan.capture.binding)?;
@@ -1015,6 +1046,10 @@ impl GitSourceDriver {
         &self,
         prepared: &PreparedSourceOperation,
     ) -> Result<RecoveryInspection<SourceBinding>> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            return super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?
+                .inspect(self, prepared);
+        }
         let plan = DerivePlan::decode(prepared)?;
         let Ok((_, Some(anchor))) = plan.retained(self) else {
             return Ok(RecoveryInspection::Unknown);
@@ -1027,6 +1062,10 @@ impl GitSourceDriver {
         prepared: &PreparedSourceOperation,
         binding: &SourceBinding,
     ) -> Result<()> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            return super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?
+                .revalidate(self, prepared, binding);
+        }
         let plan = DerivePlan::decode(prepared)?;
         let (_, anchor) = plan.retained(self)?;
         let anchor = anchor.ok_or(Error::Conflict("Git derived retention unavailable"))?;
@@ -1046,6 +1085,10 @@ impl GitSourceDriver {
         prepared: &PreparedSourceOperation,
         published: Option<&SourceBinding>,
     ) -> Result<()> {
+        if super::reviewed_derive::is_reviewed(prepared) {
+            return super::reviewed_derive::ReviewedDerivePlan::decode(prepared)?
+                .release(self, prepared, published);
+        }
         let plan = DerivePlan::decode(prepared)?;
         if let Some(binding) = published {
             plan.require_binding(binding)?;

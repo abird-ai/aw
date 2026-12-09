@@ -71,7 +71,7 @@ impl WorktreeHandoffDescriptor {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    fn require_location(&self, origin: &Repository, target: &Path) -> Result<()> {
+    pub(super) fn require_location(&self, origin: &Repository, target: &Path) -> Result<()> {
         self.validate()?;
         if self.identity_at(origin, target)? != self.identity {
             return Err(Error::Conflict(
@@ -91,29 +91,52 @@ impl WorktreeHandoffDescriptor {
         Ok(())
     }
 
+    pub(super) fn from_trees(
+        origin: &Repository,
+        target: &Path,
+        selected: Vec<RepoPath>,
+        trees: &HandoffTrees,
+    ) -> Result<Self> {
+        validate_selection(&selected)?;
+        let mut descriptor = Self {
+            version: 1,
+            identity: String::new(),
+            base: trees.base.clone(),
+            staged: trees.staged.fingerprint(),
+            working: trees.working.fingerprint(),
+            selected,
+        };
+        descriptor.identity = descriptor.identity_at(origin, target)?;
+        Ok(descriptor)
+    }
+
     fn marker(&self) -> String {
         format!("aw-handoff-v1:{}", self.identity)
     }
 
-    fn linked_checkout(&self, origin: &Repository, target: &Path) -> Result<Repository> {
+    fn linked_checkout(
+        &self,
+        origin: &Repository,
+        target: &Path,
+        marker: &str,
+    ) -> Result<Repository> {
         self.require_location(origin, target)?;
-        check_linked_target(target)?;
-        let child = Repository::discover(origin.git(), target).map_err(git_error)?;
-        validate_linked_worktree(origin, &child, target, &self.base, &self.marker())?;
-        Ok(child)
+        linked_checkout(origin, target, &self.base, marker)
     }
 
-    fn verify_checkout(
+    pub(super) fn verify_checkout(
         &self,
         origin: &Repository,
         child: &Repository,
         target: &Path,
         trees: &HandoffTrees,
+        operation: &str,
+        marker: &str,
     ) -> Result<()> {
-        PrivateIndexes::require_absent(child, &self.identity)?;
+        PrivateIndexes::require_absent(child, operation)?;
         verify_restored(child, &trees.staged, &trees.working)?;
         self.require_location(origin, target)?;
-        validate_linked_worktree(origin, child, target, &self.base, &self.marker())
+        validate_linked_worktree(origin, child, target, &self.base, marker)
     }
 
     /// Read-only cold recovery under fresh independent physical authority.
@@ -122,15 +145,28 @@ impl WorktreeHandoffDescriptor {
     /// Missing, partial, modified or mismatched materialization is an error,
     /// never a reason to retry or remove the destination.
     pub fn inspect(&self, origin: &Repository, target: &Path) -> Result<Repository> {
-        let child = self.linked_checkout(origin, target)?;
+        let marker = self.marker();
+        let child = self.linked_checkout(origin, target, &marker)?;
         let trees = HandoffTrees::read(&child, &self.selected, false)?;
         self.require_trees(&trees)?;
-        self.verify_checkout(origin, &child, target, &trees)?;
+        self.verify_checkout(origin, &child, target, &trees, &self.identity, &marker)?;
         Ok(child)
     }
 }
 
-fn validate_selection(selected: &[RepoPath]) -> Result<()> {
+pub(super) fn linked_checkout(
+    origin: &Repository,
+    target: &Path,
+    base: &str,
+    marker: &str,
+) -> Result<Repository> {
+    check_linked_target(target)?;
+    let child = Repository::discover(origin.git(), target).map_err(git_error)?;
+    validate_linked_worktree(origin, &child, target, base, marker)?;
+    Ok(child)
+}
+
+pub(super) fn validate_selection(selected: &[RepoPath]) -> Result<()> {
     // Bound the persisted recipe and its literal path-byte representation.
     if selected.len() > crate::MAX_ROWS {
         return Err(Error::Limit("too many selected Git paths"));
@@ -172,15 +208,7 @@ impl WorktreeHandoff {
         validate_selection(&selected)?;
         let trees = HandoffTrees::read(origin, &selected, false)?;
         verify_commit_tree(origin, &trees.base)?;
-        let mut descriptor = WorktreeHandoffDescriptor {
-            version: 1,
-            identity: String::new(),
-            base: trees.base,
-            staged: trees.staged.fingerprint(),
-            working: trees.working.fingerprint(),
-            selected,
-        };
-        descriptor.identity = descriptor.identity_at(origin, target)?;
+        let descriptor = WorktreeHandoffDescriptor::from_trees(origin, target, selected, &trees)?;
         Ok(Self {
             origin: origin.clone(),
             target: target.to_owned(),
@@ -200,6 +228,15 @@ impl WorktreeHandoff {
         &self.descriptor.base
     }
 
+    pub(super) fn require_origin(&self, origin: &Repository, target: &Path) -> Result<()> {
+        if self.origin.git() != origin.git() || self.target != target {
+            return Err(Error::Denied(
+                "reviewed handoff differs from approved Git execution",
+            ));
+        }
+        self.descriptor.require_location(origin, target)
+    }
+
     pub fn target(&self) -> &Path {
         &self.target
     }
@@ -216,7 +253,7 @@ impl WorktreeHandoff {
         self.descriptor.working.clone()
     }
 
-    fn observe(&self, write: bool) -> Result<HandoffTrees> {
+    pub(super) fn observe(&self, write: bool) -> Result<HandoffTrees> {
         let trees = HandoffTrees::read(&self.origin, self.selected_untracked(), write)?;
         self.descriptor.require_trees(&trees)?;
         Ok(trees)
@@ -277,11 +314,14 @@ impl WorktreeHandoff {
 
     /// Materialize only the approved trees, never the original checkout.
     pub fn execute(&self) -> Result<Repository> {
+        self.execute_marked(self.identity(), &self.descriptor.marker())
+    }
+
+    pub(super) fn execute_marked(&self, operation: &str, marker: &str) -> Result<Repository> {
         let descriptor = &self.descriptor;
         descriptor.require_location(&self.origin, &self.target)?;
         check_fresh(&self.origin, &self.target)?;
-        let marker = descriptor.marker();
-        require_lock_absent(&self.origin, &marker)?;
+        require_lock_absent(&self.origin, marker)?;
         self.observe(false)?;
         verify_commit_tree(&self.origin, self.base())?;
         // Persist approved blobs and retain that exact observation.
@@ -291,8 +331,8 @@ impl WorktreeHandoff {
         if head(&self.origin)? != self.base() {
             return Err(Error::Conflict("Git handoff base changed"));
         }
-        register_empty_worktree(&self.origin, &self.target, self.base(), &marker)?;
-        let child = descriptor.linked_checkout(&self.origin, &self.target)?;
+        register_empty_worktree(&self.origin, &self.target, self.base(), marker)?;
+        let child = descriptor.linked_checkout(&self.origin, &self.target, marker)?;
         let index = require_empty_checkout(&child)?;
         trees
             .staged
@@ -300,7 +340,7 @@ impl WorktreeHandoff {
         if trees.working == trees.staged {
             checkout_index(&child, &index)?;
         } else {
-            let private = PrivateIndexes::create(&child, self.identity())?;
+            let private = PrivateIndexes::create(&child, operation)?;
             let working_index = private.index(1);
             trees
                 .working
@@ -308,7 +348,14 @@ impl WorktreeHandoff {
             checkout_index(&child, &working_index)?;
             private.finish()?;
         }
-        descriptor.verify_checkout(&self.origin, &child, &self.target, &trees)?;
+        descriptor.verify_checkout(
+            &self.origin,
+            &child,
+            &self.target,
+            &trees,
+            operation,
+            marker,
+        )?;
         Ok(child)
     }
 
