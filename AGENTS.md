@@ -41,24 +41,17 @@ follow the markers below.
 
 ## Store hygiene (Nix)
 
-- Never pass a filesystem path to `builtins.getFlake`. `"path:/abs/repo"`,
-  `"/abs/repo"` and `(toString ./.)` take the path fetcher, which copies the
-  entire working tree into the store — `.git/`, `target/`, and every
-  git-ignored file — on each call. Because that content changes, each call
-  hashes differently: nothing deduplicates, caches or is reused, and every
-  copy survives until a manual GC. Measured here: 13-86 GiB per call, roughly
-  200 GiB/day during a per-host eval loop.
-  - Use `"git+file:///abs/repo"` (tracked files only, stable hash), or pass the
-    flake's own `self` from inside the flake.
-  - CLI refs are different and safe: `nix build .`, `nix build /abs/repo` and
-    `nix flake metadata <path>` auto-detect a git work tree.
-  - Keep build output out of the flake tree (e.g. `CARGO_TARGET_DIR` outside the
-    repository) so a slip cannot copy gigabytes of `target/`.
-- Do not leave build-result symlinks inside a repository's `target/`
-  (`target/<name> -> /nix/store/...`). They are indirect GC roots: they pin
-  store paths indefinitely, `du -sh` reports their target's size, and
-  mtime-based cleanup never selects them (they carry the store's
-  `1970-01-01` timestamp).
+- Never pass a filesystem path to `builtins.getFlake` (`"/abs/repo"`,
+  `"path:/abs/repo"`, `(toString ./.)`): it uses the path fetcher, copying the
+  whole worktree (`.git/`, `target/`, ignored files) into the store per call.
+  Since content changes, every call re-hashes — no dedup, cache or reuse — and
+  copies persist until manual GC (measured 13-86 GiB/call, ~200 GiB/day in
+  per-host eval loops). Use `"git+file:///abs/repo"` (tracked only, stable hash)
+  or the flake's `self`; keep build output out of the tree (`CARGO_TARGET_DIR`).
+  CLI refs (`nix build .`, `/abs/repo`, `nix flake metadata <path>`) are safe:
+  they detect the git tree.
+- Never leave `target/<name> -> /nix/store/...` symlinks: indirect GC roots that
+  pin store paths forever; `du` and mtime cleanup never reclaim them.
 
 <!-- END common -->
 
