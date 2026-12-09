@@ -6,6 +6,39 @@ No HTTP client, model provider, agent loop, filesystem tool, SQLite or UI is a d
 
 `Client::connect` opens an explicit socket; `snapshot` reads state; `call` submits typed commands; `start_follow`/`next_event` observe one run. Use another authenticated connection for cancellation while following. An ambiguous call is not automatically retried. Retain the exact `PromptInput` and use lookup-only `PromptStatus` on reconnect. Model credentials remain in the configured owner in this phase; the personal local inference bridge is future work.
 
+For a saved prompt, retain its original owner instance and exact
+`PromptInput`. `client.observe_prompt(&original_instance, original_input,
+|packet| { /* render matching live event */ Ok(()) })` checks the original
+receipt, observes only the matching live run on the same instance, then
+returns its exact `PromptStatus`. On a cold reopen it performs only
+fingerprint lookup. Callback failure detaches; it never cancels, retries,
+or submits anything. Use the final linked Turn, not a later snapshot's
+last answer.
+
+Same-Turn steering uses `Command::Steer(ComposerCommand)` on an owner
+advertising `prompt-steer`. Inspect a fresh gesture key for the Input plan
+revision, confirm the exact `pending.steer` target, then send the original
+command using another connection if following a run. Inspect the same
+gesture after reply loss; acceptance and delivery are distinct. See the
+[ordinary command and steering contract](../../.agents/docs/LOCAL-PROTOCOL.md#ordinary-commands-and-same-turn-steering).
+`Pending::steer` is optional for older owners.
+
+The same contract serves `Command::Followup(ComposerCommand)` with
+`prompt-followup`: inspect the original queue receipt, and explicitly
+resume only its pristine pending Input. `Command::Question(QuestionCommand)`
+uses `prompt-question`, the exact original tool call and Turn, and
+the existing answer/skip gate. Inspect original keys/call IDs after
+reconnect; do not replay a decision on a replacement owner. Neither
+capability grants tools or removes inspection requirements.
+
+`Command::Approval(ApprovalCommand)` uses `prompt-approval` on the
+same private owner. `Pending::approval` optionally identifies the
+original call and digest. Inspect the complete proposal before an
+explicit approve-once or decline decision. Inspect the same original
+reference for recovery; an approved/consumed admission is not evidence
+that the tool succeeded. The owner retains its existing grant,
+expiry and single-consumption checks.
+
 See [owner contract](../../.agents/docs/LOCAL-OWNER.md) and [protocol](../../.agents/docs/LOCAL-PROTOCOL.md) for the Unix socket v1 surface.
 
 ## Attach to a running Linux owner

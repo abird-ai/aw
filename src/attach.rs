@@ -12,8 +12,8 @@ use std::{
 
 #[derive(ClapArgs, Debug)]
 #[command(group(clap::ArgGroup::new("control_attachment")
-    .args(["control_origin", "control_stdio"])
-    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit"])))]
+    .args(["control_origin", "control_stdio", "control_command"])
+    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe", "command"])))]
 pub(crate) struct Args {
     /// Explicit context command JSON file. Provider credentials remain at their executor.
     #[arg(long)]
@@ -26,6 +26,9 @@ pub(crate) struct Args {
     /// Relay Control v2 over stdin/stdout for this exact Agent on the running owner.
     #[arg(long, value_name = "ORIGIN")]
     control_stdio: Option<aw_control::AgentRef>,
+    /// Execute one typed Control Job request on the exact Agent using the SDK.
+    #[arg(long, value_name = "ORIGIN")]
+    control_command: Option<aw_control::AgentRef>,
     /// Look up a prompt receipt by its original request ID, including a settled structured answer.
     #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id"])]
     receipt: Option<String>,
@@ -35,6 +38,12 @@ pub(crate) struct Args {
     /// Submit one exact owner-bound PromptInput JSON from stdin; print its acceptance receipt.
     #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt"])]
     submit: bool,
+    /// Inspect one exact original PromptInput JSON from stdin; stream native packets as JSON lines.
+    #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit"])]
+    observe: bool,
+    /// Execute one explicit ordinary native command from piped JSON on the pinned owner.
+    #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe"])]
+    command: bool,
     /// Send one prompt. stdin is read only with --output-print and no --attach-send.
     #[arg(long, conflicts_with_all=["snapshot", "sessions", "tree", "inspect"])]
     send: Option<String>,
@@ -67,7 +76,65 @@ struct Submission {
     input: PromptInput,
 }
 
-fn read_submission() -> Result<Submission> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandSubmission {
+    expected_instance: String,
+    command: Command,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSubmission {
+    expected_instance: String,
+    request: aw_control::Request,
+}
+
+// The wire request is shared with SDK/MCP; this adapter only selects the
+// existing typed Job methods. No new dispatch or observation authority.
+async fn control_job_command(
+    client: &mut aw_client::LocalControlClient,
+    request: aw_control::Request,
+) -> aw_client::Result<aw_control::ResultValue> {
+    use aw_control::{Call, JobListPage, ResultValue, SendJobRequest, StreamReadPage};
+    let key = request.operation_key;
+    let required_key = || key.ok_or(aw_client::Error::Protocol("Job operation key required"));
+    Ok(match request.call {
+        Call::SystemDescribe(_) => ResultValue::SystemDescribe(client.describe().await?),
+        Call::JobsList(request) => {
+            ResultValue::JobsList(JobListPage::Children(client.jobs_list(request).await?))
+        }
+        Call::JobsListTurns(request) => {
+            ResultValue::JobsList(JobListPage::Turns(client.jobs_list_turns(request).await?))
+        }
+        Call::JobsGet(request) => ResultValue::JobsGet(client.jobs_get(request).await?),
+        Call::JobsRead(request) => {
+            ResultValue::JobsRead(StreamReadPage::Text(client.jobs_read(request).await?))
+        }
+        Call::JobsReadBinary {
+            request,
+            for_ack: false,
+        } => ResultValue::JobsRead(StreamReadPage::Binary(
+            client.jobs_read_binary(request).await?,
+        )),
+        Call::JobsCancel(request) => {
+            ResultValue::JobsCancel(client.jobs_cancel(required_key()?, request).await?)
+        }
+        Call::JobsSend(request @ SendJobRequest::Process { .. }) => {
+            ResultValue::JobsSend(Box::new(client.jobs_send(required_key()?, request).await?))
+        }
+        Call::OperationsGet(request) => {
+            ResultValue::OperationsGet(client.operation(&request.operation_key).await?)
+        }
+        _ => {
+            return Err(aw_client::Error::Protocol(
+                "unsupported Job adapter command",
+            ))
+        }
+    })
+}
+
+fn read_submission<T: serde::de::DeserializeOwned>() -> Result<T> {
     if io::stdin().is_terminal() {
         return Err(Error::Config(
             "attach submission requires piped JSON".into(),
@@ -103,6 +170,15 @@ fn json(value: &impl serde::Serialize) -> Result<()> {
     writeln!(io::stdout(), "{shown}")?;
     Ok(())
 }
+// Use the existing native Packet envelope. The final Result contains the
+// exact PromptStatus, not the latest turn in a possibly switched view.
+fn json_packet(output: &mut impl Write, packet: &Packet) -> aw_client::Result<()> {
+    serde_json::to_writer(&mut *output, packet)
+        .map_err(|error| aw_client::Error::Io(io::Error::other(error)))?;
+    output.write_all(b"\n").map_err(client_io)?;
+    output.flush().map_err(client_io)
+}
+
 fn client_io(error: io::Error) -> aw_client::Error {
     aw_client::Error::Io(error)
 }
@@ -533,8 +609,41 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
         relay_control(socket.into_std()?)?;
         return Ok(0);
     }
+    if let Some(origin) = &args.control_command {
+        let submission: ControlSubmission = read_submission()?;
+        let result = rt
+            .block_on(async {
+                let client = Client::connect(&args.socket).await?;
+                if client.hello().instance != submission.expected_instance {
+                    return Err(aw_client::Error::Protocol(
+                        "original owner instance changed; command not started",
+                    ));
+                }
+                let mut client = client.into_control(origin).await?;
+                control_job_command(&mut client, submission.request).await
+            })
+            .map_err(convert)?;
+        json(&result)?;
+        return Ok(0);
+    }
+    if args.command {
+        let request: CommandSubmission = read_submission()?;
+        let result: Value = rt
+            .block_on(async {
+                let mut client = Client::connect(&args.socket).await?;
+                if client.hello().instance != request.expected_instance {
+                    return Err(aw_client::Error::Protocol(
+                        "original owner instance changed; command not started",
+                    ));
+                }
+                client.call(request.command).await
+            })
+            .map_err(convert)?;
+        json(&result)?;
+        return Ok(0);
+    }
     if args.submit {
-        let submission = read_submission()?;
+        let submission: Submission = read_submission()?;
         let result: Receipt = rt
             .block_on(async {
                 let mut client = Client::connect(&args.socket).await?;
@@ -547,6 +656,26 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
             })
             .map_err(convert)?;
         json(&result)?;
+        return Ok(0);
+    }
+    if args.observe {
+        if io::stdout().is_terminal() {
+            return Err(Error::Config(
+                "attach observation requires piped JSON output".into(),
+            ));
+        }
+        let original: Submission = read_submission()?;
+        let mut output = io::stdout().lock();
+        rt.block_on(async {
+            let mut client = Client::connect(&args.socket).await?;
+            let result = client
+                .observe_prompt(&original.expected_instance, original.input, |packet| {
+                    json_packet(&mut output, &packet)
+                })
+                .await?;
+            json_packet(&mut output, &Packet::Result { value: result })
+        })
+        .map_err(convert)?;
         return Ok(0);
     }
     if let Some(request_id) = args.receipt {

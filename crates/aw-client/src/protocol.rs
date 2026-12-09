@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u16 = 1;
+/// The same original-Actor staged Input steering used by the web owner.
+pub const PROMPT_STEER: &str = "prompt-steer";
+/// Original queued Input admission, inspection and explicit resume.
+pub const PROMPT_FOLLOWUP: &str = "prompt-followup";
+/// Original question tool decision and receipt lookup.
+pub const PROMPT_QUESTION: &str = "prompt-question";
+/// Inspect and decide an original private foreground tool approval.
+pub const PROMPT_APPROVAL: &str = "prompt-approval";
 /// Hello capability for an exclusive transition from this protocol to bound Control v2.
 pub const CONTROL_V2: &str = "control-v2";
 /// Same-user stream upgrade to the bound owner's MCP submission Tasks profile.
@@ -138,6 +146,14 @@ pub enum Command {
     PromptReceipt {
         request_id: String,
     },
+    /// Stage/send or inspect an exact same-Turn steer.
+    Steer(ComposerCommand),
+    /// Queue, inspect or explicitly resume the original follow-up Input.
+    Followup(ComposerCommand),
+    /// Inspect or resolve the original question tool call.
+    Question(QuestionCommand),
+    /// Inspect or decide the exact original native tool proposal.
+    Approval(ApprovalCommand),
     Cancel {
         run_id: u64,
     },
@@ -166,6 +182,134 @@ pub enum Command {
     Follow {
         run_id: u64,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComposerCommand {
+    Inspect {
+        request_id: String,
+        key: String,
+    },
+    Send {
+        request_id: String,
+        key: String,
+        expected_instance: String,
+        run_id: u64,
+        turn_id: u64,
+        inputs_revision: u64,
+        text: String,
+    },
+    Resume {
+        request_id: String,
+        key: String,
+        expected_instance: String,
+        expected_revision: u64,
+    },
+}
+
+impl ComposerCommand {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let (request, key) = self.ids();
+        validate_prompt_id(request)?;
+        validate_prompt_id(key)
+    }
+
+    pub fn ids(&self) -> (&str, &str) {
+        match self {
+            Self::Inspect { request_id, key }
+            | Self::Send {
+                request_id, key, ..
+            }
+            | Self::Resume {
+                request_id, key, ..
+            } => (request_id, key),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionCommand {
+    Inspect {
+        request_id: String,
+        call_id: String,
+    },
+    Skip {
+        request_id: String,
+        call_id: String,
+        expected_instance: String,
+        run_id: u64,
+        turn_id: u64,
+    },
+    Answer {
+        request_id: String,
+        call_id: String,
+        expected_instance: String,
+        run_id: u64,
+        turn_id: u64,
+        inputs_revision: u64,
+        text: String,
+    },
+}
+
+impl QuestionCommand {
+    pub fn ids(&self) -> (&str, &str) {
+        match self {
+            Self::Inspect {
+                request_id,
+                call_id,
+            }
+            | Self::Skip {
+                request_id,
+                call_id,
+                ..
+            }
+            | Self::Answer {
+                request_id,
+                call_id,
+                ..
+            } => (request_id, call_id),
+        }
+    }
+
+    pub fn target(&self) -> Option<(&str, u64, u64)> {
+        match self {
+            Self::Inspect { .. } => None,
+            Self::Answer {
+                expected_instance,
+                run_id,
+                turn_id,
+                ..
+            }
+            | Self::Skip {
+                expected_instance,
+                run_id,
+                turn_id,
+                ..
+            } => Some((expected_instance, *run_id, *turn_id)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    Inspect,
+    Approve,
+    Decline,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalCommand {
+    pub action: ApprovalAction,
+    pub request_id: String,
+    pub call_id: String,
+    pub request_sha256: String,
+    pub expected_instance: Option<String>,
+    pub run_id: Option<u64>,
+    pub turn_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +419,9 @@ impl Command {
             }
             Self::ContextCancel { request_id } => label(request_id, 128),
             Self::PromptReceipt { request_id } => validate_prompt_id(request_id),
+            Self::Steer(command) | Self::Followup(command) => command.validate(),
+            Self::Question(command) => validate_prompt_id(command.ids().0),
+            Self::Approval(command) => validate_prompt_id(&command.request_id),
             Self::Prompt(p) | Self::PromptStatus { original: p } => p.validate(),
             Self::Inspect { session_id, branch }
             | Self::Open {
@@ -378,8 +525,24 @@ pub struct AccountChoice {
     pub inference_executor: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SteerTarget {
+    pub request_id: String,
+    pub turn_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalRef {
+    pub call_id: String,
+    pub request_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pending {
     pub run_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRef>,
     pub prompt: String,
     pub answer: String,
     #[serde(default)]

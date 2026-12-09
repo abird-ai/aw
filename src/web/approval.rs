@@ -353,45 +353,25 @@ impl ToolApprovalResponder for Responder {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Action {
-    Inspect,
-    Approve,
-    Decline,
-}
+use aw_client::protocol::{ApprovalAction as Action, ApprovalCommand as Command};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Command {
-    action: Action,
-    request_id: String,
-    call_id: String,
-    request_sha256: String,
-    expected_instance: Option<String>,
-    run_id: Option<u64>,
-    turn_id: Option<u64>,
-}
-
-impl Command {
-    fn waiting<'a>(&self, state: &'a SessionState) -> Option<&'a Arc<Waiting>> {
-        let ForegroundRun::Web {
-            receipt,
-            approval: Some(wait),
-            cancel,
-            ..
-        } = state.running.as_ref()?
-        else {
-            return None;
-        };
-        let pending = state.snapshot.pending.as_ref()?;
-        (!cancel.is_cancelled()
-            && *receipt == pending.run_id
-            && pending.steer.as_ref()?.request_id == self.request_id
-            && wait.reference.call_id == self.call_id
-            && wait.reference.request_sha256 == self.request_sha256)
-            .then_some(wait)
-    }
+fn waiting<'a>(cmd: &Command, state: &'a SessionState) -> Option<&'a Arc<Waiting>> {
+    let ForegroundRun::Web {
+        receipt,
+        approval: Some(wait),
+        cancel,
+        ..
+    } = state.running.as_ref()?
+    else {
+        return None;
+    };
+    let pending = state.snapshot.pending.as_ref()?;
+    (!cancel.is_cancelled()
+        && *receipt == pending.run_id
+        && pending.steer.as_ref()?.request_id == cmd.request_id
+        && wait.reference.call_id == cmd.call_id
+        && wait.reference.request_sha256 == cmd.request_sha256)
+        .then_some(wait)
 }
 
 #[cfg(feature = "surfaces")]
@@ -406,7 +386,7 @@ async fn read_review_base(
     let (wait, epoch) = {
         let state = lock(&app.0.session.state);
         (
-            cmd.waiting(&state)?.clone(),
+            waiting(cmd, &state)?.clone(),
             state.snapshot.instance.clone(),
         )
     };
@@ -463,7 +443,7 @@ fn perform(
         let state = lock(&session.state);
         (
             state.snapshot.instance.clone(),
-            cmd.waiting(&state).cloned(),
+            waiting(&cmd, &state).cloned(),
         )
     };
     let open = wait
@@ -569,6 +549,10 @@ pub(super) async fn handle(
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(cmd) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid approval action"))?;
+    execute_command(&app, cmd).await.map(Json)
+}
+
+pub(super) async fn execute_command(app: &AppState, cmd: Command) -> ApiResult<serde_json::Value> {
     validate_prompt_id(&cmd.request_id)?;
     if cmd.call_id.is_empty()
         || cmd.call_id.len() > aw_agent_kernel::turn::MAX_CALL_ID_BYTES
@@ -585,14 +569,14 @@ pub(super) async fn handle(
         ));
     }
     #[cfg(feature = "surfaces")]
-    let review = read_review_base(&app, &cmd).await;
+    let review = read_review_base(app, &cmd).await;
     #[cfg(not(feature = "surfaces"))]
     let review = None;
     let worker = app.clone();
     // Reauthorize the original Store receipt and the live wait after any Files read.
     let reply = store_work(move || perform(&worker, cmd, review)).await?;
-    if !auth_alive(&app) {
+    if !auth_alive(app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "browser access expired"));
     }
-    Ok(Json(reply))
+    Ok(reply)
 }

@@ -513,6 +513,20 @@ impl Client {
         {
             return Err(Error::Protocol("local owner does not offer Control v2"));
         }
+        let composer_capability = match &command {
+            Command::Steer(_) => Some(protocol::PROMPT_STEER),
+            Command::Followup(_) => Some(protocol::PROMPT_FOLLOWUP),
+            Command::Question(_) => Some(protocol::PROMPT_QUESTION),
+            Command::Approval(_) => Some(protocol::PROMPT_APPROVAL),
+            _ => None,
+        };
+        if composer_capability
+            .is_some_and(|required| !self.hello.capabilities.iter().any(|c| c == required))
+        {
+            return Err(Error::Protocol(
+                "local owner does not offer the selected composer action",
+            ));
+        }
         command.validate().map_err(Error::Protocol)?;
         if matches!(command, Command::Hello) {
             return Err(Error::Protocol("handshake already completed"));
@@ -605,6 +619,79 @@ impl Client {
             }
         }
     }
+    /// Observe the exact saved prompt, returning its authoritative
+    /// PromptStatus. Live run numbers are instance-local. After owner
+    /// replacement, recover only by the original input fingerprint.
+    /// No submission or cancellation; callback failure detaches.
+    pub async fn observe_prompt(
+        &mut self,
+        original_instance: &str,
+        original: PromptInput,
+        mut observe: impl FnMut(Packet) -> Result<()>,
+    ) -> Result<Value> {
+        let (session, branch) = original
+            .session_id
+            .as_deref()
+            .zip(original.branch_id.as_deref())
+            .ok_or(Error::Protocol(
+                "exact observation requires a saved Session and branch",
+            ))?;
+        let status = Command::PromptStatus {
+            original: original.clone(),
+        };
+        let result: Value = self.call(status.clone()).await?;
+        if result["found"].as_bool() != Some(true) || result["durable"].as_bool() != Some(true) {
+            return Ok(result);
+        }
+        if result["receipt"]["session_id"].as_str() != Some(session)
+            || result["receipt"]["branch_id"].as_str() != Some(branch)
+        {
+            return Err(Error::Protocol("original receipt target changed"));
+        }
+        if result["receipt"]["state"] != "accepted" || self.hello.instance != original_instance {
+            return Ok(result);
+        }
+        let run = result["receipt"]["run_id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .ok_or(Error::Protocol("invalid original receipt run ID"))?;
+        drop(result);
+        let mut matching = false;
+        self.follow(run, |packet| {
+            match &packet {
+                Packet::Event { event, data, .. } if event == "snapshot" => {
+                    matching = data["instance"].as_str() == Some(original_instance)
+                        && data["saved"]["session_id"].as_str() == Some(session)
+                        && data["saved"]["branch_id"].as_str() == Some(branch)
+                        && data["pending"]["run_id"].as_u64() == Some(run);
+                    // The end snapshot may contain a different active view.
+                    if matching {
+                        observe(packet)?;
+                    }
+                }
+                Packet::Event { event, data, .. } if matching && event == "delta" => {
+                    if data["run_id"].as_u64() != Some(run) {
+                        return Err(Error::Protocol("unexpected observation run"));
+                    }
+                    observe(packet)?;
+                }
+                Packet::End { reason } => {
+                    let revoked = reason.starts_with("context_revoked");
+                    observe(packet)?;
+                    if revoked {
+                        return Err(Error::Protocol(
+                            "context revoked; discard cached derived content",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .await?;
+        self.call(status).await
+    }
+
     /// Convenience observer. Returning an error detaches locally without
     /// claiming the owner stopped. Do not use observation as an approval hook.
     pub async fn follow(

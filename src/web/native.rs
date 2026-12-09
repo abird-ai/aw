@@ -98,6 +98,16 @@ fn hello(
     ];
     #[cfg(feature = "structured-output")]
     capabilities.push("prompt-output-schema".into());
+    if app.0.session.store.is_some() {
+        capabilities.extend([
+            protocol::PROMPT_STEER.into(),
+            protocol::PROMPT_FOLLOWUP.into(),
+            protocol::PROMPT_QUESTION.into(),
+        ]);
+        if !app.0.owned_sessions_only {
+            capabilities.push(protocol::PROMPT_APPROVAL.into());
+        }
+    }
     if let Some(control) = control {
         capabilities.extend([
             protocol::CONTROL_V2.into(),
@@ -493,6 +503,12 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         }
         Command::PromptStatus { original } => receipt_status(app, original).await,
         Command::PromptReceipt { request_id } => read_prompt_receipt(app, request_id).await,
+        Command::Steer(command) => as_value(composer_input::native_steer(app, command).await?),
+        Command::Followup(command) => {
+            as_value(composer_input::native_followup(app, command).await?)
+        }
+        Command::Question(command) => composer_input::question::execute_command(app, command).await,
+        Command::Approval(command) => approval::execute_command(app, command).await,
         Command::Cancel { run_id } => Ok(cancel(
             State(app.clone()),
             Ok(Json(CancelCommand {

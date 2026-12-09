@@ -37,43 +37,7 @@ impl Action {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Command {
-    Inspect {
-        request_id: String,
-        key: String,
-    },
-    Send {
-        request_id: String,
-        key: String,
-        expected_instance: String,
-        run_id: u64,
-        turn_id: u64,
-        inputs_revision: u64,
-        text: String,
-    },
-    Resume {
-        request_id: String,
-        key: String,
-        expected_instance: String,
-        expected_revision: u64,
-    },
-}
-
-impl Command {
-    fn ids(&self) -> (&str, &str) {
-        match self {
-            Self::Inspect { request_id, key }
-            | Self::Send {
-                request_id, key, ..
-            }
-            | Self::Resume {
-                request_id, key, ..
-            } => (request_id, key),
-        }
-    }
-}
+use aw_client::protocol::ComposerCommand as Command;
 
 #[derive(Serialize)]
 pub(super) struct Status {
@@ -396,15 +360,27 @@ type Payload = std::result::Result<Json<Command>, axum::extract::rejection::Json
 async fn handle(app: AppState, action: Action, payload: Payload) -> ApiResult<Json<Status>> {
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid composer action"))?;
-    let (request, key) = command.ids();
-    validate_prompt_id(request)?;
-    validate_prompt_id(key)?;
+    execute_command(app, action, command).await.map(Json)
+}
+
+pub(super) async fn native_steer(app: &AppState, command: Command) -> ApiResult<Status> {
+    execute_command(app.clone(), Action::Steer, command).await
+}
+
+pub(super) async fn native_followup(app: &AppState, command: Command) -> ApiResult<Status> {
+    execute_command(app.clone(), Action::Followup, command).await
+}
+
+async fn execute_command(app: AppState, action: Action, command: Command) -> ApiResult<Status> {
+    command
+        .validate()
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid composer identity"))?;
     let worker = app.clone();
     let result = store_work(move || execute(&worker, action, command)).await?;
     if !auth_alive(&app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "browser access expired"));
     }
-    Ok(Json(result))
+    Ok(result)
 }
 
 pub(super) async fn steer(

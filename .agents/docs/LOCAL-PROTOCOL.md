@@ -46,6 +46,93 @@ accepted receipt does not prove non-execution. Detaching the client never
 cancels or repeats the owner's work. Native `prompt_status` also checks the
 complete original request, including the schema.
 
+For streaming an exact saved prompt, pipe the same retained submission JSON
+to `aw attach --server-socket PATH --attach-observe`. The command is
+read-only; it emits JSON lines using the existing native `Packet` envelope:
+matching live snapshot/delta events, optional End, then on normal completion
+one Result whose `value` is the exact `PromptStatus`. Nonmatching active-view snapshots are
+not forwarded. The result replaces incomplete live text with the linked
+authoritative Turn; a missing or still-accepted result requires inspection.
+On a replaced owner instance, only the original input fingerprint is looked
+up; an old ephemeral run number is never followed. Context revocation
+ends observation and requires discarding derived content. Closing the
+subprocess detaches without cancelling or resubmitting the Input.
+Rust consumers use `Client::observe_prompt` for the same operation.
+
+### Ordinary commands and same-Turn steering
+
+`aw attach --server-socket PATH --attach-command` reads one bounded
+JSON object `{"expected_instance":"...","command":{"op":"..."}}` from
+stdin. It uses the existing typed `Client::call` path, checks the selected
+instance before any command, and returns one JSON result. No Hello,
+Follow, stream upgrade, retry or implicit owner selection through this
+adapter.
+
+For a durable local owner advertising `prompt-steer`, the snapshot's
+`pending.steer` names the admitted original request and Turn. Use the
+existing `ComposerCommand` contract, with `op: "steer"`:
+- Inspect a fresh gesture using `action: "inspect"`, `request_id` and
+  a unique `key`; retain its `inputs_revision`.
+- On explicit confirmation, send `action: "send"` with those IDs,
+  `expected_instance`, `run_id`, `turn_id`, `inputs_revision` and
+  `text`. Use another authenticated connection while observing.
+- Inspect the same IDs to recover its Add/Send receipts and delivery
+  state. After restart use the current transport instance for the
+  inspection, not a new Send. Accepted delivery is not yet applied.
+
+Native and browser steering share the original Actor, staged Input,
+key namespaces, required-question guard and receipt lookup. A stale
+Turn or owner instance refuses Send. No new tool permission, follow-up
+queue semantics, or approval bypass follows. The SDK exposes the typed
+`Command::Steer(ComposerCommand)` variant.
+
+For `prompt-followup`, use the same ComposerCommand with
+`op: "followup"`. Its original gesture receipt projects `queue` and
+the saved Session/branch, not a same-Turn delivery state. A pending
+Input has no admitted Turn yet. The existing foreground handoff claims
+it after the original Turn settles safely. Inspect the original IDs
+for its queue state and admitted Turn. For an interrupted handoff, an
+explicit `action: "resume"` with the original IDs, current
+`expected_instance` and `expected_revision` can claim only the same
+pristine pending Input on its selected idle Agent. Inspection alone
+never wakes it; reconciliation requirements remain in force.
+
+For `prompt-question`, inspect an original `ask_user` tool call with
+`op: "question"`, `action: "inspect"`, `request_id` and `call_id`.
+The owner returns the authenticated question, options, dependent step,
+status and Input plan revision. Confirm `action: "answer"` with those
+IDs, exact original `expected_instance`, `run_id`, `turn_id`,
+`inputs_revision` and answer `text` (at most 4096 bytes). Required
+waiting questions also accept `action: "skip"` with the same target
+and IDs but no revision or answer. Skip ends the dependent Turn; it
+is not approval. Inspect the same call after reply loss or restart.
+Native and browser decisions share the same question gate and keyed
+Input custody. No generic steer can bypass a waiting required question.
+For `prompt-approval`, inspect the original `pending.approval` with
+`op: "approval"`, `action: "inspect"`, original `request_id`,
+`call_id` and `request_sha256`. Review the complete pending proposal,
+including working root, exact Bash arguments and sandbox selection, or
+the write path, proposed contents and precondition. An independently
+authorized Files read can supply the original write base. Its absence
+is not evidence that a file is empty or unchanged.
+Confirm `action: "approve"` or `"decline"` with the same IDs and
+exact original `expected_instance`, `run_id` and `turn_id`.
+The owner rechecks the original admission, grant, live wait and expiry.
+Only the original waiting Actor can consume the approval and dispatch;
+`approved` and `consumed` are admission states, not tool success.
+Inspect the same reference after reply loss or restart. The route
+does not enable approvals or grant tools; the existing private Linux
+SQLite owner's `--web-approve-write` / `--web-approve-bash` policy
+still selects which original native calls require review.
+
+These capabilities describe routes, not independent tool grants.
+
+For read-only history, `sessions` returns the bounded authorized catalog
+and branch IDs. `inspect` takes exact `session_id` and `branch`; it
+does not switch the active owner or submit work. Its history is the
+retained ancestry/context projection, not an unlimited journal export.
+
+
 The [VS Code selection consumer](../../examples/vscode/README.md) uses this
 path to review an unsaved range and apply one local version-checked edit.
 
@@ -53,7 +140,27 @@ path to review an unsaved range and apply one local version-checked edit.
 
 `aw agent --server-control` offers the `control-v2` capability on its existing Linux owner socket. A client completes the usual v1 Hello, peer UID and owner-instance checks. Native `control_origin` returns the currently bound Agent ref. The Control upgrade accepts that exact `origin` and echoes it in the v1 result. For `attach_control_with`, the SDK prefers `accept: "turn_timeline"` when the native hello offers `control-turn-timeline`, then `accept: "job_targets"` for `control-job-targets`. With neither capability it uses `attach_control`. The timeline profile includes the Job-target profile. Only after that result does the connection switch to ordered Control v2 JSONL with the usual `aw.rpc` greeting. Ordinary v1 connections continue to use length-prefixed frames.
 
-The client can use `aw attach --server-socket PATH --attach-control-origin` to discover the Agent and `--attach-control-stdio ORIGIN` for the bridge. The owner checks that the Control port belongs to its live Store, Unix principal and executing Agent. The client supplies the saved origin on reconnect. `system.describe` reports which methods the socket offers. With `--server-control` alone, the write selection is `jobs.ack`, including credited reads. Set `--server-control-writes` to `none` or a comma-separated subset of `agents.create,agents.send,harnesses.prepare,harnesses.activate,jobs.ack,jobs.send,jobs.cancel,events.subscribe`. Each selected method also needs its native grant.
+The client can use `aw attach --server-socket PATH --attach-control-origin` to discover the Agent and `--attach-control-stdio ORIGIN` for the bridge.
+
+For a one-shot typed Job consumer, pipe
+`{"expected_instance":"...","request":{"v":2,"id":"editor","method":"jobs.get","params":{"ref":"..."}}}`
+to `aw attach --server-socket PATH --attach-control-command ORIGIN`.
+This adapter accepts the existing bounded Control request, checks the
+selected native instance, negotiates the exact origin through the Rust
+SDK, and returns its validated method/value result. Its subset is
+system.describe, jobs.list (finite children or Agent Turns), jobs.get,
+inspection-only jobs.read (text or base64), finite Process/node jobs.send,
+jobs.cancel, and operations.get. No delivery credit or ACK, Agent queue
+submission, arbitrary stream upgrade or automatic replay.
+Use conditional `after`/bounded `wait_ms` for observation, absolute raw
+byte offsets for output, and an original operation key for every write.
+A stale comparison or denied read does not authorize rebaselining.
+A fresh explicit inspection of the original root can succeed even when
+the original node stream is no longer authorized. Output access and root
+metadata authority remain independent. Recover the saved key at the same
+authenticated origin using the current transport instance after restart.
+
+The owner checks that the Control port belongs to its live Store, Unix principal and executing Agent. The client supplies the saved origin on reconnect. `system.describe` reports which methods the socket offers. With `--server-control` alone, the write selection is `jobs.ack`, including credited reads. Set `--server-control-writes` to `none` or a comma-separated subset of `agents.create,agents.send,harnesses.prepare,harnesses.activate,jobs.ack,jobs.send,jobs.cancel,events.subscribe`. Each selected method also needs its native grant.
 
 Clients can list Jobs, observe a Process or Graph root, read retained output and acknowledge delivered bytes. `jobs.cancel` accepts a published Process or Graph root under the issuing Agent’s native cancellation grant. `jobs.send` accepts text or EOF for a Process or interactive Graph node when the owner also grants Process input. A fresh mutation rechecks authority at its original owner. Recover a lost reply through `operations.get` with the saved key. Observe cancellation settlement separately through `jobs.get`. A shared view switch to another Session or branch retires the binding. Reconnects recheck the live owner, authority and exact origin. [Rust SDK and runnable binary copy](../../examples/sdk-client/README.md#copy-a-finite-output-stream)
 

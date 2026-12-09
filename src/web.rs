@@ -573,16 +573,7 @@ pub struct Pending {
     #[serde(default)]
     pub identity: Option<InvocationIdentity>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApprovalRef {
-    pub call_id: String,
-    pub request_sha256: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SteerTarget {
-    pub request_id: String,
-    pub turn_id: u64,
-}
+pub use aw_client::protocol::{ApprovalRef, SteerTarget};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {
     run_id: u64,

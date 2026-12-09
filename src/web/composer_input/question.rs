@@ -233,114 +233,51 @@ impl QuestionResponder for Responder {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub(in crate::web) enum QuestionCommand {
-    Inspect {
-        request_id: String,
-        call_id: String,
-    },
-    Skip {
-        request_id: String,
-        call_id: String,
-        expected_instance: String,
-        run_id: u64,
-        turn_id: u64,
-    },
-    Answer {
-        request_id: String,
-        call_id: String,
-        expected_instance: String,
-        run_id: u64,
-        turn_id: u64,
-        inputs_revision: u64,
-        text: String,
-    },
-}
+use aw_client::protocol::QuestionCommand;
 
-impl QuestionCommand {
-    fn ids(&self) -> (&str, &str) {
-        match self {
-            Self::Inspect {
-                request_id,
-                call_id,
-            }
-            | Self::Skip {
-                request_id,
-                call_id,
-                ..
-            }
-            | Self::Answer {
-                request_id,
-                call_id,
-                ..
-            } => (request_id, call_id),
+fn question_input(command: QuestionCommand) -> Result<Command> {
+    match command {
+        QuestionCommand::Inspect {
+            request_id,
+            call_id,
         }
-    }
-
-    fn target(&self) -> Option<(&str, u64, u64)> {
-        match self {
-            Self::Inspect { .. } => None,
-            Self::Answer {
-                expected_instance,
-                run_id,
-                turn_id,
-                ..
+        | QuestionCommand::Skip {
+            request_id,
+            call_id,
+            ..
+        } => Ok(Command::Inspect {
+            request_id,
+            key: call_id,
+        }),
+        QuestionCommand::Answer {
+            request_id,
+            call_id,
+            expected_instance,
+            run_id,
+            turn_id,
+            inputs_revision,
+            text,
+        } => {
+            if text.len() > 4096 {
+                return Err(Error::Limit("question answer exceeds 4096 bytes"));
             }
-            | Self::Skip {
-                expected_instance,
-                run_id,
-                turn_id,
-                ..
-            } => Some((expected_instance, *run_id, *turn_id)),
-        }
-    }
-
-    fn into_input(self) -> Result<Command> {
-        match self {
-            Self::Inspect {
-                request_id,
-                call_id,
+            if text.trim().is_empty()
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
+                return Err(Error::Protocol("invalid question answer"));
             }
-            | Self::Skip {
-                request_id,
-                call_id,
-                ..
-            } => Ok(Command::Inspect {
+            let body = serde_json::json!({"question_call_id": call_id, "answer": text}).to_string();
+            Ok(Command::Send {
                 request_id,
                 key: call_id,
-            }),
-            Self::Answer {
-                request_id,
-                call_id,
                 expected_instance,
                 run_id,
                 turn_id,
                 inputs_revision,
-                text,
-            } => {
-                if text.len() > 4096 {
-                    return Err(Error::Limit("question answer exceeds 4096 bytes"));
-                }
-                if text.trim().is_empty()
-                    || text
-                        .chars()
-                        .any(|c| c.is_control() && c != '\n' && c != '\t')
-                {
-                    return Err(Error::Protocol("invalid question answer"));
-                }
-                let body =
-                    serde_json::json!({"question_call_id": call_id, "answer": text}).to_string();
-                Ok(Command::Send {
-                    request_id,
-                    key: call_id,
-                    expected_instance,
-                    run_id,
-                    turn_id,
-                    inputs_revision,
-                    text: body,
-                })
-            }
+                text: body,
+            })
         }
     }
 }
@@ -546,7 +483,7 @@ impl<'a> Original<'a> {
                     "only a required question can stop its Turn",
                 ));
             }
-            let status = self.execute(command.into_input()?)?;
+            let status = self.execute(question_input(command)?)?;
             let label = state(&status, open);
             return Ok((status, label));
         }
@@ -561,13 +498,13 @@ impl<'a> Original<'a> {
             }
             let skipped = matches!(phase(gate.as_deref()), "closing" | "skipped");
             self.resolve(
-                command.into_input()?,
+                question_input(command)?,
                 skip,
                 if open { gate.as_deref_mut() } else { None },
                 skipped,
             )?
         } else {
-            let status = self.execute(command.into_input()?)?;
+            let status = self.execute(question_input(command)?)?;
             if let Some(gate) = gate.as_deref_mut() {
                 let _ = gate.observe(&status);
             }
@@ -598,6 +535,13 @@ pub(in crate::web) async fn handle(
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid question action"))?;
+    execute_command(&app, command).await.map(Json)
+}
+
+pub(in crate::web) async fn execute_command(
+    app: &AppState,
+    command: QuestionCommand,
+) -> ApiResult<serde_json::Value> {
     let (request, call) = command.ids();
     validate_prompt_id(request)?;
     if call.is_empty()
@@ -610,8 +554,8 @@ pub(in crate::web) async fn handle(
     }
     let worker = app.clone();
     let status = store_work(move || perform(&worker, command)).await?;
-    if !auth_alive(&app) {
+    if !auth_alive(app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "browser access expired"));
     }
-    Ok(Json(status))
+    Ok(status)
 }
