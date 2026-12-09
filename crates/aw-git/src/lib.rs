@@ -52,6 +52,10 @@ impl std::borrow::Borrow<[u8]> for RepoPath {
 }
 impl RepoPath {
     pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        Self::validate_bytes(&bytes)?;
+        Ok(Self(bytes))
+    }
+    fn validate_bytes(bytes: &[u8]) -> Result<()> {
         if bytes.is_empty()
             || bytes.len() > 16 * 1024
             || bytes.contains(&0)
@@ -62,7 +66,7 @@ impl RepoPath {
         {
             return Err(Error::Invalid("unsafe repository-relative path"));
         }
-        Ok(Self(bytes))
+        Ok(())
     }
     pub fn bytes(&self) -> &[u8] {
         &self.0
@@ -325,18 +329,21 @@ impl Repository {
     }
     pub fn status(&self) -> Result<Status> {
         self.guard_local_content()?;
-        parse_status(&self.run(
-            &[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--untracked-files=all",
-                "--ignore-submodules=all",
-            ],
-            None,
-            false,
-        )?)
+        self.status_with_renames(true)
+    }
+
+    fn status_with_renames(&self, renames: bool) -> Result<Status> {
+        let args = [
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "--no-renames",
+        ];
+        let count = args.len() - usize::from(renames);
+        parse_status(&self.run(&args[..count], None, false)?)
     }
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
         self.validate_binding()?;
@@ -480,6 +487,11 @@ impl Repository {
         if !status.changes.contains(change) {
             return Err(Error::Stale);
         }
+        self.review_change(change, status.head)
+    }
+
+    // Caller already checked repository content authority and current change.
+    fn review_change(&self, change: &Change, head: Option<String>) -> Result<Review> {
         self.guard_attributes(&change.path, change.group == ChangeGroup::Untracked)?;
         if let Some(old) = &change.old_path {
             self.guard_attributes(old, false)?;
@@ -531,7 +543,7 @@ impl Repository {
             change.path.label(),
             Some(change.clone()),
             patch,
-            status.head,
+            head,
         )
     }
     /// Branch selection is a read-only comparison, never an implicit checkout.

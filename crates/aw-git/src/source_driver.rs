@@ -7,7 +7,7 @@ mod handoff;
 mod restore;
 mod tree;
 
-pub use handoff::WorktreeHandoff;
+pub use handoff::{WorktreeHandoff, WorktreeHandoffDescriptor};
 pub use restore::GitRestoreLocation;
 use tree::{PrivateIndexes, Snapshot};
 

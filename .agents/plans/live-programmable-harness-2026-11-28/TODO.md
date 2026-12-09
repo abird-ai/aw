@@ -838,8 +838,9 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] `ca438f5` — Submit and recover a strict replacement for one unsaved editor range through the stock native owner. Exercise the thin Node consumer with a versioned editor-port fixture. [Executed selection workflow](CODEX_PARITY.md#initial-ide-selection-review)
 - [x] `74981fc` — Qualify the real VS Code extension host, exact diff preview and version-checked buffer edit. [Executed desktop workflow](CODEX_PARITY.md#real-ide-selection-review)
 - [x] `1a72a15` — Review two unsaved ranges in distinct files on one original Turn, apply one versioned WorkspaceEdit, and refuse both changes when one document becomes stale. [Executed Node and desktop workflows](CODEX_PARITY.md#multi-file-ide-review)
-- [x] Implement and qualify the explicit Git handoff primitive preserving base, staged and working trees plus selected untracked files without rewriting the original. [Real Git workflow](CODEX_PARITY.md#reviewed-dirty-source-handoff-primitive)
-- [ ] Complete full IDE interaction, including the reviewed handoff consumer and durable owner admission/recovery; qualify the isolated hosted task with recoverable draft PR publication.
+- [x] `913acb0` — Implement and qualify the explicit Git handoff primitive preserving base, staged and working trees plus selected untracked files without rewriting the original. [Real Git workflow](CODEX_PARITY.md#reviewed-dirty-source-handoff-primitive)
+- [x] Bind the existing Git Review set to the exact handoff delta and verify cold inspection using a serialized descriptor after dropping the live plan. [Real Git workflow](CODEX_PARITY.md#exact-review-and-cold-handoff-inspection)
+- [ ] Complete full IDE interaction, including explicit reviewed handoff and durable owner admission/publication using the retained descriptor; qualify the isolated hosted task with recoverable draft PR publication.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.

@@ -615,9 +615,7 @@ retained artifacts and recovery compatibility. See the [native Host consumer](..
 ## Reviewed Git worktree handoff
 
 With `aw-git/source-driver`, a trusted host can preserve staged changes
-separately from working changes in a new detached checkout. Use the existing
-Git status and Review API for human review, and retain the exact handoff
-plan through the apply decision:
+separately from working changes in a new detached checkout:
 
 ```rust
 use aw_git::{RepoPath, Repository, source_driver::WorktreeHandoff};
@@ -625,36 +623,61 @@ use aw_git::{RepoPath, Repository, source_driver::WorktreeHandoff};
 let repo = Repository::discover(trusted_git, source_checkout)?;
 let selected = [RepoPath::new(b"new_file.rs".to_vec())?];
 let plan = WorktreeHandoff::plan(&repo, fresh_private_destination, &selected)?;
-// Show base, staged/working fingerprints, selected paths and reviewed diffs.
-// Obtain explicit confirmation for this exact plan and retain host fences.
+let reviews = plan.reviews()?;
+// Display the existing Review values, base, and selected paths. Obtain
+// confirmation for plan.identity() and retain its descriptor in the
+// host's original Prepared receipt before executing under live fences.
 let child = plan.execute()?;
 assert_eq!(plan.inspect()?.root(), child.root());
 ```
 
-Planning reads but does not write Git objects, refs, the original index or
-checkout. It pins the committed base, separate stage-0 and Git-normalized
-working trees, explicit untracked paths and a fresh canonical destination
-under a private parent. A changed base, staged tree or selected working
-content refuses the old plan. Selected untracked files must be eligible
-regular files; ignored or unselected files are not included. A staged
-deletion that reappears as an untracked path is excluded unless explicitly
-selected. Hidden/conflicted/intent-to-add index entries, missing staged
-blobs, executable filters and submodules are refused. Normal Git
-normalization applies to tracked content.
+The read-only plan pins the base, separate stage-0 and Git-normalized
+working-tree fingerprints, selected untracked paths and approved physical
+locations. It does not retain three complete tree maps while waiting for
+review. The Review set is checked against the actual tree delta, not just
+Git's status listing; staged, unstaged and selected untracked diffs use
+the ordinary Review primitive and one status scan. The aggregate patch
+limit is 2 MiB. The selection is bounded by the existing path-count limit
+and 512 KiB of literal path bytes. Changes to the reviewed content or
+base refuse the old plan.
 
-Execution reuses the existing checked private-index and locked-worktree
-materialization; it writes approved blobs to the shared object database,
-creates only the specified child, preserves the original checkout and
-index, and verifies both child trees before returning. No automatic checkout
-selection, Agent binding, new branch, grant or publication occurs.
-The host must keep source, Git administration and destination writers
-excluded during review/capture, execution and inspection. The lock marker
-identifies the operation; it is not authority to use or remove the child.
-After an ambiguous result, inspect with the retained plan, never retry
-automatically. A modified child is not reported as the original result.
-The plan is in-memory; durable owner-managed admission/recovery and the IDE
-command remain follow-up work. The existing SourceDriver checkpoint
-contract and clean-parent managed delegation contract are unchanged.
+Only explicitly selected eligible untracked regular files are transferred.
+Ignored and unselected files are excluded. A staged deletion that reappears
+as an untracked path is excluded unless selected. Hidden/conflicted/
+intent-to-add index entries, missing staged blobs, executable filters and
+submodules are refused. Normal Git normalization applies to tracked content.
+
+Execution reuses the checked private-index and locked-worktree
+materialization, writes the approved blobs to the shared object database,
+creates the specified child and verifies both child trees. It never
+rewrites the original index or working files. No implicit Agent binding,
+checkout selection, branch creation or grant follows.
+
+For cold inspection, retain the serializable
+`WorktreeHandoffDescriptor` from `plan.descriptor()`. It contains the
+original identity, base, fingerprints and exact selected paths, not the
+source content or absolute source/destination locators. Supply the
+original, independently approved physical locations again:
+
+```rust
+use aw_git::source_driver::WorktreeHandoffDescriptor;
+
+let retained: WorktreeHandoffDescriptor = serde_json::from_slice(prepared_descriptor)?;
+retained.validate()?;
+let origin = Repository::discover(trusted_git, approved_source_checkout)?;
+let child = retained.inspect(&origin, approved_destination)?;
+```
+
+Inspection verifies the same repository, operation marker, detached base,
+staged and working content and complete physical child namespace. It does
+not recapture the parent's working files, execute a recipe, or delete
+anything. Missing, partial, modified or mismatched results require
+inspection; never automatically retry creation. Retain current source,
+destination and Git administration authority through review, execution,
+inspection and publication. A descriptor or Git lock marker is not a
+grant. The host owns durable Prepared custody; owner-managed admission
+and the IDE handoff command remain follow-up work. The existing
+SourceDriver checkpoint and clean-parent delegation contracts are unchanged.
 
 ## CLI subprocess integration
 

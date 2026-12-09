@@ -590,7 +590,7 @@ fn prepared_git_capture_retains_exact_clean_head_and_never_replays() {
 #[cfg(feature = "source-driver")]
 #[test]
 fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
-    use aw_git::source_driver::WorktreeHandoff;
+    use aw_git::source_driver::{WorktreeHandoff, WorktreeHandoffDescriptor};
 
     let f = Fixture::new();
     f.write("removed.txt", b"base removal\n");
@@ -636,12 +636,40 @@ fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
     let plan = WorktreeHandoff::plan(&repo, &target, std::slice::from_ref(&selected)).unwrap();
     assert_ne!(plan.staged_fingerprint(), plan.working_fingerprint());
     assert_eq!(plan.selected_untracked(), std::slice::from_ref(&selected));
+    let reviews = plan.reviews().unwrap();
+    let paths: Vec<_> = reviews
+        .iter()
+        .map(|review| {
+            let change = review.change.as_ref().unwrap();
+            (change.group, change.path.label())
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (ChangeGroup::Staged, "a.txt".into()),
+            (ChangeGroup::Staged, "added.txt".into()),
+            (ChangeGroup::Staged, "removed.txt".into()),
+            (ChangeGroup::Unstaged, "a.txt".into()),
+            (ChangeGroup::Untracked, "selected.bin".into()),
+        ]
+    );
+    assert!(reviews[0]
+        .patch()
+        .windows(b"+staged version".len())
+        .any(|w| w == b"+staged version"));
+    assert!(reviews[3]
+        .patch()
+        .windows(b"+working version".len())
+        .any(|w| w == b"+working version"));
+    assert!(reviews[4].binary);
     assert_eq!(std::fs::read(&index_path).unwrap(), index);
     assert_eq!(f.run(&["count-objects", "-v"]).stdout, objects);
     assert!(!target.exists());
 
     // Neither a stale tracked file nor a changed base may create a checkout.
     f.write("a.txt", b"changed after review");
+    assert!(plan.reviews().is_err());
     assert!(plan.execute().is_err());
     assert!(!target.exists());
     f.write("a.txt", b"working version\n");
@@ -658,7 +686,11 @@ fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
     assert!(!target.exists());
     let plan = WorktreeHandoff::plan(&repo, &target, &[selected]).unwrap();
     assert_eq!(plan.base(), next);
-    assert!(plan.inspect().is_err());
+    let descriptor = serde_json::to_vec(plan.descriptor()).unwrap();
+    let retained: WorktreeHandoffDescriptor = serde_json::from_slice(&descriptor).unwrap();
+    retained.validate().unwrap();
+    assert_eq!(retained.identity(), plan.identity());
+    assert!(retained.inspect(&repo, &target).is_err());
     let child = plan.execute().unwrap();
     let git = |args: &[&str]| {
         let out = f
@@ -715,11 +747,23 @@ fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
     );
     assert!(plan.execute().is_err()); // Never replace the existing target.
 
-    // A lost success response is read from the retained plan, not a recapture.
+    // Simulate losing the entire live plan and reply. Cold recovery reads
+    // the original descriptor and independently approved locations only.
+    drop(plan);
+    drop(repo);
     f.write("a.txt", b"later original edit");
-    assert_eq!(plan.inspect().unwrap().root(), child.root());
+    let repo = f.repo();
+    let retained: WorktreeHandoffDescriptor = serde_json::from_slice(&descriptor).unwrap();
+    assert_eq!(
+        retained.inspect(&repo, &target).unwrap().root(),
+        child.root()
+    );
+    assert!(retained.inspect(&repo, &parent.join("other")).is_err());
+    std::fs::write(child.root().join("ignored.txt"), b"foreign content").unwrap();
+    assert!(retained.inspect(&repo, &target).is_err());
+    std::fs::remove_file(child.root().join("ignored.txt")).unwrap();
     std::fs::write(child.root().join("a.txt"), b"new work in child").unwrap();
-    assert!(plan.inspect().is_err());
+    assert!(retained.inspect(&repo, &target).is_err());
     assert_eq!(
         std::fs::read(child.root().join("a.txt")).unwrap(),
         b"new work in child"

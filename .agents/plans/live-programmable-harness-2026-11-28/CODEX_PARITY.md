@@ -171,10 +171,30 @@ all-target Clippy passed. The no-default-features library check and the
 stock CLI check passed.
 
 The library contract is documented in [SDK](../../docs/SDK.md#reviewed-git-worktree-handoff).
-This is a host-side primitive, not yet an IDE or durable owner operation.
-Next: compose human Git Review with the retained plan in the IDE/owner;
-bind durable admission and recovery before using it for Agent handoff.
-Full IDE interaction and hosted delivery remain open.
+
+#### Exact review and cold handoff inspection
+
+The live plan retains a bounded serializable descriptor instead of full
+tree maps: base, separate staged/working fingerprints, selected literal
+paths and an identity bound to the original repository and destination.
+`reviews()` reuses the ordinary Git Review generator and checks its
+complete path/group coverage against the observed tree delta. No new
+review format or per-file whole-repository status scans.
+
+The existing real Git fixture now verifies all five original Review
+entries, the different staged/working bytes for one path, and only the
+selected binary file. It retains the descriptor before effect, drops the
+live plan, reopens the original repository after a parent edit and
+inspects the exact child. A different destination, an unexpected ignored
+file or later child edit fails inspection without modifying either
+checkout. The descriptor exposes no recovery-time execution operation.
+
+This is the review and cold-inspection SDK boundary, not yet a durable
+owner admission or IDE command. Next: persist the approved descriptor
+under the existing owner-managed construction lifecycle and compose the
+explicit user-facing handoff; do not introduce an independent receipt
+database or repurpose automatic clean-parent delegation. Full IDE
+interaction and hosted delivery remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

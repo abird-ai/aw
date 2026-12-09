@@ -1,7 +1,7 @@
 //! Read-only Git-relevant tree observation and private-index construction.
 //! The same observation is used for planning, capture and final revalidation.
 use super::{git_error, hash_part, head, is_oid, run, run_os};
-use crate::{RepoPath, Repository, MAX_WIRE_BYTES};
+use crate::{ChangeGroup, RepoPath, Repository, MAX_WIRE_BYTES};
 use aw_agent_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -59,6 +59,14 @@ impl Tree {
             hash_part(&mut hash, entry.oid.as_bytes());
         }
         format!("{:x}", hash.finalize())
+    }
+
+    fn changed_paths<'a>(&'a self, next: &'a Self) -> impl Iterator<Item = &'a RepoPath> {
+        self.0
+            .iter()
+            .filter(|(path, entry)| next.0.get(*path) != Some(*entry))
+            .map(|(path, _)| path)
+            .chain(next.0.keys().filter(|path| !self.0.contains_key(*path)))
     }
 
     fn has_descendants(&self, path: &RepoPath) -> bool {
@@ -395,6 +403,25 @@ pub(super) struct HandoffTrees {
 }
 
 impl HandoffTrees {
+    // Review must cover the actual observed tree delta, not merely the
+    // stat-cache-derived status listing. No rename pairing is needed here.
+    pub(super) fn changed_paths(&self) -> BTreeSet<(ChangeGroup, &RepoPath)> {
+        self.base_tree
+            .changed_paths(&self.staged)
+            .map(|p| (ChangeGroup::Staged, p))
+            .chain(self.staged.changed_paths(&self.working).map(|p| {
+                (
+                    if self.staged.0.contains_key(p) {
+                        ChangeGroup::Unstaged
+                    } else {
+                        ChangeGroup::Untracked
+                    },
+                    p,
+                )
+            }))
+            .collect()
+    }
+
     pub(super) fn read(repo: &Repository, selected: &[RepoPath], write: bool) -> Result<Self> {
         repo.guard_managed_checkout().map_err(git_error)?;
         let base = head(repo)?;
@@ -415,7 +442,16 @@ impl HandoffTrees {
         let staged_diff = |mode| {
             run(
                 repo,
-                &["diff", "--cached", "--raw", "-z", "--no-renames", mode],
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    mode,
+                ],
             )
         };
         if staged_diff("--ita-visible-in-index")? != staged_diff("--ita-invisible-in-index")? {
