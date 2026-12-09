@@ -20,11 +20,22 @@ let turn = agent.prompt_with_options(
 ).await?;
 ```
 
-A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-first message. The provider receives those parts on the original user message on each model round of the Turn. A custom provider can locate it with `options.projected_user_message(context.turn_id, messages)` after context hooks have run. Text history contains the explicit text and a MIME label for each media part. The original bytes are scoped to this Turn. Supply them again to give a later Turn access. SDK callers using exhaustive struct literals should add the new fields or use `..Default::default()` for `TurnOptions` and `ModelFacts`.
+A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-first message. The provider receives those parts on the original user message on each model round of the Turn. A custom provider can locate it with `options.projected_user_message(context.turn_id, messages)` after context hooks have run. Text history contains the explicit text and a MIME label for each media part. The original bytes are scoped to this Turn. Supply them again to give a later Turn access. SDK callers using exhaustive struct literals should add the new fields or use `..Default::default()` for `TurnOptions` and `ModelFacts`. For durable input, the private browser owner pins the bytes to an Actor Input and the journal resolves them for the original Turn. The direct SDK options above apply to in-memory submissions. [Durable browser input](BROWSER-WORKSPACE.md#attach-media-to-a-private-prompt)
 
 `selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.prompt_as_with_options` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
 
 With the optional `structured-output` feature and a compatible Responses target, set `TurnOptions.output_schema` using `OutputSchema::from_slice(schema_bytes)`. Keep the selected schema and call `schema.answer(&turn)` to read the validated JSON or distinguish a refusal, incomplete response or validation failure. The invocation records retain reported usage.
+
+For a private SQLite Actor Input, the owner pins the schema with the keyed admission. After settlement, an embedding with `aw-store/structured-output` can call `store.web_receipt_with_result(&actor, &request_id)?`. The optional result carries `Option<StructuredAnswer>` and a `UsageSummary` for the original Turn. A missing token count means a provider round omitted that metric. With a same-user socket, an attached Rust client can read the same receipt without retaining the prompt or opening SQLite.
+
+```rust
+let reply: serde_json::Value = client
+    .call(aw_client::Command::PromptReceipt { request_id })
+    .await?;
+let receipt = &reply["receipt"];
+```
+
+`aw attach --server-socket PATH --attach-receipt REQUEST_ID` performs this same read. The owner advertises `prompt-receipt` in its native hello. [Browser submission and recovery](BROWSER-WORKSPACE.md#request-a-structured-final-answer)
 
 ## Inspect a contract without starting a host
 
@@ -401,9 +412,24 @@ An ordinary child needs the shared root to be free before its Turn can begin. If
 
 ## Try the native Context and Strategy recipes
 
-- [Recent pinned context](../../examples/sdk-context/examples/recent_pinned.rs): give `RecentPinnedContext` the exact ordered evidence refs and a byte budget. It keeps the most recent whole pending attachments that fit, in their original capture order. Other occurrences are **discarded** on successful admission, not saved for the next prompt. The pin selects already-authorized evidence; it does not authorize a read. Run `cargo run --locked -p aw-context-example --example recent_pinned`.
+- Give `RecentPinnedContext` the exact ordered evidence refs and a budget for UTF-8 attachment bodies. It considers the newest occurrence first and skips oversized bodies by default. Call `recipe.with_prefixes()` to keep the longest nonblank UTF-8 prefix that fits when an exact source match exceeds the remaining budget. The recipe charges the bytes kept. If a character would cross the limit, older occurrences can use the spare bytes. Both modes return retained occurrences in the owner's capture order. A successful admission consumes or discards every captured occurrence. [Runnable pinned-context example](../../examples/sdk-context/examples/recent_pinned.rs)
 - [Plan/work/review](../../crates/aw-host/examples/plan_work_review.rs): run `cargo run --locked -p aw-host --features pipeline-strategy --example plan_work_review -- 3 'Fix scrolling'`. The caller explicitly approves the plan and reviews the formatted bullet before emission. Each credit advances the original admitted pipeline; it does not approve a gate. This local example uses in-memory SQLite and deterministic work, not a paid Agent or delegated child.
 - [Reviewer and planner](../../examples/sdk-client/README.md#select-a-harness-for-an-owner-funded-child). The application supplies each child's name, instructions and task through the ordinary harness and Agent constructors. It decides how to use the answer. The host enforces tool, disclosure and spending authority.
+
+### Explain which one-shot attachments a Turn used
+
+Inside a native `ContextProgram::project` callback, pass its `ContextInput` to the recipe once. Use the attachment's `node_id` to distinguish repeated occurrences of one artifact. Whole bodies yield `Selected`. With prefixes enabled, `SelectedPrefix(prefix)` gives the exact byte count and `prefix.text(&block.text)?` borrows the retained text. Skips yield `SourceMismatch` or `OverBudget { remaining_bytes }`. The borrowed block supplies the artifact ID, body and ordered source references under the original capture's authority.
+
+```rust
+let mut decisions = Vec::with_capacity(input.blocks().len());
+let projection = recipe.project_with(input, |block, decision| {
+    decisions.push((block.node_id.clone(), decision));
+})?;
+```
+
+Return the projection to the Agent. The callback describes a proposal. Admission rechecks the capture and current authority. For a settled Turn, an authorized ContextFlow plan selecting its source node carries `one_prompt_context` in that node's evidence. Current admissions retain artifact order, repetitions, admitted text, source references and any strict byte prefix. Legacy membership alone cannot establish order or repetitions. Preparing a plan persists it and needs target-write and source permissions. Read a saved plan with `SessionStore::context_plan(actor, &plan_id)` under current grants.
+
+The example compares the admitted items with the messages the fixture provider received. One Turn selects the same status note twice, once as a seven-byte heading and once in full. Only the shortened occurrence records `prefix_bytes` for that note. Both carry its original source references. The application keeps its own discard reasons. A later reader of the Turn sees the admitted evidence. Run `scripts/aw-cargo run --locked --offline -p aw-context-example --example recent_pinned`. [Example source](../../examples/sdk-context/examples/recent_pinned.rs)
 
 ## Pin the Provider behind a native Route
 
@@ -683,6 +709,8 @@ was withdrawn, the executor withholds the text and retains reported usage. Check
 `AuxiliaryResult.outcome` before using the text. If cancellation arrives during a
 successful `finish`, the caller gets `Error::Cancelled` but the receipt is complete:
 inspect it rather than retrying. Title publication is separate.
+
+A private host can capture `agent.live_auxiliary_context(&selection)?` before starting a foreground Turn. The handle borrows the committed history through a weak reference and pins the effective provider selection. At the original Turn's `Started` event, bind an `aw_store::AuxiliaryJournalHandle::for_active_turn` to the same Session handle, native Turn ID and provider identity. Run a side prompt with `live.run(original_prompt, side_prompt, &journal, cancel)` while the Agent is busy. Supply the admitted foreground text. For another question on the same source, `journal.new_attempt()` gives it a separate operation ID at admission. The side attempt uses committed public history and that text, omits pending context for future Turns, and records its provider usage separately. The web owner checks the original source before returning a cached answer. [Stock owner](../../src/web/side.rs)
 
 Policy admission uses the caller's authenticated grant and the host's deterministic rules. Historical model-backed policy facts retain their original state for inspection. An application that wants model advice can request an ordinary Agent Turn and present the answer to its own decision maker. An Agent answer grants no permission to act.
 

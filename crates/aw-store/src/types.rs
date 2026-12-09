@@ -16,6 +16,45 @@ pub struct Node {
     pub created_at: i64,
 }
 
+/// Identity of a private browser submission before its exact native Turn starts.
+pub struct WebInputRequest<'a> {
+    pub request_id: &'a str,
+    pub fingerprint: &'a str,
+    pub view_revision: u64,
+}
+
+impl WebInputRequest<'_> {
+    /// Scoped by the authenticated actor, just like the original web receipt.
+    pub fn input_id(&self, actor: &PrincipalId) -> String {
+        web_input_id(actor, self.request_id)
+    }
+}
+
+pub(crate) fn web_input_id(actor: &PrincipalId, request: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"aw-web-actor-input-v1\0");
+    hash.update(actor.as_str().as_bytes());
+    hash.update([0]);
+    hash.update(request.as_bytes());
+    format!("wi_{:x}", hash.finalize())
+}
+
+/// Metadata for an original ordered Input part. Receipt views never include its contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebPartDescriptor {
+    Text {
+        bytes: usize,
+        sha256: String,
+    },
+    Media {
+        mime_type: String,
+        bytes: usize,
+        sha256: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WebReceipt {
     pub run_id: u64,
@@ -24,6 +63,23 @@ pub struct WebReceipt {
     pub session_id: String,
     pub branch_id: String,
     pub native_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<WebPartDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema_sha256: Option<String>,
+}
+
+/// Projection of the original private Input's final journaled Turn.
+#[cfg(feature = "structured-output")]
+#[derive(Debug, Clone, Serialize)]
+pub struct WebStructuredResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_answer: Option<aw_agent_core::StructuredAnswer>,
+    pub usage: aw_agent_core::conversation::UsageSummary,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

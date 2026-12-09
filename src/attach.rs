@@ -13,7 +13,7 @@ use std::{
 #[derive(ClapArgs, Debug)]
 #[command(group(clap::ArgGroup::new("control_attachment")
     .args(["control_origin", "control_stdio"])
-    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id"])))]
+    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt"])))]
 pub(crate) struct Args {
     /// Explicit context command JSON file. Provider credentials remain at their executor.
     #[arg(long)]
@@ -26,6 +26,9 @@ pub(crate) struct Args {
     /// Relay Control v2 over stdin/stdout for this exact Agent on the running owner.
     #[arg(long, value_name = "ORIGIN")]
     control_stdio: Option<aw_control::AgentRef>,
+    /// Look up a prompt receipt by its original request ID, including a settled structured answer.
+    #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id"])]
+    receipt: Option<String>,
     /// Send one prompt. stdin is read only with --output-print and no --attach-send.
     #[arg(long, conflicts_with_all=["snapshot", "sessions", "tree", "inspect"])]
     send: Option<String>,
@@ -496,6 +499,16 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
             })
             .map_err(convert)?;
         relay_control(socket.into_std()?)?;
+        return Ok(0);
+    }
+    if let Some(request_id) = args.receipt {
+        let result: Value = rt
+            .block_on(async {
+                let mut client = Client::connect(&args.socket).await?;
+                client.call(Command::PromptReceipt { request_id }).await
+            })
+            .map_err(convert)?;
+        json(&result)?;
         return Ok(0);
     }
     let selected = args.account.zip(args.model);

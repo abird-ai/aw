@@ -193,7 +193,7 @@ impl Turn {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Conversation {
     system: String,
     turns: Vec<Turn>,

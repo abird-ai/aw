@@ -1058,6 +1058,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
             .unwrap_or_else(|| context.working_directory.clone()),
         mode: args.tools,
         selected_tools: args.tool_allow.clone(),
+        require_write_approval: false,
         execution_site: "local".into(),
         bash: args
             .bash

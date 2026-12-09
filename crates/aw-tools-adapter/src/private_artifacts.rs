@@ -399,7 +399,7 @@ impl Store for FileStore {
 pub(crate) fn open_root(
     path: &Path,
     state_root: Option<&Path>,
-) -> Result<aw_platform::scoped_fs::Root> {
+) -> Result<(aw_platform::scoped_fs::Root, PathBuf)> {
     let canonical = path.canonicalize()?;
     #[cfg(unix)]
     let durable_state = match state_root {
@@ -418,7 +418,7 @@ pub(crate) fn open_root(
         let _ = state_root;
         None
     };
-    with_registry(
+    let root = with_registry(
         namespace_key(&canonical, durable_state.as_deref()),
         false,
         || {
@@ -438,7 +438,8 @@ pub(crate) fn open_root(
             }
             Ok(root)
         },
-    )
+    )?;
+    Ok((root, canonical))
 }
 
 /// Provision the existing durable artifact namespace for an independently

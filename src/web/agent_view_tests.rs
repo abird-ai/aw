@@ -13,6 +13,9 @@ impl Drop for ReadFixture {
     }
 }
 fn read_fixture() -> ReadFixture {
+    read_fixture_with_storage(true)
+}
+fn read_fixture_with_storage(durable: bool) -> ReadFixture {
     let root = std::env::temp_dir().join(format!("aw-browser-reader-{}", random_token().unwrap()));
     std::fs::create_dir_all(&root).unwrap();
     let context = ExecutionContext::capture(&root).unwrap();
@@ -31,6 +34,7 @@ fn read_fixture() -> ReadFixture {
         root: root.clone(),
         mode: crate::ToolMode::Off,
         selected_tools: vec![],
+        require_write_approval: false,
         execution_site: "local".into(),
         bash: None,
         process_input: false,
@@ -64,8 +68,11 @@ fn read_fixture() -> ReadFixture {
         )
         .build()
         .unwrap();
-    let state_dir = root.join("state");
-    let store = SessionStore::open(&state_dir).unwrap();
+    let state_dir = durable.then(|| root.join("state"));
+    let store = match &state_dir {
+        Some(dir) => SessionStore::open(dir).unwrap(),
+        None => SessionStore::in_memory().unwrap(),
+    };
     let mut profiles = config::builtins();
     profiles.insert("ollama".into(), profile);
     let local = LocalWebOptions {
@@ -75,7 +82,7 @@ fn read_fixture() -> ReadFixture {
         settings,
         context: context.clone(),
         tools,
-        state_dir: Some(state_dir),
+        state_dir,
         store: Some(store.clone()),
         title: None,
         domain_selector: None,
@@ -119,7 +126,7 @@ fn target_body(
         "source_epoch":lock(&state.0.session.state).snapshot.instance,
         "session_id":session,"branch_id":branch})
 }
-async fn json_response(
+pub(super) async fn json_response(
     router: &Router,
     method: &str,
     path: &str,
@@ -136,6 +143,22 @@ async fn json_response(
         .await
         .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap(), bytes.len())
+}
+
+pub(super) async fn read_prompt_receipt(
+    router: &Router,
+    id: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let (status, response, _) = json_response(
+        router,
+        "POST",
+        "/api/prompts/receipt",
+        serde_json::json!({"request_id":id}),
+        cookie,
+    )
+    .await;
+    (status, response)
 }
 
 #[tokio::test]
@@ -343,6 +366,9 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
         );
         assert!(f.store.list(&f.actor).unwrap().is_empty());
     }
+    let (status, missing) = read_prompt_receipt(&f.router, "first", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing, serde_json::json!({"receipt":null}));
     let (status, receipt, _) =
         json_response(&f.router, "POST", "/api/prompts", body.clone(), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
@@ -350,7 +376,24 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.store.list(&f.actor).unwrap().len(), 1);
     let p = lock(&f.state.0.session.persistence).clone().unwrap();
-    assert_eq!(p.view().unwrap().history.turns.len(), 1);
+    let turns = p.view().unwrap().history.turns;
+    assert_eq!(turns.len(), 1);
+    let native = f.store.web_receipt(&f.actor, "first").unwrap().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let input = f
+            .store
+            .actor_input_fact(
+                &f.actor,
+                p.handle.session_id(),
+                native.input_id.as_deref().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(input.state, aw_store::InputAdmissionState::Settled);
+        assert_eq!(Some(turns[0].id), native.turn_id);
+        assert_eq!(input.admission.turn_id, turns[0].id);
+        assert_eq!(input.web.as_ref().unwrap().run_id, native.run_id);
+    }
     let (retry_status, retry_receipt, _) =
         json_response(&f.router, "POST", "/api/prompts", body, None).await;
     assert_eq!(retry_status, StatusCode::ACCEPTED);
@@ -418,10 +461,104 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
     .await;
     assert_eq!(restart_status, StatusCode::ACCEPTED);
     assert_eq!(restart_receipt, retry_receipt);
+    let (status, recovered) = read_prompt_receipt(&restarted_router, "first", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = serde_json::json!({
+        "state":"settled","run_id":receipt["run_id"],"revision":receipt["revision"],
+        "session_id":p.handle.session_id(),"branch_id":p.handle.branch().unwrap().id
+    });
+    if let Some(input) = native.input_id {
+        expected["input_id"] = input.into();
+        expected["turn_id"] = turns[0].id.into();
+    }
+    assert_eq!(recovered, serde_json::json!({"receipt":expected}));
     assert!(lock(&restarted.0.session.persistence).is_none());
     assert!(lock(&restarted.0.session.state).snapshot.saved.is_none());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.store.list(&f.actor).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unsaved_memory_receipt_with_retained_store_survives_only_its_owner() {
+    let f = read_fixture_with_storage(false);
+    let body = serde_json::json!({"request_id":"memory","expected_revision":0,"prompt":"once"});
+    for _ in 0..2 {
+        assert_eq!(
+            json_response(&f.router, "POST", "/api/prompts", body.clone(), None)
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+        wait_settled(&f.state).await;
+    }
+    let (status, receipt) = read_prompt_receipt(&f.router, "memory", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        receipt,
+        serde_json::json!({"receipt":{"run_id":1,"revision":1,"state":"settled"}})
+    );
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    assert!(f.store.list(&f.actor).unwrap().is_empty());
+
+    let fresh = read_fixture_with_storage(false);
+    let (status, absent) = read_prompt_receipt(&fresh.router, "memory", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(absent, serde_json::json!({"receipt":null}));
+    assert_eq!(fresh.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn prompt_receipt_reads_original_session_only_under_current_authority() {
+    let (router, state, calls, active) = persistent_app();
+    let owner = PrincipalId::new("other-owner").unwrap();
+    let (other, branch) = active
+        .store
+        .create(&owner, "Other", active.binding.clone())
+        .unwrap();
+    active
+        .store
+        .grant(&owner, &other.id, &active.actor, Some(true))
+        .unwrap();
+    let accepted = active
+        .store
+        .reserve_web(
+            &active.actor,
+            "original",
+            &"a".repeat(64),
+            &other.id,
+            &branch.id,
+            1,
+        )
+        .unwrap();
+    let cookie = paired(&router).await;
+    let (status, found) = read_prompt_receipt(&router, "original", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        found,
+        serde_json::json!({"receipt":{
+            "state":"accepted","run_id":accepted.run_id,"revision":1,"session_id":other.id,"branch_id":branch.id
+        }})
+    );
+    active
+        .store
+        .grant(&owner, &other.id, &active.actor, None)
+        .unwrap();
+    assert_eq!(
+        read_prompt_receipt(&router, "original", Some(&cookie))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        lock(&state.0.session.state)
+            .snapshot
+            .saved
+            .as_ref()
+            .unwrap()
+            .session_id,
+        active.handle.session_id()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -520,6 +657,72 @@ async fn imported_unknown_history_is_inspectable_without_execution() {
     assert_eq!(view["needs_inspection"], true);
     assert!(lock(&f.state.0.session.persistence).is_none());
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+
+    let (status, opened, _) = json_response(
+        &f.router,
+        "POST",
+        "/api/session/open",
+        serde_json::json!({"expected_revision":0,"session_id":imported.id,"branch":branch.id}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(
+        json_response(
+            &f.router,
+            "POST",
+            "/api/prompts",
+            saved_prompt(&f.state, "too-early"),
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let ack = serde_json::json!({"expected_revision":opened["revision"],"confirmed_inspected":true,
+        "expected_instance":opened["instance"],"session_id":imported.id,"branch_id":branch.id});
+    for field in ["expected_instance", "session_id", "branch_id"] {
+        let mut incorrect = ack.clone();
+        incorrect[field] = "unrelated".into();
+        assert_eq!(
+            json_response(&f.router, "POST", "/api/acknowledge", incorrect, None)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let mut incomplete = ack.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            json_response(&f.router, "POST", "/api/acknowledge", incomplete, None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(lock(&f.state.0.session.state).snapshot.needs_reconciliation);
+    let (status, inspected, _) =
+        json_response(&f.router, "POST", "/api/acknowledge", ack, None).await;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    let (status, reply, _) = json_response(
+        &f.router,
+        "POST",
+        "/api/prompts",
+        saved_prompt(&f.state, "after-inspection"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    wait_settled(&f.state).await;
+    let receipt = f
+        .store
+        .web_receipt(&f.actor, "after-inspection")
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "settled");
+    assert!(receipt.native_run_id.is_some());
+    assert!(receipt.input_id.is_none());
+    assert!(lock(&f.state.0.session.web_actor).is_none());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

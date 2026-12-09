@@ -1,7 +1,6 @@
-//! AW-P6-9A. Immutable, writer-CAS-fenced Input admissions over existing
-//! SQLite v33 audit facts. Nothing here persists replayable message text or
-//! claims an acknowledged input was a provider/tool/OS effect receipt.
-//! This is a host-only fact API; authentication is the existing SessionStore.
+//! Immutable Actor Input admissions under the Session writer and branch CAS.
+//! Private web Inputs bind ordered content to the receipt in the prepare transaction.
+//! The TurnJournal records provider and tool effects.
 use crate::{
     agent_owner, audit_with_security_metadata, branch_in, db, principal_is_session_owner,
     session_in, workspace_writer, SessionStore,
@@ -11,6 +10,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub(super) const ACTION: &str = "actor.input";
+pub(super) const OUTPUT_SCHEMA_ACTION: &str = "actor.input.output_schema";
 const MAX_ADMISSIONS_PER_SESSION: i64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,11 +161,38 @@ impl ActorInputAdmission {
         Ok(())
     }
 }
+/// Private provider selection and browser receipt bound at the original Input proposal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebInputBinding {
+    pub run_id: u64,
+    pub identity: InvocationIdentity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<crate::WebPartDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema_sha256: Option<String>,
+}
+
+impl WebInputBinding {
+    pub fn has_turn_options(&self) -> bool {
+        !self.parts.is_empty() || self.output_schema_sha256.is_some()
+    }
+}
+
+struct WebSubmission<'a> {
+    request: &'a crate::WebInputRequest<'a>,
+    identity: &'a InvocationIdentity,
+    parts: Vec<(crate::WebPartDescriptor, &'a [u8])>,
+    output_schema: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActorInputFact {
     pub admission: ActorInputAdmission,
     pub state: InputAdmissionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<Box<WebInputBinding>>,
     /// Exact peer funding binding, never a reservation or execution grant.
     /// Read the prepare-only spelling; those older readers must refuse new funded facts.
     #[serde(
@@ -195,6 +222,109 @@ pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<Acto
         .map(|s| crate::decode::<ActorInputFact>(&s))
         .collect()
 }
+pub(crate) fn web_input_fact_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    receipt: u64,
+) -> Result<Option<ActorInputFact>> {
+    let encoded: Option<String> = db(c
+        .query_row(
+            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+          AND json_extract(data_json,'$.web.run_id')=?3 ORDER BY seq DESC LIMIT 1",
+            params![session, ACTION, receipt],
+            |row| row.get(0),
+        )
+        .optional())?;
+    encoded.as_deref().map(crate::decode).transpose()
+}
+
+pub(crate) fn retire_unstarted_web_in(
+    c: &rusqlite::Connection,
+    receipt: u64,
+    actor: &PrincipalId,
+    session: &str,
+    input_id: &str,
+) -> Result<bool> {
+    if let Some(mut fact) = web_input_fact_in(c, session, receipt)? {
+        if fact.admission.request_id != input_id
+            || fact.web.as_ref().is_none_or(|b| &b.identity.actor != actor)
+        {
+            return Err(Error::Storage("web receipt differs from original Input"));
+        }
+        if matches!(
+            fact.state,
+            InputAdmissionState::Prepared | InputAdmissionState::Accepted
+        ) {
+            fact.state = InputAdmissionState::Rejected;
+            fact.note = Some("original worker stopped before Actor dispatch".into());
+            append(c, actor, &fact)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A linked web receipt can acquire only the native Run claimed by its exact Input.
+pub(crate) fn require_web_dispatch_in(
+    c: &rusqlite::Connection,
+    receipt: u64,
+    web_actor: bool,
+    session: &str,
+    branch: &crate::BranchInfo,
+    writer_epoch: u64,
+    start: &aw_agent_core::TurnStart,
+) -> Result<Option<Box<WebInputBinding>>> {
+    use sha2::{Digest, Sha256};
+
+    let Some(fact) = web_input_fact_in(c, session, receipt)? else {
+        return if web_actor {
+            Err(Error::Conflict(
+                "web driver requires its original Actor Input",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    let input = fact.admission;
+    if !web_actor
+        || fact.state != InputAdmissionState::Dispatching
+        || input.session_id != session
+        || input.branch_id != branch.id
+        || input.branch_head != branch.head
+        || input.branch_revision != branch.revision
+        || input.writer_epoch != writer_epoch
+        || input.turn_id != start.turn_id
+        || input.payload_sha256 != format!("{:x}", Sha256::digest(start.prompt.as_bytes()))
+        || fact
+            .web
+            .as_ref()
+            .is_none_or(|binding| binding.identity != start.identity)
+    {
+        return Err(Error::Conflict(
+            "native Turn differs from the original web Input",
+        ));
+    }
+    if fact
+        .web
+        .as_ref()
+        .is_some_and(|binding| binding.has_turn_options())
+    {
+        authorize_input_options(c, session, &start.identity.actor)?;
+    }
+    Ok(fact.web)
+}
+
+pub(crate) fn authorize_input_options(
+    c: &rusqlite::Connection,
+    session: &str,
+    actor: &PrincipalId,
+) -> Result<()> {
+    let user = crate::user_for_principal(c, actor)?
+        .ok_or(Error::Denied("private Input owner is unavailable"))?;
+    crate::history_owner::source::require_private_audience(c, session, &user)?;
+    crate::context::authorize_tree(c, session, actor)
+}
+
 fn current(events: &[ActorInputFact], request_id: &str) -> Option<ActorInputFact> {
     events
         .iter()
@@ -202,7 +332,7 @@ fn current(events: &[ActorInputFact], request_id: &str) -> Option<ActorInputFact
         .find(|event| event.admission.request_id == request_id)
         .cloned()
 }
-fn writer_guard(
+pub(crate) fn writer_guard(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     admission: &ActorInputAdmission,
@@ -426,11 +556,9 @@ fn inspect_fact_in(
 }
 
 fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorInputFact) -> Result<()> {
-    // Budget and lease locators belong to the original owner's Input, not the security feed.
-    let summary = fact
-        .sponsorship
-        .as_ref()
-        .map(|_| serde_json::json!({"state":fact.state}));
+    // The original Input retains private funding locators and provider selection.
+    let summary = (fact.sponsorship.is_some() || fact.web.is_some())
+        .then(|| serde_json::json!({"state":fact.state}));
     audit_with_security_metadata(
         c,
         &fact.admission.session_id,
@@ -499,6 +627,130 @@ impl SessionStore {
         source: Option<&crate::SandboxExecution>,
         funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
     ) -> Result<ActorInputFact> {
+        self.prepare_input_bound(actor, admission, source, funding, None)
+            .map(|(fact, _)| fact)
+    }
+
+    /// Reserve the web receipt and propose its exact Actor Input in one transaction.
+    pub fn prepare_web_input(
+        &self,
+        owner: &PrincipalId,
+        admission: ActorInputAdmission,
+        identity: &InvocationIdentity,
+        web: &crate::WebInputRequest<'_>,
+    ) -> Result<crate::WebReceipt> {
+        self.prepare_web_submission(
+            owner,
+            admission,
+            WebSubmission {
+                request: web,
+                identity,
+                parts: Vec::new(),
+                output_schema: None,
+            },
+        )
+    }
+
+    /// Reserve ordered parts and their exact original Input in the same writer transaction.
+    #[cfg(feature = "prompt-image")]
+    pub fn prepare_web_input_with_parts(
+        &self,
+        owner: &PrincipalId,
+        admission: ActorInputAdmission,
+        identity: &InvocationIdentity,
+        web: &crate::WebInputRequest<'_>,
+        parts: &[aw_agent_core::PromptPart],
+    ) -> Result<crate::WebReceipt> {
+        let parts = crate::input_media::bind(parts, &admission.payload_sha256)?;
+        self.prepare_web_submission(
+            owner,
+            admission,
+            WebSubmission {
+                request: web,
+                identity,
+                parts,
+                output_schema: None,
+            },
+        )
+    }
+
+    /// Pin the caller's ordered input and final answer contract to the original receipt.
+    #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+    pub fn prepare_web_input_with_options(
+        &self,
+        owner: &PrincipalId,
+        admission: ActorInputAdmission,
+        identity: &InvocationIdentity,
+        web: &crate::WebInputRequest<'_>,
+        options: &aw_agent_core::TurnOptions,
+    ) -> Result<crate::WebReceipt> {
+        #[cfg(feature = "prompt-image")]
+        let parts = {
+            if options.image.is_some() {
+                return Err(Error::Denied("durable Input media requires ordered parts"));
+            }
+            crate::input_media::bind(&options.parts, &admission.payload_sha256)?
+        };
+        #[cfg(not(feature = "prompt-image"))]
+        let parts = {
+            if options.has_input_parts() {
+                return Err(Error::Denied("Input media is unavailable in this build"));
+            }
+            Vec::new()
+        };
+        let output_schema = options.output_schema().map(crate::json).transpose()?;
+        #[cfg(feature = "structured-output")]
+        if output_schema
+            .as_ref()
+            .is_some_and(|json| json.len() > aw_agent_core::OutputSchema::MAX_BYTES)
+        {
+            return Err(Error::Limit("answer schema exceeds 64 KiB"));
+        }
+        #[cfg(not(feature = "structured-output"))]
+        if output_schema.is_some() {
+            return Err(Error::Denied(
+                "structured output is unavailable in this build",
+            ));
+        }
+        self.prepare_web_submission(
+            owner,
+            admission,
+            WebSubmission {
+                request: web,
+                identity,
+                parts,
+                output_schema,
+            },
+        )
+    }
+
+    fn prepare_web_submission(
+        &self,
+        owner: &PrincipalId,
+        admission: ActorInputAdmission,
+        submission: WebSubmission<'_>,
+    ) -> Result<crate::WebReceipt> {
+        if submission.identity.actor != *owner
+            || admission.participant.is_some()
+            || admission.request_id != submission.request.input_id(owner)
+        {
+            return Err(Error::Denied(
+                "web Input differs from original owner or request",
+            ));
+        }
+        self.prepare_input_bound(owner, admission, None, None, Some(submission))?
+            .1
+            .ok_or(Error::Storage("missing prepared web receipt"))
+    }
+
+    fn prepare_input_bound(
+        &self,
+        actor: &PrincipalId,
+        admission: ActorInputAdmission,
+        source: Option<&crate::SandboxExecution>,
+        funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
+        web: Option<WebSubmission<'_>>,
+    ) -> Result<(ActorInputFact, Option<crate::WebReceipt>)> {
         admission.validate()?;
         if source.is_some_and(|source| {
             admission.participant.is_some()
@@ -512,7 +764,10 @@ impl SessionStore {
         }
         let guard = crate::sandbox_owner::execution::read(source, self)?;
         let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let process = &c.process;
+        let tx = db(c
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer_guard(&tx, actor, &admission, true)?;
         // P6-9D2B2B2: check the one durable original Agent future pause
         // UNDER THE SAME SQLite writer transaction before allocating an
@@ -639,15 +894,68 @@ impl SessionStore {
         let sponsorship = funding
             .map(|p| p.bind_in(&tx, &admission).map(Box::new))
             .transpose()?;
+        let mut receipt = None;
+        let binding = if let Some(web) = web {
+            let (mut saved, new) = crate::journal::reserve_web_in(
+                &tx,
+                process.as_ref(),
+                actor,
+                web.request,
+                &admission.session_id,
+                &admission.branch_id,
+            )?;
+            if !new {
+                return Err(Error::Conflict("web request already has a receipt"));
+            }
+            if !web.parts.is_empty() || web.output_schema.is_some() {
+                authorize_input_options(&tx, &admission.session_id, actor)?;
+            }
+            // Keep one immutable schema body. Actor transitions and security events
+            // only need the original binding, so they never copy its contents.
+            if let Some(encoded) = web.output_schema {
+                use sha2::{Digest, Sha256};
+                let digest = format!("{:x}", Sha256::digest(encoded.as_bytes()));
+                audit_with_security_metadata(
+                    &tx,
+                    &admission.session_id,
+                    actor,
+                    OUTPUT_SCHEMA_ACTION,
+                    serde_json::json!({"receipt":saved.run_id,"schema_json":encoded}),
+                    Some(serde_json::json!({"receipt":saved.run_id})),
+                )?;
+                saved.output_schema_sha256 = Some(digest);
+            }
+            if !web.parts.is_empty() {
+                let mut insert = db(tx.prepare(
+                    "INSERT INTO web_input_parts(receipt, position, content) VALUES(?1, ?2, ?3)",
+                ))?;
+                for (index, (descriptor, bytes)) in web.parts.into_iter().enumerate() {
+                    db(insert.execute(params![saved.run_id, index, bytes]))?;
+                    saved.parts.push(descriptor);
+                }
+            }
+            let binding = WebInputBinding {
+                run_id: saved.run_id,
+                identity: web.identity.clone(),
+                parts: saved.parts.clone(),
+                output_schema_sha256: saved.output_schema_sha256.clone(),
+            };
+            saved.input_id = Some(admission.request_id.clone());
+            receipt = Some(saved);
+            Some(Box::new(binding))
+        } else {
+            None
+        };
         let fact = ActorInputFact {
             admission,
             state: InputAdmissionState::Prepared,
             sponsorship,
+            web: binding,
             note: None,
         };
         append(&tx, actor, &fact)?;
         db(tx.commit())?;
-        Ok(fact)
+        Ok((fact, receipt))
     }
     /// Monotonic immutable transition. An Accepted is an inbox-acceptance FACT
     /// only; Dispatching is a guarded claim, NOT evidence of a model call.
@@ -769,8 +1077,17 @@ impl SessionStore {
                     "SELECT r.status,h.state FROM runs r
                  LEFT JOIN hazards h ON h.run_id=r.id
                  WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
+                   AND (?4 IS NULL OR r.id=(
+                     SELECT native_run_id FROM web_requests WHERE seq=?4 AND actor=?5
+                       AND session_id=r.session_id AND branch_id=r.branch_id))
                  ORDER BY r.started_at DESC LIMIT 1",
-                    params![admission.session_id, admission.branch_id, admission.turn_id],
+                    params![
+                        admission.session_id,
+                        admission.branch_id,
+                        admission.turn_id,
+                        old.web.as_ref().map(|web| web.run_id),
+                        actor.as_str()
+                    ],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional())?;
@@ -790,6 +1107,18 @@ impl SessionStore {
             ..old
         };
         append(&tx, actor, &fact)?;
+        if let Some(web) = &fact.web {
+            if matches!(
+                next,
+                InputAdmissionState::Rejected | InputAdmissionState::Unknown
+            ) {
+                db(tx.execute(
+                    "UPDATE web_requests SET state='interrupted' WHERE seq=?1 AND actor=?2
+                     AND session_id=?3 AND branch_id=?4 AND state='accepted' AND native_run_id IS NULL",
+                    params![web.run_id, actor.as_str(), admission.session_id, admission.branch_id],
+                ))?;
+            }
+        }
         if next == InputAdmissionState::Accepted {
             // Prepared is only private proposal custody. Accepted is the first
             // committed inbox admission owned by this exact Agent; later queue/
@@ -906,6 +1235,111 @@ mod tests {
         };
         (store, admission)
     }
+    #[tokio::test]
+    async fn unresolved_original_media_cannot_start_a_text_turn() {
+        use aw_agent_core::{
+            AccountOwner, BillingOwner, CredentialCustody, TurnJournal, TurnStart,
+        };
+        use sha2::{Digest, Sha256};
+
+        let (store, mut input) = store();
+        let owner = owner();
+        let identity = InvocationIdentity {
+            actor: owner.clone(),
+            account_id: "p".into(),
+            account_owner: AccountOwner::User(owner.clone()),
+            payer: BillingOwner::User(owner.clone()),
+            credential_custody: CredentialCustody::UserDevice("local".into()),
+            credential_version: None,
+            inference_executor: "local".into(),
+            model: "m".into(),
+            grant_revision: 1,
+        };
+        let web = crate::WebInputRequest {
+            request_id: "media",
+            fingerprint: &"a".repeat(64),
+            view_revision: 1,
+        };
+        let prompt = "[attachment video/webm]";
+        input.request_id = web.input_id(&owner);
+        input.payload_sha256 = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+        let bytes = include_bytes!("../../../examples/sdk-client/fixtures/pixel.webm");
+        let descriptor = crate::WebPartDescriptor::Media {
+            mime_type: "video/webm".into(),
+            bytes: bytes.len(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        };
+        let receipt = store
+            .prepare_web_submission(
+                &owner,
+                input.clone(),
+                WebSubmission {
+                    request: &web,
+                    identity: &identity,
+                    parts: vec![(descriptor, bytes)],
+                    output_schema: None,
+                },
+            )
+            .unwrap();
+        use InputAdmissionState::{Accepted, Dispatching, Prepared};
+        for (from, to) in [(Prepared, Accepted), (Accepted, Dispatching)] {
+            store
+                .actor_input_transition(&owner, &input, from, to)
+                .unwrap();
+        }
+        let (_, handle) = store
+            .activate(&owner, &input.session_id, &input.branch_id)
+            .unwrap();
+        // Direct journal clients and builds without prompt media can see the text projection.
+        let start = TurnStart {
+            turn_id: input.turn_id,
+            identity,
+            prompt: prompt.into(),
+        };
+        let result = store
+            .run_web_input(
+                &input.session_id,
+                &input.branch_id,
+                receipt.run_id,
+                handle.begin(start),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Denied(
+                    "original Actor Input options were not resolved"
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(store
+            .web_receipt(&owner, web.request_id)
+            .unwrap()
+            .unwrap()
+            .native_run_id
+            .is_none());
+        assert_eq!(
+            store.web_attachment(&owner, web.request_id, 0).unwrap().1,
+            bytes
+        );
+        store
+            .set_session_participation(
+                &owner,
+                &input.session_id,
+                &PrincipalId::new("viewer").unwrap(),
+                crate::SessionParticipationPermissions {
+                    view: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            store.web_attachment(&owner, web.request_id, 0),
+            Err(Error::Denied(_))
+        ));
+    }
+
     #[test]
     fn sponsorship_locators_stay_out_of_security_metadata() {
         let (store, admission) = store();
@@ -913,6 +1347,7 @@ mod tests {
             admission,
             state: InputAdmissionState::Prepared,
             note: None,
+            web: None,
             sponsorship: Some(Box::new(crate::sponsored_fork::InputBinding {
                 issuer_store: "issuer".into(),
                 issuer_domain: "domain".into(),

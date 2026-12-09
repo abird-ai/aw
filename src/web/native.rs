@@ -90,6 +90,7 @@ fn hello(
     let mut capabilities = vec![
         "snapshot".into(),
         "prompt".into(),
+        "prompt-receipt".into(),
         "follow".into(),
         "current-accounts".into(),
         "history-inspection".into(),
@@ -411,6 +412,10 @@ async fn connection(
 }
 fn prompt_command(p: PromptInput) -> PromptCommand {
     PromptCommand {
+        #[cfg(feature = "prompt-media")]
+        attachments: Vec::new(),
+        #[cfg(feature = "structured-output")]
+        output_schema: None,
         request_id: p.request_id,
         expected_revision: p.expected_revision,
         prompt: p.prompt,
@@ -473,9 +478,13 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             as_value(receipt)
         }
         Command::PromptStatus { original } => receipt_status(app, original).await,
+        Command::PromptReceipt { request_id } => read_prompt_receipt(app, request_id).await,
         Command::Cancel { run_id } => Ok(cancel(
             State(app.clone()),
-            Ok(Json(CancelCommand { run_id })),
+            Ok(Json(CancelCommand {
+                run_id,
+                expected_instance: None,
+            })),
         )
         .await?
         .0),
@@ -522,6 +531,9 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
                 Ok(Json(AcknowledgeCommand {
                     expected_revision,
                     confirmed_inspected,
+                    expected_instance: None,
+                    session_id: None,
+                    branch_id: None,
                 })),
             )
             .await?

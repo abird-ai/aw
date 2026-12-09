@@ -24,6 +24,13 @@ pub struct AuxiliaryJournalHandle {
     session: String,
     branch: String,
     operation: Arc<Mutex<Option<Arc<Admission>>>>,
+    foreground: Option<Arc<ForegroundSource>>,
+}
+
+struct ForegroundSource {
+    branch: BranchInfo,
+    turn: u64,
+    identity: InvocationIdentity,
 }
 
 // Live source fence only. Restart settles the durable intent; it never resumes this callback.
@@ -259,7 +266,109 @@ impl AuxiliaryJournalHandle {
             session: session.into(),
             branch: branch.into(),
             operation: Arc::new(Mutex::new(None)),
+            foreground: None,
         }
+    }
+
+    /// Capture the original journal cursor without reading history. Admission
+    /// rechecks this source in its transaction. Call validate_source for display.
+    pub fn for_active_turn(
+        handle: &SessionHandle,
+        turn: u64,
+        identity: &InvocationIdentity,
+    ) -> Result<Self> {
+        let owner = handle.auxiliary_owner()?;
+        if owner != &identity.actor {
+            return Err(Error::Denied("side question requires the foreground owner"));
+        }
+        let branch = handle.branch()?;
+        if branch.active_run.is_none() {
+            return Err(Error::Conflict("original foreground Turn is not active"));
+        }
+        let mut journal = Self::new(
+            handle.store(),
+            owner.clone(),
+            handle.session_id(),
+            &branch.name,
+        );
+        journal.foreground = Some(Arc::new(ForegroundSource {
+            branch,
+            turn,
+            identity: identity.clone(),
+        }));
+        Ok(journal)
+    }
+
+    /// A separate paid attempt on the same pinned source, with fresh operation custody.
+    pub fn new_attempt(&self) -> Self {
+        Self {
+            operation: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    fn authorize_source_in(&self, c: &Connection, foreground_prompt: Option<&str>) -> Result<()> {
+        let Some(source) = &self.foreground else {
+            return context::authorize_tree(c, &self.session, &self.actor);
+        };
+        crate::actor_admission::authorize_input_options(c, &self.session, &self.actor)?;
+        if !principal_is_session_owner(c, &self.session, &self.actor)?
+            || session_in(c, &self.session)?.imported
+        {
+            return Err(Error::Denied(
+                "side question requires an owned native Session",
+            ));
+        }
+        let branch = &source.branch;
+        let fact: Option<(String, u64)> = db(c
+            .query_row(
+                "SELECT r.identity_json,r.produced_from_writer_epoch FROM runs r
+             JOIN branches b ON b.active_run=r.id AND b.id=r.branch_id AND b.session_id=r.session_id
+             WHERE r.id=?1 AND r.session_id=?2 AND b.id=?3 AND r.turn_id=?4 AND r.status='running'
+               AND b.head=r.prompt_node AND b.head=?5 AND b.revision=?6
+               AND (?7 IS NULL OR EXISTS(SELECT 1 FROM nodes n WHERE n.id=r.prompt_node
+                    AND n.session_id=r.session_id AND n.kind='prompt' AND json_extract(n.payload,'$.prompt')=?7))",
+                params![
+                    branch.active_run,
+                    self.session,
+                    branch.id,
+                    source.turn,
+                    branch.head,
+                    branch.revision,
+                    foreground_prompt
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?;
+        let (identity, epoch) = fact.ok_or(Error::Conflict(
+            "original foreground Turn has ended or changed",
+        ))?;
+        if decode::<InvocationIdentity>(&identity)? != source.identity {
+            return Err(Error::Denied("foreground provider identity differs"));
+        }
+        workspace_writer::verify_writer_epoch_for_session(c, &self.session, epoch)?;
+        Ok(())
+    }
+
+    /// Recheck authority before disclosing a live cached answer.
+    pub fn validate_source(&self) -> Result<()> {
+        let source = self
+            .foreground
+            .as_ref()
+            .ok_or(Error::Conflict("no foreground Turn source"))?;
+        let mut c = self.store.connection()?;
+        let tx = db(c.transaction())?;
+        self.authorize_source_in(&tx, None)?;
+        context::authorize_model_context_with_source(
+            &tx,
+            &self.session,
+            &source.branch,
+            &source.identity,
+            crate::SessionParticipationAction::Submit,
+            None,
+            context::ModelContextScope::Admitted,
+        )?;
+        db(tx.commit())
     }
 
     fn source_branch_in(&self, c: &Connection) -> Result<SourceBranch> {
@@ -295,7 +404,14 @@ impl AuxiliaryJournalHandle {
                 "auxiliary inference identity does not match the active Session actor",
             ));
         }
-        context::authorize_tree(c, &self.session, &self.actor)?;
+        if let Some(source) = &self.foreground {
+            if &source.identity != identity {
+                return Err(Error::Denied(
+                    "auxiliary selection differs from original foreground provider",
+                ));
+            }
+        }
+        self.authorize_source_in(c, None)?;
         let source = self.source_branch_in(c)?;
         let branch = source.id.as_str();
         let admitted = if let Some(admission) = operation {
@@ -478,7 +594,7 @@ impl AuxiliaryJournalHandle {
             return Err(Error::Conflict("auxiliary operation already settled"));
         }
         // Factual provider metadata must settle even when its output can no longer be disclosed.
-        let authority = context::authorize_tree(&tx, &self.session, &self.actor).and_then(|()| {
+        let authority = self.authorize_source_in(&tx, None).and_then(|()| {
             expected.require_source(&self.source_branch_in(&tx)?)?;
             if user_for_principal(&tx, &self.actor)?.as_deref()
                 != Some(started.actor_user_id.as_str())
@@ -539,6 +655,33 @@ impl AuxiliaryJournalHandle {
 }
 
 impl AuxiliaryJournal for AuxiliaryJournalHandle {
+    fn authorize_foreground<'a>(
+        &'a self,
+        scope: &'a aw_agent_core::InvocationScope,
+        turn: u64,
+        prompt: &'a str,
+        identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async move {
+            let source = self.foreground.as_ref().ok_or(Error::Denied(
+                "auxiliary journal has no active foreground source",
+            ))?;
+            if scope.session_id != self.session
+                || scope.branch_id != source.branch.id
+                || turn != source.turn
+                || identity != &source.identity
+            {
+                return Err(Error::Denied(
+                    "auxiliary source differs from foreground Turn",
+                ));
+            }
+            let mut c = self.store.connection()?;
+            let tx = db(c.transaction())?;
+            self.authorize_source_in(&tx, Some(prompt))?;
+            db(tx.commit())
+        })
+    }
+
     fn authorize<'a>(
         &'a self,
         input: &'a AuxiliaryInput,

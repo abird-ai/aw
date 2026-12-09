@@ -79,7 +79,7 @@ pub fn jsonl_store(directory: &Path) -> Result<aw_store_jsonl::JsonlStore> {
     }
     aw_store_jsonl::JsonlStore::open(directory.join("sessions-jsonl"))
 }
-fn execution_owner(info: AgentBindingInfo) -> Result<AgentExecutionBinding> {
+pub(crate) fn execution_owner(info: AgentBindingInfo) -> Result<AgentExecutionBinding> {
     let canonical_ref = format!(
         "/d:{}/i:{}/p:{}/a:{}",
         info.domain_handle, info.identity_handle, info.project_handle, info.agent_handle
@@ -94,6 +94,26 @@ fn bind_execution_owner(agent: &mut Agent, info: AgentBindingInfo) -> Result<()>
 
 pub fn destination_fingerprint(profile: &Profile) -> Result<String> {
     crate::config::destination_fingerprint(profile)
+}
+
+/// Initial display label for a Session. Keep the prompt itself intact for admission.
+pub fn prompt_title(prompt: &str) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = prompt.trim_start();
+    let mut end = 0;
+    for (offset, grapheme) in text.grapheme_indices(true).take(100) {
+        let next = offset + grapheme.len();
+        if next > 160 || grapheme.chars().any(char::is_control) {
+            break;
+        }
+        end = next;
+    }
+    let title = text[..end].trim_end();
+    if title.is_empty() {
+        "New agent"
+    } else {
+        title
+    }
 }
 
 pub fn binding(

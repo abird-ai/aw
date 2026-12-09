@@ -161,6 +161,59 @@ impl Agent {
     }
 }
 
+impl TurnAccess<'_> {
+    pub(super) async fn approve_native_write(
+        &self,
+        approval: &dyn crate::tool::NativeWriteApproval,
+        reader: &mut SelectionReader,
+        invocation: &crate::InvocationContext,
+        call: &crate::ToolCall,
+        revision: Option<RevisionEvidence<'_>>,
+    ) -> Result<CapturedToolGrant> {
+        let agent = self.agent;
+        let owner = agent
+            .execution_binding
+            .as_ref()
+            .filter(|owner| {
+                invocation
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| owner.matches_scope(scope))
+            })
+            .ok_or(Error::Denied(
+                "native Write approval requires its original owner",
+            ))?;
+        let authority = &agent.binding_authority;
+        let actor = &self.identity.actor;
+        let grant = CapturedToolGrant::capture(authority, actor, &call.name)?;
+        grant.require_registration(&agent.tools)?;
+        let binding = grant.binding();
+        if agent.journal.is_none()
+            || agent
+                .frozen_harness
+                .as_ref()
+                .is_some_and(|h| h.toolset.is_none())
+            || binding.effect != ToolEffect::Write
+            || !binding.source.is_trusted_host()
+            || binding.claim_route.is_some()
+        {
+            return Err(Error::Denied("approval requires a journaled native Write"));
+        }
+        self.check(reader).await?;
+        self.check_tool(&call.name, revision)?;
+        tokio::select! {
+            biased;
+            () = authority.wait_until_not_live(actor, binding) =>
+                return Err(Error::Denied("native Write grant revoked during approval")),
+            decision = approval.approve(invocation, owner, call, binding) => decision?,
+        }
+        self.check(reader).await?;
+        self.check_tool(&call.name, revision)?;
+        authority.revalidate(actor, binding)?;
+        Ok(grant)
+    }
+}
+
 /// Borrowed from one original Write after its Tool intent is acknowledged.
 /// Not clonable; submitting a replacement consumes the callback's write port.
 pub struct NativeToolWrite<'a> {
@@ -169,12 +222,27 @@ pub struct NativeToolWrite<'a> {
     pub(super) reader: &'a mut SelectionReader,
     pub(super) name: &'a str,
     pub(super) revision: Option<RevisionEvidence<'a>>,
+    pub(super) approved: Option<(&'a dyn crate::Tool, &'a serde_json::Value)>,
     pub(super) deadline: Instant,
 }
 
 impl NativeToolWrite<'_> {
     pub fn context(&self) -> &ToolContext {
         &self.context
+    }
+
+    /// Consume this original dispatch after matching both the approved registration and arguments.
+    pub fn into_approved_context(
+        self,
+        tool: &dyn crate::Tool,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolContext> {
+        if !self.approved.is_some_and(|(registered, approved)| {
+            std::ptr::addr_eq(registered, tool) && std::ptr::eq(approved, arguments)
+        }) {
+            return Err(Error::Denied("original approved native Write required"));
+        }
+        Ok(self.context)
     }
 
     pub(crate) fn into_context(self) -> ToolContext {

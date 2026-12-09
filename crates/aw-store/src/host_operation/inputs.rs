@@ -21,6 +21,14 @@ pub(super) fn receipt_in(
     agent_ref: &str,
     locator: &Locator,
 ) -> Result<AgentInputMutationReceipt> {
+    receipt_and_result_in(connection, agent_ref, locator).map(|(receipt, _)| receipt)
+}
+
+pub(super) fn receipt_and_result_in(
+    connection: &Connection,
+    agent_ref: &str,
+    locator: &Locator,
+) -> Result<(AgentInputMutationReceipt, serde_json::Value)> {
     let operation = match locator.kind {
         HostOperationKind::InputsAdd => AgentInputMutationOperation::Add,
         HostOperationKind::InputsEdit => AgentInputMutationOperation::Edit,

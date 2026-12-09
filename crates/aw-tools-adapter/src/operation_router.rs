@@ -19,6 +19,12 @@ use std::{
 /// Host-private route for one exact original semantic operation. Implementations
 /// must revalidate all policy/delegate/payer/disclosure authority themselves.
 pub trait OperationRouter: Send + Sync {
+    /// The original local executor may run directly under a separately admitted host decision.
+    /// Routes with additional policy, delegation or remote execution must decline.
+    fn is_local_passthrough(&self, _operation: OperationId, _execution_site: &str) -> bool {
+        false
+    }
+
     /// Only a fixed, trusted route may publish this contract to the registry.
     fn claim_route(&self, _operation: OperationId) -> Option<aw_agent_core::tool::ToolClaimRoute> {
         None
@@ -413,6 +419,19 @@ impl std::fmt::Debug for OperationRouterSlot {
 }
 
 impl OperationRouterSlot {
+    pub(crate) fn require_reviewed_local_write(&self, execution_site: &str) -> Result<()> {
+        let write = OperationId::Fs(aw_tools::filesystem::schema::Tool::Write);
+        if self
+            .current()?
+            .is_some_and(|router| !router.is_local_passthrough(write, execution_site))
+        {
+            return Err(Error::Denied(
+                "configured operation route cannot admit a reviewed local write",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_installed(&self) -> Result<bool> {
         Ok(self.current()?.is_some())
     }
@@ -757,6 +776,7 @@ mod tests {
             seen: seen.clone(),
         });
         slot.replace(router.clone()).unwrap();
+        assert!(slot.require_reviewed_local_write("local").is_err());
         let fixed = RoutedTool::fixed(
             Arc::new(Echo {
                 calls: original_calls.clone(),
@@ -782,6 +802,7 @@ mod tests {
         );
 
         slot.clear().unwrap();
+        slot.require_reviewed_local_write("local").unwrap();
         routed.execute(context(), &args).await.unwrap();
         assert_eq!(router_calls.load(Ordering::SeqCst), 1);
         assert_eq!(original_calls.load(Ordering::SeqCst), 2);

@@ -887,6 +887,28 @@ impl SessionStore {
         id: &str,
         approve: bool,
     ) -> Result<PolicyAdmissionFact> {
+        self.decide_approval(approver, session, id, approve, false)
+    }
+
+    /// Require the original Turn, writer and participation epochs in the decision transaction.
+    pub fn policy_admission_decide_live(
+        &self,
+        approver: &PrincipalId,
+        session: &str,
+        id: &str,
+        approve: bool,
+    ) -> Result<PolicyAdmissionFact> {
+        self.decide_approval(approver, session, id, approve, true)
+    }
+
+    fn decide_approval(
+        &self,
+        approver: &PrincipalId,
+        session: &str,
+        id: &str,
+        approve: bool,
+        require_live: bool,
+    ) -> Result<PolicyAdmissionFact> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         context::authorize_tree(&tx, session, approver)?;
@@ -896,9 +918,10 @@ impl SessionStore {
         if matches!(
             current.state,
             PolicyAdmissionState::AskApproved | PolicyAdmissionState::AskDenied
-        ) {
+        ) || (require_live && current.state == PolicyAdmissionState::Consumed)
+        {
             let same = current.approval_decided_by.as_deref() == Some(approver.as_str())
-                && approve == (current.state == PolicyAdmissionState::AskApproved);
+                && approve == (current.state != PolicyAdmissionState::AskDenied);
             return if same {
                 Ok(current)
             } else {
@@ -909,6 +932,10 @@ impl SessionStore {
         }
         if current.state != PolicyAdmissionState::AskPending {
             return Err(Error::Conflict("policy admission is not awaiting approval"));
+        }
+        if require_live {
+            let owner = crate::session_in(&tx, session)?.owner;
+            require_active_turn(&tx, &owner, &current.request)?;
         }
         if !current
             .request
@@ -1041,6 +1068,42 @@ impl SessionStore {
         Self::policy_admission_compact_consumed_in(&tx, session, id)?;
         db(tx.commit())?;
         Ok(())
+    }
+
+    /// Consume a human-approved action for a single waiting local executor. Unlike
+    /// factual replay, a previous consumption cannot authorize another effect.
+    pub fn policy_admission_consume_approval_once(
+        &self,
+        original: &PolicyAdmissionFact,
+        current_authority_sha256: &str,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let session = &original.request.session_id;
+        let current = fact_in(&tx, session, &original.id)?;
+        match current.state {
+            PolicyAdmissionState::AskApproved => {}
+            PolicyAdmissionState::AskDenied => {
+                return Err(Error::Denied("original action declined"))
+            }
+            PolicyAdmissionState::AskExpired => return Err(Error::Timeout),
+            _ => return Err(Error::Conflict("original action has no fresh approval")),
+        }
+        let consumed = Self::policy_admission_consume_in(
+            &tx,
+            session,
+            &original.id,
+            &original.request.policy_revision_sha256,
+            current_authority_sha256,
+            Some(Strategy::Local),
+            None,
+        )?;
+        db(tx.commit())?;
+        if consumed.state == PolicyAdmissionState::Consumed {
+            Ok(())
+        } else {
+            Err(Error::Timeout)
+        }
     }
 
     /// Revalidate captured policy/authority generations immediately before the

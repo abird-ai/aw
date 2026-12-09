@@ -9,6 +9,8 @@ description = "Explicit SQLite session trees and durable journal for the aw agen
 
 [features]
 default = []
+structured-output = ["aw-agent-core/structured-output"]
+prompt-image = ["aw-agent-core/prompt-image"]
 multiplayer = ["dep:aw-collab"]
 pipelines = ["dep:aw-pipeline"]
 routing = ["dep:aw-routing", "aw-agent-core/routing"]

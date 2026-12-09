@@ -17,6 +17,8 @@ pub use finite_ack::{FiniteAckClaim, PreparedFiniteAck};
 pub use finite_cancel::{FiniteCancelClaim, PreparedFiniteCancel};
 pub use finite_send::{FiniteSendClaim, FiniteSendEnqueue, PendingFiniteSend, PreparedFiniteSend};
 mod foreground_cancel;
+mod followup;
+pub use followup::PublishedFollowup;
 mod harness;
 mod harness_activation;
 mod inputs;

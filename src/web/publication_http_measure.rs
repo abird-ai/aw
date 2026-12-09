@@ -113,6 +113,9 @@ async fn shipping_session_http_sse_publication_measurement() {
             let mut state = lock(&app.0.session.state);
             state.snapshot.pending = Some(Pending {
                 run_id: 1,
+                steer: None,
+                approval: None,
+                side_generation: None,
                 prompt: "synthetic unsubmitted display".into(),
                 answer: "x".repeat(payload_bytes),
                 tool_records: Vec::new(),

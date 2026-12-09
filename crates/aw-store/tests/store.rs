@@ -5937,6 +5937,13 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
         ),
         Err(Error::Conflict(_))
     ));
+    store
+        .policy_admission_consume_approval_once(&waiting, &"c".repeat(64))
+        .unwrap();
+    assert!(matches!(
+        store.policy_admission_consume_approval_once(&waiting, &"c".repeat(64)),
+        Err(Error::Conflict(_))
+    ));
     let consumed = store
         .policy_admission_consume(
             &session.id,
@@ -5950,7 +5957,7 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
     assert_eq!(consumed.state, PolicyAdmissionState::Consumed);
     assert!(
         !consumed.compacted,
-        "the consuming executor receives the full fact once"
+        "the durable result remains readable before compaction"
     );
     store
         .policy_admission_compact_consumed(&session.id, &ask.id)

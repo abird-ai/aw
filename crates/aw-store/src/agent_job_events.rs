@@ -2199,6 +2199,7 @@ mod tests {
                 participant: None,
             },
             state: crate::InputAdmissionState::Accepted,
+            web: None,
             sponsorship: None,
             note: None,
         };

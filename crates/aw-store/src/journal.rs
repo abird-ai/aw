@@ -30,6 +30,8 @@ type PendingOperationSlot = Arc<Mutex<Option<Arc<PendingOperation>>>>;
 
 struct TurnAdmissionBindings {
     receipt: Option<u64>,
+    web_actor: bool,
+    has_turn_options: bool,
     queue_execution: Option<Arc<crate::queue_execution::QueueExecutionProof>>,
     event_input: Option<String>,
     retry_binding: Option<Arc<PendingOperation>>,
@@ -56,6 +58,70 @@ impl Drop for SessionOperationGuard {
                 *slot = None;
             }
         }
+    }
+}
+
+struct WebInputScope {
+    store: SessionStore,
+    session: String,
+    branch: String,
+    receipt: std::cell::Cell<Option<u64>>,
+    read_options: bool,
+    options_resolved: std::cell::Cell<bool>,
+}
+
+tokio::task_local! {
+    static WEB_INPUT: WebInputScope;
+}
+
+impl SessionStore {
+    /// Carry the original web receipt to the first journal begin on its own Store and branch.
+    pub async fn run_web_input<F: std::future::Future>(
+        &self,
+        session: &str,
+        branch: &str,
+        run_id: u64,
+        future: F,
+    ) -> F::Output {
+        self.run_web_input_with_options(session, branch, run_id, true, future)
+            .await
+    }
+
+    /// Compatibility entry point for callers passing the original media hint.
+    pub async fn run_web_input_with_parts<F: std::future::Future>(
+        &self,
+        session: &str,
+        branch: &str,
+        run_id: u64,
+        read_parts: bool,
+        future: F,
+    ) -> F::Output {
+        self.run_web_input_with_options(session, branch, run_id, read_parts, future)
+            .await
+    }
+
+    /// Skip resolution for plain text; journal admission checks the hint against the original Input.
+    pub async fn run_web_input_with_options<F: std::future::Future>(
+        &self,
+        session: &str,
+        branch: &str,
+        run_id: u64,
+        read_options: bool,
+        future: F,
+    ) -> F::Output {
+        WEB_INPUT
+            .scope(
+                WebInputScope {
+                    store: self.clone(),
+                    session: session.into(),
+                    branch: branch.into(),
+                    receipt: std::cell::Cell::new(Some(run_id)),
+                    read_options,
+                    options_resolved: std::cell::Cell::new(false),
+                },
+                future,
+            )
+            .await
     }
 }
 
@@ -470,6 +536,11 @@ fn require_retry_context_in(
         ))?;
     let previous: aw_agent_core::InvocationIdentity = decode(&previous)?;
     let payload: serde_json::Value = decode(&payload)?;
+    if payload["has_input_media"].as_bool() == Some(true) {
+        return Err(Error::Denied(
+            "retry requires a new submission with the original Input options",
+        ));
+    }
     if original_session != session
         || head != branch.head
         || !same_retry_destination(&previous, identity)
@@ -743,6 +814,15 @@ impl SessionHandle {
         Ok(())
     }
 
+    pub(crate) fn auxiliary_owner(&self) -> Result<&PrincipalId> {
+        if self.sponsor.is_some() || self.source_execution.is_some() {
+            return Err(Error::Denied(
+                "live auxiliary admission requires an ordinary private owner",
+            ));
+        }
+        Ok(&self.actor)
+    }
+
     #[cfg(feature = "routing")]
     pub(crate) fn actor(&self) -> &PrincipalId {
         &self.actor
@@ -967,12 +1047,47 @@ impl SessionHandle {
         }
     }
 
+    fn with_web_input<T>(&self, f: impl FnOnce(&WebInputScope) -> T) -> Result<Option<T>> {
+        WEB_INPUT
+            .try_with(|scope| {
+                if scope.store.shares_owner(&self.store)
+                    && scope.session == self.session
+                    && scope.branch
+                        == self
+                            .cursor
+                            .lock()
+                            .map_err(|_| Error::Storage("branch cursor unavailable"))?
+                            .id
+                {
+                    Ok(Some(f(scope)))
+                } else {
+                    Ok(None)
+                }
+            })
+            .unwrap_or(Ok(None))
+    }
+
     fn take_turn_bindings(&self) -> Result<TurnAdmissionBindings> {
-        let receipt = self
+        let pending_receipt = self
             .pending_web_receipt
             .lock()
             .map_err(|_| Error::Storage("request binding unavailable"))?
             .take();
+        let (actor_receipt, has_turn_options) = self
+            .with_web_input(|scope| {
+                let receipt = scope.receipt.take();
+                (
+                    receipt,
+                    receipt.is_some() && scope.read_options && scope.options_resolved.get(),
+                )
+            })?
+            .unwrap_or_default();
+        if let (Some(pending), Some(claimed)) = (pending_receipt, actor_receipt) {
+            if pending != claimed {
+                return Err(Error::Conflict("web receipt differs from Actor driver"));
+            }
+        }
+        let receipt = actor_receipt.or(pending_receipt);
         let event_input = self
             .pending_event_input
             .lock()
@@ -1007,6 +1122,8 @@ impl SessionHandle {
         let routing_operation: Option<String> = None;
         Ok(TurnAdmissionBindings {
             receipt,
+            web_actor: actor_receipt.is_some(),
+            has_turn_options,
             queue_execution: crate::queue_execution::QueueExecutionProof::current(),
             event_input,
             retry_binding,
@@ -1028,6 +1145,8 @@ impl SessionHandle {
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
         let TurnAdmissionBindings {
             receipt,
+            web_actor,
+            has_turn_options,
             queue_execution,
             event_input,
             retry_binding,
@@ -1242,6 +1361,12 @@ impl SessionHandle {
         let node = id("n")?;
         let run = id("r")?;
         let txid = crate::durability::tx_id()?;
+        let mut payload = serde_json::json!({"turn_id":start.turn_id,"prompt":start.prompt,"identity":start.identity});
+        if has_turn_options {
+            // v77 readers use this durable marker to refuse text-only retries.
+            // Keep that guard effective for all original, non-replayable options.
+            payload["has_input_media"] = true.into();
+        }
         insert_node(
             &tx,
             &self.session,
@@ -1249,7 +1374,7 @@ impl SessionHandle {
             Some(&b.head),
             "prompt",
             &start.identity.actor,
-            serde_json::json!({"turn_id":start.turn_id,"prompt":start.prompt,"identity":start.identity}),
+            payload,
         )?;
         context::apply::consume_pending(
             &tx,
@@ -1427,6 +1552,20 @@ impl SessionHandle {
             serde_json::json!({"session_id":self.session,"branch_id":b.id,"run_id":run,"attempt_no":attempt_no,"source_head":b.head,"source_revision":b.revision,"source_writer_epoch":writer.writer_epoch}),
         )?;
         if let Some(receipt) = receipt {
+            let binding = crate::actor_admission::require_web_dispatch_in(
+                &tx,
+                receipt,
+                web_actor,
+                &self.session,
+                &b,
+                writer.writer_epoch,
+                &start,
+            )?;
+            if has_turn_options != binding.is_some_and(|bound| bound.has_turn_options()) {
+                return Err(Error::Denied(
+                    "original Actor Input options were not resolved",
+                ));
+            }
             let changed=db(tx.execute("UPDATE web_requests SET native_run_id=?1,owner_process_id=?2,owner_store_generation=?3 WHERE seq=?4 AND actor=?5 AND session_id=?6 AND branch_id=?7 AND state='accepted' AND native_run_id IS NULL",params![run,process.as_ref().map(|p|p.process_id.as_str()),process.as_ref().map(|p|p.store_generation),receipt,start.identity.actor.as_str(),self.session,b.id]))?;
             if changed != 1 {
                 return Err(Error::Conflict(
@@ -2334,6 +2473,9 @@ impl SessionHandle {
         let segment = segment.cloned();
         let admitted = admitted.map(|(turn, pin)| (turn, pin.cloned()));
         Box::pin(async move {
+            let has_turn_options = this
+                .with_web_input(|scope| scope.options_resolved.get())?
+                .unwrap_or(false);
             tokio::task::spawn_blocking(move || {
                 let source = crate::sandbox_owner::execution::read(
                     this.source_execution.as_ref(),
@@ -2342,6 +2484,13 @@ impl SessionHandle {
                 let expected = this.branch()?;
                 let mut c = this.execution_connection()?;
                 let tx = db(c.transaction())?;
+                if has_turn_options {
+                    crate::actor_admission::authorize_input_options(
+                        &tx,
+                        &this.session,
+                        &identity.actor,
+                    )?;
+                }
                 if let Some((turn, pin)) = admitted {
                     this.validate_admitted_harness_in(
                         &tx,
@@ -2420,6 +2569,71 @@ impl SessionHandle {
     }
 }
 impl TurnJournal for SessionHandle {
+    #[cfg(feature = "prompt-image")]
+    fn original_input_parts<'a>(
+        &'a self,
+        turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+    ) -> Option<JournalFuture<'a, Vec<aw_agent_core::PromptPart>>> {
+        let original = self.original_turn_options(turn_id, identity, prompt)?;
+        Some(Box::pin(async move {
+            let options = original.await?;
+            if options.output_schema().is_some() {
+                self.with_web_input(|scope| scope.options_resolved.set(false))?;
+                return Err(Error::Denied("original Input requires its answer schema"));
+            }
+            Ok(options.parts)
+        }))
+    }
+
+    #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+    fn original_turn_options<'a>(
+        &'a self,
+        turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+    ) -> Option<JournalFuture<'a, aw_agent_core::TurnOptions>> {
+        let original = self
+            .with_web_input(|scope| {
+                if scope.read_options {
+                    scope
+                        .receipt
+                        .get()
+                        .map(|receipt| (receipt, scope.branch.clone()))
+                } else {
+                    None
+                }
+            })
+            .map(Option::flatten)
+            .transpose()?;
+        Some(Box::pin(async move {
+            let (receipt, branch) = original?;
+            let this = self.clone();
+            let start = TurnStart {
+                turn_id,
+                identity: identity.clone(),
+                prompt: prompt.to_owned(),
+            };
+            let options = tokio::task::spawn_blocking(move || {
+                this.store.web_input_options_for_dispatch(
+                    &this.actor,
+                    &this.session,
+                    &branch,
+                    receipt,
+                    &start,
+                )
+            })
+            .await
+            .map_err(|_| Error::Storage("original Input reader failed"))??;
+            if !options.is_empty() {
+                self.with_web_input(|scope| scope.options_resolved.set(true))?
+                    .ok_or(Error::Conflict("original web Input scope changed"))?;
+            }
+            Ok(options)
+        }))
+    }
+
     fn validate_harness<'a>(
         &'a self,
         identity: &'a aw_agent_core::InvocationIdentity,
@@ -3165,7 +3379,15 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
             |r| r.get(0),
         ))?;
         let policy: crate::RetryPolicy = decode(&policy_json)?;
-        let kind = if matches!(policy.mode, crate::RetryMode::Autonomous)
+        let has_turn_options = prompt.payload["has_input_media"].as_bool() == Some(true);
+        let can_retry = possible == 0 && !has_turn_options;
+        let kind = if has_turn_options {
+            if possible != 0 {
+                "effects_unknown"
+            } else {
+                "llm_unknown"
+            }
+        } else if matches!(policy.mode, crate::RetryMode::Autonomous)
             && policy.retry_unknown
             && attempt_no < policy.max_attempts
         {
@@ -3176,14 +3398,16 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
         let severity = if possible != 0 { "blocking" } else { "warning" };
         let message = if possible != 0 {
             "The process stopped after an external effect may have begun. Reconcile tool effects before retrying."
+        } else if has_turn_options {
+            "The request was interrupted. Inspect the original receipt. A new attempt requires a new submission with the original Input options."
         } else {
             "The process stopped after an LLM call may have been dispatched. Usage may have occurred; retry creates a new paid attempt."
         };
         let hint = id("hint")?;
-        db(c.execute("INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",params![hint,operation,session,branch,kind,severity,message,json(&serde_json::json!({"operation_id":operation,"run_id":run,"attempt_no":attempt_no,"provider_dispatch_unknown":unknown>0,"effects_unknown":possible!=0,"origin_head":source_head,"origin_revision":source_revision,"prompt":turn.prompt,"actions":if possible!=0{serde_json::json!(["inspect_effects","leave_unresolved"])}else{serde_json::json!(["retry_same_context","retry_from_current_branch","leave_unresolved"])}}))?,now()]))?;
+        db(c.execute("INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",params![hint,operation,session,branch,kind,severity,message,json(&serde_json::json!({"operation_id":operation,"run_id":run,"attempt_no":attempt_no,"provider_dispatch_unknown":unknown>0,"effects_unknown":possible!=0,"origin_head":source_head,"origin_revision":source_revision,"prompt":turn.prompt,"actions":if possible!=0{serde_json::json!(["inspect_effects","leave_unresolved"])}else if has_turn_options{serde_json::json!(["leave_unresolved"])}else{serde_json::json!(["retry_same_context","retry_from_current_branch","leave_unresolved"])}}))?,now()]))?;
         if matches!(policy.mode, crate::RetryMode::Autonomous)
             && policy.retry_unknown
-            && possible == 0
+            && can_retry
             && attempt_no < policy.max_attempts
         {
             let shift = attempt_no.saturating_sub(1).min(20);
@@ -3197,7 +3421,7 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
                 "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
                 [&operation],
             ))?;
-        } else if possible == 0 {
+        } else if can_retry {
             db(c.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,attempt_no+1,now()]))?;
         }
     } else {
@@ -3388,6 +3612,123 @@ fn attach_settled_run(c: &Connection, run: &str) -> Result<bool> {
     Ok(attached)
 }
 
+pub(crate) fn reserve_web_in(
+    tx: &rusqlite::Transaction<'_>,
+    process: Option<&crate::coordination::ProcessIdentity>,
+    actor: &PrincipalId,
+    web: &crate::WebInputRequest<'_>,
+    session: &str,
+    branch: &str,
+) -> Result<(WebReceipt, bool)> {
+    let crate::WebInputRequest {
+        request_id: request,
+        fingerprint,
+        view_revision: revision,
+    } = *web;
+    if request.is_empty()
+        || request.len() > 64
+        || !request
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err(Error::Config("invalid request ID".into()));
+    }
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|x| x.is_ascii_hexdigit()) {
+        return Err(Error::Config("invalid request fingerprint".into()));
+    }
+    let _shared_submission =
+        authorize_append_or_shared_request(tx, actor, request, session, branch)?;
+    if let Some((digest, receipt)) = web_receipt_row(tx, actor, request)? {
+        if digest == fingerprint {
+            return Ok((receipt, false));
+        }
+        return Err(Error::Conflict(
+            "request ID already belongs to another exact request",
+        ));
+    }
+    let b = branch_in(tx, session, branch)?;
+    if b.active_run.is_some() {
+        return Err(Error::Conflict("branch busy"));
+    }
+    let count: i64 = db(tx.query_row("SELECT count(*) FROM web_requests", [], |r| r.get(0)))?;
+    if count >= 100_000 {
+        return Err(Error::Limit(
+            "durable request limit; archive/rotate the store explicitly",
+        ));
+    }
+    db(tx.execute("INSERT INTO web_requests(actor,request_id,fingerprint,session_id,branch_id,view_revision,state,created_at,owner_process_id,owner_store_generation) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8,?9)",params![actor.as_str(),request,fingerprint,session,b.id,revision,now(),process.map(|p|p.process_id.as_str()),process.map(|p|p.store_generation)]))?;
+    let receipt = WebReceipt {
+        run_id: tx.last_insert_rowid() as u64,
+        revision,
+        state: "accepted".into(),
+        session_id: session.into(),
+        branch_id: b.id,
+        native_run_id: None,
+        input_id: None,
+        turn_id: None,
+        parts: Vec::new(),
+        output_schema_sha256: None,
+    };
+    Ok((receipt, true))
+}
+
+fn web_receipt_row(
+    connection: &Connection,
+    actor: &PrincipalId,
+    request: &str,
+) -> Result<Option<(String, WebReceipt)>> {
+    let row = db(connection
+        .query_row(
+            "SELECT w.fingerprint,w.seq,w.view_revision,w.state,w.session_id,w.branch_id,w.native_run_id,
+                json_extract(f.data_json,'$.admission.request_id'), r.turn_id,
+                json_extract(f.data_json,'$.web.parts'),json_extract(f.data_json,'$.web.output_schema_sha256')
+             FROM web_requests w LEFT JOIN runs r ON r.id=w.native_run_id
+               AND r.session_id=w.session_id AND r.branch_id=w.branch_id
+             LEFT JOIN audit f ON f.seq=(
+                 SELECT a.seq FROM audit a
+                 WHERE a.session_id=w.session_id AND a.actor=w.actor AND a.action=?3
+                   AND json_extract(a.data_json,'$.web.run_id')=w.seq
+                   AND json_extract(a.data_json,'$.admission.request_id')=?4
+                   AND json_extract(a.data_json,'$.admission.branch_id')=w.branch_id
+                 ORDER BY a.seq DESC LIMIT 1)
+             WHERE w.actor=?1 AND w.request_id=?2",
+            params![actor.as_str(), request, crate::actor_admission::ACTION, crate::types::web_input_id(actor,request)],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    WebReceipt {
+                        run_id: row.get(1)?,
+                        revision: row.get(2)?,
+                        state: row.get(3)?,
+                        session_id: row.get(4)?,
+                        branch_id: row.get(5)?,
+                        native_run_id: row.get(6)?,
+                        input_id: row.get(7)?,
+                        turn_id: row.get(8)?,
+                        parts: Vec::new(),
+                        output_schema_sha256: row.get(10)?,
+                    },
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional())?;
+    row.map(|(digest, mut receipt, parts)| {
+        if parts.is_some() || receipt.output_schema_sha256.is_some() {
+            crate::actor_admission::authorize_input_options(
+                connection,
+                &receipt.session_id,
+                actor,
+            )?;
+        }
+        if let Some(parts) = parts {
+            receipt.parts = decode(&parts)?;
+        }
+        Ok((digest, receipt))
+    })
+    .transpose()
+}
+
 impl SessionStore {
     /// Run only after exclusive process ownership is acquired. Reconstruction
     /// never calls a model/tool, never guesses a successful result, and preserves
@@ -3555,15 +3896,6 @@ impl SessionStore {
                           OR (p.lease_expires_at IS NOT NULL AND p.lease_expires_at<=?1)))",
                 [at],
             ))?;
-            db(tx.execute(
-                "UPDATE web_requests SET state='interrupted'
-                 WHERE state='accepted' AND EXISTS(
-                   SELECT 1 FROM local_process_incarnations p
-                   WHERE p.process_id=web_requests.owner_process_id
-                     AND (p.state<>'active' OR p.store_generation<>web_requests.owner_store_generation
-                          OR (p.lease_expires_at IS NOT NULL AND p.lease_expires_at<=?1)))",
-                [at],
-            ))?;
         } else {
             let at = now();
             db(tx.execute(
@@ -3577,16 +3909,43 @@ impl SessionStore {
                             OR (p.lease_expires_at IS NOT NULL AND p.lease_expires_at<=?1))))",
                 [at],
             ))?;
-            db(tx.execute(
-                "UPDATE web_requests SET state='interrupted'
-                 WHERE state='accepted' AND (
-                   owner_process_id IS NULL OR EXISTS(
+        }
+        // A stopped browser can release its undelivered Actor Input. Already-dispatching
+        // Inputs keep their original inspection boundary and all native Run evidence.
+        let interrupted = {
+            let mut update = db(tx.prepare(
+                "UPDATE web_requests SET state='interrupted' WHERE state='accepted' AND (
+                   (?1=0 AND owner_process_id IS NULL) OR EXISTS(
                      SELECT 1 FROM local_process_incarnations p
                      WHERE p.process_id=web_requests.owner_process_id
                        AND (p.state<>'active' OR p.store_generation<>web_requests.owner_store_generation
-                            OR (p.lease_expires_at IS NOT NULL AND p.lease_expires_at<=?1))))",
-                [at],
+                            OR (p.lease_expires_at IS NOT NULL AND p.lease_expires_at<=?2))))
+                 RETURNING seq, actor,session_id,request_id,native_run_id",
             ))?;
+            let rows = db(
+                update.query_map(params![self.trusted_local_direct(), now()], |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                }),
+            )?;
+            db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        };
+        for (receipt, actor, session, request, run) in interrupted {
+            if run.is_none() {
+                let actor = PrincipalId::new(actor)?;
+                crate::actor_admission::retire_unstarted_web_in(
+                    &tx,
+                    receipt,
+                    &actor,
+                    &session,
+                    &crate::types::web_input_id(&actor, &request),
+                )?;
+            }
         }
         for (session, branch) in &changed_agents {
             let agent = crate::agent_owner::AgentKey::new(session, branch);
@@ -3608,57 +3967,45 @@ impl SessionStore {
         branch: &str,
         revision: u64,
     ) -> Result<WebReceipt> {
-        if request.is_empty()
-            || request.len() > 64
-            || !request
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        {
-            return Err(Error::Config("invalid request ID".into()));
-        }
-        if fingerprint.len() != 64 || !fingerprint.bytes().all(|x| x.is_ascii_hexdigit()) {
-            return Err(Error::Config("invalid request fingerprint".into()));
-        }
-        let process = self.process_identity()?;
         let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let _shared_submission =
-            authorize_append_or_shared_request(&tx, actor, request, session, branch)?;
-        let prior:Option<(String,WebReceipt)>=db(tx.query_row("SELECT fingerprint,seq,view_revision,state,session_id,branch_id,native_run_id FROM web_requests WHERE actor=?1 AND request_id=?2",params![actor.as_str(),request],|r|Ok((r.get(0)?,WebReceipt{run_id:r.get(1)?,revision:r.get(2)?,state:r.get(3)?,session_id:r.get(4)?,branch_id:r.get(5)?,native_run_id:r.get(6)?}))).optional())?;
-        if let Some((digest, receipt)) = prior {
-            if digest == fingerprint {
-                return Ok(receipt);
-            }
-            return Err(Error::Conflict(
-                "request ID already belongs to another exact request",
-            ));
-        }
-        let b = branch_in(&tx, session, branch)?;
-        if b.active_run.is_some() {
-            return Err(Error::Conflict("branch busy"));
-        }
-        let count: i64 = db(tx.query_row("SELECT count(*) FROM web_requests", [], |r| r.get(0)))?;
-        if count >= 100_000 {
-            return Err(Error::Limit(
-                "durable request limit; archive/rotate the store explicitly",
-            ));
-        }
-        db(tx.execute("INSERT INTO web_requests(actor,request_id,fingerprint,session_id,branch_id,view_revision,state,created_at,owner_process_id,owner_store_generation) VALUES(?1,?2,?3,?4,?5,?6,'accepted',?7,?8,?9)",params![actor.as_str(),request,fingerprint,session,b.id,revision,now(),process.as_ref().map(|p|p.process_id.as_str()),process.as_ref().map(|p|p.store_generation)]))?;
-        let receipt = WebReceipt {
-            run_id: tx.last_insert_rowid() as u64,
-            revision,
-            state: "accepted".into(),
-            session_id: session.into(),
-            branch_id: b.id,
-            native_run_id: None,
+        let process = &c.process;
+        let tx = db(c
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let web = crate::WebInputRequest {
+            request_id: request,
+            fingerprint,
+            view_revision: revision,
         };
+        let (receipt, _) = reserve_web_in(&tx, process.as_ref(), actor, &web, session, branch)?;
         db(tx.commit())?;
         Ok(receipt)
     }
     pub fn settle_web(&self, actor: &PrincipalId, run_id: u64) -> Result<()> {
-        let c = self.connection()?;
-        db(c.execute("UPDATE web_requests SET state='settled' WHERE actor=?1 AND seq=?2 AND state='accepted' AND native_run_id IS NULL",params![actor.as_str(),run_id]))?;
-        Ok(())
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let unstarted: Option<(String, String)> = db(tx
+            .query_row(
+                "SELECT session_id,request_id FROM web_requests WHERE actor=?1 AND seq=?2
+             AND state='accepted' AND native_run_id IS NULL",
+                params![actor.as_str(), run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())?;
+        if let Some((session, request)) = unstarted {
+            let linked = crate::actor_admission::retire_unstarted_web_in(
+                &tx,
+                run_id,
+                actor,
+                &session,
+                &crate::types::web_input_id(actor, &request),
+            )?;
+            db(tx.execute(
+                "UPDATE web_requests SET state=?2 WHERE seq=?1",
+                params![run_id, if linked { "interrupted" } else { "settled" }],
+            ))?;
+        }
+        db(tx.commit())
     }
     pub fn lookup_web(
         &self,
@@ -3666,18 +4013,202 @@ impl SessionStore {
         request: &str,
         fingerprint: &str,
     ) -> Result<Option<WebReceipt>> {
-        let c = self.connection()?;
-        let row:Option<(String,WebReceipt)>=db(c.query_row("SELECT fingerprint,seq,view_revision,state,session_id,branch_id,native_run_id FROM web_requests WHERE actor=?1 AND request_id=?2",params![actor.as_str(),request],|r|Ok((r.get(0)?,WebReceipt{run_id:r.get(1)?,revision:r.get(2)?,state:r.get(3)?,session_id:r.get(4)?,branch_id:r.get(5)?,native_run_id:r.get(6)?}))).optional())?;
-        match row {
-            Some((f, r)) => {
-                context::authorize_tree(&c, &r.session_id, actor)?;
-                if f != fingerprint {
-                    return Err(Error::Conflict("request ID collision"));
-                }
-                Ok(Some(r))
-            }
-            None => Ok(None),
+        self.authorized_web_receipt(actor, request, Some(fingerprint))
+    }
+
+    /// Observe the caller's original receipt without submitting or disclosing prompt content.
+    pub fn web_receipt(&self, actor: &PrincipalId, request: &str) -> Result<Option<WebReceipt>> {
+        self.authorized_web_receipt(actor, request, None)
+    }
+
+    /// Original upload under the same actor and current private audience as its receipt.
+    /// Reading settled content has no dependency on a live Agent or provider.
+    pub fn web_attachment(
+        &self,
+        actor: &PrincipalId,
+        request_id: &str,
+        part_index: usize,
+    ) -> Result<(WebPartDescriptor, Vec<u8>)> {
+        use sha2::{Digest, Sha256};
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let (_, receipt) = web_receipt_row(&tx, actor, request_id)?
+            .ok_or(Error::Denied("original attachment unavailable"))?;
+        // Descriptor presence proves a web Actor Input and checks its private disclosure
+        // in web_receipt_row. Text and missing positions expose no content here.
+        let descriptor = receipt
+            .parts
+            .into_iter()
+            .nth(part_index)
+            .ok_or(Error::Denied("original attachment unavailable"))?;
+        let WebPartDescriptor::Media { bytes, sha256, .. } = &descriptor else {
+            return Err(Error::Denied("original attachment unavailable"));
+        };
+        let content: Vec<u8> = db(tx.query_row(
+            "SELECT content FROM web_input_parts WHERE receipt=?1 AND position=?2 AND length(content)=?3",
+            params![receipt.run_id, part_index, bytes],
+            |row| row.get(0),
+        ).optional())?.ok_or(Error::Storage("missing or incomplete original attachment"))?;
+        db(tx.commit())?;
+        drop(c);
+        if format!("{:x}", Sha256::digest(&content)) != *sha256 {
+            return Err(Error::Storage("original attachment digest differs"));
         }
+        Ok((descriptor, content))
+    }
+
+    /// Original, completed native tool call on an owned web Actor Turn.
+    /// The executed source comes from the durable start, independently of tool output.
+    pub fn web_host_tool_call(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        call_id: &str,
+    ) -> Result<Option<(WebReceipt, ToolRecord)>> {
+        Ok(self
+            .read_web_host_tool(actor, request, call_id, false)?
+            .and_then(|(receipt, record, _)| {
+                (record.status != ToolStatus::Running).then_some((receipt, record))
+            }))
+    }
+
+    /// Authenticate the original Actor Input before disclosing a pending native action.
+    pub fn private_web_actor_receipt(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+    ) -> Result<WebReceipt> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        Self::owned_web_actor_receipt_in(&tx, actor, request, true)?
+            .ok_or(Error::Denied("original private Actor Input unavailable"))
+    }
+
+    /// The admitted start is observable while the native tool is still running.
+    /// For an interrupted call, the final Turn records the cause after settlement.
+    pub fn web_host_tool_progress(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        call_id: &str,
+    ) -> Result<Option<(WebReceipt, ToolRecord, Option<String>)>> {
+        self.read_web_host_tool(actor, request, call_id, true)
+    }
+
+    fn read_web_host_tool(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        call_id: &str,
+        private: bool,
+    ) -> Result<Option<(WebReceipt, ToolRecord, Option<String>)>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let Some(receipt) = Self::owned_web_actor_receipt_in(&tx, actor, request, private)? else {
+            return Ok(None);
+        };
+        let run = receipt
+            .native_run_id
+            .as_deref()
+            .ok_or(Error::Storage("original Run missing"))?;
+        // The Run bounds the scan to at most 512 journal entries. Only decode the selected call.
+        let mut query = db(tx.prepare(
+            "SELECT payload FROM run_events WHERE run_id=?1
+               AND kind IN ('tool_started','tool_finished')
+               AND COALESCE(json_extract(payload,'$.record.call.id'),
+                            json_extract(payload,'$.record.authored_call_v1.call.id'))=?2
+             ORDER BY seq LIMIT 3",
+        ))?;
+        let mut rows = db(query.query(params![run, call_id]))?;
+        let Some(start) = db(rows.next())? else {
+            return Ok(None);
+        };
+        let JournalEntry::ToolStarted {
+            record: start,
+            source: Some(source),
+        } = decode(&db(start.get::<_, String>(0))?)?
+        else {
+            return Ok(None);
+        };
+        if !source.is_trusted_host() || source.claim_route.is_some() || start.authored.is_some() {
+            return Ok(None);
+        }
+        let Some(end) = db(rows.next())? else {
+            return Ok(Some((receipt, start, None)));
+        };
+        let JournalEntry::ToolFinished { record } = decode(&db(end.get::<_, String>(0))?)? else {
+            return Ok(None);
+        };
+        if record.call != start.call
+            || record.effect != start.effect
+            || record.execution_site != start.execution_site
+            || record.authored.is_some()
+            || db(rows.next())?.is_some()
+        {
+            return Ok(None);
+        }
+        let turn_error = if record.status == ToolStatus::Interrupted {
+            db(tx
+                .query_row(
+                    "SELECT json_extract(n.payload,'$.error') FROM runs r
+                 JOIN nodes n ON n.id=r.final_node AND n.session_id=r.session_id
+                 WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND n.kind='turn'
+                   AND json_extract(n.payload,'$.id')=?4",
+                    params![run, receipt.session_id, receipt.branch_id, receipt.turn_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional())?
+            .flatten()
+        } else {
+            None
+        };
+        Ok(Some((receipt, record, turn_error)))
+    }
+
+    fn owned_web_actor_receipt_in(
+        connection: &rusqlite::Connection,
+        actor: &PrincipalId,
+        request: &str,
+        private: bool,
+    ) -> Result<Option<WebReceipt>> {
+        let Some((_, receipt)) = web_receipt_row(connection, actor, request)? else {
+            return Ok(None);
+        };
+        if private {
+            crate::actor_admission::authorize_input_options(
+                connection,
+                &receipt.session_id,
+                actor,
+            )?;
+        } else {
+            context::authorize_tree(connection, &receipt.session_id, actor)?;
+        }
+        if session_in(connection, &receipt.session_id)?.imported
+            || !principal_is_session_owner(connection, &receipt.session_id, actor)?
+        {
+            return Err(Error::Denied("an owned native Session is required"));
+        }
+        Ok((receipt.input_id.is_some()
+            && receipt.turn_id.is_some()
+            && receipt.native_run_id.is_some())
+        .then_some(receipt))
+    }
+
+    fn authorized_web_receipt(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<Option<WebReceipt>> {
+        let c = self.connection()?;
+        let Some((digest, receipt)) = web_receipt_row(&c, actor, request)? else {
+            return Ok(None);
+        };
+        context::authorize_tree(&c, &receipt.session_id, actor)?;
+        if fingerprint.is_some_and(|expected| digest != expected) {
+            return Err(Error::Conflict("request ID collision"));
+        }
+        Ok(Some(receipt))
     }
     /// Read the exact settled result linked to an authenticated transport receipt.
     /// Current session access is rechecked. This never activates a branch, loads
@@ -3688,22 +4219,78 @@ impl SessionStore {
         request: &str,
         fingerprint: &str,
     ) -> Result<Option<(WebReceipt, Option<Turn>)>> {
-        let Some(receipt) = self.lookup_web(actor, request, fingerprint)? else {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let Some((digest, receipt)) = web_receipt_row(&tx, actor, request)? else {
             return Ok(None);
         };
-        let c = self.connection()?;
-        context::authorize_tree(&c, &receipt.session_id, actor)?;
-        let text: Option<String> = if let Some(run) = &receipt.native_run_id {
-            db(c.query_row("SELECT n.payload FROM runs r JOIN nodes n ON n.id=r.final_node AND n.session_id=r.session_id WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND n.kind='turn'",params![run,&receipt.session_id,&receipt.branch_id],|r|r.get(0)).optional())?
-        } else {
-            None
-        };
-        let turn: Option<Turn> = text.as_deref().map(decode).transpose()?;
-        if let Some(t) = &turn {
-            super::types::validate_turn(t)?;
+        context::authorize_tree(&tx, &receipt.session_id, actor)?;
+        if digest != fingerprint {
+            return Err(Error::Conflict("request ID collision"));
         }
+        let text = web_final_turn_json(&tx, &receipt)?;
+        drop(tx);
+        drop(connection);
+        let turn = text
+            .as_deref()
+            .map(|json| decode_web_turn(json, &receipt))
+            .transpose()?;
         Ok(Some((receipt, turn)))
     }
+
+    /// Read receipt, pinned answer contract, and its exact final Turn from one snapshot.
+    #[cfg(feature = "structured-output")]
+    pub fn web_receipt_with_result(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+    ) -> Result<Option<(WebReceipt, Option<crate::WebStructuredResult>)>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let Some((_, receipt)) = web_receipt_row(&tx, actor, request)? else {
+            return Ok(None);
+        };
+        context::authorize_tree(&tx, &receipt.session_id, actor)?;
+        let Some(pin) = receipt.output_schema_sha256.as_deref() else {
+            return Ok(Some((receipt, None)));
+        };
+        let Some(text) = web_final_turn_json(&tx, &receipt)? else {
+            return Ok(Some((receipt, None)));
+        };
+        let json =
+            crate::input_media::read_schema_json(&tx, actor, &receipt.session_id, receipt.run_id)?;
+        drop(tx);
+        drop(connection);
+        let turn = decode_web_turn(&text, &receipt)?;
+        let schema = crate::input_media::compile_pinned_schema(&json, pin)?;
+        let result = crate::WebStructuredResult {
+            structured_answer: schema.answer(&turn),
+            usage: aw_agent_core::conversation::usage_for(std::slice::from_ref(&turn), actor),
+        };
+        Ok(Some((receipt, Some(result))))
+    }
+}
+
+fn web_final_turn_json(c: &Connection, receipt: &WebReceipt) -> Result<Option<String>> {
+    let Some(run) = &receipt.native_run_id else {
+        return Ok(None);
+    };
+    db(c.query_row(
+        "SELECT n.payload FROM runs r JOIN nodes n ON n.id=r.final_node AND n.session_id=r.session_id
+         WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND n.kind='turn'",
+        params![run, &receipt.session_id, &receipt.branch_id], |r| r.get(0),
+    ).optional())
+}
+
+fn decode_web_turn(json: &str, receipt: &WebReceipt) -> Result<Turn> {
+    let turn: Turn = decode(json)?;
+    if Some(turn.id) != receipt.turn_id {
+        return Err(Error::Storage(
+            "final Turn differs from its original receipt",
+        ));
+    }
+    super::types::validate_turn(&turn)?;
+    Ok(turn)
 }
 
 #[cfg(test)]

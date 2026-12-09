@@ -45,6 +45,14 @@ a model grant. DOTLINK ADOPTION IS A LATER SEPARATE PHASE.
 Detailed AW source/verification:
 .agents/plans/dotlink-tool-port/AI-NATIVE-FS-IMPLEMENTATION-2026-10-31.md
 
+## Inline questions
+
+Grant `ask_user` explicitly with `--tools-mode read-only --tools-allow ask_user`, or add it to the host's existing selected tools. The application supplies `question` and optional `options`. An optional call returns `{"status":"pending","call_id":"…"}` immediately. To require an answer for the next decision, add a short `wait_for` label, for example `{"question":"Which format should I write?","options":["CSV","JSON"],"wait_for":"Write the export"}`. On the original private web Actor the native call waits while previously started Jobs continue. An accepted answer is delivered once as a same-Turn input containing `question_call_id` and `answer`. The next decision uses current tool grants. The stock tool deadline is 30 seconds, capped by the remaining Turn time. A trusted embedding can set its `ToolPolicy.timeout`. [Browser interaction](BROWSER-WORKSPACE.md#answer-a-question-during-an-active-turn)
+
+## Native text-write approval
+
+A Rust host can set `LocalToolOptions::require_write_approval` when installing local tools. The default is false. The enrolled `write` requires its original journaled dispatch and a host responder before tool intent. The private Linux web owner supplies that responder with `--web-approve-write` and uses SQLite's one-time policy admission. The application still selects the tool grant. [Browser workflow](BROWSER-WORKSPACE.md#approve-a-native-file-write)
+
 ## Local shell containment
 
 For the configured local native shell, the trusted host can set

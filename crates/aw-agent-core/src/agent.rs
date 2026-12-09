@@ -337,7 +337,7 @@ impl AgentBuilder {
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
         Ok(Agent {
-            conversation: Conversation::new(self.options.system_prompt.clone())?,
+            conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider,
             options: self.options,
             extensions: self.extensions,
@@ -544,7 +544,7 @@ impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
 }
 
 pub struct Agent {
-    conversation: Conversation,
+    conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
     options: AgentOptions,
     extensions: Vec<Arc<dyn Extension>>,
@@ -648,6 +648,32 @@ impl Agent {
             }
         };
         Ok(executor.with_agent_context(self.journal.clone(), self.execution_scope.as_ref()))
+    }
+
+    /// Capture the current public history and effective provider for a tool-free
+    /// question alongside the next Turn. Unused handles retain no history.
+    pub fn live_auxiliary_context(
+        &self,
+        selected: &ProviderSelection,
+    ) -> Result<crate::LiveAuxiliaryContext> {
+        let scope = self.journal_scope()?.ok_or(Error::Unavailable(
+            "live side context requires the original scoped Turn journal",
+        ))?;
+        let selected = match &self.frozen_harness {
+            Some(harness) => {
+                harness.validate_selection(selected)?;
+                harness.selection.clone()
+            }
+            None => selected.clone(),
+        };
+        selected.revalidate()?;
+        Ok(crate::LiveAuxiliaryContext::new(
+            Arc::downgrade(&self.conversation),
+            scope,
+            self.next_turn_id(),
+            selected,
+            self.auxiliary_executor()?,
+        ))
     }
 
     pub fn summary_executor(&self) -> Result<crate::SummaryExecutor> {
@@ -961,7 +987,7 @@ impl Agent {
     ) {
         self.options.system_prompt = system_prompt.clone();
         self.options.model = harness.selection.identity().model.clone();
-        self.conversation.install_system(system_prompt);
+        Arc::make_mut(&mut self.conversation).install_system(system_prompt);
         self.options.max_output_bytes = harness.limits.max_output_bytes;
         self.tool_policy.max_model_rounds = harness.limits.max_model_rounds;
         self.tool_policy.max_tool_calls = harness.limits.max_tool_calls;
@@ -1037,7 +1063,7 @@ impl Agent {
             self.validate_context_program(program.as_ref())?;
         }
         Ok(Self {
-            conversation: Conversation::new(self.options.system_prompt.clone())?,
+            conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider: self.provider.clone(),
             options: self.options.clone(),
             extensions: self.extensions.clone(),
@@ -1184,6 +1210,13 @@ impl Agent {
             self.turn_toolset(),
             self.turn_tool_mask(),
         )
+    }
+    /// Registration contract only. A current grant is still required for every dispatch.
+    pub fn requires_native_write_approval(&self, name: &str) -> bool {
+        self.tools
+            .tools
+            .get(name)
+            .is_some_and(|tool| tool.requires_native_write_approval)
     }
     /// Host-only registration preflight. This includes ungranted tools so an
     /// external adapter can reject collisions/capacity *before* publishing any
@@ -1397,6 +1430,43 @@ impl Agent {
         }
     }
 
+    /// Prepare a new single-user Session with an already-authorized personal
+    /// account from this Agent's registry. No account or tool grant is published.
+    pub fn with_initial_personal_selection(&self, selected: &ProviderSelection) -> Result<Self> {
+        self.require_unfrozen_harness()?;
+        if self.default_account.is_none()
+            || self.execution_binding.is_some()
+            || self.execution_scope.is_some()
+            || self.journal.is_some()
+            || self.next_turn_id() != 1
+            || self.needs_reconciliation()
+            || !self.context_blocks().is_empty()
+        {
+            return Err(Error::Denied(
+                "initial selection requires a fresh unbound Agent with a default account",
+            ));
+        }
+        let identity = selected.identity();
+        let current = self
+            .default_pool
+            .select_exact(&self.default_actor, identity)?;
+        if !current.same_account_registration(selected)
+            || !matches!(&identity.account_owner, AccountOwner::User(owner) if owner == &self.default_actor)
+            || !matches!(&identity.payer, BillingOwner::User(payer) if payer == &self.default_actor)
+        {
+            return Err(Error::Denied(
+                "initial selection requires the original personal account registration",
+            ));
+        }
+        let mut next = self.fresh_execution_identity()?;
+        next.default_account = Some(current.descriptor()?);
+        next.provider = current.provider_arc();
+        next.options.profile.clone_from(&identity.account_id);
+        next.options.model.clone_from(&identity.model);
+        next.options.validate()?;
+        Ok(next)
+    }
+
     /// Whether shorthand prompts have a configured account; not a live grant.
     pub fn has_default_account(&self) -> bool {
         self.default_account.is_some()
@@ -1413,7 +1483,7 @@ impl Agent {
                 "use the persistent session controller to create a new conversation",
             ));
         }
-        self.conversation.clear();
+        Arc::make_mut(&mut self.conversation).clear();
         self.last_portable_trace.clear();
         Ok(())
     }
@@ -1450,81 +1520,21 @@ impl Agent {
             }
         };
         tokio::pin!(cancel);
-        self.auxiliary_messages_in(
-            selected,
-            prompt,
-            &mut crate::cancellation::ExecutionWindow {
-                cancel,
-                timer: None,
-            },
-        )
-        .await
+        self.auxiliary_executor()?
+            .idle_messages(
+                &self.conversation,
+                selected,
+                prompt,
+                &mut crate::cancellation::ExecutionWindow {
+                    cancel,
+                    timer: None,
+                },
+            )
+            .await
     }
 
-    pub(crate) async fn auxiliary_messages_in<C: Future<Output = ()> + Send>(
-        &self,
-        selected: &ProviderSelection,
-        prompt: &str,
-        window: &mut crate::cancellation::ExecutionWindow<'_, C>,
-    ) -> Result<Vec<Message>> {
-        if self.persistence_fault {
-            return Err(Error::Storage(
-                "journal failed; reload/recover the session before continuing",
-            ));
-        }
-        if self.needs_reconciliation {
-            return Err(Error::Denied(
-                "interrupted tool effects require explicit host inspection/acknowledgement",
-            ));
-        }
-        let identity = selected.identity();
-        let mut delivery = crate::hooks::ProviderDelivery {
-            window,
-            authorize: || async {
-                if let Some(journal) = &self.journal {
-                    journal.validate_context_as(identity).await?;
-                }
-                Ok(None)
-            },
-            reader: selected.reader()?,
-        };
-        delivery.reader.revalidate()?;
-        delivery.revalidate().await?;
-        let mut messages = self.conversation.messages_for(prompt)?;
-        if let Some(journal) = &self.journal {
-            let current = messages
-                .pop()
-                .ok_or(Error::Protocol("missing auxiliary user prompt"))?;
-            for block in delivery
-                .window
-                .run(async { journal.additional_context().await })
-                .await?
-            {
-                block.validate(0)?;
-                messages.push(block.message(2 + messages.len() as u64));
-            }
-            messages.push(current);
-        }
-        for message in &mut messages {
-            message.provider_context = None;
-        }
-        let context = HookContext::new(0, identity);
-        messages = crate::hooks::dispatch_checked(
-            &self.extensions,
-            context,
-            crate::extension::HookEvent::Prompt {
-                input: prompt.to_owned(),
-                messages,
-            },
-            self.options.hook_timeout,
-            &mut delivery,
-        )
-        .await?
-        .prompt()?;
-        validate_messages(&messages)?;
-        delivery.revalidate().await?;
-        delivery.window.check().await?;
-        Ok(messages)
+    pub(crate) fn auxiliary_conversation(&self) -> &Conversation {
+        &self.conversation
     }
 
     pub fn is_journaled(&self) -> bool {
@@ -1698,7 +1708,7 @@ impl Agent {
                 lifecycle.replace_scope(previous_scope.as_ref(), next_scope.as_ref())?;
             }
         }
-        self.conversation = restored;
+        self.conversation = Arc::new(restored);
         self.last_portable_trace.clear();
         self.needs_reconciliation = needs_reconciliation;
         self.journal = journal;
@@ -2101,8 +2111,31 @@ impl Agent {
         }
         let id = self.conversation.next_turn_id();
         let prompt = prompt.into();
+        #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+        let original = match self.journal.as_ref().and_then(|journal| {
+            journal.original_turn_options(id, active_selection.identity(), &prompt)
+        }) {
+            Some(load) => {
+                active_selection.revalidate()?;
+                Some(load.await?)
+            }
+            None => None,
+        };
+        #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+        let options = original.as_ref().unwrap_or(options);
         #[cfg(feature = "prompt-image")]
-        let (prompt, normalized) = options.prepare_input(prompt)?;
+        let (prompt, normalized) = if original.is_some() {
+            if options.image.is_some()
+                || (!options.parts.is_empty() && !options.matches_prompt_text(&prompt))
+            {
+                return Err(Error::Conflict(
+                    "media differ from the admitted Actor Input",
+                ));
+            }
+            (prompt, Cow::Borrowed(options))
+        } else {
+            options.prepare_input(prompt)?
+        };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
         if !options.is_empty() {
@@ -3530,6 +3563,18 @@ impl Agent {
                         status: ToolStatus::Running,
                         output: None,
                     };
+                    let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
+                        original, revised: &call, spec: &spec, source, effect,
+                    });
+                    let approved_grant = if spec.effect == ToolEffect::Write && self.requires_native_write_approval(&call.name) {
+                        let approval = tool.native_write_approval().ok_or(Error::Denied("registered native Write approval unavailable"))?;
+                        Some(controlled(
+                            access.approve_native_write(approval, &mut selection_reader, &invocation_context, &call, revision),
+                            cancel.as_mut(), deadline,
+                        ).await?)
+                    } else {
+                        None
+                    };
                     // Tool intent cannot be executed or skipped out of order.
                     portable_trace.push(portable_step(
                         machine.prepare_tool(&call.id, portable_effect(&spec.effect)),
@@ -3565,13 +3610,13 @@ impl Agent {
                     let guard = CancelOnDrop(token.clone());
                     let tool_deadline = deadline.min(Instant::now() + self.tool_policy.timeout);
                     let mut result_budget = result_budget;
-                    let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                        original, revised: &call, spec: &spec, source, effect,
-                    });
                     let entry = async |reader: &mut SelectionReader| {
                             // An acknowledged intent is not a grant to enter Tool code.
                             access.check(reader).await?;
                             access.check_tool(&call.name, revision)?;
+                            if let Some(grant) = &approved_grant {
+                                self.binding_authority.revalidate(&identity.actor, grant.binding())?;
+                            }
                             portable_trace.push(portable_step(machine.start_effect(true))?);
                             Ok::<ToolContext, Error>(ToolContext {
                                     actor: identity.actor.clone(),
@@ -3629,6 +3674,7 @@ impl Agent {
                                 tool.execute_write(NativeToolWrite {
                                     context, access: &access, reader: &mut selection_reader,
                                     name: &call.name, revision, deadline: tool_deadline,
+                                    approved: approved_grant.as_ref().map(|_| (tool.as_ref(), &call.arguments)),
                                 }, &call.arguments).await
                             } else {
                                 tool.execute(context, &call.arguments).await
@@ -3771,7 +3817,7 @@ impl Agent {
                 let _ = notify(&self.events, &mut original_callback, event);
             }
         }
-        let turn = self.conversation.record(turn)?;
+        let turn = Arc::make_mut(&mut self.conversation).record(turn)?;
         self.hook_observer_failures.fetch_add(
             crate::hooks::observe_extension(
                 self.turn_extensions(),

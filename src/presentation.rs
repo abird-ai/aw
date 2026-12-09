@@ -1,6 +1,11 @@
 use aw_agent_core::{conversation::Turn, Role, ToolRecord, ToolStatus};
 use std::borrow::Cow;
 
+/// Stock application prompt shared by the terminal and browser side conversations.
+pub fn side_prompt(question: &str) -> String {
+    format!("Answer this side question directly using the current conversation context. This answer is out-of-band and will not be added to Agent history. Do not call tools or claim to change workspace state.\n\n{question}")
+}
+
 pub fn safe_text(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     for c in input.chars() {

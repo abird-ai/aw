@@ -429,6 +429,26 @@ pub(crate) fn ref_event(
     )
 }
 
+fn retryable_operation_in(
+    tx: &Connection,
+    actor: &PrincipalId,
+    operation: &str,
+) -> Result<(String, String, String)> {
+    let (session, state, policy, has_turn_options): (String, String, String, bool) = db(tx.query_row(
+        "SELECT o.session_id,o.state,o.retry_policy_json,coalesce(json_extract(n.payload,'$.has_input_media'),0)
+         FROM llm_operations o JOIN nodes n ON n.id=o.prompt_node WHERE o.id=?1",
+        [operation],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ))?;
+    authorize(tx, &session, actor, true)?;
+    if has_turn_options {
+        return Err(Error::Denied(
+            "retry requires a new submission with the original Input options",
+        ));
+    }
+    Ok((session, state, policy))
+}
+
 impl SessionStore {
     pub fn store_id(&self) -> Result<String> {
         let c = self.connection()?;
@@ -1135,12 +1155,7 @@ impl SessionStore {
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, state, policy): (String, String, String) = db(tx.query_row(
-            "SELECT session_id,state,retry_policy_json FROM llm_operations WHERE id=?1",
-            [operation],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ))?;
-        authorize(&tx, &session, actor, true)?;
+        let (session, state, policy) = retryable_operation_in(&tx, actor, operation)?;
         let p: RetryPolicy = decode(&policy)?;
         if !matches!(p.mode, RetryMode::Interactive) {
             return Err(Error::Denied(
@@ -1184,12 +1199,7 @@ impl SessionStore {
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, state, policy): (String, String, String) = db(tx.query_row(
-            "SELECT session_id,state,retry_policy_json FROM llm_operations WHERE id=?1",
-            [operation],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ))?;
-        authorize(&tx, &session, actor, true)?;
+        let (session, state, policy) = retryable_operation_in(&tx, actor, operation)?;
         let p: RetryPolicy = decode(&policy)?;
         if !matches!(p.mode, RetryMode::Autonomous) {
             return Err(Error::Denied(

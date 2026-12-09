@@ -939,8 +939,7 @@ impl PolicyOperationRouter {
         arguments: &Value,
         original: Arc<dyn Tool>,
     ) -> Result<ToolOutput> {
-        let passthrough =
-            !self.config.enabled && !self.remote_sites.contains_key(&ctx.execution_site);
+        let passthrough = self.is_local_passthrough(operation, &ctx.execution_site);
         let Some(scope) = ctx.scope.as_ref() else {
             if passthrough {
                 ctx.check_cancellation()?;
@@ -1394,6 +1393,10 @@ impl PolicyOperationRouter {
 }
 
 impl OperationRouter for PolicyOperationRouter {
+    fn is_local_passthrough(&self, _operation: OperationId, execution_site: &str) -> bool {
+        !self.config.enabled && !self.remote_sites.contains_key(execution_site)
+    }
+
     fn execute<'a>(
         &'a self,
         operation: OperationId,

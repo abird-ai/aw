@@ -105,6 +105,10 @@ rw/full. Old recursive ls fields are no longer model-visible.
   registration before the capability is published rather than surfacing later as
   `skip`.
 
+With `--tools-mode read-only --tools-allow ask_user`, the Agent can ask a free-text question and offer suggested answers. An optional question returns its pending call ID immediately. When the caller supplies `wait_for`, it names the next decision that requires an answer. The original call waits while previously started Jobs continue. The host delivers `question_call_id` and `answer` once via a same-Turn input.
+
+SDK hosts can scope a `question::QuestionResponder` to the original drive with `question::with_responder`. Resolve its wait only after the host accepts the reply for the exact invocation, Turn and tool call. The tool and Turn deadlines continue to apply. [Native tools](../../.agents/docs/TOOLS.md#inline-questions)
+
 ## Filesystem guarantees
 
 - Descriptor-pinned, component-by-component, no-follow reads/writes. Ordinary

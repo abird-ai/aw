@@ -1,7 +1,6 @@
 //! Phase 3: paired loopback owner with optional durable session/branch state.
 //! Authorized opaque account/model IDs may be selected. Tools require host grants.
-//! No uploads, remote bind,
-//! static filesystem serving, cookies in URLs, or implicit replay. Credentials/grants never restore.
+//! The original private Actor accepts bounded media. Reconnecting reads its receipt.
 use aw_agent_core::{
     AccountDescriptor, Agent, AgentEvent, CancellationToken, Error, InvocationIdentity,
     PrincipalId, ProviderAccounts, Result, ToolRecord, Turn,
@@ -41,6 +40,10 @@ use crate::{
     LocalToolOptions,
 };
 mod agent_view;
+#[cfg(target_os = "linux")]
+mod approval;
+#[cfg(target_os = "linux")]
+mod composer_input;
 mod context_flow;
 mod delegation;
 #[cfg(feature = "surfaces")]
@@ -49,6 +52,11 @@ mod dock;
 mod foreground;
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(feature = "prompt-media")]
+mod prompt_attachments;
+mod prompt_input;
+#[cfg(target_os = "linux")]
+mod side;
 #[cfg(feature = "surfaces")]
 mod surface_read;
 #[cfg(all(feature = "team", target_os = "linux"))]
@@ -328,6 +336,9 @@ struct Auth {
 struct Session {
     agent: Arc<tokio::sync::Mutex<Agent>>,
     persistence: Mutex<Option<PersistentSession>>,
+    web_actor: Mutex<Option<crate::actor_owner::Service>>,
+    #[cfg(target_os = "linux")]
+    side_slot: Arc<Semaphore>,
     store: Option<aw_store::SessionStore>,
     admission: tokio::sync::Mutex<()>,
     accounts: ProviderAccounts,
@@ -339,6 +350,15 @@ struct Session {
 enum ForegroundRun {
     Web {
         receipt: u64,
+        owner: Option<Arc<crate::actor_owner::Service>>,
+        #[cfg(target_os = "linux")]
+        followups: Vec<foreground::SubmittedFollowup>,
+        #[cfg(target_os = "linux")]
+        question: Option<Arc<composer_input::question::Waiting>>,
+        #[cfg(target_os = "linux")]
+        approval: Option<Arc<approval::Waiting>>,
+        #[cfg(target_os = "linux")]
+        side: Option<Arc<side::Live>>,
         cancel: CancellationToken,
     },
     #[cfg(target_os = "linux")]
@@ -487,6 +507,11 @@ pub struct Snapshot {
     /// The foreground Agent is occupied, including an Input submitted outside the web UI.
     #[serde(default)]
     pub busy: bool,
+    /// The current owner can admit media on its original durable Actor.
+    #[serde(default)]
+    pub prompt_attachments: bool,
+    #[serde(default)]
+    pub structured_answers: bool,
     pub last_error: Option<String>,
     #[serde(default)]
     pub identity: Option<InvocationIdentity>,
@@ -535,6 +560,12 @@ fn saved_selection(p: &PersistentSession) -> Result<SavedSelection> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pending {
     pub run_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_generation: Option<u64>,
     pub prompt: String,
     pub answer: String,
     #[serde(default)]
@@ -543,11 +574,25 @@ pub struct Pending {
     pub identity: Option<InvocationIdentity>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalRef {
+    pub call_id: String,
+    pub request_sha256: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SteerTarget {
+    pub request_id: String,
+    pub turn_id: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Receipt {
     run_id: u64,
     revision: u64,
     #[serde(default)]
     state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<aw_store::WebPartDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_schema_sha256: Option<String>,
 }
 impl From<aw_store::WebReceipt> for Receipt {
     fn from(r: aw_store::WebReceipt) -> Self {
@@ -555,6 +600,8 @@ impl From<aw_store::WebReceipt> for Receipt {
             run_id: r.run_id,
             revision: r.revision,
             state: r.state,
+            parts: r.parts,
+            output_schema_sha256: r.output_schema_sha256,
         }
     }
 }
@@ -573,6 +620,12 @@ struct PairCommand {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptCommand {
+    #[cfg(feature = "structured-output")]
+    #[serde(default, deserialize_with = "prompt_input::present_schema")]
+    output_schema: Option<Box<serde_json::value::RawValue>>,
+    #[cfg(feature = "prompt-media")]
+    #[serde(default, deserialize_with = "prompt_attachments::bounded")]
+    attachments: Vec<String>,
     request_id: String,
     expected_revision: u64,
     prompt: String,
@@ -592,11 +645,15 @@ struct PromptCommand {
 struct AcknowledgeCommand {
     expected_revision: u64,
     confirmed_inspected: bool,
+    expected_instance: Option<String>,
+    session_id: Option<String>,
+    branch_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancelCommand {
     run_id: u64,
+    expected_instance: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -672,17 +729,16 @@ fn revoke_delegations(app: &AppState) {
     lock(&app.0.delegation).revoke_all();
 }
 
-#[cfg(feature = "surfaces")]
-async fn shutdown_surfaces(app: &AppState) {
+async fn shutdown_browser_resources(app: &AppState) {
     revoke_delegations(app);
+    #[cfg(target_os = "linux")]
+    approval::close_browser_wait(&app.0.session);
+    #[cfg(target_os = "linux")]
+    side::drain(&app.0.session).await;
+    #[cfg(feature = "surfaces")]
     if let Some(host) = app.0.surfaces.clone() {
         let _ = tokio::task::spawn_blocking(move || host.shutdown()).await;
     }
-}
-
-#[cfg(not(feature = "surfaces"))]
-async fn shutdown_surfaces(app: &AppState) {
-    revoke_delegations(app);
 }
 
 fn hash(value: &[u8]) -> [u8; 32] {
@@ -851,7 +907,7 @@ where
                 auth.used && !auth_alive_at(&auth)
             };
             if expired {
-                shutdown_surfaces(&expiry_app).await;
+                shutdown_browser_resources(&expiry_app).await;
                 break;
             }
         }
@@ -868,7 +924,7 @@ where
         .await;
     app.0.shutdown.cancel();
     watchdog.abort();
-    shutdown_surfaces(&app).await;
+    shutdown_browser_resources(&app).await;
     // Give cancellation a bounded chance to settle its journal. A subsequent
     // owner recovers anything still marked running; never replay it here.
     let until = Instant::now() + Duration::from_secs(5);
@@ -954,7 +1010,7 @@ where
         })
         .await?;
     app.0.shutdown.cancel();
-    shutdown_surfaces(&app).await;
+    shutdown_browser_resources(&app).await;
     Ok(())
 }
 
@@ -1273,6 +1329,38 @@ pub async fn serve_local_owner_with_selection<C>(
 where
     C: Future<Output = ()> + Send + 'static,
 {
+    serve_local_owner_with_actor(agent, persistence, options, selection, None, shutdown).await
+}
+
+/// Share the already installed Actor controller with the browser on this local owner.
+#[cfg(target_os = "linux")]
+pub async fn serve_local_owner_with_actor<C>(
+    agent: Agent,
+    persistence: Option<PersistentSession>,
+    options: LocalOwnerOptions<'_>,
+    selection: LocalControlOptions,
+    actor_owner: Option<crate::actor_owner::Service>,
+    shutdown: C,
+) -> Result<()>
+where
+    C: Future<Output = ()> + Send + 'static,
+{
+    if let Some(owner) = &actor_owner {
+        let target = persistence
+            .as_ref()
+            .ok_or(Error::Denied("web Actor requires a saved Session"))?;
+        let (_, session, branch, _, _) = owner.bound_peer_scope();
+        if !owner.shares_store(&target.store)
+            || session != target.handle.session_id()
+            || branch != target.handle.branch()?.id
+            || !owner.supports_list_tools(&agent.tool_binding_authority())
+        {
+            return Err(Error::Denied(
+                "web Actor differs from the original foreground Agent",
+            ));
+        }
+        owner.verify_rpc_agent(&agent)?;
+    }
     let LocalOwnerOptions {
         workspace: options,
         socket,
@@ -1318,6 +1406,12 @@ where
         Some(browser.clone()),
         Some(uid),
     )?;
+    if actor_owner.is_some() {
+        let mut state = lock(&app.0.session.state);
+        state.snapshot.prompt_attachments = cfg!(feature = "prompt-media");
+        state.snapshot.structured_answers = cfg!(feature = "structured-output");
+    }
+    *lock(&app.0.session.web_actor) = actor_owner;
     if let Some(control) = control {
         let agent = app.0.session.agent.lock().await;
         let (persistent, binding) = lock(&app.0.session.persistence)
@@ -1372,9 +1466,15 @@ where
                 let running = lock(&session.state).running.clone();
                 match running {
                     Some(ForegroundRun::Input { owner, .. }) => owner.host_cancel(request),
-                    Some(ForegroundRun::Web { receipt, cancel }) => {
-                        journal.cancel_foreground_turn(request, epoch, Some((receipt, cancel)))
-                    }
+                    Some(ForegroundRun::Web {
+                        owner: Some(owner), ..
+                    }) => owner.host_cancel(request),
+                    Some(ForegroundRun::Web {
+                        receipt,
+                        cancel,
+                        owner: None,
+                        ..
+                    }) => journal.cancel_foreground_turn(request, epoch, Some((receipt, cancel))),
                     None => journal.cancel_foreground_turn(request, epoch, None),
                 }
             });
@@ -1417,7 +1517,7 @@ where
                 auth.used && !auth_alive_at(&auth)
             };
             if expired {
-                shutdown_surfaces(&expiry_app).await;
+                shutdown_browser_resources(&expiry_app).await;
                 break;
             }
         }
@@ -1434,7 +1534,7 @@ where
     }
     // Joined ownership includes Control work whose client disconnected during dispatch.
     let retired = retire_local_control(app.0.local_control.clone().write_owned().await).await;
-    shutdown_surfaces(&app).await;
+    shutdown_browser_resources(&app).await;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if lock(&app.0.session.state).running.is_none() || Instant::now() >= until {
@@ -1672,6 +1772,11 @@ fn application_scoped(
         .into_iter()
         .map(AccountChoice::from)
         .collect();
+    let private_actor = has_private_prompt_actor(
+        store.as_ref(),
+        local_settings.is_some() && !owned_sessions_only,
+        saved.as_ref(),
+    );
     let tools = agent.tool_specs().into_iter().map(|t| t.name).collect();
     let tool_host = agent.tool_execution_site().to_owned();
     #[cfg(feature = "surfaces")]
@@ -1727,6 +1832,9 @@ fn application_scoped(
             session: Arc::new(Session {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 persistence: Mutex::new(persistence),
+                web_actor: Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                side_slot: Arc::new(Semaphore::new(1)),
                 store,
                 admission: tokio::sync::Mutex::new(()),
                 accounts,
@@ -1748,6 +1856,8 @@ fn application_scoped(
                         turns,
                         pending: None,
                         busy: false,
+                        prompt_attachments: private_actor && cfg!(feature = "prompt-media"),
+                        structured_answers: private_actor && cfg!(feature = "structured-output"),
                         last_error: None,
                         identity,
                         accounts: visible,
@@ -1786,6 +1896,7 @@ fn application_scoped(
         }),
         authority,
     );
+    let submit_route = post(prompt).layer(DefaultBodyLimit::max(prompt_input::BODY_LIMIT));
     let router=Router::new()
         .route("/",get(index))
         .route("/theme-bootstrap.js", get(theme_bootstrap_script))
@@ -1836,10 +1947,26 @@ fn application_scoped(
         .route("/api/checkpoint",post(checkpoint))
         .route("/api/acknowledge",post(acknowledge))
         .route("/api/events",get(events))
-        .route("/api/prompts",post(prompt))
+        .route("/api/prompts",submit_route)
+        .route("/api/prompts/receipt",post(prompt_receipt))
         .route("/api/cancel",post(cancel))
         .route("/api/reset",post(reset))
         .route("/api/logout",post(logout));
+    #[cfg(feature = "prompt-media")]
+    let router = router.route(
+        "/api/prompts/attachment",
+        post(prompt_attachments::download),
+    );
+    #[cfg(target_os = "linux")]
+    let router = router
+        .route("/api/prompts/side", post(side::handle))
+        .route("/api/prompts/approval", post(approval::handle))
+        .route("/api/prompts/steer", post(composer_input::steer))
+        .route("/api/prompts/followup", post(composer_input::followup))
+        .route(
+            "/api/prompts/question",
+            post(composer_input::question::handle),
+        );
     #[cfg(feature = "surfaces")]
     let router = router
         .route("/api/dock/register", post(dock::register))
@@ -3162,6 +3289,28 @@ impl Session {
         let _ = self.events.send(event);
     }
 
+    fn steerable_turn(&self, run_id: u64, request: &str, turn_id: u64) {
+        let mut state = lock(&self.state);
+        let Some(pending) = state
+            .snapshot
+            .pending
+            .as_mut()
+            .filter(|p| p.run_id == run_id)
+        else {
+            return;
+        };
+        pending.steer = Some(SteerTarget {
+            request_id: request.to_owned(),
+            turn_id,
+        });
+        let event = wire(
+            &mut state.snapshot,
+            "changed",
+            serde_json::json!({"run_id":run_id}),
+        );
+        let _ = self.events.send(event);
+    }
+
     fn delta(&self, run_id: u64, text: &str) {
         let mut state = lock(&self.state);
         if let Some(p) = state
@@ -3259,6 +3408,8 @@ impl Session {
                 r.state = "settled".into();
             }
         }
+        #[cfg(target_os = "linux")]
+        side::close(&state.running);
         state.snapshot.pending = None;
         state.running = None;
         self.changed(&mut state.snapshot);
@@ -3266,9 +3417,9 @@ impl Session {
 }
 async fn ensure_local_persistence(
     app: &AppState,
-    account: &str,
-    model: &str,
+    selected: &aw_agent_core::ProviderSelection,
     prompt: &str,
+    requires_actor: bool,
 ) -> ApiResult<Option<PersistentSession>> {
     if let Some(existing) = lock(&app.0.session.persistence).clone() {
         return Ok(Some(existing));
@@ -3276,6 +3427,8 @@ async fn ensure_local_persistence(
     let Some(settings_mutex) = app.0.local_settings.as_ref() else {
         return Ok(None);
     };
+    let account = &selected.identity().account_id;
+    let model = &selected.identity().model;
     let setup = {
         let settings = settings_mutex
             .lock()
@@ -3310,9 +3463,23 @@ async fn ensure_local_persistence(
     let actor = app.0.session.actor.clone();
     let title = setup
         .4
-        .clone()
-        .unwrap_or_else(|| prompt.trim().chars().take(100).collect::<String>());
+        .unwrap_or_else(|| sessions::prompt_title(prompt).to_owned());
     let store = current_store(app)?;
+    let mut agent = app.0.session.agent.lock().await;
+    let mut replacement = if !app.0.owned_sessions_only
+        && !agent
+            .default_selection()
+            .is_ok_and(|bound| bound.same_selection(selected))
+    {
+        match agent.with_initial_personal_selection(selected) {
+            Ok(next) => Some(next),
+            // Explicit-account hosts can still submit ordinary direct text.
+            Err(Error::Denied(_)) if !requires_actor => None,
+            Err(error) => return Err(api_error(error)),
+        }
+    } else {
+        None
+    };
     let created = store_work(move || {
         let binding = sessions::binding(&setup.1, &setup.2, &setup.3)?;
         PersistentSession::create_in_workspace(
@@ -3330,9 +3497,11 @@ async fn ensure_local_persistence(
         )
     })
     .await?;
-    {
-        let mut agent = app.0.session.agent.lock().await;
-        created.apply(&mut agent).map_err(api_error)?;
+    created
+        .apply(replacement.as_mut().unwrap_or(&mut *agent))
+        .map_err(api_error)?;
+    if let Some(next) = replacement {
+        *agent = next;
     }
     let saved = saved_selection(&created).map_err(api_error)?;
     *lock(&app.0.session.persistence) = Some(created.clone());
@@ -3340,22 +3509,116 @@ async fn ensure_local_persistence(
     Ok(Some(created))
 }
 
+fn validate_prompt_id(id: &str) -> ApiResult<()> {
+    aw_client::protocol::validate_prompt_id(id)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid request_id"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptReceiptRequest {
+    request_id: String,
+}
+
+async fn prompt_receipt(
+    State(app): State<AppState>,
+    payload: std::result::Result<
+        Json<PromptReceiptRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> ApiResult<Json<serde_json::Value>> {
+    let Json(request) =
+        payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid receipt lookup"))?;
+    read_prompt_receipt(&app, request.request_id)
+        .await
+        .map(Json)
+}
+
+async fn read_prompt_receipt(app: &AppState, request_id: String) -> ApiResult<serde_json::Value> {
+    validate_prompt_id(&request_id)?;
+    // Let an admission already in progress publish its receipt before observing it.
+    let _admission = app.0.session.admission.lock().await;
+    let actor = app.0.session.actor.clone();
+    let key = format!("{}:{}", actor.as_str(), request_id);
+    let durable = if let Some(store) = app.0.session.store.clone() {
+        let owned_only = app.0.owned_sessions_only;
+        store_work(move || {
+            #[cfg(feature = "structured-output")]
+            let Some((r, result)) = store.web_receipt_with_result(&actor, &request_id)?
+            else {
+                return Ok(None);
+            };
+            #[cfg(not(feature = "structured-output"))]
+            let Some(r) = store.web_receipt(&actor, &request_id)?
+            else {
+                return Ok(None);
+            };
+            if owned_only && store.session(&actor, &r.session_id)?.owner != actor {
+                return Err(Error::Denied(
+                    "receipt outside participant's private history",
+                ));
+            }
+            let mut receipt = serde_json::json!({
+                "run_id": r.run_id, "revision": r.revision, "state": r.state,
+                "session_id": r.session_id, "branch_id": r.branch_id,
+            });
+            if let Some(digest) = r.output_schema_sha256 {
+                receipt["output_schema_sha256"] = digest.into();
+            }
+            #[cfg(feature = "structured-output")]
+            if let Some(result) = result {
+                if let Some(answer) = result.structured_answer {
+                    receipt["structured_answer"] = serde_json::json!(answer);
+                }
+                receipt["usage"] = serde_json::json!(result.usage);
+            }
+            if !r.parts.is_empty() {
+                receipt["parts"] = serde_json::json!(r.parts);
+            }
+            if let Some(id) = r.input_id {
+                receipt["input_id"] = id.into();
+                if let Some(turn) = r.turn_id {
+                    receipt["turn_id"] = turn.into();
+                }
+            }
+            Ok(Some(receipt))
+        })
+        .await?
+    } else {
+        None
+    };
+    let receipt = durable.or_else(|| {
+        lock(&app.0.session.state)
+            .receipts
+            .get(&key)
+            .map(|(_, r)| serde_json::json!(r))
+    });
+    if !auth_alive(app) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "session expired before receipt disclosure",
+        ));
+    }
+    Ok(serde_json::json!({ "receipt": receipt }))
+}
+
 async fn prompt(
     State(app): State<AppState>,
     payload: std::result::Result<Json<PromptCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Receipt>)> {
-    let Json(command) =
-        payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid prompt request"))?;
-    if command.request_id.is_empty()
-        || command.request_id.len() > 64
-        || !command
-            .request_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid request_id"));
-    }
-    if command.prompt.trim().is_empty()
+    let Json(command) = payload.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError(error.status(), "prompt exceeds the upload limit")
+        } else {
+            ApiError(StatusCode::BAD_REQUEST, "invalid prompt request")
+        }
+    })?;
+    validate_prompt_id(&command.request_id)?;
+    #[cfg(feature = "prompt-media")]
+    let has_attachments = !command.attachments.is_empty();
+    #[cfg(not(feature = "prompt-media"))]
+    let has_attachments = false;
+    if (command.prompt.trim().is_empty() && !has_attachments)
         || command.prompt.len() > aw_agent_core::limits::MAX_PROMPT_BYTES
     {
         return Err(ApiError(
@@ -3369,6 +3632,21 @@ async fn prompt(
             "select both allowed account and model, or neither",
         ));
     }
+    // A disconnected HTTP request must not strand an Input between durable admission and drive.
+    tokio::spawn(admit_prompt(app, command))
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prompt owner failed; inspect original receipt",
+            )
+        })?
+}
+
+async fn admit_prompt(
+    app: AppState,
+    command: PromptCommand,
+) -> ApiResult<(StatusCode, Json<Receipt>)> {
     let _admission = app.0.session.admission.lock().await;
     if !auth_alive(&app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
@@ -3410,6 +3688,7 @@ async fn prompt(
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid prompt"))?
         .as_bytes(),
     );
+    let (command, options, fingerprint) = prompt_input::prepare(command, fingerprint).await?;
     let digest = fingerprint
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -3422,9 +3701,13 @@ async fn prompt(
         let request = command.request_id.clone();
         let d = digest.clone();
         if let Some(r) = store_work(move || store.lookup_web(&actor, &request, &d)).await? {
+            if !auth_alive(&app) {
+                return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
+            }
             return Ok((StatusCode::ACCEPTED, Json(r.into())));
         }
-    } else if let Some((prior, receipt)) = lock(&app.0.session.state).receipts.get(&receipt_key) {
+    }
+    if let Some((prior, receipt)) = lock(&app.0.session.state).receipts.get(&receipt_key) {
         if prior == &fingerprint {
             return Ok((StatusCode::ACCEPTED, Json(receipt.clone())));
         }
@@ -3453,6 +3736,25 @@ async fn prompt(
                 "selected account/model not permitted; no fallback",
             )
         })?;
+    if !options.is_empty() {
+        let allowed = {
+            let state = lock(&app.0.session.state);
+            (!options.has_input_parts() || state.snapshot.prompt_attachments)
+                && (options.output_schema().is_none() || state.snapshot.structured_answers)
+        };
+        if !allowed || command.retry_operation_id.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "prompt options require an original private durable Actor submission",
+            ));
+        }
+        selected
+            .validate_turn_options(&options)
+            .map_err(|error| match error {
+                Error::Unavailable(reason) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, reason),
+                other => api_error(other),
+            })?;
+    }
     let originally_unsaved = lock(&app.0.session.persistence).is_none()
         && app
             .0
@@ -3473,7 +3775,8 @@ async fn prompt(
             ));
         }
     }
-    let persistence = ensure_local_persistence(&app, &account, &model, &command.prompt).await?;
+    let persistence =
+        ensure_local_persistence(&app, &selected, &command.prompt, !options.is_empty()).await?;
     let created_here = originally_unsaved && persistence.is_some();
     let next_revision = {
         let state = lock(&app.0.session.state);
@@ -3510,37 +3813,67 @@ async fn prompt(
         }
         state.snapshot.revision + 1
     };
-    let receipt = if let Some(p) = &persistence {
+    if !options.is_empty() && persistence.is_none() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "prompt options require a durable Session",
+        ));
+    }
+    let (receipt, actor_input, command) = if let Some(p) = &persistence {
         let p = p.clone();
-        let request = command.request_id.clone();
-        let session = command.session_id.clone().unwrap_or_default();
-        let branch = command.branch_id.clone().unwrap_or_default();
-        Receipt::from(
-            store_work(move || {
-                let (session, branch) = if created_here {
-                    (p.handle.session_id().to_owned(), p.handle.branch()?.id)
-                } else {
-                    (session, branch)
-                };
-                p.store.reserve_web(
-                    &p.actor,
-                    &request,
-                    &digest,
-                    &session,
-                    &branch,
-                    next_revision,
-                )
-            })
-            .await?,
-        )
-    } else {
-        Receipt {
-            run_id: lock(&app.0.session.state).next_run,
-            revision: next_revision,
-            state: "accepted".into(),
+        let host = app.0.clone();
+        let agent = host.session.agent.clone().lock_owned().await;
+        let selected = selected.clone();
+        let digest = digest.clone();
+        let (reservation, command) = store_work(move || {
+            let reservation = prompt_input::reserve(
+                &host,
+                &agent,
+                &p,
+                &selected,
+                &command,
+                &options,
+                aw_store::WebInputRequest {
+                    request_id: &command.request_id,
+                    fingerprint: &digest,
+                    view_revision: next_revision,
+                },
+            )?;
+            Ok((reservation, command))
+        })
+        .await?;
+        match reservation {
+            prompt_input::Reservation::OptionsUnavailable => {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "prompt options require the original private Session and its bound account and model",
+                ));
+            }
+            prompt_input::Reservation::Observed(receipt) => {
+                if !auth_alive(&app) {
+                    return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
+                }
+                return Ok((StatusCode::ACCEPTED, Json(receipt.into())));
+            }
+            prompt_input::Reservation::New(receipt, input) => (receipt.into(), input, command),
         }
+    } else {
+        (
+            Receipt {
+                run_id: lock(&app.0.session.state).next_run,
+                revision: next_revision,
+                state: "accepted".into(),
+                parts: Vec::new(),
+                output_schema_sha256: None,
+            },
+            None,
+            command,
+        )
     };
     if !auth_alive(&app) {
+        if let Some(input) = actor_input {
+            store_work(move || input.withdraw_unstarted()).await?;
+        }
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "session expired after admission; receipt retained, no replay",
@@ -3554,6 +3887,9 @@ async fn prompt(
         state.snapshot.last_error = None;
         state.snapshot.pending = Some(Pending {
             run_id: receipt.run_id,
+            steer: None,
+            side_generation: None,
+            approval: None,
             prompt: command.prompt.clone(),
             answer: String::new(),
             tool_records: Vec::new(),
@@ -3561,6 +3897,15 @@ async fn prompt(
         });
         state.running = Some(ForegroundRun::Web {
             receipt: receipt.run_id,
+            owner: actor_input.as_ref().map(|input| input.owner.clone()),
+            #[cfg(target_os = "linux")]
+            followups: Vec::new(),
+            #[cfg(target_os = "linux")]
+            question: None,
+            #[cfg(target_os = "linux")]
+            approval: None,
+            #[cfg(target_os = "linux")]
+            side: None,
             cancel: token.clone(),
         });
         if persistence.is_none() {
@@ -3577,11 +3922,15 @@ async fn prompt(
     }
     let session = app.0.session.clone();
     let run_id = receipt.run_id;
+    #[cfg(target_os = "linux")]
+    let driver_app = app.clone();
     tokio::spawn(async move {
         let run = async {
             let mut agent = session.agent.lock().await;
             if let Some(p) = &persistence {
-                p.handle.bind_web_receipt(run_id)?;
+                if actor_input.is_none() {
+                    p.handle.bind_web_receipt(run_id)?;
+                }
                 if let Some(operation) = &command.retry_operation_id {
                     let op = p.store.authorize_retry(&p.actor, operation)?;
                     if op.prompt != command.prompt {
@@ -3590,30 +3939,78 @@ async fn prompt(
                     p.handle.bind_retry_operation(operation.clone())?;
                 }
             }
-            agent
-                .prompt_as(&selected, command.prompt, token.cancelled(), |event| {
-                    match event {
-                        AgentEvent::Delta { text, .. } => session.delta(run_id, text),
-                        AgentEvent::ToolStarted { record, .. }
-                        | AgentEvent::ToolFinished { record, .. } => {
-                            session.tool_event(run_id, record)
+            #[cfg(target_os = "linux")]
+            let mut side = if actor_input.is_some() && !driver_app.0.owned_sessions_only {
+                side::Capture::new(&agent, &selected)
+            } else {
+                None
+            };
+            let publish = |event: &AgentEvent| {
+                match event {
+                    AgentEvent::Started { turn_id, .. } if actor_input.is_some() => {
+                        #[cfg(target_os = "linux")]
+                        if let (Some(capture), Some(p)) = (side.take(), &persistence) {
+                            capture.install(&session, run_id, *turn_id, &p.handle);
                         }
-                        _ => {}
+                        session.steerable_turn(run_id, &command.request_id, *turn_id);
                     }
-                    Ok(())
-                })
-                .await
+                    AgentEvent::Delta { text, .. } => session.delta(run_id, text),
+                    AgentEvent::ToolStarted { record, .. }
+                    | AgentEvent::ToolFinished { record, .. } => session.tool_event(run_id, record),
+                    _ => {}
+                }
+                Ok(())
+            };
+            if let Some(input) = &actor_input {
+                #[cfg(target_os = "linux")]
+                let responder = composer_input::question::Responder::new(
+                    &session,
+                    &agent,
+                    run_id,
+                    &command.request_id,
+                );
+                #[cfg(target_os = "linux")]
+                let approval =
+                    approval::Responder::new(&driver_app, &agent, run_id, &command.request_id);
+                let drive = input
+                    .owner
+                    .run_web_input(&mut agent, &selected, run_id, token, publish);
+                #[cfg(target_os = "linux")]
+                let drive = composer_input::question::drive(responder, drive);
+                #[cfg(target_os = "linux")]
+                let drive = approval::drive(approval, drive);
+                drive
+                    .await?
+                    .ok_or(Error::Storage("accepted web Input produced no Turn"))
+            } else {
+                agent
+                    .prompt_as(&selected, command.prompt, token.cancelled(), publish)
+                    .await
+            }
         };
-        let mut result = std::panic::AssertUnwindSafe(run)
+        let result = std::panic::AssertUnwindSafe(run)
             .catch_unwind()
             .await
             .unwrap_or(Err(Error::Storage(
                 "native execution panicked; restart and inspect durable receipt",
             )));
+        let mut result = match (result, &actor_input, &persistence) {
+            (Err(error), Some(input), Some(p)) => {
+                let (input, p, request) = (input.clone(), p.clone(), command.request_id);
+                tokio::task::spawn_blocking(move || {
+                    input.failed_result(error, &p, &request, &digest, run_id)
+                })
+                .await
+                .unwrap_or(Err(Error::Storage(
+                    "web Input settlement requires inspection",
+                )))
+            }
+            (result, _, _) => result,
+        };
         // Preflight can reject before journal.begin consumes this local hint.
         // Clearing it never deletes the durable deduplication receipt.
         if let Some(p) = &persistence {
-            if p.handle.clear_web_receipt(run_id).is_err() {
+            if actor_input.is_none() && p.handle.clear_web_receipt(run_id).is_err() {
                 result = Err(Error::Storage("request binding unavailable; restart owner"));
             }
             if p.handle.clear_retry_operation().is_err() {
@@ -3624,7 +4021,7 @@ async fn prompt(
         if gate {
             lock(&session.state).snapshot.needs_reconciliation = true;
         }
-        let saved = if let Some(p) = persistence {
+        let saved = if let Some(p) = persistence.as_ref().cloned() {
             let out = tokio::task::spawn_blocking(move || {
                 p.store.settle_web(&p.actor, run_id)?;
                 saved_selection(&p)
@@ -3642,6 +4039,12 @@ async fn prompt(
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if let (Some(input), Some(p)) = (actor_input, persistence) {
+            foreground::settle_web(&driver_app, run_id, result, saved, p, input.owner, selected)
+                .await;
+            return;
+        }
         session.settle(Some(run_id), result, saved);
     });
     Ok((StatusCode::ACCEPTED, Json(receipt)))
@@ -3653,7 +4056,20 @@ async fn cancel(
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid cancellation request"))?;
     let state = lock(&app.0.session.state);
-    if let Some(ForegroundRun::Web { receipt, cancel }) = &state.running {
+    if command
+        .expected_instance
+        .as_ref()
+        .is_some_and(|original| original != &state.snapshot.instance)
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "original owner instance changed",
+        ));
+    }
+    if let Some(ForegroundRun::Web {
+        receipt, cancel, ..
+    }) = &state.running
+    {
         if *receipt != command.run_id {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -3701,14 +4117,33 @@ fn idle_revision(app: &AppState, revision: u64) -> ApiResult<()> {
     }
     Ok(())
 }
+fn has_private_prompt_actor(
+    store: Option<&SessionStore>,
+    has_owner: bool,
+    saved: Option<&SavedSelection>,
+) -> bool {
+    cfg!(target_os = "linux")
+        && has_owner
+        && store.is_some_and(|s| s.directory().is_some())
+        && saved.is_none_or(|s| !s.imported)
+}
+
 fn update_projection(
     app: &AppState,
     agent: &Agent,
     saved: Option<SavedSelection>,
     preserve_gate: bool,
 ) -> Snapshot {
+    let private_actor = has_private_prompt_actor(
+        app.0.session.store.as_ref(),
+        !app.0.owned_sessions_only
+            && (app.0.local_settings.is_some() || lock(&app.0.session.web_actor).is_some()),
+        saved.as_ref(),
+    );
     let mut state = lock(&app.0.session.state);
     let prior = state.snapshot.needs_reconciliation;
+    state.snapshot.prompt_attachments = private_actor && cfg!(feature = "prompt-media");
+    state.snapshot.structured_answers = private_actor && cfg!(feature = "structured-output");
     state.snapshot.turns = agent.turns().to_vec();
     state.snapshot.saved = saved;
     state.snapshot.context_checkpoint = agent.history_state().summary.is_some();
@@ -3814,17 +4249,16 @@ async fn change_view_with_membership(
     #[cfg(target_os = "linux")]
     let mut retirement = None;
     if !shared_read_only {
-        #[cfg(target_os = "linux")]
-        let original = local_control
-            .as_ref()
-            .and(agent.execution_binding())
-            .cloned();
+        let previous_binding = agent.execution_binding().cloned();
         let applied = next.apply(&mut agent);
         // Even a failed load can replace the Agent. Retire the exact original binding.
-        #[cfg(target_os = "linux")]
-        if local_control.is_some() && original.as_ref() != agent.execution_binding() {
-            app.0.local_control_retired.cancel();
-            retirement = Some(retire_local_control(local_control));
+        if previous_binding.as_ref() != agent.execution_binding() {
+            *lock(&app.0.session.web_actor) = None;
+            #[cfg(target_os = "linux")]
+            if local_control.is_some() {
+                app.0.local_control_retired.cancel();
+                retirement = Some(retire_local_control(local_control));
+            }
         }
         applied.map_err(api_error)?;
     }
@@ -3837,6 +4271,8 @@ async fn change_view_with_membership(
         let mut state = lock(&app.0.session.state);
         let prior = state.snapshot.needs_reconciliation;
         state.snapshot.turns = history.turns;
+        state.snapshot.prompt_attachments = false;
+        state.snapshot.structured_answers = false;
         state.snapshot.saved = Some(saved);
         state.snapshot.context_checkpoint = history.summary.is_some();
         state.snapshot.context_blocks = history.context_blocks;
@@ -3911,6 +4347,37 @@ async fn acknowledge(
         .agent
         .try_lock()
         .map_err(|_| ApiError(StatusCode::CONFLICT, "run still active"))?;
+    match (
+        &command.expected_instance,
+        &command.session_id,
+        &command.branch_id,
+    ) {
+        (None, None, None) => {}
+        (Some(instance), Some(session), Some(branch)) => {
+            let state = lock(&app.0.session.state);
+            if &state.snapshot.instance != instance
+                || state
+                    .snapshot
+                    .saved
+                    .as_ref()
+                    .is_none_or(|saved| &saved.session_id != session || &saved.branch_id != branch)
+                || agent.execution_binding().is_none_or(|bound| {
+                    bound.session_id() != session || bound.branch_id() != branch
+                })
+            {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "original inspected Session or owner changed",
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "inspection requires the complete owner, Session and branch target",
+            ))
+        }
+    }
     agent.acknowledge_reconciliation(match app.1 {
         Authority::Browser => "Paired browser explicitly confirms inspection of interrupted effects/imported history",
         Authority::Local(_) => "Authenticated same-UID native client explicitly confirms inspection of interrupted effects/imported history",
@@ -4010,7 +4477,7 @@ async fn logout(State(app): State<AppState>) -> ApiResult<Response> {
         auth.sibling_cookie_hashes.clear();
         auth.invite = None;
     }
-    shutdown_surfaces(&app).await;
+    shutdown_browser_resources(&app).await;
     let _ = app.0.session.events.send(WireEvent {
         sequence: 0,
         kind: "auth_expired",
@@ -4310,6 +4777,7 @@ mod tests {
             root: root.clone(),
             mode: crate::ToolMode::Off,
             selected_tools: Vec::new(),
+            require_write_approval: false,
             execution_site: "local".into(),
             bash: None,
             process_input: false,
@@ -5009,9 +5477,88 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let (status, found) = agent_views::read_prompt_receipt(&r, "id1", Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            found,
+            serde_json::json!({"receipt":{"run_id":1,"revision":1,"state":"settled"}})
+        );
+        let (logout, _, _) = agent_views::json_response(
+            &r,
+            "POST",
+            "/api/logout",
+            serde_json::json!({}),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(logout, StatusCode::OK);
+        assert_eq!(
+            agent_views::read_prompt_receipt(&r, "id1", Some(&cookie))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(c.load(Ordering::SeqCst), 1);
         assert_eq!(lock(&s.0.session.state).snapshot.turns.len(), 1);
     }
+    #[tokio::test]
+    async fn cancelling_an_observed_prompt_cannot_cancel_a_reused_run_number() {
+        use agent_views::json_response;
+
+        let command =
+            serde_json::json!({"request_id":"first","expected_revision":0,"prompt":"hello"});
+        let (old, old_state, _) = app();
+        let old_cookie = paired(&old).await;
+        let (_, first, _) = json_response(
+            &old,
+            "POST",
+            "/api/prompts",
+            command.clone(),
+            Some(&old_cookie),
+        )
+        .await;
+        wait_settled(&old_state).await;
+        let old_instance = lock(&old_state.0.session.state).snapshot.instance.clone();
+
+        let (new, state, _) = app();
+        let cookie = paired(&new).await;
+        let execution = state.0.session.agent.lock().await;
+        let (status, second, _) =
+            json_response(&new, "POST", "/api/prompts", command, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(first["run_id"], second["run_id"]);
+        let instance = lock(&state.0.session.state).snapshot.instance.clone();
+        assert_ne!(old_instance, instance);
+        let cancel = |id, owner| serde_json::json!({"run_id":id,"expected_instance":owner});
+        for wrong in [cancel(1, &old_instance), cancel(2, &instance)] {
+            assert_eq!(
+                json_response(&new, "POST", "/api/cancel", wrong, Some(&cookie))
+                    .await
+                    .0,
+                StatusCode::CONFLICT
+            );
+        }
+        let token = match lock(&state.0.session.state).running.clone().unwrap() {
+            ForegroundRun::Web { cancel, .. } => cancel,
+            #[cfg(target_os = "linux")]
+            ForegroundRun::Input { .. } => panic!("expected a web run"),
+        };
+        assert!(!token.is_cancelled());
+        let (status, response, _) = json_response(
+            &new,
+            "POST",
+            "/api/cancel",
+            cancel(1, &instance),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["cancellation_requested"], true);
+        assert!(token.is_cancelled());
+        drop(execution);
+        wait_settled(&state).await;
+    }
+
     #[tokio::test]
     async fn reused_id_for_different_input_conflicts() {
         let (r, _, _) = app();
@@ -5223,6 +5770,7 @@ mod tests {
         assert!(lock(&state.0.session.state).snapshot.needs_reconciliation);
         let revision = lock(&state.0.session.state).snapshot.revision;
         let response = r
+            .clone()
             .oneshot(request(
                 "POST",
                 "/api/acknowledge",
@@ -5232,6 +5780,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        let legacy = r
+            .oneshot(request(
+                "POST",
+                "/api/acknowledge",
+                serde_json::json!({"expected_revision":revision,"confirmed_inspected":true}),
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+        assert!(!lock(&state.0.session.state).snapshot.needs_reconciliation);
     }
 
     fn persistent_app() -> (Router, AppState, Arc<AtomicUsize>, PersistentSession) {
@@ -5624,6 +6183,15 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(p.store.list(&p.actor).unwrap().len(), 2);
+        let (status, found) = agent_views::read_prompt_receipt(&r, "req1", Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        let receipt = &found["receipt"];
+        assert_eq!(receipt["state"], "settled");
+        assert_eq!(receipt["session_id"], body["session_id"]);
+        assert_eq!(receipt["branch_id"], body["branch_id"]);
+        let selected = lock(&s.0.session.state).snapshot.saved.clone().unwrap();
+        assert_ne!(receipt["session_id"], selected.session_id);
+        assert_ne!(receipt["branch_id"], selected.branch_id);
         assert_eq!(
             r.oneshot(request("POST", "/api/prompts", body, Some(&cookie)))
                 .await

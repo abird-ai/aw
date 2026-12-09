@@ -58,7 +58,7 @@ pub use agent::{
 };
 pub use auxiliary::{
     AuxiliaryExecutor, AuxiliaryHookStages, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind,
-    AuxiliaryPrompt, AuxiliaryResult, MAX_AUXILIARY_OUTPUT,
+    AuxiliaryPrompt, AuxiliaryResult, LiveAuxiliaryContext, MAX_AUXILIARY_OUTPUT,
 };
 pub use aw_agent_kernel::capability::{Effect as CapabilityEffect, SourceKind};
 pub use aw_agent_kernel::hook_contract::{HookFlow, Stage as HookStage};

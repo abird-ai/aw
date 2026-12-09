@@ -6,7 +6,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 pub const MAX_AUXILIARY_OUTPUT: usize = 64 * 1024;
 
@@ -100,6 +104,22 @@ pub struct AuxiliaryResult {
 }
 
 pub trait AuxiliaryJournal: Send + Sync {
+    /// A live source must match the admitted foreground prompt. Implementors
+    /// retain the same source fence in their atomic begin and revalidation.
+    fn authorize_foreground<'a>(
+        &'a self,
+        _scope: &'a crate::InvocationScope,
+        _turn: u64,
+        _prompt: &'a str,
+        _identity: &'a InvocationIdentity,
+    ) -> JournalFuture<'a, ()> {
+        Box::pin(async {
+            Err(Error::Denied(
+                "auxiliary journal has no active foreground source",
+            ))
+        })
+    }
+
     /// Only an independent owner's explicit Prompt reservation may project its
     /// prepared input. A side/title purpose or an Agent binding is not that grant.
     fn admits_independent_prompt(&self) -> bool {
@@ -196,9 +216,105 @@ pub struct AuxiliaryExecutor {
     owner_cancel: Option<crate::CancellationToken>,
 }
 
+#[derive(Clone, Copy)]
+struct Foreground<'a> {
+    journal: &'a dyn AuxiliaryJournal,
+    scope: &'a crate::InvocationScope,
+    turn: u64,
+    prompt: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum History<'a> {
+    Idle(&'a crate::Conversation),
+    Live(&'a Weak<crate::Conversation>),
+}
+
+impl History<'_> {
+    fn messages_for(self, prompt: &str) -> Result<Vec<Message>> {
+        match self {
+            Self::Idle(history) => history.messages_for(prompt),
+            Self::Live(history) => history
+                .upgrade()
+                .ok_or(Error::Conflict("foreground conversation changed"))?
+                .messages_for(prompt),
+        }
+    }
+}
+
 enum Input<'a> {
     Prepared(&'a AuxiliaryInput),
-    Prompt(&'a crate::Agent, AuxiliaryPrompt<'a>),
+    Prompt(History<'a>, AuxiliaryPrompt<'a>, Option<Foreground<'a>>),
+}
+
+/// A live view of the Agent's committed public conversation. The foreground
+/// driver can mutate or replace history while an unused handle is retained.
+pub struct LiveAuxiliaryContext {
+    history: Weak<crate::Conversation>,
+    scope: crate::InvocationScope,
+    turn: u64,
+    selected: ProviderSelection,
+    executor: AuxiliaryExecutor,
+}
+
+impl LiveAuxiliaryContext {
+    pub(crate) fn new(
+        history: Weak<crate::Conversation>,
+        scope: crate::InvocationScope,
+        turn: u64,
+        selected: ProviderSelection,
+        executor: AuxiliaryExecutor,
+    ) -> Self {
+        Self {
+            history,
+            scope,
+            turn,
+            selected,
+            executor,
+        }
+    }
+
+    pub fn identity(&self) -> &InvocationIdentity {
+        self.selected.identity()
+    }
+
+    pub fn revalidate(&self) -> Result<()> {
+        if self
+            .executor
+            .owner_cancel
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            return Err(Error::Cancelled);
+        }
+        self.selected.revalidate()
+    }
+
+    /// Use an independently journaled attempt alongside the original Turn.
+    /// The trusted caller supplies its admitted foreground text.
+    pub async fn run(
+        &self,
+        foreground_prompt: &str,
+        prompt: AuxiliaryPrompt<'_>,
+        journal: &dyn AuxiliaryJournal,
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<AuxiliaryResult> {
+        self.revalidate()?;
+        let foreground = Foreground {
+            journal,
+            scope: &self.scope,
+            turn: self.turn,
+            prompt: foreground_prompt,
+        };
+        self.executor
+            .run(
+                &self.selected,
+                Input::Prompt(History::Live(&self.history), prompt, Some(foreground)),
+                journal,
+                cancel,
+            )
+            .await
+    }
 }
 
 impl crate::Agent {
@@ -212,7 +328,12 @@ impl crate::Agent {
         cancel: impl Future<Output = ()> + Send,
     ) -> Result<AuxiliaryResult> {
         self.auxiliary_executor()?
-            .run(selected, Input::Prompt(self, prompt), journal, cancel)
+            .run(
+                selected,
+                Input::Prompt(History::Idle(self.auxiliary_conversation()), prompt, None),
+                journal,
+                cancel,
+            )
             .await
     }
 }
@@ -273,16 +394,114 @@ impl AuxiliaryExecutor {
         self
     }
 
+    async fn validate_context(
+        &self,
+        identity: &InvocationIdentity,
+        foreground: Option<Foreground<'_>>,
+    ) -> Result<()> {
+        if let Some(foreground) = foreground {
+            let journal = self.context_journal.as_ref().ok_or(Error::Denied(
+                "live side context requires the original Turn journal",
+            ))?;
+            let pin = self.harness.as_ref().map(|h| h.scope.pin());
+            journal
+                .validate_admitted_context(foreground.turn, identity, foreground.prompt, pin, None)
+                .await?;
+        } else if let Some(journal) = &self.context_journal {
+            journal.validate_context_as(identity).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn idle_messages<C: Future<Output = ()> + Send>(
+        &self,
+        history: &crate::Conversation,
+        selected: &ProviderSelection,
+        prompt: &str,
+        window: &mut crate::cancellation::ExecutionWindow<'_, C>,
+    ) -> Result<Vec<Message>> {
+        self.project_messages(History::Idle(history), selected, prompt, None, window)
+            .await
+    }
+
+    async fn project_messages<C: Future<Output = ()> + Send>(
+        &self,
+        history: History<'_>,
+        selected: &ProviderSelection,
+        prompt: &str,
+        foreground: Option<Foreground<'_>>,
+        window: &mut crate::cancellation::ExecutionWindow<'_, C>,
+    ) -> Result<Vec<Message>> {
+        let identity = selected.identity();
+        let mut delivery = crate::hooks::ProviderDelivery {
+            window,
+            authorize: || async {
+                self.validate_context(identity, foreground).await?;
+                if let Some(f) = foreground {
+                    f.journal
+                        .authorize_foreground(f.scope, f.turn, f.prompt, identity)
+                        .await?;
+                }
+                Ok(None)
+            },
+            reader: selected.reader()?,
+        };
+        delivery.reader.revalidate()?;
+        delivery.revalidate().await?;
+        let mut messages = history.messages_for(prompt)?;
+        let current = messages
+            .pop()
+            .ok_or(Error::Protocol("missing auxiliary user prompt"))?;
+        if let Some(foreground) = foreground {
+            messages.push(Message::text(current.id, Role::User, foreground.prompt));
+            messages.push(Message {
+                id: current.id + 1,
+                ..current
+            });
+            crate::Conversation::check_message_budget(&messages)?;
+        } else {
+            if let Some(journal) = &self.context_journal {
+                for block in delivery
+                    .window
+                    .run(async { journal.additional_context().await })
+                    .await?
+                {
+                    block.validate(0)?;
+                    messages.push(block.message(2 + messages.len() as u64));
+                }
+            }
+            messages.push(current);
+        }
+        for message in &mut messages {
+            message.provider_context = None;
+        }
+        let messages = crate::hooks::dispatch_checked(
+            &self.extensions[..self.selected_prompt_start],
+            HookContext::new(0, identity),
+            crate::extension::HookEvent::Prompt {
+                input: prompt.to_owned(),
+                messages,
+            },
+            self.hook_timeout,
+            &mut delivery,
+        )
+        .await?
+        .prompt()?;
+        validate_messages(&messages)?;
+        delivery.revalidate().await?;
+        delivery.window.check().await?;
+        Ok(messages)
+    }
+
     async fn authorize(
         &self,
         input: &AuxiliaryInput,
         identity: &InvocationIdentity,
         journal: &dyn AuxiliaryJournal,
         started: Option<&InvocationContext>,
+        foreground: Option<Foreground<'_>>,
     ) -> Result<Option<AuxiliaryKind>> {
-        if let Some(source) = &self.context_journal {
-            source.validate_context_as(identity).await?;
-        }
+        self.validate_context(identity, foreground).await?;
         let harness = self.harness.as_ref().map(|h| &h.scope);
         let kind = match started {
             Some(invocation) => {
@@ -387,9 +606,11 @@ impl AuxiliaryExecutor {
         hooks: &[Arc<dyn Extension>],
         fixed: usize,
     ) -> Result<AuxiliaryResult> {
-        let (bytes, timeout) = match &source {
-            Input::Prepared(input) => (input.max_output_bytes, input.timeout),
-            Input::Prompt(_, request) => (request.max_output_bytes, request.timeout),
+        let (bytes, timeout, foreground) = match &source {
+            Input::Prepared(input) => (input.max_output_bytes, input.timeout, None),
+            Input::Prompt(_, request, foreground) => {
+                (request.max_output_bytes, request.timeout, *foreground)
+            }
         };
         validate_limits(bytes, timeout)?;
         let deadline = tokio::time::Instant::now() + timeout;
@@ -411,11 +632,17 @@ impl AuxiliaryExecutor {
         let projected;
         let input = match source {
             Input::Prepared(input) => input,
-            Input::Prompt(agent, request) => {
+            Input::Prompt(history, request, _) => {
                 projected = AuxiliaryInput {
                     kind: request.kind,
-                    messages: agent
-                        .auxiliary_messages_in(selected, request.prompt, &mut window)
+                    messages: self
+                        .project_messages(
+                            history,
+                            selected,
+                            request.prompt,
+                            foreground,
+                            &mut window,
+                        )
                         .await?,
                     max_output_bytes: bytes,
                     timeout,
@@ -435,10 +662,10 @@ impl AuxiliaryExecutor {
         let mut sink_reader = selected.reader()?;
         selection_reader.revalidate()?;
         let prepare = async {
-            self.authorize(input, selected.identity(), journal, None)
+            self.authorize(input, selected.identity(), journal, None, foreground)
                 .await?;
             selection_reader.revalidate()?;
-            self.authorize(input, selected.identity(), journal, None)
+            self.authorize(input, selected.identity(), journal, None, foreground)
                 .await?;
             Ok::<(), Error>(())
         };
@@ -454,7 +681,13 @@ impl AuxiliaryExecutor {
             window: &mut window,
             authorize: || async {
                 let kind = self
-                    .authorize(input, &invocation.identity, journal, Some(&invocation))
+                    .authorize(
+                        input,
+                        &invocation.identity,
+                        journal,
+                        Some(&invocation),
+                        foreground,
+                    )
                     .await?;
                 if harness.is_none() && fixed < hooks.len() && kind.is_none() {
                     return Err(Error::Denied(
@@ -666,6 +899,13 @@ impl AuxiliaryExecutor {
         // Settlement is deliberately not raced with UI cancellation.
         journal.finish(&result).await?;
         if result.outcome == Outcome::Completed {
+            if foreground.is_some() {
+                delivery
+                    .window
+                    .run(self.validate_context(selected.identity(), foreground))
+                    .await?;
+                delivery.reader.revalidate()?;
+            }
             delivery.window.check().await?;
         }
         Ok(result)

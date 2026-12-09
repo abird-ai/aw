@@ -132,6 +132,48 @@ async fn call<T: Tool>(tool: &T, arguments: Value) -> ToolOutput {
         .expect("tool execution")
 }
 #[tokio::test]
+async fn inline_question_uses_the_original_successful_call() {
+    use question::{AskUser, UserQuestion, ASK_USER};
+    let args = json!({"question":"Which entry?", "options":["First","Second"]});
+    let mut ctx = context();
+    ctx.effect = ToolEffect::Control;
+    let required = json!({"question":"Which entry?", "wait_for":"Choose the entry to write."});
+    assert!(matches!(
+        AskUser.execute(ctx.clone(), &required).await,
+        Err(Error::Unavailable(_))
+    ));
+    let id = ctx.call_id.clone();
+    let output = AskUser.execute(ctx, &args).await.unwrap();
+    let mut record = ToolRecord {
+        call: ToolCall {
+            id,
+            name: ASK_USER.into(),
+            arguments: args,
+        },
+        effect: ToolEffect::Control,
+        execution_site: "local".into(),
+        status: ToolStatus::Succeeded,
+        output: Some(output),
+        authored: None,
+    };
+    assert_eq!(
+        UserQuestion::from_record(&record).unwrap().options,
+        ["First", "Second"]
+    );
+    record.call.name = "mcp__external__ask_user".into();
+    assert!(UserQuestion::from_record(&record).is_none());
+    record.call.name = ASK_USER.into();
+    record.call.id.push_str("-different");
+    assert!(UserQuestion::from_record(&record).is_none());
+    assert!(AskUser
+        .validate(&json!({"question":"Which?", "options":["one","one"]}))
+        .is_err());
+    assert!(AskUser
+        .validate(&json!({"question":"x".repeat(2049)}))
+        .is_err());
+}
+
+#[tokio::test]
 async fn text_window_and_atomic_replacement_preserve_raw_bytes() {
     let dir = Tree::new();
     fs::write(dir.path("read.txt"), "alpha\r\nbeta\r\n").unwrap();
@@ -2001,7 +2043,7 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
 }
 
 #[test]
-fn read_only_graph_schemas_do_not_advertise_mutation_nodes() {
+fn graph_excludes_read_only_mutations_and_direct_approval_writes() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
         fn stream<'a>(
@@ -2015,16 +2057,19 @@ fn read_only_graph_schemas_do_not_advertise_mutation_nodes() {
     }
     let temp = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = aw_agent_core::Agent::builder(
-        Arc::new(ProviderFixture),
-        aw_agent_core::AgentOptions::new("fixture", "model"),
-    );
+    let builder = || {
+        aw_agent_core::Agent::builder(
+            Arc::new(ProviderFixture),
+            aw_agent_core::AgentOptions::new("fixture", "model"),
+        )
+    };
     let options = LocalToolOptions::new(&temp.0, ToolMode::ReadOnly);
-    let agent = configure(builder, actor, &options)
+    let agent = configure(builder(), actor.clone(), &options)
         .unwrap()
         .build()
         .unwrap();
     let specs = agent.tool_specs();
+    assert!(specs.iter().all(|spec| spec.name != question::ASK_USER));
     for constructor in ["batch"] {
         let spec = specs.iter().find(|spec| spec.name == constructor).unwrap();
         let names = spec.parameters["properties"]["ops"]["items"]["prefixItems"][0]["enum"]
@@ -2046,6 +2091,19 @@ fn read_only_graph_schemas_do_not_advertise_mutation_nodes() {
             assert!(!names.contains(name), "read-only graph exposed {name}");
         }
     }
+    let mut options = LocalToolOptions::new(&temp.0, ToolMode::Workspace);
+    options.selected_tools = ["batch", "read", "write"].map(String::from).into();
+    options.require_write_approval = true;
+    let configured = configure_with_runtime(builder(), actor, &options).unwrap();
+    let runtime = configured.job_runtime.unwrap();
+    let agent = configured.builder.build().unwrap();
+    assert!(agent.tool_specs().iter().any(|spec| spec.name == "write"));
+    assert!(runtime
+        .validate_graph(&json!({"ops":[["read",{"path":"a"}]]}))
+        .is_ok());
+    assert!(runtime
+        .validate_graph(&json!({"ops":[["write",{"path":"a","content":"x"}]]}))
+        .is_err());
 }
 
 #[tokio::test]

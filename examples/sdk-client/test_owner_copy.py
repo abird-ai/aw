@@ -38,13 +38,16 @@ class Provider(BaseHTTPRequestHandler):
     def respond(self, request, number):
         self.completion(tool=self.tool_call(number))
 
-    def completion(self, *, tool=None, answer="Job started.", usage=None, allow_undeclared=False):
-        if tool:
-            name, args = tool
-            assert allow_undeclared or name in self.offered
-            delta = {"tool_calls": [{"index": 0, "id": f"call_{name}_{self.server.calls}", "type": "function",
-                                     "function": {"name": name, "arguments": json.dumps(args)}}]}
-            finish = "tool_calls"
+    def completion(self, *, tool=None, tools=(), answer="Job started.", usage=None, allow_undeclared=False):
+        calls = (tool,) if tool else tools
+        if calls:
+            proposals = []
+            for index, (name, args) in enumerate(calls):
+                assert allow_undeclared or name in self.offered
+                call_id = f"call_{name}_{self.server.calls}" + (f"_{index}" if index else "")
+                proposals.append({"index": index, "id": call_id, "type": "function",
+                                  "function": {"name": name, "arguments": json.dumps(args)}})
+            delta, finish = {"tool_calls": proposals}, "tool_calls"
         else:
             delta, finish = {"content": answer}, "stop"
         chunks = [{"choices": [{"index": 0, "delta": delta}]},

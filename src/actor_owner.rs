@@ -774,17 +774,7 @@ impl Service {
         self.submit_inner_with_participant(
             agent,
             request_id,
-            ActorMessage {
-                id: turn,
-                source_sequence: turn,
-                from: sender,
-                to: self.actor,
-                kind: Kind::Input,
-                turn: TurnTarget::Exact(turn),
-                priority: 0,
-                payload: text.to_owned(),
-                content_type: aw_agent_kernel::message::ContentType::Text,
-            },
+            self.immediate_text_input(sender, turn, text)?,
             false,
             Some(participant_admission),
         )
@@ -1088,7 +1078,26 @@ impl Service {
         from_queue: bool,
         participant: Option<ParticipantInputAdmission>,
     ) -> Result<ActorInputFact> {
-        let request_id = request_id.into();
+        self.submit_prepared(
+            agent,
+            request_id.into(),
+            message,
+            from_queue,
+            participant,
+            |admission| self.prepare_input(admission).map(|_| ()),
+        )
+        .map(|(fact, ())| fact)
+    }
+
+    fn submit_prepared<T>(
+        &self,
+        agent: &Agent,
+        request_id: String,
+        message: ActorMessage,
+        from_queue: bool,
+        participant: Option<ParticipantInputAdmission>,
+        prepare: impl FnOnce(ActorInputAdmission) -> Result<T>,
+    ) -> Result<(ActorInputFact, T)> {
         let input_sender = message.from;
         if !from_queue && request_id.starts_with("qi_") {
             return Err(Error::Denied(
@@ -1152,7 +1161,7 @@ impl Service {
             priority: message.priority,
             participant,
         };
-        self.prepare_input(admission.clone())?;
+        let receipt = prepare(admission.clone())?;
         let delivered = if let Some(participant) = &admission.participant {
             self.controller.send_with_authority(
                 message,
@@ -1173,7 +1182,7 @@ impl Service {
                     InputAdmissionState::Prepared,
                     InputAdmissionState::Accepted,
                 ) {
-                    Ok(fact) => Ok(fact),
+                    Ok(fact) => Ok((fact, receipt)),
                     Err(error) => {
                         state.poisoned = true;
                         self.change.notify_waiters();
@@ -2773,18 +2782,111 @@ impl Service {
         self.submit(
             agent,
             request_id,
-            ActorMessage {
-                id: turn,
-                source_sequence: turn,
-                from: self.actor,
-                to: self.actor,
-                kind: Kind::Input,
-                turn: TurnTarget::Exact(turn),
-                priority: 0,
-                payload: text.to_owned(),
-                content_type: aw_agent_kernel::message::ContentType::Text,
-            },
+            self.immediate_text_input(self.actor, turn, text)?,
         )
+    }
+
+    /// Atomically record the browser receipt and exact immediate Input before Runtime delivery.
+    #[cfg(any(feature = "web", test))]
+    pub(crate) fn submit_web_text(
+        &self,
+        agent: &Agent,
+        selected: &ProviderSelection,
+        text: &str,
+        web: &aw_store::WebInputRequest<'_>,
+    ) -> Result<aw_store::WebReceipt> {
+        self.submit_web_input(agent, selected, text, web, |admission| {
+            self.store
+                .prepare_web_input(&self.owner, admission, selected.identity(), web)
+        })
+    }
+
+    #[cfg(all(
+        feature = "web",
+        any(feature = "prompt-media", feature = "structured-output")
+    ))]
+    pub(crate) fn submit_web_options(
+        &self,
+        agent: &Agent,
+        selected: &ProviderSelection,
+        text: &str,
+        web: &aw_store::WebInputRequest<'_>,
+        options: &aw_agent_core::TurnOptions,
+    ) -> Result<aw_store::WebReceipt> {
+        self.submit_web_input(agent, selected, text, web, |admission| {
+            self.store.prepare_web_input_with_options(
+                &self.owner,
+                admission,
+                selected.identity(),
+                web,
+                options,
+            )
+        })
+    }
+
+    #[cfg(any(feature = "web", test))]
+    fn submit_web_input(
+        &self,
+        agent: &Agent,
+        selected: &ProviderSelection,
+        text: &str,
+        web: &aw_store::WebInputRequest<'_>,
+        prepare: impl FnOnce(ActorInputAdmission) -> Result<aw_store::WebReceipt>,
+    ) -> Result<aw_store::WebReceipt> {
+        if !self.supports_list_tools(&agent.tool_binding_authority()) {
+            return Err(Error::Denied(
+                "web Input requires its original ordinary Agent owner",
+            ));
+        }
+        selected.revalidate()?;
+        let bound = agent.default_selection()?;
+        if !selected.same_selection(&bound) {
+            return Err(Error::Denied(
+                "web Actor Input requires the bound provider identity",
+            ));
+        }
+        if text.trim().is_empty()
+            || text.len() > aw_agent_kernel::message::MAX_PAYLOAD_BYTES
+            || text.contains('\0')
+        {
+            return Err(Error::Denied("invalid Actor Input text"));
+        }
+        self.submit_prepared(
+            agent,
+            web.input_id(&self.owner),
+            self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
+            false,
+            None,
+            prepare,
+        )
+        .map(|(_, receipt)| receipt)
+    }
+
+    /// Controls and withdrawn Inputs also consume sender sequence numbers between Turns.
+    fn immediate_text_input(
+        &self,
+        sender: ActorKey,
+        turn: u64,
+        text: &str,
+    ) -> Result<ActorMessage> {
+        let next = self.store.actor_control_next_message_id(
+            &self.owner,
+            &self.session,
+            self.epoch.get(),
+            &label(sender),
+        )?;
+        let id = next.max(turn);
+        Ok(ActorMessage {
+            id,
+            source_sequence: id,
+            from: sender,
+            to: self.actor,
+            kind: Kind::Input,
+            turn: TurnTarget::Exact(turn),
+            priority: 0,
+            payload: text.to_owned(),
+            content_type: aw_agent_kernel::message::ContentType::Text,
+        })
     }
 
     pub fn enqueue_bound_text(
@@ -3301,6 +3403,65 @@ impl Service {
         )
     }
 
+    /// Withdraw only the original accepted Input before its controller begins dispatch.
+    #[cfg(any(feature = "web", test))]
+    pub(crate) fn withdraw_unstarted_input(&self, request_id: &str) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
+        if state.poisoned || state.claiming {
+            return Err(Error::Conflict("Actor Input requires inspection"));
+        }
+        let Some(input) = state
+            .input
+            .clone()
+            .filter(|input| input.request_id == request_id && !state.busy)
+        else {
+            return Ok(false);
+        };
+        self.withdraw_pending_input(&mut state, &input)?;
+        Ok(true)
+    }
+
+    fn withdraw_pending_input(&self, state: &mut State, input: &ActorInputAdmission) -> Result<()> {
+        let withdraw = || {
+            let sender = state.input_sender.ok_or(Error::Conflict(
+                "accepted Agent Input has no retained Runtime sender",
+            ))?;
+            let removed = self.controller.delete_pending(sender, input.message_id)?;
+            if removed.kind != Kind::Input
+                || removed.from != sender
+                || removed.to != self.actor
+                || removed.id != input.message_id
+                || removed.source_sequence != input.message_id
+                || removed.priority != input.priority
+                || removed.turn != TurnTarget::Exact(input.turn_id)
+                || format!("{:x}", Sha256::digest(removed.payload.as_bytes()))
+                    != input.payload_sha256
+            {
+                return Err(Error::Conflict(
+                    "withdrawn Agent Input differs from durable acceptance",
+                ));
+            }
+            self.transition_input(
+                input,
+                InputAdmissionState::Accepted,
+                InputAdmissionState::Rejected,
+            )?;
+            Ok(())
+        };
+        let result = withdraw();
+        if result.is_ok() {
+            state.input = None;
+            state.input_sender = None;
+        } else {
+            state.poisoned = true;
+        }
+        self.change.notify_waiters();
+        result
+    }
+
     /// Trusted host lifecycle cancellation for the exact current Turn.
     ///
     /// This is deliberately not a model Tool path and therefore does not
@@ -3326,50 +3487,8 @@ impl Service {
             }
             if !state.busy {
                 if let Some(input) = state.input.clone() {
-                    let sender = state.input_sender.ok_or(Error::Conflict(
-                        "accepted Agent Input has no retained Runtime sender",
-                    ))?;
-                    let removed = match self.controller.delete_pending(sender, input.message_id) {
-                        Ok(message) => message,
-                        Err(error) => {
-                            state.poisoned = true;
-                            self.change.notify_waiters();
-                            return Err(error);
-                        }
-                    };
-                    let exact = removed.kind == Kind::Input
-                        && removed.from == sender
-                        && removed.to == self.actor
-                        && removed.id == input.message_id
-                        && removed.source_sequence == input.message_id
-                        && matches!(removed.turn, TurnTarget::Exact(turn) if turn == input.turn_id)
-                        && format!("{:x}", Sha256::digest(removed.payload.as_bytes()))
-                            == input.payload_sha256;
-                    if !exact {
-                        state.poisoned = true;
-                        self.change.notify_waiters();
-                        return Err(Error::Conflict(
-                            "withdrawn Agent Input differs from durable acceptance",
-                        ));
-                    }
-                    match self.transition_input(
-                        &input,
-                        InputAdmissionState::Accepted,
-                        InputAdmissionState::Rejected,
-                    ) {
-                        Ok(_) => {
-                            state.input = None;
-                            state.input_sender = None;
-                            drop(state);
-                            self.change.notify_waiters();
-                            return Ok(None);
-                        }
-                        Err(error) => {
-                            state.poisoned = true;
-                            self.change.notify_waiters();
-                            return Err(error);
-                        }
-                    }
+                    self.withdraw_pending_input(&mut state, &input)?;
+                    return Ok(None);
                 }
                 drop(state);
                 if self
@@ -3661,7 +3780,7 @@ impl Service {
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        self.run_once_inner(agent, None, None, on_event).await
+        self.run_once_inner(agent, None, None, None, on_event).await
     }
 
     /// Cooperatively stop the admitted Input without changing its provider
@@ -3675,7 +3794,7 @@ impl Service {
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        self.run_once_inner(agent, None, Some(cancel), on_event)
+        self.run_once_inner(agent, None, Some(cancel), None, on_event)
             .await
     }
 
@@ -3689,7 +3808,24 @@ impl Service {
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        self.run_once_inner(agent, Some(selected), Some(parent_cancel), on_event)
+        self.run_once_inner(agent, Some(selected), Some(parent_cancel), None, on_event)
+            .await
+    }
+
+    /// Drive only the Input accepted for this browser receipt on the original controller.
+    #[cfg(any(feature = "web", test))]
+    pub(crate) async fn run_web_input<F>(
+        &self,
+        agent: &mut Agent,
+        selected: &ProviderSelection,
+        run_id: u64,
+        cancel: aw_agent_core::CancellationToken,
+        on_event: F,
+    ) -> Result<Option<Turn>>
+    where
+        F: FnMut(&AgentEvent) -> Result<()> + Send,
+    {
+        self.run_once_inner(agent, Some(selected), Some(cancel), Some(run_id), on_event)
             .await
     }
 
@@ -3698,12 +3834,14 @@ impl Service {
         agent: &mut Agent,
         selected: Option<&aw_agent_core::ProviderSelection>,
         parent_cancel: Option<aw_agent_core::CancellationToken>,
+        web_run: Option<u64>,
         on_event: F,
     ) -> Result<Option<Turn>>
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         self.verify_rpc_agent(agent)?;
+        let mut web_has_options = false;
         let admission = {
             let mut state = self
                 .state
@@ -3717,6 +3855,29 @@ impl Service {
             let Some(admission) = &state.input else {
                 return Ok(None);
             };
+            if admission.request_id.starts_with("wi_") || web_run.is_some() {
+                let fact = self.fact(&admission.request_id)?;
+                if let Some(web) = fact.web {
+                    let (run_id, selected) = web_run.zip(selected).ok_or(Error::Conflict(
+                        "web Actor Input requires its original receipt and provider",
+                    ))?;
+                    let bound = agent.default_selection()?;
+                    if !self.supports_list_tools(&agent.tool_binding_authority())
+                        || fact.state != InputAdmissionState::Accepted
+                        || fact.admission != *admission
+                        || web.run_id != run_id
+                        || &web.identity != selected.identity()
+                        || !selected.same_selection(&bound)
+                    {
+                        return Err(Error::Conflict(
+                            "original web Actor Input or provider changed",
+                        ));
+                    }
+                    web_has_options = web.has_turn_options();
+                } else if web_run.is_some() {
+                    return Err(Error::Conflict("web receipt does not own this Actor Input"));
+                }
+            }
             if parent_cancel
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
@@ -3770,6 +3931,7 @@ impl Service {
             if message.kind != Kind::Input
                 || message.to != self.actor
                 || message.id != admission.message_id
+                || message.source_sequence != admission.message_id
                 || label(message.to) != admission.target
                 || label(message.from) != admission.sender
                 || message.priority != admission.priority
@@ -3815,33 +3977,48 @@ impl Service {
             }
             Ok(())
         };
-        let result = match (effective_selected, parent_cancel) {
-            (Some(selected), Some(parent_cancel)) => {
-                self.controller
-                    .run_once_verified_selected_with_cancel(
-                        agent,
-                        selected,
-                        parent_cancel,
-                        &proof,
-                        on_event,
-                    )
-                    .await
+        let drive = async {
+            match (effective_selected, parent_cancel) {
+                (Some(selected), Some(parent_cancel)) => {
+                    self.controller
+                        .run_once_verified_selected_with_cancel(
+                            agent,
+                            selected,
+                            parent_cancel,
+                            &proof,
+                            on_event,
+                        )
+                        .await
+                }
+                (Some(selected), None) => {
+                    self.controller
+                        .run_once_verified_selected(agent, selected, &proof, on_event)
+                        .await
+                }
+                (None, None) => {
+                    self.controller
+                        .run_once_verified(agent, &proof, on_event)
+                        .await
+                }
+                (None, Some(cancel)) => {
+                    self.controller
+                        .run_once_verified_with_cancel(agent, cancel, &proof, on_event)
+                        .await
+                }
             }
-            (Some(selected), None) => {
-                self.controller
-                    .run_once_verified_selected(agent, selected, &proof, on_event)
-                    .await
-            }
-            (None, None) => {
-                self.controller
-                    .run_once_verified(agent, &proof, on_event)
-                    .await
-            }
-            (None, Some(cancel)) => {
-                self.controller
-                    .run_once_verified_with_cancel(agent, cancel, &proof, on_event)
-                    .await
-            }
+        };
+        let result = if let Some(run_id) = web_run {
+            self.store
+                .run_web_input_with_options(
+                    &self.session,
+                    &self.branch,
+                    run_id,
+                    web_has_options,
+                    drive,
+                )
+                .await
+        } else {
+            drive.await
         };
         drop(dispatch);
         let turn = match result {
@@ -3852,11 +4029,26 @@ impl Service {
                 ))
             }
             Err(error) => {
-                let _ = self.transition_input(
-                    &admission,
-                    InputAdmissionState::Dispatching,
-                    InputAdmissionState::Unknown,
-                );
+                if web_run.is_some()
+                    && self.fact(&admission.request_id).is_ok_and(|fact| {
+                        fact.admission == admission && fact.state == InputAdmissionState::Accepted
+                    })
+                {
+                    // A provider or Agent preflight can fail while the exact Input is still queued.
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
+                    self.withdraw_pending_input(&mut state, &admission)?;
+                    drop(state);
+                    guard.done()?;
+                } else {
+                    let _ = self.transition_input(
+                        &admission,
+                        InputAdmissionState::Dispatching,
+                        InputAdmissionState::Unknown,
+                    );
+                }
                 return Err(error);
             }
         };
@@ -4738,6 +4930,176 @@ mod tests {
             payload: payload.into(),
             content_type: aw_agent_kernel::message::ContentType::Text,
         }
+    }
+
+    #[tokio::test]
+    async fn web_input_requires_its_original_driver_receipt_and_live_account() {
+        let mut f = setup(None);
+        let owner =
+            Service::attach_for_agent(f.store.clone(), &f.owner.session, &f.owner.branch, &f.agent)
+                .unwrap();
+        let selected = f.agent.default_selection().unwrap();
+        let digest = "a".repeat(64);
+        let web = aw_store::WebInputRequest {
+            request_id: "web-original",
+            fingerprint: &digest,
+            view_revision: 1,
+        };
+        let accepted = owner
+            .submit_web_text(&f.agent, &selected, "first prompt", &web)
+            .unwrap();
+        let input = accepted.input_id.as_deref().unwrap();
+        assert_eq!(input, web.input_id(&owner.owner));
+        assert!(accepted.turn_id.is_none());
+        assert_eq!(
+            owner.fact(input).unwrap().admission.turn_id,
+            f.agent.next_turn_id()
+        );
+        assert!(owner.run_once(&mut f.agent, |_| Ok(())).await.is_err());
+        assert!(owner
+            .run_web_input(
+                &mut f.agent,
+                &selected,
+                accepted.run_id + 1,
+                Default::default(),
+                |_| Ok(()),
+            )
+            .await
+            .is_err());
+        assert!(!owner.withdraw_unstarted_input("unrelated").unwrap());
+        assert_eq!(
+            owner.fact(input).unwrap().state,
+            InputAdmissionState::Accepted
+        );
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+
+        let turn = owner
+            .run_web_input(
+                &mut f.agent,
+                &selected,
+                accepted.run_id,
+                Default::default(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.outcome, crate::conversation::Outcome::Completed);
+        assert_eq!(turn.prompt, "first prompt");
+        assert_eq!(
+            owner.fact(input).unwrap().state,
+            InputAdmissionState::Settled
+        );
+        let (settled, journaled) = f
+            .store
+            .web_result(&owner.owner, web.request_id, &digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "settled");
+        assert!(settled.native_run_id.is_some());
+        assert_eq!(settled.turn_id, Some(turn.id));
+        assert_eq!(journaled.unwrap().id, turn.id);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+
+        let cancelled = aw_store::WebInputRequest {
+            request_id: "web-cancelled",
+            fingerprint: &digest,
+            view_revision: 2,
+        };
+        let accepted = owner
+            .submit_web_text(&f.agent, &selected, "cancel before start", &cancelled)
+            .unwrap();
+        let token = aw_agent_core::CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            owner
+                .run_web_input(&mut f.agent, &selected, accepted.run_id, token, |_| Ok(()),)
+                .await,
+            Err(Error::Cancelled)
+        ));
+        let abandoned_id = accepted.input_id.as_deref().unwrap();
+        let (mut view, journal) = f
+            .store
+            .activate(&owner.owner, &owner.session, &owner.branch)
+            .unwrap();
+        view.history.needs_reconciliation = true;
+        f.agent
+            .load_history(view.history, Some(Arc::new(journal)))
+            .unwrap();
+        assert!(owner
+            .run_web_input(
+                &mut f.agent,
+                &selected,
+                accepted.run_id,
+                Default::default(),
+                |_| Ok(())
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            owner.fact(abandoned_id).unwrap().state,
+            InputAdmissionState::Rejected
+        );
+        assert!(!owner.withdraw_unstarted_input(abandoned_id).unwrap());
+        assert!(f.agent.needs_reconciliation());
+        f.agent
+            .acknowledge_reconciliation("inspected fixture after cancelled admission")
+            .await
+            .unwrap();
+        let replacement = owner
+            .submit_bound_text(&f.agent, "native continuation")
+            .unwrap();
+        assert_eq!(
+            replacement.admission.turn_id,
+            owner.fact(abandoned_id).unwrap().admission.turn_id
+        );
+        assert!(
+            replacement.admission.message_id
+                > owner.fact(abandoned_id).unwrap().admission.message_id
+        );
+        assert!(owner
+            .run_once(&mut f.agent, |_| Ok(()))
+            .await
+            .unwrap()
+            .is_some());
+
+        let next = aw_store::WebInputRequest {
+            request_id: "web-revoked",
+            fingerprint: &digest,
+            view_revision: 2,
+        };
+        let revoked = owner
+            .submit_web_text(&f.agent, &selected, "second prompt", &next)
+            .unwrap();
+        let revoked_input = revoked.input_id.as_deref().unwrap();
+        f.agent
+            .provider_accounts()
+            .revoke(&selected.identity().account_id)
+            .unwrap();
+        assert!(owner
+            .run_web_input(
+                &mut f.agent,
+                &selected,
+                revoked.run_id,
+                Default::default(),
+                |_| Ok(()),
+            )
+            .await
+            .is_err());
+        assert!(owner.withdraw_unstarted_input(revoked_input).unwrap());
+        assert_eq!(
+            owner.fact(revoked_input).unwrap().state,
+            InputAdmissionState::Rejected
+        );
+        let (interrupted, journaled) = f
+            .store
+            .web_result(&owner.owner, next.request_id, &digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.state, "interrupted");
+        assert!(interrupted.native_run_id.is_none());
+        assert!(journaled.is_none());
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -6647,6 +7009,143 @@ mod tests {
             .unwrap()
             .exists(&pending.payload_ref)
             .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn published_followup_after_reopen_claims_only_its_original_mailbox_entry() {
+        use aw_store::{
+            AgentInputAdd, AgentInputIntent, HostAgentInputSendStart, QueueAdmission,
+            QueueDriverInput, QueueState,
+        };
+
+        let temp = PrivateTemp::new();
+        let principal = PrincipalId::new("local").unwrap();
+        let (session, branch, canonical) = {
+            let f = setup_with_store(None, SessionStore::open(&temp.0).unwrap());
+            let canonical = f
+                .agent
+                .execution_binding()
+                .unwrap()
+                .canonical_ref()
+                .to_owned();
+            for (add, send, text) in [
+                ("add-first", "send-first", "original first"),
+                ("add-second", "send-second", "original second"),
+            ] {
+                let rev = f
+                    .store
+                    .host_inputs_list(&principal, &canonical, &canonical)
+                    .unwrap()
+                    .revision;
+                let item = AgentInputAdd {
+                    text: text.into(),
+                    intent: AgentInputIntent::Followup { after: None },
+                    before: None,
+                    after: None,
+                };
+                let added = f
+                    .store
+                    .host_inputs_add(&principal, &canonical, &canonical, add, &[item], rev)
+                    .unwrap();
+                let HostAgentInputSendStart::Prepared(prepared) = f
+                    .store
+                    .host_inputs_prepare_send(
+                        &principal,
+                        &canonical,
+                        &canonical,
+                        send,
+                        Some(&added.input_ids),
+                        added.resulting_revision.unwrap(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("fresh staged Send");
+                };
+                let bound = f
+                    .store
+                    .agent_inputs_bind_send_runtime(
+                        &principal,
+                        *prepared,
+                        principal.clone(),
+                        &f.owner.site,
+                        f.owner.epoch.get(),
+                    )
+                    .unwrap();
+                f.store
+                    .host_inputs_commit_send(&principal, &bound, None)
+                    .unwrap();
+            }
+            assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+            (f.owner.session.clone(), f.owner.branch.clone(), canonical)
+        };
+        let store = SessionStore::open(&temp.0).unwrap();
+        let session = store.session(&principal, &session).unwrap();
+        let branch = store
+            .branches(&principal, &session.id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == branch)
+            .unwrap();
+        let mut f = setup_bound(None, store.clone(), session, branch, 9);
+        let read = |key| {
+            store
+                .published_followup(&principal, &canonical, key)
+                .unwrap()
+                .unwrap()
+        };
+        let identity = f.agent.default_identity().unwrap();
+        let second = read("send-second");
+        assert!(
+            matches!(
+                f.owner
+                    .admit_for_driver(&f.agent, &identity, QueueDriverInput::Followup(&second))
+                    .unwrap(),
+                QueueAdmission::Idle
+            ),
+            "earlier ordinary mailbox work keeps its place"
+        );
+        let first = read("send-first");
+        assert_eq!(first.queue().state, QueueState::Pending);
+        let QueueAdmission::Claimed(permit) = f
+            .owner
+            .admit_for_driver(&f.agent, &identity, QueueDriverInput::Followup(&first))
+            .unwrap()
+        else {
+            panic!("original head is claimable");
+        };
+        let accepted = read("send-first");
+        assert_eq!(accepted.queue().state, QueueState::Accepted);
+        assert_eq!(
+            accepted.queue().turn_id,
+            None,
+            "queue claim precedes native admission"
+        );
+        let turn = permit
+            .run(f.owner.run_once(&mut f.agent, |_| Ok(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.prompt, "original first");
+        let settled = read("send-first");
+        assert_eq!(settled.queue().state, QueueState::Settled);
+        assert_eq!(settled.queue().turn_id, Some(turn.id));
+        f.owner
+            .update_queued(
+                &second.queue().request_id,
+                second.queue().revision,
+                "edited second",
+                0,
+            )
+            .unwrap();
+        let edited = read("send-second");
+        assert!(f
+            .owner
+            .admit_for_driver(&f.agent, &identity, QueueDriverInput::Followup(&edited))
+            .is_err());
+        assert_eq!(edited.queue().state, QueueState::Pending);
+        assert_eq!(edited.queue().turn_id, None);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]

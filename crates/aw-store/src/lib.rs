@@ -57,6 +57,8 @@ mod harness_binding;
 mod history_owner;
 mod host_operation;
 mod identity_continuity;
+#[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+mod input_media;
 mod job_exposure;
 mod journal;
 mod model_agent_pause;
@@ -97,6 +99,7 @@ mod workspace_replica;
 mod workspace_writer;
 pub use actor_admission::{
     ActorInputAdmission, ActorInputFact, InputAdmissionState, ParticipantInputAdmission,
+    WebInputBinding,
 };
 pub use actor_authority_steer::{
     AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, ClaimedAuthoritySteer,
@@ -192,7 +195,8 @@ pub use host_operation::{
     FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
     FiniteSendClaim, FiniteSendEnqueue, HostControlStart, HostOperationReceipt, PairedMember,
     PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend, PreparedFiniteAck,
-    PreparedFiniteCancel, PreparedFiniteSend, SendReceiptMetadata, SettledTrialFacts,
+    PreparedFiniteCancel, PreparedFiniteSend, PublishedFollowup, SendReceiptMetadata,
+    SettledTrialFacts,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
@@ -395,7 +399,7 @@ const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
 const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
     include_str!("../migrations/070_prompt_context_prefixes.sql");
-const LATEST_SCHEMA_VERSION: i64 = 76;
+const LATEST_SCHEMA_VERSION: i64 = 77;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3025,6 +3029,12 @@ fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
                 }
                 Ok(())
             })?,
+            76 => migrate_source_schema(
+                c,
+                77,
+                "web-input-parts",
+                include_str!("../migrations/077_web_input_parts.sql"),
+            )?,
             _ => return Err(Error::Storage("missing Store migration")),
         }
         let migrated = db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))?;
@@ -5308,7 +5318,8 @@ fn seed_v1_session(
 #[cfg(test)]
 fn remove_post_v71_fixture_objects(c: &Connection) {
     c.execute_batch(
-        "DROP TABLE IF EXISTS file_change_details;
+        "DROP TABLE IF EXISTS web_input_parts;
+                     DROP TABLE IF EXISTS file_change_details;
                      DROP TABLE durable_source_cancellations;
                      DROP TABLE durable_source_jobs;
                      DROP TABLE event_one_shot_subscriptions;

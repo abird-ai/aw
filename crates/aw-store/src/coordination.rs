@@ -2717,6 +2717,139 @@ mod tests {
     }
 
     #[test]
+    fn web_input_reopens_interrupted_before_dispatch_then_binds_the_exact_selected_turn() {
+        use crate::{ActorInputAdmission, InputAdmissionState as State, WebInputRequest};
+        use sha2::{Digest, Sha256};
+
+        let path = temp_state("web-input");
+        let actor = actor();
+        let selected = identity(&actor);
+        let owner = SessionStore::open(&path).unwrap();
+        let (session, branch) = owner.create(&actor, "web input", binding()).unwrap();
+        let writer = owner
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap();
+        let prompt = "exact web input";
+        let fingerprint = "a".repeat(64);
+        let web = WebInputRequest {
+            request_id: "original-web",
+            fingerprint: &fingerprint,
+            view_revision: 2,
+        };
+        let proposal = |web: &WebInputRequest<'_>, message_id| ActorInputAdmission {
+            request_id: web.input_id(&actor),
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            branch_head: branch.head.clone(),
+            branch_revision: branch.revision,
+            writer_epoch: writer.writer_epoch,
+            turn_id: 1,
+            sender: "actor:bound".into(),
+            target: "actor:bound".into(),
+            message_id,
+            payload_sha256: format!("{:x}", Sha256::digest(prompt)),
+            priority: 0,
+            participant: None,
+        };
+        let input = proposal(&web, 1);
+        let mut different = input.clone();
+        different.request_id = "wi_existing_native_key".into();
+        assert!(owner
+            .prepare_web_input(&actor, different, &selected, &web)
+            .is_err());
+        let receipt = owner
+            .prepare_web_input(&actor, input.clone(), &selected, &web)
+            .unwrap();
+        owner
+            .actor_input_transition(&actor, &input, State::Prepared, State::Accepted)
+            .unwrap();
+        drop(owner);
+
+        let owner = SessionStore::open(&path).unwrap();
+        let old = owner
+            .lookup_web(&actor, web.request_id, web.fingerprint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (old.run_id, old.state.as_str(), old.turn_id),
+            (receipt.run_id, "interrupted", None)
+        );
+        assert_eq!(old.input_id.as_deref(), Some(input.request_id.as_str()));
+        assert_eq!(
+            owner
+                .actor_input_fact(&actor, &session.id, &input.request_id)
+                .unwrap()
+                .state,
+            State::Rejected
+        );
+        assert!(owner
+            .prepare_web_input(&actor, input, &selected, &web)
+            .is_err());
+
+        let next = WebInputRequest {
+            request_id: "next-web",
+            ..web
+        };
+        let input = proposal(&next, 2);
+        let accepted = owner
+            .prepare_web_input(&actor, input.clone(), &selected, &next)
+            .unwrap();
+        owner
+            .actor_input_transition(&actor, &input, State::Prepared, State::Accepted)
+            .unwrap();
+        owner
+            .actor_input_transition(&actor, &input, State::Accepted, State::Dispatching)
+            .unwrap();
+        let (_, journal) = owner.activate(&actor, &session.id, &branch.id).unwrap();
+        let rt = runtime();
+        journal.bind_web_receipt(accepted.run_id).unwrap();
+        assert!(rt
+            .block_on(journal.begin(TurnStart {
+                turn_id: 1,
+                prompt: prompt.into(),
+                identity: selected.clone(),
+            }))
+            .is_err());
+        let begin = |identity| {
+            rt.block_on(owner.run_web_input(
+                &session.id,
+                &branch.id,
+                accepted.run_id,
+                journal.begin(TurnStart {
+                    turn_id: 1,
+                    prompt: prompt.into(),
+                    identity,
+                }),
+            ))
+        };
+        let mut other = selected.clone();
+        other.model = "other".into();
+        assert!(begin(other).is_err());
+        assert!(owner
+            .web_receipt(&actor, next.request_id)
+            .unwrap()
+            .unwrap()
+            .turn_id
+            .is_none());
+        begin(selected).unwrap();
+        rt.block_on(journal.finish(turn(&actor, prompt))).unwrap();
+        owner
+            .actor_input_transition(&actor, &input, State::Dispatching, State::Settled)
+            .unwrap();
+        drop(journal);
+        drop(owner);
+        let owner = SessionStore::open(&path).unwrap();
+        let saved = owner.web_receipt(&actor, next.request_id).unwrap().unwrap();
+        assert_eq!(
+            (saved.run_id, saved.state.as_str(), saved.turn_id),
+            (accepted.run_id, "settled", Some(1))
+        );
+        assert_eq!(saved.input_id.as_deref(), Some(input.request_id.as_str()));
+        drop(owner);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn phase35_direct_peer_preserves_live_web_receipt_and_interrupts_only_after_stop() {
         let path = temp_state("phase35-web-owner");
         let actor = actor();

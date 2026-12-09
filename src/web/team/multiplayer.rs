@@ -653,6 +653,10 @@ pub(super) async fn route(
             let target = bound.target.clone();
             let mut settle_events = first_execution.then(|| entry.app.0.session.events.subscribe());
             let prompt_command = PromptCommand {
+                #[cfg(feature = "prompt-media")]
+                attachments: Vec::new(),
+                #[cfg(feature = "structured-output")]
+                output_schema: None,
                 request_id,
                 expected_revision: command.expected_revision,
                 prompt: bound.text.clone(),

@@ -4392,6 +4392,7 @@ mod tests {
             durable_jobs: false,
             private_state_dir: None,
             selected_tools: Vec::new(),
+            require_write_approval: false,
             concurrency: crate::LocalToolConcurrency::default(),
             limits: crate::LocalToolLimits::default(),
         };

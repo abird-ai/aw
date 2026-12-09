@@ -663,7 +663,22 @@ impl ToolClaimRoute {
     }
 }
 
+/// Host authorization for one validated, original native Write before its journal intent.
+pub trait NativeWriteApproval: Send + Sync {
+    fn approve<'a>(
+        &'a self,
+        invocation: &'a crate::InvocationContext,
+        owner: &'a crate::AgentExecutionBinding,
+        call: &'a ToolCall,
+        binding: &'a ToolBindingSnapshot,
+    ) -> crate::JournalFuture<'a, ()>;
+}
+
 pub trait Tool: Send + Sync {
+    /// An enrolled Write must also refuse direct execution without its original port.
+    fn native_write_approval(&self) -> Option<&dyn NativeWriteApproval> {
+        None
+    }
     fn spec(&self) -> ToolSpec;
     /// Factual dispatch contract of this exact registered implementation.
     fn claim_route(&self) -> Option<ToolClaimRoute> {
@@ -1060,6 +1075,7 @@ pub(crate) struct RegisteredTool {
     registered_revision: u64,
     component_version: Option<ComponentVersion>,
     claim_route: Option<ToolClaimRoute>,
+    pub(crate) requires_native_write_approval: bool,
 }
 impl RegisteredTool {
     fn allowed(&self, actor: &PrincipalId, policy: &ToolPolicy) -> bool {
@@ -1096,6 +1112,16 @@ impl ToolRegistry {
     ) -> Result<String> {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
+        let requires_native_write_approval = tool.native_write_approval().is_some();
+        if requires_native_write_approval
+            && (!source.is_trusted_host()
+                || spec.effect != ToolEffect::Write
+                || claim_route.is_some())
+        {
+            return Err(Error::Denied(
+                "approval requires an original trusted native Write",
+            ));
+        }
         if claim_route.is_some()
             && (!source.is_trusted_host()
                 || !matches!(
@@ -1174,6 +1200,7 @@ impl ToolRegistry {
                 registered_revision: next_revision,
                 component_version,
                 claim_route,
+                requires_native_write_approval,
             }),
         );
         self.revision = next_revision;

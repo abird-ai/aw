@@ -159,6 +159,7 @@ Exact Serde definitions: [protocol.rs](../../crates/aw-client/src/protocol.rs).
 | `inspect` | `session_id`, `branch`; independent read-only stored ancestry, not shared view selection. |
 | `prompt` | `request_id`, `expected_revision`, `prompt`, explicit `account_id` and `model`, `session_id?`, `branch_id?`. Normal current account/tool/journal gates. |
 | `prompt_status` | `original` exact PromptInput; lookup only, including exact linked final turn where retained. |
+| `prompt_receipt` | `request_id` from the original submission. Returns `{"receipt": null}` when absent, or the authorized receipt with its pinned schema digest and any settled structured answer and usage. Advertised as `prompt-receipt`. |
 | `cancel` | `run_id`; target must be current active run or be reported already settled. No implicit new run. |
 | `reset` | `expected_revision`; new saved session or memory reset under existing rules. |
 | `open` | `expected_revision`, `session_id`, `branch`; idle, compatible context and current permissions. |

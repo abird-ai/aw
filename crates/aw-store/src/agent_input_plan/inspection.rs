@@ -81,6 +81,46 @@ impl SessionStore {
         })
     }
 
+    /// Pin a singleton Send to the same unedited draft even when unrelated Inputs
+    /// changed the plan. The caller supplies the ID and body of its original Add.
+    pub fn host_inputs_pristine_revision(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        id: &str,
+        intent: &AgentInputIntent,
+        text: &str,
+    ) -> Result<u64> {
+        validate_request_id(id)?;
+        validate_text(text)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let (session, branch) = authorized_target(&tx, caller, origin_ref, canonical_ref)?;
+        let (kind, turn) = intent.stored();
+        let unchanged: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_input_plan_items
+             WHERE session_id=?1 AND branch_id=?2 AND input_id=?3
+               AND intent_kind=?4 AND target_turn IS ?5 AND payload_sha256=?6
+               AND created_at=updated_at)",
+            params![
+                session,
+                branch,
+                id,
+                kind,
+                turn,
+                actor_queue::hash_payload(text.as_bytes())
+            ],
+            |row| row.get(0),
+        ))?;
+        if !unchanged {
+            return Err(Error::Conflict(
+                "original staged Input changed or is no longer pending",
+            ));
+        }
+        plan_rev(&tx, &session, &branch)
+    }
+
     /// Read one bounded text chunk, pinned to the caller's observed plan revision.
     /// The original authorization, item and payload digest share one read snapshot.
     #[allow(clippy::too_many_arguments)]

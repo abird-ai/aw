@@ -175,6 +175,47 @@ pub struct AgentInputMutationReceipt {
     pub input_ids: Vec<String>,
 }
 
+impl AgentInputMutationReceipt {
+    /// Read whether the original Runtime applied a single published steer.
+    /// The Send receipt records publication; delivery has its own durable fact.
+    pub fn steer_state(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        session: &str,
+        turn: u64,
+    ) -> Result<crate::AuthoritySteerState> {
+        self.steer_fact(store, actor, session, turn)
+            .map(|fact| fact.state)
+    }
+
+    /// Resolve the exact published payload and its delivery state under current custody.
+    pub fn steer_fact(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        session: &str,
+        turn: u64,
+    ) -> Result<crate::AuthoritySteerFact> {
+        let [id] = self.input_ids.as_slice() else {
+            return Err(Error::Conflict("expected a single staged steer"));
+        };
+        if self.operation != AgentInputMutationOperation::Send
+            || self.state != AgentInputMutationState::Applied
+        {
+            return Err(Error::Conflict("staged Send has not been published"));
+        }
+        let request = runtime_request_id(&self.request_id, &self.agent_ref, id, "steer");
+        let fact = store.authority_steer_fact(actor, session, &request)?;
+        if fact.request.turn_id != turn
+            || fact.request.canonical_target != format!("{}/t:{turn}", self.agent_ref)
+        {
+            return Err(Error::Conflict("steer belongs to a different Turn"));
+        }
+        Ok(fact)
+    }
+}
+
 #[derive(Clone)]
 struct MutationReceipt {
     actor_user: String,
@@ -471,7 +512,7 @@ pub(crate) fn host_mutation_receipt_in(
     fingerprint: &str,
     session: &str,
     branch: &str,
-) -> Result<AgentInputMutationReceipt> {
+) -> Result<(AgentInputMutationReceipt, serde_json::Value)> {
     let receipt = receipt_in(connection, actor_user, request_id)?.ok_or(Error::Storage(
         "host Input locator lost its original mutation receipt",
     ))?;
@@ -529,14 +570,17 @@ pub(crate) fn host_mutation_receipt_in(
     if input_ids.iter().collect::<BTreeSet<_>>().len() != input_ids.len() {
         return Err(Error::Storage("duplicate original Input mutation ID"));
     }
-    Ok(AgentInputMutationReceipt {
-        agent_ref: canonical_ref.to_owned(),
-        request_id: receipt.request_id,
-        operation,
-        state: receipt.state,
-        resulting_revision: receipt.resulting_inputs_rev,
-        input_ids,
-    })
+    Ok((
+        AgentInputMutationReceipt {
+            agent_ref: canonical_ref.to_owned(),
+            request_id: receipt.request_id,
+            operation,
+            state: receipt.state,
+            resulting_revision: receipt.resulting_inputs_rev,
+            input_ids,
+        },
+        result,
+    ))
 }
 
 fn validate_replay(
@@ -861,7 +905,12 @@ fn selected_items(items: &[StoredItem], ids: Option<&[String]>) -> Result<Vec<St
     Ok(selected)
 }
 
-fn runtime_request_id(request_id: &str, canonical_ref: &str, input_id: &str, kind: &str) -> String {
+pub(crate) fn runtime_request_id(
+    request_id: &str,
+    canonical_ref: &str,
+    input_id: &str,
+    kind: &str,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-agent-input-runtime-v1\0");
     for part in [
@@ -876,7 +925,7 @@ fn runtime_request_id(request_id: &str, canonical_ref: &str, input_id: &str, kin
     format!("hi_{:x}", hash.finalize())
 }
 
-fn sender_token(actor_user: &str) -> String {
+pub(crate) fn sender_token(actor_user: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-agent-input-host-sender-v1\0");
     hash.update(actor_user.as_bytes());
@@ -1618,7 +1667,7 @@ impl SessionStore {
             db(tx.execute(
                 "UPDATE agent_input_plan_items
                  SET intent_kind=?1,target_turn=?2,order_key=?3,last_editor_handle=?4,
-                     payload_ref=?5,payload_sha256=?6,updated_at=?7
+                     payload_ref=?5,payload_sha256=?6,updated_at=MAX(?7,updated_at+1)
                  WHERE session_id=?8 AND branch_id=?9 AND input_id=?10",
                 params![
                     kind,
@@ -2884,6 +2933,22 @@ mod tests {
                 .unwrap(),
             removed
         );
+        for (id, text) in [
+            (&added.input_ids[0], "shared first edited"),
+            (&added.input_ids[1], "shared second"),
+        ] {
+            assert!(matches!(
+                store.host_inputs_pristine_revision(
+                    &actor,
+                    &target,
+                    &target,
+                    id,
+                    &additions[0].intent,
+                    text
+                ),
+                Err(Error::Conflict(_))
+            ));
+        }
         // Old add facts survive edits/deletes and their removed encrypted payloads.
         assert_eq!(
             store
@@ -2992,10 +3057,57 @@ mod tests {
             after: None,
         };
         let staged = store
-            .host_inputs_add(&actor, &target, &target, "control-add", &[control_item], 5)
+            .host_inputs_add(
+                &actor,
+                &target,
+                &target,
+                "control-add",
+                std::slice::from_ref(&control_item),
+                5,
+            )
             .unwrap();
+        // Between Add and Send, a separate operation stages an independent Input.
+        let independent = store
+            .host_inputs_add(
+                &actor,
+                &target,
+                &target,
+                "unrelated-add",
+                &additions[..1],
+                6,
+            )
+            .unwrap();
+        let original = &staged.input_ids[0];
+        let revision = store
+            .host_inputs_pristine_revision(
+                &actor,
+                &target,
+                &target,
+                original,
+                &control_item.intent,
+                &control_item.text,
+            )
+            .unwrap();
+        assert_eq!(Some(revision), independent.resulting_revision);
+        assert!(store
+            .host_inputs_pristine_revision(
+                &actor,
+                &target,
+                &target,
+                original,
+                &control_item.intent,
+                "changed course"
+            )
+            .is_err());
         let HostAgentInputSendStart::Prepared(control) = store
-            .host_inputs_prepare_send(&actor, &target, &target, "control-send", None, 6)
+            .host_inputs_prepare_send(
+                &actor,
+                &target,
+                &target,
+                "control-send",
+                Some(&staged.input_ids),
+                revision,
+            )
             .unwrap()
         else {
             panic!("expected control preparation")
@@ -3024,7 +3136,14 @@ mod tests {
         assert_eq!(unknown.state, AgentInputMutationState::Unknown);
         assert_eq!(unknown.input_ids, prepared.input_ids);
         assert!(matches!(
-            store.host_inputs_prepare_send(&actor, &target, &target, "control-send", None, 6),
+            store.host_inputs_prepare_send(
+                &actor,
+                &target,
+                &target,
+                "control-send",
+                Some(&staged.input_ids),
+                revision
+            ),
             Err(Error::Conflict(_))
         ));
         journal

@@ -990,9 +990,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.auxiliary_output = None;
                 s.status = "Running BTW · tool-free and out-of-band".into();
             });
-            let prompt = format!(
-                "Answer this side question directly using the current conversation context. This answer is out-of-band and will not be added to Agent history. Do not call tools or claim to change workspace state.\n\n{question}"
-            );
+            let prompt = aw::presentation::side_prompt(&question);
             let answer = host.auxiliary_inference(aw_agent_core::AuxiliaryKind::Side, &prompt)?;
             view.change(|s| {
                 s.auxiliary_output = Some(aw::presentation::safe_text(&answer));

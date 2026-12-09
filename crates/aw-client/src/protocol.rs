@@ -133,6 +133,10 @@ pub enum Command {
     PromptStatus {
         original: PromptInput,
     },
+    /// Read the original scoped receipt and any settled structured result by key.
+    PromptReceipt {
+        request_id: String,
+    },
     Cancel {
         run_id: u64,
     },
@@ -178,17 +182,22 @@ pub struct PromptInput {
     pub retry_operation_id: Option<String>,
 }
 
+/// A client-selected key for prompt submission and receipt recovery.
+pub fn validate_prompt_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err("invalid semantic request ID");
+    }
+    Ok(())
+}
+
 impl PromptInput {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.request_id.is_empty()
-            || self.request_id.len() > 64
-            || !self
-                .request_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        {
-            return Err("invalid semantic request ID");
-        }
+        validate_prompt_id(&self.request_id)?;
         if self.prompt.trim().is_empty() || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("prompt outside byte limit");
         }
@@ -246,6 +255,7 @@ impl Command {
                 }
             }
             Self::ContextCancel { request_id } => label(request_id, 128),
+            Self::PromptReceipt { request_id } => validate_prompt_id(request_id),
             Self::Prompt(p) | Self::PromptStatus { original: p } => p.validate(),
             Self::Inspect { session_id, branch }
             | Self::Open {

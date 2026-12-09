@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod agent_jobs;
+pub mod approval;
 mod binary;
 mod edit;
 pub mod events;
@@ -39,6 +40,7 @@ pub mod browse;
 pub mod media_port;
 pub mod native_filesystem;
 pub mod process;
+pub mod question;
 mod shell;
 
 /// Transport-neutral canonical DL-150 schemas come from aw-tools;
@@ -806,6 +808,8 @@ impl LocalToolConcurrency {
 #[derive(Clone, Debug)]
 pub struct LocalToolOptions {
     pub root: PathBuf,
+    /// Require owner approval before every original native text `write`. Graph writes are unavailable.
+    pub require_write_approval: bool,
     pub mode: ToolMode,
     pub execution_site: String,
     pub bash: Option<PathBuf>,
@@ -857,6 +861,7 @@ impl LocalToolOptions {
     pub fn new(root: impl Into<PathBuf>, mode: ToolMode) -> Self {
         Self {
             root: root.into(),
+            require_write_approval: false,
             mode,
             execution_site: "local".into(),
             bash: None,
@@ -924,7 +929,18 @@ fn routed_tool(
     router: &Arc<operation_router::OperationRouterSlot>,
     catalog: Option<&aw_tools::toolset::Toolset>,
 ) -> Result<Arc<dyn Tool>> {
-    let tool = match catalog {
+    let tool = described_tool(tool, catalog)?;
+    Ok(Arc::new(operation_router::RoutedTool::new(
+        tool,
+        router.clone(),
+    )?))
+}
+
+fn described_tool(
+    tool: Arc<dyn Tool>,
+    catalog: Option<&aw_tools::toolset::Toolset>,
+) -> Result<Arc<dyn Tool>> {
+    Ok(match catalog {
         Some(catalog) => {
             let mut spec = tool.spec();
             let operation = aw_tools::OperationId::from_model_name(&spec.name)
@@ -945,11 +961,7 @@ fn routed_tool(
             }
         }
         None => tool,
-    };
-    Ok(Arc::new(operation_router::RoutedTool::new(
-        tool,
-        router.clone(),
-    )?))
+    })
 }
 
 struct OfferContext<'a, 'b> {
@@ -1173,6 +1185,7 @@ fn configure_fixed_sources(
     if selected.is_empty()
         || selected.len() != options.selected_tools.len()
         || options.process_input
+        || (options.require_write_approval && selected.contains("write"))
         || options.allow_agent_graph
         || options.allow_wake
         || builder.tool_policy_snapshot().has_grants()
@@ -1445,13 +1458,12 @@ fn configure_inner(
     builder = builder.tool_policy_lifecycle(Arc::new(ParallelismCeiling {
         ceiling: effective_concurrency.parallelism,
     }));
-    let root = if options.mode == ToolMode::Off {
-        None
+    let (root, root_path) = if options.mode == ToolMode::Off {
+        (None, PathBuf::new())
     } else {
-        Some(Arc::new(private_artifacts::open_root(
-            &options.root,
-            options.private_state_dir.as_deref(),
-        )?))
+        let (root, path) =
+            private_artifacts::open_root(&options.root, options.private_state_dir.as_deref())?;
+        (Some(Arc::new(root)), path)
     };
     let durable_remove = root
         .as_ref()
@@ -1468,6 +1480,9 @@ fn configure_inner(
         .filter(|tool| catalog.is_none_or(|catalog| catalog.tools().contains(tool)))
         .filter(|tool| options.mode.access().permits(tool.action()))
         .filter(|tool| *tool != aw_tools::filesystem::schema::Tool::Remove || durable_remove)
+        .filter(|tool| {
+            *tool != aw_tools::filesystem::schema::Tool::Write || !options.require_write_approval
+        })
         .filter(|tool| selected.is_empty() || selected.contains(tool.name()))
         .collect::<Vec<_>>();
     let graph_shell_available = shell_enabled;
@@ -1505,6 +1520,9 @@ fn configure_inner(
         router: &options.operation_router,
         catalog,
     };
+    if selected.contains(question::ASK_USER) {
+        builder = offer_unrouted_shared(builder, Arc::new(question::AskUser), &mut offered)?;
+    }
     if options.events.is_installed()? {
         for tool in events::model_tools(options.events.clone()) {
             builder = offer_unrouted_shared(builder, tool, &mut offered)?;
@@ -1563,11 +1581,20 @@ fn configure_inner(
             if core == aw_tools::filesystem::schema::Tool::Remove && !durable_remove {
                 continue;
             }
-            builder = offer_shared(
-                builder,
-                Arc::new(CanonicalFilesystemTool::new(root.clone(), core, limits)),
-                &mut offered,
-            )?;
+            let tool = Arc::new(CanonicalFilesystemTool::new(root.clone(), core, limits));
+            builder = if options.require_write_approval
+                && core == aw_tools::filesystem::schema::Tool::Write
+            {
+                // The approved operation executes only on the original local root.
+                let reviewed = approval::ReviewedWrite {
+                    tool: described_tool(tool, catalog)?,
+                    root: root_path.clone(),
+                    router: options.operation_router.clone(),
+                };
+                offer_unrouted_shared(builder, Arc::new(reviewed), &mut offered)?
+            } else {
+                offer_shared(builder, tool, &mut offered)?
+            };
         }
     }
     if options

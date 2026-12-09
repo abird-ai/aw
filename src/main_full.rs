@@ -425,8 +425,8 @@ pub(crate) struct LocalToolSelection {
 
     #[arg(long = "tools-mode", default_value = "off")]
     tools: aw::ToolMode,
-    /// Exact local tools, including opt-in durable model tools such as harness,
-    /// operations_get, and events_read.
+    /// Exact local tools, including ask_user for inline questions and opt-in
+    /// durable model tools such as harness, operations_get, and events_read.
 
     #[arg(long = "tools-allow", value_delimiter = ',')]
     tool_allow: Vec<String>,
@@ -697,6 +697,9 @@ pub(crate) struct WebCliArgs {
     /// Explicitly allow browser-originated model turns to use current tool grants.
     #[arg(long)]
     allow_web_tools: bool,
+    /// Require browser approval for each native write tool call on this owner.
+    #[arg(long)]
+    web_approve_write: bool,
     /// Grant the browser Files/Git workspace view over the selected local root.
     #[arg(long)]
     web_workspace: bool,
@@ -1392,6 +1395,7 @@ pub(crate) struct RunArgs {
     subagent_route: Option<String>,
     subagent_route_revision: Option<String>,
     allow_web_tools: bool,
+    web_approve_write: bool,
     web_workspace: bool,
     allow_web_terminals: bool,
     web_sites: Vec<String>,
@@ -1597,6 +1601,7 @@ impl RunArgs {
             subagent_route: tools.subagent_route,
             subagent_route_revision: tools.subagent_route_revision,
             allow_web_tools: web_options.allow_web_tools,
+            web_approve_write: web_options.web_approve_write,
             web_workspace: web_options.web_workspace,
             allow_web_terminals: web_options.allow_web_terminals,
             web_sites: web_options.web_sites,
@@ -2332,6 +2337,16 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    if args.web_approve_write
+        && (!cfg!(all(feature = "web", target_os = "linux"))
+            || !wants_web
+            || args.no_state
+            || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite)
+    {
+        return Err(Error::Config(
+            "--web-approve-write requires a private Linux web owner with SQLite state".into(),
+        ));
+    }
     if wants_host && args.subagents {
         return Err(Error::Denied(
             "--subagent-enabled requires the native single-user CLI",
@@ -3026,6 +3041,7 @@ fn run_agent_with_shell_containment(
             .unwrap_or_else(|| ctx.working_directory.clone()),
         mode: args.tools,
         selected_tools: args.tool_allow.clone(),
+        require_write_approval: args.web_approve_write,
         execution_site,
         bash: args
             .bash
@@ -3598,11 +3614,12 @@ fn run_agent_with_shell_containment(
                             let token = stop.clone();
                             tasks.push(tokio::spawn(async move { listener.run(token).await }));
                         }
-                        let result = aw::web::serve_local_owner_with_selection(
+                        let result = aw::web::serve_local_owner_with_actor(
                             agent,
                             host.persistent,
                             owner_options,
                             control_selection,
+                            host.agent_jobs_owner,
                             interrupt(),
                         )
                         .await;
@@ -3629,11 +3646,12 @@ fn run_agent_with_shell_containment(
                     }
                     #[cfg(not(feature = "device"))]
                     {
-                        let result = aw::web::serve_local_owner_with_selection(
+                        let result = aw::web::serve_local_owner_with_actor(
                             agent,
                             host.persistent,
                             owner_options,
                             control_selection,
+                            host.agent_jobs_owner,
                             interrupt(),
                         )
                         .await;
@@ -6474,7 +6492,7 @@ impl Host {
                 let title = self
                     .title
                     .clone()
-                    .unwrap_or_else(|| title.trim().chars().take(100).collect());
+                    .unwrap_or_else(|| sessions::prompt_title(title).to_owned());
                 let title = if title.is_empty() {
                     "New agent"
                 } else {
@@ -7564,9 +7582,7 @@ impl Host {
                     return Err(Error::Config("/btw QUESTION".into()));
                 }
                 eprintln!("BTW · working · tool-free and not added to Agent history");
-                let prompt = format!(
-                    "Answer this side question directly using the current conversation context. This answer is out-of-band and will not be added to Agent history. Do not call tools or claim to change workspace state.\n\n{rest}"
-                );
+                let prompt = aw::presentation::side_prompt(rest);
                 let answer =
                     self.auxiliary_inference(aw_agent_core::AuxiliaryKind::Side, &prompt)?;
                 eprintln!(

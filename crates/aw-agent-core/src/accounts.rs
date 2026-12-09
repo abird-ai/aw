@@ -453,12 +453,21 @@ impl ProviderSelection {
     pub fn identity(&self) -> &InvocationIdentity {
         &self.identity
     }
+    fn shares_registration(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool.state, &other.pool.state)
+            && Arc::ptr_eq(&self.provider, &other.provider)
+    }
+
+    /// Compare the original native registration and full invocation identity, including model.
+    /// This is an identity check; call `revalidate` to check the current grant.
+    pub fn same_selection(&self, other: &Self) -> bool {
+        self.shares_registration(other) && self.identity == other.identity
+    }
+
     /// Compare the exact original account registration, allowing only model to differ.
     /// This is native identity evidence, not a current grant or provider invocation.
     pub fn same_account_registration(&self, other: &Self) -> bool {
-        if !Arc::ptr_eq(&self.pool.state, &other.pool.state)
-            || !Arc::ptr_eq(&self.provider, &other.provider)
-        {
+        if !self.shares_registration(other) {
             return false;
         }
         let mut identity = self.identity.clone();
@@ -671,6 +680,8 @@ mod publication_tests {
         let callbacks = provider.0.load(Ordering::Relaxed);
         let original = pool.select(&actor, "main", "m").unwrap();
         let next = pool.select(&actor, "main", "n").unwrap();
+        assert!(original.same_selection(&pool.select(&actor, "main", "m").unwrap()));
+        assert!(!next.same_selection(&original));
         assert!(next.same_account_registration(&original));
         next.validate_model_change_from(&original).unwrap();
         original.validate_model_change_from(&next).unwrap();
@@ -684,6 +695,7 @@ mod publication_tests {
         let foreign = foreign.select(&actor, "main", "n").unwrap();
         assert_eq!(foreign.identity(), next.identity());
         foreign.revalidate().unwrap();
+        assert!(!foreign.same_selection(&next));
         assert!(!foreign.same_account_registration(&next));
         assert!(foreign.validate_model_change_from(&original).is_err());
 

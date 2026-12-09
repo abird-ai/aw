@@ -217,6 +217,10 @@ impl SurfaceHost {
             terminal_lease_seconds: lease::TTL.as_secs(),
         }
     }
+    /// The launch root backing the local, read-only Files view.
+    pub fn root(&self) -> &std::path::Path {
+        &self.options.root
+    }
     pub fn sites(&self) -> &[Site] {
         &self.options.sites
     }

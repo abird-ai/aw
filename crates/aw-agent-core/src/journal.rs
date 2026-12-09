@@ -844,6 +844,40 @@ pub fn entry_has_authored_tool(entry: &JournalEntry) -> bool {
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
 pub trait TurnJournal: Send + Sync {
+    /// Resolve ordered input from its original durable submission under the
+    /// current provider and Session authority. Ordinary text has no parts.
+    #[cfg(feature = "prompt-image")]
+    fn original_input_parts<'a>(
+        &'a self,
+        _turn_id: u64,
+        _identity: &'a InvocationIdentity,
+        _prompt: &'a str,
+    ) -> Option<JournalFuture<'a, Vec<crate::PromptPart>>> {
+        None
+    }
+
+    /// Load the options pinned to the original Input under current Session authority.
+    /// Defer the authorized read to the returned future. Represent any media as
+    /// ordered parts whose text projects to `prompt`. Text-only journals skip the lookup.
+    #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+    fn original_turn_options<'a>(
+        &'a self,
+        _turn_id: u64,
+        _identity: &'a InvocationIdentity,
+        _prompt: &'a str,
+    ) -> Option<JournalFuture<'a, crate::TurnOptions>> {
+        #[cfg(feature = "prompt-image")]
+        if let Some(parts) = self.original_input_parts(_turn_id, _identity, _prompt) {
+            return Some(Box::pin(async move {
+                Ok(crate::TurnOptions {
+                    parts: parts.await?,
+                    ..Default::default()
+                })
+            }));
+        }
+        None
+    }
+
     /// Recheck exact harness custody before context or Prompt hooks run.
     /// Legacy journals support only an explicitly unbound Agent.
     fn validate_harness<'a>(

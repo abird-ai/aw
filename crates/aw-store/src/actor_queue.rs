@@ -324,6 +324,8 @@ pub enum QueueDriverInput<'a> {
     Direct(&'a crate::PreparedAgentSend),
     /// Explicit drive of a parent-bound send on an existing private child.
     ChildSend(&'a crate::PendingChildSend),
+    /// A single Followup from its original staged Send publication.
+    Followup(&'a crate::PublishedFollowup),
 }
 
 /// Native queue admission. Root and Store contention retain an unclaimed Input.
@@ -2069,6 +2071,9 @@ impl SessionStore {
             QueueDriverInput::ChildSend(send) => {
                 send.require_receiver(self, &tx, owner, session, branch, process.store_generation)?;
             }
+            QueueDriverInput::Followup(send) => {
+                send.require_receiver(self, &tx, owner, session, branch, process.store_generation)?;
+            }
             _ => {}
         }
         // Model-origin future Agent pause is checked inside the ORIGINAL
@@ -2096,6 +2101,13 @@ impl SessionStore {
             QueueDriverInput::Next => None,
             QueueDriverInput::Created(id) => Some((id, "host:create")),
             QueueDriverInput::Direct(send) => Some((send.request_id(), recipient_actor)),
+            QueueDriverInput::Followup(send) => {
+                if selected.request.request_id != send.queue().request_id {
+                    return Ok(QueueAdmission::Idle);
+                }
+                send.require_original(selected)?;
+                None
+            }
             QueueDriverInput::ChildSend(send) => {
                 if selected.request.request_id != send.request_id() {
                     return Ok(QueueAdmission::Idle);
