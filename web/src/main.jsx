@@ -31,7 +31,12 @@ function CodeDiff(props) {
   const Component = codeSurfaceModule?.CodeDiff;
   return Component ? <Component {...props} /> : null;
 }
-import { acceptDelta, acceptSnapshot, accountChoices, canSend, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel } from "../model.js";
+import { createTurnInput } from "./steering.js";
+import { TurnQuestions } from "./questions.jsx";
+import { createSideQuestion, sideCommand, SideQuestion } from "./side-question.jsx";
+import { createWriteApproval, WriteApproval } from "./write-approval.jsx";
+import { downloadAttachment, encodeAttachment, PromptAttachments, preservePromptNumbers, readAnswerSchema, StructuredAnswerReceipt } from "./prompt-attachments.jsx";
+import { acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
 import "./styles.css";
 
 const MARK = "/abird-round-trip-mark.svg";
@@ -1044,6 +1049,47 @@ function GitNavigator(props) {
   );
 }
 
+function PromptAction(props) {
+  return <Show keyed when={props.target} fallback={<button class="send" type="submit" disabled={props.disabled}>Send ↑</button>}>
+    {target => <>
+      <Show when={props.side.target()}><button class="quiet side-toggle" type="button" aria-expanded={props.side.expanded()}
+        title="Ask separately during this Turn (/btw)" onClick={props.side.toggle}>Side question</button></Show>
+      <Show keyed when={props.steerTarget}>{turn => <>
+        <button class="quiet" type="button" aria-label={`Queue follow-up after turn ${turn.turn_id}`}
+          disabled={props.followupDisabled} onClick={() => props.followup(turn)}>Queue follow-up</button>
+        <button class="send" type="button" aria-label={`Steer turn ${turn.turn_id}`} disabled={props.steerDisabled}
+          onClick={() => props.steer(turn)}>Steer</button>
+      </>}</Show>
+      <button class="quiet stop" type="button" aria-label={`Stop run ${target.run_id}`}
+        onClick={() => void props.cancel(target)}>Stop</button>
+    </>}
+  </Show>;
+}
+
+function InputReceiptNotice({ action, label, inspection, acknowledge }) {
+  return <Show when={action.saved() || action.message()}>
+    <div class="notice" role="status" aria-label={label}>
+      <span>{action.message() || `Checking the original ${action.name}…`}</span>
+      <Show when={action.saved()}>
+        <button class="quiet" type="button" disabled={action.busy()} onClick={() => action.inspect(true)}>Check status</button>
+        <Show when={action.canRetry()}>
+          <button class="quiet" type="button" disabled={action.busy()} onClick={action.retry}>Retry original {action.name}</button>
+        </Show>
+        <Show when={inspection?.()}>
+          <span>Review the Session’s interrupted effects and any imported history.</span>
+          <button class="quiet" type="button" onClick={acknowledge}>Acknowledge inspected effects</button>
+        </Show>
+        <Show when={action.resumable()}>
+          <button class="quiet" type="button" onClick={action.resume}>Resume follow-up</button>
+        </Show>
+      </Show>
+      <button class="quiet" type="button" disabled={action.busy()} onClick={action.dismiss}>
+        {action.name === "follow-up" && action.saved() && !action.canStart() ? "Forget follow-up receipt" : "Dismiss"}
+      </button>
+    </div>
+  </Show>;
+}
+
 function ReviewLayout(props) {
   const maximized = () => props.maximized?.() || null;
   const review = () => props.review?.() || null;
@@ -1067,18 +1113,31 @@ function ReviewLayout(props) {
               <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records}
                 showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
             </>}</For>
-            <Show when={!props.snapshot?.()?.turns?.length}>
+            <Show when={props.snapshot?.()?.pending}>{pending => <>
+              <Message role="user" text={pending().prompt} />
+              <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records}
+                showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
+            </>}</Show>
+            <Show when={!props.snapshot?.()?.turns?.length && !props.snapshot?.()?.pending}>
               <div class="review-pane-empty">Current Agent · same Session and draft. No duplicate runtime.</div>
             </Show>
           </div>
+          <TurnQuestions target={active() && props.questionTarget()} sequence={props.snapshot()?.sequence}
+            calls={props.questionCalls()} waiting={props.waitingQuestion()}
+            online={props.online()} expire={props.expire} />
+          <WriteApproval active={active()} approval={props.approval} />
+          <SideQuestion active={active()} side={props.side} />
+          {props.promptFileControls()}
           <form class="review-composer" onSubmit={event => { event.preventDefault(); void props.send(); }}>
-            <textarea value={props.prompt?.() || ""} placeholder="Message Agent…"
+            <textarea value={props.prompt?.() || ""} placeholder="Message Agent…" onPaste={props.pasteFiles}
               disabled={props.posting?.()}
               onInput={event => props.setPrompt(event.currentTarget.value)}
               onKeyDown={event => {
                 if (isSubmitKey(event)) { event.preventDefault(); void props.send(); }
               }} />
-            <button class="send" type="submit" disabled={props.posting?.() || !String(props.prompt?.() || "").trim()}>Send ↑</button>
+            <PromptAction side={props.side} target={props.cancelTarget()} cancel={props.cancel} disabled={props.sendDisabled()}
+              steerTarget={props.steerTarget()} steer={props.steer} steerDisabled={props.steerDisabled()}
+              followup={props.followup} followupDisabled={props.followupDisabled()} />
           </form>
         </section>
 
@@ -1959,14 +2018,34 @@ function CollaborationPanel(props) {
 
 function App() {
   const [snapshot, setSnapshot] = createSignal(null);
+  const cancelTarget = createMemo(() => pendingCancelTarget(snapshot()), null, {
+    equals: (a, b) => a?.run_id === b?.run_id && a?.expected_instance === b?.expected_instance,
+  });
+  const actorTarget = createMemo(() => pendingSteerTarget(snapshot()), null, {
+    equals: (a, b) => a?.run_id === b?.run_id && a?.expected_instance === b?.expected_instance
+      && a?.turn_id === b?.turn_id && a?.request_id === b?.request_id,
+  });
+  const questionCalls = createMemo(() => turnQuestionCalls(snapshot()?.pending?.tool_records));
+  const waitingQuestion = createMemo(() => questionCalls().find(record => record.status === "running")?.call.id);
   const [paired, setPaired] = createSignal(false);
   const [pairCode, setPairCode] = createSignal("");
   const [connection, setConnection] = createSignal("Connecting…");
   const [online, setOnline] = createSignal(false);
   const [error, setError] = createSignal("");
   const [prompt, setPromptValue] = createSignal("");
+  const [draftFiles, setDraftFiles] = createSignal({ media: [], schema: null });
+  const hasDraftFiles = () => draftFiles().media.length > 0 || Boolean(draftFiles().schema);
   const [draftOrigin, setDraftOrigin] = createSignal(null);
   const [posting, setPosting] = createSignal(false);
+  const [promptId, setPromptId] = createSignal((() => {
+    try { return restorePromptId(sessionStorage); } catch { return null; }
+  })());
+  const [promptReceipt, setPromptReceipt] = createSignal(null);
+  const [downloading, setDownloading] = createSignal(false);
+  const [volatilePromptId, setVolatilePromptId] = createSignal(false);
+  const awaitingPromptReceipt = () => Boolean(promptId() && !promptReceipt()?.receipt);
+  let originalPrompt = null;
+  let promptLookup = null;
   const [account, setAccount] = createSignal(null);
   const [sessions, setSessions] = createSignal([]);
   const [teamInfo, setTeamInfo] = createSignal(null);
@@ -1996,9 +2075,10 @@ function App() {
     catch { return "workspace"; }
   })();
   const [appMode, setAppMode] = createSignal(initialMode);
-  const [sidebarWidth, setSidebarWidth] = createSignal(
-    Math.min(440, Math.max(240, Number(localStorage.getItem("aw.sidebar.width")) || 292)),
-  );
+  const [sidebarWidth, setSidebarWidth] = createSignal((() => {
+    try { return Math.min(440, Math.max(240, Number(localStorage.getItem("aw.sidebar.width")) || 292)); }
+    catch { return 292; }
+  })());
   let workspaceReturnTab = "chat";
   let resizingSidebar = false;
   let browserInviteExpiry;
@@ -2454,7 +2534,17 @@ function App() {
     setSessions([]);
   }
   function expireBrowserAccess() {
+    steering.reset();
+    followup.reset();
+    sideQuestion.clear();
+    writeApproval.clear();
+    setDraftFiles({ media: [], schema: null });
+    setAcknowledging(false);
     observationLifetime = {};
+    originalPrompt = null;
+    promptLookup = null;
+    setPromptReceipt(null);
+    setPosting(false);
     const expiredSource = source;
     source = null;
     expiredSource?.close();
@@ -2500,6 +2590,9 @@ function App() {
   }
   createEffect(on(() => snapshot()?.instance, (instance, previous) => {
     if (previous && instance !== previous) {
+      promptLookup = null;
+      setPromptReceipt(null);
+      originalPrompt = null;
       clearAgentViews("Owner changed; reopen the read-only view.");
       clearWorkspaceSource();
     }
@@ -2543,7 +2636,7 @@ function App() {
   const teamSharing = createMemo(() => Boolean(teamInfo()?.peer_sharing && snapshot()?.saved));
   const sharedActive = createMemo(() => Boolean(sharedDraft() && sharedClient?.active?.()));
   const draftRetargetRequired = createMemo(() => Boolean(snapshot()) && !sharedActive()
-    && draftTargetChanged(draftOrigin(), snapshot(), prompt()));
+    && draftTargetChanged(draftOrigin(), snapshot(), prompt(), hasDraftFiles()));
 
   // Keep only a target key: an unsent draft must never retain old history.
   function draftTarget(value = snapshot()) {
@@ -2561,15 +2654,15 @@ function App() {
   }
 
   function setPrompt(value, origin = undefined) {
-    if (!value.trim()) setDraftOrigin(null);
+    if (!value.trim() && !hasDraftFiles()) setDraftOrigin(null);
     else if (origin) setDraftOrigin(origin);
-    else if (!prompt().trim() || !draftOrigin()) setDraftOrigin(draftTarget());
+    else if (!draftOrigin()) setDraftOrigin(draftTarget());
     return setPromptValue(value);
   }
 
   function useDraftHere() {
     const current = snapshot();
-    if (!current || sharedActive() || !prompt().trim()) return;
+    if (!current || sharedActive() || (!prompt().trim() && !hasDraftFiles())) return;
     setDraftOrigin(draftTarget(current));
     setError("");
     composerTextarea?.focus();
@@ -2869,6 +2962,10 @@ function App() {
 
   async function beginCollaboration({ publishPrivate = false } = {}) {
     if (!teamSharing() || sharedActive() || draftRetargetRequired()) return;
+    if (hasDraftFiles()) {
+      setError("Remove the private media and answer schema before joining a shared draft.");
+      return;
+    }
     const privateText = prompt();
     const origin = draftOrigin();
     const target = draftTarget();
@@ -2883,7 +2980,7 @@ function App() {
       const opened = await api("/api/team/draft/open", { activate_auto: true });
       const client = await ensureSharedClient();
       const openedTarget = draftTarget({ instance: target.instance, saved: opened.target });
-      if (lifetime !== observationLifetime || prompt() !== privateText
+      if (lifetime !== observationLifetime || prompt() !== privateText || hasDraftFiles()
         || !sameDraftTarget(origin, draftOrigin()) || !sameDraftTarget(target, draftTarget())
         || !sameDraftTarget(target, openedTarget)) {
         throw new Error("The active Agent or draft changed. Review the draft before sharing it here.");
@@ -2940,12 +3037,13 @@ function App() {
     source = connection;
     const current = () => lifetime === observationLifetime && source === connection;
     const listen = (name, callback) => connection.addEventListener(name, event => { if (current()) callback(event); });
-    connection.onopen = () => { if (current()) { setOnline(true); setConnection("Connected"); } };
+    connection.onopen = () => { if (current()) { setOnline(true); setConnection("Connected"); void inspectPromptReceipt(); void steering.inspect(); void followup.inspect(); } };
     connection.onerror = () => { if (current()) { setOnline(false); setConnection("Reconnecting…"); } };
     listen("snapshot", event => {
       try {
         setSnapshot(current => acceptSnapshot(current, JSON.parse(event.data)));
         setPaired(true);
+        void sideQuestion.inspect();
         void detectTeam(lifetime).then(() => {
           if (current()) return Promise.allSettled([loadSessions(lifetime), loadCollaboration(lifetime)]);
         });
@@ -2953,8 +3051,16 @@ function App() {
         void refresh();
       }
     });
-    listen("changed", () => void refresh(false));
+    listen("changed", event => {
+      try { if (JSON.parse(event.data).side_changed) void sideQuestion.inspect(); } catch {}
+      void refresh(false);
+    });
     listen("context_revoked", () => {
+      sideQuestion.clear();
+      writeApproval.clear();
+      promptLookup = null;
+      setPromptReceipt(null);
+      void inspectPromptReceipt();
       clearAgentViews("Read access changed; reopen permitted views.");
       clearWorkspaceSource();
       void refresh(false);
@@ -3056,6 +3162,7 @@ function App() {
       setError("");
       setConnection("Connected");
       setOnline(true);
+      if (reconnect || awaitingPromptReceipt() || promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
       await detectTeam(lifetime);
       if (lifetime !== observationLifetime) return;
       await Promise.allSettled([loadSessions(lifetime), connectWorkspace(lifetime), loadCollaboration(lifetime)]);
@@ -3370,7 +3477,7 @@ function App() {
     resizingSidebar = false;
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     document.body.classList.remove("resizing-sidebar");
-    localStorage.setItem("aw.sidebar.width", String(sidebarWidth()));
+    try { localStorage.setItem("aw.sidebar.width", String(sidebarWidth())); } catch {}
   }
 
   async function openSession(sessionId, branch, shared = false, options = {}) {
@@ -3385,8 +3492,9 @@ function App() {
     const origin = draftOrigin();
     const target = draftTarget(current);
     const lifetime = observationLifetime;
-    const consent = !options.quiet && Boolean(original.trim());
-    if (consent && !confirm("Open another branch and keep this unsent draft text?")) return false;
+    const files = draftFiles();
+    const consent = !options.quiet && Boolean(original.trim() || hasDraftFiles());
+    if (consent && !confirm("Open another branch and keep this unsent draft?")) return false;
     try {
       if (sharedActive()) await leaveSharedDraft(preserveDraft);
       const path = shared ? "/api/team/session/open-shared" : "/api/session/open";
@@ -3396,7 +3504,7 @@ function App() {
         branch,
       });
       if (lifetime !== observationLifetime) return false;
-      const keepConsent = consent && prompt() === original
+      const keepConsent = consent && prompt() === original && draftFiles() === files
         && sameDraftTarget(origin, draftOrigin())
         && (sameDraftTarget(target, draftTarget()) || sameDraftTarget(draftTarget(next), draftTarget()));
       const installed = setSnapshot(value => acceptSnapshot(value, next));
@@ -3419,11 +3527,15 @@ function App() {
     const original = prompt();
     const origin = draftOrigin();
     const lifetime = observationLifetime;
-    if (original.trim() && !confirm("Start a new chat? Your unsent draft will be cleared.")) return false;
+    const files = draftFiles();
+    if ((original.trim() || hasDraftFiles()) && !confirm("Start a new chat? Your unsent draft will be cleared.")) return false;
     try {
       const next = await api("/api/reset", { expected_revision: current.revision });
       if (lifetime !== observationLifetime) return false;
-      if (prompt() === original && draftOrigin() === origin) setPrompt("");
+      if (prompt() === original && draftOrigin() === origin && draftFiles() === files) {
+        setDraftFiles({ media: [], schema: null });
+        setPrompt("");
+      }
       setSnapshot(next);
       showChat();
       await loadSessions();
@@ -3434,61 +3546,332 @@ function App() {
     }
   }
 
+  function forgetPromptReceipt() {
+    promptLookup = null;
+    originalPrompt = null;
+    setPromptReceipt(null);
+    setPromptId(null);
+    setVolatilePromptId(false);
+    try { sessionStorage.removeItem(promptReceiptStorageKey); } catch {}
+  }
+
+  function clearSentDraft() {
+    if (originalPrompt && !sharedActive() && prompt() === originalPrompt.body.prompt
+        && draftOrigin() === originalPrompt.origin && draftFiles() === originalPrompt.files) {
+      setDraftFiles({ media: [], schema: null });
+      setPrompt("");
+    }
+    originalPrompt = null;
+  }
+
+  async function inspectPromptReceipt() {
+    const id = promptId(), lifetime = observationLifetime;
+    if (!id || posting() || !paired()) return;
+    if (promptLookup) {
+      promptLookup.refresh = true;
+      return;
+    }
+    const ticket = promptLookup = { refresh: false };
+    try {
+      const data = await api("/api/prompts/receipt", { request_id: id }, 15000, { reviver: preservePromptNumbers });
+      if (ticket !== promptLookup || lifetime !== observationLifetime || id !== promptId()) return;
+      if (data.receipt === null) setPromptReceipt({ missing: true, message: "No receipt is visible for the original request on this owner." });
+      else {
+        if (!confirmedPromptReceipt(data.receipt)) throw new Error("Invalid prompt receipt.");
+        clearSentDraft();
+        setPromptReceipt({ receipt: data.receipt, message: `Recovered prompt · run ${data.receipt.run_id} · ${data.receipt.state}` });
+      }
+    } catch (error) {
+      if (ticket !== promptLookup || lifetime !== observationLifetime || id !== promptId()) return;
+      if (error.status === 401) { expireBrowserAccess(); return; }
+      setPromptReceipt({ message: "Could not verify the original submission. " + error.message });
+    } finally {
+      if (ticket === promptLookup) {
+        promptLookup = null;
+        if (ticket.refresh && promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
+      }
+    }
+  }
+
+  async function submitPrivatePrompt(original, retry = false) {
+    const lifetime = observationLifetime;
+    setPosting(true);
+    setError("");
+    promptLookup = null;
+    setPromptReceipt(null);
+    try {
+      const receipt = await api("/api/prompts", original.body, 120000, { reviver: preservePromptNumbers });
+      if (lifetime !== observationLifetime || original !== originalPrompt) return;
+      if (!confirmedPromptReceipt(receipt)) throw new Error("Unrecognized submission response.");
+      clearSentDraft();
+      if (original.body.output_schema || receipt.parts?.some(part => part.type === "media")) {
+        setPromptReceipt({ receipt, message: `Prompt · run ${receipt.run_id} · ${receipt.state}` });
+      } else {
+        forgetPromptReceipt();
+      }
+      await refresh(false);
+    } catch (error) {
+      if (lifetime !== observationLifetime || original !== originalPrompt) return;
+      // Authorization may expire after durable admission.
+      if (error.status === 401) { expireBrowserAccess(); return; }
+      if (!retry && [400, 403, 409, 413, 422, 429].includes(error.status)) {
+        forgetPromptReceipt();
+        setError(error.message);
+      } else {
+        setPromptReceipt({ message: "Checking whether the owner accepted the prompt…" });
+      }
+    } finally {
+      if (lifetime === observationLifetime) {
+        setPosting(false);
+        if (awaitingPromptReceipt() || (promptReceipt()?.receipt && original.body.output_schema)) void inspectPromptReceipt();
+      }
+    }
+  }
+
+  const receiptParts = () => promptReceipt()?.receipt?.parts || [];
+  async function downloadOriginalPart(index, part) {
+    const id = promptId(), lifetime = observationLifetime;
+    if (downloading() || !id || receiptParts()[index] !== part) return;
+    setDownloading(true);
+    setError("");
+    try {
+      const blob = await api("/api/prompts/attachment", { request_id: id, part_index: index }, 120000, { asBlob: true });
+      if (lifetime !== observationLifetime || id !== promptId() || receiptParts()[index]?.sha256 !== part.sha256) return;
+      if (blob.size !== part.bytes) throw new Error("The downloaded attachment was incomplete. Try again.");
+      downloadAttachment(blob, part, index);
+    } catch (error) {
+      if (lifetime === observationLifetime && id === promptId()) {
+        if (error.status === 401) expireBrowserAccess();
+        else setError(error.message);
+      }
+    } finally {
+      setDownloading(false);
+    }
+  }
+  const retryAvailable = () => promptReceipt()?.missing && !posting() && !sharedActive()
+    && originalPrompt && canUseFiles(originalPrompt.files) && canRetryPrompt(snapshot(), originalPrompt);
+
   async function send(event) {
     event?.preventDefault();
     const current = snapshot();
     if (!current || draftRetargetRequired()) return;
+    const original = prompt();
+    const question = sideCommand(original);
+    if (question !== null) {
+      const target = sideQuestion.source();
+      if (!target || hasDraftFiles()) {
+        setError("Use /btw with text on a connected, active private Turn.");
+        return;
+      }
+      setError("");
+      const originalReceipt = sideQuestion.open(!question);
+      if (!question) { setPrompt(""); return; }
+      if (!canAnswerQuestion(question)) { setError("Use up to 4096 UTF-8 bytes for a side question."); return; }
+      const tab = activeTab(), origin = draftOrigin();
+      const plan = await originalReceipt;
+      if (!plan || activeTab() !== tab || target !== sideQuestion.source() || prompt() !== original || draftOrigin() !== origin) return;
+      if (plan.status === "running") { setError("A side question is already running."); return; }
+      if (await sideQuestion.ask(question) && target === sideQuestion.source() && prompt() === original && origin === draftOrigin()) setPrompt("");
+      return;
+    }
+    if (awaitingPromptReceipt()) return;
     if (currentSession()?.shared && !sharedActive()) {
       await beginCollaboration();
       return;
     }
-    if (!canSend(current, posting(), prompt())) return;
+    const files = draftFiles();
+    if (!canSend(current, posting(), prompt(), files.media.length) || !canUseFiles(files)) return;
+    if (!sharedActive()) {
+      const lifetime = observationLifetime;
+      const origin = draftOrigin();
+      try {
+        const body = submission(current, prompt(), crypto.randomUUID(), account(), files.media.length);
+        if (hasDraftFiles()) {
+          setPosting(true);
+          if (files.schema) body.output_schema = await readAnswerSchema(files.schema);
+          if (files.media.length) body.attachments = await Promise.all(files.media.map(encodeAttachment));
+          if (lifetime !== observationLifetime) return;
+          if (files !== draftFiles() || body.prompt !== prompt() || origin !== draftOrigin()
+              || !sameDraftTarget(draftTarget(current), draftTarget()) || !canUseFiles(files)) {
+            throw new Error("The draft or Session changed while reading the files. Review it before sending.");
+          }
+        }
+        setPromptId(body.request_id);
+        try {
+          sessionStorage.setItem(promptReceiptStorageKey, body.request_id);
+          setVolatilePromptId(false);
+        } catch { setVolatilePromptId(true); }
+        originalPrompt = { body, instance: current.instance, identity: current.identity, origin, files };
+        await submitPrivatePrompt(originalPrompt);
+      } catch (error) {
+        if (lifetime === observationLifetime) setError(error.message);
+      } finally {
+        if (lifetime === observationLifetime) setPosting(false);
+      }
+      return;
+    }
     setPosting(true);
     setError("");
+    const lifetime = observationLifetime;
     try {
-      if (sharedActive()) {
-        const confirmed = await sharedClient.flush();
-        if (confirmed.text !== prompt()) {
-          throw new Error("Shared draft changed while sending; review the merged text and send again.");
-        }
-        const selected = account();
-        const body = {
-          expected_revision: current.revision,
-          draft_id: confirmed.draft_id,
-          generation: confirmed.generation,
-          document_epoch: confirmed.document_epoch,
-          accepted_revision: confirmed.accepted_revision,
-          metadata_revision: confirmed.metadata_revision,
-          digest_sha256: confirmed.candidate_sha256,
-        };
-        if (selected) {
-          body.account_id = selected.account_id;
-          body.model = selected.model;
-        }
-        await api("/api/team/draft/submit", body, 120000);
-        await leaveSharedDraft(false);
-        setPrompt("");
-      } else {
-        const body = submission(current, prompt(), crypto.randomUUID(), account());
-        const original = prompt();
-        const origin = draftOrigin();
-        await api("/api/prompts", body, 120000);
-        if (prompt() === original && draftOrigin() === origin) setPrompt("");
+      const confirmed = await sharedClient.flush();
+      if (confirmed.text !== prompt()) {
+        throw new Error("Shared draft changed while sending; review the merged text and send again.");
       }
+      const selected = account();
+      const body = {
+        expected_revision: current.revision,
+        draft_id: confirmed.draft_id,
+        generation: confirmed.generation,
+        document_epoch: confirmed.document_epoch,
+        accepted_revision: confirmed.accepted_revision,
+        metadata_revision: confirmed.metadata_revision,
+        digest_sha256: confirmed.candidate_sha256,
+      };
+      if (selected) {
+        body.account_id = selected.account_id;
+        body.model = selected.model;
+      }
+      await api("/api/team/draft/submit", body, 120000);
+      if (lifetime !== observationLifetime) return;
+      await leaveSharedDraft(false);
+      setPrompt("");
       await refresh(false);
-    } catch (e) {
-      setError(e.message);
+    } catch (error) {
+      if (lifetime === observationLifetime) setError(error.message);
     } finally {
-      setPosting(false);
+      if (lifetime === observationLifetime) setPosting(false);
     }
   }
 
-  async function cancel() {
-    if (!snapshot()?.pending) return;
+  const sendDisabled = () => awaitingPromptReceipt() || draftRetargetRequired()
+    || !canUseFiles(draftFiles()) || !canSend(snapshot(), posting(), prompt(), draftFiles().media.length);
+
+  const privateComposer = () => {
+    const tab = activeTab();
+    const reviewComposer = tab === "review-layout" && (!reviewMaximizedPane() || reviewMaximizedPane() === "agent");
+    return (tab === "chat" || reviewComposer) && !sharedActive() && !currentSession()?.shared;
+  };
+  const attachmentsEnabled = () => Boolean(snapshot()?.prompt_attachments) && privateComposer() && !sessionBusy(snapshot());
+  const schemaEnabled = () => Boolean(snapshot()?.structured_answers) && privateComposer() && !sessionBusy(snapshot());
+  const canUseFiles = files => (!files.media.length || attachmentsEnabled()) && (!files.schema || schemaEnabled());
+  const filesLocked = () => posting() || awaitingPromptReceipt();
+  function selectSchema(file) {
+    if (filesLocked() || (file && !schemaEnabled())) return;
+    if (file && (!file.size || file.size > 64 * 1024)) {
+      setError("Choose a nonempty JSON Schema file of at most 64 KiB.");
+      return;
+    }
+    if (file && !draftOrigin()) setDraftOrigin(draftTarget());
+    setDraftFiles(current => ({ ...current, schema: file }));
+    if (!hasDraftFiles() && !prompt().trim()) setDraftOrigin(null);
+    setError("");
+  }
+  function addFiles(selection) {
+    if (!selection?.length || !attachmentsEnabled() || filesLocked()) return;
+    const files = [...draftFiles().media, ...selection];
+    if (files.length + Number(Boolean(prompt())) > MAX_INPUT_PARTS) {
+      setError("A prompt can contain up to 32 parts, including its text.");
+    } else if (files.some(file => file.size === 0) || files.reduce((total, file) => total + file.size, 0) > MAX_MEDIA_BYTES) {
+      setError("Choose nonempty media files totaling at most 32 MiB.");
+    } else {
+      if (!draftOrigin()) setDraftOrigin(draftTarget());
+      setDraftFiles(current => ({ ...current, media: files }));
+      setError("");
+    }
+  }
+  function removeFile(index) {
+    if (filesLocked()) return;
+    setDraftFiles(current => ({ ...current, media: current.media.filter((_, position) => position !== index) }));
+    if (!hasDraftFiles() && !prompt().trim()) setDraftOrigin(null);
+  }
+  function pasteFiles(event) {
+    const clipboard = event.clipboardData;
+    if (!clipboard?.files.length || !attachmentsEnabled() || filesLocked()) return;
+    if (!clipboard.types.includes("text/plain")) event.preventDefault();
+    addFiles(clipboard.files);
+  }
+  const promptFileControls = () => <PromptAttachments enabled={attachmentsEnabled()} files={draftFiles().media}
+    locked={filesLocked()} add={addFiles} remove={removeFile}
+    schemaEnabled={schemaEnabled()} schema={draftFiles().schema} selectSchema={selectSchema} />;
+  const steerTarget = () => privateComposer() ? actorTarget() : null;
+  const writeApproval = createWriteApproval({
+    snapshot, target: actorTarget, visible: () => paired() && privateComposer(), online, expire: expireBrowserAccess,
+  });
+  const sideGeneration = createMemo(() => snapshot()?.pending?.side_generation);
+  const sideQuestion = createSideQuestion({
+    target: createMemo(() => paired() && Number.isSafeInteger(sideGeneration()) && !sharedActive() && !currentSession()?.shared ? actorTarget() : null),
+    generation: sideGeneration, visible: createMemo(privateComposer), online, expire: expireBrowserAccess,
+  });
+  const [acknowledging, setAcknowledging] = createSignal(false);
+  const idleComposer = () => paired() && privateComposer() && !posting() && !awaitingPromptReceipt();
+  const composerInput = {
+    current: target => paired() && target === steerTarget(),
+    expire: expireBrowserAccess,
+    clearDraft: draft => {
+      if (!sharedActive() && prompt() === draft.text && draftOrigin() === draft.origin) setPrompt("");
+    },
+    resumeTarget: receipt => idleComposer() && !acknowledging()
+      ? followupResumeTarget(snapshot(), receipt) : null,
+  };
+  const steering = createTurnInput("steer", {
+    ...composerInput, current: target => !waitingQuestion() && composerInput.current(target),
+  });
+  const followup = createTurnInput("followup", composerInput);
+  const inspection = () => idleComposer() && !acknowledging() && !followup.busy()
+    ? followupInspectionTarget(snapshot(), followup.receipt()) : null;
+
+  async function acknowledgeFollowupEffects() {
+    const target = inspection();
+    if (!target) return;
+    const lifetime = observationLifetime;
+    const receipt = followup.receipt();
+    const sameView = value => value?.expected_instance === target.expected_instance
+      && value.expected_revision === target.expected_revision && value.session_id === target.session_id
+      && value.branch_id === target.branch_id;
+    setAcknowledging(true);
     try {
-      await api("/api/cancel", { run_id: snapshot().pending.run_id });
-    } catch (e) {
-      setError(e.message);
+      const fresh = await api("/api/session");
+      if (lifetime !== observationLifetime || !idleComposer() || followup.receipt() !== receipt
+          || !sameView(followupInspectionTarget(fresh, receipt))
+          || !sameView(followupInspectionTarget(snapshot(), receipt))) return;
+      if (!confirm("Have you inspected all interrupted effects and any imported history in this Session? Confirm to record your inspection for the entire Session.")) return;
+      const next = await api("/api/acknowledge", {...target, confirmed_inspected: true});
+      const current = snapshot();
+      if (lifetime !== observationLifetime || current?.instance !== target.expected_instance
+          || current.saved?.session_id !== target.session_id || current.saved?.branch_id !== target.branch_id) return;
+      setSnapshot(value => acceptSnapshot(value, next));
+      await followup.inspect();
+    } catch (error) {
+      if (lifetime !== observationLifetime) return;
+      if (error.status === 401) expireBrowserAccess();
+      else setError(error.message);
+    } finally {
+      if (lifetime === observationLifetime) setAcknowledging(false);
+    }
+  }
+
+  const inputDisabled = action => sideCommand(prompt()) !== null || (action === steering && Boolean(waitingQuestion())) || hasDraftFiles() || posting() || steering.busy() || followup.busy() || draftRetargetRequired()
+    || !canSteerText(prompt()) || !action.canStart();
+  function sendTurnInput(action, target) {
+    if (!inputDisabled(action)) void action.send(target, {text: prompt(), origin: draftOrigin()});
+  }
+  createEffect(on([() => snapshot()?.pending?.run_id, () => snapshot()?.busy, () => snapshot()?.turns.at(-1)?.id],
+    ([run, busy, last], previous) => {
+      if (!previous) return;
+      if (previous[0] != null && run !== previous[0]) void steering.inspect();
+      if (run !== previous[0] || (previous[1] && !busy) || last !== previous[2]) void followup.inspect();
+    }));
+
+  async function cancel(target) {
+    if (target !== cancelTarget()) return;
+    const lifetime = observationLifetime;
+    try {
+      await api("/api/cancel", target);
+    } catch (error) {
+      if (lifetime !== observationLifetime) return;
+      if (error.status === 401) expireBrowserAccess();
+      else setError(error.message);
     }
   }
 
@@ -3830,6 +4213,39 @@ function App() {
             </div>
           </Show>
 
+          <InputReceiptNotice action={steering} label="Steering status" />
+          <InputReceiptNotice action={followup} label="Follow-up status" inspection={inspection} acknowledge={acknowledgeFollowupEffects} />
+
+          <Show when={promptId() && !posting()}>
+            <div class="notice prompt-receipt" role="status" aria-label="Prompt recovery">
+              <span>{promptReceipt()?.message || "Checking the original submission…"}{volatilePromptId() && " Recovery is available only while this page stays open."}</span>
+              <Show when={receiptParts().some(part => part.type === "media")}>
+                <ol class="receipt-media" aria-label="Original attachments">
+                  <For each={receiptParts()}>{(part, index) =>
+                    <Show when={part.type === "media"}>
+                      <li><button class="quiet" type="button" title={part.sha256}
+                        disabled={downloading()} onClick={() => downloadOriginalPart(index(), part)}>
+                        Download {part.mime_type} · {part.bytes.toLocaleString()} bytes
+                      </button></li>
+                    </Show>
+                  }</For>
+                </ol>
+              </Show>
+              <StructuredAnswerReceipt receipt={promptReceipt()?.receipt} />
+              <button class="quiet" type="button" onClick={inspectPromptReceipt}>Check receipt</button>
+              <Show when={retryAvailable()}>
+                <button class="quiet" type="button" onClick={() => retryAvailable() && submitPrivatePrompt(originalPrompt, true)}>Retry original request</button>
+              </Show>
+              <Show when={promptReceipt()?.receipt?.session_id && promptReceipt()?.receipt?.branch_id}>
+                <button class="quiet" type="button" onClick={() => {
+                  const { session_id, branch_id } = promptReceipt().receipt;
+                  void openSession(session_id, branch_id, Boolean(sessions().find(s => s.id === session_id)?.shared));
+                }}>View original session</button>
+              </Show>
+              <button class="quiet" type="button" onClick={forgetPromptReceipt}>{promptReceipt()?.receipt ? "Dismiss" : "Stop tracking"}</button>
+            </div>
+          </Show>
+
           <div class="workspace-document-panel" id="workspace-document-panel" role="tabpanel" aria-labelledby={tabElementId(activeTab())}>
             <div class="current-agent-panel" hidden={activeTab() !== "chat"}>
               <div class="chat-scroll">
@@ -3897,9 +4313,15 @@ function App() {
                     <button class="quiet" type="button" onClick={useDraftHere}>Use draft here</button>
                   </div>
                 </Show>
+                <TurnQuestions target={activeTab() === "chat" && paired() && steerTarget()} sequence={snapshot()?.sequence}
+                  calls={questionCalls()} waiting={waitingQuestion()}
+                  online={online()} expire={expireBrowserAccess} />
+                <WriteApproval active={activeTab() === "chat"} approval={writeApproval} />
+                <SideQuestion active={activeTab() === "chat"} side={sideQuestion} />
                 <form class="composer" onSubmit={send}>
                   <textarea
                     ref={composerTextarea}
+                    onPaste={pasteFiles}
                     value={prompt()}
                     onInput={event => {
                       if (sharedActive()) sharedClient.setText(event.currentTarget.value);
@@ -3921,6 +4343,7 @@ function App() {
                     placeholder={snapshot()?.identity ? "Message aw…" : "Configure a provider in Settings…"}
                     disabled={posting() || (sharedActive() && sharedDraft()?.state !== "active")}
                   />
+                  {promptFileControls()}
                   <AgentStatus snapshot={snapshot()} ui={presentationUi()} />
                   <div class="composer-foot">
                     <Show when={choices().length}>
@@ -3956,13 +4379,10 @@ function App() {
                         {sharedActive() ? "Shared" : currentSession()?.shared ? "Collaborate" : "Share"}
                       </button>
                     </Show>
-                    <span class="composer-hint">Enter send · Shift+Enter newline</span>
-                    <Show
-                      when={snapshot()?.pending}
-                      fallback={<button class="send" type="submit" disabled={draftRetargetRequired() || !canSend(snapshot(), posting(), prompt())}>Send ↑</button>}
-                    >
-                      <button class="quiet stop" type="button" onClick={cancel}>Stop</button>
-                    </Show>
+                    <span class="composer-hint">{steerTarget() ? "Shift+Enter newline" : "Enter send · Shift+Enter newline"}</span>
+                    <PromptAction side={sideQuestion} target={cancelTarget()} cancel={cancel} disabled={sendDisabled()}
+                      steerTarget={steerTarget()} steer={target => sendTurnInput(steering, target)} steerDisabled={inputDisabled(steering)}
+                      followup={target => sendTurnInput(followup, target)} followupDisabled={inputDisabled(followup)} />
                   </div>
                 </form>
               </div>
@@ -3982,7 +4402,18 @@ function App() {
               snapshot={snapshot}
               ui={presentationUi}
               prompt={prompt}
-              posting={posting}
+              promptFileControls={promptFileControls} pasteFiles={pasteFiles}
+              posting={posting} side={sideQuestion} approval={writeApproval}
+              questionTarget={() => paired() && steerTarget()} questionCalls={questionCalls} waitingQuestion={waitingQuestion}
+              online={online} expire={expireBrowserAccess}
+              steerTarget={steerTarget}
+              steerDisabled={() => inputDisabled(steering)}
+              steer={target => sendTurnInput(steering, target)}
+              followupDisabled={() => inputDisabled(followup)}
+              followup={target => sendTurnInput(followup, target)}
+              cancelTarget={cancelTarget}
+              cancel={cancel}
+              sendDisabled={sendDisabled}
               setPrompt={setPrompt}
               send={send}
               terminals={() => Boolean(workspaceLocalSource()?.terminals)}

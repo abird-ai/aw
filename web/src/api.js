@@ -1,4 +1,4 @@
-export async function api(path, body, timeout = 15000, { signal } = {}) {
+export async function api(path, body, timeout = 15000, { signal, asBlob = false, reviver } = {}) {
   const control = new AbortController();
   const abort = () => control.abort();
   if (signal?.aborted) abort();
@@ -13,6 +13,8 @@ export async function api(path, body, timeout = 15000, { signal } = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: control.signal,
     });
+    if (response.ok && asBlob) return await response.blob();
+    if (response.ok && reviver) return JSON.parse(await response.text(), reviver);
     let data = {};
     try { data = await response.json(); } catch (error) {
       if (control.signal.aborted) throw control.signal.reason || error;

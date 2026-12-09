@@ -15,7 +15,83 @@ export function toolRecordLabel(record) {
 export const utf8Bytes = (text) => new TextEncoder().encode(text).length;
 // Older owners exposed foreground web prompts through pending alone.
 export const sessionBusy = snapshot => Boolean(snapshot?.busy || snapshot?.pending);
-export const canSend = (snapshot, posting, text) => Boolean(snapshot) && !sessionBusy(snapshot) && !snapshot.needs_reconciliation && !posting && text.trim().length > 0 && utf8Bytes(text) <= MAX_PROMPT_BYTES;
+export const MAX_INPUT_PARTS = 32;
+export const MAX_MEDIA_BYTES = 32 * 1024 * 1024;
+export function canSend(snapshot, posting, text, attachments = 0) {
+  if (!snapshot || posting || sessionBusy(snapshot) || snapshot.needs_reconciliation) return false;
+  if (attachments && (!snapshot.prompt_attachments || attachments + Number(Boolean(text)) > MAX_INPUT_PARTS)) return false;
+  return Boolean(text.trim() || attachments) && utf8Bytes(text) <= MAX_PROMPT_BYTES;
+}
+export function pendingCancelTarget(snapshot) {
+  const run = snapshot?.pending?.run_id;
+  return snapshot?.instance && Number.isSafeInteger(run) && run > 0
+    ? { expected_instance: snapshot.instance, run_id: run }
+    : null;
+}
+export function pendingSteerTarget(snapshot) {
+  const target = pendingCancelTarget(snapshot);
+  const steer = snapshot?.pending?.steer;
+  if (!target || !steer || !Number.isSafeInteger(steer.turn_id) || steer.turn_id < 1
+      || typeof steer.request_id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(steer.request_id)) return null;
+  return { ...target, request_id: steer.request_id, turn_id: steer.turn_id };
+}
+// The snapshot supplies candidate IDs. Only the owner's question lookup supplies form content.
+export function turnQuestionCalls(records) {
+  return (records ?? []).filter(record =>
+    !record.authored_call_v1 && record.call?.name === 'ask_user' && record.effect === 'control'
+    && (((record.status === 'running' || record.status === 'interrupted') && record.output == null
+         && typeof record.call.arguments?.wait_for === 'string')
+      || (record.status === 'succeeded' && record.output?.is_error === false && !record.output.truncated))
+    && typeof record.call.id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(record.call.id)
+  );
+}
+export function questionCallIds(records) {
+  return turnQuestionCalls(records).map(record => record.call.id);
+}
+export function restoreTurnInputIds(raw) {
+  try {
+    const value = JSON.parse(raw);
+    if (typeof value?.request_id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value.request_id)
+        && typeof value.key === 'string' && /^[a-f0-9-]{36}$/i.test(value.key)) {
+      return {request_id: value.request_id, key: value.key};
+    }
+  } catch {}
+  return null;
+}
+export const restoreSteerIds = restoreTurnInputIds;
+function stagedInputStatus(result) {
+  const added = result.add?.state;
+  return result.send?.state ?? (added === 'applied' ? 'staged' : added ?? 'missing');
+}
+export function steerStatus(result) {
+  return result.delivery ?? stagedInputStatus(result);
+}
+export function followupStatus(result) {
+  if (result.queue) return result.queue.state;
+  return result.send?.state === 'applied' ? 'published' : stagedInputStatus(result);
+}
+function pendingFollowupView(snapshot, receipt) {
+  const queue = receipt?.queue;
+  if (!snapshot?.instance || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0
+      || sessionBusy(snapshot) || !snapshot.saved
+      || queue?.state !== 'pending' || queue.revision !== 1 || queue.turn_id != null
+      || !receipt.session_id || !receipt.branch_id
+      || snapshot.saved.session_id !== receipt.session_id || snapshot.saved.branch_id !== receipt.branch_id) return null;
+  return { expected_instance: snapshot.instance, expected_revision: snapshot.revision };
+}
+export function followupResumeTarget(snapshot, receipt) {
+  return snapshot?.needs_reconciliation ? null : pendingFollowupView(snapshot, receipt);
+}
+export function followupInspectionTarget(snapshot, receipt) {
+  if (!snapshot?.needs_reconciliation) return null;
+  const target = pendingFollowupView(snapshot, receipt);
+  return target && {...target, session_id: receipt.session_id, branch_id: receipt.branch_id};
+}
+function validTurnText(text, maxBytes) {
+  return Boolean(text.trim()) && utf8Bytes(text) <= maxBytes && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text);
+}
+export const canSteerText = text => validTurnText(text, 65536);
+export const canAnswerQuestion = text => validTurnText(text, 4096);
 export const isSubmitKey = (event) => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229;
 export const needsDraftPublicationConsent = (text, active) => !active && String(text || '').trim().length > 0;
 export function acceptSnapshot(current, next) {
@@ -30,8 +106,8 @@ export function acceptDelta(current, sequence, delta) {
   return { snapshot: { ...current, sequence, pending: { ...current.pending, answer: current.pending.answer + delta.text } }, resync: false, applied: true };
 }
 // Preserve the original body/id on an ambiguous POST. Never automatically resend.
-export function submission(snapshot, prompt, requestId, choice = null) {
-  if (!canSend(snapshot, false, prompt)) throw new Error('Session is busy or prompt is empty/too large.');
+export function submission(snapshot, prompt, requestId, choice = null, attachmentCount = 0) {
+  if (!canSend(snapshot, false, prompt, attachmentCount)) throw new Error('Session is busy or prompt is empty/too large.');
   const body = { request_id: requestId, expected_revision: snapshot.revision, prompt };
   if (snapshot.saved) { body.session_id = snapshot.saved.session_id; body.branch_id = snapshot.saved.branch_id; }
   if (choice) {
@@ -47,12 +123,33 @@ export function accountChoices(snapshot) {
 }
 
 // UI-only projection; switching a server-owned view cannot silently retarget an unsent draft.
-export function draftTargetChanged(previous, next, text) {
-  if (!previous || !text.trim()) return false;
+export function draftTargetChanged(previous, next, text, attachmentCount = 0) {
+  if (!previous || (!text.trim() && !attachmentCount)) return false;
   return previous.instance !== next.instance ||
     (previous.saved?.session_id || null) !== (next.saved?.session_id || null) ||
     (previous.saved?.branch_id || null) !== (next.saved?.branch_id || null);
 }
+// The tab retains only this opaque id. The prompt and retry body stay in memory.
+export const promptReceiptStorageKey = 'aw.prompt.request-id';
+export function restorePromptId(storage) {
+  const id = storage.getItem(promptReceiptStorageKey);
+  return typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : null;
+}
+export function confirmedPromptReceipt(value) {
+  return value && Number.isSafeInteger(value.run_id) && value.run_id > 0
+    && Number.isSafeInteger(value.revision) && value.revision >= 0
+    && ['accepted', 'settled', 'interrupted'].includes(value.state);
+}
+export function canRetryPrompt(current, original) {
+  if (!current || !original || current.instance !== original.instance || sessionBusy(current)
+      || current.needs_reconciliation || current.revision !== original.body.expected_revision) return false;
+  if (current.identity?.actor !== original.identity?.actor) return false;
+  if (!original.body.account_id && (current.identity?.account_id !== original.identity?.account_id
+      || current.identity?.model !== original.identity?.model)) return false;
+  return (current.saved?.session_id ?? null) === (original.body.session_id ?? null)
+    && (current.saved?.branch_id ?? null) === (original.body.branch_id ?? null);
+}
+
 export function submissionSettled(receipt) {
   return receipt?.state === 'settled' || receipt?.state === 'interrupted';
 }

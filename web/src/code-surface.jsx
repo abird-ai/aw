@@ -426,7 +426,8 @@ function ownEditorLifecycle(props, host, views, find) {
     event.preventDefault();
     find.focus();
   };
-  onMount(() => window.addEventListener("keydown", keydown));
+  const findTarget = () => props.inline ? host() : window;
+  onMount(() => findTarget()?.addEventListener("keydown", keydown));
   createEffect(() => {
     if (props.active === false) clearOwnedSelection(host());
     else queueMicrotask(() => {
@@ -440,7 +441,7 @@ function ownEditorLifecycle(props, host, views, find) {
     });
   });
   onCleanup(() => {
-    window.removeEventListener("keydown", keydown);
+    findTarget()?.removeEventListener("keydown", keydown);
     clearOwnedSelection(host());
     find.clear();
     for (const [view, saved] of scroll) view.scrollDOM.removeEventListener("scroll", saved.listener);
@@ -527,37 +528,37 @@ export function CodeDiff(props) {
   let host;
   let merge;
   let mounted = false;
-  let currentReview;
+  let currentSource;
+  const source = () => props.documents ?? props.review;
+  const path = () => props.path ?? props.review?.path ?? "";
   const views = () => merge ? [merge.a, merge.b] : [];
   const find = createCodeFind(views);
   const lifecycle = ownEditorLifecycle(props, () => host, views, find);
 
   const recolor = () => {
     if (!merge) return;
-    const path = props.review?.path || "";
-    void applyShiki(merge.a, path);
-    void applyShiki(merge.b, path);
+    void applyShiki(merge.a, path());
+    void applyShiki(merge.b, path());
   };
 
   const rerender = () => {
     if (!mounted || !host) return;
-    if (merge && currentReview === props.review) return;
-    currentReview = props.review;
+    if (merge && currentSource === source()) return;
+    currentSource = source();
     clearOwnedSelection(host);
     if (merge) { scrubEditor(merge.a); scrubEditor(merge.b); }
     merge?.destroy();
     host.replaceChildren();
-    const pair = reviewToDocuments(props.review);
-    const path = props.review?.path || "";
+    const pair = props.documents ?? reviewToDocuments(props.review);
     merge = new MergeView({
       parent: host,
       a: {
         doc: pair.before,
-        extensions: extensions(`Before ${path}`),
+        extensions: extensions(`Before ${path()}`),
       },
       b: {
         doc: pair.after,
-        extensions: extensions(`After ${path}`),
+        extensions: extensions(`After ${path()}`),
       },
       orientation: "a-b",
       highlightChanges: true,
@@ -565,8 +566,7 @@ export function CodeDiff(props) {
       collapseUnchanged: { margin: 3, minSize: 7 },
     });
     lifecycle.attach();
-    void applyShiki(merge.a, path);
-    void applyShiki(merge.b, path);
+    recolor();
     find.rebuild();
   };
 
@@ -580,13 +580,13 @@ export function CodeDiff(props) {
     window.addEventListener(THEME_EVENT, recolor);
   });
   createEffect(() => {
-    void props.review;
+    void source();
     rerender();
   });
   onCleanup(() => {
     props.onPresentationReady?.(null);
     window.removeEventListener(THEME_EVENT, recolor);
-    currentReview = null;
+    currentSource = null;
     const retired = merge;
     merge = null;
     if (retired) { scrubEditor(retired.a); scrubEditor(retired.b); retired.destroy(); }

@@ -1,11 +1,86 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptSnapshot, acceptDelta, canSend, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '../web/model.js';
+import { acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
 test('send disabled before pairing', () => assert.equal(canSend(null,false,'hello'),false));
 test('send disabled while busy', () => {
   assert.equal(canSend(snapshot({busy:true}),false,'hello'),false);
   assert.equal(canSend(snapshot({pending:{run_id:1}}),false,'hello'),false);
+});
+test('Stop binds the observed web receipt and owner even when a successor reuses the receipt number', () => {
+  const first = snapshot({pending: {run_id: 1}});
+  const target = pendingCancelTarget(first);
+  assert.deepEqual(target, {run_id: 1, expected_instance: 'i'});
+  assert.notDeepEqual(target, pendingCancelTarget(snapshot({...first, instance: 'other'})));
+  assert.notDeepEqual(target, pendingCancelTarget(snapshot({pending: {run_id: 2}})));
+  assert.equal(pendingCancelTarget(snapshot({busy: true})), null);
+});
+test('Steer requires the original Actor Turn and its supported text envelope', () => {
+  const pending = {run_id: 9, steer: {request_id: 'original', turn_id: 4}};
+  assert.deepEqual(pendingSteerTarget(snapshot({pending})), {
+    expected_instance: 'i', run_id: 9, request_id: 'original', turn_id: 4,
+  });
+  for (const steer of [null, {request_id: 'original'}, {request_id: 'a/b', turn_id: 4}]) {
+    assert.equal(pendingSteerTarget(snapshot({pending: {...pending, steer}})), null);
+  }
+  assert.equal(canSteerText('🐦'.repeat(16384)), true);
+  assert.equal(canSteerText('🐦'.repeat(16384) + 'x'), false);
+  assert.equal(canSteerText('line one\n\tline two'), true);
+  for (const text of ['   ', 'one\r\ntwo', '\u0085next']) assert.equal(canSteerText(text), false);
+});
+test('inline question candidates use successful ordinary ask_user calls and keep free text bounded', () => {
+  const ask = {call:{id:'call:1',name:'ask_user'}, effect:'control', status:'succeeded',
+    output:{is_error:false,truncated:false}};
+  assert.deepEqual(questionCallIds([ask, {...ask, status:'running'}, {...ask, authored_call_v1:{}},
+    {...ask, call:{id:'call:2',name:'mcp__demo__ask_user'}}, {...ask, effect:'read'},
+    {...ask, output:{is_error:true}}, {...ask, call:{name:'ask_user',id:'bad id'}}]), ['call:1']);
+  assert.equal(canAnswerQuestion('🪶'.repeat(1024)), true);
+  for (const invalid of [' ', 'a\u0000b', '🪶'.repeat(1025)]) assert.equal(canAnswerQuestion(invalid), false);
+});
+test('restored steer identifiers cannot turn a status lookup into a send', () => {
+  const ids = {request_id: 'original', key: '00112233-4455-4677-8899-aabbccddeeff'};
+  const stored = JSON.stringify({...ids, action: 'send', expected_instance: 'owner', text: 'old draft'});
+  assert.deepEqual(restoreSteerIds(stored), ids);
+  assert.equal(restoreSteerIds('broken'), null);
+  assert.equal(restoreSteerIds(JSON.stringify({...ids, key: false})), null);
+});
+test('only a confirmed Add is staged and a Send remains distinct from delivery', () => {
+  assert.equal(steerStatus({}), 'missing');
+  for (const state of ['prepared', 'rejected', 'unknown']) {
+    assert.equal(steerStatus({add: {state}}), state);
+  }
+  const add = {state: 'applied'};
+  assert.equal(steerStatus({add}), 'staged');
+  assert.equal(steerStatus({add, send: {state: 'unknown'}}), 'unknown');
+  assert.equal(steerStatus({add, send: {state: 'applied'}, delivery: 'accepted'}), 'accepted');
+});
+test('follow-up publication, queue acceptance and settlement remain distinct', () => {
+  const add = {state: 'applied'}, send = {state: 'applied'};
+  assert.equal(followupStatus({add}), 'staged');
+  assert.equal(followupStatus({add, send: {state: 'unknown'}}), 'unknown');
+  assert.equal(followupStatus({add, send, queue:null}), 'published');
+  for (const state of ['pending', 'claimed', 'accepted', 'settled', 'deleted', 'inspected']) {
+    assert.equal(followupStatus({add, send, queue:{state}}), state);
+  }
+});
+test('explicit Resume requires an unedited pending receipt on the visible idle branch', () => {
+  const original = {session_id:'s', branch_id:'b'};
+  const pending = {...original, queue:{state:'pending', revision:1, turn_id:null}};
+  const view = snapshot({saved:original});
+  assert.equal(followupInspectionTarget(view, pending), null);
+  const interrupted = {...view, needs_reconciliation:true};
+  assert.deepEqual(followupInspectionTarget(interrupted, pending),
+    {expected_instance:'i', expected_revision:0, session_id:'s', branch_id:'b'});
+  assert.equal(followupInspectionTarget({...interrupted, busy:true}, pending), null);
+  assert.equal(followupInspectionTarget({...interrupted, saved:{...original, branch_id:'other'}}, pending), null);
+  assert.deepEqual(followupResumeTarget(view, pending), {expected_instance:'i', expected_revision:0});
+  for (const changed of [{busy:true}, {pending:{run_id:2}}, {needs_reconciliation:true},
+      {saved:null}, {saved:{...original,branch_id:'other'}}, {saved:{...original,session_id:'other'}}]) {
+    assert.equal(followupResumeTarget({...view, ...changed}, pending), null);
+  }
+  for (const queue of [null, {state:'claimed',revision:1}, {state:'pending',revision:2}, {state:'pending',revision:1,turn_id:2}]) {
+    assert.equal(followupResumeTarget(view, {...pending,queue}), null);
+  }
 });
 test('send disabled for empty text', () => assert.equal(canSend(snapshot(),false,'  '),false));
 test('UTF-8, not JS length, bounds prompts', () => { assert.equal(utf8Bytes('🐦'),4); assert.equal(canSend(snapshot(),false,'🐦'.repeat(MAX_PROMPT_BYTES/2)),false); });
@@ -45,6 +120,24 @@ test('first authorized snapshot does not invent a previous draft target',()=>ass
 test('settled persistent receipt is an existing result not a fresh stream',()=>assert.equal(submissionSettled({state:'settled'}),true));
 test('recovered interrupted receipt is not replayed as a new model call',()=>assert.equal(submissionSettled({state:'interrupted'}),true));
 test('accepted or absent receipt is not a completed run',()=>{assert.equal(submissionSettled({state:'accepted'}),false);assert.equal(submissionSettled(null),false);});
+
+test('opaque receipt survives reload and an explicit retry binds the original target and implicit model', () => {
+  const id = '00112233-4455-4677-8899-aabbccddeeff';
+  assert.equal(restorePromptId({ getItem: () => id }), id);
+  assert.equal(restorePromptId({ getItem: () => JSON.stringify({ prompt: 'private' }) }), null);
+  assert.ok(confirmedPromptReceipt({ run_id: 12, revision: 3, state: 'interrupted' }));
+  assert.equal(confirmedPromptReceipt({}), false);
+  const original = saved({ identity: { actor: 'alice', account_id: 'mine', model: 'v1' } });
+  const attempt = { instance: original.instance, identity: original.identity, body: submission(original, 'draft', id) };
+  assert.ok(canRetryPrompt(original, attempt));
+  for (const current of [
+    { ...original, instance: 'replacement' }, { ...original, saved: null },
+    { ...original, revision: 9 }, { ...original, pending: { run_id: 2 } },
+    { ...original, identity: { ...original.identity, model: 'v2' } },
+    { ...original, identity: { ...original.identity, actor: 'bob' } },
+  ]) assert.equal(canRetryPrompt(current, attempt), false);
+  assert.equal(canRetryPrompt(original, null), false);
+});
 
 test('authenticated actor label is a projection, never a request field', () => { const s=snapshot({identity:{actor:'internal:engineering:alice'}}); assert.equal(principalLabel(s),'internal:engineering:alice'); assert.equal(submission(s,'hi','req').actor,undefined); });
 test('peer label cannot change requested account', () => {const s=snapshot({identity:{actor:'internal:engineering:bob'},accounts}); const p=submission(s,'hello','req',{account_id:'team',model:'m2'});assert.equal(principalLabel(s),'internal:engineering:bob');assert.equal(p.account_id,'team');assert.equal(p.payer,undefined);});
