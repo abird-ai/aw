@@ -136,13 +136,18 @@ Native Windows validation is pending.
 
 ### Run Bash in a Linux sandbox
 
-The full Linux CLI accepts an operator-selected Bash sandbox for a local one-shot Turn. Give the profile an absolute path outside the workspace and mounted runtimes. Its file and parent directory must be private to the invoking user.
+The full Linux CLI accepts an operator-selected Bash sandbox for a one-shot Turn, a local `aw agent` owner or standalone `aw web`. Give the profile an absolute path outside the workspace and mounted runtimes. Its file and parent directory must be private to the invoking user.
 
 ```sh
 aw --output-print --tools-mode full --tools-allow bash \
   --tools-root "$PWD" --tools-bash-sandbox "$PROFILE" \
   "Run the repository check and put its output under build/"
+
+aw web --web-allow-tools --tools-mode full --tools-allow bash \
+  --tools-root "$PWD" --tools-bash-sandbox "$PROFILE"
 ```
+
+For a paired owner, use `aw agent --web-serve` with the same web and tool flags. The owner prepares the profile at startup and reuses it across Turns in that workspace. Private child Agents keep their other selected tools. A browser terminal requires its own grant and uses the host shell.
 
 The JSON profile selects the native Bubblewrap launcher on the host, the Bash executable inside the sandbox, and the read-only runtime mounts. For example, the following layout assumes the operator has provided a runtime directory containing Bash and its dependencies. Add explicit mount entries for the loader and libraries at the paths the executable expects.
 

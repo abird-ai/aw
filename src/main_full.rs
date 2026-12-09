@@ -689,6 +689,14 @@ impl OwnerTargetCliArgs {
 #[derive(clap::Args, Debug, Default)]
 #[command(next_help_heading = "Web & sharing")]
 pub(crate) struct WebCliArgs {
+    /// Pin an operator-owned Linux Bash sandbox profile for this local Agent.
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long = "tools-bash-sandbox",
+        value_name = "FILE",
+        requires = "tool_root"
+    )]
+    bash_sandbox: Option<PathBuf>,
     /// Browser listener address; in agent mode requires --serve-web.
     #[arg(long)]
     listen: Option<SocketAddr>,
@@ -993,11 +1001,8 @@ impl From<TuiModeArg> for config::TuiMode {
 }
 
 #[derive(clap::Args, Debug)]
+#[cfg_attr(target_os = "linux", command(mut_arg("bash_sandbox", |arg| arg.requires("print"))))]
 struct RootRunCliArgs {
-    /// Pin an operator-owned Linux Bash sandbox profile for one local coding Turn.
-    #[cfg(target_os = "linux")]
-    #[arg(long = "tools-bash-sandbox", value_name = "FILE", requires_all = ["print", "tool_root"])]
-    bash_sandbox: Option<PathBuf>,
     #[command(flatten)]
     turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
@@ -1450,16 +1455,6 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
-    fn trusted_shell(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        if self.bash_sandbox.is_some() {
-            return None;
-        }
-        self.bash
-            .clone()
-            .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
-    }
-
     #[allow(clippy::too_many_arguments)] // Compose receives already-typed argument groups from the single canonical Clap tree.
     fn compose(
         prompt: Vec<String>,
@@ -1479,7 +1474,7 @@ impl RunArgs {
         let _ = workspace_layout;
         Self {
             #[cfg(target_os = "linux")]
-            bash_sandbox: None,
+            bash_sandbox: web_options.bash_sandbox,
             prompt,
             print,
             output: aw::headless::Output::Text,
@@ -1696,10 +1691,6 @@ impl RootRunCliArgs {
             false,
             false,
         );
-        #[cfg(target_os = "linux")]
-        {
-            run.bash_sandbox = self.bash_sandbox;
-        }
         run.app_mode = self.mode;
         run.turn_options = self.turn_options;
         run.output = self.output;
@@ -3076,6 +3067,14 @@ fn run_agent_with_shell_containment(
         .execution_site_binding()?
         .map(|binding| binding.site)
         .unwrap_or_else(|| "local".to_owned());
+    let host_shell = args
+        .bash
+        .as_deref()
+        .or(option_env!("AW_DEFAULT_BASH").map(Path::new));
+    #[cfg(target_os = "linux")]
+    let model_shell = host_shell.filter(|_| bash_sandbox.is_none());
+    #[cfg(not(target_os = "linux"))]
+    let model_shell = host_shell;
     let tool_options = aw::LocalToolOptions {
         root: args
             .tool_root
@@ -3086,7 +3085,7 @@ fn run_agent_with_shell_containment(
         selected_tools: args.tool_allow.clone(),
         require_write_approval: args.web_approve_write,
         execution_site,
-        bash: args.trusted_shell(),
+        bash: model_shell.map(Path::to_owned),
         process_input: args.process_input,
         local_process_containment: local_shell_containment,
         agent_jobs: Default::default(),
@@ -3206,17 +3205,24 @@ fn run_agent_with_shell_containment(
         #[cfg(feature = "web")]
         {
             if local_single_web {
-                let agent = if settings.profile.model.is_some() {
+                // The web Settings host must retain the effective command-line profile.
+                profiles.insert(settings.profile_name.clone(), settings.profile.clone());
+                let host_tools = aw_host::LocalTools {
+                    options: &tool_options,
+                    #[cfg(target_os = "linux")]
+                    bash_sandbox: bash_sandbox.as_ref(),
+                };
+                let configured = if settings.profile.model.is_some() {
                     if settings.profile.oauth_connector.is_some() {
                         #[cfg(feature = "oidc")]
                         {
                             let owned_store = local_web_store.clone().ok_or(Error::Denied(
                                 "Sign in with ChatGPT requires durable local state",
                             ))?;
-                            aw::configured_oauth_execution(
+                            aw::configured_oauth_execution_with_runtime(
                                 &settings,
                                 &ctx,
-                                &tool_options,
+                                host_tools,
                                 owned_store,
                                 false,
                             )?
@@ -3228,12 +3234,22 @@ fn run_agent_with_shell_containment(
                             ));
                         }
                     } else {
-                        aw::configured_execution(&settings, &ctx, &tool_options, false)?
+                        aw::configured_execution_with_runtime(&settings, &ctx, host_tools, false)?
                     }
                 } else {
-                    aw::unconfigured_execution(&settings, &ctx, &tool_options)?
+                    aw::unconfigured_execution_with_runtime(&settings, &ctx, host_tools)?
                 };
+                #[cfg(target_os = "linux")]
+                let configured = bash_sandbox::bind_memory_jobs(
+                    configured,
+                    bash_sandbox.as_ref(),
+                    directory.as_deref(),
+                )?;
+                let agent = configured.agent;
                 for (name, profile) in &profiles {
+                    if name == &settings.profile_name && settings.profile.model.is_some() {
+                        continue; // Already registered on the configured Agent.
+                    }
                     if profile.oauth_connector.is_some() {
                         #[cfg(feature = "oidc")]
                         {
@@ -3308,10 +3324,7 @@ fn run_agent_with_shell_containment(
                             .map(PathBuf::from)
                             .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
                             .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
-                        bash: tool_options
-                            .bash
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from("/bin/bash")),
+                        bash: host_shell.unwrap_or(Path::new("/bin/bash")).to_owned(),
                         actor: agent.actor().as_str().to_owned(),
                         allow_terminals: args.allow_web_terminals,
                         sites,
@@ -3389,6 +3402,7 @@ fn run_agent_with_shell_containment(
             );
             #[cfg(target_os = "linux")]
             {
+                host.bash_sandbox = bash_sandbox;
                 host.manage_child_workers = wants_owner && args.server_control_writes.agent_create;
             }
             #[cfg(target_os = "linux")]
@@ -3470,11 +3484,7 @@ fn run_agent_with_shell_containment(
                         .map(PathBuf::from)
                         .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
                         .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
-                    bash: host
-                        .tools
-                        .bash
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("/bin/bash")),
+                    bash: host_shell.unwrap_or(Path::new("/bin/bash")).to_owned(),
                     actor: agent.actor().as_str().to_owned(),
                     allow_terminals: args.allow_web_terminals,
                     sites,
@@ -6512,6 +6522,12 @@ impl Host {
         } else {
             aw::configured_execution_with_runtime(&self.settings, &self.context, host_tools, web)?
         };
+        #[cfg(target_os = "linux")]
+        let configured = bash_sandbox::bind_memory_jobs(
+            configured,
+            bash_sandbox.as_ref(),
+            self.state_dir.as_deref(),
+        )?;
         let job_runtime = configured.job_runtime;
         if mode == AgentHostMode::Foreground
             && !web
@@ -6721,15 +6737,6 @@ impl Host {
             self.apply_persistence(&mut agent),
             "loading durable Session history",
         )?;
-        #[cfg(target_os = "linux")]
-        if self.state_dir.is_none() && self.bash_sandbox.is_some() {
-            job_runtime
-                .as_ref()
-                .ok_or(Error::Protocol(
-                    "sandboxed Bash requires its original Job runtime",
-                ))?
-                .bind_memory_owner(&mut agent)?;
-        }
         let remote_execution = self.mcp.execution_site_binding()?;
         let local_event_controls = remote_execution.is_none();
         if remote_execution.is_some() && self.persistent.is_none() {
@@ -6882,6 +6889,12 @@ impl Host {
                     current_project_ref,
                     source_metadata: None,
                 }));
+                let mut child_tools = build_tools.clone();
+                child_tools.process_input = false;
+                #[cfg(target_os = "linux")]
+                if self.bash_sandbox.is_some() {
+                    bash_sandbox::remove_owner_shell(&mut child_tools);
+                }
                 let creator = Arc::new(StdioAgentCreatePort {
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
@@ -6890,11 +6903,7 @@ impl Host {
                     execution_site: self.tools.execution_site.clone(),
                     settings: self.settings.clone(),
                     account_selector: self.account_selector.clone(),
-                    // The CLI stdin grant belongs to the bound root Agent.
-                    tools: aw::LocalToolOptions {
-                        process_input: false,
-                        ..build_tools.clone()
-                    },
+                    tools: child_tools,
                     router: router.clone(),
                     child_workers: self.manage_child_workers.then(Arc::default),
                 });

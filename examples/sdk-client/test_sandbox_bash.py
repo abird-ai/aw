@@ -1,4 +1,4 @@
-"""Exercise stock CLI Bash completion, Job cancellation and owner loss in a Linux sandbox.
+"""Exercise isolated Bash on the stock one-shot and private web owners.
 
 Set AW_TEST_BWRAP, AW_TEST_BASH and AW_TEST_RUNTIME_DIRS as for sandbox_repository.
 """
@@ -15,8 +15,10 @@ import subprocess
 import tempfile
 import threading
 import time
+from uuid import uuid4
 
 from test_owner_copy import Provider, mcp_connection, owner_env, stop_owner, wait_for_socket
+from test_web_steer import BrowserOwner, until
 
 
 class SandboxProvider(Provider):
@@ -160,6 +162,58 @@ def run_with_descendant(argv, repo, env, provider, result, marker):
             provider.release.set()
 
 
+def exercise_web(aw, root, repo, env, provider, profile, marker):
+    standalone = provider.scenario == "standalone"
+    options = ["--tools-bash-sandbox", profile]
+    if standalone:
+        options.extend(["--web-allow-tools", "--tools-mode", "full", "--tools-allow", "bash"])
+    key = {"request_id": str(uuid4())}
+    with BrowserOwner(root, aw, provider, env, workspace=repo, single_user=standalone, extra_args=options) as web:
+        # Session replacement and later Turns must use the prepared owner capability.
+        profile.unlink()
+        view = web.api("session")
+        request = {**key, "prompt": "Run the repository check."}
+        if standalone:
+            assert view["saved"] is None
+            web.api("settings/profile", {"name": "llama", "kind": "openai",
+                    "base_url": f"http://127.0.0.1:{provider.server_port}/v1", "default_model": "fixture",
+                    "models": ["fixture"], "make_default": True})
+            view = web.api("session")
+            request.update(account_id="llama", model="fixture")
+        else:
+            previous = view["saved"]["session_id"]
+            view = web.api("reset", {"expected_revision": view["revision"]})
+            saved = view["saved"]
+            assert saved["session_id"] != previous
+            request.update(session_id=saved["session_id"], branch_id=saved["branch_id"])
+        request["expected_revision"] = view["revision"]
+        accepted = web.api("prompts", request, status=202)
+
+        def settled():
+            receipt = web.api("prompts/receipt", key)["receipt"]
+            return receipt if receipt and receipt["state"] == "settled" else None
+
+        receipt = until(settled, "sandbox Bash Turn to settle")
+        view = web.api("session")
+        turn, = view["turns"]
+        assert receipt["run_id"] == accepted["run_id"] and receipt["session_id"] == view["saved"]["session_id"]
+        assert receipt["branch_id"] == view["saved"]["branch_id"] and turn["outcome"] == "completed", turn
+        tool, = turn["tool_records"]
+        assert tool["call"]["name"] == "bash" and tool["call"]["id"] == "call_bash_1"
+        assert tool["status"] == "succeeded" and f"checked {marker}" in tool["output"]["content"], tool
+        assert provider.calls == 2 and len(provider.outputs) == 1 and marker in provider.outputs[0]
+        assert (repo / "build" / "result").read_text() == marker + "\n"
+
+    with BrowserOwner(root, aw, provider, env, workspace=repo, session_id=receipt["session_id"],
+                      tools_allow="read") as restored:
+        assert restored.api("prompts/receipt", key)["receipt"] == receipt
+        view = restored.api("session")
+        assert "bash" not in view["tools"] and view["turns"] == [turn]
+    assert provider.calls == 2 and (repo / "build" / "result").read_text() == marker + "\n"
+    print(f"Recovered {provider.scenario} web {receipt['session_id']} t:{turn['id']} {tool['call']['id']}; "
+          "two provider requests, one write.")
+
+
 def exercise(aw, root, provider):
     scenario = provider.scenario
     env = owner_env(root)
@@ -190,6 +244,11 @@ printf 'checked %s\n' "$(<build/result)"
         "runtime": [{"source": str(p.resolve(strict=True)), "destination": str(p)} for p in runtime],
         "writable": ["build"],
     }))
+
+    if scenario in ("paired", "standalone"):
+        exercise_web(aw, root, repo, env, provider, profile, marker)
+        assert seed.read_text() == marker and private.read_text() == "host only"
+        return
 
     def run(*args):
         proc = subprocess.run([aw, *args], cwd=repo, env=env, stdin=subprocess.DEVNULL,
@@ -318,6 +377,8 @@ def main():
                       help="Cancel a running isolated Bash Job")
     mode.add_argument("--owner-loss", dest="scenario", action="store_const", const="owner-loss",
                       help="Kill the owner with Bash running and inspect the original Job")
+    mode.add_argument("--web", dest="scenario", nargs="?", choices=("paired", "standalone"), const="paired",
+                      help="Run through the paired web Agent (default) or the standalone web owner")
     parser.set_defaults(scenario="complete")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aw-sandbox-cli-") as tmp, HTTPServer(("127.0.0.1", 0), SandboxProvider) as server:

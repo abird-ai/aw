@@ -45,7 +45,13 @@ Using the same stock CLI and guest, run `python3 examples/sdk-client/test_sandbo
 
 - **Cancel.** The Agent used the Bash handoff’s Job ID for `jobs_cancel`, then read the original Job with `jobs_get`. The terminal receipt recorded `bash cancelled`, `outcome=fail`, `exit=signal:15` and `stop=cancelled`. The descendant’s pidfd became readable. SQLite retained the completed Turn and the original tool receipts. Four fixture provider requests and one marker write.
 - **Owner loss.** The original owner returned a running Job receipt with its canonical Agent, Turn and Job reference. The fixture killed only the CLI with SIGKILL while Bash was live and the next provider request was pending. The same descendant’s pidfd became readable. Fresh Session readers recovered the original Bash handoff and last running Job receipt. MCP Inspect on a new owner with socket writes disabled reported the Turn interrupted, provider dispatch unknown and reconciliation required. Reading the original finite Job returned `permission_denied/not_started` for the read. The Store has no terminal Process receipt for this run. Inspection preserved the original Turn history, one Bash invocation, one marker write and three fixture provider requests.
-- Physical evidence covers the controlled descendant on Linux 7.3.7 with Bubblewrap 0.12.0. The private web/long-running execution owner still needs explicit sandbox selection and shell approval. Other platforms retain their own qualification gates.
+- Physical evidence covers the controlled descendant on Linux 7.3.7 with Bubblewrap 0.12.0.
+
+#### Isolated Bash on private Linux owners, 9 December 2026
+
+The same [stock workflow](../../../examples/sdk-client/test_sandbox_bash.py) passed with `--web` and `--web standalone` in the UID 1000 guest. In both runs the fixture removed the profile file after startup. The paired Agent switched to a new Session. Standalone web selected its first model in Settings. Each ran the repository check once, preserved the read-only input and host-private sibling, and wrote one marker under `build/`. A fresh owner with only `read` recovered the original keyed receipt, Turn and Bash result. Each run ended with two fixture-provider requests and one marker write.
+
+Memory-only standalone web ran Bash before and after Reset with four requests, two writes and no Session state directory. A stock socket owner with `bash,batch,read` created a private child. Direct and Graph reads returned the same file content, and its Graph offered only `read`. With just `bash,batch` on the parent, the child received zero tools. Reviewing the exact proposed Bash command before launch is the next isolation item.
 
 ### Interactive coding
 

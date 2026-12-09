@@ -544,9 +544,17 @@ pub fn register_persisted_server_account(
 /// placeholder account is revoked before returning and can never be selected.
 pub fn unconfigured_execution(
     settings: &config::Settings,
-    _ctx: &context::ExecutionContext,
+    ctx: &context::ExecutionContext,
     tool_options: &LocalToolOptions,
 ) -> Result<Agent> {
+    Ok(unconfigured_execution_with_runtime(settings, ctx, tool_options)?.agent)
+}
+
+pub fn unconfigured_execution_with_runtime<'a>(
+    settings: &config::Settings,
+    _ctx: &context::ExecutionContext,
+    tool_options: impl Into<aw_host::LocalTools<'a>>,
+) -> Result<ConfiguredExecution> {
     let actor = PrincipalId::new(aw_platform::local_principal()?)?;
     let mut options = AgentOptions::new(settings.profile_name.clone(), "__unconfigured");
     options.system_prompt = settings.system_prompt.clone();
@@ -563,9 +571,14 @@ pub fn unconfigured_execution(
         actor.clone(),
         "local",
     );
-    let agent = aw_host::configure_local(builder, actor, tool_options)?.build()?;
+    let configured =
+        aw_host::LocalHost::new(actor, tool_options).configure_with_runtime(builder)?;
+    let agent = configured.builder.build()?;
     agent.provider_accounts().revoke("__unconfigured")?;
-    Ok(agent)
+    Ok(ConfiguredExecution {
+        agent,
+        job_runtime: configured.job_runtime,
+    })
 }
 
 /// Builds the default SDK host without contacting a provider. Both frontends

@@ -65,7 +65,8 @@ class BrowserClient:
 
 @contextmanager
 def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash", single_user=False,
-                 profile="llama", extra_args=()):
+                 profile="llama", extra_args=(), workspace=None):
+    workspace = root if workspace is None else workspace
     log = root / "owner-log"
     if single_user:
         args = [aw, "web"]
@@ -74,8 +75,8 @@ def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash"
                 "--server-control-turns", "--server-control-writes", "none", "--server-socket", root / "owner.sock",
                 "--provider-profile", profile, "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
                 "--model-id", "fixture"]
-    args.extend(["--web-listen", "127.0.0.1:0", "--state-dir", root / "state", "--workspace-directory", root,
-                 "--tools-root", root])
+    args.extend(["--web-listen", "127.0.0.1:0", "--state-dir", root / "state", "--workspace-directory", workspace,
+                 "--tools-root", workspace])
     if not single_user:
         args.extend(["--tools-mode", "trusted", "--tools-allow", tools_allow])
     args.extend(extra_args)

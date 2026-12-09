@@ -1,4 +1,4 @@
-//! Operator-selected profile for a foreground coding Turn.
+//! Operator-selected Bash profile for a local execution owner.
 use aw::{Error, Result};
 use aw_tools::{sandbox::SandboxPolicy, sandbox_linux::RuntimeDirectory};
 use aw_tools_adapter::BashSandbox;
@@ -28,6 +28,11 @@ struct Mount {
 // Clap's env source is a trusted-shell default. Only a second explicit
 // interpreter selection conflicts with the host's sandbox profile.
 pub(super) fn check_matches(matches: &clap::ArgMatches) -> std::result::Result<(), clap::Error> {
+    let matches = match matches.subcommand() {
+        Some(("agent" | "web", owner)) => owner,
+        Some(_) => return Ok(()),
+        None => matches,
+    };
     if matches.contains_id("bash_sandbox")
         && matches.value_source("bash") == Some(clap::parser::ValueSource::CommandLine)
     {
@@ -48,8 +53,7 @@ pub(super) fn select(args: &super::RunArgs) -> Result<Option<BashSandbox>> {
         || args.mcp.execution_site_binding()?.is_some()
     {
         return Err(Error::Config(
-            "--tools-bash-sandbox requires a local foreground Agent without delegated execution"
-                .into(),
+            "--tools-bash-sandbox requires a local Agent without delegated execution".into(),
         ));
     }
     if args.tools != aw::ToolMode::Trusted || !args.tool_allow.iter().any(|name| name == "bash") {
@@ -63,6 +67,47 @@ pub(super) fn select(args: &super::RunArgs) -> Result<Option<BashSandbox>> {
         .as_deref()
         .ok_or(Error::Denied("sandbox requires an explicit --tools-root"))?;
     load(path, root).map(Some)
+}
+
+/// An unjournaled owner uses the live Session already held by its Job runtime.
+pub(super) fn bind_memory_jobs(
+    mut execution: aw::ConfiguredExecution,
+    profile: Option<&BashSandbox>,
+    state: Option<&Path>,
+) -> Result<aw::ConfiguredExecution> {
+    if profile.is_some() && state.is_none() {
+        execution
+            .job_runtime
+            .as_ref()
+            .ok_or(Error::Protocol(
+                "sandboxed Bash requires its original Job runtime",
+            ))?
+            .bind_memory_owner(&mut execution.agent)?;
+    }
+    Ok(execution)
+}
+
+/// The pinned workspace belongs to the invoking Agent. Preserve the child's
+/// other selected tools, including batch when it still has a native node.
+pub(super) fn remove_owner_shell(tools: &mut aw::LocalToolOptions) {
+    use aw_tools::filesystem::schema::Tool;
+
+    let has_graph_node = tools
+        .selected_tools
+        .iter()
+        .filter_map(|name| Tool::from_name(name))
+        .any(|tool| {
+            tool.graph_eligible() && !(tool == Tool::Write && tools.require_write_approval)
+        });
+    tools
+        .selected_tools
+        .retain(|name| name != "bash" && (name != "batch" || has_graph_node));
+    // An empty allowlist would otherwise expose every tool in the mode.
+    tools.mode = if tools.selected_tools.is_empty() {
+        aw::ToolMode::Off
+    } else {
+        aw::ToolMode::Workspace
+    };
 }
 
 fn load(path: &Path, root: &Path) -> Result<BashSandbox> {
