@@ -1,9 +1,9 @@
 # AW Selection Review for VS Code
 
 This dependency-free, local example uses the stock same-user AW attachment.
-It proposes one replacement for an explicitly selected, possibly unsaved text
-range. It does not run a second Agent, read the on-disk file, grant tools, or
-save the editor buffer.
+It proposes replacements for explicitly selected, possibly unsaved text
+ranges. It does not run a second Agent, read the on-disk file, grant tools, or
+call save on an editor buffer.
 
 ## Run
 
@@ -33,19 +33,28 @@ setting that selects an executable.
 
 1. Select one nonempty range in a workspace file. Run **AW: Review Selected
    Text**, enter the instruction, and confirm the chosen Session and model.
-2. The owner receives the instruction and the relative path, zero-based UTF-16
-   range, document version, selected text and its SHA-256. Only the selected
-   text is newly disclosed; the existing Agent conversation remains its context.
-3. Review the before/after selection in the read-only diff. The replacement
-   uses the captured document's line ending. Choose **Apply to buffer** to
-   perform one version-checked editor edit; **Discard** or dismissal does
-   not apply it. Save separately if desired. A changed version, even after
-   undo, is a conflict, not an invitation to overwrite or rebase.
+   For multiple files, use **AW: Add Selected Text to Review** in each
+   document, then **AW: Review Collected Selections**. Collect one range per
+   distinct file in the same workspace folder (up to 16, within the shared
+   64 KiB Input limit).
+2. The owner receives the instruction and each relative path, zero-based
+   UTF-16 range, document version, selected text and its SHA-256. Only the
+   selected text is newly disclosed; the existing Agent conversation remains
+   its context. A single strict answer contains one replacement per range in
+   the original order.
+3. Review each before/after selection in its read-only diff. Each replacement
+   uses the captured document's line ending. For multiple files, **Review
+   next** displays the next diff without applying any changes. **Apply to
+   buffer(s)** submits one text-only, version-checked WorkspaceEdit after
+   every review; **Discard** or dismissal applies nothing. If any captured
+   document changes or closes, the entire review is refused. Save separately
+   if desired; the editor's own autosave settings still apply.
 
 The progress notification observes the original receipt without polling or
 resubmitting. Cancelling observation only detaches. **AW: Check Original
 Selection Request** reads the same receipt after a disconnect; **AW: Discard
-Local Review** forgets the in-memory selection without cancelling owner work.
+Local Review** forgets collected ranges or an in-memory review without
+cancelling owner work.
 The output channel reports request IDs, not document contents. A reload loses
 the local edit capability. Inspect the saved owner result with
 `aw attach --server-socket PATH --attach-receipt REQUEST_ID`; select the
@@ -53,7 +62,7 @@ current text again for a new review. No automatic replay or apply occurs.
 
 The example deliberately uses a tool-free owner for buffer-only changes.
 It does not yet embed the full conversation, steering, approvals, tool/Job
-stream or multi-file IDE workflow. The stock owner remains the authority for
+stream or managed-worktree handoff. The stock owner remains the authority for
 its selected account and grants.
 
 ## Qualification
@@ -66,9 +75,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py -
 
 This runs the actual stock owner, CLI attachment, Node consumer, and loopback
 Responses provider. A small editor-port fixture substitutes only the editor
-transaction. It checks unsaved Unicode range disclosure, the strict result,
-one buffer replacement, conflict on concurrent typing, exact schema identity,
-receipt recovery after restart, and unchanged on-disk bytes.
+transaction. It checks two unsaved Unicode ranges, one strict result and
+one two-file edit, refusal of the whole next review when the second document
+changes, exact schema identity, receipt recovery and unchanged on-disk bytes.
 
 For the real desktop workflow, pass the VS Code desktop executable (not the
 shell launcher) and use a host with Xvfb:
@@ -80,8 +89,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py \
 
 The optional run creates a disposable profile and development host with a
 loopback debugger. It exercises the extension's real instruction, consent,
-diff and apply commands on an unsaved document; the second review detects
-concurrent typing. The same owner fixture verifies both original receipts after
+diff and apply commands on two unsaved documents; the second review detects
+concurrent typing in one document and preserves both. The same owner fixture verifies both original receipts after
 restart. Keep this test in an isolated execution environment. Host-specific
 desktop flags can be supplied with `--vscode-arg=FLAG`; no desktop package or
 normal user configuration is changed. VS Code 1.149.0 passed on L5.

@@ -29,27 +29,31 @@ class SelectionProvider(Responses):
         assert schema["type"] == "json_schema" and schema["strict"] is True
         assert schema["schema"] == {
             "type": "object", "properties": {
-                "replacement": {"type": "string"}, "explanation": {"type": "string"}},
-            "required": ["explanation", "replacement"], "additionalProperties": False}
+                "replacements": {"type": "array", "items": {"type": "string"}},
+                "explanation": {"type": "string"}},
+            "required": ["explanation", "replacements"], "additionalProperties": False}
         user = [item for item in request["input"] if item.get("role") == "user"][-1]
         assert isinstance(user["content"], str), user
         proposal = json.loads(user["content"].split("\n", 1)[1])
-        text = ("unsaved-" if number == 1 else "replacement-") + server.marker
         assert number in (1, 2), number
-        version = proposal["document"]["version"]
-        assert isinstance(version, int) and version > 0
+        texts = (["unsaved-", "helper-"] if number == 1 else ["replacement-", "helper replacement-"])
+        assert len(proposal["documents"]) == len(texts)
         server.prompts.append(user["content"])
-        assert proposal["document"] == {
-            "path": "example.txt", "version": version, "text": text,
-            "sha256": sha256(text.encode()).hexdigest(),
-            "range": {"start": {"line": 0, "character": 3},
-                      "end": {"line": 0, "character": 3 + len(text)}}}
+        for document, path, start in zip(proposal["documents"], ["example.txt", "helper.txt"], texts, strict=True):
+            text = start + server.marker
+            version = document["version"]
+            assert isinstance(version, int) and version > 0
+            assert document == {
+                "path": path, "version": version, "text": text,
+                "sha256": sha256(text.encode()).hexdigest(),
+                "range": {"start": {"line": 0, "character": 3},
+                          "end": {"line": 0, "character": 3 + len(text)}}}
         assert "disk-only" not in user["content"]
-        replacement = ("replacement-" + server.marker + "\nsecond line" if number == 1
-                       else "second replacement-" + server.marker)
+        replacements = (["replacement-" + server.marker + "\nsecond line", "helper replacement-" + server.marker]
+                        if number == 1 else ["second replacement-" + server.marker, "second helper-" + server.marker])
         time.sleep(0.5)
         yield {"type": "response.output_text.delta",
-               "delta": json.dumps({"replacement": replacement, "explanation": "Replace the selected text."})}
+               "delta": json.dumps({"replacements": replacements, "explanation": "Replace the selected text."})}
         yield {"type": "response.completed", "response": {
             "status": "completed", "usage": {"input_tokens": 7, "output_tokens": 2}}}
 
@@ -133,8 +137,9 @@ def exercise(root, aw, provider, vscode=None, vscode_args=()):
     env = owner_env(root)
     workspace = root / "workspace"
     workspace.mkdir()
-    source = workspace / "example.txt"
-    source.write_text("disk-only original\n")
+    sources = [workspace / name for name in ("example.txt", "helper.txt")]
+    for source in sources:
+        source.write_text("disk-only original\n")
     socket = root / "owner.sock"
     args = [aw, "agent", "--server-socket", socket, "--server-control",
             "--server-control-writes", "none", "--server-control-turns",
@@ -179,14 +184,14 @@ def exercise(root, aw, provider, vscode=None, vscode_args=()):
                 assert status["found"] and status["turn"]["id"] == expected["turn_id"], status
                 changed = {**original, "output_schema": {**original["output_schema"], "title": "Other"}}
                 call({"op": "prompt", **changed}, error=409)
-        assert provider.calls == 2 and source.read_text() == "disk-only original\n"
+        assert provider.calls == 2 and all(source.read_text() == "disk-only original\n" for source in sources)
 
     with owner("--session-id", observed["receipts"][0]["session_id"]):
         for request, expected in zip(observed["requests"], observed["receipts"], strict=True):
             assert receipt(request["input"]["request_id"]) == expected
-    assert provider.calls == 2 and source.read_text() == "disk-only original\n"
-    print("PASS: original unsaved UTF-16 range and strict replacement schema reached the owner; "
-          "one versioned buffer edit, concurrent edit refused, both receipts recovered after restart. "
+    assert provider.calls == 2 and all(source.read_text() == "disk-only original\n" for source in sources)
+    print("PASS: original unsaved UTF-16 ranges and strict replacement schema reached the owner; "
+          "one two-file edit transaction, stale second document refused without editing either, both receipts recovered after restart. "
           "Two fixture model calls and zero disk edits.")
 
 

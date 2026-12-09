@@ -1,10 +1,12 @@
 const vscode = require("vscode");
 const path = require("node:path");
 const { Owner } = require("./owner.cjs");
-const { captureSelection, unchanged, prepareSelection, acceptReceipt, reviewResult, applySelection } = require("./selection.cjs");
+const { captureSelection, validateSelections, requireCurrent, prepareReview,
+  acceptReceipt, reviewResult, applyReview } = require("./selection.cjs");
 
 function activate(context) {
   let pending, busy = false;
+  let collected = [];
   const previews = new Map();
   const output = vscode.window.createOutputChannel("AW Selection");
   const scheme = "aw-selection-review";
@@ -36,27 +38,37 @@ function activate(context) {
           { wait: true, signal: abort.signal })).receipt;
       } finally { subscription.dispose(); }
     });
-    const result = reviewResult(original.request, original.run, receipt, original.capture);
+    const result = reviewResult(original.request, original.run, receipt, original.captures);
     if (!result) {
       vscode.window.showInformationMessage("No settled result yet. Check the original request; nothing was resubmitted.");
       return;
     }
-    const { capture, request } = original;
-    const name = path.basename(capture.path);
-    const uri = side => vscode.Uri.from({ scheme, path: `/${request.input.request_id}/${side}/${name}` });
-    const before = uri("before"), after = uri("after");
+    const { changes, explanation } = result;
+    const { request } = original;
     previews.clear();
-    previews.set(before.toString(), capture.text);
-    previews.set(after.toString(), result.text);
-    await vscode.commands.executeCommand("vscode.diff", before, after, `AW: ${capture.path} (selection review)`);
-    const choice = await vscode.window.showInformationMessage(
-      result.explanation.slice(0, 600) || "Review the proposed replacement.", "Apply to buffer", "Discard");
-    if (choice === "Apply to buffer") {
-      if (capture.document.isClosed) throw new Error("The original document closed. No edit was made.");
-      const editor = await vscode.window.showTextDocument(capture.document);
-      await applySelection(capture, editor, result.text);
+    for (let i = 0; i < changes.length; i++) {
+      const { capture, text } = changes[i];
+      const name = path.basename(capture.path);
+      const uri = side => vscode.Uri.from({ scheme, path: `/${request.input.request_id}/${i}/${side}/${name}` });
+      const before = uri("before"), after = uri("after");
+      previews.set(before.toString(), capture.text);
+      previews.set(after.toString(), text);
+      await vscode.commands.executeCommand("vscode.diff", before, after, `AW: ${capture.path} (selection review)`);
+      const last = i + 1 === changes.length;
+      const accept = last ? (changes.length === 1 ? "Apply to buffer" : "Apply to buffers") : "Review next";
+      const choice = await vscode.window.showInformationMessage(
+        `Review ${i + 1}/${changes.length}: ${capture.path}. ${explanation.slice(0, 600)}`, accept, "Discard");
+      if (choice !== accept) {
+        pending = undefined;
+        return;
+      }
     }
-    // Dismissal is also a non-apply decision. Never save the document.
+    await applyReview(result, changes => {
+      const edit = new vscode.WorkspaceEdit();
+      for (const { capture, text } of changes) edit.replace(capture.document.uri, capture.range, text);
+      return vscode.workspace.applyEdit(edit);
+    });
+    // No explicit save; editor autosave policy remains independent.
     pending = undefined;
   }
 
@@ -71,37 +83,56 @@ function activate(context) {
     }));
   }
 
-  command("awSelection.review", async () => {
-    if (pending) throw new Error("Check or discard the retained original request first.");
+  function currentSelection() {
     const editor = vscode.window.activeTextEditor;
     const folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
     if (!folder || editor.document.uri.scheme !== "file")
       throw new Error("Select text in a local workspace file.");
-    const client = owner();
     const relative = path.relative(folder.uri.fsPath, editor.document.uri.fsPath);
-    const capture = captureSelection(editor, relative);
+    return { ...captureSelection(editor, relative), folder: folder.uri.toString() };
+  }
+
+  function requireNoPending() {
+    if (pending) throw new Error("Check or discard the retained original request first.");
+  }
+
+  async function submit(captures) {
+    requireNoPending();
+    validateSelections(captures);
+    requireCurrent(captures);
+    const client = owner();
     const instruction = await vscode.window.showInputBox({ prompt: "What should change in the selection?" });
     if (!instruction?.trim()) return;
-    const view = await client.snapshot();
-    const request = prepareSelection(view, capture, instruction);
+    const request = prepareReview(await client.snapshot(), captures, instruction);
     const consent = await vscode.window.showWarningMessage(
-      `Send the selected unsaved text and relative path to AW Session ${request.input.session_id}, model ${request.input.account_id}/${request.input.model}?`,
-      { modal: true }, "Send selection");
+      `Send selected unsaved text and relative paths from ${captures.length} file(s) to AW Session ${request.input.session_id}, model ${request.input.account_id}/${request.input.model}?`,
+      { modal: true, detail: captures.map(c => c.path).join("\n") }, "Send selection");
     if (!consent) return;
-    if (!unchanged(capture, editor)) throw new Error("The selected document changed. Select the current text again.");
-    // Retain identity before submission; no transport error can trigger a second submit.
-    pending = { owner: client, capture, request };
+    requireCurrent(captures);
+    pending = { owner: client, captures, request };
+    if (captures === collected) collected = [];
     output.appendLine(`Selection request ${request.input.request_id} · ${request.input.session_id}/${request.input.branch_id}`);
     pending.run = acceptReceipt(request, await client.submit(request));
     await inspect();
+  }
+
+  command("awSelection.review", () => submit([currentSelection()]));
+  command("awSelection.collect", async () => {
+    requireNoPending();
+    const next = [...collected, currentSelection()];
+    validateSelections(next);
+    requireCurrent(next);
+    collected = next;
+    vscode.window.showInformationMessage(`AW: ${collected.length} selected file(s) collected. Review collected selections to submit them together.`);
   });
+  command("awSelection.reviewCollected", () => submit(collected));
   command("awSelection.recover", inspect);
   command("awSelection.discard", async () => {
-    if (!pending) return;
+    if (!pending && !collected.length) return;
     const choice = await vscode.window.showWarningMessage(
       "Discard local selection review? This does not cancel or undo the owner’s work.",
       { modal: true }, "Discard");
-    if (choice) pending = undefined;
+    if (choice) { pending = undefined; collected = []; }
   });
 }
 

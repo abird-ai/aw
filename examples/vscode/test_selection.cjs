@@ -1,61 +1,68 @@
 // Run through test_editor_selection.py against a real AW owner.
-// Only the VS Code editor port is substituted; no provider/owner/receipt mocks.
+// Only the editor transaction is substituted.
 const assert = require("node:assert/strict");
 const { Owner } = require("./owner.cjs");
-const { captureSelection, prepareSelection, acceptReceipt, reviewResult, applySelection } = require("./selection.cjs");
+const { captureSelection, prepareReview, acceptReceipt, reviewResult, applyReview } = require("./selection.cjs");
+
+const prefix = "🕊 ";
+function buffer(path, text, eol) {
+  const suffix = eol === 2 ? "\r\nkeep this line" : "\nkeep this line";
+  const state = { text: prefix + text + suffix };
+  const range = { start: { line: 0, character: prefix.length },
+    end: { line: 0, character: prefix.length + text.length }, isEmpty: false };
+  const document = {
+    uri: { toString: () => "file:///workspace/" + path }, version: 7, eol, isClosed: false,
+    getText: selection => state.text.slice(selection.start.character, selection.end.character),
+  };
+  return { path, suffix, state, editor: { document, selection: range, selections: [range] } };
+}
 
 async function main() {
   const [executable, socket, marker] = process.argv.slice(2);
   const client = new Owner(executable, socket);
-  const prefix = "🕊 ";
-  const original = "unsaved-" + marker;
-  const suffix = "\r\nkeep this line";
-  const range = { start: { line: 0, character: prefix.length },
-    end: { line: 0, character: prefix.length + original.length }, isEmpty: false };
-  let buffer = prefix + original + suffix;
-  let edits = 0;
-  const document = {
-    uri: { toString: () => "file:///workspace/example.txt" }, version: 7, eol: 2,
-    isClosed: false, getText: selection => buffer.slice(selection.start.character, selection.end.character),
-  };
-  const editor = {
-    document, selection: range, selections: [range],
-    async edit(build) {
-      build({ replace(selection, text) {
-        edits++;
-        buffer = buffer.slice(0, selection.start.character) + text + buffer.slice(selection.end.character);
-        document.version++;
-      }});
-      return true;
-    },
-  };
-  const captured = captureSelection(editor, "example.txt");
-  const first = prepareSelection(await client.snapshot(), captured, "Replace the selected text.");
+  const files = [buffer("example.txt", "unsaved-" + marker, 2), buffer("helper.txt", "helper-" + marker, 1)];
+  const capture = () => files.map(f => captureSelection(f.editor, f.path));
+  const contents = () => files.map(f => f.state.text);
+  let transactions = 0;
+  function transact(changes) {
+    transactions++;
+    for (const { capture, text } of changes) {
+      const file = files.find(f => f.editor.document === capture.document);
+      const { start, end } = capture.range;
+      file.state.text = file.state.text.slice(0, start.character) + text + file.state.text.slice(end.character);
+      file.editor.document.version++;
+    }
+    return true;
+  }
+
+  const captured = capture();
+  const first = prepareReview(await client.snapshot(), captured, "Replace the selected text.");
   await assert.rejects(client.submit({ ...first, expected_instance: "0".repeat(64) }), /instance changed/);
   assert.equal((await client.receipt(first.input.request_id)).receipt, null);
   const accepted = acceptReceipt(first, await client.submit(first));
   const firstReceipt = (await client.receipt(first.input.request_id, { wait: true })).receipt;
   const reviewed = reviewResult(first, accepted, firstReceipt, captured);
-  assert.equal(reviewed.text, "replacement-" + marker + "\r\nsecond line");
-  assert.equal(buffer, prefix + original + suffix);
-  await applySelection(captured, editor, reviewed.text);
-  assert.equal(edits, 1);
-  assert.equal(buffer, prefix + reviewed.text + suffix);
+  const replacements = ["replacement-" + marker + "\r\nsecond line", "helper replacement-" + marker];
+  assert.deepEqual(reviewed.changes.map(change => change.text), replacements);
+  assert.deepEqual(contents(), captured.map((c, i) => prefix + c.text + files[i].suffix));
+  await applyReview(reviewed, transact);
+  assert.equal(transactions, 1);
+  assert.deepEqual(contents(), replacements.map((text, i) => prefix + text + files[i].suffix));
 
-  // The next proposal uses the current unsaved buffer; concurrent typing must win.
-  range.end.character = prefix.length + ("replacement-" + marker).length;
-  const next = captureSelection(editor, "example.txt");
-  const second = prepareSelection(await client.snapshot(), next, "Revise the new selection.");
-  await client.submit(second); // Deliberately discard the acceptance; recover by original key.
-  buffer = "concurrent edit: " + buffer;
-  document.version++;
-  const concurrent = buffer;
+  for (let i = 0; i < files.length; i++)
+    files[i].editor.selection.end.character = prefix.length + replacements[i].split(/\r?\n/)[0].length;
+  const next = capture();
+  const second = prepareReview(await client.snapshot(), next, "Revise the new selection.");
+  await client.submit(second); // Discard acceptance; recover by original key.
+  files[1].state.text = "concurrent edit: " + files[1].state.text;
+  files[1].editor.document.version++;
+  const concurrent = contents();
   const secondReceipt = (await client.receipt(second.input.request_id, { wait: true })).receipt;
   const result = reviewResult(second, undefined, secondReceipt, next);
-  assert.equal(result.text, "second replacement-" + marker);
-  await assert.rejects(applySelection(next, editor, result.text), /document changed/);
-  assert.equal(buffer, concurrent);
-  assert.equal(edits, 1);
+  assert.deepEqual(result.changes.map(change => change.text), ["second replacement-" + marker, "second helper-" + marker]);
+  await assert.rejects(applyReview(result, transact), /document changed.*helper.txt/);
+  assert.deepEqual(contents(), concurrent);
+  assert.equal(transactions, 1);
   process.stdout.write(JSON.stringify({ requests: [first, second], receipts: [firstReceipt, secondReceipt] }));
 }
 

@@ -128,8 +128,33 @@ was unchanged. The ordinary Node fixture also passed. This optional desktop
 check uses a temporary test driver rather than shipping test hooks or adding
 dependencies. The L5 run used an ephemeral Fontconfig configuration and
 `--no-sandbox` inside the isolated execution runner; the normal editor
-configuration was untouched. Full IDE interaction, multi-file/worktree
-handoff and hosted delivery remain open.
+configuration was untouched.
+
+#### Multi-file IDE review
+
+The selection consumer now uses one ordered set of captured ranges, one strict
+answer schema and one text-only, version-checked WorkspaceEdit for both
+single- and multi-file review. The user explicitly collects at most one
+range per file in one workspace folder. Each diff is reviewed before the
+final apply decision; any changed or closed captured document refuses the
+entire review. No new Rust code, runtime or tool grant is needed.
+
+The existing [owner fixture](../../../examples/sdk-client/test_editor_selection.py)
+passed in both Node and the real VS Code 1.149.0 development host. One Turn
+proposed two replacements in different documents (CRLF and LF); both exact
+diffs were reviewed and applied together. A second Turn proposed two more
+replacements; concurrent typing in the second document refused both.
+Both original receipts and exact prompt identities were recovered after
+owner restart. Each run made two fixture model requests and zero disk edits.
+
+Next: reuse Git capture and managed checkout primitives for a reviewed
+worktree handoff. The current Git SourceDriver captures final allowed
+working-tree content, not a separate staged tree; its source checkpoint
+semantics must remain intact. Managed child creation currently requires
+a clean parent. Preserve the original index, distinguish staged from
+unstaged changes, and select untracked files explicitly rather than silently
+broadening either existing contract. Full IDE interaction and hosted delivery
+also remain open.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)
