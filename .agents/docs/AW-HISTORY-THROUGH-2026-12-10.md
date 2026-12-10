@@ -2,7 +2,7 @@
 
 Companion to the [current comprehensive takeover](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md). This is a navigation and exact provenance record, not a second plan or an acceptance report.
 
-Cut: signed L5 implementation checkpoint `d8a4cde4f1c203e5f8cb848cca65b34716682784` (after the earlier `9f37b92` cut). Complete first-parent chain: **918 commits** from `5618a81c56c2c214af624d313ea119e30156e26f`. All four later implementation cuts are committed (see main handoff §§6–8). The following documentation commit records this handoff and cannot include its own hash. The previous authorized push verified all 14 new signatures; the complete ledger is commit metadata, not a fresh signature audit of the entire historical repository. All 143 original archived Markdown paths were enumerated. No reserved UX subtree was enumerated or read.
+Cut: signed L5 implementation/fixture checkpoint `5627f2a9853c473ae1b2c1149b8de4f673658cc6` (after prior published `abf9d718a22fec7b7cbc8429593da6c46ec64990`). Complete first-parent chain through the latest source/fixture checkpoint: **923 commits** from `5618a81c56c2c214af624d313ea119e30156e26f`. All four latest source/fixture signatures verified. The documentation reconciliation follows; see main §8 and verify actual HEAD/upstream. This ledger is commit metadata, not a new signature audit of historical commits. All 143 original archived Markdown paths retained; no reserved UX subtree enumerated or read.
 
 ## 1. Read the original detailed design and chronology
 
@@ -763,7 +763,7 @@ See the current handoff §5 for exact implementation and qualification of each s
 | 917 | `4fbdbe7a4de31dc0622be9adb6c4c27cdb530c28` | 2026-12-10 | feat(examples): qualify isolated task recovery and reviewed draft publication |
 | 918 | `d8a4cde4f1c203e5f8cb848cca65b34716682784` | 2026-12-10 | feat(owner): resume proven unstarted private text Inputs |
 
-## 6. Complete first-parent commit ledger (positions 1–918)
+## 6. Complete first-parent commit ledger (positions 1–923)
 
 Exact Git commit metadata as of the signed HEAD above. Each row contains first-parent position, full object ID, author date and subject. The same object can be inspected with Git in the existing main checkout, excluding reserved paths from any diff. An old subject is not current authority or evidence that the behavior still ships.
 
@@ -1686,6 +1686,618 @@ Exact Git commit metadata as of the signed HEAD above. Each row contains first-p
 0916 c4fc33be0e9beeab2e24acd1186815d47c32cc54 2026-12-10 fix(process): flush short retained output batches during execution
 0917 4fbdbe7a4de31dc0622be9adb6c4c27cdb530c28 2026-12-10 feat(examples): qualify isolated task recovery and reviewed draft publication
 0918 d8a4cde4f1c203e5f8cb848cca65b34716682784 2026-12-10 feat(owner): resume proven unstarted private text Inputs
+0919 abf9d718a22fec7b7cbc8429593da6c46ec64990 2026-12-10 docs(handoff): reconcile hosted and input recovery checkpoints
+0920 9e1c85e300d5d41c2b43397c158b2c2dd570bcc0 2026-12-10 feat(awnet): qualify protected remote Workspace reads and Agent grants
+0921 9f51752a055bc31f48084266bbd73117d80fa919 2026-12-10 feat(workspace): bind native remote Files, Git and Agent documents
+0922 56db9cfa473a8fdaa5b86fa94bb26cc20a3be901 2026-12-10 feat(web): retain remote Workspace and Agent views by exact source
+0923 5627f2a9853c473ae1b2c1149b8de4f673658cc6 2026-12-10 test(workspace): qualify real remote clients through writer handoff and revocation
 ```
 
-Reproduce the ledger: `git log --first-parent --reverse --format='%H %as %s' d8a4cde4f1c203e5f8cb848cca65b34716682784`. Do not run a broad tree/path or staged-entry inspection that touches the reserved UX plan. See the live plan and tests for actual later changes.
+Reproduce the full ledger: `git log --first-parent --reverse --format='%H %as %s' 5627f2a9853c473ae1b2c1149b8de4f673658cc6`. Do not run a broad tree/path or staged-entry inspection that touches the reserved UX plan. See the live plan and tests for actual later changes.
+
+
+## 7. Published handoff and owner-priority refresh — 10 December 2026
+
+Position 919, `abf9d718a22fec7b7cbc8429593da6c46ec64990` — docs(handoff): reconcile hosted and input recovery
+checkpoints. This was the signed documentation commit after the 918-entry
+implementation ledger; the five new commits were pushed and remote main
+independently verified equal to local HEAD. The prior ledger remains the
+implementation cut, not an omission of source changes.
+
+The owner subsequently prioritized Toolset builder, shared runtime (defer
+native Windows/macOS), Workspace views, DL-200, then remaining live harness.
+Toolset 36/36 and shared/Linux runtime 128/128 nondeferred (128/135 overall)
+are qualified at the existing source pins; no production source changed.
+The seven deferred rows remain unchecked. See the [current order and next
+steps](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first),
+[Toolset closeout](../plans/ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10),
+[shared runtime closeout](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#scoped-sharedlinux-closeout--2026-12-10),
+[Workspace views](../plans/workspace-views/TODO.md) and
+[DL-200](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md).
+The 49 live harness open entries in §3 remain unchanged; that work is paused
+except shared prerequisites in the original owners. The source-plan line
+ranges in §2 remain valid. The current prompt and handoff have been updated,
+and the older coding continuation is retained under §10.4. These later
+documentation updates are unstaged on L5 at this cut; no new publication
+or root coordinator queue reconciliation performed.
+
+## 8. Current Workspace views and DL-200 reading map — latest 10 December cut
+
+All section ranges are inclusive at the current L5 cut. Read the original
+files rather than copying superseded designs. Never follow historical
+instructions to inspect the reserved UX subtree. These source links are
+part of the current handoff and supplement the original harness map in §2.
+
+### [workspace-views/README.md](../plans/workspace-views/README.md) — 874 lines
+
+| Lines | Section |
+|---|---|
+| 3–16 | Read-only Agent views and composable Files/Git |
+| 17–50 | Design |
+| 51–80 | Decisions |
+| 81–137 | Scoped native Files containers |
+| 138–197 | Native Git containers |
+| 198–242 | Browser read-only Agent views |
+| 243–284 | Scoped browser Files/Git containers |
+| 285–345 | Publication screening and disposition — 2026-10-17 |
+| 346–409 | Authenticated HTTP and real presence — signed source `2c0742506bb9e2620c4152585021262c3c7345b5` |
+| 410–434 | Native acceptance added during the same screening |
+| 435–472 | Docking — bounded same-window reparenting |
+| 473–863 | Cross-window docking contract — File and immutable Review baseline delivered |
+| 864–874 | References |
+
+### [workspace-views/TODO.md](../plans/workspace-views/TODO.md) — 404 lines
+
+| Lines | Section |
+|---|---|
+| 1–9 | TODO — Read-only Agent views and composable Files/Git |
+| 10–31 | Owner-priority checkpoint — 2026-12-10 |
+| 32–33 | Committed |
+| 34–38 | `47ee8a03abecbb3aee84a49c0a590096d76ed1a7` — accepted design checkpoint |
+| 39–52 | `1c2ec6eff437f506fd2ea404ed6dcc3cf66c22a3` — native read-only Agent views |
+| 53–57 | `2809fa58902df4dd9a23fb5a9a8fbd5e57d43189` — asynchronous Find completion |
+| 58–63 | `3b0dbb502005570cca30e2cd52cba60c052f3587` — Find intent and request lifetimes |
+| 64–68 | `6b96f010995ffa49414486ae63234a90ec9102e6` — retained Windows directory bindings |
+| 69–79 | `3851dbffd808491916e07a3642422bd0f7b465b0` — native scoped Files containers |
+| 80–84 | `491f3665b4de7f9fce3cfb4b4a14066d80e205d2` — retained repository identities |
+| 85–96 | `b33a4183f6032a024d1b73409d2c9134ea0aab24` — native scoped Git containers |
+| 97–106 | `a0ffa3ec9e3fb3d3c713d8cea1a8c694543d002e` — browser read-only Agent tabs |
+| 107–113 | `68629d8ddcdba4bb502ef21ea04d5bae006f5fdd` — explicit browser draft targets |
+| 114–123 | `94697a7899ae52eb11167519c9abc05ee3517756` — reachable draft consent and final browser acceptance |
+| 124–133 | `57a6059a1d401186ffdf1ecbd4080645290a3063` — scoped browser Files/Git views |
+| 134–144 | `0159f0b119779f74b22d93d2ecd552306bbd7584` — bounded merged editors and final browser acceptance |
+| 145–153 | `2c0742506bb9e2620c4152585021262c3c7345b5` — measured real HTTP publication and shared-draft presence correctness |
+| 154–162 | `e06ffa7007997310bac2c5e5c14938fde92dc320` — same-window browser reparenting substrate |
+| 163–171 | `7de865852df747d0c3280c96180ef5dacbc6c8f2` — owner-mediated File-only cross-window docking |
+| 172–179 | `00559eb070cc07bd96956f8d6b23fe9394202ca5` — immutable Git Review cross-window docking |
+| 180–188 | `41e66c4ae115c48b450166fc5feec7c57c1fcec1` — bounded read-only presentation continuity across windows |
+| 189–197 | `e5589196e88ada25250b97d5fca3d693f23c2415` — receiver-confirmed browser docking lifecycle |
+| 198–205 | `0efea351cfb6f95d839ceb051e638f53a56cd28a` — explicit same-owner independent browser-profile pairing |
+| 206–214 | `c98987a4158ba7f71e58e5a83cab378f36a7e9be` — same-owner Unix native second-terminal docking |
+| 215–222 | `bd87e5dbb1c8fc745397b9a7066ef05906c07366` — opt-in owner-independent Unix PTY broker |
+| 223–230 | `635e1ec6e6763caf438999b1551932b5e37bfa81` — reversible original PTY reader gate (Linux) |
+| 231–236 | `a1100a9d344c5835eb73dedc673e55570ad17219` — atomic PTY-master plus pidfd escrow (kernel-only) |
+| 237–244 | `2feaa78bb4927ed0a3e9d0658fd7eff2cdeb505a` — Linux live PTY migration prerequisites (not yet product migration) |
+| 245–252 | `207c55215ec15407946e25c34e0f3aefdbaff345` — bounded paused-PTY checkpoint and staged owner FD escrow |
+| 253–259 | `62f3735aedf07e364a98bc2453e1d7f33c83a3c3` — exact pidfd exit facts, custody still pending |
+| 260–267 | `7ced795768d1cdf07f42f5ca9af8a42aefc9695d` — guarded local source release and passive parent custody |
+| 268–272 | `2b8d76985100ec784f96ae0284a232612cb19413` — reproducible independent native PTY fixtures |
+| 273–277 | `9f1cc28f0b16b7d831d1387fb3e392806dfe91d7` — inert adopted PTY reactor |
+| 278–282 | `11999aaa9d0055aa5c8f89f76b1d465e6931ed53` — retire readers when descendants hold the slave |
+| 283–286 | `a0c64c9efc26d926c32d6fa54cad98746b9c22c0`, `c51c681f653622da3eb49c8cf6bf6d151fcc8e57` — strict native lint coverage |
+| 287–294 | `9d82f1a742e35ab2c0c36385c8ef31a03a73b056` — Linux original-shell custody transaction |
+| 295–300 | `65f04caa5305e37671b818e3e9995089b7acc1d6` — real different-UID admission refusal |
+| 301–312 | `c9aaf0e0d311ba905f55875147392a071f64b037` — delegated browser authority and Surface lifecycle |
+| 313–325 | Uncommitted |
+| 326–401 | Tests and verification |
+| 402–404 | Deferred |
+
+### [workspace-views/REMOTE-DEVICE-TRUST.md](../plans/workspace-views/REMOTE-DEVICE-TRUST.md) — 675 lines
+
+| Lines | Section |
+|---|---|
+| 1–11 | Remote-device trust / remote-view backend checkpoint — 2026-11-14 |
+| 12–61 | 1. Durable trust lease — SQLite v35 |
+| 62–85 | 2. Device-auth grant issuance — additive protocol |
+| 86–129 | 3. Protected AwNet read protocol |
+| 130–183 | 4. Evidence on the current uncommitted tree |
+| 184–202 | 5. Remote Workspace projection parity — 2026-11-15 |
+| 203–221 | 6. Trusted host admission primitive — 2026-11-15 |
+| 222–268 | 7. Private grant loader, registry and read router — 2026-11-15 |
+| 269–289 | 8. ActiveTarget follower/pin browser integration — 2026-11-15 |
+| 290–308 | 9. Production server CLI enablement — 2026-11-15 |
+| 309–336 | 10. Still open before remote views are a product feature |
+| 337–342 | 11. Real two-AwNode production gate checkpoint — 2026-11-15 |
+| 343–375 | 11.1 Production authority established |
+| 376–391 | 11.2 Protected service lifetime and rendezvous hardening |
+| 392–428 | 11.3 Current blocker: first protected read from live web owner |
+| 429–441 | 11.4 Not yet accepted |
+| 442–514 | 12. Protected-read framing and real two-node qualification — 2026-12-10 |
+| 515–605 | 13. Immediate rematch and resident denial — 2026-12-10 |
+| 606–675 | 14. Exact persisted grant management — 2026-12-10 |
+
+### [workspace-views/DELEGATED-BROWSER-AUTHORITY.md](../plans/workspace-views/DELEGATED-BROWSER-AUTHORITY.md) — 668 lines
+
+| Lines | Section |
+|---|---|
+| 1–5 | Delegated browser read authority |
+| 6–25 | Boundary |
+| 26–41 | Admission and revalidation |
+| 42–47 | Lifecycle |
+| 48–60 | Non-authority |
+| 61–90 | Owner-side checkpoint — 2026-11-14 |
+| 91–171 | Distinct-Actor Agent-branch docking checkpoint — 2026-11-14 |
+| 172–229 | Shipping Solid integration checkpoint — 2026-11-14 |
+| 230–305 | Distinct-Actor live-browser acceptance — 2026-11-14 |
+| 306–367 | File + immutable Review authority substrate — 2026-11-14 |
+| 368–372 | File + immutable Review distinct-Actor HTTP lifecycle — 2026-11-14 |
+| 373–392 | Trusted source composition |
+| 393–430 | Shared lifecycle |
+| 431–471 | HTTP/race verification |
+| 472–477 | File + immutable Review CLI/Solid delegation checkpoint — 2026-11-14 |
+| 478–495 | Trusted Team configuration |
+| 496–518 | Owner-only source navigator |
+| 519–542 | Browser resource lifetime |
+| 543–560 | Shipping Solid controls |
+| 561–599 | Verification |
+| 600–668 | File + immutable Review live-browser acceptance — 2026-11-14 |
+
+### [workspace-views/NATIVE-PTY-CUSTODY.md](../plans/workspace-views/NATIVE-PTY-CUSTODY.md) — 135 lines
+
+| Lines | Section |
+|---|---|
+| 4–10 | Linux original-PTY custody |
+| 11–27 | Native operation |
+| 28–60 | Custody transaction |
+| 61–89 | Failure and recovery |
+| 90–116 | Tests and verification |
+| 117–135 | Different-UID runtime gate |
+
+### [workspace-views/LIVE-PTY-MIGRATION.md](../plans/workspace-views/LIVE-PTY-MIGRATION.md) — 126 lines
+
+| Lines | Section |
+|---|---|
+| 1–2 | Live Workspace PTY → persistent broker |
+| 3–27 | Current Linux custody — `9d82f1a` |
+| 28–35 | Decision |
+| 36–45 | Verified kernel prerequisite |
+| 46–67 | Verified original-reader quiescence |
+| 68–98 | Bounded checkpoint and reversible kernel stage — signed `207c552` |
+| 99–108 | Ownership invariants |
+| 109–123 | Historical implementation gates at the prerequisite checkpoint |
+| 124–126 | Acceptance criterion |
+
+### [workspace-views/ADOPTED-CHILD-LIFECYCLE.md](../plans/workspace-views/ADOPTED-CHILD-LIFECYCLE.md) — 167 lines
+
+| Lines | Section |
+|---|---|
+| 4–8 | Adopted PTY child lifecycle |
+| 9–32 | Kernel contract |
+| 33–62 | Local source release — implemented Rust primitive |
+| 63–81 | Adopted reactor — implemented |
+| 82–116 | Production custody transaction — integrated on Linux |
+| 117–167 | Tests and verification |
+
+### [workspace-views/NEXT-AGENT.md](../plans/workspace-views/NEXT-AGENT.md) — 217 lines
+
+| Lines | Section |
+|---|---|
+| 1–27 | Next agent — real two-AwNode remote Workspace acceptance |
+| 28–44 | Read first |
+| 45–62 | Revalidate before editing |
+| 63–74 | Mission |
+| 75–127 | Current executed checkpoint |
+| 128–138 | Server grant policy |
+| 139–152 | Server read service |
+| 153–177 | Required proof |
+| 178–191 | Preservation assertions |
+| 192–201 | Browser forwarding contract |
+| 202–217 | Do not do |
+
+### [docs/BROWSER-WORKSPACE.md](BROWSER-WORKSPACE.md) — 375 lines
+
+| Lines | Section |
+|---|---|
+| 1–2 | Browser workspace |
+| 3–33 | Read-only Agent tabs |
+| 34–79 | Independent Files/Git views |
+| 80–95 | Recover a prompt, steer it, queue a follow-up or stop its run |
+| 96–101 | Attach media to a private prompt |
+| 102–107 | Request a structured final answer |
+| 108–115 | Answer a question during an active Turn |
+| 116–127 | Approve a native file write |
+| 128–140 | Approve a Bash command |
+| 141–146 | Ask a side question while a Turn works |
+| 147–237 | Read-only File and immutable Git Review cross-window handoff |
+| 238–245 | Current Phase 62/63 Solid Agent parity and rich rendering |
+| 246–272 | Current post-Phase37 design-adaptation contract |
+| 273–276 | Post-Phase59 CodeMirror file-visibility hardening |
+| 277–292 | Enable only what the owner intends |
+| 293–298 | Layout and usable content |
+| 299–308 | Human file/Git reads |
+| 309–324 | Terminal behavior and limits |
+| 325–336 | Websites are bounded external content |
+| 337–342 | Activity and session metrics |
+| 343–348 | Keyboard, accessibility and account continuity |
+| 349–362 | Validation |
+| 363–370 | Phase 7 shared owner note |
+| 371–375 | Phase 10 context wizard and revoke-aware display |
+
+### [docs/AWNET.md](AWNET.md) — 286 lines
+
+| Lines | Section |
+|---|---|
+| 1–4 | AwNet — decentralized node connectivity with federated Domain control |
+| 5–27 | 1. Decision |
+| 28–55 | 2. AwNet is flat connectivity, not global ownership |
+| 56–74 | 3. Federated control plane, decentralized data plane |
+| 75–100 | 4. Direct pairing |
+| 101–120 | 5. QUIC-native transport |
+| 121–139 | 6. Route ladder |
+| 140–155 | 7. Node-to-node cryptographic session |
+| 156–178 | 8. Managed and self-hosted AwNet |
+| 179–184 | 9. Relay economics and openness |
+| 185–199 | 10. Domain federation over AwNet |
+| 200–218 | 11. Capability leases |
+| 219–244 | 12. Consistency model |
+| 245–252 | 13. Workspace authority and failover |
+| 253–254 | 14. Failure domains |
+| 255–257 | Node failure |
+| 258–260 | Route/tunnel failure |
+| 261–263 | Rendezvous outage |
+| 264–266 | Domain authority minority failure |
+| 267–269 | Domain authority quorum loss |
+| 270–272 | Workspace authority loss |
+| 273–275 | Network partition |
+| 276–281 | 15. Availability principle |
+| 282–286 | 16. One-binary rule |
+
+### [docs/WORKSPACE-VIEWS-UX-COMPREHENSIVE-HANDOFF-2026-11-14.md](WORKSPACE-VIEWS-UX-COMPREHENSIVE-HANDOFF-2026-11-14.md) — 1161 lines
+
+| Lines | Section |
+|---|---|
+| 1–25 | Workspace Views + UX comprehensive handoff — 2026-11-14 |
+| 26–27 | 0. Immediate live state |
+| 28–57 | Git / worktree |
+| 58–66 | Queue |
+| 67–84 | Finalized runtime lineage |
+| 85–106 | 1. Non-negotiable operating rules |
+| 107–110 | 2. Exact reading order for a new agent |
+| 111–119 | Repository / current state |
+| 120–137 | UX authority — read-only |
+| 138–148 | Active implementation plan |
+| 149–157 | Older/finalized context when needed |
+| 158–191 | 3. Product / identity model that UI must never blur |
+| 192–196 | 4. UX design chronology — V0 to V1.5 |
+| 197–212 | V0 — Pi-like minimal Agent + three-mode mental model |
+| 213–224 | V1 — tiling |
+| 225–234 | V1.1 — Recents + Activity |
+| 235–239 | V1.2 — Space / machine header |
+| 240–244 | V1.3 — integrated navigation |
+| 245–254 | V1.4 — preserved canonical baseline |
+| 255–290 | V1.5 — current UX target |
+| 291–292 | 5. V1.5 canonical interaction contract |
+| 293–313 | 5.1 Pane maximize / restore |
+| 314–336 | 5.2 File/Diff: three different actions |
+| 337–346 | 5.3 One title owner |
+| 347–371 | 5.4 One existing command palette |
+| 372–380 | 5.5 Agent semantics |
+| 381–389 | 5.6 PTY semantics |
+| 390–420 | 6. Original workspace-views architecture |
+| 421–425 | 7. Implementation chronology |
+| 426–432 | Native Agent views |
+| 433–438 | Native scoped Files |
+| 439–444 | Native scoped Git |
+| 445–450 | Browser read-only Agent |
+| 451–455 | Browser Files/Git |
+| 456–460 | Publication/presence measurement |
+| 461–471 | Browser docking / same-owner continuity |
+| 472–491 | Native terminal / PTY work |
+| 492–505 | Unified Jobs/Agent runtime |
+| 506–507 | 8. Distinct user/Actor delegated browser authority |
+| 508–538 | 8.1 Authority design |
+| 539–556 | 8.2 Agent branch — complete |
+| 557–567 | 8.3 File / immutable Review authority substrate — complete |
+| 568–590 | 8.4 File / Review distinct-Actor HTTP lifecycle — complete |
+| 591–599 | 9. Current uncommitted implementation — preserve exactly |
+| 600–618 | 9.1 `src/team.rs` |
+| 619–630 | 9.2 `src/web/team.rs` + `src/web/workspace.rs` |
+| 631–646 | 9.3 `web/src/workspace-views.js` |
+| 647–663 | 9.4 `web/src/document-docking.js` |
+| 664–676 | 9.5 `web/src/main.jsx` |
+| 677–680 | 9.6 `web/src/styles.css` |
+| 681–712 | 9.7 CLI + Solid delegation checkpoint now recorded |
+| 713–787 | 9.8 Bounded distinct-Actor presentation transfer — implemented, focused green |
+| 788–791 | 10. UX-specific implementation constraints for the dirty File/Review slice |
+| 792–804 | File/Review presentation |
+| 805–814 | Command palette |
+| 815–828 | Focus/draft |
+| 829–834 | 11. Linux PTY truth — do not reopen |
+| 835–839 | `terminal-dock` |
+| 840–843 | persistent start |
+| 844–868 | `terminal-promote` |
+| 869–870 | 12. Permanent Files/Git authority decisions |
+| 871–882 | Files |
+| 883–894 | Git |
+| 895–898 | 13. Validation evidence to carry forward |
+| 899–915 | Current delegated browser authority checkpoint `c9aaf0e` |
+| 916–923 | Current dirty File/Review UI slice |
+| 924–938 | Native/current workspace evidence |
+| 939–943 | 14. Genuine remaining product scope after the dirty File/Review slice |
+| 944–982 | Remote-device trust / remote views — backend matrix implemented, product open |
+| 983–987 | Browser crash / partition semantics |
+| 988–991 | Broker crash/reboot |
+| 992–995 | macOS / Windows PTY custody |
+| 996–1000 | Windows scoped-directory runtime |
+| 1001–1007 | Visual / screenshot acceptance |
+| 1008–1009 | 15. Source map |
+| 1010–1023 | Team / delegated browser authority |
+| 1024–1033 | Shipping browser |
+| 1034–1046 | Identity / authority |
+| 1047–1060 | Native Agent / Files / Git |
+| 1061–1072 | Terminal |
+| 1073–1098 | 16. Recommended next implementation sequence |
+| 1099–1123 | 17. What not to do |
+| 1124–1148 | 18. Accuracy / provenance rule |
+| 1149–1161 | 19. Starting prompt |
+
+### [dl200-unified-jobs-agent-events-2026-11-20/SPEC.md](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md) — 6914 lines
+
+| Lines | Section |
+|---|---|
+| 1–7 | DL-200 — unified Jobs, Agents, Events, History and Checkpoints |
+| 8–25 | 0. Relationship to DL-150 |
+| 26–61 | 0.1 One truth source, one mutation boundary |
+| 62–239 | 0.2 Small reusable implementation mechanics (private) |
+| 240–253 | 0.3 Non-collapsible distinctions and adoption |
+| 254–266 | 1. Design goals |
+| 267–297 | 2. Public execution model |
+| 298–325 | 3. Global resource namespace |
+| 326–357 | 3.1 Concrete execution refs |
+| 358–396 | 3.2 Intermediate resource refs |
+| 397–518 | 3.3 Event subjects use NATS wildcard semantics |
+| 519–566 | 4. Final model-facing Jobs surface |
+| 567–586 | 5. `jobs_list` |
+| 587–602 | 5.1 `children` |
+| 603–608 | 5.2 `tree` |
+| 609–615 | 5.3 `turns` |
+| 616–682 | 5.4 Traversal never grants authority |
+| 683–691 | 5.5 No initial `kind` / `state` filters |
+| 692–724 | 6. `jobs_get` |
+| 725–752 | 7. `jobs_read` |
+| 753–765 | 8. `jobs_send` |
+| 766–771 | Agent |
+| 772–775 | Process |
+| 776–784 | Turn / Graph / Node |
+| 785–809 | 9. `jobs_cancel` |
+| 810–821 | 10. `jobs_ack` |
+| 822–838 | 11. Event subscription is generic |
+| 839–840 | 12. Owner revision model |
+| 841–859 | 12.1 What `rev` is |
+| 860–876 | 12.2 One revision per authoritative owner |
+| 877–910 | 12.3 What advances Agent rev |
+| 911–923 | 12.4 Model-facing use |
+| 924–933 | 12.5 Host-facing use |
+| 934–975 | 13. Immutable history and forks |
+| 976–1019 | 14. Multi-user semantics |
+| 1020–1035 | 15. Host Agent input-plan API |
+| 1036–1045 | 15.1 `agent.inputs.list` |
+| 1046–1056 | 15.2 Staged intent kinds |
+| 1057–1071 | 15.3 `add` |
+| 1072–1089 | 15.4 `edit` |
+| 1090–1101 | 15.5 `delete` |
+| 1102–1128 | 15.6 `send` |
+| 1129–1165 | 15.7 Permissions and forks |
+| 1166–1184 | 16. Host scheduling |
+| 1185–1208 | 17. Revision summary |
+| 1209–1293 | 17.1 One mutation replay envelope, not per-API request fields |
+| 1294–1381 | 17.2 Prepared construction and atomic public publication |
+| 1382–1408 | 18. Host checkpoint API |
+| 1409–1485 | 18.1 Identity, SourceSet and retention |
+| 1486–1588 | 18.2 Typed source anchors and drivers |
+| 1589–1647 | 18.3 Git source anchors |
+| 1648–1709 | 18.4 `create` |
+| 1710–1724 | 18.5 `list` / `get` |
+| 1725–1801 | 18.6 `restore` |
+| 1802–1825 | 18.7 `delete` and crash recovery |
+| 1826–1858 | 19. Unified Agent construction and immutable forks |
+| 1859–1896 | 19.1 Exact semantics |
+| 1897–1946 | 19.2 Immutable history base is independent from Agent security |
+| 1947–2185 | 19.3 History disclosure grant |
+| 2186–2223 | 19.4 Every fork creates a new Agent envelope |
+| 2224–2259 | 19.5 Derive vs reshare authority |
+| 2260–2286 | 19.6 Exact fork boundary |
+| 2287–2303 | 19.7 Fresh mutable state |
+| 2304–2338 | 19.8 Inherited Turn ordinals and provenance |
+| 2339–2381 | 19.9 Model constructor cannot choose audience |
+| 2382–2414 | 20. Recursive Agent forks |
+| 2415–2437 | 21. Cache-friendly fork contract |
+| 2438–2455 | 21.1 Cache-compatible profile |
+| 2456–2502 | 21.2 Prefix identity and cache identity |
+| 2503–2544 | 21.3 Seed-turn fanout |
+| 2545–2557 | 21.4 Fanout needs no new API |
+| 2558–2585 | 21.5 Source and Sandbox composition for forks |
+| 2586–2665 | 22. Host Agent construction API |
+| 2666–2670 | 23. Immutable attribution across forks |
+| 2671–2689 | 23.1 Hard fork invariant |
+| 2690–2723 | 23.2 Immutable provenance |
+| 2724–2733 | 23.3 Identity vs display |
+| 2734–2752 | 23.4 Agent/tool attribution |
+| 2753–2774 | 23.5 Exact forks vs privacy projections |
+| 2775–2796 | 23.6 Model projection vs UI provenance |
+| 2797–2801 | 24. Principals, groups and Agent access |
+| 2802–2829 | 24.1 First-class principals |
+| 2830–2857 | 24.2 Groups |
+| 2858–2899 | 24.3 Agent ACL |
+| 2900–2925 | 24.4 Effective permissions |
+| 2926–2962 | 24.5 Revisions and groups |
+| 2963–3014 | 24.6 Host Group API |
+| 3015–3076 | 24.7 Principal storage and minimal metadata API |
+| 3077–3108 | 25. Public Agent envelope; Session becomes internal storage |
+| 3109–3197 | 25.1 Internal compatibility |
+| 3198–3219 | 25.2 Global identity and ownership |
+| 3220–3238 | 25.3 Why keep no public Session object |
+| 3239–3490 | 25.4 Logical Sandbox resource |
+| 3491–3614 | 25.5 Vaults and secret/service capability projection |
+| 3615–4298 | 25.6 ExtensionRegistry: typed registries under one registry |
+| 4299–4415 | 25.7 ViewRegistry and EventHandlerRegistry: typed pull and push |
+| 4416–4456 | 25.8 Pi capability coverage under the registry model |
+| 4457–4606 | 25.9 Fully typed Histate example |
+| 4607–4876 | 25.10 Dynamic extensions: process first, WASM later |
+| 4877–5592 | 25.11 Process is one supervised execution scope |
+| 5593–5603 | 26. Shared Events API |
+| 5604–5691 | 26.1 Event subject, envelope and protocol bounds |
+| 5692–5830 | 26.2 `events.read` — inotify-style subject read |
+| 5831–5991 | 26.3 Durable `events.subscribe` |
+| 5992–6027 | 26.4 Model-facing `events_subscribe` |
+| 6028–6179 | 26.5 Event publication: `events.publish` / `events_publish` |
+| 6180–6274 | 26.6 One shared durable implementation |
+| 6275–6337 | 26.7 Migration from the v36 Job-only Event substrate |
+| 6338–6341 | 27. Consolidated model-facing Jobs API |
+| 6342–6362 | 27.1 `jobs_list` |
+| 6363–6382 | 27.2 `jobs_get` |
+| 6383–6399 | 27.3 `jobs_read` |
+| 6400–6414 | 27.4 `jobs_send` |
+| 6415–6427 | 27.5 `jobs_ack` |
+| 6428–6440 | 27.6 `jobs_cancel` |
+| 6441–6463 | 28. Consolidated Host Agent API |
+| 6464–6477 | 28.1 `agent.list` |
+| 6478–6511 | 28.2 `agent.get` |
+| 6512–6534 | 28.3 Host `agent.create` |
+| 6535–6550 | 28.4 `agent.edit` |
+| 6551–6569 | 28.5 Model-facing `agent` |
+| 6570–6602 | 28.6 Agent access |
+| 6603–6636 | 28.7 `agent.close` |
+| 6637–6652 | 28.8 `agent.admission` |
+| 6653–6680 | 28.9 Agent input plan |
+| 6681–6697 | 28.10 Agent Vault bindings |
+| 6698–6737 | 28.11 Legacy observer/queue/process/pause/control convergence |
+| 6738–6739 | 29. Fork/cache/access examples |
+| 6740–6757 | 29.1 Shared seed Turn -> cheap specialists |
+| 6758–6781 | 29.2 Team group |
+| 6782–6790 | 29.3 Fine-grained exception |
+| 6791–6808 | 29.4 Independent custom fork |
+| 6809–6826 | 29.5 Checkpoint restore |
+| 6827–6849 | 30. Normative invariant index |
+| 6850–6861 | 31. Decision history |
+| 6862–6914 | 32. Seal |
+
+### [dl200-unified-jobs-agent-events-2026-11-20/TODO.md](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) — 2299 lines
+
+| Lines | Section |
+|---|---|
+| 1–21 | DL-200 — R6 simplification review + implementation queue |
+| 22–33 | Committed |
+| 34–2208 | R6 design approval and real implementation queue |
+| 2209–2216 | Historical R1–R5 design resolutions |
+| 2217–2299 | Tests and verification |
+
+### [ai-native-toolset-builder-2026-11-15/TODO.md](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) — 210 lines
+
+| Lines | Section |
+|---|---|
+| 1–7 | Shared toolset builder |
+| 8–19 | Committed |
+| 20–34 | Reconciled scope |
+| 35–45 | Working checkpoint — 2026-11-15 (uncommitted) |
+| 46–52 | Current implementation extension — 2026-11-15 |
+| 53–62 | Metadata hook checkpoint — 2026-11-15 (uncommitted) |
+| 63–69 | Compact receipt phase — 2026-11-15 |
+| 70–78 | Typed receipt checkpoint — 2026-11-15 (uncommitted) |
+| 79–87 | Typed Process receipts checkpoint — 2026-11-15 (uncommitted) |
+| 88–100 | Tests and verification |
+| 101–123 | Post-merge review — 2026-11-16 |
+| 124–164 | B6 cross-product Toolset adoption — 2026-11-18 |
+| 165–210 | Scoped implementation closeout — 2026-12-10 |
+
+### [017-shared-runtime-convergence-2026-11-18/TODO.md](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) — 377 lines
+
+| Lines | Section |
+|---|---|
+| 1–11 | 0.17 shared runtime convergence |
+| 12–13 | Committed |
+| 14–22 | `796225e` — physical signal identity separated from lifecycle |
+| 23–24 | Implementation phases and current P9 queue |
+| 25–47 | Phase P1 — simplify and freeze shared stop vocabulary |
+| 48–66 | Phase P2 — platform evidence + managed process-tree guard |
+| 67–86 | Phase P3 — ProcessTerminal, JobManager, Task detail and lifecycle events |
+| 87–100 | Phase P4 — semantic page vs serialized response budgets |
+| 101–116 | Phase P5 — typed flat Job refs, bounded diagnostics and receipt grammar |
+| 117–135 | Phase P6 — MCP protocol metadata decoration and result fitting |
+| 136–155 | Phase P7 — MCP protocol heartbeat/progress adapter |
+| 156–191 | Phase P8 — cross-repo shared checkpoint |
+| 192–212 | Phase P9 — dotlink thin consumer |
+| 213–217 | Deferred Phase S — sandbox/mount convergence |
+| 218–235 | Tests and verification |
+| 236–244 | Post-P9 runtime admission / Agent ownership hardening — 2026-11-20 |
+| 245–304 | Implemented and published in AW source `b8a46a942a56a5ae5cb7e2a8fad47010fde4d65b` |
+| 305–316 | Cross-repo cutover complete |
+| 317–324 | Remaining external / deferred |
+| 325–377 | Scoped shared/Linux closeout — 2026-12-10 |
+
+## 9. Exact pending-work navigation across reprioritized plans
+
+The complete historical text of each outstanding item remains in its owning
+TODO at the exact source line below. Long entries include landed sub-slices
+and old diagnoses; the latest handoff and Workspace §§12–14 supersede
+obsolete next instructions. Preserve them as history rather than copying
+kilobytes of already-resolved text into another checklist.
+
+### [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) — 36/36
+
+No open rows. Scoped closeout recorded in owning TODO; coordinator closure remains.
+
+### [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) — 128/135
+
+- [Source line 64](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L64): **Deferred by owner 2026-12-10:** run the authored Windows native Job Object live/empty-membership test on a
+- [Source line 215](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L215): **DO NOT IMPLEMENT in this active plan.**
+- [Source line 216](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L216): Pull/promote sibling sandbox plan only after explicit user instruction.
+- [Source line 226](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L226): **Deferred Windows portion (2026-12-10):** P2 native process-stop evidence gate — Unix `aw-platform-unix` **13/13** plus integration files **4/4** (1 cross-UID fixture intentionally ignored); current `aw-tools-adapter --all-features --lib` **255/255**; `aw-...
+- [Source line 233](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L233): **Deferred Windows portion (2026-12-10):** full AW shared-first convergence gate — all published 0.17 host-available AW technical gates are green and the final implementation pin is published; native Windows Job Object/exit-signal tests remain authored but ...
+- [Source line 319](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L319): **Deferred by owner 2026-12-10:** native Windows process/Job Object and macOS runtime/deployment qualification
+- [Source line 322](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L322): Sandbox/config-v13 remains frozen pending explicit user promotion.
+
+### [Workspace views](../plans/workspace-views/TODO.md) — 232/240
+
+- [Source line 316](../plans/workspace-views/TODO.md#L316): **Remote-device trust backend + protected AwNet Files/Git carriage + remote Workspace projection parity implemented; shipping target admission/UI remains open.** SQLite v35 `remote_view_grants` pins exact portable device/stable user, active Domain membershi...
+- [Source line 317](../plans/workspace-views/TODO.md#L317): **Real production two-durable-AwNode protected read/reconnect now passes (2026-12-10).** The historical first-read failure described below is resolved; see [§12 executed workflow](REMOTE-DEVICE-TRUST.md#12-protected-read-framing-and-real-two-node-qualificat...
+- [Source line 318](../plans/workspace-views/TODO.md#L318): Post-ACK arbitrary browser crash/network-partition semantics remain separate; recent ACK/heartbeat is liveness evidence only and never perpetual authority.
+- [Source line 319](../plans/workspace-views/TODO.md#L319): Remote/distinct-Actor PTY custody, macOS/Windows custody and broker-SIGKILL/reboot execution restoration remain separate unimplemented acceptance; same-UID Linux migration is complete within its documented limits.
+- [Source line 320](../plans/workspace-views/TODO.md#L320): Actual Windows retained-directory/DirectoryIdentity runtime acceptance remains open; compilation is not native execution.
+- [Source line 385](../plans/workspace-views/TODO.md#L385): Further native narrow/maximize, modal-focus and child-PTY acceptance, plus docking-specific checks when implemented — **native/current-HEAD portion now green, visual/browser portion remains separate**. Historical `a20a4bd` gallery/PTY evidence remains valid...
+- [Source line 393](../plans/workspace-views/TODO.md#L393): Windows scoped-directory and DirectoryIdentity filesystem tests — execute on an actual Windows host; reparse-point case requires symlink privilege or Developer Mode. Compilation does not supply this runtime result.
+- [Source line 404](../plans/workspace-views/TODO.md#L404): Remote views — durable device/user/Domain/Machine/Workspace revision+expiry/revoke/reconnect authority and protected Files/Git AwNet carriage now exist in the current uncommitted tree. Product target/lens integration, exact remote root/worktree binding, pro...
+
+### [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) — 37/43
+
+- [Source line 453](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L453): **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
+- [Source line 2194](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2194): **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
+- [Source line 2196](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2196): **Phases 5–6** — compose final typed leaf registries through one staging core;
+- [Source line 2199](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2199): **Phase 7** — remove old Event/Session/Job compatibility code and duplicated
+- [Source line 2294](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2294): Phase 1/4: StoreScope/StorePos foundation live; remaining work is exclusive Agent-state
+- [Source line 2299](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2299): Phase 3: durable DriverKey + artifact-schema/recovery vocabulary, staged SourceDriver leaf, v55 named binding persistence/startup compatibility, Git clean/dirty capture/private retention/inspection/gitlinks and isolated Prepared restore, v56 immutable check...
+
+### [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) — 578/627
+
+All 49 exact open entries already indexed in §3; unchanged and paused.
+
+Other active/parked/historical plan ratios and dispositions are in the
+[current main handoff portfolio table](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#portfolio-status-beyond-the-five-prioritized-plans).
+Do not sum overlapping gates into one completion percentage.
+
+## 10. Latest signed implementation chronology
+
+| Step | Original authoritative record | Outcome |
+|---|---|---|
+| Owner priority change and two scoped closeouts | [Toolset](../plans/ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10), [shared runtime](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#scoped-sharedlinux-closeout--2026-12-10) | 36/36; 128/128 nondeferred. No production change. |
+| Protected-read framing | [Workspace §12](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#12-protected-read-framing-and-real-two-node-qualification--2026-12-10) | Actual first-read 503 reproduced; intermediate frames open; bounded v3 data; real File/Git/Review/reconnect. |
+| Immediate rematch and resident denial | [Workspace §13](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#13-immediate-rematch-and-resident-denial--2026-12-10) | Both current generations confirmed; no expiry wait; exact source refresh; two typed denials after continuity revoke; legacy one-shot passes. |
+| Exact persisted grant management | [Workspace §14](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10) | Owner CLI list/show/revoke, exact accepter authority, audit, no concurrent Store admin; direct row revoke against live requester, fresh explicit new grant. |
+
+| Native and browser Files/Git custody | [Workspace §§15–17](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10) | Actual native/browser views, exact pins, original Local draft and PTY, source replacement and revocation. |
+| Protected Agent reader and pinned documents | [Workspace §§18–19](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10) | Separate Agent grant/ACL, exact history after handoff, actual native/browser Agent-only views and same Local shell. |
+
+Four signed implementation/fixture commits at positions 920–923,
+documentation follows. Current next step is offline/stale/expiry,
+not redoing protected reads or shipping document selection. Exact
+executed commands and limitations in the linked records, main §§8–10.

@@ -570,6 +570,7 @@ fleet      list create show add plan runs dispatch-member run-update
 identity   show device-create device-register device-revoke
            oidc-link oidc-revoke continuity-accept continuity-grants
            continuity-revoke bindings
+           remote-view-grants remote-view-show remote-view-revoke
 auth       issue verify rotate revoke list
 provider-account create list rotate grant grants revoke-grant versions revoke
 oidc-provider create list rotate-secret revoke
@@ -616,6 +617,28 @@ aw workspace open gpu-dev --workspace-target fleet
 ```
 
 For a FleetWorkspace, changing `--workspace-target` changes the workspace lens/target without moving the Workspace authority itself.
+
+Current owner-admitted native remote Files and Git views (durable SQLite,
+workspace/net/surfaces features):
+
+```bash
+aw workspace open local --workspace-remote-target OWNER_PRIVATE_JSON
+```
+
+The repeatable flag uses the existing `--web-remote-target` private
+admission configuration. In the native command palette, search
+Remote Files or Remote Git and select an admitted target with the
+corresponding read permission. Each opens a separate read-only scope,
+not an execution-target switch. Git Changes, Worktrees and Branches
+use exact remote inventory/item IDs; selecting a worktree binds a new
+Git context. Pinned Reviews retain their original context and immutable
+snapshot; refresh verifies that exact Review rather than reading a
+new patch. Remote Git stage/unstage, Review feedback into the Local
+Agent and remote-context terminal launch are refused. A saved layout
+or remote scope ID grants no authority; remote scopes cannot reconnect
+as Local. Existing local Agent and PTYs stay independently selectable.
+A failed remote read retires the affected scope; reopen explicitly.
+Remote Agent/member and broader offline/expiry handling remain open.
 
 ### 4.2 Sessions
 
@@ -761,6 +784,48 @@ Meaning:
 Managed-control convenience commands such as conceptual `aw net join` / `leave` remain planned product-surface aliases rather than current Phase 30 verbs.
 
 These are roles of the same `aw` executable. There is no separate `awnetd`, relay binary or WireGuard daemon requirement.
+
+### Exact persisted remote-view grants
+
+On the target Machine's private Store:
+
+```sh
+aw identity remote-view-grants WORKSPACE_ID --state-dir "$TARGET_STATE"
+aw identity remote-view-show GRANT_ID --state-dir "$TARGET_STATE"
+aw identity remote-view-revoke GRANT_ID --state-dir "$TARGET_STATE"
+```
+
+List returns up to 128 recent visible grants, active/unexpired first.
+Use exact IDs for inspection/revocation, not Workspace names or browser
+target IDs. The grantee, current Domain owner/admin and exact local
+portable-identity continuity accepter can manage matching grants. This
+does not mint read permission or Domain roles. Inspect persisted row
+state independently of live authorization. Revoke is one exact durable
+transition; a repeated revoke conflicts, and show observes its result.
+To use a CLI while a resident Machine service owns the target Store,
+stop the selected owner first; restart it afterward. Exclusive custody
+is enforced. The old requester cannot resume a revoked grant; new
+authorization requires explicit fresh device proof and target admission.
+No new automatic management listener or browser credential disclosure.
+See [remote-device trust contract](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10).
+
+### Protected remote Agent reader
+
+An identity-auth serve instance may explicitly grant `agents` using
+`--net-remote-view-grant agents` and a bounded
+`--net-remote-view-max-ttl`. The selected resident Machine service
+must bind the same exact hosted Workspace via
+`--net-remote-view-workspace WORKSPACE_ID` and allow both
+`--net-grant identity-authenticate` and `--net-grant agent-view-read`.
+The requester private admission config explicitly includes
+`"permissions": ["agents"]`; Files/Git/legacy SessionRead do not imply
+this grant. Exact Agent branch View ACL still applies for the
+authenticated stable principal. The existing target API supports
+`agents` discovery and `agent` reads with exact Store/Session/branch
+IDs inside the admitted source/scope. This is a bounded committed
+history view, never execution, live transcript or a new owner.
+Native Workspace: choose Remote Agents in the palette, then an exact\nread-only Agent document. Browser: choose the admitted target in Remote\nAgents within Activity/Sessions, independently of Files/Git. Pinned\nviews retain the original exact reader; source replacement requires\nexplicit rediscovery. Remote Agent documents cannot launch a terminal\nor delegate Local Agent access.
+See [§18](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10).
 
 ## 6.1 Phase 37 first-run/native Settings onboarding
 

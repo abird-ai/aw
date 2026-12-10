@@ -84,6 +84,20 @@ Assisted pairing may use a temporary rendezvous/STUN service to exchange candida
 
 Peer trust survives IP/Wi-Fi/route changes.
 
+Reusable rendezvous confirms both current UDP registration generations
+before releasing a pair (Confirm/Ready, exact room/recipient nonce and
+fresh match challenge). Replacing an unmatched retired generation
+invalidates its confirmation; the live requester need not wait for
+expiry. The last matched generation can recover its exact lost Ready
+within the existing room/time bounds. This is only route liveness, not
+authority; the signed peer and certificate-pinned QUIC checks remain.
+The initial v1 signed registration and legacy one-shot rendezvous
+remain unchanged. Current clients accept legacy Peer before any
+confirmation; older clients cannot complete the new reusable protocol.
+Upgrade both endpoints for the immediate-rematch behavior. This does
+not promise recovery after arbitrary failure of a released route.
+
+
 ## 5. QUIC-native transport
 
 The core aw peer protocol is application-level and QUIC-native rather than a virtual Layer-3 VPN.

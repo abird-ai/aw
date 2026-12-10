@@ -61,8 +61,8 @@ Historical v0.17.4 baseline remains `fd1cdb6429a341a4e3d27805cae0bec288fc26df`.
 - [x] Add shared platform `signal_name()` utility without product prose/state.
 - [x] Unix native tests cover live delivered stop, already-gone/external exit,
       Drop fail-safe and signal-name projection.
-- [ ] Run the authored Windows native Job Object live/empty-membership test on a
-      Windows target; L5 has no installed `x86_64-pc-windows-gnu` std target.
+- [ ] **Deferred by owner 2026-12-10:** run the authored Windows native Job Object live/empty-membership test on a
+      Windows target; the native gate stays pending, not passed.
 
 ### Phase P3 — ProcessTerminal, JobManager, Task detail and lifecycle events
 
@@ -223,14 +223,14 @@ reproduced regression. No temporary sibling/path dependency is allowed.
 - [x] downstream aw-mcp/aw-host/aw-cli checks — `796225e`.
 - [x] Transitional P1 value-type gate at `021b8ce` — focused 4/4 plus full `aw-tools` **346/346**, strict Clippy, no-default build and downstream adapter check.
 - [x] Final minimal P1 stop vocabulary — focused **5/5**; full `aw-tools --all-features --lib` **347/347**; strict all-target/all-feature Clippy; `aw-tools --no-default-features` check; downstream `aw-tools-adapter --all-features` check; rustfmt; `git diff --check`.
-- [ ] P2 native process-stop evidence gate — Unix `aw-platform-unix` **13/13** plus integration files **4/4** (1 cross-UID fixture intentionally ignored); current `aw-tools-adapter --all-features --lib` **255/255**; `aw-terminal --lib` **20/20**; strict affected Clippy and host-side `aw-platform-win` check green. Windows native Job Object test is authored but unexecuted on L5 because the Windows Rust std target is not installed.
+- [ ] **Deferred Windows portion (2026-12-10):** P2 native process-stop evidence gate — Unix `aw-platform-unix` **13/13** plus integration files **4/4** (1 cross-UID fixture intentionally ignored); current `aw-tools-adapter --all-features --lib` **255/255**; `aw-terminal --lib` **20/20**; strict affected Clippy and host-side `aw-platform-win` check green. Windows native Job Object test is authored but unexecuted on L5 because the Windows Rust std target is not installed.
 - [x] P3 Job/Task/event propagation — full `aw-tools --all-features --lib` **348/348**; `aw-tools-adapter --all-features --lib` **255/255**; `aw-terminal --lib` **20/20**; strict core+adapter Clippy; no-default core; downstream `aw-mcp`/`aw-host`/`aw-cli` all-feature checks green.
 - [x] P4 budget separation — full `aw-tools --all-features --lib` **350/350**; `aw-tools-adapter --all-features --lib` **256/256**; `aw-mcp --all-features --lib` **19/19**; strict core+adapter+MCP Clippy; no-default core; downstream `aw-host`/`aw-cli` all-feature checks; rustfmt and `git diff --check` green.
 - [x] P5 refs/receipts/diagnostics — full `aw-tools --all-features --lib` **354/354**; `aw-tools-adapter --all-features --lib` **256/256**; `aw-mcp --all-features --lib` **19/19**; strict core+adapter+MCP Clippy; no-default core; downstream `aw-host`/`aw-cli` all-feature checks; rustfmt and `git diff --check` green.
 - [x] P6 MCP metadata/fitter — `aw-mcp --all-features --lib` **24/24**; full `aw-tools` **354/354**; full adapter **256/256**; strict MCP+core+adapter Clippy; no-default core; downstream `aw-host`/`aw-cli`; rustfmt and `git diff --check` green.
 - [x] P7 heartbeat/progress historical checkpoint — pre-extraction `aw-mcp` **33/33**; retained as historical evidence only.
 - [x] Fresh-review projection checkpoint — `aw-tools` **357/357**, adapter **255/255**, `aw-mcp-protocol` **12/12**, `aw-mcp` **20/20**, Unix platform **13/13 + 4/4 PTY** (1 cross-UID fixture intentionally ignored), terminal **20/20**; minimal/no-default checks, host-side Windows check, downstream host/CLI and workspace all-feature check, strict Clippy for all touched crates, rustfmt and diff check are green. Protocol dependency-tree check proves it enables **no aw-tools feature** and leaks no Agent/runtime, reqwest, jsonschema, clap or MCP transport dependency.
-- [ ] full AW shared-first convergence gate — all published 0.17 host-available AW technical gates are green and the final implementation pin is published; native Windows Job Object/exit-signal tests remain authored but unexecuted because L5 has no Windows Rust std target. This stays open only for that external native-Windows gate.
+- [ ] **Deferred Windows portion (2026-12-10):** full AW shared-first convergence gate — all published 0.17 host-available AW technical gates are green and the final implementation pin is published; native Windows Job Object/exit-signal tests remain authored but unexecuted because L5 has no Windows Rust std target. This stays open only for that external native-Windows gate.
 - [x] dotlink v0.17.x consumer/equivalence gate through the published v0.17.5 reference.
 
 ## Post-P9 runtime admission / Agent ownership hardening — 2026-11-20
@@ -316,7 +316,62 @@ dotlink convergence.
 
 ### Remaining external / deferred
 
-- [ ] Native Windows process/Job Object and macOS runtime/deployment qualification
-      remain external gates.
-- [ ] Trusted-selector Bubblewrap runtime smoke remains host-gated.
+- [ ] **Deferred by owner 2026-12-10:** native Windows process/Job Object and macOS runtime/deployment qualification
+      remain external gates; carry to [release readiness](../release-readiness/TODO.md).
+- [x] Trusted-selector Bubblewrap runtime smoke passed with the stock dotlink binary in an unprivileged L5 Linux guest (2026-12-10; exact source/test record below).
 - [ ] Sandbox/config-v13 remains frozen pending explicit user promotion.
+
+
+## Scoped shared/Linux closeout — 2026-12-10
+
+The owner explicitly defers native Windows/macOS. P1–P9 shared/runtime
+implementation and the remaining Linux trusted-selector smoke are qualified
+for the recorded scope. 128 of 135 original checkbox entries are checked;
+the remaining seven are four overlapping native Windows/macOS qualification
+entries and three frozen Sandbox/config-v13 scope entries. All nondeferred
+entries are checked (128/128). Do not label the seven passed. No automatic
+promotion of [the generic mount plan](../017-sandbox-mount-convergence-2026-11-18/README.md).
+The root coordinator queue is left intact pending authorized reconciliation.
+
+**Exact current consumer:** AW `abf9d718a22fec7b7cbc8429593da6c46ec64990`,
+dotlink `85ceccc1088e201c98c994a46a68834440eeab32`, its existing dependency
+pin `20a63a4d4547cc20b2a154787823125b82f5e385`. Do not confuse the current
+main consumer with the historical v0.17.5 release pin. No new repin or
+source change was required.
+
+- Current shared/Linux checks: `scripts/aw-cargo test --locked --offline -j 4
+  -p aw-platform-unix -p aw-terminal -p aw-process --lib`: 14/20/15
+  passed respectively (49 total). Strict affected library Clippy passed.
+  The [Toolset closeout](../ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10)
+  also passed 358 shared, 363 adapter, 12 MCP protocol tests and four pinned
+  consumer tests. Existing signed cross-product P1–P9 records remain valid
+  within their original scopes.
+- Rebuilt exact current dotlink with
+  `cargo build --locked --offline -j 4 --all-features --bin dotlink`.
+  Stock stdio server ran inside a disposable Linux 7.3.7 KVM initramfs guest
+  (UID/GID 1000, Bubblewrap 0.12.0, no host mounts or network device).
+  Root-owned non-writable /bin contained a root-owned final bwrap symlink
+  to the installed Nix executable; ordinary production launcher discovery,
+  not `for_test` or an untrusted executable override. The guest contained
+  only copied installed runtime closures and the disposable test binary.
+  A fresh private v10 fixture profile and explicit --stdio --no-tunnel
+  --no-http, no default allow, read-only readable root, one writable root,
+  denied sibling, --allow-shell --deny-network. Real MCP initialize,
+  tools/list and tools/call bash. The shell read the visible seed, refused
+  a write there and a read of the denied sibling, could not connect to a
+  verified reachable parent loopback listener, wrote the authorized file
+  once and printed the completion marker. The result was exit_code=0,
+  sandboxed=true, network=false, completed and output_complete=true,
+  with one visible ts sidecar and matching io.abird/receipt timestamp.
+  The read-only/denied bytes were unchanged; the server exited normally,
+  guest powered down, temporary initramfs removed. Result tree=unknown
+  is preserved: this smoke does not certify arbitrary descendant membership
+  or stronger isolation. Existing AW physical owner-loss evidence remains
+  separate. No host permission/trust/config change or external service.
+- No native Windows/macOS run occurred. Release/broader platform gates
+  remain with their original owners. No whole-workspace or full cross-repo
+  suite rerun claimed in this focused closeout.
+
+**Next priority:** workspace views, production two-durable-AwNode protected
+read/reconnect/revoke; then DL-200. Remaining live harness work is paused
+except original shared prerequisites needed by those scopes.

@@ -1,5 +1,34 @@
 # Next agent — real two-AwNode remote Workspace acceptance
 
+**Superseding checkpoint (10 December 2026):** read the current
+[main takeover](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#102-next-implementation--workspace-views)
+and [executed §14](REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10).
+Protected reads, immediate rematch, resident denial and exact persisted
+grant lifecycle are qualified. Target CLI maintenance preserves
+exclusive Store custody; original requester stays live across revoke/
+restart, new explicit grant works. [§15 rendered qualification](REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10)
+now passes actual shipping browser selection, pins, stale reply,
+replacement/revocation and local Session/draft/selection/PTy custody.
+Preserve the committed route guard, Solid source batching,
+embedded bundle and optional Chrome fixture.
+[§16 native Files](REMOTE-DEVICE-TRUST.md#16-native-remote-files-selection--2026-12-10)
+also passes real two-node native palette/Files selection, independent
+Local scope, original Agent/draft/caret/live PTY and exact-grant
+revocation. [§17 native Git and immutable Review](REMOTE-DEVICE-TRUST.md#17-native-remote-git-and-immutable-review--2026-12-10)
+also passes real native Changes/Worktrees/Branches, pinned immutable
+Review refresh, read-only refusals, retained Local scope and exact
+remote revocation. Preserve the shared aw-surfaces router, native
+Workspace catalog, Files/Git adapters, CLI and fixture. [§18 protected Agent/member reader](REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10)
+qualifies separate Agents capability, current branch ACL/member withdrawal,
+exact handed-off committed transcript and revocation through actual HTTP.
+[§19 native/browser Agent documents](REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10)
+passes actual native/browser exact document selection and pin custody,
+source replacement, scoped denial and preserved Local draft/PTY.
+Next offline/stale/expiry presentation, then remaining partition/PTY gates. Do not add implicit
+target administration. Older instructions below are historical. AGENTS.md
+prohibits even reading/listing reserved UX or its staging; do not use
+broad status/diff or commit/push without fresh authorization.
+
 Use `dotlink---l5` only.
 
 Canonical repo:

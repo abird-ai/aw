@@ -17,7 +17,7 @@ Review base before the signed follow-up: `7d09d5f`.
   builder/authority surface. Dotlink subsequently consumed the strict shared
   follow-up `26a8c788d6dc7e0a7fe16995f8057fb332440978`.
 
-## Open
+## Reconciled scope
 
 - [x] B6. Cross-product public defaults/metadata adoption is complete on the
   current dotlink worktree against published AW `7e6fe20`: canonical
@@ -82,7 +82,7 @@ Review base before the signed follow-up: `7d09d5f`.
 - [x] **P2 (implementation only):** typed `NextAction::ObserveJob` adds `next=jobs_get|jobs_read no-rerun` only to constructor handoff receipts. Normal `jobs_get` / `jobs_list` do not carry a repetitive hint. Graph roots do not aggregate child output or process fields. The hint is advice, not a scheduler decision or retry command.
 - [x] **P3 (implementation only):** AW `jobs_get` uses the same shared renderer for terminal Process roots and settled Process-backed Graph nodes; the existing constructor handoff queries typed Process facts for terminal single-node Jobs. AW read/ACK permissions, underlying Job transitions, replay and retained output readers remain unchanged. Running stream byte counters are **not yet exposed** by this slice; completed Process totals are factual.
 - [x] **P4 (qualification only):** `cargo test --offline --locked -p aw-tools --all-features --lib` **323 passed**; `AW_BASH="$(command -v bash)" cargo test --offline --locked -p aw-tools-adapter --all-features --lib` **234 passed**; `cargo check --offline --locked -p aw-tools --no-default-features`; `cargo test --offline --locked -p aw-tools --features read-only --lib receipt::tests` passed; strict Clippy, formatting and owned diff checks passed. Specific tests cover typed exit, 20,001/732 raw byte totals, truncated retained prefix marker, unknown output, atomic result budget, forbidden nonterminal metadata and explicit no-rerun handoff.
-- [ ] **Next:** separate security/semantics plan still owns delivery-proof on actual rendered bytes, Job-scoped vs caller-scoped output leases, unknown Graph dominance, and `jobs_get` completion-only / `jobs_read` byte-wait contracts. Cross-product receipt settings and MCP metadata adoption remain explicitly pending; do not pre-empt those changes by altering this renderer.
+- [x] **Former follow-up, reconciled 2026-12-10:** the separate [Job output/grep plan](../ai-native-tool-output-grep-2026-11-15/TODO.md) owns and qualifies delivery proof on actual rendered bytes, scoped output leases, unknown-dominant Graph status and event-driven finite get/read waits (`0d2b4e3`, `be6d48d`, `26a8c78`, `beef1bc`). Later typed Through-ACK/Finish and wider observation are in the original [harness/Jobs owners](../live-programmable-harness-2026-11-28/TODO.md). B6 and the shared-runtime P6 / dotlink consumer cutover resolved the metadata integration. No new renderer-side authority or remaining independent builder requirement; broader runtime authority/transport gates stay with their owners.
 - No commit/push, new worktree, version/pin update, dotlink source edit or AW UX subtree modifications.
 
 ## Tests and verification
@@ -90,8 +90,10 @@ Review base before the signed follow-up: `7d09d5f`.
 - [x] Validate preset/default/narrowed/invalid profiles and no feature/authority expansion.
 - [x] Direct/Graph shared grep/schema parity and output-limit continuity.
 - [x] Exact docs/title fields, including dynamic numbers and no undocumented properties/placeholder drift.
-- [~] Shared receipt timestamp/size/disabled-mode behavior is qualified; actual
-  product timestamp/turn-horizon selection remains open above.
+- [x] Shared receipt timestamp/size/disabled-mode behavior and current product
+  selection qualified at the 2026-12-10 closeout below; AW default remains
+  disabled and dotlink selects scoped typed timestamps with its own handback
+  policy. No new global clock, timeout, or product default.
 - [x] `cargo fmt --check`, strict affected-crate Clippy, targeted
   `aw-tools` + `aw-tools-adapter` suites and minimal feature build.
 - [x] Merge review preserves independent work; no push/version/pin change.
@@ -159,3 +161,50 @@ Review base before the signed follow-up: `7d09d5f`.
   metadata; dotlink keeps `ReceiptProfile::default()`; no wider grep work
   ceiling is requested. No version/tag/release action belongs to this B6
   checkpoint.
+
+## Scoped implementation closeout — 2026-12-10
+
+Owner requested this work first, before shared-runtime convergence, workspace
+views, DL-200 and the remaining programmable harness. The two historical
+open entries above are now resolved; all 36 original checkbox entries are
+checked. Current signed source reviewed: AW `abf9d718a22fec7b7cbc8429593da6c46ec64990`;
+dotlink `85ceccc1088e201c98c994a46a68834440eeab32` consuming exact AW
+`20a63a4d4547cc20b2a154787823125b82f5e385`.
+
+- The builder is immutable catalog/limit/presentation data, not authority.
+  Current shared manager and adapter own delivery evidence, independent
+  consumers, unknown-result retention, contiguous-prefix ACK, terminal Finish,
+  conditional waits and byte/EOF waits. The original Job/grep checklist is
+  complete for its accepted scope. Later R6/host authority, traversal and
+  runtime qualification remain independent.
+- The earlier B6 default-disabled decision is historical. AW default stays
+  timestamp/checkpoint disabled. The actual dotlink consumer opts in to
+  Process/Batch/Jobs receipt timestamps, excludes Filesystem, preserves
+  stored replay time and raw/structured/media payloads, uses the shared
+  result fitter and adds its own instructions only for a capped transport.
+  Current dotlink instructions use a 35-minute horizon, 10-minute handback
+  reserve, 25-minute checkpoint/1500-second command cap. Its shared
+  `checkpoint_minutes: None` avoids duplicate guidance. Do not reinstate the
+  older 30-minute/disabled settings from dated prose.
+- Executed L5 checks on unchanged AW source:
+  `scripts/aw-cargo test --locked --offline -j 4 -p aw-tools --all-features --lib`
+  (358 passed), `-p aw-mcp-protocol --lib` (12 passed),
+  `-p aw-tools-adapter --all-features --lib` (363 passed);
+  strict affected all-feature library Clippy with `-D warnings` and
+  minimal `aw-tools --no-default-features` check passed.
+  These include actual delivered-prefix/lease, unknown Graph, terminal
+  Finish, stream wait, authority revoke and receipt/budget tests.
+- On the exact dotlink consumer, executed
+  `cargo test --locked --offline -j 4 --all-features --bin dotlink`
+  filtered to each of
+  `mcp::tests::scoped_receipt_metadata_is_visible_replay_stable_and_payload_preserving`,
+  `mcp::tests::receipt_metadata_is_bounded_replay_stable_and_not_duplicated`,
+  `mcp::tests::server_instructions_add_turn_policy_only_on_a_handback_surface`,
+  and
+  `mcp::tools::shared_native::tests::projected_default_schemas_and_metadata_are_exact_shared_toolset`.
+  All four passed. No dotlink source/config/pin changes or service launch.
+
+No production change needed for this closeout. The source checkpoints above
+remain the implementation provenance. Broader platform/runtime/security gates
+are not passed by these checks. Coordinator queue closeout follows the next
+authorized signed checkpoint; leave unrelated root queue/staging intact.

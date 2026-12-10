@@ -7,6 +7,13 @@ Author: Prasanna Loganathar
 Co-authors: ChatGPT GPT-5.6 Sol
 Owner: @pvl
 
+**Current status (10 December 2026): shared/Linux scope complete (128/128
+nondeferred entries; 128/135 total).** Stock dotlink trusted-selector
+Bubblewrap execution passed. Native Windows/macOS qualification is deferred
+by the owner; generic Sandbox/config-v13 remains frozen. See
+[closeout](TODO.md#scoped-sharedlinux-closeout--2026-12-10).
+Do not reopen the accepted implementation without a reproduced regression.
+
 Shared-first convergence of the reusable execution/runtime semantics exposed by
 dotlink's finalized 0.17.x lane into AW. The goal is not release-line code
 parity. The goal is that AW owns portable process, Job, Task, receipt, budget

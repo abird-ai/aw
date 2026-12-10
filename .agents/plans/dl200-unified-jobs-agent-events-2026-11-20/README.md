@@ -4,6 +4,12 @@ Author: @pvl
 Co-authors: OpenAI GPT-5.6 Sol
 Owner: @pvl
 
+**Current priority (10 December 2026):** DL-200 follows Workspace views and
+precedes remaining live programmable harness/Codex/Pi delivery. R6 remains
+sealed; Phase 0B and 1–2 have published scoped exits, Phase 3 is advanced,
+Phase 4 and 5–6 have later partial implementation, Phase 7 remains open.
+Use the [current TODO](TODO.md) and [owner continuation order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first); the Phase-0 wording below is historical.
+
 **R6 SEALED (2026-11-21), INCLUDING THE SEALED SHARED PROCESS/RELEASE-CORRECTION AMENDMENT / IMPLEMENTATION PROMOTED / PHASE 0 CORRECTIVE GATE PENDING.**
 R6 was explicitly approved for implementation checkpointing on 2026-11-21 after the
 final live-owner review. It keeps the public model/API/phases unchanged and tightens the

@@ -4,6 +4,19 @@ Base: `f035a00031b8f5879f4d77f3fd14bfe02b89305c`
 
 Status: **R6 + SHARED PROCESS/RELEASE-CORRECTION PUBLISHED / PHASE 0B COMPLETE / PHASES 1–2 COMPLETE AND PUBLISHED / PHASE 3 UNDERWAY / PHASES 4–7 PENDING**
 
+**Owner-priority checkpoint (2026-12-10):** 37/43 entries checked. Resume
+this work after Workspace views; the wider harness is paused. Reconcile the
+six open rows against the actual later source and the [10 December
+handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first) before implementing.
+Finish Phase 3 source-aware execution, physical recovery/retention, protected
+restore and Vault custody; Phase 4 ancestor-fenced Job traversal/disclosure;
+Phases 5–6 remaining typed leaves/dynamic Process using the existing registry
+and HP-6 contracts; Phase 7 proven compatibility retirement. Reuse qualified
+Git derivation, source/owner grants, shared Process, Jobs timeline, typed
+Control and exact receipts. The two overlapping verification entries are not
+new engines. No duplicated registry/runtime, unsafe generic credential
+projection, new schema, or thaw of generic mount/config-v13 work by implication.
+
 Current implementation: manifest-preserving private manual context transfer (this checkpoint; local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../docs/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
 
 ## Committed

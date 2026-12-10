@@ -1,26 +1,26 @@
 # AW live programmable harness — comprehensive takeover, 10 December 2026
 
 **Project:** p/abird/aw · **Authoring:** dotlink---l5 ONLY · **Checkout:** /home/pvl/spaces/abird/src/aw, existing main.
-**Cut:** 10 December 2026, Asia/Singapore, after explicit unstarted-text Input recovery.
-**Signed implementation checkpoint:** `d8a4cde4f1c203e5f8cb848cca65b34716682784` (or descendant). The four subsequent checkpoints after the original published `9f37b92` are now in four verified signed commits (§8). This handoff is recorded by the following documentation commit.
-**Publication:** on 10 December the user explicitly requested committing all owned work and pushing to origin/main. Confirm the live remote hash and checkout on takeover; this document does not assert the outcome of a push before it occurs.
+**Cut:** 10 December 2026, Asia/Singapore. Workspace views remains active; next offline/stale/expiry presentation, then remaining PTY/partition, then DL-200. Wider harness paused. See §10.
+**Signed current implementation checkpoint:** `5627f2a9853c473ae1b2c1149b8de4f673658cc6` (or descendant). Backend `9e1c85e`, native `9f51752`, browser `56db9cf` and real consumer fixture `5627f2a` capture the previously uncommitted remote Workspace/Agent slices. This documentation closes the publication batch.
+**Prior verified publication:** `abf9d718a22fec7b7cbc8429593da6c46ec64990`. New source/fixture commits are signed and verified locally; this handoff is prepared for the authorized fast-forward publication. Verify actual upstream HEAD and current checkout; do not infer push success from this pre-publication record. No further commit/push without explicit authorization.
 
-This document is the current takeover narrative, technical context, qualification map, decisions and continuation plan. The companion [complete history, original design catalog and pending-work index](AW-HISTORY-THROUGH-2026-12-10.md) reaches the rebuilt root, all 918 first-parent commits through the signed implementation checkpoint (the following documentation commit cannot include its own hash), the 143 retained original design records and the exact live harness checklist's remaining items. Its links preserve full specifications and historical execution records without copying them into another competing specification. Read the live code and owning plan for the actual operation; dates and old checklists are historical context, not authority to undo later decisions.
+This document is the current takeover narrative, technical context, qualification map, decisions and continuation plan. The companion [complete history, original design catalog and pending-work index](AW-HISTORY-THROUGH-2026-12-10.md) reaches the rebuilt root, all 923 first-parent commits through the signed current fixture checkpoint, the 143 retained original design records and the exact live harness checklist's remaining items plus the Workspace/DL-200 and deferred-gate reading map. Its links preserve full specifications and historical execution records without copying them into another competing specification. Read the live code and owning plan for the actual operation; dates and old checklists are historical context, not authority to undo later decisions.
 
 ## 0. Required takeover protocol
 
-1. Read [AGENTS.md](../../AGENTS.md), then [plan conventions](../plans/README.md), then **only the active DL-200 ownership row** in the root queue. The current owner is recorded there. Do not reconcile that shared queue independently. Never inspect, list, read, write, stage, stash, reset or commit the reserved `.agents/plans/ux/` subtree, including its staged entries. Treat other agents' work as opaque.
+1. Read [AGENTS.md](../../AGENTS.md), then [plan conventions](../plans/README.md), then **only the selected Workspace views and DL-200 ownership rows** in the root queue (Toolset/shared-runtime rows only if reconciling their closeouts). The current owner is recorded there. Do not reconcile that shared queue independently. Never inspect, list, read, write, stage, stash, reset or commit the reserved `.agents/plans/ux/` subtree, including its staged entries. Treat other agents' work as opaque.
 2. Read this handoff and [history companion](AW-HISTORY-THROUGH-2026-12-10.md), including the coverage limitations and open-work index. The latter has the complete first-parent ledger and exact reading map for original plans. Earlier handoffs are still intact. Do not treat the old December 9 starting prompt as current.
-3. Read the [harness plan overview](../plans/live-programmable-harness-2026-11-28/README.md), [implementation contract](../plans/live-programmable-harness-2026-11-28/IMPLEMENTATION.md), [current Codex acceptance record](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md) and the current relevant HP section of [TODO.md](../plans/live-programmable-harness-2026-11-28/TODO.md). Use the companion's line map to read the larger documents in bounded ranges. Follow each source anchor relevant to the work. The earlier documents remain available for exact historical designs, not mandatory reimplementation.
-4. Inspect the actual checkout before mutating anything. Verify the four signed implementation commits in §8 and inspect only your owned paths. All formerly unstaged implementation files, including the three examples, are now committed. Reconcile if newer changes arrived; do not reset to an older hash.
-5. Start at §10, durable recovery of a still-unanswered required question. That is the next independent coding gate. Do not start a new branch/worktree, add another Agent runtime or perform actual external publication to finish a percentage. Do not commit or push unless explicitly authorized in the new turn.
+3. Read [§10 current priorities](#10-current-implementation-order--workspace-views-first), the [Workspace views TODO](../plans/workspace-views/TODO.md) and [remote-device trust contract](../plans/workspace-views/REMOTE-DEVICE-TRUST.md) first for implementation; then the [DL-200 specification](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md) and owning checklist when that lane begins. For the paused harness context, read the [harness plan overview](../plans/live-programmable-harness-2026-11-28/README.md), [implementation contract](../plans/live-programmable-harness-2026-11-28/IMPLEMENTATION.md), [current Codex acceptance record](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md) and the current relevant HP section of [TODO.md](../plans/live-programmable-harness-2026-11-28/TODO.md). Use the companion's line map to read the larger documents in bounded ranges. Follow each source anchor relevant to the work. The earlier documents remain available for exact historical designs, not mandatory reimplementation.
+4. Inspect the actual checkout before mutating anything. Verify the current signed implementation groups in §8 and inspect only owned paths. The earlier dirty inventory is historical; its source and documentation are captured in this publication batch. Preserve any newer work and other agents' staging.
+5. Start at §10.2, offline/stale/expiry presentation after the actual browser/native remote Agent document qualification. Earlier unanswered-required-question continuation remains paused until the higher priorities. No new branch/worktree, parallel owner or further commit/push without explicit authorization.
 
 ```sh
 cd /home/pvl/spaces/abird/src/aw
-rg -n '^- \[~\].*dl200-unified-jobs-agent-events-2026-11-20' .agents/plans/TODO.md
+rg -n '^- \[~\].*(workspace-views —|dl200-unified-jobs-agent-events-2026-11-20)' .agents/plans/TODO.md
 git symbolic-ref HEAD
 git rev-parse HEAD refs/remotes/origin/main
-git merge-base --is-ancestor d8a4cde4f1c203e5f8cb848cca65b34716682784 HEAD
+git merge-base --is-ancestor abf9d718a22fec7b7cbc8429593da6c46ec64990 HEAD
 git status --short --branch -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'
 git diff --cached --stat -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'
 git diff --stat -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'
@@ -70,7 +70,9 @@ The [history companion](AW-HISTORY-THROUGH-2026-12-10.md) supplies all exact fir
 | 7–8 Dec | Private child creation/initial and subsequent keyed Inputs, taskless create, revision inspection/activation between Turns, funded delegation, skill and per-child MCP selection; sibling cannot use another child's grant. Retire hard-coded roles and policies. [8 Dec handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md), [8 Dec product baseline](AW-ROADMAP-AND-CODEX-PI-PARITY-2026-12-08.md). |
 | 8–9 Dec before isolation | `1ba0464` two-child handoff, `f25c48e` resume exact pending child, `9d768eb` pinned occurrence-level Context explanation and bounded UTF-8. Ordered media, final JSON Schema, durable receipt recovery, steer, follow-up, ask_user, side question, approval, browser. `5efa054`, `efc99ce`, `313bb44` shared Linux Process/Graph sandbox. [9 Dec historical companion](AW-HISTORY-THROUGH-2026-12-09.md). |
 | 9 Dec published | CLI one-shot and private owner isolation, exact Bash approval, actual VS Code, reviewed Git derivation, native ordinary commands/Job control. See §5 and 14-commit extension in companion. |
-| 10 Dec committed implementation cut | Pinned isolated repository worker, app-side reviewed draft publication, hard worker-loss plus live retained-output latency fix, explicit unstarted text recovery. See §§6–8. |
+| 10 Dec committed implementation cut | Pinned isolated repository worker, app-side reviewed draft publication, hard worker-loss plus live retained-output latency fix, explicit unstarted text recovery. See §§6.1–6.4 and 8. Five new signed commits published through `abf9d71`. |
+| 10 Dec owner reprioritization | Finish Toolset, shared runtime (defer native Windows/macOS), Workspace views, then DL-200, before remaining live harness. Toolset 36/36 and shared/Linux 128/128 nondeferred qualified; seven deferred entries remain visible. See §§6.5 and 10.1. |
+| 10 Dec latest unpublished Workspace cut | Actual two-AwNode read failure reproduced and fixed; bounded large-file/Review response; reusable rendezvous live-pair confirmation/rematch; typed resident denial; exact persisted grant inspection/revoke and explicit fresh grant. See §§6.6–6.8 and Workspace trust §§12–14. Shipping client, remote Agent/member views, offline/custody gates remain. |
 
 The earlier [December 3 catalog](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md#appendix-b-all-143-retained-original-plan-records) and [December 9 history](AW-HISTORY-THROUGH-2026-12-09.md) preserve the original specification and implementation reading maps. There are exactly 143 retained Markdown records under `.agents/plans/archive/history/`: 60 numbered records, 47 P6, 24 portable/parity/CLI, seven post-phase reviews, five other. The earliest phases 0, 1, 3–10 and 29 survive through combined accounts and source. The off-repo pre-rewrite bundle's location is unverified. We can certify the retained files and reachable rebuilt Git history, not unseen/deleted external materials or the full private conversation history. Earlier handoffs are historical snapshots with old source paths/status; use the relocated references and live signed source. Do not copy superseded evidence archives back into production.
 
@@ -135,7 +137,7 @@ Shared/native/IDE details and actual commands are recorded in [CODEX_PARITY](../
 
 Git publication details: two final logical commits (`35de7ee` shared native surfaces, `9f37b92` consumer + tests/docs) included six accumulated IDE checkpoints. Fourteen signatures verified. The original HTTPS attempt hit missing TLS default trust and an outdated Nix gh helper path. Per-invocation installed Nix CA bundle fixed remote read. Existing authenticated SSH agent + GitHub host keys obtained through verified official HTTPS completed the explicitly authorized push. Remote exact SHA independently confirmed. No persistent auth/remote/trust change. If a future push is authorized, recheck current trust/auth and remote hash; never disable verification or blindly force. Each later publication requires its own explicit authorization.
 
-## 6. Four latest implementation checkpoints
+## 6. Recent implementation and scoped closeout checkpoints
 
 The complete step-by-step descriptions and exact test scopes are also recorded in the four final subsections of [CODEX_PARITY](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md). These were working-tree implementations after `9f37b92` at the original handoff cut and are now captured in the four verified signed commits in §8. Their executed qualifications and remaining boundaries are unchanged. Inspect the current source and preserve unrelated staging.
 
@@ -161,7 +163,7 @@ Source [publish_draft.py](../../examples/sdk-client/publish_draft.py), [test_dra
 
 Root cause found during first failed guest: `crates/aw-process/src/lib.rs::Reader::start` appended short chunks to in-memory capture but buffered retained sink until 64 KiB or EOF. Quiet long-running Jobs' small output inaccessible. Fixed shared reader: retain existing 16 KiB read/64 KiB batch/bounded 4 queue/one blocking writer, flush nonempty partial batch after first-byte 20 ms deadline (subject to scheduling/backpressure) or existing threshold. Deadline not reset for every read, no periodic timer while empty; EOF/stop flush and failure accounting unchanged. New focused duplex regression checks two short chunks before EOF, then complete accounting. No new writer or dependencies; high-volume batching preserved. Tests initially lacked AW_BASH; rerun with installed path passed all 15 aw-process library tests; 29 adapter Process tests (multi-megabyte totals, bounded sink, stop/reap/settlement), strict affected Process/CLI Clippy, full/reduced builds. Actual guest owner-loss pass after reader fix and fresh socket; settled draft regression passed afterward. This is owner process death with surviving disk/guest, not power loss of entire hosted machine or arbitrary remote worker-loss storage replication. Unjournaled/copied output isn't guaranteed. Do not claim full durable finite stream retention.
 
-### 6.4 Explicit unstarted direct text recovery (latest)
+### 6.4 Explicit unstarted direct text recovery (last coding cut before pause)
 
 **Important:** This closes only accepted, proven unstarted, original saved plain-text native Input recovery. Required-question continuation is still next. Original Store semantics retire accepted unstarted Input and mark web receipt interrupted; old immutable Actor admission cannot be revived. Recovery uses one separate fresh deterministic admission with same logical browser receipt/key, exact original fingerprint and Turn anchor. Original request text is retained by caller, not stored as a new plaintext ledger. `Command::ResumePrompt { original, expected_revision }` / `prompt-resume` capability in private Linux native owner; fresh transport instance and current idle view revision distinct from original fingerprint revision. No ordinary Prompt replay wakes interrupted work. Reuse `--attach-command`, no separate endpoint or owner. Accepted/settled repeat is receipt observation. Explicit recovery after a second interrupted admission refused.
 
@@ -174,9 +176,259 @@ Source details:
 
 **Executed:** real on-disk exclusive Store reopen; initial accepted Actor Input dropped with no provider dispatch, fresh actual framed Unix SDK connection resumed original text. Changed text/stale current view refused; replay returns same receipt; original rejected and one fresh settled admission, exactly one provider request and one completed Turn; cold reopen matches final. Store test refuses changed provider/payload and second interruption replay. 56 aw-client tests + 3 doctests, 14 native web tests, 50 Actor-owner tests, two focused real Store/socket recovery regressions. Full stock CLI built; native steering, required-question answer (live owner), and queued follow-up cold-resume Python fixtures passed. Strict affected Clippy and reduced web/client checked; reduced build emits feature-cut dead-code warnings (16 lib, two bin at last invocation). No SIGKILL-before-dispatch stock executable race fixture, no browser/IDE resume action, no durable reconstruction without original retained text, media/schema and unanswered required-question continuations remain open. Do not reclassify an uncertain native Run as unstarted to meet parity.
 
+### 6.5 Owner reprioritization and shared-plan closeout (documentation-only after publication)
+
+After the Codex/Pi progress review, the owner explicitly changed the order:
+Toolset builder → shared runtime → Workspace views → DL-200 → remaining
+programmable harness. This supersedes every old daily-coding next-work note,
+without discarding its design or qualified work. Original shared prerequisites
+may proceed under their own owners; do not implement HP-6 twice.
+
+The exact qualification and decision trail is in the
+[Toolset TODO closeout](../plans/ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10),
+[shared runtime TODO closeout](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#scoped-sharedlinux-closeout--2026-12-10)
+and §10.1. The two Toolset entries were satisfied by original Job/grep,
+shared manager/adapter and cross-product B6/P6 adoption, not a new tool
+factory. Original delivery/ACK/lease/unknown/wait semantics stay with the
+shared Job owners. AW default receipt timestamp/checkpoint is disabled.
+Current dotlink opts into Process/Batch/Jobs timestamps (not Filesystem),
+preserves replay time/payload and owns its capped transport instructions
+(35-minute horizon, 10-minute handback, 25-minute checkpoint / 1500s cap).
+Do not restore older 30-minute guidance or duplicate the timestamp sidecar.
+
+AW `abf9d71` and dotlink `85ceccc1088e201c98c994a46a68834440eeab32`
+at existing AW dependency pin `20a63a4d4547cc20b2a154787823125b82f5e385`.
+Fresh AW 358 shared tools + 363 adapter + 12 MCP-protocol tests, four
+exact pinned dotlink consumer tests, affected strict Clippy and minimal
+shared-tool build passed. Toolset all 36 checked. Shared runtime's last
+Linux-specific gate ran the stock rebuilt dotlink stdio MCP server in
+Linux 7.3.7 KVM, UID/GID 1000, root-managed Bubblewrap 0.12.0 PATH
+selector, no external NIC or host mounts. Actual Bash one permitted
+write, read-only/denied siblings enforced, known-live parent loopback
+unreachable, typed completion and timestamp metadata, normal shutdown.
+Preserve `tree=unknown` (not general descendant containment proof).
+14 Unix platform + 15 Process + 20 terminal tests and affected strict
+Clippy passed. 128/135 checked, 128/128 within nondeferred scope. Four
+native Windows/macOS rows deferred by owner, three generic mount/config-v13
+rows frozen. No repin or production code change in these two closeouts.
+Root queue formal closure stays coordinator-owned. Earlier broad checkboxes
+are not independent implementation projects.
+
+### 6.6 Workspace design lineage and original protected-read fix (unpublished)
+
+**Original design:** [Workspace views README](../plans/workspace-views/README.md)
+starts with one active Conversation/Agent and independent read-only
+AgentViews, scoped Files/Git, immutable Review, stable view/tab identity,
+one-level bounded containers and async exact-target/generation fencing.
+View opening does not mint a SessionHandle, activate a branch, enter an
+effect queue or grant access. Source/Store/Session/branch/PTY IDs are
+authority-bound facts, never display names or pane positions. A saved
+descriptor is a request for reauthorization, not a grant. Local drafts,
+caret, focus, scroll/find, original Agent and PTY custody are independent
+of viewed target. On loss of access, invalidate cached content and derived
+selection/find state, not just the view title. Preserve the prior detailed
+[November 14 historical handoff](WORKSPACE-VIEWS-UX-COMPREHENSIVE-HANDOFF-2026-11-14.md),
+[delegated browser authority](../plans/workspace-views/DELEGATED-BROWSER-AUTHORITY.md),
+[native PTY custody](../plans/workspace-views/NATIVE-PTY-CUSTODY.md),
+[live PTY migration](../plans/workspace-views/LIVE-PTY-MIGRATION.md)
+and [adopted-child lifecycle](../plans/workspace-views/ADOPTED-CHILD-LIFECYCLE.md).
+Do not follow any historical instruction to inspect the reserved UX subtree.
+The companion §8 maps every Workspace specification and its sections.
+Earlier signed Linux same-UID original-child adoption/migration is qualified
+in its scope; remote/distinct Actor, broker death/reboot and native macOS/
+Windows are separate. Read-only delegated Agent/File/Review is not remote
+execution authority.
+
+**Trust/projection progression before this turn series:** SQLite v35
+`remote_view_grants` already persists exact portable user/device, Domain
+policy/security, Machine, peer, Workspace, capability revisions, expiry,
+permissions and status. Issue only through actual authenticated
+MachineLink + portable-device proof, exact locally hosted Workspace and
+explicit target-issued Files/Git grant; a pair alone confers no such right.
+No imported replica Domain admin role. Legacy Machine read v1 and protected
+narrow v2 are distinct from bounded v3 typed Workspace projection. Reuse
+`aw-surfaces::SurfaceHost` for inventory, retained Review and root identity;
+net-only does not depend on the concrete surface crate. Reauthorize at
+request and before response publication. Private `--web-remote-target`
+v1 config is repeatable, bounded 64 KiB, owner-private, absolute device key;
+startup validates local peer/Machine/Domain/device before network and
+obtains a fresh grant. Binary-private `RemoteWorkspaceTargetRegistry`
+stores target admission; browser only sees opaque `rwt_...` descriptor.
+Capabilities are Files/Git permission-scoped, no Git writes, terminals or
+Sites. Action only typed View, exact target/source/scope; extra route fields
+refused. Existing surface worker bound and browser auth checks remain.
+See [trust specification §§1–11](../plans/workspace-views/REMOTE-DEVICE-TRUST.md)
+for full schema/proof/operation contract, config defaults/bounds and prior
+test history.
+
+**Earlier browser design:** compact Workspace breadcrumb Local or opaque
+remote ActiveTarget; descriptor discovery passive, explicit selection only.
+Late async results generation-fenced. Files/Git follow selected target;
+contained previews clear rather than reopen same path on another Machine.
+Explicit standalone File/Review pins original target transport and source/
+scope, independent of follower switches. Missing target on reconnect clears
+followers and reports unavailable, no silent Local fallback. Local Agent/
+composer and Review/Build PTY remain Local. Source/controller tests existed
+before this series; actual fresh rendered browser acceptance remained open.
+Current source `web/src/main.jsx` target request/switch, `workspace-views.js`,
+`document-presentation.js`, `document-docking.js`, `terminal-layout.jsx`
+and `api.js`; use actual code instead of reviving dated designs.
+
+**Actual reproduced defect:** on signed base `abf9d71`, a fresh disposable
+two-durable-AwNode stock workflow paired/trusted both peers, created Domain,
+registered remote Machine, performed signed writer failover/handoff and
+replica registration, explicitly accepted portable continuity, synchronized
+actual device identity, authenticated with private key, and obtained
+target-issued grant. Browser opaque target admission succeeded, first
+capabilities read HTTP 503. Earlier November trace attributed
+ClosedStream/FinishedEarly to route setup; this execution's temporary
+type/stream-only diagnostics proved direct route succeeded and the failure
+was writing **RemoteViewReadProof** after initial request finished its send
+half. Server saw zero-byte EOF reading proof. Diagnostics removed.
+
+**Implementation:** `src/awnet.rs::write_open_frame` reuses bounded frame
+encoding without finishing; final `write_frame` calls it then finishes
+and awaits existing peer acknowledgement. `src/awnet/services.rs` uses
+open frame for protected request and challenge; proof/final response finish.
+V3 final response uses existing 4 MiB data-frame bound over complete
+serialized envelope, v1/v2 still 16 KiB; handshake/proof small bounded
+frames. No schema, wire Machine-read version, signature/transcript, lease,
+peer or authority changes. New optional
+[stock fixture](../../examples/sdk-client/test_remote_workspace.py)
+uses actual public commands/HTTP/QUIC and real Git, no fabricated authority.
+Passed protected capabilities, listing/search/exact File including >16 KiB,
+Git inventory/open/immutable Review after same-owner reconnect and changed
+working bytes, fresh File shows changed content, forged source rejected.
+Local Session/identity/Turns/busy and same-name file unchanged. Initially
+continuity revoke + immediate target restart timed out; with 13s wait for
+12s stale registration, target denied. That was only authority isolation,
+not transport solution. 35 AwNet/4 Store tests, strict CLI Clippy and
+reduced net build passed. Detailed [§12 record](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#12-protected-read-framing-and-real-two-node-qualification--2026-12-10).
+
+### 6.7 Reusable rendezvous immediate rematch and resident denial (unpublished)
+
+**Defect:** after resident target stopped, unmatched signed UDP registration
+could persist; old reusable broker consumed pair on receipt of two
+registrations. Requester left rendezvous for a dead endpoint; waiting
+for expiry was unacceptable. Fix only route establishment, never replay
+an admitted Machine read to conceal failure.
+
+`src/awnet/reachability.rs` adds PendingPeer/PendingRoom and exact
+RecentRendezvousMatch semantics. Pending at most two current node
+generations; each must echo fresh match challenge bound server-side
+to exact signed registration, observed UDP address and both generations.
+Replacement invalidates both confirmations; other live peer retained.
+Third node cannot replace either pending identity. Expiry removes
+only expired side when possible; last confirmed pair per room retained
+within existing bounds for exact lost Ready recovery. Client checks
+room and recipient nonce/challenge and deadline (including irrelevant
+packets). Challenge is untrusted broker route liveness, **not additional
+authority**. Existing signature/certificate-pinned QUIC + MachineLink +
+Store grant checks still decide effects and disclosure.
+
+**Compatibility decision:** original signed v1 Register unchanged;
+optional confirmation field and new Confirm/Ready replies. Updated
+client accepts legacy Peer only before confirmation. Legacy one-shot
+service unchanged and tested by stock net punch. Old reusable client
+cannot complete new reusable protocol; upgrade both ends, no guarantee
+for old broker or mixed deployments. No Machine-read version or
+durable schema change. Crash after both confirmations or arbitrary
+QUIC route loss not generally recoverable; no automatic request replay.
+
+`src/awnet/services.rs`: after protected proof, authorization Denied
+(including final revalidation) becomes existing typed v3 RemoteWorkspace
+error with no private authority data; client maps 403/read_denied.
+Resident loop survives such denial; malformed protocol/config/transport
+errors outside this scope remain fail-closed. Async exchange timeout
+separate from route establishment, not a hard wall-clock bound for
+synchronous Git/filesystem or whole rendezvous/cleanup lifecycle.
+Legacy v1/v2 semantics unchanged.
+
+Focused state test
+`rendezvous_replaces_retired_generation_before_releasing_pair` explicitly
+orders retired B, live A, replacement B; old echo cannot release pair,
+both fresh confirms required, exact cached Ready. Real fixture starts
+requester before replacement with short scheduling delays (0.35/0.3s),
+no 13s expiry wait; same original grant, new source ID, old retained
+Review rejected, explicit new-source refresh readable. Actual continuity
+revoke then immediate restart returns two typed 403 denials; target stays
+alive, no Local fallback. Legacy one-shot stock route also passed. Final
+fixture passed twice, 35 AwNet + 4 Store tests, strict CLI Clippy and
+reduced net binary check (nine feature-cut warnings). Read exact
+[§13 record](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#13-immediate-rematch-and-resident-denial--2026-12-10).
+Immediate rematch here covers unmatched retired registration, not
+arbitrary loss after release.
+
+### 6.8 Exact persisted remote-view grant management (latest unpublished)
+
+The previous continuity revoke was broader than a single grant. Existing
+`revoke_remote_view_grant` was Store-only. New owner CLI uses original
+exclusive `IdentityStoreArgs` and current Actor, no new listener:
+
+```sh
+aw identity remote-view-grants WORKSPACE_ID --state-dir "$TARGET_STATE"
+aw identity remote-view-show GRANT_ID --state-dir "$TARGET_STATE"
+aw identity remote-view-revoke GRANT_ID --state-dir "$TARGET_STATE"
+```
+
+`crates/aw-store/src/remote_view.rs`: `GRANT_MANAGER` common SQL predicate
+for list/show/revoke, active known principal resolved by existing
+`user_for_principal`. Grantee or current Domain owner/admin retain
+authority. **Deliberate narrower local management extension:** the
+accepted continuity source's exact local accepter (already able to
+revoke that whole source) can inspect/revoke matching imported-device
+grants, via exact domain/user/binding/device/public key and accepted
+source, even without imported Domain membership/admin. No role
+elevation, authority to issue or read, or broad replica grant. This is
+a design choice made for the replica-only operator, not a new user
+authorization of a general administration system. Unrelated user
+or binding mismatch denied; absent and unauthorized exact IDs same
+denial. List exact Workspace, max 128 recent rows, active/unexpired
+first; display names not selectors. Persisted active row is **not**
+current authorization. Show exact ID including expired/revoked.
+`managed_grant` shared with revoke in immediate writer transaction;
+status/revision/timestamps only on selected row and existing security
+audit `remote_view.grant_revoked` in same transaction. Repeated revoke
+conflicts; inspect original row after lost reply. No renewal or grant
+replay. Sibling grant unaffected. New issuance still uses explicit
+device proof and original target operator authorization.
+
+`src/resources_cli.rs::IdentityCommand` adds RemoteViewGrants,
+RemoteViewShow, RemoteViewRevoke through existing owner opening.
+**Owner constraint:** target service exclusively owns Store. Separate
+CLI while it runs is refused, never delete lock or open trusted direct
+concurrently. Current lifecycle intentionally uses stop target,
+explicit offline maintenance, restart; requester remains live. No
+in-place administration of running target service, and no new browser
+management route or credential exposure.
+
+Final two-node workflow: list/show exact issued row via stock target
+CLI, refuse display-name selection, assert browser descriptor does not
+contain grant/device key/route/user authority; concurrent target
+Store opening refuses. Stop serving target only, revoke exact row,
+reobserve revision+1/state/timestamp, verify original continuity
+source still active. Restart immediately, original requester and
+old grant get two exact typed 403/read_denied, target remains alive.
+Stop old requester; explicitly start new requester owner and real
+device authentication: new distinct grant and opaque target, old
+revoked row unchanged, old descriptor refused, new File read succeeds.
+This is not live in-place grant management or UI custody. The prior
+continuity-revoke fixture success is retained in §13; latest fixture
+tests narrower direct grant revocation. Five Store remote-view tests
+include nonadmin accepter, unrelated user, mismatched device binding,
+sibling grant and repeat conflict. Full stock build, fixture twice
+(final with fresh issuance), 35 AwNet tests, strict Store and CLI
+Clippy and reduced net binary check (nine feature-cut warnings) passed.
+Exact formatting/diff and Python syntax checks passed. See
+[§14 executed record](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10)
+and [CLI contract](CLI.md#exact-persisted-remote-view-grants).
+No dependencies, storage schema, new runtime, external service or
+real credential/trust change. All three Workspace slices remain
+unstaged with the plan refresh. Next §10.2.
+
 ## 7. Current actual phase and product parity status
 
-The user requested Codex and Pi parity before this handoff. The December 9 comparison used the existing repo reference baselines Codex CLI 0.174.0 and Pi 1.8.0; these are historical comparison versions, not claims about current upstream releases. No live external provider, upstream binary benchmark or production deployment was performed in these checkpoints.
+The user requested Codex and Pi parity before this handoff. The owner subsequently paused that product lane; the figures below are retained readiness, not current execution priority. The December 9 comparison used the existing repo reference baselines Codex CLI 0.174.0 and Pi 1.8.0; these are historical comparison versions, not claims about current upstream releases. No live external provider, upstream binary benchmark or production deployment was performed in these checkpoints.
 
 **Count at cut:** HP-10 has 32 checked / 39 total checklist items; Codex-specific portion is 32/35 (91.4%), excluding four broad migration/delivery entries. Previous report at `9f37b92` was 28/31 (90.3%). The four additional checked entries correspond to §6. Counts are equal-weight checklist completion, not estimated time, coverage of every upstream feature or product acceptance. The unresolved required question, live vision and external delivery entries each represent multiple concrete gates. Pi estimate remains ~56% from four scoped-complete workstreams, one partial and three pending out of eight equal-weight workstreams; not a measured effort percentage. The companion records the exact 49 open checklist entries including broad historical rows and 8 test/verification entries. Use current source/TODO if counts change.
 
@@ -215,7 +467,91 @@ HP-6 sequence per [AUTHORING](../plans/live-programmable-harness-2026-11-28/AUTH
 - Histate actual production integration after index/copy examples; remote protected Workspace read/reconnect/revocation (two-node), remote/distinct Actor PTY, broker crash/reboot, native macOS/Windows custody and device reauthorization, restored-effect exact-authority/fresh owner and cross-clone coordination; [workspace views](../plans/workspace-views/TODO.md), [restored state](../plans/restored-state-authority/TODO.md).
 - Native release: historical five artifacts built, Linux x86_64 probe executed. Linux ARM64, macOS ARM64 and Windows x86_64/ARM64 real release asset execution, version selection, signing/notarization, provider/billing/live security review and explicit publication remain. [BUILD-STATUS](BUILD-STATUS.md), [release](../plans/release-readiness/TODO.md), [embedded](../plans/embedded-platforms/TODO.md). Don't run deployments/paid providers from this handoff.
 
+### Portfolio status beyond the five prioritized plans
+
+Current checkbox counts from named owning TODOs, not effort or release percentages.
+Active/icebox/closed queue reconciliation remains with the coordinator; no
+new plan activation is implied. The reserved UX subtree is outside this audit.
+
+| Plan | Checked / total | Disposition |
+|---|---:|---|
+| [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) | 36/36 | Scoped complete; coordinator closeout remains |
+| [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) | 128/135 | 128/128 nondeferred; seven deferred, not passed |
+| [Workspace views](../plans/workspace-views/TODO.md) | 232/240 | Next; protected reads/rematch/exact grant lifecycle qualified; client custody, broader remote views and PTY/partition remain |
+| [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 37/43 | Following priority; Phase 3, 4, 5–6, 7 plus overlapping verification |
+| [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) | 578/627 | Paused except original shared prerequisites |
+| [Native tool output/grep](../plans/ai-native-tool-output-grep-2026-11-15/TODO.md) | 31/31 | All checked; formal coordinator reconciliation |
+| [Dotlink tool port](../plans/dotlink-tool-port/TODO.md) | 219/269 | Shared core cutover; older media/platform/sandbox gates need reconciliation |
+| [Pre-0.17 convergence](../plans/pre-017-shared-convergence-2026-11-18/TODO.md) | 39/65 | Historical checkpoint; reconcile superseded work, do not reimplement |
+| [Release readiness](../plans/release-readiness/TODO.md) | 55/65 | Native platform execution, version approval, signing/notarization, live provider/billing and independent security |
+| [Generic Sandbox mounts/config-v13](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md) | 0/33 | Frozen; separate explicit promotion only |
+| [Embedded platforms](../plans/embedded-platforms/TODO.md) | 2/7 | Parked; portable foundation exists, hardware gates open |
+| [Restored-state authority](../plans/restored-state-authority/TODO.md) | 2/13 | Parked; exact fresh cross-clone activation/reconciliation |
+
+Historical records: accepted checkpoint `47ee8a0`, handoff process, earlier
+UX convergence and 0.17 stop provenance are formally scoped closed;
+the older November 10–11 AI-native Jobs/operations/runtime designs are
+predecessors, not parallel live runtimes. See companion original catalog
+and the earlier roadmap synthesis. Exact open rows for the four
+prioritized/paused plans and the deferred runtime gates are indexed in
+the companion. No 100% whole-product or upstream compatibility claim.
+
 ## 8. Exact committed work and commit grouping
+
+The earlier published base is `abf9d718a22fec7b7cbc8429593da6c46ec64990`. The latest four signed source/fixture groups are:
+
+| Logical unit | Signed commit |
+|---|---|
+| Protected read transport, rematch, exact grant lifecycle, Agent ACL reader and shared router | `9e1c85e300d5d41c2b43397c158b2c2dd570bcc0` |
+| Native exact Files, Git/Review and remote Agent documents | `9f51752a055bc31f48084266bbd73117d80fa919` |
+| Browser exact source/pins and Agent-only reader, embedded bundle | `56db9cfa473a8fdaa5b86fa94bb26cc20a3be901` |
+| Real two-AwNode HTTP/native/browser consumer fixtures | `5627f2a9853c473ae1b2c1149b8de4f673658cc6` |
+
+All four signatures verified against the existing signing identity. The
+current documentation/plan reconciliation is the following signed commit.
+No Store migration, new dependency, root queue or reserved UX change.
+For authoritative current paths use the scoped Git diff from the prior
+base to these commits and the final documentation commit. Earlier
+unpublished inventory below is retained only as historical provenance.
+
+### Historical early unpublished inventory (superseded)
+
+```text
+M  .agents/docs/AW-HISTORY-THROUGH-2026-12-10.md
+M  .agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md
+M  .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md
+M  .agents/docs/AWNET.md
+M  .agents/docs/CLI.md
+M  .agents/docs/CURRENT_HANDOFF.md
+M  .agents/plans/017-shared-runtime-convergence-2026-11-18/README.md
+M  .agents/plans/017-shared-runtime-convergence-2026-11-18/TODO.md
+M  .agents/plans/ai-native-toolset-builder-2026-11-15/README.md
+M  .agents/plans/ai-native-toolset-builder-2026-11-15/TODO.md
+M  .agents/plans/dl200-unified-jobs-agent-events-2026-11-20/README.md
+M  .agents/plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md
+M  .agents/plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md
+M  .agents/plans/live-programmable-harness-2026-11-28/README.md
+M  .agents/plans/live-programmable-harness-2026-11-28/TODO.md
+M  .agents/plans/workspace-views/NEXT-AGENT.md
+M  .agents/plans/workspace-views/README.md
+M  .agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md
+M  .agents/plans/workspace-views/TODO.md
+M  crates/aw-store/src/remote_view.rs
+M  examples/sdk-client/README.md
+M  src/awnet.rs
+M  src/awnet/reachability.rs
+M  src/awnet/services.rs
+M  src/resources_cli.rs
+?? examples/sdk-client/test_remote_workspace.py
+```
+
+When explicitly authorized to commit: logical documentation closeout/
+priority reconciliation, shared network framing and reusable rematch/
+denial, exact persisted grant management, dependent fixture and final
+handoff. Group shared overlapping paths as needed; do not split by
+destructively reverting the working tree. Verify expected-parent
+and signatures, inspect only owned paths; queue coordinator owns
+formal closeout. Earlier publication grouping below is historical.
 
 At the original handoff cut, 23 tracked files were modified and three new examples were untracked. On 10 December the user authorized commit and push; all those implementation paths have been captured in the four signed commits below, with shared plan/example documentation and takeover records in the following documentation commit. Confirm live HEAD and remote; do not enumerate reserved staging.
 
@@ -264,7 +600,326 @@ Optional physical Linux guest:
 - Actual desktop tests used VS Code 1.149.0 executable (then installed at `/nix/store/1fadismpy7pb2bl9ijis3hiqbchycka0-vscode-1.149.0/lib/vscode/code`). Verify installed path; existing `vscode_host.py` uses private Xvfb/profile, temporary fontconfig and loopback debugging. Test-only `--vscode-arg=--no-sandbox --vscode-arg=--disable-dev-shm-usage`, not a production setting. `test_editor_selection.py`, `test_web_steer.py`, `test_web_followup.py`, `test_web_question.py --required answer|skip`, `test_web_approval.py`, `test_owner_copy.py` accept optional `--vscode PATH`; maintenance fixture uses AW_TEST_VSCODE for actual reviewed handoff. See [SDK examples](../../examples/sdk-client/README.md) and [IDE README](../../examples/vscode/README.md). These are optional integration tests, not routine expensive gates. Reuse fixture rather than another infrastructure stack.
 - For Nix follow AGENTS.md: never builtins.getFlake path:/abs etc copying huge dirty tree; use git+file:// or flake self, scripts/aw-cargo, no target symlink to store. No host upgrades/auth or destructive cleanup as an implicit build fix.
 
-## 10. Next implementation checkpoint — durable unanswered required question
+### Latest Workspace and shared closeout reproduction
+
+These are previously executed commands, not a fresh code-test run during
+the documentation refresh. The final fixture requires installed stock
+full CLI, local private temporary roots, Git and loopback QUIC; no provider.
+Use the shared cargo cache and exact running job handle, not repeated builds.
+```sh
+export AW_BASH="$(readlink -f "$(command -v bash)")"
+export AW_GIT="$(readlink -f "$(command -v git)")"
+export PYTHONDONTWRITEBYTECODE=1
+scripts/aw-cargo test --locked --offline -j 4 -p aw-store --lib remote_view::tests
+scripts/aw-cargo test --locked --offline -j 4 -p aw-cli --bin aw awnet::
+scripts/aw-cargo build --locked --offline -j 4 -p aw-cli --bin aw
+python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw
+scripts/aw-cargo clippy --locked --offline -j 4 -p aw-store --lib -- -D warnings
+scripts/aw-cargo clippy --locked --offline -j 4 -p aw-cli --bin aw -- -D warnings
+scripts/aw-cargo check --locked --offline -j 4 -p aw-cli --no-default-features --features net --bin aw
+```
+For shared closeout commands/results, read §10.1 and its linked exact
+Toolset/runtime TODO records, not earlier version pin assumptions. Real
+browser testing should reuse existing shipping frontend build and native
+terminal fixtures after reading live instructions, with isolated profile/
+temporary state, no public deployment. Do not assert a browser acceptance
+from the HTTP-only fixture. Avoid adding routine broad suites just to
+raise percentages. Current latest source tests passed five Store, 35
+AwNet, full build, two stock fixture runs, strict Store/CLI Clippy,
+reduced net binary (nine feature-cut warnings). Relevant groups only,
+not whole workspace or all-platform validation.
+
+## 10. Current implementation order — workspace views first
+
+Owner decision, 10 December 2026: finish the shared Toolset builder, then the
+shared runtime convergence (defer native Windows/macOS), then Workspace views
+and DL-200 as the higher-priority foundation work. Resume the remaining live
+programmable harness after those. This supersedes the old daily-coding priority;
+it does not remove any implementation, acceptance gate or prior decision.
+
+| Order | Plan | Current progress | Disposition |
+|---|---|---:|---|
+| 1 | [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) | 36/36 | Scoped complete; formal queue closeout pending coordinator |
+| 2 | [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) | 128/128 nondeferred; 128/135 total | Scoped Linux/shared complete; seven deferred, not passed |
+| 3 | [Workspace views](../plans/workspace-views/TODO.md) | 232/240 | **Next** |
+| 4 | [DL-200](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 37/43 | Next after Workspace views |
+| 5 | [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) | 578/627 | Paused except shared prerequisites in original owners |
+
+Ratios count recorded entries, not effort or whole-product acceptance. Codex
+remains 32/35 scoped implementation items (91.4%); Pi is the prior approximate
+56% workstream readiness estimate. These are not new comparative benchmarks.
+The root plan queue retains historical statuses until coordinator reconciliation.
+Do not invent a second planning authority or touch the reserved UX subtree.
+
+### 10.1 Completed Toolset and shared-runtime closeouts
+
+Read the [Toolset closeout](../plans/ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10)
+and [shared/Linux closeout](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#scoped-sharedlinux-closeout--2026-12-10)
+for the executed commands and exact scope. Both are documentation-only
+reconciliations of later implemented and freshly qualified behavior, not new
+production changes. AW source `abf9d71`; dotlink `85ceccc1088e201c98c994a46a68834440eeab32`
+consumes existing AW pin `20a63a4d4547cc20b2a154787823125b82f5e385`.
+No repin, source/config/trust changes, deployment or push in this round.
+
+- Toolset's two historical open entries: shared delivery proof/leases, unknown
+  Graph semantics, event-driven waits and typed receipt/MCP metadata already
+  exist in original Job/grep and shared-runtime owners. AW keeps the default
+  timestamp/checkpoint disabled. Dotlink selects Process/Batch/Jobs timestamps,
+  excludes Filesystem, preserves exact payload/replay metadata and supplies its
+  own capped transport guidance: 35-minute horizon, 10-minute reserve,
+  checkpoint at 25 minutes / 1500-second command cap. The old 30-minute or
+  disabled dotlink decision is historical; do not reinstate it.
+  AW shared/adapter/protocol tests 358/363/12, four pinned dotlink consumer
+  tests, strict affected Clippy and minimal shared build passed. 36/36 checked.
+- Shared runtime P1–P9 already qualified in recorded scopes. Remaining
+  Linux trusted-selector smoke executed using actual stock dotlink stdio
+  in a disposable Linux 7.3.7 KVM guest, UID/GID 1000, Bubblewrap 0.12.0,
+  root-managed final PATH selector and no host mounts/network device.
+  Actual Bash produced one authorized write and completion marker, denied
+  read/write cases were enforced, live parent loopback was inaccessible
+  inside sandbox, typed receipt metadata exact; normal server/guest exit.
+  Preserve factual `tree=unknown`; no arbitrary descendant membership
+  certification. Unix/Process/terminal tests 14/15/20 passed with affected
+  strict Clippy. 128/135 total; all nondeferred entries checked.
+- Seven remaining shared-runtime rows are four overlapping native Windows/
+  macOS qualification entries and three generic Sandbox/config-v13 scope
+  entries. Native platform qualification is deferred by explicit owner
+  decision; release gates remain pending, not passed. Generic mounts remain
+  frozen until separate promotion. No schema/config migration authorized.
+
+### 10.2 Next implementation — Workspace views
+
+**Current checkpoint:** protected reads, immediate serving-owner rematch,
+bounded resident denial and exact persisted grant lifecycle all qualified
+within the stock two-AwNode fixture. Read §§6.6–6.8 and
+[Workspace trust §§12–14](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#12-protected-read-framing-and-real-two-node-qualification--2026-12-10)
+and the [live TODO](../plans/workspace-views/TODO.md). 232/240 remains the
+honest original broad checklist, not missing eight independent pieces
+of code. Do not repeat the already fixed framing, registration expiry
+workaround or exact CLI grant lifecycle. Grant revoke is against live
+requester with target maintenance/restart, not uninterrupted target
+administration. New reusable confirmation protocol needs updated peers.
+Full product/client and PTY custody remain.
+
+**Later same-day checkpoint:** [Workspace trust §15](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10)
+supersedes the browser portion of the next slice below. Actual shipping
+Chrome target selection, independently pinned File/Review, stale reply,
+source replacement, exact grant revocation and local Session/draft/
+selection/live PTY custody passed using the real two-AwNode fixture.
+Preserve committed Solid batching, rebuilt app.js, same-room route
+guard and optional renderer fixture. [Workspace trust §16](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#16-native-remote-files-selection--2026-12-10)
+qualifies the shared owner-admitted native Files reader, actual native
+palette selection, independent Local File, original Session/draft/caret/
+live shell and exact grant revocation. Preserve its committed CLI,
+shared router contract, native Files adapter and optional native fixture.
+[Workspace trust §17](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#17-native-remote-git-and-immutable-review--2026-12-10)
+qualifies native Git Changes/Worktrees/Branches, pinned immutable
+Review, exact read-only refusal and scoped revocation while the same
+Local Agent/PTY stays live. Preserve the shared native reader/catalog
+and distinct Local repository versus remote display-only Review binding.
+[§18 protected Agent/member reader](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10)
+qualifies distinct Agents permission, exact current branch ACL and
+member withdrawal, and actual two-node HTTP committed history after
+writer handoff and scoped revocation. [§19 native/browser Agent documents](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10)
+qualifies actual native/browser pinned Agent history, source replacement,
+scoped denial and Local composer/caret/PTy custody. Next offline/stale/expiry,
+post-ACK partition and remaining PTY gates. See §15 for
+the intermittent parallel AwNet test failure and successful serial rerun.
+
+**Original read order for the active work:** Workspace README and TODO;
+REMOTE-DEVICE-TRUST all sections; BROWSER-WORKSPACE; delegated browser
+authority, live/native/adopted PTY custody specs; relevant current source
+and existing fixture. The companion §8 contains exact section ranges.
+Historical Nov14/15 handoffs describe initial designs, not current source
+or permission to inspect the reserved UX subtree. Keep existing
+frontend product authority and visuals with their owner. Reuse exact
+current behavior; no new design-system work here.
+
+#### 10.2.1 Historical shipping client custody qualification (executed; see §§15–19)
+
+1. Revalidate source and current UI entrypoint. Read
+   `web/src/main.jsx` actual target selection and opaque action adapter,
+   `workspace-views.js`, `document-presentation.js`,
+   `document-docking.js`, `terminal-layout.jsx`, `api.js`;
+   `src/web/workspace.rs`, `src/awnet/remote_workspace_registry.rs`,
+   `remote_workspace_target.rs`, `remote_workspace_surface.rs` and
+   existing SurfaceHost/Store readers. Inspect current native TUI and
+   terminal source only within owned scope. `tests/web_workspace.test.mjs`,
+   `tests/web_secondary_browser.test.mjs` and existing docking/PTY
+   acceptance fixtures are prior useful sources. The actual current
+   shipping path is Solid; don't assume old standalone JS or old
+   snapshots are the only live client. Use the existing frontend Vite
+   and private browser fixture tooling; read `web/package.json` and
+   current test entrypoints. Avoid reserved UX plan or visual redesign.
+2. Extend/reuse `examples/sdk-client/test_remote_workspace.py` so the
+   already qualified two-AwNode authority setup can drive an actual
+   rendered browser, not only an HTTP adapter. Prefer minimal optional
+   real browser mode to a second full harness. Start original local
+   Agent/Session, local draft with observable selection/caret, and a
+   local Review/Build PTY with known live Job/PID/terminal ID using
+   existing authorized controls and disposable state. Capture exact
+   identity and state, not merely labels or screenshot appearance.
+   Where a native client exists for selected scope, exercise its real
+   contract separately; do not claim native parity from browser tests.
+3. Explicitly select opaque remote descriptor; confirm capability/read
+   requests occur only after selection. Local Agent/Session/branch,
+   draft text/caret/selection, focus and PTY ID/PID/custody/transcript
+   remain unchanged (view selection does not activate or send Input).
+   Follow Files/Git loads exact remote root; containing previews don't
+   auto-reopen cross-source paths. Break out a File/Review, pin original
+   transport/source/scope, then switch Local/remote; old pin stays bound
+   to original reader. Test delayed old response against new
+   target-generation fence, only actual current permitted state applied.
+   Local PTY input/resize/stop remains Local. Never give remote capability
+   for terminals/Git writes/Sites or disclose authority/config/key.
+4. Same-live-owner reconnect and read preserved pin, then target restart:
+   old retained source is stale and must not silently rebind, explicit
+   new capabilities/source required. Revoke exact grant during existing
+   exclusive target maintenance; original live requester must display
+   bounded loss/denial and clear forbidden content/selection/cache as
+   required by existing contract; no Local fallback, no local execution
+   retarget. Fresh explicit authorization creates a new target, not
+   revived old ID. Verify exact local draft/caret and PTY continuity
+   throughout. This is a proposed focused acceptance workflow, not
+   existing rendered evidence. Do not confuse recent ACK/heartbeat
+   with perpetual custody or authorize new remote PTY as part of read-only
+   qualification.
+5. Run only useful focused frontend/owner tests, actual browser/native
+   fixture where available, full affected build/strict Clippy and
+   relevant feature cuts. Record real results and limitations in
+   Workspace TODO. If shipping UI fix requires another owner's work,
+   hand back exact behavior/paths and continue independent local
+   contract; do not mutate reserved UX. No fake view or screenshot
+   substitute for actual state. If no native environment, leave that
+   gate open. No public service, model spend or host trust changes.
+
+#### 10.2.2 Remaining Workspace scope after shipping custody
+
+- Remote Agent/member read-only views: protected backend and actual committed-history documents qualified in §§18–19; retain the following original constraints. Use original exact Store/Session/
+  branch identity, peer + device/grant + current membership, separate
+  permission family if deliberately selected, and bounded history
+  disclosure. Existing Files/Git grant is not a blanket Agent read or
+  execution capability. Review the original design and authorization
+  constraints before selecting an API or capability. No new storage
+  migration authorized. Prefer current immutable reader/owner and
+  delegated view mechanisms. No retargeted current Agent/PTY or
+  metadata leakage.
+- Offline/stale presentation: distinguish transport unavailable, revoked
+  or missing authority, and changed source. Preserve independently
+  authorized Local and pinned views; don't display revoked content from
+  cached snapshots or silently switch to Local. Fresh read must prove
+  exact original authority; no automatic effect replay.
+- Post-ACK browser crash/network partition: reconcile the original
+  bounded custody transaction, exact adopted child/broker identity,
+  authority expiry/fencing and honest unknown outcomes. Recent
+  ACK/heartbeat is liveness evidence only. Do not use timeout to
+  manufacture ownership or duplicate a live PTY. Read all three PTY
+  specifications and delegated authority before mutation. Same-UID
+  Linux migration already qualified; remote/distinct-Actor and broker
+  death/reboot remain actual engineering gates.
+- Two actual Windows filesystem/DirectoryIdentity/reparse-point gates
+  and remote/native cross-platform PTY remain tracked. The owner
+  deferred native Windows/macOS shared-runtime certification, not
+  permission to mark these passed. Respect platform availability,
+  no host upgrades without authorization. Browser visual/docking gate
+  overlaps separate ownership; record separately.
+- Optional uninterrupted target grant administration: no requirement
+  to introduce another listener merely to close a checklist. If the
+  product needs it, use explicit currently authorized operation of
+  the exclusive original target owner. Never bypass owner.lock.
+- After qualifying selected Workspace scope and recording blocked/
+  external gates, continue DL-200 §10.3. Do not leap back to Codex
+  question recovery or duplicate shared registry work. Keep remaining
+  checklist rows open until exact broader acceptance.
+
+#### 10.2.3 Historical reproduction/acceptance baseline (superseded next instructions)
+
+For full historical provenance, the previous investigation steps are
+retained below. Steps 1–3 now have executed read/route/grant evidence
+in §§6.6–6.8. They are not current instructions to reimplement.
+Step 4's remaining acceptance is expanded above.
+
+Read the [Workspace views design](../plans/workspace-views/README.md),
+[owning TODO](../plans/workspace-views/TODO.md),
+[remote-device trust contract](../plans/workspace-views/REMOTE-DEVICE-TRUST.md),
+[BROWSER-WORKSPACE](BROWSER-WORKSPACE.md) and actual source. Earlier dated
+descriptions may mention uncommitted or older source; verify current checkout.
+Prior progress 232/240; eight remaining entries, not eight independent projects.
+
+1. Reproduce the production two-durable-AwNode gate with fresh disposable
+   state and ordinary public AW commands. Historical run passed pair/trust,
+   signed writer handoff, exact replica registration/continuity, device proof,
+   v35 grant and opaque `rwt_...` target admission. First
+   `/api/workspace/target/capabilities` was HTTP 503. Direct QUIC opened a
+   stream, client ClosedStream and server FinishedEarly(0) before RouteHello.
+   This is a recorded failure, not a fresh reproduction or established cause.
+2. Trace actual original owners: `src/awnet/remote_workspace_registry.rs`,
+   `remote_workspace_target.rs`, `services.rs`, `reachability.rs`,
+   `src/resources_cli.rs`, `src/main_full.rs` and the relevant web/SurfaceHost
+   adapters. Compare previously successful ordinary Machine reads, sequential
+   services, grant-then-stop/restart and same-room rendezvous against the
+   failing resident web-owner protected route. Fix lifecycle/stream custody at
+   its shared boundary; do not replace the transport or weaken authorization.
+3. Qualify the full two-node read path: exact target capability discovery,
+   Files/search/file, Git inventory/open/retained Review, reconnect/re-read,
+   revoke and refused stale/changed identity. Use the shipping client where
+   authorized; preserve independent local drafts, Agent/PTY identity and pinned
+   standalone source views. Opaque target IDs must not disclose device key,
+   grant, peer, route or private source authority. No silent Local fallback,
+   auto-retargeting, raw database edits or fabricated identity continuity.
+4. Reconcile remaining workspace work: remote Agent/member views, offline/
+   stale presentation, post-ACK crash/network-partition semantics, remote and
+   distinct-Actor PTY custody, broker death/reboot restoration, native Windows
+   directory identity/reparse points and visual browser/docking qualification.
+   Same-UID Linux PTY migration is already qualified within its scope. Keep
+   native platform/other-owner visual gates distinct; do not mark them passed
+   or expand the reserved UX ownership. If a required environment is absent,
+   record the blocked gate and continue independent authorized scope.
+5. Record the executed result in the owning Workspace TODO. Use small real
+   fixtures and affected strict tests; no expensive routine test infrastructure
+   or generic new engine. Then proceed to DL-200 within the owner's order.
+   Use private disposable/loopback services for qualification only, no public
+   deployment, host-policy change, external spend or real credential changes.
+
+### 10.3 Following priority — DL-200 R6
+
+After Workspace views, read the sealed [R6 spec](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md),
+[owning TODO](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md),
+[FOUNDATIONS](../plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md)
+and actual source. The older root queue Phase-0 headline is historical.
+37/43 entries checked. Phase 0/0B, scoped Phase 1 and Phase 2 published.
+Reconcile the six remaining rows: four implementation groups and two
+overlapping verification gates. Do not redo landed narrow scopes.
+
+- Phase 3: complete selected production source-root admission, multi-source
+  Job/Process/Graph/extension dispatch and containment; remaining structural
+  binding/baseline mutation, retention and exact recovery/candidate cleanup;
+  protected/cross-Project/Domain restore, authority fences and preflight;
+  remaining Vault projections/dispatch/broker and host RPCs. Reuse Git
+  derivation, reviewed handoff, source-aware owner and local signing custody.
+  Unknown effects remain fenced; no arbitrary raw credential exposure.
+- Phase 4: broader ancestor-fenced Job traversal, exact membership and current
+  disclosure, indexed Agent ownership, scalable DisclosureManifest, Store-local
+  high-water cursor/catch-up; reconcile later typed Jobs and fixed-cut
+  Turn-timeline work before adding missing coverage. Legacy/imported facts
+  cannot be reconstructed by enumerating guessed Turn numbers.
+- Phases 5–6: final typed registry leaves and dynamic Process dispatch. Use
+  HP-6's ABI-3/scoped ctx and existing Process/registry contracts once, not a
+  second runtime for Pi. The user paused the product-facing harness lane, not
+  original shared prerequisites needed to finish DL-200.
+- Phase 7: remove proven superseded Event/Session/Job compatibility paths only
+  after qualification; preserve historical provenance and lightweight feature
+  cuts. Group final cross-product checks. Record exact qualified scopes and
+  leave external/deferred acceptance open.
+
+Do not treat these remaining rows as permission for unapproved schema
+migrations, generic mount promotion, production deployment or release.
+
+### 10.4 Paused coding checkpoint — durable unanswered required question
+
+The following original continuation design remains the next independent
+coding milestone **when the live programmable harness resumes**, after
+Workspace views and DL-200. Preserve it; do not start it now.
 
 **Goal:** preserve a still-unanswered required `ask_user` continuation across exclusive owner loss, revalidate original authority, and continue the original work only when its continuation is proven safe. Do not count normal tab reload or an interrupted-turn new prompt as same-Turn recovery. Current implementation parks an original foreground tool via process-local `QuestionResponder`/oneshot; owner loss normally finalizes a failed/interrupted Turn and inspection hazard. The direct-text recovery added above explicitly cannot resume that. Need investigate durable TurnMachine/Tool/Hook/provider continuation and existing journal semantics first. No new SQLite schema without authorization. Do not widen generic replay, convert unknown into success, or revive immutable retired facts. This is a design/implementation task, not an already chosen new API or storage contract.
 
@@ -288,13 +943,15 @@ After this: close live vision/combined coding/local acceptance and real comparis
 Use the [standalone starting prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md), reproduced here for convenience:
 
 ```text
-Take over p/abird/aw on /home/pvl/spaces/abird/src/aw, using dotlink---l5 as the ONLY source-authoring connector. Keep the existing main checkout. Do not create branches/worktrees, reset/clean/stash, commit, push, change host/network/credential policy, deploy or incur spending without separate explicit authorization. Preserve all current dirty/untracked work and other agents' staging. Never list/read/write/stage or inspect the reserved .agents/plans/ux/ subtree; exclude it explicitly in status/diff.
+Take over p/abird/aw at /home/pvl/spaces/abird/src/aw. Use dotlink---l5 as the ONLY source-authoring connector. Existing main only; A1/X2 execution/testing only when authorized. Preserve all current dirty/untracked work and other agents' staging. No branches/worktrees, reset/clean/stash, commit, push, host/network/credential changes, deployment or spending without separate explicit authorization. Never list/read/write/stage or inspect the reserved .agents/plans/ux/ subtree, including staged entries. Use explicit exclusions in status/diff; root queue belongs to coordinator.
 
-Read in order: AGENTS.md; .agents/plans/README.md; only the active DL-200 ownership entry in .agents/plans/TODO.md; .agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md; .agents/docs/AW-HISTORY-THROUGH-2026-12-10.md. Use its exact historical plan catalog, complete ledger and current pending-work/section index. Follow the handoff links to the owning design, contracts, live TODO, SDK and relevant source before mutation.
+Read in order: AGENTS.md; .agents/plans/README.md; only active Workspace views and DL-200 ownership rows in .agents/plans/TODO.md; .agents/docs/CURRENT_HANDOFF.md; .agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md; .agents/docs/AW-HISTORY-THROUGH-2026-12-10.md. Read the current handoff completely, follow the historical catalog and relevant live source/specification ranges. Older handoffs are historical; ignore stale next instructions and any old instruction to inspect reserved UX. The companion has all 923 first-parent commits, all 143 retained original plan records, exact open-work index and Workspace reading map.
 
-The signed implementation checkpoint is d8a4cde4f1c203e5f8cb848cca65b34716682784 (or descendant). The four later checkpoints after 9f37b92 (pinned repository worker, reviewed fixture draft publication, hard worker-loss/shared Process short-output fix, explicit unstarted native text Input recovery) are now committed, including all three example files. The following documentation commit records this handoff. Verify live main and origin/main, owned status and tests before continuing; do not undo newer descendants or assume a stale remote is current. Live schema is 77; no new migration is authorized; historical schema 33 prose is stale.
+Current signed implementation/fixture checkpoint 5627f2a9853c473ae1b2c1149b8de4f673658cc6 or descendant; earlier verified published base abf9d718a22fec7b7cbc8429593da6c46ec64990. The four source/fixture groups in §8 and the following documentation commit capture the previously dirty Workspace and closeout work. Revalidate HEAD, upstream, owned diff and tests; preserve newer work. Actual SQLite schema 77; inherited schema-33 prose stale, no migration authorized.
 
-Continue §10 of the handoff: durable recovery of still-unanswered required questions after owner loss, using the original Actor/Turn/Tool and journal continuation/authority primitives. Do not conflate live tab reconnect, unstarted-text resume, queued follow-up resume and in-flight Turn continuation. Retain original Input/call/Turn/harness/provider/receipts, completed independent work and unknown-effect fences. Inspect the actual safe continuation boundary; do not invent a successful Turn or replay any uncertain provider/tool effect. Qualify the smallest meaningful real workflow and fresh-authority refusal/recovery. External repository/hosted deployment, live model/vision/comparison and other release gates require their own authorized environment. Advance local independent work rather than claiming them complete.
+Owner order: Toolset builder scoped complete 36/36; shared runtime Linux/shared scoped complete 128/128 nondeferred (128/135 overall), native Windows/macOS deferred, generic Sandbox/config-v13 frozen; Workspace views next 232/240; DL-200 follows 37/43; remaining live programmable harness paused 578/627 (Codex 32/35, Pi ~56% workstream estimate). Do not prematurely mark broad or external gates complete or duplicate HP-6/DL-200 registry.
 
-Maintain the user's engineering contract: clean, simple, robust, intuitive, scalable, elegant, composable reusable primitives; maximize shared Rust library reuse and zero-cost abstraction where clean, targeted performance on hot paths; no over-engineered tests/evidence. Keep planning/review/role-specific policy at application layer. Reuse existing fixture and typed owner/SDK/MCP contracts. Use scripts/aw-cargo locked/offline with configured AW_BASH/AW_GIT; execute actual tests and strict affected checks. Update the owning plan with what actually ran, preserve pending/unknown cases, and checkpoint at a coherent boundary within ~30 minutes. No commit or push without a new explicit user request.
+Continue main §10.2 and Workspace REMOTE-DEVICE-TRUST §§12–19. Protected two-node reads/large File/Git/retained Review, exact-source refusal, immediate rematch after unmatched retired registration, bounded resident denial, direct persisted grant list/show/revoke and fresh explicit issuance are qualified. Target maintenance requires exclusive stop/restart; original requester stays live, continuity unchanged, old grant/target never revived. Old reusable clients/brokers are not qualified for new Confirm/Ready; legacy one-shot passed. Actual shipping Chrome selection/pins/stale replies/revocation and original local Agent/draft/selection/live PTY passed in §15; preserve Solid batching, bundle, shared route guard and browser fixture. Actual native independent remote Files scope with original Local File/Session/draft/caret/live PTY and revocation passed in §16; preserve shared aw-surfaces router, native CLI, Files adapter and native fixture. Actual native remote Git Changes/Worktrees/Branches, exact pinned Review and scoped revocation passed in §17; preserve the shared native Reader/Catalog, separate Local repository vs remote Review display ownership, and real native fixture. Protected remote Agent/member reader passed real HTTP after writer handoff in §18; separate Agents permission and current branch ACL, bounded display-only history, exact source/store/session/branch and revocation. Member ACL withdrawal passed at Store boundary. Actual native and browser remote Agent documents passed in §19, including exact pin, source replacement, grant denial, original Local draft/caret and same live PTY. Preserve these clients and fixture. Do not reimplement these cuts or bypass owner.lock. Next offline/stale/expiry, then post-ACK partition and remaining PTY custody; keep platform/other-owner gates explicit. No visual redesign or reserved UX access. Then finish DL-200 §10.3 through original shared source/Sandbox/Vault, traversal/disclosure, registry/dynamic Process and compatibility owners. Wider harness resumes later; required-question continuation preserved §10.4.
+
+Maintain established engineering contract: clean, simple, robust, intuitive, scalable, elegant, composable reusable primitives; maximize shared Rust library reuse and zero-cost abstractions where clean, targeted hot-path performance without maintenance burden. Avoid over-engineered tests/checks/evidence. Application roles and policies outside core. Reuse existing typed owner/SDK/MCP and real fixtures. Use scripts/aw-cargo locked/offline with configured AW_BASH/AW_GIT, execute actual focused tests and strict affected checks. Private disposable loopback fixtures only for authorized qualification, no public deployment or host policy changes. Record real results/limits in owning plan and checkpoint at coherent boundary within ~30 minutes. No commit or push without a new explicit user request.
 ```

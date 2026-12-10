@@ -1,6 +1,6 @@
 # Codex-style daily coding delivery
 
-8 December 2026. Product delivery under HP-4/5/9/10. The first target is the shipping local AW workspace and original Linux owner. Pi-style extension SDK compatibility is last. The broader [roadmap and baseline](../../docs/AW-ROADMAP-AND-CODEX-PI-PARITY-2026-12-08.md) records previously executed qualifications.
+8 December 2026. Product delivery under HP-4/5/9/10. The first target is the shipping local AW workspace and original Linux owner. Pi-style extension SDK compatibility is last. The broader [roadmap and baseline](../../docs/AW-ROADMAP-AND-CODEX-PI-PARITY-2026-12-08.md) records previously executed qualifications. **Owner priority refresh (10 December):** this product lane is paused after native unstarted-text recovery. [Current execution order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first) takes precedence: Toolset and shared/Linux closeouts complete; Workspace views next, then DL-200; resume this lane afterward. The next-coding notes below are retained pending work, not the current project priority.
 
 ## Order and dependencies
 

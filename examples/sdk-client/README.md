@@ -750,3 +750,92 @@ See [the native contract](../../.agents/docs/LOCAL-PROTOCOL.md#explicit-recovery
 The SDK/Store regression exercises actual accepted Actor delivery,
 exclusive SQLite reopen, a framed Unix socket, explicit recovery and
 the linked settled result, not a provider retry.
+
+
+## Qualify the production protected remote Workspace
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw
+```
+
+Optional Linux loopback integration: two independent durable AwNodes,
+real pair/trust, Workspace writer handoff, portable identity sync and
+server-issued remote-view grant; actual web owner HTTP requests and
+resident Machine service. Exercises scoped capabilities, Files/search,
+a file above 16 KiB, Git inventory/open/retained Review across reconnect,
+forged source refusal and target portable identity continuity revocation.
+The fixture also exercises legacy one-shot rendezvous, immediate
+serving-owner replacement and explicit new-source read. The owner
+lists/shows the actual issued grant, confirms concurrent target Store
+opening is refused, then stops the target service and revokes that
+exact row while the original requester remains live. Continuity
+stays active. Immediate restart returns two typed denials with the
+resident still running. Fresh explicit device authentication issues
+a new grant and target, with old revoked row/target preserved.
+No expiry wait, model call, real credential, public service or host
+policy change. Concurrent Files/Git requests also exercise the same
+configured rendezvous room. The HTTP-only run does not certify
+in-place target admin, rendered browser/PTY custody or arbitrary
+route-loss recovery.
+
+Optional shipping-renderer exercise (Node with built-in WebSocket,
+Chrome and Xvfb installed):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --chrome "$(command -v google-chrome)"
+```
+
+The same private two-node fixture seeds one local Session with a
+loopback fake provider, then drives the actual embedded Solid app and
+a real local PTY using CDP. No browser responses are mocked; one real
+capability response is delayed to test stale selection. A sandbox
+without system fontconfig must supply a process-local
+`FONTCONFIG_FILE`/`FONTCONFIG_PATH` referencing already installed fonts
+and a disposable cache. No host font installation or policy change.
+See the [owning record](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10)
+for the executed renderer checkpoint and remaining gates.
+
+Optional actual native Workspace TTY (Linux, no Chrome required):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --native
+```
+
+The stock fixture additionally issues a fresh grant for the native
+owner, opens independent remote Files and Git scopes via its real
+palette, and checks exact draft/caret, local File and live shell
+identities. It pins a remote Review, changes the target working file
+and verifies the original snapshot; then reads a branch comparison,
+selects another worktree, reads its own Review and checks retention
+of the old pin. Read-only mutation/feedback/terminal refusal and an
+unchanged target index are checked. After exact grant revocation across
+target maintenance/restart, both remote Review contexts and the File
+become unavailable on explicit refresh, with no fallback. The original
+native requester continues with the same Local scope and PTY.
+See [§16](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#16-native-remote-files-selection--2026-12-10)
+and [§17](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#17-native-remote-git-and-immutable-review--2026-12-10).
+Optional protected Agent/member reader API exercise:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --agents
+```
+
+Seeds actual committed history using a private loopback fake provider,
+then performs the same real writer handoff and identity continuity.
+An independent Agent-only grant admits exact current branch reads;
+private serving-owner history, cross-family operations, wrong identity
+and old source are refused. Exact revoke leaves the live requester
+unchanged. Two seeded fake-provider completions, no real credentials
+or additional model call. See [§18](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10).
+The optional shipping renderers are also qualified:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --agents --agent-chrome "$(command -v google-chrome)" --agent-native
+```
+
+Use the existing private Chrome/Xvfb font configuration on L5. Native
+and browser pin the exact authorized remote Agent, refuse the replaced
+source, open a fresh explicit source, and scrub denied reads after
+revoke while preserving Local draft/caret and live shell custody.
+See [§19](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10).
+Broader offline/stale/partition gates are separate.

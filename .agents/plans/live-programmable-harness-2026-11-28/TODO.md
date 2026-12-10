@@ -816,7 +816,7 @@ See [LEARNING_AND_DELIVERY](LEARNING_AND_DELIVERY.md).
 
 ### HP-10 — Incremental migration and delivery
 
-Current product priority follows the [Codex-style daily coding delivery plan](CODEX_PARITY.md). Work on live interactions and provider I/O can proceed together. Pi-style extension compatibility follows the Codex workflow gates.
+Owner priority refresh (2026-12-10): the remaining live harness is paused until Workspace views and DL-200 are addressed, after the completed Toolset/shared-runtime closeouts. See the [current execution order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first). Preserve the [Codex-style daily coding delivery plan](CODEX_PARITY.md), including unanswered required-question recovery, for resumption. Shared DL-200 prerequisites may advance through their existing owners; do not duplicate HP-6 and DL-200 Phase 5–6.
 
 - [x] Recover an ambiguous submission in the Solid workspace by the original key and reopen its saved Session after switching Agents.
 - [x] Bind Stop in the Conversation and Review composers to the observed run and owner instance. A stale click is refused across owner replacement even when the numeric run ID is reused.

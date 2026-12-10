@@ -1,10 +1,63 @@
 # Current handoff — aw live programmable harness and DL-200 R6
 
+## Current owner priority — 10 December 2026
+
+The owner changed the continuation order after the parity review. This
+instruction supersedes the older daily-coding next-checkpoint text below;
+do not continue required-question recovery until the core priorities are
+addressed.
+
+1. **Shared Toolset builder** — scoped implementation/verification closeout
+   complete after reconciling the two historical entries and running current
+   AW/shared and pinned dotlink tests. [Owning checklist](../plans/ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10).
+2. **Shared runtime convergence** — scoped shared/Linux closeout complete,
+   including the actual trusted-selector stock dotlink Bubblewrap smoke.
+   Native Windows/macOS explicitly deferred by owner; generic Sandbox/config-v13
+   stays frozen. All 128 nondeferred entries checked; seven deferred entries
+   remain unchecked. [Owning checklist](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#scoped-sharedlinux-closeout--2026-12-10).
+3. **Workspace views** — protected reads, immediate rematch, resident denial
+   and exact persisted grant management qualified. Direct revoke during
+   exclusive target maintenance denies original live requester; fresh
+   explicit device proof creates new grant/target. Shipping Chrome
+   selection, retained pins, stale reply, replacement/revocation and
+   original Session/draft/selection/live PTY custody now pass; see
+   [§15](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10).
+   [§16 native Files](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#16-native-remote-files-selection--2026-12-10)
+   passes actual native selection and original Local File/Session/
+   draft/caret/live PTY across target revocation.
+   [§17 native Git/immutable Review](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#17-native-remote-git-and-immutable-review--2026-12-10)
+   passes Changes/Worktrees/Branches, pinned exact Review, read-only
+   refusals and scoped revocation without disturbing Local custody.
+   [§18 protected Agent/member reader](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10)
+   passes real HTTP Agent-only committed history after writer handoff
+   and exact grant revocation, plus Store member ACL withdrawal.
+   [§19 native/browser Agent documents](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10)
+   passes exact read-only pinning, source replacement, revoked read
+   and Local composer/caret/PTY custody in both real clients.
+   Offline/stale/expiry and remaining PTY/partition gates follow. Preserve exact source
+   authority and reserved UX ownership.
+   [Owning checklist](../plans/workspace-views/TODO.md).
+4. **DL-200 R6** — finish selected source/Sandbox/Vault custody, Job traversal
+   and disclosure, remaining registries/dynamic Process and proven
+   compatibility retirement. Reuse live harness implementations; do not
+   duplicate runtime or extension owners. [Owning checklist](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md).
+5. **Remaining live programmable harness** — return to unanswered required
+   question recovery, Codex/Pi and HP-6–9 as applicable after the higher
+   priorities. Work already implemented is retained; overlapping DL-200
+   prerequisites may be advanced in their original owners.
+
+L5 is still the only source-authoring connector, on existing main.
+Do not alter the root coordinator queue or the reserved UX subtree.
+Do not commit/push without explicit authorization. The detailed 10 December
+handoff and copy-ready prompt have been refreshed to match this priority;
+the earlier recovery design remains preserved as paused work.
+
+
 **Current cut: 10 December 2026.** Start at [the comprehensive takeover](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md) and [complete history, original design catalog and open-work index](AW-HISTORY-THROUGH-2026-12-10.md). [Copy-ready next-agent prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
 
-Signed implementation checkpoint `d8a4cde4f1c203e5f8cb848cca65b34716682784` (or descendant). The four later checkpoints after `9f37b92` are now committed: pinned repository worker (`63ad532`), shared Process short-output flush (`c4fc33b`), application-side draft PR and hard worker-loss fixture (`4fbdbe7`), and native explicit unstarted text Input recovery (`d8a4cde`). The following documentation commit records this handoff. Verify the actual remote and checkout; no new commit/push without fresh explicit authorization.
+Signed current implementation/fixture checkpoint `5627f2a9853c473ae1b2c1149b8de4f673658cc6` (or descendant). Prior published base `abf9d718a22fec7b7cbc8429593da6c46ec64990`; the four new source/fixture commits and this documentation reconciliation form the authorized publication batch. See the comprehensive §8 for exact signed groups. Revalidate actual HEAD and upstream rather than infer publication from prose. Preserve newer work; no further commit/push without fresh authorization.
 
-[Next checkpoint](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-next-implementation-checkpoint--durable-unanswered-required-question): durable recovery of a still-unanswered required question after owner loss; reuse the original Actor/Turn/Tool and actual journal continuation boundaries. [Current product and phase status](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#7-current-actual-phase-and-product-parity-status). Live source uses SQLite schema 77; inherited schema-33 wording is stale. The new checkpoints do not change schema. No external publication, deployment, paid provider or upstream benchmark is qualified merely by the local fixture.
+[Next checkpoint — Workspace views](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#102-next-implementation--workspace-views): offline/stale/expiry presentation and remaining partition/PTY gates after actual shipping-client custody. [Executed exact grant lifecycle](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10) passes real owner list/show/revoke, live requester denial across immediate target restart and fresh explicit issuance. No concurrent target Store admin. [Paused coding checkpoint](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#104-paused-coding-checkpoint--durable-unanswered-required-question). Live schema 77; no migration authorized.
 
 Read AGENTS.md and the plan conventions first. L5 only for authoring; existing main; reserved .agents/plans/ux/ stays opaque including staging. The remaining material below is retained historical context, not the current starting instruction.
 
