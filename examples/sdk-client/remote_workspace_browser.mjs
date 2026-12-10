@@ -1,0 +1,398 @@
+// Optional real renderer qualification, driven by test_remote_workspace.py.
+// No mocked Workspace responses or renderer internals. Only DOM controls and
+// a delay of one real capability reply to exercise stale selection ordering.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+
+const [chrome, profile, origin, target, marker] = process.argv.slice(2);
+const browser = spawn(chrome, [
+  "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+  "--disable-background-networking", "--disable-sync", "--disable-component-update",
+  "--no-first-run", "--no-default-browser-check",
+  "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+  "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+  "--user-data-dir=" + profile, "--window-size=1440,1000", "about:blank",
+], { stdio: ["ignore", "ignore", "ignore"] });
+let socket;
+const pending = new Map();
+let id = 0;
+const browserErrors = [];
+let loaded = false;
+
+async function until(fn, label, ms = 18000) {
+  const end = Date.now() + ms;
+  do {
+    const result = await fn();
+    if (result) return result;
+    await delay(50);
+  } while (Date.now() < end);
+  throw new Error("Timed out: " + label);
+}
+
+function call(method, params = {}) {
+  const key = ++id;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      pending.delete(key);
+      reject(new Error("CDP timeout: " + method));
+    }, 20000);
+    pending.set(key, message => {
+      clearTimeout(timeout);
+      if (message.error) reject(new Error(JSON.stringify(message.error)));
+      else resolve(message.result);
+    });
+    socket.send(JSON.stringify({ id: key, method, params }));
+  });
+}
+
+async function evaluate(fn, ...args) {
+  const expression = "(" + fn.toString() + ")(" + args.map(a => JSON.stringify(a)).join(",") + ")";
+  const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })
+    .catch(error => { throw new Error(error.message + ": " + expression.slice(0, 180)); });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  return result.result.value;
+}
+
+const visible = (selector, text = null) => evaluate((s, t) =>
+  [...document.querySelectorAll(s)].some(e => e.getClientRects().length && (t === null || e.textContent.includes(t))), selector, text);
+async function click(selector, text = null) {
+  await until(() => evaluate((s, t) => {
+    const element = [...document.querySelectorAll(s)].find(e =>
+      e.getClientRects().length && !e.disabled && (t === null || e.textContent.trim() === t));
+    if (!element) return false;
+    element.click();
+    return true;
+  }, selector, text), "click " + selector + " " + text);
+}
+const tab = text => click(".doc-tab-target", text);
+const activeTab = () => evaluate(() => document.querySelector('.doc-tab-target[aria-selected="true"]')?.id);
+const selectTarget = value => evaluate(value => {
+  const element = document.querySelector(".workspace-target-switch");
+  element.value = value;
+  element.dispatchEvent(new Event("change", { bubbles: true }));
+}, value);
+const waitText = text => until(() => evaluate(t => document.body.innerText.includes(t), text), "render " + text);
+const requests = () => evaluate(() => window.fixtureRequests);
+const terminalPane = ".review-terminal-pane ";
+const draft = "original local draft, never submitted";
+let fileTab, diffTab, freshTab, terminalId, pid, scope, reviewId, originalLease;
+
+async function checkDraft() {
+  await tab("Review");
+  assert.deepEqual(await evaluate(() => {
+    const e = document.querySelector(".review-composer textarea");
+    return [e === window.fixtureDraft, e.value, e.selectionStart, e.selectionEnd, e.selectionDirection];
+  }), [true, draft, 2, 11, "backward"]);
+}
+async function shell(label) {
+  await until(() => visible(terminalPane + ".terminal-screen.controlled"), "local PTY control");
+  await evaluate((label) => {
+    const e = document.querySelector(".review-terminal-pane .terminal-screen");
+    const data = new DataTransfer();
+    data.setData("text/plain", "printf '" + label + ":%s\\n' \"$$\"");
+    e.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    e.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  }, label);
+  return until(() => evaluate(label => {
+    const text = document.querySelector(".review-terminal-pane .terminal-screen")?.innerText || "";
+    return text.match(new RegExp(label + ":(\\d+)"))?.[1];
+  }, label), "shell output " + label);
+}
+async function checkTerminal(label) {
+  await checkDraft();
+  assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
+  assert.equal(await shell(label), pid);
+  const trace = await requests();
+  assert.equal(trace.filter(r => r.body?.op === "terminal_claim").length, 1);
+  assert(!trace.some(r => r.body?.op === "terminal_release"));
+  assert(trace.filter(r => r.body?.op === "terminal_input").every(r =>
+    r.path === "/api/workspace/action" && r.body.terminal_id === terminalId &&
+    r.body.lease === originalLease && r.status === 200));
+}
+async function openFile(text) {
+  await tab("Files");
+  await click('.file-row[title="remote.txt"]');
+  await waitText(text);
+}
+async function pinFile() {
+  await click('button[aria-label="Break out File into a standalone tab"]');
+  return activeTab();
+}
+async function refresh(tabId, op, expected, status) {
+  const before = (await requests()).length;
+  await click("#" + CSSescape(tabId));
+  await click('button[aria-label="Refresh document"]');
+  const record = await until(async () => (await requests()).slice(before).find(r =>
+    r.body?.command?.request?.op === op && r.status), "exact " + op + " response");
+  assert.equal(record.status, status);
+  assert.equal(record.body.target_id, target);
+  assert.equal(record.body.command.source_id, expected.source_id);
+  assert.equal(record.body.command.scope_id, expected.scope_id);
+  return record;
+}
+// Tab IDs are generated from bounded alphanumeric identifiers.
+function CSSescape(value) { return value.replace(/[^a-zA-Z0-9_-]/g, "\\$&"); }
+
+let agentOldTab, agentFreshTab, agentOldScope;
+const agentPanel = '.pinned-agent-panel:not([hidden])';
+async function chooseRemoteAgent(expected) {
+  await click('button[aria-label="Activity"]');
+  await until(() => evaluate(t => [...document.querySelectorAll('select[aria-label="Remote Agent target"] option')].some(o => o.value === t), target), "Agent descriptor");
+  await evaluate(t => {
+    const element = document.querySelector('select[aria-label="Remote Agent target"]');
+    element.value = t;
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  }, target);
+  await click('button[aria-label^="Open remote read-only view of Fixture remote Agent"]');
+  await until(() => visible(agentPanel, marker), "committed Agent transcript");
+  const trace = await requests();
+  const record = trace.findLast(r => r.body?.command?.request?.op === "agent" && r.status === 200);
+  assert(record);
+  assert.equal(record.body.target_id, target);
+  for (const key of ["source_id", "scope_id"]) assert.equal(record.body.command[key], expected[key]);
+  for (const key of ["store_id", "session_id", "branch_id"]) assert.equal(record.body.command.request[key], expected[key]);
+  assert(!(await visible(agentPanel, "PRIVATE_SYSTEM_SENTINEL")));
+  assert(!(await visible(agentPanel, "Private serving-owner")));
+  assert.equal(await evaluate(s => document.querySelector(s).querySelectorAll("textarea, .agent-delegate-button").length, agentPanel), 0);
+  return activeTab();
+}
+async function denyAgent(tabId, expected) {
+  await click("#" + CSSescape(tabId));
+  const before = (await requests()).length;
+  await until(() => evaluate(s => {
+    const button = document.querySelector(s + ' button[title="Refresh read-only view"]');
+    if (!button || button.disabled) return false;
+    button.click(); return true;
+  }, agentPanel), "refresh Agent");
+  const record = await until(async () => (await requests()).slice(before).find(r =>
+    r.body?.command?.request?.op === "agent" && r.body.command.source_id === expected.source_id && r.status), "Agent denial");
+  assert.equal(record.status, 403);
+  await until(() => visible(agentPanel, "access denied"), "Agent denial rendered");
+  assert(!(await visible(agentPanel, marker)));
+  assert.equal(await evaluate(s => document.querySelector(s + ' input[type="search"]').value, agentPanel), "");
+}
+
+const phases = {
+  async agent_initial(expected) {
+    agentOldScope = expected;
+    await tab("Review");
+    assert(!(await requests()).some(r => r.path.startsWith("/api/workspace/target/")));
+    await click(terminalPane + "button", "Start terminal");
+    await click(terminalPane + "button", "Take input");
+    pid = await shell("AWPTYAGENTFIRST");
+    terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
+    originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
+    await evaluate(value => {
+      const e = document.querySelector(".review-composer textarea");
+      window.fixtureDraft = e;
+      e.focus(); e.value = value;
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+      e.setSelectionRange(2, 11, "backward");
+    }, draft);
+    agentOldTab = await chooseRemoteAgent(expected);
+    await evaluate(s => {
+      const e = document.querySelector(s + ' input[type="search"]');
+      e.value = "Committed remote";
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+    }, agentPanel);
+    await until(() => visible(agentPanel, "of 2"), "Agent Find");
+    await checkTerminal("AWPTYAGENTPIN");
+  },
+  async agent_replacement(expected) {
+    await denyAgent(agentOldTab, agentOldScope);
+    agentFreshTab = await chooseRemoteAgent(expected);
+    assert.notEqual(agentFreshTab, agentOldTab);
+    scope = expected;
+    await checkTerminal("AWPTYAGENTNEW");
+  },
+  async agent_revoked() {
+    await denyAgent(agentFreshTab, scope);
+    await denyAgent(agentOldTab, agentOldScope);
+    assert(!(await evaluate(() => [...document.querySelectorAll(".pinned-agent-panel")].some(e => e.textContent.includes("Committed remote answer.")))));
+    assert(!(await requests()).some(r => r.path === "/api/workspace/action" && r.body?.request?.op === "agent"));
+    await checkTerminal("AWPTYAGENTDENIED");
+    await click(terminalPane + "button", "Stop");
+    await click(terminalPane + "button", "Confirm stop");
+    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "Agent fixture terminal stop");
+    assert.equal(stopped.body.terminal_id, terminalId);
+    assert.equal(stopped.status, 200);
+  },
+  async initial(expected) {
+    scope = expected;
+    await until(() => evaluate(() => document.querySelector(".workspace-target-switch")?.value === "local"), "local target");
+    assert(!(await requests()).some(r => r.path.startsWith("/api/workspace/target/")));
+    console.error("Renderer: Local target rendered.");
+    await tab("Review");
+    console.error("Renderer: Review selected.");
+    await click(terminalPane + "button", "Start terminal");
+    console.error("Renderer: PTY start clicked.");
+    await click(terminalPane + "button", "Take input");
+    pid = await shell("AWPTYFIRST");
+    console.error("Renderer: PTY running.");
+    terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
+    const claim = (await requests()).find(r => r.body?.op === "terminal_claim" && r.status === 200);
+    assert.equal(claim.body.terminal_id, terminalId);
+    originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
+    assert(originalLease);
+    await evaluate(value => {
+      const e = document.querySelector(".review-composer textarea");
+      window.fixtureDraft = e;
+      e.focus();
+      e.value = value;
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+      e.setSelectionRange(2, 11, "backward");
+    }, draft);
+    await selectTarget(target);
+    await until(async () => (await requests()).some(r =>
+      r.path.endsWith("/target/capabilities") && r.status === 200), "remote capability");
+    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "remote breadcrumb");
+    console.error("Renderer: Remote source selected.");
+    await checkTerminal("AWPTYREMOTE");
+    console.error("Renderer: original draft, selection, PTY ID, PID and lease retained on remote selection.");
+    await openFile(marker);
+    fileTab = await pinFile();
+    console.error("Renderer: remote File pinned.");
+    await tab("Git");
+    await click('.git-row[title="remote.txt"]');
+    await waitText("modified");
+    await click('button[aria-label="Break out Diff into a standalone tab"]');
+    diffTab = await activeTab();
+    assert.notEqual(fileTab, diffTab);
+    console.error("Renderer: independent remote Review pinned.");
+    const trace = await requests();
+    const review = trace.findLast(r => r.body?.command?.request?.op === "git_open" && r.status === 200);
+    reviewId = review.reviewId;
+    assert(reviewId);
+    assert(!trace.some(r => r.path === "/api/workspace/action" && r.body?.source_id === scope.source_id),
+      "remote source must never use the Local endpoint");
+    for (const r of trace.filter(r => r.path.endsWith("/target/action"))) {
+      assert.equal(r.body.target_id, target);
+      assert.equal(r.body.command.source_id, scope.source_id);
+      assert(r.body.command.scope_id);
+      assert.equal(r.body.command.op, "view");
+    }
+    await selectTarget("local");
+    await until(() => evaluate(() => document.querySelector(".workspace-target-switch")?.value === "local"), "Local switch");
+    await openFile("different local source");
+    await checkTerminal("AWPTYLOCAL");
+  },
+  async retained() {
+    await refresh(fileTab, "file", scope, 200);
+    await waitText("newer");
+    const record = await refresh(diffTab, "review", scope, 200);
+    assert.equal(record.body.command.request.review_id, reviewId);
+    await waitText("modified");
+    assert(!(await evaluate(() => document.body.innerText)).includes("different local source"));
+    // One genuine capability response is held at the renderer boundary.
+    await evaluate(() => { window.fixtureHold = true; });
+    await selectTarget(target);
+    await until(() => evaluate(() => !!window.fixtureRelease), "held remote capability response");
+    await selectTarget("local");
+    await evaluate(() => { window.fixtureRelease(); });
+    await delay(250);
+    assert.equal(await evaluate(() => document.querySelector(".workspace-target-switch").value), "local");
+    await openFile("different local source");
+    await checkTerminal("AWPTYRETAINED");
+  },
+  async replacement(expected) {
+    await refresh(diffTab, "review", scope, 403);
+    await waitText("This document is unavailable");
+    assert(!(await evaluate(() => document.body.innerText)).includes(marker));
+    await refresh(fileTab, "file", scope, 403);
+    await waitText("This document is unavailable");
+    await selectTarget(target);
+    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "replacement breadcrumb");
+    await openFile("newer");
+    freshTab = await pinFile();
+    assert.notEqual(freshTab, fileTab);
+    scope = expected;
+    await selectTarget("local");
+    await checkTerminal("AWPTYREPLACED");
+  },
+  async revoked() {
+    await refresh(freshTab, "file", scope, 403);
+    await waitText("This document is unavailable");
+    assert(!(await evaluate(() => document.body.innerText)).includes(marker));
+    assert(!(await evaluate(() => document.body.innerText)).includes("different local source"));
+    await checkTerminal("AWPTYDENIED");
+    await click(terminalPane + "button", "Stop");
+    await click(terminalPane + "button", "Confirm stop");
+    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "terminal stop");
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.body.terminal_id, terminalId);
+  },
+};
+
+try {
+  const port = await until(async () => {
+    if (browser.exitCode !== null) throw new Error("Chrome exited: " + browser.exitCode);
+    try { return (await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]; }
+    catch { return null; }
+  }, "private Chrome debugging endpoint");
+  const pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+  socket = new WebSocket(pages.find(p => p.type === "page").webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve, { once: true });
+    socket.addEventListener("error", reject, { once: true });
+  });
+  socket.addEventListener("message", event => {
+    const message = JSON.parse(event.data);
+    if (message.method === "Page.loadEventFired") loaded = true;
+    if (message.method === "Runtime.exceptionThrown") browserErrors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
+    if (message.method === "Log.entryAdded" && message.params.entry.level === "error") browserErrors.push(message.params.entry.text);
+    const callback = pending.get(message.id);
+    if (callback) { pending.delete(message.id); callback(message); }
+  });
+  await call("Page.enable");
+  await call("Runtime.enable");
+  await call("Log.enable");
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: "(" + (() => {
+    const fetchReal = window.fetch;
+    window.fixtureRequests = [];
+    window.fetch = async (path, options) => {
+      const url = new URL(path, location.href);
+      if (!url.pathname.startsWith("/api/workspace/")) return fetchReal(path, options);
+      const body = options?.body ? JSON.parse(options.body) : null;
+      const record = { path: url.pathname, body };
+      window.fixtureRequests.push(record);
+      const response = await fetchReal(path, options);
+      record.status = response.status;
+      if (body?.command?.request?.op === "git_open" && response.ok) {
+        record.reviewId = (await response.clone().json()).result.id;
+      }
+      if (url.pathname.endsWith("/target/capabilities") && window.fixtureHold) {
+        window.fixtureHold = false;
+        await new Promise(resolve => { window.fixtureRelease = resolve; });
+        window.fixtureRelease = null;
+      }
+      return response;
+    };
+  }).toString() + ")()" });
+  const navigation = await call("Page.navigate", { url: origin });
+  assert(!navigation.errorText, navigation.errorText);
+  await until(() => loaded, "initial page load");
+  await delay(300);
+  for await (const line of createInterface({ input: process.stdin })) {
+    try {
+      const { phase, scope } = JSON.parse(line);
+      await phases[phase](scope);
+      console.log(JSON.stringify({ ok: true }));
+    } catch (error) {
+      let state;
+      if (!String(error).includes("CDP timeout")) try { state = await evaluate(() => ({ url: location.href, text: document.body.innerText.slice(-1800), tabs: [...document.querySelectorAll(".doc-tab-target")].map(e => e.innerText), requests: window.fixtureRequests?.filter(r => r.path.includes("/target/") || r.body?.op === "view").slice(-12).map(r => ({ path: r.path, op: r.body?.op || r.body?.command?.request?.op, status: r.status })) })); } catch {}
+      console.log(JSON.stringify({ ok: false, error: String(error.stack || error), state, browserErrors: browserErrors.slice(-8) }));
+      break;
+    }
+  }
+} finally {
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ id: ++id, method: "Browser.close" }));
+    await delay(500);
+    socket.close();
+  }
+  if (browser.exitCode === null) browser.kill("SIGTERM");
+}
