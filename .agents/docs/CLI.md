@@ -162,6 +162,36 @@ The JSON profile selects the native Bubblewrap launcher on the host, the Bash ex
 
 Bash starts at `/workspace` with networking disabled. Writable entries name existing directories relative to the tool root. Omit `writable` for a read-only workspace. An explicit `"."` grants writes to the whole workspace. The profile takes precedence over the ambient `AW_BASH` default. Grant `batch` alongside `bash` to run Bash nodes under that same policy. Other granted tools retain their own permissions. [Rust host API and Linux checks](TOOLS.md#local-shell-containment)
 
+#### Pin an isolated repository worker's initial checkout
+
+On a full workspace-enabled Linux build, the same private Bash profile
+can include `"initial_git_base": "<full commit object ID>"`. Provision a
+canonical private standalone checkout at that detached commit before
+starting the owner. AW verifies the local object store, exact index and
+Git-normalized physical tree using the source restore verifier. Wrong
+bases, linked worktrees, alternate/replacement objects, submodules,
+hidden index entries and extra files (including ignored ones) are
+refused. Use specific writable source/build directories; a writable
+root or Git administration directory is refused. No checkout, fetch,
+grant, or provider call is performed by this verification.
+
+This is an initial operator bootstrap check, not a durable source
+grant or a fence against external writers. The operator supplies an
+independent checkout and trusted runtimes, excludes external writers
+and hard-link/mount aliases, and selects all other tool permissions.
+Only the selected Bash profile enforces these OS mounts. Other tools
+retain their existing authority. The ordinary Agent owner retains
+the prepared profile across its Turns; the check does not require a
+clean tree after every edit.
+
+Keep the original Session, Agent and request identities outside the
+worker's writable roots. Reopen a dirty completed checkout with the
+original Session under separately authorized inspection-only grants,
+not by pretending it is a fresh clean worker. Recover the original
+Turn and its journaled tool results, and compare the reobserved Git
+Review digest. An interrupted execution requiring reconciliation
+must not be resubmitted. See the [isolated repository fixture](../../examples/sdk-client/test_hosted_task.py).
+
 Use `--tools-parallel`, `--tools-parallel-limit`, `--tools-parallel-read-limit` and `--tools-parallel-bash-limit` to configure concurrency. Optional specific ceilings inherit the shared limit; none can raise it. MCP, extension and subagent flags retain their own integration-specific namespaces. A model cannot enable disabled tools, gain credential/root authority, or turn a Bash Process effect into Read merely by requesting parallel:true.
 
 

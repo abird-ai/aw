@@ -16,6 +16,9 @@ struct Profile {
     runtime: Vec<Mount>,
     #[serde(default)]
     writable: Vec<PathBuf>,
+    /// Optional initial, independently provisioned Git checkout.
+    /// A dirty result can later be inspected without this startup profile.
+    initial_git_base: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -178,5 +181,44 @@ fn load(path: &Path, root: &Path) -> Result<BashSandbox> {
             destination: &mount.destination,
         })
         .collect();
-    BashSandbox::prepare(&profile.launcher, &policy, &runtime, &profile.bash)
+    let sandbox = BashSandbox::prepare(&profile.launcher, &policy, &runtime, &profile.bash)?;
+    if let Some(base) = &profile.initial_git_base {
+        verify_initial_checkout(&sandbox, base, &writes)?;
+    }
+    Ok(sandbox)
+}
+
+#[cfg(feature = "workspace")]
+fn verify_initial_checkout(sandbox: &BashSandbox, base: &str, writes: &[&Path]) -> Result<()> {
+    let root = sandbox.root();
+    super::private_approval::canonical_private_directory(root)?;
+    let git = std::env::var_os("AW_GIT")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
+        .ok_or(Error::Denied(
+            "pinned Git checkout requires a trusted Git executable",
+        ))?;
+    let repo = aw_git::Repository::discover(git, root)
+        .map_err(|_| Error::Denied("pinned Git checkout unavailable"))?;
+    if repo.root() != root
+        || writes
+            .iter()
+            .any(|path| repo.git_dir().starts_with(path) || path.starts_with(repo.git_dir()))
+    {
+        return Err(Error::Denied(
+            "pinned Git checkout requires its own root and read-only Git metadata",
+        ));
+    }
+    aw_git::source_driver::verify_pinned_checkout(&repo, base)?;
+    if !sandbox.matches_root(repo.root())? {
+        return Err(Error::Denied("pinned checkout workspace changed"));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "workspace"))]
+fn verify_initial_checkout(_: &BashSandbox, _: &str, _: &[&Path]) -> Result<()> {
+    Err(Error::Denied(
+        "pinned Git checkout requires the workspace feature",
+    ))
 }

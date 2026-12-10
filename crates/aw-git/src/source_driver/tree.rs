@@ -692,6 +692,16 @@ pub(super) fn check_restore_gitlinks(base: &Tree, captured: &Tree) -> Result<()>
     Ok(())
 }
 
+pub(super) fn verify_committed_checkout(repo: &Repository, commit: &str) -> Result<()> {
+    let base = committed_tree(repo, commit)?;
+    if base.0.values().any(|entry| entry.mode == Mode::Gitlink) {
+        return Err(Error::Denied(
+            "pinned checkout requires separately managed submodules",
+        ));
+    }
+    verify_restored(repo, &base, &base)
+}
+
 pub(super) fn verify_restored(repo: &Repository, base: &Tree, captured: &Tree) -> Result<()> {
     verify_restore_tree(repo, base, captured, false)
 }

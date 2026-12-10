@@ -589,6 +589,31 @@ fn prepared_git_capture_retains_exact_clean_head_and_never_replays() {
 
 #[cfg(feature = "source-driver")]
 #[test]
+fn pinned_worker_checkout_requires_exact_detached_physical_base() {
+    use aw_git::source_driver::verify_pinned_checkout;
+    let f = Fixture::new();
+    f.write(".gitignore", b"ignored\n");
+    f.run(&["add", ".gitignore"]);
+    f.run(&["commit", "--no-gpg-sign", "-m", "ignore rule"]);
+    let repo = f.repo();
+    let base = repo.status().unwrap().head.unwrap();
+    assert!(verify_pinned_checkout(&repo, &base).is_err());
+    f.run(&["checkout", "--detach", &base]);
+    let before = std::fs::read(f.root.join(".git/index")).unwrap();
+    verify_pinned_checkout(&repo, &base).unwrap();
+    assert!(verify_pinned_checkout(&repo, &"0".repeat(base.len())).is_err());
+    f.write("ignored", b"foreign bytes");
+    assert!(verify_pinned_checkout(&repo, &base).is_err());
+    std::fs::remove_file(f.root.join("ignored")).unwrap();
+    f.write("a.txt", b"dirty");
+    assert!(verify_pinned_checkout(&repo, &base).is_err());
+    f.write("a.txt", b"one\ntwo\n");
+    verify_pinned_checkout(&repo, &base).unwrap();
+    assert_eq!(std::fs::read(f.root.join(".git/index")).unwrap(), before);
+}
+
+#[cfg(feature = "source-driver")]
+#[test]
 fn reviewed_worktree_handoff_preserves_stage_and_selected_working_content() {
     use aw_git::source_driver::{WorktreeHandoff, WorktreeHandoffDescriptor};
 

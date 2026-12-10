@@ -785,6 +785,55 @@ fn verify_commit_tree(repo: &Repository, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify an operator-provisioned, standalone detached checkout against an
+/// exact commit. This is a read-only bootstrap check, not a source grant or
+/// a reservation against external writers. Reuse the restore verifier so
+/// ignored files, missing objects, hidden index entries and foreign
+/// filesystem leaves cannot masquerade as a clean initial tree.
+pub fn verify_pinned_checkout(repo: &Repository, commit: &str) -> Result<()> {
+    if !is_oid(commit)
+        || repo.git_dir() != repo.root().join(".git")
+        || repo.common_dir() != repo.git_dir()
+    {
+        return Err(Error::Denied(
+            "expected a standalone Git checkout and exact base commit",
+        ));
+    }
+    let stamps = repository_stamps(repo)?;
+    let require_base = || {
+        if !run(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/replace"],
+        )?
+        .is_empty()
+        {
+            return Err(Error::Denied(
+                "pinned Git checkout refuses replacement objects",
+            ));
+        }
+        if head(repo)? != commit
+            || !repo
+                .run(&["symbolic-ref", "--quiet", "HEAD"], None, true)
+                .map_err(git_error)?
+                .is_empty()
+        {
+            return Err(Error::Conflict(
+                "checkout is not detached at the approved base",
+            ));
+        }
+        Ok(())
+    };
+    require_base()?;
+    repo.guard_managed_checkout().map_err(git_error)?;
+    verify_commit_tree(repo, commit)?;
+    tree::verify_committed_checkout(repo, commit)?;
+    require_base()?;
+    if repository_stamps(repo)? != stamps {
+        return Err(Error::Conflict("pinned Git repository identity changed"));
+    }
+    Ok(())
+}
+
 fn binding_for_repo(
     repo: &Repository,
     name: SourceName,
