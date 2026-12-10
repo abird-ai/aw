@@ -337,7 +337,7 @@ impl Ui {
     pub(super) fn schedule_diff_highlight(&mut self, review_id: &str) {
         self.diff_highlights
             .retain(|id, _| self.git.reviews.contains_key(id));
-        let Some((_, review)) = self.git.reviews.get(review_id).cloned() else {
+        let Some(entry) = self.git.reviews.get(review_id).cloned() else {
             return;
         };
         let Some(generation) = self.next_highlight_generation() else {
@@ -351,7 +351,7 @@ impl Ui {
             HighlightCache {
                 generation,
                 theme,
-                lines: vec![None; review.lines.len()],
+                lines: vec![None; entry.display().lines.len()],
                 complete: false,
                 cancel: cancel.clone(),
             },
@@ -364,10 +364,11 @@ impl Ui {
             "syntax",
             move || {
                 let target_for_chunks = target.clone();
+                let review = entry.display();
                 let mut final_lines = Vec::with_capacity(review.lines.len());
                 let _ = syntax::highlight_diff_progressive(
-                    &review.path_label,
-                    &review.lines,
+                    review.path_label,
+                    review.lines,
                     theme,
                     128,
                     |start, lines| {
@@ -520,6 +521,13 @@ impl Ui {
         if !self.file_reply_current(&job, response.access.as_ref()) {
             return;
         }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Ok(Content::RemoteUnavailable(message)) = &response.result {
+            if let Some(token) = job.token() {
+                self.retire_remote_files(token.access.scope_id(), message.clone());
+            }
+            return;
+        }
         match job {
             Job::List { pane, path, .. } => {
                 let n = self.nav.entry((pane, Navigator::Files)).or_default();
@@ -637,6 +645,10 @@ impl Ui {
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
             UiBackgroundResult::AgentView(reply) => self.apply_agent_view_reply(reply),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            UiBackgroundResult::RemoteAgentDiscovery(reply) => {
+                self.apply_remote_agent_discovery(reply)
+            }
             #[cfg(target_os = "linux")]
             UiBackgroundResult::TerminalMigration(result) => {
                 self.terminal_pending = false;

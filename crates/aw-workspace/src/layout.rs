@@ -104,6 +104,15 @@ pub enum Pane {
     Navigator { kind: Navigator },
     Group { tabs: Vec<Id>, active: Option<Id> },
 }
+/// Exact owner-admitted presentation route. The descriptor is not authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAgentSource {
+    pub target_id: String,
+    pub source_id: String,
+    pub scope_id: String,
+}
+
 /// Phase 5 surface descriptors (resource IDs do not grant authority). The host resolves resources and authorizes
 /// reads; a descriptor by itself grants no access and cannot execute a command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +125,8 @@ pub enum Target {
         store_id: String,
         session_id: String,
         branch_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteAgentSource>,
     },
     SessionTree,
     ContextFlow,
@@ -346,6 +357,21 @@ impl Workspace {
     pub fn migrate(mut self, launch_scope: &ScopeId) -> Result<Self> {
         if !launch_scope.is_valid() {
             return Err(LayoutError::Invalid("launch scope ID"));
+        }
+        if self.version != Self::VERSION
+            && self.tabs.values().any(|tab| {
+                matches!(
+                    tab.target,
+                    Target::AgentView {
+                        remote: Some(_),
+                        ..
+                    }
+                )
+            })
+        {
+            return Err(LayoutError::Invalid(
+                "remote Agent descriptor in legacy layout",
+            ));
         }
         match self.version {
             1 | 2 => {
@@ -600,9 +626,15 @@ impl Workspace {
                     store_id,
                     session_id,
                     branch_id,
+                    remote,
                 } if !valid_opaque_id(store_id)
                     || !valid_opaque_id(session_id)
-                    || !valid_opaque_id(branch_id) =>
+                    || !valid_opaque_id(branch_id)
+                    || remote.as_ref().is_some_and(|source| {
+                        !valid_opaque_id(&source.target_id)
+                            || !valid_opaque_id(&source.source_id)
+                            || !valid_opaque_id(&source.scope_id)
+                    }) =>
                 {
                     return Err(LayoutError::Invalid("agent view ID"))
                 }

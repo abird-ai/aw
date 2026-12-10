@@ -618,6 +618,8 @@ struct ConversationPending {
 
 enum UiBackgroundResult {
     AgentView(agent_views::Reply),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RemoteAgentDiscovery(agent_views::DiscoveryReply),
     Terminal(std::result::Result<String, String>),
     #[cfg(target_os = "linux")]
     TerminalMigration(std::result::Result<PathBuf, String>),
@@ -698,6 +700,8 @@ pub struct Ui {
     pub layout_file: Option<PathBuf>,
     pub root: PathBuf,
     pub file_scopes: Scopes,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) remote_catalog: Option<super::remote::Catalog>,
     file_epoch: u64,
     file_bindings: BTreeMap<Id, (ScopeId, Option<Id>, Option<String>)>,
     palette_file_scope: ScopeId,
@@ -719,6 +723,10 @@ pub struct Ui {
     branch_reader: Option<super::branch_view::Reader>,
     agent_views: BTreeMap<Id, agent_views::View>,
     agent_view_generation: u64,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    remote_agent_pending: Option<u64>,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    remote_agent_listing: Option<agent_views::Discovery>,
     saved_selections: BTreeMap<Id, TextSelection>,
     nav: BTreeMap<(Id, Navigator), NavState>,
     files: BTreeMap<FileKey, String>,
@@ -846,6 +854,8 @@ impl Ui {
             terminal_scroll: BTreeMap::new(),
             root,
             file_scopes,
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            remote_catalog: None,
             file_epoch: 1,
             file_bindings: BTreeMap::new(),
             palette_file_scope: ScopeId::launch(),
@@ -859,6 +869,10 @@ impl Ui {
             branch_reader: None,
             agent_views: BTreeMap::new(),
             agent_view_generation: 0,
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            remote_agent_pending: None,
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            remote_agent_listing: None,
             saved_selections: BTreeMap::new(),
             nav: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -1272,6 +1286,62 @@ impl Ui {
         }
 
         let mut items = Vec::new();
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if include(PaletteCategory::Actions) && !query.is_empty() {
+            for target in self
+                .remote_catalog
+                .as_ref()
+                .map_or(&[][..], |catalog| catalog.targets())
+            {
+                for (allowed, name, verb) in [
+                    (target.files, "Files", "files-remote"),
+                    (target.git, "Git", "git-remote"),
+                    (target.agents, "Agents", "agent-remote"),
+                ] {
+                    if !allowed {
+                        continue;
+                    }
+                    let label = format!("Remote {name} · {}", target.label);
+                    if let Some(score) = palette_fuzzy_score(&label, query) {
+                        items.push(PaletteItem {
+                            category: PaletteCategory::Actions,
+                            label,
+                            description:
+                                "Read-only remote Workspace; local Agent and PTY unchanged".into(),
+                            shortcut: String::new(),
+                            target: PaletteTarget::Command(format!("{verb} {}", target.id)),
+                            score,
+                        });
+                    }
+                }
+            }
+        }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if include(PaletteCategory::Actions) {
+            if let Some(entry) = self.remote_agent_listing() {
+                for (index, target) in entry.listing.targets.iter().enumerate() {
+                    let label = format!(
+                        "Remote Agent view · {} · {}",
+                        aw_workspace::editor::display(&target.title),
+                        aw_workspace::editor::display(&target.branch_name)
+                    );
+                    if let Some(score) = palette_fuzzy_score(&label, query) {
+                        items.push(PaletteItem {
+                            category: PaletteCategory::Actions,
+                            label,
+                            description: "Read-only committed transcript; Local Agent unchanged"
+                                .into(),
+                            shortcut: String::new(),
+                            target: PaletteTarget::Command(format!(
+                                "agent-remote-open {}:{index}",
+                                entry.generation
+                            )),
+                            score,
+                        });
+                    }
+                }
+            }
+        }
         if include(PaletteCategory::Actions) {
             let action_limit = if query.is_empty() { 8 } else { 20 };
             for (index, action) in actions.into_iter().take(action_limit).enumerate() {
@@ -1497,7 +1567,7 @@ impl Ui {
                         .git
                         .reviews
                         .get(review)
-                        .map(|(_, review)| format!("Diff · {}", review.path_label))
+                        .map(|review| format!("Diff · {}", review.display().path_label))
                         .unwrap_or_else(|| "Review diff".into()),
                     Target::Terminal { .. } => "Open terminal tab".into(),
                     Target::Settings => "Fullscreen settings".into(),

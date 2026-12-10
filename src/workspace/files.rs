@@ -17,17 +17,65 @@ use tokio::sync::mpsc as async_channel;
 
 const MAX_SCOPES: usize = 8;
 
+#[cfg(all(feature = "net", feature = "surfaces"))]
+mod remote;
+
 /// Opened by an explicit human action, never deserialized from a layout.
 pub struct Grant {
-    root: PathBuf,
-    files: WorkspaceFiles,
+    reader: Reader,
+}
+enum Reader {
+    Local {
+        root: PathBuf,
+        files: WorkspaceFiles,
+    },
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    Remote(remote::Files),
 }
 impl Grant {
     fn open(path: &Path) -> Result<Self> {
         let root = path.canonicalize()?;
         let files = WorkspaceFiles::open(&root)?;
-        Ok(Self { root, files })
+        Ok(Self {
+            reader: Reader::Local { root, files },
+        })
     }
+    fn local_root(&self) -> Option<&Path> {
+        match &self.reader {
+            Reader::Local { root, .. } => Some(root),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Reader::Remote(_) => None,
+        }
+    }
+    fn read(&self, access: &Access, request: Request) -> Result<Content> {
+        match &self.reader {
+            Reader::Local { files, .. } => Ok(match request {
+                Request::List(path) => Content::Directory(files.list(&path)?),
+                Request::Read(path) => Content::File {
+                    text: files.read(&path)?,
+                    path,
+                },
+                Request::Search {
+                    query,
+                    limit,
+                    cancel,
+                } => Content::Search {
+                    entries: files.search_with_cancel(&query, limit, || {
+                        !access.is_valid() || cancel.load(Ordering::Acquire)
+                    })?,
+                    query,
+                },
+            }),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Reader::Remote(files) => Ok(files.read(request)),
+        }
+    }
+}
+
+// The prefix is presentation identity only. In particular, restored remote
+// scopes may never be reconnected to a local folder using the old scope ID.
+pub fn remote_scope(scope: &ScopeId) -> bool {
+    scope.0.starts_with("remote_")
 }
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,8 +84,7 @@ impl fmt::Debug for Grant {
 }
 
 struct Binding {
-    root: PathBuf,
-    files: WorkspaceFiles,
+    grant: Grant,
     valid: AtomicBool,
 }
 
@@ -91,7 +138,7 @@ impl Scopes {
     pub fn new(root: PathBuf) -> Result<Self> {
         let grant = Grant::open(&root)?;
         let mut scopes = Self {
-            launch_root: grant.root.clone(),
+            launch_root: grant.local_root().expect("local launch grant").to_owned(),
             bindings: BTreeMap::new(),
             next_epoch: 0,
         };
@@ -111,13 +158,29 @@ impl Scopes {
         self.bindings
             .get(scope_id)
             .filter(|access| access.is_valid())
-            .map(|access| access.binding.root.as_path())
+            .and_then(|access| access.binding.grant.local_root())
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub fn remote_label(&self, scope_id: &ScopeId) -> Option<&str> {
+        let access = self
+            .bindings
+            .get(scope_id)
+            .filter(|access| access.is_valid())?;
+        match &access.binding.grant.reader {
+            Reader::Remote(files) => Some(files.label()),
+            Reader::Local { .. } => None,
+        }
     }
     pub fn install(&mut self, grant: Grant) -> Result<ScopeId> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| Error::Storage("Files scope randomness unavailable"))?;
-        let id = ScopeId(nonce.iter().map(|byte| format!("{byte:02x}")).collect());
+        let suffix: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = ScopeId(if grant.local_root().is_some() {
+            suffix
+        } else {
+            format!("remote_{suffix}")
+        });
         if self.bindings.contains_key(&id) {
             return Err(Error::Conflict(
                 "Files scope ID collision; retry explicitly",
@@ -129,7 +192,13 @@ impl Scopes {
     /// Explicit human reconnect supplies a freshly opened Grant. An unknown
     /// saved ID alone cannot recover a path or install any capability.
     pub fn rebind(&mut self, scope_id: &ScopeId, grant: Grant) -> Result<()> {
-        if *scope_id == ScopeId::launch() && grant.root != self.launch_root {
+        if remote_scope(scope_id) || grant.local_root().is_none() {
+            return Err(Error::Denied(
+                "remote Files scopes cannot be rebound; open a new remote Files view",
+            ));
+        }
+        if *scope_id == ScopeId::launch() && grant.local_root() != Some(self.launch_root.as_path())
+        {
             return Err(Error::Denied(
                 "the launch Files root stays fixed; open another Files container",
             ));
@@ -151,8 +220,7 @@ impl Scopes {
             scope_id: scope_id.clone(),
             epoch,
             binding: Arc::new(Binding {
-                root: grant.root,
-                files: grant.files,
+                grant,
                 valid: AtomicBool::new(true),
             }),
         };
@@ -205,8 +273,16 @@ pub enum Request {
 pub enum Content {
     Authorized(Grant),
     Directory(Listing),
-    File { path: String, text: String },
-    Search { query: String, entries: Vec<Entry> },
+    File {
+        path: String,
+        text: String,
+    },
+    Search {
+        query: String,
+        entries: Vec<Entry>,
+    },
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RemoteUnavailable(String),
 }
 #[derive(Debug)]
 pub struct Response {
@@ -253,6 +329,37 @@ impl Browser {
             },
         )
     }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn authorize_remote(
+        &self,
+        ticket: u64,
+        selection: super::remote::Selection,
+    ) -> Result<()> {
+        let out = self.reply_tx.clone();
+        let panic_out = out.clone();
+        self.background.try_submit_with_panic(
+            "files",
+            move || {
+                let result = selection.open().map(|files| {
+                    Content::Authorized(Grant {
+                        reader: Reader::Remote(remote::Files(files)),
+                    })
+                });
+                let _ = out.blocking_send(Response {
+                    ticket,
+                    access: None,
+                    result,
+                });
+            },
+            move || {
+                let _ = panic_out.blocking_send(Response {
+                    ticket,
+                    access: None,
+                    result: Err("remote Files opening failed; retry explicitly".into()),
+                });
+            },
+        )
+    }
     pub fn request(&self, ticket: u64, access: &Access, request: Request) -> Result<()> {
         if !access.is_valid() {
             return Err(Error::Denied("Files scope is no longer authorized"));
@@ -272,24 +379,7 @@ impl Browser {
                     if !access.is_valid() {
                         return Err(Error::Denied("Files scope is no longer authorized"));
                     }
-                    let files = &access.binding.files;
-                    let content = match request {
-                        Request::List(path) => Content::Directory(files.list(&path)?),
-                        Request::Read(path) => Content::File {
-                            text: files.read(&path)?,
-                            path,
-                        },
-                        Request::Search {
-                            query,
-                            limit,
-                            cancel,
-                        } => Content::Search {
-                            entries: files.search_with_cancel(&query, limit, || {
-                                !access.is_valid() || cancel.load(Ordering::Acquire)
-                            })?,
-                            query,
-                        },
-                    };
+                    let content = access.binding.grant.read(&access, request)?;
                     if !access.is_valid() {
                         return Err(Error::Denied("Files scope is no longer authorized"));
                     }

@@ -6,6 +6,7 @@ fn agent_view(store: &str, session: &str, branch: &str) -> Target {
         store_id: store.into(),
         session_id: session.into(),
         branch_id: branch.into(),
+        remote: None,
     }
 }
 

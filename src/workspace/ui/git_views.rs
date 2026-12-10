@@ -62,6 +62,10 @@ impl Ui {
     }
 
     pub(super) fn git_context_label(&self, context: &GitContextId) -> String {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Some(label) = self.git.contexts.remote_label(context) {
+            return aw_workspace::editor::display(label);
+        }
         self.git
             .contexts
             .label(context)
@@ -171,6 +175,22 @@ impl Ui {
             .retain(|id, _| self.git.review_access(id).is_some());
         for context in retained {
             if self.git.contexts.access(&context).is_none() {
+                if git::remote_id(&context.0)
+                    && self
+                        .layout
+                        .git_labels
+                        .get(&context)
+                        .is_some_and(|label| label != "Remote Git")
+                    && self
+                        .layout
+                        .apply(Action::SetGitLabel {
+                            context_id: context,
+                            label: "Remote Git".into(),
+                        })
+                        .is_ok()
+                {
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
+                }
                 continue;
             }
             let mut label = self.git_context_label(&context);
@@ -232,7 +252,32 @@ impl Ui {
     }
 
     pub(super) fn terminal_git_root(&self) -> std::result::Result<TerminalRoot, String> {
+        if self.layout.active(self.layout.focused).is_some_and(|tab| {
+            matches!(
+                tab.target,
+                Target::AgentView {
+                    remote: Some(_),
+                    ..
+                }
+            )
+        }) {
+            return Err(
+                "Remote Agent view is read-only; focus a Local view before starting a terminal."
+                    .into(),
+            );
+        }
+        if super::super::files::remote_scope(&self.current_file_scope()) {
+            return Err(
+                "Remote Files is read-only; focus a Local view before starting a terminal.".into(),
+            );
+        }
         if let Some(context) = self.layout.git_context_for(self.layout.focused) {
+            if git::remote_id(&context.0) {
+                return Err(
+                    "Remote Git is read-only; focus a Local view before starting a terminal."
+                        .into(),
+                );
+            }
             let access = self.git.contexts.access(context).ok_or_else(|| {
                 "Git repository unavailable. Reconnect it before starting a terminal.".to_string()
             })?;
@@ -255,17 +300,20 @@ impl Ui {
             .active(self.layout.focused)
             .map(|tab| &tab.target)
         {
+            if git::remote_id(review) {
+                return Err(
+                    "Remote Review is read-only; focus a Local view before starting a terminal."
+                        .into(),
+                );
+            }
             let access = self.git.review_access(review).ok_or_else(|| {
                 "Git review unavailable. Reopen it before starting a terminal.".to_string()
             })?;
-            let path = self
-                .git
-                .reviews
-                .get(review)
-                .ok_or_else(|| {
-                    "Git review unavailable. Reopen it before starting a terminal.".to_string()
-                })?
-                .0
+            let path = access
+                .local_repo()
+                .ok_or(
+                    "Remote Review is read-only; focus a Local view before starting a terminal.",
+                )?
                 .root()
                 .to_owned();
             return Ok(TerminalRoot {
@@ -279,6 +327,34 @@ impl Ui {
         })
     }
 
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn authorize_remote_git(&mut self, id: &str) -> bool {
+        let Some(selection) = self
+            .remote_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.select(id, crate::workspace::remote::Family::Git))
+        else {
+            self.notice = "Select an admitted remote Git target from the palette.".into();
+            return false;
+        };
+        if self.git_epoch == u64::MAX {
+            self.notice = "Git request lifetime exhausted.".into();
+            return false;
+        }
+        match self
+            .git
+            .open_remote(self.git_origin(self.layout.focused), selection)
+        {
+            Ok(()) => {
+                self.notice = "Opening read-only remote Git…".into();
+                true
+            }
+            Err(error) => {
+                self.notice = error;
+                false
+            }
+        }
+    }
     pub(super) fn authorize_git(&mut self, path: &str, reconnect: bool) -> bool {
         if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
             self.notice = if reconnect {
@@ -424,6 +500,18 @@ impl Ui {
                         self.git.contexts.close(&context);
                         self.notice = error.to_string();
                     }
+                }
+            }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            git::Event::ReviewChecked { review, result } => {
+                self.reconcile_git_views();
+                if self.review_id().as_deref() == Some(&review) {
+                    self.notice = match result {
+                        Ok(()) => "Exact remote Review verified; snapshot unchanged.".into(),
+                        Err(error) => {
+                            format!("Remote Review unavailable: {error}; reopen explicitly.")
+                        }
+                    };
                 }
             }
             git::Event::ReviewReady {
@@ -679,8 +767,24 @@ mod tests {
         let (a_tab, a_review) = review_tab(&ui, a2);
         let (b_tab, b_review) = review_tab(&ui, b_group);
         assert_ne!(a_review, b_review);
-        assert_eq!(ui.git.reviews[&a_review].0.root(), repo.a);
-        assert_eq!(ui.git.reviews[&b_review].0.root(), repo.b);
+        assert_eq!(
+            ui.git
+                .review_access(&a_review)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.a
+        );
+        assert_eq!(
+            ui.git
+                .review_access(&b_review)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.b
+        );
         let mut a_viewport = Viewport::default();
         a_viewport.configure(260, 20, false);
         a_viewport.jump_to(31, 0);
@@ -799,8 +903,24 @@ mod tests {
         ui.git_response(reply);
         let (_, new_review) = review_tab(&ui, group);
         assert_ne!(old_review, new_review);
-        assert_eq!(ui.git.reviews[&old_review].0.root(), repo.a);
-        assert_eq!(ui.git.reviews[&new_review].0.root(), repo.b);
+        assert_eq!(
+            ui.git
+                .review_access(&old_review)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.a
+        );
+        assert_eq!(
+            ui.git
+                .review_access(&new_review)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.b
+        );
         let head_a = repo.run(&repo.a, &["rev-parse", "HEAD"]);
         let head_b = repo.run(&repo.b, &["rev-parse", "HEAD"]);
         let file_a = std::fs::read(repo.a.join("src/lib.rs")).unwrap();
@@ -934,7 +1054,15 @@ mod tests {
         assert_eq!(ui.horizontal[&tab], 3);
         assert_eq!(ui.saved_selections[&tab].anchor, selection.anchor);
         assert_eq!(ui.saved_selections[&tab].current, selection.current);
-        assert_eq!(ui.git.reviews[&review].0.root(), repo.a);
+        assert_eq!(
+            ui.git
+                .review_access(&review)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.a
+        );
         assert!(ui
             .git
             .index_request(&review, aw_git::IndexAction::Stage)
@@ -1045,7 +1173,15 @@ mod tests {
         ui.response(grant);
         assert_eq!(ui.git_epoch, epoch);
         ui.git_response(held_git);
-        assert_eq!(ui.git.reviews[&review_tab(&ui, group).1].0.root(), repo.b);
+        assert_eq!(
+            ui.git
+                .review_access(&review_tab(&ui, group).1)
+                .unwrap()
+                .local_repo()
+                .unwrap()
+                .root(),
+            repo.b
+        );
 
         assert_eq!(
             ui.layout

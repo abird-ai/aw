@@ -210,9 +210,9 @@ impl Ui {
                             matches.push(index + 2);
                         }
                     }
-                } else if let Some((_, review)) = diff {
-                    let header = Self::diff_context(&review.path_label, &review.basis, reviewed)
-                        .to_lowercase();
+                } else if let Some(entry) = diff {
+                    let review = entry.display();
+                    let header = Self::review_context(&review, reviewed).to_lowercase();
                     if header.contains(&lowered) {
                         matches.push(0);
                     }
@@ -249,9 +249,7 @@ impl Ui {
                     }
                     if review.truncated_display {
                         let row = base + comments.len() * 2;
-                        if "[display bounded; raw review patch retained separately]"
-                            .contains(&lowered)
-                        {
+                        if review.truncation_notice().contains(&lowered) {
                             matches.push(row);
                         }
                     }

@@ -14,6 +14,10 @@ impl Ui {
     }
 
     pub(super) fn file_scope_label(&self, scope_id: &ScopeId) -> String {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Some(label) = self.file_scopes.remote_label(scope_id) {
+            return aw_workspace::editor::display(label);
+        }
         self.file_scopes
             .label(scope_id)
             .map(|path| {
@@ -41,10 +45,14 @@ impl Ui {
             return Err(Error::Limit("Files request lifetime exhausted"));
         }
         let access = self.file_scopes.access(scope_id).ok_or_else(|| {
-            Error::Config(
-                "Folder unavailable. Focus its Files view and choose Reconnect Files folder…."
-                    .into(),
-            )
+            if super::super::files::remote_scope(scope_id) {
+                Error::Denied("Remote Files scope unavailable; open an admitted remote Files view explicitly.")
+            } else {
+                Error::Config(
+                    "Folder unavailable. Focus its Files view and choose Reconnect Files folder…."
+                        .into(),
+                )
+            }
         })?;
         Ok(FileToken {
             access,
@@ -310,10 +318,43 @@ impl Ui {
                     "Focus a Files navigator or file before reconnecting its folder.".into();
                 return false;
             };
+            if super::super::files::remote_scope(&scope) {
+                self.notice = "Remote Files scope cannot reconnect to a local folder; open a new remote Files view.".into();
+                return false;
+            }
             Some(scope)
         } else {
             None
         };
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.root.join(path)
+        };
+        self.authorize_file_grant(scope, |ticket| browser.authorize(ticket, path))
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn authorize_remote_files(&mut self, browser: &Browser, id: &str) -> bool {
+        let Some(selection) = self
+            .remote_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.select(id, crate::workspace::remote::Family::Files))
+        else {
+            self.notice = "Select an admitted remote Files target from the palette.".into();
+            return false;
+        };
+        self.authorize_file_grant(None, |ticket| browser.authorize_remote(ticket, selection))
+    }
+
+    fn authorize_file_grant(
+        &mut self,
+        scope: Option<ScopeId>,
+        submit: impl FnOnce(u64) -> Result<()>,
+    ) -> bool {
+        let beside = self.layout.focused;
+        let reconnect = scope.is_some();
         if self
             .jobs
             .values()
@@ -331,13 +372,7 @@ impl Ui {
             return false;
         };
         self.ticket = ticket;
-        let path = PathBuf::from(path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            self.root.join(path)
-        };
-        match browser.authorize(ticket, path) {
+        match submit(ticket) {
             Ok(()) => {
                 let origin_tab = reconnect
                     .then(|| self.layout.active(beside).map(|tab| tab.id))
@@ -359,6 +394,76 @@ impl Ui {
                 false
             }
         }
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn retire_remote_files(&mut self, scope: &ScopeId, message: String) {
+        if !super::super::files::remote_scope(scope) || !self.file_scopes.close(scope) {
+            return;
+        }
+        let obsolete = self
+            .jobs
+            .iter()
+            .filter_map(|(id, job)| {
+                job.token()
+                    .filter(|token| token.access.scope_id() == scope)
+                    .map(|_| *id)
+            })
+            .collect::<Vec<_>>();
+        for id in obsolete {
+            if let Some(Job::Search { cancel, .. }) = self.jobs.remove(&id) {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        let navigators = self
+            .layout
+            .panes
+            .keys()
+            .filter(|pane| self.layout.files_scope_for(**pane) == Some(scope))
+            .copied()
+            .collect::<Vec<_>>();
+        for pane in navigators {
+            self.nav.remove(&(pane, Navigator::Files));
+        }
+        self.files.retain(|key, _| &key.scope_id != scope);
+        self.file_lines.retain(|key, _| &key.scope_id != scope);
+        self.file_highlights.retain(|key, _| &key.scope_id != scope);
+        let tabs = self
+            .layout
+            .tabs
+            .values()
+            .filter_map(|tab| match &tab.target {
+                Target::File { scope_id, .. } if scope_id == scope => Some(tab.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for tab in tabs {
+            if let Some(cancel) = self.find_cancel.remove(&tab) {
+                cancel.store(true, Ordering::Release);
+            }
+            self.find_generation.remove(&tab);
+            self.rendered.remove(&tab);
+            self.discard_file_derived(tab);
+        }
+        if &self.palette_file_scope == scope {
+            self.palette_file_pending = None;
+            self.palette_file_results.clear();
+            self.palette_file_query.clear();
+        }
+        self.file_revision = self.file_revision.wrapping_add(1);
+        if self
+            .layout
+            .apply(Action::SetScopeLabel {
+                scope_id: scope.clone(),
+                label: "Remote Files".into(),
+            })
+            .is_ok()
+        {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+        }
+        self.notice = format!(
+            "Remote Files unavailable: {message}; open a new remote Files view explicitly."
+        );
     }
 
     pub(super) fn refresh_file(&mut self, browser: &Browser, key: FileKey) {
@@ -623,6 +728,132 @@ mod tests {
             .tabs
             .values()
             .any(|tab| matches!(tab.target, Target::Conversation)));
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[test]
+    fn remote_files_selection_and_denial_preserve_local_agent_and_preview() {
+        use aw_surfaces::{
+            Command, RemoteWorkspaceTargetDescriptor, RemoteWorkspaceTargetError,
+            RemoteWorkspaceTargetErrorCode, RemoteWorkspaceTargetRouter, ViewRequest,
+        };
+        use serde_json::{json, Value};
+
+        #[derive(Default)]
+        struct Route(AtomicBool);
+        impl RemoteWorkspaceTargetRouter for Route {
+            fn descriptors(&self) -> Vec<RemoteWorkspaceTargetDescriptor> {
+                vec![RemoteWorkspaceTargetDescriptor {
+                    id: "rwt_fixture".into(),
+                    kind: "remote".into(),
+                    label: "Remote fixture".into(),
+                    files: true,
+                    git: false,
+                    agents: false,
+                    expires_at: i64::MAX,
+                }]
+            }
+            fn capabilities(
+                &self,
+                target: &str,
+            ) -> std::result::Result<Value, RemoteWorkspaceTargetError> {
+                assert_eq!(target, "rwt_fixture");
+                Ok(
+                    json!({"source_id":"source","view_root":{"id":"scope","label":"Remote root"},
+                    "files":true,"git_write":false,"terminals":false}),
+                )
+            }
+            fn execute(
+                &self,
+                target: &str,
+                command: Command,
+            ) -> std::result::Result<Value, RemoteWorkspaceTargetError> {
+                assert_eq!(target, "rwt_fixture");
+                let Command::View {
+                    source_id,
+                    scope_id,
+                    request,
+                } = command
+                else {
+                    panic!("not a read-only view")
+                };
+                assert_eq!(source_id, "source");
+                assert_eq!(scope_id, "scope");
+                if self.0.load(Ordering::Acquire) {
+                    return Err(RemoteWorkspaceTargetError {
+                        code: RemoteWorkspaceTargetErrorCode::Denied,
+                        message: "revoked fixture grant",
+                        source_id: Some(source_id),
+                        scope_id: Some(scope_id),
+                    });
+                }
+                let result = match request {
+                    ViewRequest::Files { path } => {
+                        json!({"path":path,"context":"scope","incomplete":false,
+                        "entries":[{"name":"lib.rs","path":"src/lib.rs","kind":"file"}]})
+                    }
+                    ViewRequest::File { path } => {
+                        json!({"path":path,"context":"scope","read_only":true,"text":"REMOTE ONLY"})
+                    }
+                    ViewRequest::FileSearch { query, .. } => {
+                        json!({"query":query,"context":"scope","entries":[]})
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                Ok(json!({"source_id":source_id,"scope_id":scope_id,"result":result}))
+            }
+        }
+
+        let roots = Roots::new();
+        let (mut ui, mut browser) = fixture(&roots);
+        let route = Arc::new(Route::default());
+        ui.remote_catalog = Some(crate::workspace::remote::Catalog::new(route.clone()));
+        let draft = (ui.draft.text().to_owned(), ui.draft.cursor());
+        let agent = (
+            ui.snapshot.agent_root.clone(),
+            ui.snapshot.session.clone(),
+            ui.snapshot.branch_id.clone(),
+            ui.snapshot.generation,
+        );
+        let turns = ui.snapshot.turns.clone();
+        let local = FileKey::new(ScopeId::launch(), "src/lib.rs".into());
+        ui.read_file(&browser, local.path.clone());
+        pump(&mut ui, &mut browser, |ui| ui.files.contains_key(&local));
+        assert!(ui.authorize_remote_files(&browser, "rwt_fixture"));
+        let reply = next_reply(ui.ticket, &mut ui, &mut browser);
+        ui.response(reply);
+        let nav = ui.layout.focused;
+        let scope = ui.current_file_scope();
+        assert!(super::super::super::files::remote_scope(&scope));
+        let remote = FileKey::new(scope.clone(), local.path.clone());
+        ui.read_file(&browser, remote.path.clone());
+        pump(&mut ui, &mut browser, |ui| ui.files.contains_key(&remote));
+        assert_eq!(ui.files[&remote], "REMOTE ONLY");
+        assert!(ui.files[&local].contains("ALPHA"));
+        assert!(!ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
+
+        route.0.store(true, Ordering::Release);
+        ui.refresh_file(&browser, remote.clone());
+        pump(&mut ui, &mut browser, |ui| {
+            ui.file_scopes.access(&scope).is_none()
+        });
+        assert!(!ui.files.contains_key(&remote));
+        assert!(!ui.file_lines.contains_key(&remote));
+        assert!(!ui.file_highlights.contains_key(&remote));
+        assert!(ui.files[&local].contains("ALPHA"));
+        assert_eq!(ui.layout.files_scope_for(nav), Some(&scope));
+        assert!(!ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
+        assert_eq!((ui.draft.text().to_owned(), ui.draft.cursor()), draft);
+        assert_eq!(
+            (
+                ui.snapshot.agent_root.clone(),
+                ui.snapshot.session.clone(),
+                ui.snapshot.branch_id.clone(),
+                ui.snapshot.generation
+            ),
+            agent
+        );
+        assert!(Arc::ptr_eq(&ui.snapshot.turns, &turns));
     }
 
     #[test]
@@ -1022,7 +1253,9 @@ mod tests {
             .unwrap();
         let comment = review.comment(row, "Review this exact root").unwrap();
         let id = review.id.clone();
-        ui.git.reviews.insert(id.clone(), (repo, review));
+        ui.git
+            .reviews
+            .insert(id.clone(), git::ReviewEntry::Local(Arc::new(review)));
         ui.git.comments.insert(id.clone(), vec![comment]);
         ui.open(Target::Diff { review: id.clone() });
         ui.snapshot.agent_root = Some(roots.b.clone()); // Resume changed the Agent; human launch root remains Alpha.

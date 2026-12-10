@@ -74,10 +74,14 @@ impl Ui {
                             Line::raw(if source.is_some() {
                                 String::new()
                             } else {
-                                if self.file_scopes.access(&key.scope_id).is_some() {
-                                    "Loading explicit local file preview…".into()
-                                } else {
-                                    "Folder unavailable. Choose Reconnect Files folder….".into()
+                                match (
+                                    self.file_scopes.access(&key.scope_id).is_some(),
+                                    super::super::files::remote_scope(&key.scope_id),
+                                ) {
+                                    (true, true) => "Loading remote file preview…".into(),
+                                    (true, false) => "Loading explicit local file preview…".into(),
+                                    (false, true) => "Remote Files unavailable. Open a new remote Files view explicitly.".into(),
+                                    (false, false) => "Folder unavailable. Choose Reconnect Files folder….".into(),
                                 }
                             })
                         })
@@ -90,10 +94,19 @@ impl Ui {
         self.file_view_slice(key, 0, self.file_line_count(key))
     }
 
+    pub(super) fn review_context(review: &git::ReviewDisplay<'_>, reviewed: bool) -> String {
+        let context = Self::diff_context(review.path_label, review.basis, reviewed);
+        if review.remote {
+            format!("Remote · {} · read only · {context}", review.root_label)
+        } else {
+            context
+        }
+    }
     pub(super) fn diff_line_count(&self, review_id: &str) -> usize {
-        let Some((_, review)) = self.git.reviews.get(review_id) else {
+        let Some(entry) = self.git.reviews.get(review_id) else {
             return 1;
         };
+        let review = entry.display();
         let comments = self
             .git
             .comments
@@ -104,21 +117,20 @@ impl Ui {
 
     pub(super) fn diff_view_row(&self, review_id: &str, row: usize) -> Line<'static> {
         let palette = crate::tui::theme::palette_for(&self.ui_config);
-        let Some((_, review)) = self.git.reviews.get(review_id) else {
+        let Some(entry) = self.git.reviews.get(review_id) else {
             return Line::styled(
-                "Review no longer cached. Reopen from Git; no stale patch is applied automatically.",
+                if git::remote_id(review_id) {
+                    "Remote Review unavailable. Open a new remote Git view explicitly."
+                } else {
+                    "Review no longer cached. Reopen from Git; no stale patch is applied automatically."
+                },
                 Style::default().fg(palette.muted),
             );
         };
+        let review = entry.display();
         if row == 0 {
-            return Line::styled(
-                Self::diff_context(
-                    &review.path_label,
-                    &review.basis,
-                    self.git.reviewed.contains(review_id),
-                ),
-                Style::default().fg(palette.muted),
-            );
+            let context = Self::review_context(&review, self.git.reviewed.contains(review_id));
+            return Line::styled(context, Style::default().fg(palette.muted));
         }
         if row == 1 {
             return Line::styled(
@@ -189,7 +201,7 @@ impl Ui {
         }
         if review.truncated_display && tail == 0 {
             return Line::styled(
-                "[display bounded; raw review patch retained separately]",
+                review.truncation_notice(),
                 Style::default().fg(palette.muted),
             );
         }
@@ -387,8 +399,8 @@ impl Ui {
             },
             Target::File{scope_id,path}=>format!("File: {} — read only; not model context\n\n{}",path,self.files.get(&FileKey::new(scope_id.clone(),path.clone())).map(String::as_str).unwrap_or("Loading explicit local file preview…")),
             Target::Help=>format!("{}\n{}\nExplicit human browsing root: {}",WORKSPACE_KEYMAP,HELP,self.root.display()),
-            Target::Diff{review}=>match self.git.reviews.get(review){Some((_,r))=>{let mut text=format!("{} · {} · {}{}\nSnapshot {}\n",r.root.display(),r.path_label,r.basis,if self.git.reviewed.contains(review){" [REVIEWED]"}else{""},r.id);for (i,line) in r.lines.iter().enumerate(){text.push_str(&format!("{:>4} {:>6} {:>6} {}\n",i+1,line.old.map(|n|n.to_string()).unwrap_or_default(),line.new.map(|n|n.to_string()).unwrap_or_default(),line.text));}if let Some(comments)=self.git.comments.get(review){for c in comments{text.push_str(&format!("\nCOMMENT row {}: {}\n",c.row+1,c.text));}}
-                if r.truncated_display{text.push_str("[display bounded; raw review patch retained separately]\n");}text},None=>"Review no longer cached. Reopen from Git; no stale patch is applied automatically.".into()},
+            Target::Diff{review}=>match self.git.reviews.get(review){Some(entry)=>{let r=entry.display();let mut text=format!("{} · {} · {}{}\nSnapshot {}\n",r.root_label,r.path_label,r.basis,if self.git.reviewed.contains(review){" [REVIEWED]"}else{""},r.id);for (i,line) in r.lines.iter().enumerate(){text.push_str(&format!("{:>4} {:>6} {:>6} {}\n",i+1,line.old.map(|n|n.to_string()).unwrap_or_default(),line.new.map(|n|n.to_string()).unwrap_or_default(),line.text));}if let Some(comments)=self.git.comments.get(review){for c in comments{text.push_str(&format!("\nCOMMENT row {}: {}\n",c.row+1,c.text));}}
+                if r.truncated_display{text.push_str(r.truncation_notice());text.push('\n');}text},None=>"Review no longer cached. Reopen from Git; no stale patch is applied automatically.".into()},
             Target::Terminal{..}=>"Terminal renderer unavailable; use terminal-start for an explicit new process".into(),
             Target::Settings=>"Settings are rendered as a native interactive tab.".into(),
         };
@@ -471,20 +483,25 @@ impl Ui {
                 .map(|title| format!("Agent: {title}"))
                 .unwrap_or_else(|| "Agent".into()),
             Target::AgentView {
-                store_id,
                 session_id,
                 branch_id,
+                remote,
+                ..
             } => self
-                .agent_views
-                .values()
-                .find(|view| {
-                    view.target.store_id == *store_id
-                        && view.target.session_id == *session_id
-                        && view.target.branch_id == *branch_id
-                })
+                .layout
+                .tabs
+                .iter()
+                .find(|(id, tab)| tab.target == *target && self.agent_view_fresh(**id))
+                .and_then(|(id, _)| self.agent_views.get(id))
                 .and_then(|view| view.cache.as_ref())
                 .map(|cache| format!("View: {}", cache.title))
-                .unwrap_or_else(|| format!("View: {session_id} · {branch_id}")),
+                .unwrap_or_else(|| {
+                    if remote.is_some() {
+                        "Remote Agent view".into()
+                    } else {
+                        format!("View: {session_id} · {branch_id}")
+                    }
+                }),
             Target::SessionTree => "Session tree".into(),
             Target::ContextFlow => "Context".into(),
             Target::Activity => "Activity".into(),
@@ -494,7 +511,7 @@ impl Ui {
                     .git
                     .reviews
                     .get(review)
-                    .map(|(_, review)| review.path_label.as_str())
+                    .map(|review| review.display().path_label)
                     .unwrap_or(review);
                 format!("Diff: {}", path.rsplit('/').next().unwrap_or(path))
             }
@@ -1361,6 +1378,20 @@ impl Ui {
                                                 'D' => palette.danger,
                                                 'M' => palette.warning,
                                                 'R' | 'C' => palette.accent,
+                                                _ => palette.foreground,
+                                            };
+                                            Style::default().fg(color)
+                                        }
+                                        #[cfg(all(feature = "net", feature = "surfaces"))]
+                                        git::Item::Remote(selection) => {
+                                            let color = match selection.item.status.as_deref() {
+                                                Some("A" | "?") => palette.success,
+                                                Some("D") => palette.danger,
+                                                Some("M") => palette.warning,
+                                                Some("R" | "C" | "existing" | "locked") => {
+                                                    palette.accent
+                                                }
+                                                Some("current") => palette.success,
                                                 _ => palette.foreground,
                                             };
                                             Style::default().fg(color)

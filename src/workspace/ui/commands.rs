@@ -163,6 +163,10 @@ impl Ui {
                 }
             }
             "open-agent-view" => self.open_selected_agent_view(),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            "agent-remote" => accepted = self.discover_remote_agents(rest),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            "agent-remote-open" => accepted = self.open_remote_agent(rest),
             "keymap" => self.open(Target::Help),
             "context" => self.open(Target::ContextFlow),
             "context-action" => match serde_json::from_str::<aw::context_flow::Command>(rest) {
@@ -190,6 +194,8 @@ impl Ui {
                 self.set_navigator(Navigator::Sessions);
                 self.owner(worker, Command::Refresh, false);
             }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            "git-remote" => accepted = self.authorize_remote_git(rest),
             "git-open" | "git-reconnect" => {
                 accepted = self.authorize_git(rest, verb == "git-reconnect");
             }
@@ -357,6 +363,8 @@ impl Ui {
                     accepted = false;
                 }
             }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            "files-remote" => accepted = self.authorize_remote_files(browser, rest),
             "files-open" => accepted = self.authorize_files(browser, rest, false),
             "files-reconnect" => accepted = self.authorize_files(browser, rest, true),
             "file" => {
@@ -392,6 +400,29 @@ impl Ui {
                     self.layout.active(pane).map(|t| t.target.clone())
                 {
                     self.refresh_file(browser, FileKey::new(scope_id, path));
+                } else if let Some(Target::Diff { review }) =
+                    self.layout.active(pane).map(|t| t.target.clone())
+                {
+                    #[cfg(all(feature = "net", feature = "surfaces"))]
+                    if git::remote_id(&review) {
+                        match self.git.refresh_review(&review) {
+                            Ok(()) => self.notice = "Checking exact remote Review…".into(),
+                            Err(error) => {
+                                self.notice = error;
+                                accepted = false;
+                            }
+                        }
+                        return accepted;
+                    }
+                    let _ = review;
+                    self.notice =
+                        "Local Review is immutable; reopen from Git for a new snapshot.".into();
+                } else if let Some(tab) = self
+                    .layout
+                    .active(pane)
+                    .filter(|tab| matches!(tab.target, Target::AgentView { .. }))
+                {
+                    self.refresh_agent_view(tab.id);
                 } else {
                     self.owner(worker, Command::Refresh, false);
                 }
@@ -590,6 +621,8 @@ impl Ui {
                     verb,
                     "conversation"
                         | "open-agent-view"
+                        | "agent-remote"
+                        | "agent-remote-open"
                         | "settings"
                         | "status"
                         | "theme"
@@ -599,6 +632,8 @@ impl Ui {
                         | "tree"
                         | "files"
                         | "files-open"
+                        | "files-remote"
+                        | "git-remote"
                         | "files-reconnect"
                         | "sessions"
                         | "git"
@@ -1002,12 +1037,13 @@ impl Ui {
             "hunk-next" | "hunk-prev" => {
                 let mut moved = false;
                 if let Some(id) = self.review_id() {
-                    if let (Some((_, review)), Some(tab)) = (
+                    if let (Some(entry), Some(tab)) = (
                         self.git.reviews.get(&id),
                         self.layout.active(self.layout.focused),
                     ) {
                         let at = self.scroll.get(&tab.id).map_or(0, Viewport::offset);
-                        let starts = review
+                        let starts = entry
+                            .display()
                             .lines
                             .iter()
                             .enumerate()

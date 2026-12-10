@@ -281,8 +281,10 @@ fn git_containers_share_existing_global_limits_and_never_reuse_exhausted_ids() {
         })
         .is_err());
     assert_eq!(workspace, before);
-    let mut exhausted = Workspace::default();
-    exhausted.next_container_id = Id::MAX;
+    let mut exhausted = Workspace {
+        next_container_id: Id::MAX,
+        ..Workspace::default()
+    };
     let before = exhausted.clone();
     assert!(matches!(
         exhausted.apply(Action::SetNavigator {

@@ -9,7 +9,7 @@ pub enum LineKind {
     Removed,
     Notice,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewLine {
     pub kind: LineKind,
     pub old: Option<u64>,

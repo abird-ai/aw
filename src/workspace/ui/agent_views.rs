@@ -34,8 +34,52 @@ impl Drop for Pending {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Resource {
+    pub store_id: String,
+    pub session_id: String,
+    pub branch_id: String,
+    pub remote: Option<aw_workspace::RemoteAgentSource>,
+}
+impl Resource {
+    fn branch_target(&self) -> branch_view::Target {
+        branch_view::Target {
+            store_id: self.store_id.clone(),
+            session_id: self.session_id.clone(),
+            branch_id: self.branch_id.clone(),
+        }
+    }
+    fn refresh_interval(&self) -> Duration {
+        if self.remote.is_some() {
+            Duration::from_secs(5)
+        } else {
+            REFRESH
+        }
+    }
+    fn freshness(&self) -> Duration {
+        if self.remote.is_some() {
+            Duration::from_secs(15)
+        } else {
+            FRESH_FOR
+        }
+    }
+}
+
+#[cfg(all(feature = "net", feature = "surfaces"))]
+pub(super) struct Discovery {
+    pub generation: u64,
+    pub started: Instant,
+    pub listing: super::super::remote::AgentCatalog,
+}
+#[cfg(all(feature = "net", feature = "surfaces"))]
+pub(super) struct DiscoveryReply {
+    pub generation: u64,
+    pub started: Instant,
+    pub result: std::result::Result<super::super::remote::AgentCatalog, String>,
+}
+
 pub(super) struct View {
-    pub(super) target: branch_view::Target,
+    pub(super) target: Resource,
     generation: u64,
     pending: Option<Pending>,
     pub(super) cache: Option<ViewCache>,
@@ -50,23 +94,25 @@ pub(super) struct View {
 
 pub(super) struct Reply {
     pub tab: Id,
-    pub target: branch_view::Target,
+    pub target: Resource,
     pub generation: u64,
     pub mode: ReadMode,
     pub owner_generation: u64,
     pub result: std::result::Result<ViewCache, String>,
 }
 
-fn resource(target: &Target) -> Option<branch_view::Target> {
+pub(super) fn resource(target: &Target) -> Option<Resource> {
     match target {
         Target::AgentView {
             store_id,
             session_id,
             branch_id,
-        } => Some(branch_view::Target {
+            remote,
+        } => Some(Resource {
             store_id: store_id.clone(),
             session_id: session_id.clone(),
             branch_id: branch_id.clone(),
+            remote: remote.clone(),
         }),
         _ => None,
     }
@@ -179,12 +225,18 @@ fn render_snapshot(
     snapshot: branch_view::Snapshot,
     ui: &aw::config::UiConfig,
     width: u16,
+    remote_omitted: Option<usize>,
 ) -> std::result::Result<ViewCache, String> {
     let (turns, limited) = bounded_turns(&snapshot.turns);
     let resources = crate::tui::agent_resources::LoadedResourceSummary::default()
         .with_context_blocks(&snapshot.context_blocks);
     let mut lines = vec![Line::raw(format!(
-        "Read only · {} · {} · revision {}{}",
+        "{}Read only · {} · {} · revision {}{}",
+        if remote_omitted.is_some() {
+            "Remote · "
+        } else {
+            ""
+        },
         snapshot.title,
         snapshot.branch_name,
         snapshot.revision,
@@ -198,23 +250,38 @@ fn render_snapshot(
         "Session {} · branch {} · head {}",
         snapshot.target.session_id, snapshot.target.branch_id, snapshot.head
     )));
-    if limited || snapshot.retained_bytes > MAX_RENDER_INPUT {
-        lines.push(Line::raw(
-            "[Recent transcript display; earlier/oversized content remains in history/export.]",
-        ));
+    if limited
+        || snapshot.retained_bytes > MAX_RENDER_INPUT
+        || remote_omitted.is_some_and(|omitted| omitted > 0)
+    {
+        lines.push(Line::raw(if remote_omitted.is_some() {
+            "[Bounded recent committed remote transcript; earlier content not shown.]"
+        } else {
+            "[Recent transcript display; earlier/oversized content remains in history/export.]"
+        }));
     }
     lines.extend(super::super::agent_view::settled_lines(
         &turns, &resources, ui, None, width, false,
     ));
     Ok(cache(
-        format!("{} · {}", snapshot.title, snapshot.branch_name),
+        format!(
+            "{}{} · {}",
+            if remote_omitted.is_some() {
+                "Remote · "
+            } else {
+                ""
+            },
+            snapshot.title,
+            snapshot.branch_name
+        ),
         lines,
     ))
 }
 
 impl Ui {
-    fn current_resource(&self, target: &branch_view::Target) -> bool {
-        self.snapshot.store_id.as_deref() == Some(target.store_id.as_str())
+    fn current_resource(&self, target: &Resource) -> bool {
+        target.remote.is_none()
+            && self.snapshot.store_id.as_deref() == Some(target.store_id.as_str())
             && self.snapshot.session.as_deref() == Some(target.session_id.as_str())
             && self.snapshot.branch_id.as_deref() == Some(target.branch_id.as_str())
     }
@@ -253,6 +320,7 @@ impl Ui {
             store_id,
             session_id: session,
             branch_id: branch,
+            remote: None,
         };
         self.open(target.clone());
         if self
@@ -263,6 +331,140 @@ impl Ui {
             self.input = false;
             self.notice = "Read-only Agent view opened; active Agent and draft unchanged.".into();
         }
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn discover_remote_agents(&mut self, id: &str) -> bool {
+        let Some(selection) = self
+            .remote_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.select(id, super::super::remote::Family::Agents))
+        else {
+            self.notice = "Select an admitted remote Agent target from the palette.".into();
+            return false;
+        };
+        if self.remote_agent_pending.is_some() {
+            self.notice = "Remote Agent discovery already pending.".into();
+            return false;
+        }
+        let Some(generation) = self.agent_view_generation.checked_add(1) else {
+            self.notice = "Agent view request IDs exhausted.".into();
+            return false;
+        };
+        self.agent_view_generation = generation;
+        self.remote_agent_listing = None;
+        let started = Instant::now();
+        let out = self.background_tx.clone();
+        let panic_out = out.clone();
+        if let Err(error) = self.background.try_submit_with_panic(
+            "agent-view",
+            move || {
+                let result = selection.open().and_then(|reader| reader.agent_targets());
+                let _ =
+                    out.blocking_send(UiBackgroundResult::RemoteAgentDiscovery(DiscoveryReply {
+                        generation,
+                        started,
+                        result,
+                    }));
+            },
+            move || {
+                let _ = panic_out.blocking_send(UiBackgroundResult::RemoteAgentDiscovery(
+                    DiscoveryReply {
+                        generation,
+                        started,
+                        result: Err("Remote Agent discovery failed".into()),
+                    },
+                ));
+            },
+        ) {
+            self.notice = error.to_string();
+            return false;
+        }
+        self.remote_agent_pending = Some(generation);
+        self.open_palette();
+        if let Some(palette) = &mut self.palette {
+            let _ = palette.set(">remote agent view");
+        }
+        self.notice = "Discovering authorized remote Agents…".into();
+        true
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn apply_remote_agent_discovery(&mut self, reply: DiscoveryReply) {
+        if self.remote_agent_pending != Some(reply.generation) {
+            return;
+        }
+        self.remote_agent_pending = None;
+        match reply.result {
+            Ok(listing)
+                if reply.started.elapsed() < Duration::from_secs(15)
+                    && self.remote_catalog.as_ref().is_some_and(|catalog| {
+                        catalog.retained_agent(&listing.source).is_some()
+                    }) =>
+            {
+                self.notice = format!(
+                    "{} authorized remote Agents · select a read-only view in the palette",
+                    listing.targets.len()
+                );
+                self.remote_agent_listing = Some(Discovery {
+                    generation: reply.generation,
+                    started: reply.started,
+                    listing,
+                });
+            }
+            Ok(_) => {
+                self.notice = "Remote Agent discovery expired; select the target again.".into()
+            }
+            Err(error) => self.notice = format!("Remote Agent discovery unavailable: {error}"),
+        }
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn remote_agent_listing(&self) -> Option<&Discovery> {
+        self.remote_agent_listing.as_ref().filter(|entry| {
+            entry.started.elapsed() < Duration::from_secs(15)
+                && self
+                    .remote_catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.retained_agent(&entry.listing.source).is_some())
+        })
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn open_remote_agent(&mut self, selected: &str) -> bool {
+        let Some(target) = (|| {
+            let (generation, index) = selected.split_once(':')?;
+            let entry = self.remote_agent_listing()?;
+            if generation.parse::<u64>().ok()? != entry.generation {
+                return None;
+            }
+            let item = entry.listing.targets.get(index.parse::<usize>().ok()?)?;
+            Some(Target::AgentView {
+                store_id: entry.listing.store_id.clone(),
+                session_id: item.session_id.clone(),
+                branch_id: item.branch_id.clone(),
+                remote: Some(entry.listing.source.clone()),
+            })
+        })() else {
+            self.notice = "Remote Agent selection expired; select its target again.".into();
+            return false;
+        };
+        self.open(target.clone());
+        let opened = self
+            .layout
+            .active(self.layout.focused)
+            .is_some_and(|tab| tab.target == target);
+        if opened {
+            self.notice = "Remote Agent view opened; Local Agent and draft unchanged.".into();
+        }
+        opened
+    }
+
+    pub(super) fn refresh_agent_view(&mut self, tab: Id) {
+        if let Some(view) = self.agent_views.get_mut(&tab) {
+            view.attempted = None;
+        }
+        self.schedule_agent_views();
     }
 
     fn clear_agent_view_content(&mut self, tab: Id) {
@@ -337,21 +539,31 @@ impl Ui {
     }
 
     pub(super) fn expire_agent_views(&mut self) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if self.remote_agent_listing().is_none() {
+            self.remote_agent_listing = None;
+        }
         let stale = self
             .agent_views
             .iter()
             .filter_map(|(id, view)| {
                 ((!self.published_source_matches(&view.target))
                     || (view.live && !self.current_resource(&view.target))
-                    || view.checked.is_some_and(|at| at.elapsed() >= FRESH_FOR))
+                    || view
+                        .checked
+                        .is_some_and(|at| at.elapsed() >= view.target.freshness()))
                 .then_some(*id)
             })
             .collect::<Vec<_>>();
         for id in stale {
             self.clear_agent_view_content(id);
             if let Some(view) = self.agent_views.get_mut(&id) {
-                view.pending = None;
-                view.attempted = None;
+                // A slow remote request is already bounded by its worker and
+                // start-time freshness. Do not multiply it when a cache ages.
+                if view.target.remote.is_none() {
+                    view.pending = None;
+                    view.attempted = None;
+                }
                 view.error = "Revalidating read-only view…".into();
             }
         }
@@ -400,16 +612,34 @@ impl Ui {
             }
             let geometry_changed = state.width != width || state.config != self.ui_config;
             if !geometry_changed
-                && state.attempted.is_some_and(|at| at.elapsed() < REFRESH)
+                && state
+                    .attempted
+                    .is_some_and(|at| at.elapsed() < target.refresh_interval())
                 && !(live && state.owner_generation != owner_generation)
             {
                 continue;
             }
-            let Some(reader) = self.branch_reader.clone() else {
-                state.error =
-                    "Read-only Agent views unavailable: no existing local SQLite reader.".into();
+            let reader = self
+                .branch_reader
+                .clone()
+                .filter(|_| target.remote.is_none());
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            let remote_reader = target
+                .remote
+                .as_ref()
+                .and_then(|source| self.remote_catalog.as_ref()?.retained_agent(source));
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            let has_remote = remote_reader.is_some();
+            #[cfg(not(all(feature = "net", feature = "surfaces")))]
+            let has_remote = false;
+            if reader.is_none() && !has_remote {
+                state.error = if target.remote.is_some() {
+                    "Remote Agent view unavailable: exact target grant is not admitted; reopen explicitly.".into()
+                } else {
+                    "Read-only Agent views unavailable: no existing local SQLite reader.".into()
+                };
                 continue;
-            };
+            }
             if geometry_changed {
                 self.clear_agent_view_content(tab);
             }
@@ -460,8 +690,15 @@ impl Ui {
             let panic_target = target.clone();
             if let Err(error) = self.background.try_submit_with_panic("agent-view", move || {
                 if cancel.load(Ordering::Acquire) { return; }
-                let result = if let Some((turns, resources, pending, answer, tools, title, branch)) = live_data {
-                    reader.authorize(&target).map_err(|error| error.to_string()).map(|()| {
+                let branch_target = target.branch_target();
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                let remote_result = remote_reader.map(|reader| reader.read_agent(&branch_target).and_then(|(snapshot, omitted)| render_snapshot(snapshot, &ui, width, Some(omitted))));
+                #[cfg(not(all(feature = "net", feature = "surfaces")))]
+                let remote_result: Option<std::result::Result<ViewCache, String>> = None;
+                let result = if let Some(result) = remote_result {
+                    result
+                } else if let (Some(reader), Some((turns, resources, pending, answer, tools, title, branch))) = (reader.as_ref(), live_data) {
+                    reader.authorize(&branch_target).map_err(|error| error.to_string()).map(|()| {
                         let (turns, limited) = bounded_turns(&turns);
                         let pending = aw::presentation::tail_text(&pending, 8 * 1024);
                         let answer = aw::presentation::tail_text(&answer, 16 * 1024);
@@ -479,8 +716,10 @@ impl Ui {
                         if tools_size > MAX_RENDER_INPUT { lines.push(Line::raw("[Live tool details bounded; inspect the current Agent for complete details.]")); }
                         cache(format!("{title} · {branch}"), lines)
                     })
+                } else if let Some(reader) = reader {
+                    reader.read(&branch_target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width, None))
                 } else {
-                    reader.read(&target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width))
+                    Err("Exact Agent reader unavailable".into())
                 };
                 if !cancel.load(Ordering::Acquire) { let _ = out.blocking_send(UiBackgroundResult::AgentView(Reply { tab, target, generation, mode, owner_generation, result })); }
             }, move || {
@@ -536,7 +775,7 @@ impl Ui {
             return;
         }
         let started = view.pending.as_ref().expect("pending checked").started;
-        if started.elapsed() >= FRESH_FOR {
+        if started.elapsed() >= reply.target.freshness() {
             self.clear_agent_view_content(reply.tab);
             let view = self
                 .agent_views
@@ -606,7 +845,19 @@ impl Ui {
         }
     }
 
-    fn published_source_matches(&self, target: &branch_view::Target) -> bool {
+    fn published_source_matches(&self, target: &Resource) -> bool {
+        if let Some(source) = &target.remote {
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            return self
+                .remote_catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.retained_agent(source).is_some());
+            #[cfg(not(all(feature = "net", feature = "surfaces")))]
+            {
+                let _ = source;
+                return false;
+            }
+        }
         self.branch_reader
             .as_ref()
             .is_some_and(|reader| reader.store_id() == target.store_id)
@@ -622,7 +873,9 @@ impl Ui {
                 == Some(&view.target)
                 && self.published_source_matches(&view.target)
                 && view.cache.is_some()
-                && view.checked.is_some_and(|at| at.elapsed() < FRESH_FOR)
+                && view
+                    .checked
+                    .is_some_and(|at| at.elapsed() < view.target.freshness())
                 && (!view.live || self.current_resource(&view.target))
         })
     }
@@ -637,7 +890,11 @@ impl Ui {
                 .clone(),
             Some(view) => Arc::new(vec![Line::raw(
                 if !self.published_source_matches(&view.target) {
-                    "Read-only view unavailable: the State reader changed.".into()
+                    if view.target.remote.is_some() {
+                        "Remote Agent view unavailable: exact target grant is not admitted; reopen explicitly.".into()
+                    } else {
+                        "Read-only view unavailable: the State reader changed.".into()
+                    }
                 } else if view.error.is_empty() {
                     "Revalidating read-only view…".into()
                 } else {
@@ -717,6 +974,7 @@ mod tests {
             store_id: store.store_id().unwrap(),
             session_id: session.id,
             branch_id: branch.id,
+            remote: None,
         }
     }
 

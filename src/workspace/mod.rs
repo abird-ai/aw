@@ -10,6 +10,8 @@ pub(super) mod native_dock;
 mod owner;
 mod palette;
 mod persistence;
+#[cfg(all(feature = "net", feature = "surfaces"))]
+mod remote;
 mod session_nav;
 mod syntax;
 mod tab_strip;
@@ -73,6 +75,11 @@ pub(super) fn run(mut host: Host, initial: Option<String>, draft: String) -> Res
         .or_else(|| option_env!("AW_DEFAULT_BASH").map(std::path::PathBuf::from))
         .unwrap_or_else(|| std::path::PathBuf::from("/bin/bash"));
     let ui_config = host.ui.clone();
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    let remote_catalog = host
+        .workspace_remote_router
+        .as_ref()
+        .map(|router| remote::Catalog::new(router.clone()));
     let worker = owner::Worker::start(host)?;
     // This is the same live host, moved while idle from the inline presentation.
     // A request remains in this owner thread throughout changes to its views.
@@ -89,6 +96,10 @@ pub(super) fn run(mut host: Host, initial: Option<String>, draft: String) -> Res
     )
     .map(|mut ui| {
         ui.attach_terminals(terminals, shell);
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        {
+            ui.remote_catalog = remote_catalog;
+        }
         if should_load_layout {
             ui.schedule_initial_layout_load();
         }

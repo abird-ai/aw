@@ -349,8 +349,10 @@ fn all_global_limits_and_id_exhaustion_reject_container_creation_atomically() {
         })
         .is_err());
     assert_eq!(workspace, before);
-    let mut exhausted = Workspace::default();
-    exhausted.next_container_id = u64::MAX;
+    let mut exhausted = Workspace {
+        next_container_id: u64::MAX,
+        ..Workspace::default()
+    };
     let before = exhausted.clone();
     assert!(exhausted
         .apply(Action::BindFiles {

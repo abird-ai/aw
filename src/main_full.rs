@@ -1070,6 +1070,10 @@ pub(crate) struct WorkspaceOpenCliArgs {
     /// Explicit private layout file; only view descriptors, never draft/history/secrets.
     #[arg(long)]
     workspace_layout: Option<PathBuf>,
+    /// Owner-private remote Workspace admission config. Read-only native views.
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[arg(long = "workspace-remote-target", value_name = "OWNER_PRIVATE_JSON")]
+    workspace_remote_targets: Vec<PathBuf>,
 }
 
 #[cfg(feature = "pipelines")]
@@ -1379,6 +1383,8 @@ pub(crate) struct RunArgs {
     agent_mode: bool,
     #[cfg(feature = "workspace")]
     workspace_layout: Option<PathBuf>,
+    #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+    workspace_remote_targets: Vec<PathBuf>,
     listen: Option<SocketAddr>,
     browser_origin: Option<String>,
     profile: Option<String>,
@@ -1574,6 +1580,8 @@ impl RunArgs {
             agent_mode,
             #[cfg(feature = "workspace")]
             workspace_layout,
+            #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+            workspace_remote_targets: Vec::new(),
             listen: web_options.listen,
             browser_origin: web_options.browser_origin,
             profile: provider.profile,
@@ -2060,6 +2068,10 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             Some(resources_cli::WorkspaceCommand::Open { name, args }) => {
                 let mut run = args.run.into_run(args.workspace_layout);
                 run.workspace = Some(name);
+                #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+                {
+                    run.workspace_remote_targets = args.workspace_remote_targets;
+                }
                 run.open_workspace_ui = true;
                 run.app_mode = AppModeArg::Workspace;
                 run_agent(run)
@@ -3806,6 +3818,23 @@ fn run_agent_with_shell_containment(
     {
         host.workspace_layout_file = args.workspace_layout.clone();
     }
+    #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+    if !args.workspace_remote_targets.is_empty() {
+        if args.no_state || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite {
+            return Err(Error::Denied(
+                "remote Workspace targets require durable SQLite owner state",
+            ));
+        }
+        let state_dir = host
+            .state_dir
+            .clone()
+            .ok_or(Error::Denied("private state directory unavailable"))?;
+        let store = host.sqlite_store()?;
+        let router = awnet::remote_workspace_registry::RemoteWorkspaceTargetRegistry::connect_private_configs(
+            store, actor.clone(), state_dir, &args.workspace_remote_targets,
+        )?;
+        host.workspace_remote_router = Some(router);
+    }
     if args.context_compact_now {
         if args.store_backend != resources_cli::SessionStoreBackendArg::Jsonl || args.no_state {
             return Err(Error::Denied(
@@ -4400,6 +4429,8 @@ struct Host {
     workspace_file_scopes: Option<workspace::files::Scopes>,
     #[cfg(feature = "workspace")]
     workspace_git_contexts: Option<workspace::git::Contexts>,
+    #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+    workspace_remote_router: Option<Arc<dyn aw_surfaces::RemoteWorkspaceTargetRouter>>,
 }
 
 struct StdioAgentClosePort {
@@ -6241,6 +6272,8 @@ impl Host {
             workspace_file_scopes: None,
             #[cfg(feature = "workspace")]
             workspace_git_contexts: None,
+            #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
+            workspace_remote_router: None,
         }
     }
 

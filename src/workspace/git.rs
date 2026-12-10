@@ -1,5 +1,9 @@
 //! Human Git navigation: bounded worker, explicit scope, no agent context injection.
 use super::background::Executor;
+#[cfg(all(feature = "net", feature = "surfaces"))]
+mod remote;
+#[cfg(all(feature = "net", feature = "surfaces"))]
+use super::remote as remote_reader;
 use aw_git::{Branch, Change, ChangeGroup, Repository, Review, ReviewComment, Status, Worktree};
 use aw_workspace::{GitContextId, Id};
 use std::{
@@ -32,6 +36,8 @@ pub enum Item {
     Change(Change),
     Worktree(Worktree),
     Branch(Branch),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    Remote(remote::Selection),
 }
 #[derive(Clone)]
 pub struct Row {
@@ -56,8 +62,100 @@ pub struct Nav {
     origin: Option<Origin>,
     context_id: Option<GitContextId>,
     access: Option<Access>,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    remote_inventory: Option<remote::Inventory>,
 }
+struct ChangeRow {
+    path: String,
+    status: String,
+    old: Option<String>,
+    item: Item,
+}
+
 impl Nav {
+    fn change_rows<T>(
+        &self,
+        out: &mut Vec<Row>,
+        group: ChangeGroup,
+        changes: impl Iterator<Item = T>,
+        project: impl Fn(T) -> ChangeRow,
+    ) {
+        let list = changes.collect::<Vec<_>>();
+        if list.is_empty() {
+            return;
+        }
+        let group_key = format!("group:{:?}", group);
+        let group_collapsed = self.collapsed.contains(&group_key);
+        out.push(Row {
+            label: format!(
+                "{} {} ({})",
+                if group_collapsed { ">" } else { "v" },
+                group.label(),
+                list.len()
+            ),
+            item: Item::Heading(group_key),
+        });
+        if group_collapsed {
+            return;
+        }
+        let mut emitted = BTreeSet::new();
+        for change in list {
+            let change = project(change);
+            let label = change.path;
+            let parts = label.split('/').collect::<Vec<_>>();
+            let mut hidden = false;
+            if self.display == Display::Tree {
+                let mut prefix = String::new();
+                for (level, part) in parts.iter().take(parts.len().saturating_sub(1)).enumerate() {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    let key = format!("{:?}/{prefix}", group);
+                    if emitted.insert(key.clone()) {
+                        out.push(Row {
+                            label: format!(
+                                "{}{} {part}/",
+                                "  ".repeat(level + 1),
+                                if self.collapsed.contains(&key) {
+                                    ">"
+                                } else {
+                                    "v"
+                                }
+                            ),
+                            item: Item::Folder(key.clone()),
+                        });
+                    }
+                    if self.collapsed.contains(&key) {
+                        hidden = true;
+                        break;
+                    }
+                }
+            }
+            if hidden {
+                continue;
+            }
+            let shown = if self.display == Display::Tree {
+                format!(
+                    "{}{} {}",
+                    "  ".repeat(parts.len()),
+                    change.status,
+                    parts.last().copied().unwrap_or("")
+                )
+            } else {
+                format!("  {} {}", change.status, label)
+            };
+            let shown = if let Some(old) = &change.old {
+                format!("{shown} [from {}]", old)
+            } else {
+                shown
+            };
+            out.push(Row {
+                label: shown,
+                item: change.item,
+            });
+        }
+    }
     pub fn set_display(&mut self, display: Display) {
         let selected = self.rows().get(self.selected).map(|r| r.item.clone());
         self.display = display;
@@ -80,6 +178,10 @@ impl Nav {
     }
 
     pub fn rows(&self) -> Vec<Row> {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Some(inventory) = &self.remote_inventory {
+            return inventory.rows(self);
+        }
         let query = self.filter.to_lowercase();
         let mut out = vec![];
         match self.mode {
@@ -91,91 +193,19 @@ impl Nav {
                         ChangeGroup::Unstaged,
                         ChangeGroup::Untracked,
                     ] {
-                        // aw-git parses status into deterministic (group,path) order on the
-                        // background worker already. Preserve that order here instead of
-                        // re-sorting up to 4096 rows on every paint/scroll frame.
-                        let list = status
-                            .changes
-                            .iter()
-                            .filter(|c| {
+                        self.change_rows(
+                            &mut out,
+                            group,
+                            status.changes.iter().filter(|c| {
                                 c.group == group && c.path.label().to_lowercase().contains(&query)
-                            })
-                            .collect::<Vec<_>>();
-                        if list.is_empty() {
-                            continue;
-                        }
-                        let group_key = format!("group:{:?}", group);
-                        let group_collapsed = self.collapsed.contains(&group_key);
-                        out.push(Row {
-                            label: format!(
-                                "{} {} ({})",
-                                if group_collapsed { ">" } else { "v" },
-                                group.label(),
-                                list.len()
-                            ),
-                            item: Item::Heading(group_key),
-                        });
-                        if group_collapsed {
-                            continue;
-                        }
-                        let mut emitted = BTreeSet::new();
-                        for change in list {
-                            let label = change.path.label();
-                            let parts = label.split('/').collect::<Vec<_>>();
-                            let mut hidden = false;
-                            if self.display == Display::Tree {
-                                let mut prefix = String::new();
-                                for (level, part) in
-                                    parts.iter().take(parts.len().saturating_sub(1)).enumerate()
-                                {
-                                    if !prefix.is_empty() {
-                                        prefix.push('/');
-                                    }
-                                    prefix.push_str(part);
-                                    let key = format!("{:?}/{prefix}", group);
-                                    if emitted.insert(key.clone()) {
-                                        out.push(Row {
-                                            label: format!(
-                                                "{}{} {part}/",
-                                                "  ".repeat(level + 1),
-                                                if self.collapsed.contains(&key) {
-                                                    ">"
-                                                } else {
-                                                    "v"
-                                                }
-                                            ),
-                                            item: Item::Folder(key.clone()),
-                                        });
-                                    }
-                                    if self.collapsed.contains(&key) {
-                                        hidden = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if hidden {
-                                continue;
-                            }
-                            let shown = if self.display == Display::Tree {
-                                format!(
-                                    "{}{} {}",
-                                    "  ".repeat(parts.len()),
-                                    change.code,
-                                    parts.last().copied().unwrap_or("")
-                                )
-                            } else {
-                                format!("  {} {}", change.code, label)
-                            };
-                            let shown = if let Some(old) = &change.old_path {
-                                format!("{shown} [from {}]", old.label())
-                            } else {
-                                shown
-                            };
-                            out.push(Row {
-                                label: shown,
+                            }),
+                            |change| ChangeRow {
+                                path: change.path.label(),
+                                status: change.code.to_string(),
+                                old: change.old_path.as_ref().map(|path| path.label()),
                                 item: Item::Change(change.clone()),
-                            });
-                        }
+                            },
+                        );
                     }
                 }
             }
@@ -235,8 +265,23 @@ pub struct Origin {
 }
 
 /// Discovered only on the bounded executor following a human action.
-pub struct Grant {
-    repo: Repository,
+pub enum Grant {
+    Local(Repository),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    Remote(remote_reader::Reader),
+}
+impl Grant {
+    pub fn local_repo(&self) -> Option<&Repository> {
+        match self {
+            Self::Local(repo) => Some(repo),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Self::Remote(_) => None,
+        }
+    }
+}
+
+pub fn remote_id(id: &str) -> bool {
+    id.starts_with("remote_")
 }
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,7 +289,7 @@ impl fmt::Debug for Grant {
     }
 }
 struct Binding {
-    repo: Repository,
+    grant: Grant,
     valid: AtomicBool,
 }
 #[derive(Clone)]
@@ -254,6 +299,16 @@ pub struct Access {
     binding: Arc<Binding>,
 }
 impl Access {
+    pub fn local_repo(&self) -> Option<&Repository> {
+        self.binding.grant.local_repo()
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    fn remote(&self) -> Option<&remote_reader::Reader> {
+        match &self.binding.grant {
+            Grant::Remote(reader) => Some(reader),
+            Grant::Local(_) => None,
+        }
+    }
     pub fn context_id(&self) -> &GitContextId {
         &self.context_id
     }
@@ -267,7 +322,9 @@ impl Access {
         if !self.is_valid() {
             return Err(aw_git::Error::Stale);
         }
-        self.binding.repo.validate_binding()?;
+        self.local_repo()
+            .ok_or(aw_git::Error::Invalid("remote Git is read-only"))?
+            .validate_binding()?;
         if !self.is_valid() {
             return Err(aw_git::Error::Stale);
         }
@@ -323,12 +380,25 @@ impl Contexts {
         self.bindings
             .get(id)
             .filter(|a| a.is_valid())
-            .map(|a| a.binding.repo.root())
+            .and_then(|a| a.local_repo().map(Repository::root))
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub fn remote_label(&self, id: &GitContextId) -> Option<&str> {
+        self.bindings
+            .get(id)
+            .filter(|a| a.is_valid())?
+            .remote()
+            .map(remote_reader::Reader::label)
     }
     pub fn install(&mut self, grant: Grant) -> std::result::Result<GitContextId, String> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| "Git context randomness unavailable")?;
-        let id = GitContextId(nonce.iter().map(|byte| format!("{byte:02x}")).collect());
+        let suffix: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = GitContextId(if grant.local_repo().is_some() {
+            suffix
+        } else {
+            format!("remote_{suffix}")
+        });
         if self.bindings.contains_key(&id) {
             return Err("Git context ID collision; retry explicitly".into());
         }
@@ -336,6 +406,11 @@ impl Contexts {
         Ok(id)
     }
     pub fn rebind(&mut self, id: &GitContextId, grant: Grant) -> std::result::Result<(), String> {
+        if remote_id(&id.0) || grant.local_repo().is_none() {
+            return Err(
+                "Remote Git scopes cannot reconnect as Local; open a new remote Git view".into(),
+            );
+        }
         self.bind(id.clone(), grant)
     }
     fn bind(&mut self, id: GitContextId, grant: Grant) -> std::result::Result<(), String> {
@@ -345,15 +420,20 @@ impl Contexts {
         if self.bindings.len() >= 8 && !self.bindings.contains_key(&id) {
             return Err("At most 8 Git contexts may be open".into());
         }
-        if id == GitContextId::launch()
-            && (self.launch_identity.is_none()
-                || !self.launch_root.starts_with(grant.repo.root())
+        if remote_id(&id.0) != grant.local_repo().is_none() {
+            return Err("Git binding kind changed".into());
+        }
+        if id == GitContextId::launch() {
+            let repo = grant.local_repo().ok_or("Launch Git must remain Local")?;
+            if self.launch_identity.is_none()
+                || !self.launch_root.starts_with(repo.root())
                 || self
                     .launch_repo
                     .as_ref()
-                    .is_some_and(|root| root != grant.repo.root()))
-        {
-            return Err("Launch Git context can only reconnect its original repository".into());
+                    .is_some_and(|root| root != repo.root())
+            {
+                return Err("Launch Git context can only reconnect its original repository".into());
+            }
         }
         let epoch = self
             .next_epoch
@@ -361,13 +441,13 @@ impl Contexts {
             .ok_or("Git binding counter exhausted")?;
         self.next_epoch = epoch;
         if id == GitContextId::launch() {
-            self.launch_repo = Some(grant.repo.root().to_owned());
+            self.launch_repo = grant.local_repo().map(|repo| repo.root().to_owned());
         }
         let access = Access {
             context_id: id.clone(),
             epoch,
             binding: Arc::new(Binding {
-                repo: grant.repo,
+                grant,
                 valid: AtomicBool::new(true),
             }),
         };
@@ -439,8 +519,8 @@ impl IndexRequest {
             return Err(aw_git::Error::Stale);
         }
         self.access
-            .binding
-            .repo
+            .local_repo()
+            .ok_or(aw_git::Error::Invalid("remote Git is read-only"))?
             .apply_index(&self.review, self.action)?;
         Ok((self.review, self.action))
     }
@@ -452,6 +532,8 @@ enum Job {
     Review(Change),
     Select(Worktree),
     Compare(Branch),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RemoteOpen(remote::Selection),
 }
 struct Request {
     access: Option<Access>,
@@ -469,6 +551,11 @@ enum ReplyKind {
     },
     Root {
         reconnect: Option<GitContextId>,
+    },
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RetainedReview {
+        id: String,
+        access: Access,
     },
 }
 pub struct Reply {
@@ -488,6 +575,12 @@ enum Data {
         review: Review,
     },
     Grant(Grant),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RemoteInventory(remote::Inventory),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    RemoteReview(remote::Review),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    ReviewVerified,
 }
 pub enum Event {
     Opened {
@@ -509,6 +602,11 @@ pub enum Event {
         access: Access,
         review: String,
     },
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    ReviewChecked {
+        review: String,
+        result: Result<(), String>,
+    },
 }
 fn execute(request: &Request) -> aw_git::Result<Data> {
     let check_launch = || -> aw_git::Result<()> {
@@ -521,7 +619,12 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
     };
     check_launch()?;
     let repo = match &request.access {
-        Some(access) if access.is_valid() => access.binding.repo.clone(),
+        Some(access) if access.is_valid() => access
+            .local_repo()
+            .ok_or(aw_git::Error::Invalid(
+                "remote Git cannot execute Local operations",
+            ))?
+            .clone(),
         Some(_) => return Err(aw_git::Error::Stale),
         None => Repository::discover(&request.git, &request.root)?,
     };
@@ -532,9 +635,13 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
         Job::Compare(branch) => Ok(Data::Review {
             review: repo.compare(branch)?,
         }),
-        Job::Select(worktree) => Ok(Data::Grant(Grant {
-            repo: repo.select_worktree(&worktree.path)?,
-        })),
+        Job::Select(worktree) => Ok(Data::Grant(Grant::Local(
+            repo.select_worktree(&worktree.path)?,
+        ))),
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        Job::RemoteOpen(_) => Err(aw_git::Error::Invalid(
+            "remote Git requires a remote binding",
+        )),
         Job::Refresh => {
             let (status, worktrees, branches) = match request.mode {
                 Mode::Changes => (Some(repo.status()?), vec![], vec![]),
@@ -553,6 +660,89 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
     check_launch()?;
     Ok(data)
 }
+// The renderer only borrows immutable display data. The Local variant alone
+// owns the raw patch suitable for an explicit index effect; Access owns the repository.
+#[derive(Clone)]
+pub enum ReviewEntry {
+    Local(Arc<Review>),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    Remote(Arc<remote::Review>),
+}
+
+pub struct ReviewDisplay<'a> {
+    pub id: &'a str,
+    pub root_label: std::borrow::Cow<'a, str>,
+    pub path_label: &'a str,
+    pub basis: &'a str,
+    pub lines: &'a [aw_git::ReviewLine],
+    pub truncated_display: bool,
+    pub remote: bool,
+}
+impl ReviewDisplay<'_> {
+    pub fn truncation_notice(&self) -> &'static str {
+        if self.remote {
+            "[display bounded by remote Review owner]"
+        } else {
+            "[display bounded; raw review patch retained separately]"
+        }
+    }
+}
+impl ReviewEntry {
+    pub fn display(&self) -> ReviewDisplay<'_> {
+        match self {
+            Self::Local(r) => ReviewDisplay {
+                id: &r.id,
+                root_label: r.root.to_string_lossy(),
+                path_label: &r.path_label,
+                basis: &r.basis,
+                lines: &r.lines,
+                truncated_display: r.truncated_display,
+                remote: false,
+            },
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Self::Remote(r) => ReviewDisplay {
+                id: &r.id,
+                root_label: std::borrow::Cow::Borrowed(&r.root),
+                path_label: &r.path_label,
+                basis: &r.basis,
+                lines: &r.lines,
+                truncated_display: r.truncated_display,
+                remote: true,
+            },
+        }
+    }
+    fn local_review(&self) -> Option<&Review> {
+        match self {
+            Self::Local(review) => Some(review),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Self::Remote(_) => None,
+        }
+    }
+}
+
+fn execute_read(request: &Request) -> Result<Data, String> {
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    if let Some(access) = &request.access {
+        if let Some(reader) = access.remote() {
+            if !access.is_valid() {
+                return Err("remote Git scope retired".into());
+            }
+            let result = match &request.job {
+                Job::Refresh => {
+                    remote::Inventory::read(reader, request.mode).map(Data::RemoteInventory)
+                }
+                Job::RemoteOpen(selection) => remote::open(reader, selection),
+                _ => Err("remote Git cannot execute Local operations".into()),
+            };
+            if !access.is_valid() {
+                return Err("remote Git scope retired".into());
+            }
+            return result;
+        }
+    }
+    execute(request).map_err(|e| e.to_string())
+}
+
 pub struct Views {
     pub contexts: Contexts,
     git: PathBuf,
@@ -560,7 +750,7 @@ pub struct Views {
     reply_tx: tokio::sync::mpsc::Sender<Reply>,
     reply_rx: tokio::sync::mpsc::Receiver<Reply>,
     pub panes: BTreeMap<Id, Nav>,
-    pub reviews: BTreeMap<String, (Repository, Review)>,
+    pub reviews: BTreeMap<String, ReviewEntry>,
     pub comments: BTreeMap<String, Vec<ReviewComment>>,
     pub reviewed: BTreeSet<String>,
     review_access: BTreeMap<String, Access>,
@@ -568,6 +758,8 @@ pub struct Views {
     ticket: u64,
     lifetime: Option<u64>,
     root_pending: Option<(u64, Origin)>,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pending_reviews: BTreeMap<String, u64>,
     pub revision: u64,
 }
 impl Views {
@@ -596,6 +788,8 @@ impl Views {
             ticket: 0,
             lifetime: None,
             root_pending: None,
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            pending_reviews: BTreeMap::new(),
             revision: 0,
         }
     }
@@ -613,6 +807,9 @@ impl Views {
         if restored {
             self.root_pending = None;
         }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.pending_reviews
+            .retain(|id, _| !restored && live_reviews.contains(id));
         let active = bindings
             .iter()
             .map(|(container, pane, context)| {
@@ -648,6 +845,10 @@ impl Views {
                 nav.pending = None;
                 nav.loaded = false;
                 nav.repo = None;
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                {
+                    nav.remote_inventory = None;
+                }
                 nav.status = None;
                 nav.worktrees.clear();
                 nav.branches.clear();
@@ -664,7 +865,7 @@ impl Views {
             nav.context_id = Some(context_id.clone());
             if nav.access.is_none() {
                 nav.access = self.contexts.access(&context_id);
-                nav.repo = nav.access.as_ref().map(|a| a.binding.repo.clone());
+                nav.repo = nav.access.as_ref().and_then(|a| a.local_repo().cloned());
             }
         }
         let invalid = self
@@ -695,9 +896,11 @@ impl Views {
                 .filter(|access| access.is_valid())
             {
                 retained.insert(access.context_id().clone());
-                self.admissions
-                    .entry(id.clone())
-                    .or_insert_with(|| Admission(Arc::new(AtomicBool::new(true))));
+                if access.local_repo().is_some() {
+                    self.admissions
+                        .entry(id.clone())
+                        .or_insert_with(|| Admission(Arc::new(AtomicBool::new(true))));
+                }
             }
         }
         self.contexts.retain(&retained);
@@ -714,6 +917,8 @@ impl Views {
     fn remove_review(&mut self, id: &str) {
         self.revision = self.revision.wrapping_add(1);
         self.reviews.remove(id);
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.pending_reviews.remove(id);
         self.review_access.remove(id);
         self.comments.remove(id);
         self.reviewed.remove(id);
@@ -735,6 +940,9 @@ impl Views {
         let access = self
             .review_access(id)
             .ok_or("Review context expired; reopen it from Git")?;
+        if access.local_repo().is_none() {
+            return Err("Remote Review is read-only; no index operation is allowed".into());
+        }
         let admission = self
             .admissions
             .get(id)
@@ -744,8 +952,8 @@ impl Views {
         let review = self
             .reviews
             .get(id)
-            .ok_or("Review expired; reopen it from Git")?
-            .1
+            .and_then(ReviewEntry::local_review)
+            .ok_or("Review expired or read-only; reopen it from Local Git")?
             .clone();
         Ok(IndexRequest {
             access,
@@ -761,64 +969,21 @@ impl Views {
             .ok_or("Git request counter exhausted")?;
         Ok(self.ticket)
     }
-    pub fn open_root(
-        &mut self,
+    fn submit(
+        &self,
+        ticket: u64,
         origin: Origin,
-        path: PathBuf,
-        reconnect: Option<GitContextId>,
-    ) -> std::result::Result<(), String> {
-        if self.root_pending.is_some() {
-            return Err("Git folder request still pending".into());
-        }
-        let ticket = self.next_ticket()?;
-        let launch_check = if reconnect.as_ref() == Some(&GitContextId::launch()) {
-            Some((
-                self.contexts.launch_root.clone(),
-                self.contexts
-                    .launch_identity
-                    .clone()
-                    .ok_or("Original launch directory unavailable")?,
-                self.contexts.launch_repo.clone(),
-            ))
-        } else {
-            None
-        };
-        let git = self.git.clone();
+        kind: ReplyKind,
+        load: impl FnOnce() -> Result<Data, String> + Send + 'static,
+    ) -> Result<(), String> {
         let out = self.reply_tx.clone();
         let panic_out = out.clone();
-        let kind = ReplyKind::Root { reconnect };
         let panic_kind = kind.clone();
         self.background
             .try_submit_with_panic(
                 "git",
                 move || {
-                    let result = (|| -> aw_git::Result<Repository> {
-                        let check = || -> aw_git::Result<()> {
-                            if let Some((root, identity, _)) = &launch_check {
-                                if !identity.is_current(root)? {
-                                    return Err(aw_git::Error::Invalid(
-                                        "original launch directory changed",
-                                    ));
-                                }
-                            }
-                            Ok(())
-                        };
-                        check()?;
-                        let repo = Repository::discover(git, path)?;
-                        check()?;
-                        if let Some((root, _, expected_repo)) = &launch_check {
-                            if !root.starts_with(repo.root())
-                                || expected_repo
-                                    .as_ref()
-                                    .is_some_and(|expected| expected != repo.root())
-                            {
-                                return Err(aw_git::Error::Invalid("launch repository changed"));
-                            }
-                        }
-                        Ok(repo)
-                    })()
-                    .map(|repo| Data::Grant(Grant { repo }))
-                    .map_err(|e| e.to_string());
+                    let result = load();
                     let _ = out.blocking_send(Reply {
                         ticket,
                         origin,
@@ -835,9 +1000,85 @@ impl Views {
                     });
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+    fn request_root(
+        &mut self,
+        origin: Origin,
+        reconnect: Option<GitContextId>,
+        load: impl FnOnce() -> Result<Grant, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.root_pending.is_some() {
+            return Err("Git folder request still pending".into());
+        }
+        let ticket = self.next_ticket()?;
+        self.submit(ticket, origin, ReplyKind::Root { reconnect }, move || {
+            load().map(Data::Grant)
+        })?;
         self.root_pending = Some((ticket, origin));
         Ok(())
+    }
+    pub fn open_root(
+        &mut self,
+        origin: Origin,
+        path: PathBuf,
+        reconnect: Option<GitContextId>,
+    ) -> Result<(), String> {
+        if reconnect.as_ref().is_some_and(|id| remote_id(&id.0)) {
+            return Err(
+                "Remote Git scopes cannot reconnect as Local; open a new remote Git view".into(),
+            );
+        }
+        let launch_check = if reconnect.as_ref() == Some(&GitContextId::launch()) {
+            Some((
+                self.contexts.launch_root.clone(),
+                self.contexts
+                    .launch_identity
+                    .clone()
+                    .ok_or("Original launch directory unavailable")?,
+                self.contexts.launch_repo.clone(),
+            ))
+        } else {
+            None
+        };
+        let git = self.git.clone();
+        self.request_root(origin, reconnect, move || {
+            (|| -> aw_git::Result<Repository> {
+                let check = || -> aw_git::Result<()> {
+                    if let Some((root, identity, _)) = &launch_check {
+                        if !identity.is_current(root)? {
+                            return Err(aw_git::Error::Invalid(
+                                "original launch directory changed",
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
+                check()?;
+                let repo = Repository::discover(git, path)?;
+                check()?;
+                if let Some((root, _, expected_repo)) = &launch_check {
+                    if !root.starts_with(repo.root())
+                        || expected_repo
+                            .as_ref()
+                            .is_some_and(|expected| expected != repo.root())
+                    {
+                        return Err(aw_git::Error::Invalid("launch repository changed"));
+                    }
+                }
+                Ok(repo)
+            })()
+            .map(Grant::Local)
+            .map_err(|e| e.to_string())
+        })
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn open_remote(
+        &mut self,
+        origin: Origin,
+        selection: remote_reader::Selection,
+    ) -> Result<(), String> {
+        self.request_root(origin, None, move || selection.open().map(Grant::Remote))
     }
     fn request(&mut self, pane: Id, job: Job) -> std::result::Result<(), String> {
         let ticket = self.next_ticket()?;
@@ -866,35 +1107,71 @@ impl Views {
             job,
         };
         let kind = ReplyKind::Navigation { context_id, access };
-        let panic_kind = kind.clone();
-        let out = self.reply_tx.clone();
-        let panic_out = out.clone();
-        self.background
-            .try_submit_with_panic(
-                "git",
-                move || {
-                    let result = execute(&request).map_err(|e| e.to_string());
-                    let _ = out.blocking_send(Reply {
-                        ticket,
-                        origin,
-                        kind,
-                        result,
-                    });
-                },
-                move || {
-                    let _ = panic_out.blocking_send(Reply {
-                        ticket,
-                        origin,
-                        kind: panic_kind,
-                        result: Err("Git background job panicked; retry explicitly".into()),
-                    });
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        self.submit(ticket, origin, kind, move || execute_read(&request))?;
         let nav = self.panes.get_mut(&pane).ok_or("Git navigator closed")?;
         nav.pending = Some(ticket);
         nav.notice.clear();
         Ok(())
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub fn refresh_review(&mut self, id: &str) -> Result<(), String> {
+        if self.pending_reviews.contains_key(id) {
+            return Err("Review read still pending".into());
+        }
+        let access = self
+            .review_access(id)
+            .ok_or("Remote Review unavailable; reopen explicitly")?;
+        let reader = access.remote().ok_or("Not a remote Review")?.clone();
+        let Some(ReviewEntry::Remote(review)) = self.reviews.get(id).cloned() else {
+            return Err("Remote Review unavailable; reopen explicitly".into());
+        };
+        let ticket = self.next_ticket()?;
+        let origin = Origin {
+            container: None,
+            pane: 0,
+            lifetime: self.lifetime.unwrap_or_default(),
+        };
+        let kind = ReplyKind::RetainedReview {
+            id: id.to_owned(),
+            access: access.clone(),
+        };
+        self.submit(ticket, origin, kind, move || {
+            if !access.is_valid() {
+                return Err("Remote Review context expired; reopen explicitly".into());
+            }
+            review.refresh(&reader)?;
+            if !access.is_valid() {
+                return Err("Remote Review context expired; reopen explicitly".into());
+            }
+            Ok(Data::ReviewVerified)
+        })?;
+        self.pending_reviews.insert(id.to_owned(), ticket);
+        Ok(())
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    fn retire_remote(&mut self, context: &GitContextId, error: String) {
+        self.contexts.close(context);
+        let reviews = self
+            .review_access
+            .iter()
+            .filter(|(_, access)| access.context_id() == context)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in reviews {
+            self.remove_review(&id);
+        }
+        for nav in self
+            .panes
+            .values_mut()
+            .filter(|nav| nav.context_id.as_ref() == Some(context))
+        {
+            nav.pending = None;
+            nav.loaded = true;
+            nav.access = None;
+            nav.remote_inventory = None;
+            nav.notice = format!("Remote Git unavailable: {error}; reopen explicitly.");
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
     pub fn refresh(&mut self, pane: Id) -> std::result::Result<(), String> {
         self.request(pane, Job::Refresh)
@@ -924,6 +1201,8 @@ impl Views {
             Some(Item::Change(change)) => self.request(pane, Job::Review(change)),
             Some(Item::Worktree(worktree)) => self.request(pane, Job::Select(worktree)),
             Some(Item::Branch(branch)) => self.request(pane, Job::Compare(branch)),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Some(Item::Remote(selection)) => self.request(pane, Job::RemoteOpen(selection)),
             Some(Item::Folder(key)) | Some(Item::Heading(key)) => {
                 if !nav.collapsed.remove(&key) {
                     nav.collapsed.insert(key);
@@ -943,6 +1222,29 @@ impl Views {
             kind,
             result,
         } = reply;
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let ReplyKind::RetainedReview { id, access } = &kind {
+            if self.pending_reviews.get(id) != Some(&ticket)
+                || self.lifetime != Some(origin.lifetime)
+                || self
+                    .review_access(id)
+                    .is_none_or(|current| !current.same_binding(access))
+            {
+                return None;
+            }
+            self.pending_reviews.remove(id);
+            let result = result.and_then(|data| match data {
+                Data::ReviewVerified => Ok(()),
+                _ => Err("Invalid remote Review check".into()),
+            });
+            if let Err(error) = &result {
+                self.retire_remote(access.context_id(), error.clone());
+            }
+            return Some(Event::ReviewChecked {
+                review: id.clone(),
+                result,
+            });
+        }
         if let ReplyKind::Root { reconnect } = kind {
             if self.root_pending != Some((ticket, origin)) || self.lifetime != Some(origin.lifetime)
             {
@@ -1001,6 +1303,11 @@ impl Views {
         let data = match result {
             Ok(data) => data,
             Err(error) => {
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                if remote_id(&context_id.0) {
+                    self.retire_remote(&context_id, error);
+                    return None;
+                }
                 nav.notice = error;
                 return None;
             }
@@ -1017,7 +1324,7 @@ impl Views {
                 branches,
             } => {
                 if self.contexts.access(&context_id).is_none() {
-                    if let Err(error) = self.contexts.bind(context_id.clone(), Grant { repo }) {
+                    if let Err(error) = self.contexts.bind(context_id.clone(), Grant::Local(repo)) {
                         self.panes.get_mut(&origin.pane)?.notice = error;
                         return None;
                     }
@@ -1029,7 +1336,7 @@ impl Views {
                     nav.select_mode(Mode::Changes);
                     nav.status = status;
                 }
-                nav.repo = Some(access.binding.repo.clone());
+                nav.repo = access.local_repo().cloned();
                 nav.access = Some(access);
                 nav.worktrees = worktrees;
                 nav.branches = branches;
@@ -1047,28 +1354,67 @@ impl Views {
             Data::Review { review } => {
                 let access = self.contexts.access(&context_id)?;
                 let id = review.id.clone();
-                while self.reviews.len() >= 8 && !self.reviews.contains_key(&id) {
-                    let old = self.reviews.keys().next().cloned()?;
-                    self.remove_review(&old);
-                }
-                self.reviews
-                    .insert(id.clone(), (access.binding.repo.clone(), review));
-                self.review_access.insert(id.clone(), access.clone());
-                Some(Event::ReviewReady {
-                    origin,
-                    context_id,
-                    access,
-                    review: id,
-                })
+                access.local_repo()?;
+                self.store_review(origin, access, id, ReviewEntry::Local(Arc::new(review)))
             }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Data::RemoteInventory(inventory) => {
+                nav.remote_inventory = Some(inventory);
+                nav.access = self.contexts.access(&context_id);
+                nav.notice = "Read-only remote Git · Enter opens selected item".into();
+                None
+            }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Data::RemoteReview(review) => {
+                let access = self.contexts.access(&context_id)?;
+                // Context IDs are local random presentation bindings. This also
+                // separates equal Review IDs from different AwNodes or worktrees.
+                let id = format!("{}_{}", context_id.0, review.id);
+                if id.len() > 128 {
+                    return None;
+                }
+                let snapshot = if let Some(ReviewEntry::Remote(previous)) = self.reviews.get(&id) {
+                    if previous.as_ref() != &review {
+                        self.retire_remote(&context_id, "remote immutable Review changed".into());
+                        return None;
+                    }
+                    previous.clone()
+                } else {
+                    Arc::new(review)
+                };
+                self.store_review(origin, access, id, ReviewEntry::Remote(snapshot))
+            }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Data::ReviewVerified => None,
         }
     }
+    fn store_review(
+        &mut self,
+        origin: Origin,
+        access: Access,
+        id: String,
+        review: ReviewEntry,
+    ) -> Option<Event> {
+        while self.reviews.len() >= 8 && !self.reviews.contains_key(&id) {
+            let old = self.reviews.keys().next().cloned()?;
+            self.remove_review(&old);
+        }
+        let context_id = access.context_id().clone();
+        self.reviews.insert(id.clone(), review);
+        self.review_access.insert(id.clone(), access.clone());
+        Some(Event::ReviewReady {
+            origin,
+            context_id,
+            access,
+            review: id,
+        })
+    }
     pub fn comment(&mut self, id: &str, row: usize, text: &str) -> std::result::Result<(), String> {
-        let review = &self
+        let review = self
             .reviews
             .get(id)
-            .ok_or("Review expired; reopen it from Git")?
-            .1;
+            .and_then(ReviewEntry::local_review)
+            .ok_or("Review unavailable or remote read-only")?;
         let list = self.comments.entry(id.into()).or_default();
         if list.len() >= 32 {
             return Err("At most 32 comments per cached review".into());
@@ -1082,7 +1428,11 @@ impl Views {
         id: &str,
         agent_root: &std::path::Path,
     ) -> std::result::Result<String, String> {
-        let (_, r) = self.reviews.get(id).ok_or("Review expired")?;
+        let r = self
+            .reviews
+            .get(id)
+            .and_then(ReviewEntry::local_review)
+            .ok_or("Review unavailable or remote read-only; cannot send to Local Agent")?;
         if r.root != agent_root {
             return Err("Review targets another checkout. The current agent remains bound to its original root; do not silently send it cross-worktree feedback.".into());
         }
@@ -1306,9 +1656,7 @@ mod capability_tests {
             output.stdout
         }
         fn grant(&self, root: &Path) -> Grant {
-            Grant {
-                repo: Repository::discover(&self.git, root).unwrap(),
-            }
+            Grant::Local(Repository::discover(&self.git, root).unwrap())
         }
         fn views(&self) -> (Views, GitContextId) {
             let mut contexts = Contexts::new(self.root.clone());
@@ -1377,6 +1725,155 @@ mod capability_tests {
         }
     }
 
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[test]
+    fn remote_review_is_exact_read_only_and_retirement_preserves_local_review() {
+        use aw_surfaces::{
+            Command as ViewCommand, Options, RemoteWorkspaceTargetDescriptor,
+            RemoteWorkspaceTargetError, RemoteWorkspaceTargetErrorCode,
+            RemoteWorkspaceTargetRouter, SurfaceHost,
+        };
+
+        struct Route {
+            host: SurfaceHost,
+            denied: AtomicBool,
+        }
+        impl RemoteWorkspaceTargetRouter for Route {
+            fn descriptors(&self) -> Vec<RemoteWorkspaceTargetDescriptor> {
+                vec![RemoteWorkspaceTargetDescriptor {
+                    id: "rwt_fixture".into(),
+                    kind: "remote".into(),
+                    label: "same checkout label".into(),
+                    files: false,
+                    git: true,
+                    agents: false,
+                    expires_at: i64::MAX,
+                }]
+            }
+            fn capabilities(
+                &self,
+                target: &str,
+            ) -> Result<serde_json::Value, RemoteWorkspaceTargetError> {
+                assert_eq!(target, "rwt_fixture");
+                Ok(serde_json::to_value(self.host.capabilities()).unwrap())
+            }
+            fn execute(
+                &self,
+                target: &str,
+                command: ViewCommand,
+            ) -> Result<serde_json::Value, RemoteWorkspaceTargetError> {
+                assert_eq!(target, "rwt_fixture");
+                assert!(matches!(command, ViewCommand::View { .. }));
+                if !self.denied.load(Ordering::Acquire) {
+                    return Ok(self.host.execute("fixture", command).unwrap());
+                }
+                Err(RemoteWorkspaceTargetError {
+                    code: RemoteWorkspaceTargetErrorCode::Denied,
+                    message: "fixture remote grant revoked",
+                    source_id: None,
+                    scope_id: None,
+                })
+            }
+        }
+
+        // The same path and same underlying snapshot can be presented locally
+        // and remotely. Neither text labels nor Review IDs confer Local authority.
+        let fixture = Fixture::new();
+        let route = Arc::new(Route {
+            host: SurfaceHost::new(Options {
+                root: fixture.root.clone(),
+                git: fixture.git.clone(),
+                bash: PathBuf::new(),
+                actor: "fixture".into(),
+                allow_terminals: false,
+                sites: vec![],
+            })
+            .unwrap(),
+            denied: AtomicBool::new(false),
+        });
+        let catalog = remote_reader::Catalog::new(route.clone());
+        assert!(catalog
+            .select("rwt_fixture", remote_reader::Family::Files)
+            .is_none());
+        let reader = catalog
+            .select("rwt_fixture", remote_reader::Family::Git)
+            .unwrap()
+            .open()
+            .unwrap();
+        let mut views = Views::new(fixture.root.clone(), Executor::new().unwrap());
+        let remote = views.contexts.install(Grant::Remote(reader)).unwrap();
+        sync(&mut views, &remote, 1, &[]);
+        load(&mut views, 11);
+        let local = review(&mut views, 11);
+        views.refresh(21).unwrap();
+        let response = reply(&mut views);
+        assert!(views.response(response).is_none());
+        let nav = views.panes.get_mut(&21).unwrap();
+        nav.selected = nav
+            .rows()
+            .iter()
+            .position(|row| matches!(row.item, Item::Remote(_)))
+            .unwrap();
+        views.open(21).unwrap();
+        let response = reply(&mut views);
+        let Some(Event::ReviewReady {
+            review: remote_review,
+            ..
+        }) = views.response(response)
+        else {
+            panic!("expected exact remote Review");
+        };
+        assert_ne!(local, remote_review);
+        assert_eq!(
+            views.reviews[&local].display().id,
+            views.reviews[&remote_review].display().id
+        );
+        sync(
+            &mut views,
+            &remote,
+            1,
+            &[local.clone(), remote_review.clone()],
+        );
+        assert!(views
+            .index_request(&remote_review, aw_git::IndexAction::Stage)
+            .is_err());
+        assert!(views.feedback(&remote_review, &fixture.root).is_err());
+        assert!(views
+            .contexts
+            .rebind(&remote, fixture.grant(&fixture.root))
+            .is_err());
+
+        // A retained Review survives changes to the underlying worktree. It
+        // reuses the exact owner snapshot, not today's diff.
+        fs::write(fixture.root.join("same.txt"), "newer remote bytes\n").unwrap();
+        views.refresh_review(&remote_review).unwrap();
+        let response = reply(&mut views);
+        assert!(matches!(
+            views.response(response),
+            Some(Event::ReviewChecked { result: Ok(()), .. })
+        ));
+        assert!(views.reviews[&remote_review]
+            .display()
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Alpha 雪")));
+        route.denied.store(true, Ordering::Release);
+        views.refresh_review(&remote_review).unwrap();
+        let response = reply(&mut views);
+        assert!(matches!(
+            views.response(response),
+            Some(Event::ReviewChecked { result: Err(_), .. })
+        ));
+        assert!(!views.reviews.contains_key(&remote_review));
+        assert!(views.contexts.access(&remote).is_none());
+        assert!(views.panes[&21].rows().is_empty());
+        assert!(views.reviews.contains_key(&local));
+        assert!(views.review_access(&local).is_some());
+        assert!(views
+            .index_request(&local, aw_git::IndexAction::Stage)
+            .is_ok());
+    }
+
     #[test]
     fn two_worktrees_keep_exact_reviews_and_only_selected_index_changes() {
         let fixture = Fixture::new();
@@ -1387,15 +1884,21 @@ mod capability_tests {
         let main = review(&mut views, 11);
         let secondary = review(&mut views, 21);
         assert_ne!(main, secondary);
-        assert_eq!(views.reviews[&main].1.root, fixture.root);
-        assert_eq!(views.reviews[&secondary].1.root, fixture.other);
+        assert_eq!(
+            views.reviews[&main].local_review().unwrap().root,
+            fixture.root
+        );
+        assert_eq!(
+            views.reviews[&secondary].local_review().unwrap().root,
+            fixture.other
+        );
         assert!(views.reviews[&main]
-            .1
+            .display()
             .lines
             .iter()
             .any(|line| line.text.contains("Alpha 雪")));
         assert!(views.reviews[&secondary]
-            .1
+            .display()
             .lines
             .iter()
             .any(|line| line.text.contains("Beta λ")));
@@ -1430,8 +1933,11 @@ mod capability_tests {
             fixture.run(&fixture.other, &["rev-parse", "HEAD"]),
             other_head
         );
-        assert!(views.reviews[&secondary]
-            .0
+        assert!(views
+            .review_access(&secondary)
+            .unwrap()
+            .local_repo()
+            .unwrap()
             .status()
             .unwrap()
             .changes
@@ -1491,7 +1997,8 @@ mod capability_tests {
         assert!(matches!(pending.apply(), Err(aw_git::Error::Stale)));
         assert!(fixture
             .grant(&fixture.other)
-            .repo
+            .local_repo()
+            .unwrap()
             .status()
             .unwrap()
             .changes

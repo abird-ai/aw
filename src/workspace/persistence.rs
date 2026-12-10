@@ -246,6 +246,7 @@ mod tests {
             store_id: "store".into(),
             session_id: "session".into(),
             branch_id: "branch".into(),
+            remote: None,
         };
         write_saved(&f, &d, 1, legacy);
         assert!(load(&f, &d, &ScopeId::launch()).is_err());
@@ -269,6 +270,7 @@ mod tests {
             store_id: "store:α".into(),
             session_id: "session#1".into(),
             branch_id: "branch/.. exact".into(),
+            remote: None,
         };
         save(&f, &d, &workspace).unwrap();
         assert_eq!(load(&f, &d, &ScopeId::launch()).unwrap(), Some(workspace));
