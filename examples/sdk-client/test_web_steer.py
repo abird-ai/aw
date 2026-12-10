@@ -65,14 +65,14 @@ class BrowserClient:
 
 @contextmanager
 def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash", single_user=False,
-                 profile="llama", extra_args=(), workspace=None):
+                 profile="llama", extra_args=(), workspace=None, on_start=None, socket_path=None):
     workspace = root if workspace is None else workspace
     log = root / "owner-log"
     if single_user:
         args = [aw, "web"]
     else:
         args = [aw, "agent", "--web-serve", "--web-allow-tools", "--server-control",
-                "--server-control-turns", "--server-control-writes", "none", "--server-socket", root / "owner.sock",
+                "--server-control-turns", "--server-control-writes", "none", "--server-socket", socket_path or root / "owner.sock",
                 "--provider-profile", profile, "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
                 "--model-id", "fixture"]
     args.extend(["--web-listen", "127.0.0.1:0", "--state-dir", root / "state", "--workspace-directory", workspace,
@@ -99,6 +99,8 @@ def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash"
             client = BrowserClient(origin)
             if code:
                 client.api("pair", {"code": code})
+            if on_start:
+                on_start(owner)
             yield client
         finally:
             stop_owner(owner)
