@@ -2783,14 +2783,56 @@ mod tests {
             State::Rejected
         );
         assert!(owner
-            .prepare_web_input(&actor, input, &selected, &web)
+            .prepare_web_input(&actor, input.clone(), &selected, &web)
+            .is_err());
+
+        // Resume is a fresh immutable admission of the same original
+        // request; no changed provider or payload may acquire it.
+        let mut resumed = input.clone();
+        resumed.request_id = web.resume_input_id(&actor);
+        resumed.message_id = 2;
+        let mut wrong = selected.clone();
+        wrong.model = "different".into();
+        assert!(owner
+            .prepare_web_resume_text(&actor, resumed.clone(), &wrong, &web)
+            .is_err());
+        let mut wrong = resumed.clone();
+        wrong.payload_sha256 = "0".repeat(64);
+        assert!(owner
+            .prepare_web_resume_text(&actor, wrong, &selected, &web)
+            .is_err());
+        let saved = owner
+            .prepare_web_resume_text(&actor, resumed.clone(), &selected, &web)
+            .unwrap();
+        assert_eq!(saved.run_id, old.run_id);
+        assert_eq!(saved.input_id.as_deref(), Some(resumed.request_id.as_str()));
+        owner
+            .actor_input_transition(&actor, &resumed, State::Prepared, State::Accepted)
+            .unwrap();
+        drop(owner);
+
+        // A second owner loss cannot silently mint another attempt.
+        let owner = SessionStore::open(&path).unwrap();
+        let interrupted = owner
+            .lookup_web(&actor, web.request_id, web.fingerprint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.state, "interrupted");
+        assert_eq!(interrupted.run_id, old.run_id);
+        assert_eq!(
+            interrupted.input_id.as_deref(),
+            Some(resumed.request_id.as_str())
+        );
+        resumed.message_id = 3;
+        assert!(owner
+            .prepare_web_resume_text(&actor, resumed, &selected, &web)
             .is_err());
 
         let next = WebInputRequest {
             request_id: "next-web",
             ..web
         };
-        let input = proposal(&next, 2);
+        let input = proposal(&next, 3);
         let accepted = owner
             .prepare_web_input(&actor, input.clone(), &selected, &next)
             .unwrap();

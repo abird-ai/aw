@@ -15,6 +15,18 @@ fingerprint lookup. Callback failure detaches; it never cancels, retries,
 or submits anything. Use the final linked Turn, not a later snapshot's
 last answer.
 
+For a private Linux owner with `prompt-resume`, explicitly call
+`Command::ResumePrompt { original, expected_revision }` with the
+complete original saved plain-text Input and the current idle view
+revision. The exclusive Store must prove acceptance before owner loss
+without any dispatch. A fresh immutable admission retains the original
+logical receipt and exact Turn anchor; the original rejected admission
+is not revived. Only one recovery attempt is supported. Plain
+`Prompt`/ `PromptStatus` never wake an interrupted receipt.
+After acceptance use the current instance with `observe_prompt`
+and the unchanged original Input. See the
+[recovery contract](../../.agents/docs/LOCAL-PROTOCOL.md#explicit-recovery-of-an-unstarted-saved-text-input).
+
 Same-Turn steering uses `Command::Steer(ComposerCommand)` on an owner
 advertising `prompt-steer`. Inspect a fresh gesture key for the Input plan
 revision, confirm the exact `pending.steer` target, then send the original

@@ -180,6 +180,7 @@ impl WebInputBinding {
 }
 
 struct WebSubmission<'a> {
+    resume: bool,
     request: &'a crate::WebInputRequest<'a>,
     identity: &'a InvocationIdentity,
     parts: Vec<(crate::WebPartDescriptor, &'a [u8])>,
@@ -238,15 +239,20 @@ pub(crate) fn web_input_fact_in(
     encoded.as_deref().map(crate::decode).transpose()
 }
 
+const WEB_OWNER_LOST_BEFORE_DISPATCH: &str = "original web worker lost before Actor dispatch";
+
 pub(crate) fn retire_unstarted_web_in(
     c: &rusqlite::Connection,
     receipt: u64,
     actor: &PrincipalId,
     session: &str,
-    input_id: &str,
+    request: &str,
+    owner_lost: bool,
 ) -> Result<bool> {
     if let Some(mut fact) = web_input_fact_in(c, session, receipt)? {
-        if fact.admission.request_id != input_id
+        let id = &fact.admission.request_id;
+        if (*id != crate::types::web_input_id(actor, request)
+            && *id != crate::types::web_resume_input_id(actor, request))
             || fact.web.as_ref().is_none_or(|b| &b.identity.actor != actor)
         {
             return Err(Error::Storage("web receipt differs from original Input"));
@@ -255,8 +261,16 @@ pub(crate) fn retire_unstarted_web_in(
             fact.state,
             InputAdmissionState::Prepared | InputAdmissionState::Accepted
         ) {
+            let resumable = owner_lost && fact.state == InputAdmissionState::Accepted;
             fact.state = InputAdmissionState::Rejected;
-            fact.note = Some("original worker stopped before Actor dispatch".into());
+            fact.note = Some(
+                if resumable {
+                    WEB_OWNER_LOST_BEFORE_DISPATCH
+                } else {
+                    "original worker stopped before Actor dispatch"
+                }
+                .into(),
+            );
             append(c, actor, &fact)?;
         }
         return Ok(true);
@@ -643,6 +657,29 @@ impl SessionStore {
             owner,
             admission,
             WebSubmission {
+                resume: false,
+                request: web,
+                identity,
+                parts: Vec::new(),
+                output_schema: None,
+            },
+        )
+    }
+
+    /// Explicitly re-admit one proven unstarted private text Input after
+    /// owner loss. The old admission and logical web receipt are retained.
+    pub fn prepare_web_resume_text(
+        &self,
+        owner: &PrincipalId,
+        admission: ActorInputAdmission,
+        identity: &InvocationIdentity,
+        web: &crate::WebInputRequest<'_>,
+    ) -> Result<crate::WebReceipt> {
+        self.prepare_web_submission(
+            owner,
+            admission,
+            WebSubmission {
+                resume: true,
                 request: web,
                 identity,
                 parts: Vec::new(),
@@ -666,6 +703,7 @@ impl SessionStore {
             owner,
             admission,
             WebSubmission {
+                resume: false,
                 request: web,
                 identity,
                 parts,
@@ -716,6 +754,7 @@ impl SessionStore {
             owner,
             admission,
             WebSubmission {
+                resume: false,
                 request: web,
                 identity,
                 parts,
@@ -732,7 +771,12 @@ impl SessionStore {
     ) -> Result<crate::WebReceipt> {
         if submission.identity.actor != *owner
             || admission.participant.is_some()
-            || admission.request_id != submission.request.input_id(owner)
+            || admission.request_id
+                != if submission.resume {
+                    submission.request.resume_input_id(owner)
+                } else {
+                    submission.request.input_id(owner)
+                }
         {
             return Err(Error::Denied(
                 "web Input differs from original owner or request",
@@ -904,7 +948,64 @@ impl SessionStore {
                 &admission.session_id,
                 &admission.branch_id,
             )?;
-            if !new {
+            if web.resume {
+                if new || self.trusted_local_direct() {
+                    return Err(Error::Denied(
+                        "web resume requires its original exclusive owner receipt",
+                    ));
+                }
+                let original_id = web.request.input_id(actor);
+                let original = current(&prior, &original_id)
+                    .ok_or(Error::Denied("original web Input is unavailable"))?;
+                let binding = original
+                    .web
+                    .as_ref()
+                    .ok_or(Error::Denied("original web Input binding is unavailable"))?;
+                // A fresh grant revision may authorize the same destination.
+                // All other identity fields, including credential version, stay exact.
+                let mut identity = binding.identity.clone();
+                identity.grant_revision = web.identity.grant_revision;
+                let old = &original.admission;
+                if saved.state != "interrupted"
+                    || saved.native_run_id.is_some()
+                    || saved.turn_id.is_some()
+                    || saved.input_id.as_deref() != Some(original_id.as_str())
+                    || original.state != InputAdmissionState::Rejected
+                    || original.note.as_deref() != Some(WEB_OWNER_LOST_BEFORE_DISPATCH)
+                    || binding.run_id != saved.run_id
+                    || binding.has_turn_options()
+                    || !web.parts.is_empty()
+                    || web.output_schema.is_some()
+                    || &identity != web.identity
+                    || old.session_id != admission.session_id
+                    || old.branch_id != admission.branch_id
+                    || old.branch_head != admission.branch_head
+                    || old.branch_revision != admission.branch_revision
+                    || old.writer_epoch != admission.writer_epoch
+                    || old.turn_id != admission.turn_id
+                    || old.payload_sha256 != admission.payload_sha256
+                    || old.priority != admission.priority
+                {
+                    return Err(Error::Conflict(
+                        "original web Input is not a proven unstarted exact text request",
+                    ));
+                }
+                authorize_input_options(&tx, &admission.session_id, actor)?;
+                // This transaction already holds the original writer/branch
+                // fence. A new Prepared fact records the new Runtime delivery.
+                let process = process
+                    .as_ref()
+                    .ok_or(Error::Denied("web resume requires a durable process owner"))?;
+                if db(tx.execute(
+                    "UPDATE web_requests SET state='accepted',owner_process_id=?1,owner_store_generation=?2
+                     WHERE seq=?3 AND actor=?4 AND state='interrupted' AND native_run_id IS NULL
+                       AND owner_process_id IS NOT NULL AND owner_process_id<>?1",
+                    params![process.process_id, process.store_generation, saved.run_id, actor.as_str()],
+                ))? != 1 {
+                    return Err(Error::Conflict("original web owner receipt changed"));
+                }
+                saved.state = "accepted".into();
+            } else if !new {
                 return Err(Error::Conflict("web request already has a receipt"));
             }
             if !web.parts.is_empty() || web.output_schema.is_some() {
@@ -1274,6 +1375,7 @@ mod tests {
                 &owner,
                 input.clone(),
                 WebSubmission {
+                    resume: false,
                     request: &web,
                     identity: &identity,
                     parts: vec![(descriptor, bytes)],

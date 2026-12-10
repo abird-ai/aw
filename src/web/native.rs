@@ -106,6 +106,9 @@ fn hello(
         ]);
         if !app.0.owned_sessions_only {
             capabilities.push(protocol::PROMPT_APPROVAL.into());
+            if cfg!(target_os = "linux") {
+                capabilities.push(protocol::PROMPT_RESUME.into());
+            }
         }
     }
     if let Some(control) = control {
@@ -431,6 +434,7 @@ fn prompt_command(p: PromptInput) -> ApiResult<PromptCommand> {
         ));
     }
     Ok(PromptCommand {
+        resume_revision: None,
         #[cfg(feature = "prompt-media")]
         attachments: Vec::new(),
         #[cfg(feature = "structured-output")]
@@ -499,6 +503,15 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         Command::Prompt(p) => {
             let (_, Json(receipt)) =
                 prompt(State(app.clone()), Ok(Json(prompt_command(p)?))).await?;
+            as_value(receipt)
+        }
+        Command::ResumePrompt {
+            original,
+            expected_revision,
+        } => {
+            let mut command = prompt_command(original)?;
+            command.resume_revision = Some(expected_revision);
+            let (_, Json(receipt)) = submit_prompt(app.clone(), command).await?;
             as_value(receipt)
         }
         Command::PromptStatus { original } => receipt_status(app, original).await,
@@ -803,15 +816,12 @@ mod tests {
             })
         }
     }
-    fn setup(durable: bool, local: bool) -> (AppState, Arc<AtomicUsize>) {
-        let uid = aw_client::local::effective_uid().unwrap();
-        let actor = PrincipalId::new(format!("unix:{uid}")).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
+    fn fixture_agent(actor: &PrincipalId, calls: Arc<AtomicUsize>) -> Agent {
         let mut options = AgentOptions::new("fixture", "tiny");
         options.system_prompt = "test".into();
-        let agent = Agent::builder(
+        Agent::builder(
             Arc::new(Fixture {
-                calls: calls.clone(),
+                calls,
                 delay: Duration::from_millis(25),
             }),
             options,
@@ -822,7 +832,14 @@ mod tests {
             "local",
         )
         .build()
-        .unwrap();
+        .unwrap()
+    }
+
+    fn setup(durable: bool, local: bool) -> (AppState, Arc<AtomicUsize>) {
+        let uid = aw_client::local::effective_uid().unwrap();
+        let actor = PrincipalId::new(format!("unix:{uid}")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = fixture_agent(&actor, calls.clone());
         let persistence = if durable {
             let store = aw_store::SessionStore::in_memory().unwrap();
             Some(
@@ -908,6 +925,213 @@ mod tests {
         assert_eq!(result["found"], false);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resume_original_unstarted_text_after_owner_reopen() {
+        use aw_store::{InputAdmissionState, SessionBinding, SessionStore, WebInputRequest};
+
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = Temp(
+            std::env::temp_dir().join(format!("aw-resume-native-{}", random_token().unwrap())),
+        );
+        aw_platform::ensure_private_dir(&temp.0).unwrap();
+        let uid = aw_client::local::effective_uid().unwrap();
+        let actor = PrincipalId::new(format!("unix:{uid}")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let binding = SessionBinding {
+            working_directory: "/tmp".into(),
+            tool_root: "/tmp".into(),
+            system_prompt: "test".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "tiny".into(),
+            destination_fingerprint: "f".repeat(64),
+        };
+        let open = |persistence| {
+            let (_, app) = application_configured(
+                fixture_agent(&actor, calls.clone()),
+                Some(persistence),
+                None,
+                SocketAddr::from(([127, 0, 0, 1], 8888)),
+                &"b".repeat(64),
+                Some(uid),
+            )
+            .unwrap();
+            AppState(app.0, Authority::Local(uid))
+        };
+        let attach = |app: &AppState, agent: &Agent| {
+            let p = current_persistence(app).unwrap();
+            let owner = crate::actor_owner::Service::attach_for_agent(
+                p.store.clone(),
+                p.handle.session_id(),
+                &p.handle.branch().unwrap().id,
+                agent,
+            )
+            .unwrap();
+            *lock(&app.0.session.web_actor) = Some(owner.clone());
+            owner
+        };
+        let (original, receipt, session, branch, original_input, digest) = {
+            let store = SessionStore::open(&temp.0).unwrap();
+            let p =
+                PersistentSession::create(store, actor.clone(), binding.clone(), "Native resume")
+                    .unwrap();
+            let session = p.handle.session_id().to_owned();
+            let branch = p.handle.branch().unwrap().id;
+            let app = open(p);
+            let original = input(&app, "unstarted-original").await;
+            let command = prompt_command(original.clone()).unwrap();
+            let digest = prompt_input::fingerprint(
+                &command,
+                &original.account_id,
+                &original.model,
+                actor.as_str(),
+            )
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+            let agent = app.0.session.agent.lock().await;
+            let owner = attach(&app, &agent);
+            let selected = agent.default_selection().unwrap();
+            let web = WebInputRequest {
+                request_id: &original.request_id,
+                fingerprint: &digest,
+                view_revision: original.expected_revision + 1,
+            };
+            let receipt = owner
+                .submit_web_text(&agent, &selected, &original.prompt, &web)
+                .unwrap();
+            let original_input = receipt.input_id.clone().unwrap();
+            assert_eq!(
+                owner.fact(&original_input).unwrap().state,
+                InputAdmissionState::Accepted
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            // Drop all original Runtime and Store custody before dispatch.
+            (original, receipt, session, branch, original_input, digest)
+        };
+        let store = SessionStore::open(&temp.0).unwrap();
+        let p = PersistentSession::open(
+            store.clone(),
+            actor.clone(),
+            binding,
+            &session,
+            &branch,
+            false,
+        )
+        .unwrap();
+        let app = open(p);
+        {
+            let agent = app.0.session.agent.lock().await;
+            attach(&app, &agent);
+        }
+        // Exercise the actual framed socket and SDK capability negotiation.
+        let socket = temp.0.join("owner.sock");
+        let bound = BoundSocket::bind(&socket).unwrap();
+        let server = tokio::spawn(serve(app.clone(), bound, LocalControlOptions::default()));
+        let mut client = aw_client::Client::connect(&socket).await.unwrap();
+        assert!(client
+            .hello()
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::PROMPT_RESUME));
+        let interrupted: serde_json::Value = client
+            .call(Command::PromptStatus {
+                original: original.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(interrupted["receipt"]["state"], "interrupted");
+        assert_eq!(interrupted["receipt"]["input_id"], original_input);
+        assert!(interrupted["turn"].is_null());
+        let ordinary: serde_json::Value = client
+            .call(Command::Prompt(original.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ordinary["state"], "interrupted");
+        let revision = lock(&app.0.session.state).snapshot.revision;
+        let resume = |original: PromptInput, expected_revision| Command::ResumePrompt {
+            original,
+            expected_revision,
+        };
+        let mut changed = original.clone();
+        changed.prompt.push_str(" changed");
+        assert!(client
+            .call::<serde_json::Value>(resume(changed, revision))
+            .await
+            .is_err());
+        assert!(client
+            .call::<serde_json::Value>(resume(original.clone(), revision + 1))
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let accepted: serde_json::Value = client
+            .call(resume(original.clone(), revision))
+            .await
+            .unwrap();
+        assert_eq!(accepted["run_id"], receipt.run_id);
+        assert_eq!(accepted["state"], "accepted");
+        let replay: serde_json::Value = client
+            .call(resume(original.clone(), revision))
+            .await
+            .unwrap();
+        assert_eq!(replay["run_id"], receipt.run_id);
+        let instance = client.hello().instance.clone();
+        let result = client
+            .observe_prompt(&instance, original.clone(), |_| Ok(()))
+            .await
+            .unwrap();
+        settled(&app).await;
+        let web = WebInputRequest {
+            request_id: &original.request_id,
+            fingerprint: &digest,
+            view_revision: receipt.revision,
+        };
+        let resumed_id = web.resume_input_id(&actor);
+        assert_eq!(result["receipt"]["run_id"], receipt.run_id);
+        assert_eq!(result["receipt"]["state"], "settled");
+        assert_eq!(result["receipt"]["input_id"], resumed_id);
+        assert_eq!(result["turn"]["id"], 1);
+        assert_eq!(result["turn"]["prompt"], original.prompt);
+        assert_eq!(result["turn"]["answer"], "fixture answer");
+        assert_eq!(
+            store
+                .actor_input_fact(&actor, &session, &original_input)
+                .unwrap()
+                .state,
+            InputAdmissionState::Rejected
+        );
+        assert_eq!(
+            store
+                .actor_input_fact(&actor, &session, &resumed_id)
+                .unwrap()
+                .state,
+            InputAdmissionState::Settled
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&app.0.session.state).snapshot.turns.len(), 1);
+        drop(client);
+        app.0.shutdown.cancel();
+        server.await.unwrap().unwrap();
+        drop(app);
+        drop(store);
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        let (cold, turn) = reopened
+            .web_result(&actor, &original.request_id, &digest)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.run_id, receipt.run_id);
+        assert_eq!(cold.input_id.as_deref(), Some(resumed_id.as_str()));
+        assert_eq!(turn.unwrap().answer, "fixture answer");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn two_native_views_use_one_agent_and_exact_receipt() {
         let (app, calls) = setup(false, true);

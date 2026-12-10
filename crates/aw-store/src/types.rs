@@ -28,6 +28,12 @@ impl WebInputRequest<'_> {
     pub fn input_id(&self, actor: &PrincipalId) -> String {
         web_input_id(actor, self.request_id)
     }
+
+    /// A single explicit post-crash attempt for this logical Input.
+    /// The original rejected admission remains immutable.
+    pub fn resume_input_id(&self, actor: &PrincipalId) -> String {
+        web_resume_input_id(actor, self.request_id)
+    }
 }
 
 pub(crate) fn web_input_id(actor: &PrincipalId, request: &str) -> String {
@@ -38,6 +44,10 @@ pub(crate) fn web_input_id(actor: &PrincipalId, request: &str) -> String {
     hash.update([0]);
     hash.update(request.as_bytes());
     format!("wi_{:x}", hash.finalize())
+}
+
+pub(crate) fn web_resume_input_id(actor: &PrincipalId, request: &str) -> String {
+    format!("wi_resume_{}", &web_input_id(actor, request)[3..])
 }
 
 /// Metadata for an original ordered Input part. Receipt views never include its contents.

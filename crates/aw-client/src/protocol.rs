@@ -12,6 +12,8 @@ pub const PROMPT_FOLLOWUP: &str = "prompt-followup";
 pub const PROMPT_QUESTION: &str = "prompt-question";
 /// Inspect and decide an original private foreground tool approval.
 pub const PROMPT_APPROVAL: &str = "prompt-approval";
+/// Explicit fresh admission of a proven unstarted original private text Input.
+pub const PROMPT_RESUME: &str = "prompt-resume";
 /// Hello capability for an exclusive transition from this protocol to bound Control v2.
 pub const CONTROL_V2: &str = "control-v2";
 /// Same-user stream upgrade to the bound owner's MCP submission Tasks profile.
@@ -138,6 +140,11 @@ pub enum Command {
         branch: String,
     },
     Prompt(PromptInput),
+    /// Original text request plus the current idle view revision.
+    ResumePrompt {
+        original: PromptInput,
+        expected_revision: u64,
+    },
     /// Lookup only. A missing receipt never starts a call.
     PromptStatus {
         original: PromptInput,
@@ -423,6 +430,16 @@ impl Command {
             Self::Question(command) => validate_prompt_id(command.ids().0),
             Self::Approval(command) => validate_prompt_id(&command.request_id),
             Self::Prompt(p) | Self::PromptStatus { original: p } => p.validate(),
+            Self::ResumePrompt { original, .. } => {
+                original.validate()?;
+                if original.session_id.is_none()
+                    || original.output_schema.is_some()
+                    || original.retry_operation_id.is_some()
+                {
+                    return Err("resume requires an original saved plain-text Input");
+                }
+                Ok(())
+            }
             Self::Inspect { session_id, branch }
             | Self::Open {
                 session_id, branch, ..

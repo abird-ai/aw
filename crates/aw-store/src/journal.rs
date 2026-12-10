@@ -3688,11 +3688,11 @@ fn web_receipt_row(
                  SELECT a.seq FROM audit a
                  WHERE a.session_id=w.session_id AND a.actor=w.actor AND a.action=?3
                    AND json_extract(a.data_json,'$.web.run_id')=w.seq
-                   AND json_extract(a.data_json,'$.admission.request_id')=?4
+                   AND json_extract(a.data_json,'$.admission.request_id') IN (?4,?5)
                    AND json_extract(a.data_json,'$.admission.branch_id')=w.branch_id
                  ORDER BY a.seq DESC LIMIT 1)
              WHERE w.actor=?1 AND w.request_id=?2",
-            params![actor.as_str(), request, crate::actor_admission::ACTION, crate::types::web_input_id(actor,request)],
+            params![actor.as_str(), request, crate::actor_admission::ACTION, crate::types::web_input_id(actor,request), crate::types::web_resume_input_id(actor,request)],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -3939,11 +3939,7 @@ impl SessionStore {
             if run.is_none() {
                 let actor = PrincipalId::new(actor)?;
                 crate::actor_admission::retire_unstarted_web_in(
-                    &tx,
-                    receipt,
-                    &actor,
-                    &session,
-                    &crate::types::web_input_id(&actor, &request),
+                    &tx, receipt, &actor, &session, &request, true,
                 )?;
             }
         }
@@ -3994,11 +3990,7 @@ impl SessionStore {
             .optional())?;
         if let Some((session, request)) = unstarted {
             let linked = crate::actor_admission::retire_unstarted_web_in(
-                &tx,
-                run_id,
-                actor,
-                &session,
-                &crate::types::web_input_id(actor, &request),
+                &tx, run_id, actor, &session, &request, false,
             )?;
             db(tx.execute(
                 "UPDATE web_requests SET state=?2 WHERE seq=?1",

@@ -2795,10 +2795,36 @@ impl Service {
         text: &str,
         web: &aw_store::WebInputRequest<'_>,
     ) -> Result<aw_store::WebReceipt> {
-        self.submit_web_input(agent, selected, text, web, |admission| {
-            self.store
-                .prepare_web_input(&self.owner, admission, selected.identity(), web)
-        })
+        self.submit_web_input(
+            agent,
+            selected,
+            text,
+            web.input_id(&self.owner),
+            |admission| {
+                self.store
+                    .prepare_web_input(&self.owner, admission, selected.identity(), web)
+            },
+        )
+    }
+
+    #[cfg(any(feature = "web", test))]
+    pub(crate) fn resume_web_text(
+        &self,
+        agent: &Agent,
+        selected: &ProviderSelection,
+        text: &str,
+        web: &aw_store::WebInputRequest<'_>,
+    ) -> Result<aw_store::WebReceipt> {
+        self.submit_web_input(
+            agent,
+            selected,
+            text,
+            web.resume_input_id(&self.owner),
+            |admission| {
+                self.store
+                    .prepare_web_resume_text(&self.owner, admission, selected.identity(), web)
+            },
+        )
     }
 
     #[cfg(all(
@@ -2813,15 +2839,21 @@ impl Service {
         web: &aw_store::WebInputRequest<'_>,
         options: &aw_agent_core::TurnOptions,
     ) -> Result<aw_store::WebReceipt> {
-        self.submit_web_input(agent, selected, text, web, |admission| {
-            self.store.prepare_web_input_with_options(
-                &self.owner,
-                admission,
-                selected.identity(),
-                web,
-                options,
-            )
-        })
+        self.submit_web_input(
+            agent,
+            selected,
+            text,
+            web.input_id(&self.owner),
+            |admission| {
+                self.store.prepare_web_input_with_options(
+                    &self.owner,
+                    admission,
+                    selected.identity(),
+                    web,
+                    options,
+                )
+            },
+        )
     }
 
     #[cfg(any(feature = "web", test))]
@@ -2830,7 +2862,7 @@ impl Service {
         agent: &Agent,
         selected: &ProviderSelection,
         text: &str,
-        web: &aw_store::WebInputRequest<'_>,
+        request_id: String,
         prepare: impl FnOnce(ActorInputAdmission) -> Result<aw_store::WebReceipt>,
     ) -> Result<aw_store::WebReceipt> {
         if !self.supports_list_tools(&agent.tool_binding_authority()) {
@@ -2853,7 +2885,7 @@ impl Service {
         }
         self.submit_prepared(
             agent,
-            web.input_id(&self.owner),
+            request_id,
             self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
             false,
             None,

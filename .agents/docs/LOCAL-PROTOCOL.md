@@ -68,6 +68,40 @@ instance before any command, and returns one JSON result. No Hello,
 Follow, stream upgrade, retry or implicit owner selection through this
 adapter.
 
+#### Explicit recovery of an unstarted saved text Input
+
+A private Linux owner advertising `prompt-resume` accepts the ordinary
+native command `{"op":"resume_prompt","expected_revision":CURRENT_REVISION,"original":ORIGINAL_PROMPT_INPUT}`.
+Select the current owner instance at the transport boundary, retain the
+original complete prompt (including its original expected revision, account,
+model, Session, branch and request key), and obtain the current view revision
+separately. Review the original interrupted receipt before choosing this
+effectful action. Normal Prompt and PromptStatus remain lookup-only for
+existing keys.
+
+The exclusive Store recovery must prove that the original accepted Actor
+Input was lost before dispatch and has no native Run or admitted Turn.
+The new owner revalidates the private Session, writer and original branch
+head/revision/next Turn, payload fingerprint and hash, and the original
+provider identity (only a fresh grant revision may differ).
+The original rejected admission remains immutable. One new deterministic
+`wi_resume_...` admission is appended under the same logical web receipt
+and original request fingerprint; the receipt retains its original
+`run_id` and revision, and its `input_id` projects the latest admission.
+The fresh admission follows the ordinary Actor driver. An accepted or
+settled repeat is receipt lookup; a second interrupted admission cannot
+be resumed again. Dispatching, cancelled/withdrawn, Prepared-only,
+uncertain or legacy unproven cases are not eligible. No implicit new Input,
+provider call or model fallback on refusal.
+
+Initial scope: caller-retained plain text on the exact original saved
+private Actor, not media, structured output, transferred context,
+ephemeral prompts, or recovery of a live required-question continuation.
+After explicit acceptance, observe the same original Input fingerprint
+through the newly selected transport instance; do not change the inner
+original revision or request key. This is not automatic recovery on
+owner startup.
+
 For a durable local owner advertising `prompt-steer`, the snapshot's
 `pending.steer` names the admitted original request and Turn. Use the
 existing `ComposerCommand` contract, with `op: "steer"`:

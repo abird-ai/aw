@@ -518,6 +518,7 @@ impl Client {
             Command::Followup(_) => Some(protocol::PROMPT_FOLLOWUP),
             Command::Question(_) => Some(protocol::PROMPT_QUESTION),
             Command::Approval(_) => Some(protocol::PROMPT_APPROVAL),
+            Command::ResumePrompt { .. } => Some(protocol::PROMPT_RESUME),
             _ => None,
         };
         if composer_capability

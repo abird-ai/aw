@@ -173,6 +173,9 @@ pub(super) fn reserve(
     if eligible {
         if let Some(owner) = bound_owner(host, agent, p, &branch)? {
             let submit = || {
+                if command.resume_revision.is_some() {
+                    return owner.resume_web_text(agent, selection, &command.prompt, &web);
+                }
                 #[cfg(any(feature = "prompt-media", feature = "structured-output"))]
                 if !options.is_empty() {
                     return owner.submit_web_options(
@@ -188,6 +191,9 @@ pub(super) fn reserve(
             let receipt = match submit() {
                 Ok(receipt) => receipt,
                 Err(error) => {
+                    if command.resume_revision.is_some() {
+                        return Err(error);
+                    }
                     return match p.store.lookup_web(
                         &p.actor,
                         &command.request_id,
@@ -210,6 +216,11 @@ pub(super) fn reserve(
                 }),
             ));
         }
+    }
+    if command.resume_revision.is_some() {
+        return Err(Error::Denied(
+            "resume requires the original ordinary Actor owner",
+        ));
     }
     if !options.is_empty() {
         return Ok(Reservation::OptionsUnavailable);

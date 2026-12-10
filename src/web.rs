@@ -611,6 +611,9 @@ struct PairCommand {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptCommand {
+    /// Internal explicit recovery selection; never part of the Input fingerprint.
+    #[serde(skip)]
+    resume_revision: Option<u64>,
     #[cfg(feature = "structured-output")]
     #[serde(default, deserialize_with = "prompt_input::present_schema")]
     output_schema: Option<Box<serde_json::value::RawValue>>,
@@ -3604,6 +3607,13 @@ async fn prompt(
             ApiError(StatusCode::BAD_REQUEST, "invalid prompt request")
         }
     })?;
+    submit_prompt(app, command).await
+}
+
+async fn submit_prompt(
+    app: AppState,
+    command: PromptCommand,
+) -> ApiResult<(StatusCode, Json<Receipt>)> {
     validate_prompt_id(&command.request_id)?;
     #[cfg(feature = "prompt-media")]
     let has_attachments = !command.attachments.is_empty();
@@ -3672,19 +3682,47 @@ async fn admit_prompt(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
+    let resume = command.resume_revision.is_some();
+    let expected_revision = command.resume_revision.unwrap_or(command.expected_revision);
+    if resume
+        && (!cfg!(target_os = "linux")
+            || app.0.owned_sessions_only
+            || !options.is_empty()
+            || command.retry_operation_id.is_some()
+            || command.session_id.is_none()
+            || command.branch_id.is_none()
+            || lock(&app.0.session.persistence)
+                .as_ref()
+                .is_none_or(|p| p.allow_transfer))
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "resume requires the original private saved text Input",
+        ));
+    }
     // The retained owner Store resolves accepted IDs before Session creation,
     // account selection or revision checks, including after an unsaved restart.
     let receipt_key = format!("{}:{}", app.0.session.actor.as_str(), command.request_id);
-    if let Some(store) = app.0.session.store.clone() {
+    let prior = if let Some(store) = app.0.session.store.clone() {
         let actor = app.0.session.actor.clone();
         let request = command.request_id.clone();
         let d = digest.clone();
-        if let Some(r) = store_work(move || store.lookup_web(&actor, &request, &d)).await? {
-            if !auth_alive(&app) {
-                return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
-            }
+        store_work(move || store.lookup_web(&actor, &request, &d)).await?
+    } else {
+        None
+    };
+    if let Some(r) = prior {
+        if !auth_alive(&app) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
+        }
+        if !resume || r.state != "interrupted" || r.native_run_id.is_some() {
             return Ok((StatusCode::ACCEPTED, Json(r.into())));
         }
+    } else if resume {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "original prompt receipt unavailable; no submission",
+        ));
     }
     if let Some((prior, receipt)) = lock(&app.0.session.state).receipts.get(&receipt_key) {
         if prior == &fingerprint {
@@ -3742,7 +3780,7 @@ async fn admit_prompt(
             .is_some_and(|settings| lock(settings).state_dir.is_some());
     if originally_unsaved {
         // Only the admitted original unsaved target may use the new Session.
-        idle_revision(&app, command.expected_revision)?;
+        idle_revision(&app, expected_revision)?;
         if lock(&app.0.session.state).snapshot.needs_reconciliation
             || command.session_id.is_some()
             || command.branch_id.is_some()
@@ -3761,7 +3799,7 @@ async fn admit_prompt(
         let state = lock(&app.0.session.state);
         if state.running.is_some()
             || state.snapshot.needs_reconciliation
-            || state.snapshot.revision != command.expected_revision
+            || state.snapshot.revision != expected_revision
         {
             return Err(ApiError(
                 StatusCode::CONFLICT,
