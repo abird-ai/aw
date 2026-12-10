@@ -5,13 +5,13 @@ use super::{
     RemoteWorkspaceErrorCode, RemoteWorkspaceGitMode, RemoteWorkspaceRequest,
     RemoteWorkspaceResponse, RemoteWorkspaceViewRequest,
 };
-use aw::web::{
-    RemoteWorkspaceTargetDescriptor as WebTargetDescriptor, RemoteWorkspaceTargetError,
-    RemoteWorkspaceTargetErrorCode as WebErrorCode, RemoteWorkspaceTargetRouter,
-};
 use aw::{Error, PrincipalId, Result};
 use aw_store::{RemoteViewPermission, SessionStore};
 use aw_surfaces::{Command, GitMode, ViewRequest};
+use aw_surfaces::{
+    RemoteWorkspaceTargetDescriptor as WebTargetDescriptor, RemoteWorkspaceTargetError,
+    RemoteWorkspaceTargetErrorCode as WebErrorCode, RemoteWorkspaceTargetRouter,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -20,7 +20,7 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -69,9 +69,9 @@ impl RemoteWorkspaceTargetConfig {
                 "remote Workspace target config version must be 1".into(),
             ));
         }
-        if self.permissions.is_empty() || self.permissions.len() > 2 {
+        if self.permissions.is_empty() || self.permissions.len() > 3 {
             return Err(Error::Config(
-                "remote Workspace target requires files and/or git permission".into(),
+                "remote Workspace target requires files, git and/or agents permission".into(),
             ));
         }
         if !(5..=300).contains(&self.lease_secs) {
@@ -137,6 +137,7 @@ fn web_descriptor(target: &RemoteWorkspaceTargetAdmission) -> WebTargetDescripto
         label: descriptor.label.clone(),
         files: descriptor.files,
         git: descriptor.git,
+        agents: descriptor.agents,
         expires_at: descriptor.expires_at,
     }
 }
@@ -258,6 +259,16 @@ fn map_view_request(request: ViewRequest) -> RemoteWorkspaceViewRequest {
             item_id,
         },
         ViewRequest::Review { review_id } => RemoteWorkspaceViewRequest::Review { review_id },
+        ViewRequest::Agents => RemoteWorkspaceViewRequest::Agents,
+        ViewRequest::Agent {
+            store_id,
+            session_id,
+            branch_id,
+        } => RemoteWorkspaceViewRequest::Agent {
+            store_id,
+            session_id,
+            branch_id,
+        },
     }
 }
 
@@ -266,6 +277,7 @@ pub struct RemoteWorkspaceTargetRegistry {
     actor: PrincipalId,
     state_dir: PathBuf,
     targets: BTreeMap<String, Arc<RemoteWorkspaceTargetAdmission>>,
+    routes: BTreeMap<(SocketAddr, String), Mutex<()>>,
 }
 
 impl fmt::Debug for RemoteWorkspaceTargetRegistry {
@@ -296,9 +308,11 @@ impl RemoteWorkspaceTargetRegistry {
                 actor,
                 state_dir,
                 targets: BTreeMap::new(),
+                routes: BTreeMap::new(),
             }));
         }
         let mut targets = BTreeMap::new();
+        let mut routes = BTreeMap::new();
         for path in paths {
             let config = load_config(path)?;
             let peer = store.awnet_peer_by_node_id(&config.peer_node_id)?;
@@ -334,13 +348,17 @@ impl RemoteWorkspaceTargetRegistry {
             }
 
             let mut requested = BTreeSet::from([MachineCapability::IdentityAuthenticate]);
-            if config.permissions.contains(&RemoteViewPermission::Files) {
-                requested.insert(MachineCapability::FileRead);
-            }
-            if config.permissions.contains(&RemoteViewPermission::Git) {
-                requested.insert(MachineCapability::GitRead);
-            }
+            requested.extend(
+                config
+                    .permissions
+                    .iter()
+                    .copied()
+                    .map(MachineCapability::remote_view),
+            );
             let route = config.route();
+            routes
+                .entry((route.rendezvous, route.room.clone()))
+                .or_default();
             let result = request_identity_auth(
                 &store,
                 &state_dir,
@@ -384,6 +402,7 @@ impl RemoteWorkspaceTargetRegistry {
             actor,
             state_dir,
             targets,
+            routes,
         }))
     }
 
@@ -410,6 +429,21 @@ impl RemoteWorkspaceTargetRegistry {
         let options = target
             .request_options(request)
             .map_err(|_| denied("remote Workspace read permission changed", None, None))?;
+        // The resident service accepts one rendezvous generation per room.
+        // Independent browser readers must not replace each other's registration.
+        // HTTP admission already bounds concurrent surface work; only readers
+        // sharing this configured route wait for each other.
+        let route = &options.link.route;
+        let gate = self
+            .routes
+            .get(&(route.rendezvous, route.room.clone()))
+            .ok_or_else(|| unavailable("remote Workspace route unavailable"))?;
+        let _guard = gate
+            .lock()
+            .map_err(|_| unavailable("remote Workspace route unavailable"))?;
+        target
+            .revalidate(&self.store, &self.actor, &self.state_dir)
+            .map_err(|_| denied("remote Workspace target authority changed", None, None))?;
         let result = request_machine_service(&self.store, &self.state_dir, options)
             .map_err(request_failure)?;
         match result.response {
@@ -444,33 +478,43 @@ impl RemoteWorkspaceTargetRegistry {
         target: &RemoteWorkspaceTargetAdmission,
     ) -> std::result::Result<Value, RemoteWorkspaceTargetError> {
         let descriptor = target.descriptor();
-        let files = descriptor
-            .files
-            .then(|| self.permission_capabilities(target, RemoteViewPermission::Files))
-            .transpose()?;
-        let git = descriptor
-            .git
-            .then(|| self.permission_capabilities(target, RemoteViewPermission::Git))
-            .transpose()?;
-        let mut merged = files
-            .clone()
-            .or_else(|| git.clone())
-            .ok_or_else(|| denied("remote Workspace target has no read permission", None, None))?;
-        if let (Some(files), Some(git)) = (&files, &git) {
-            if files["source_id"] != git["source_id"] || files["view_root"] != git["view_root"] {
-                return Err(RemoteWorkspaceTargetError {
-                    code: WebErrorCode::Conflict,
-                    message: "remote Workspace capability roots disagree",
-                    source_id: None,
-                    scope_id: None,
-                });
+        let mut merged: Option<Value> = None;
+        for (allowed, permission) in [
+            (descriptor.files, RemoteViewPermission::Files),
+            (descriptor.git, RemoteViewPermission::Git),
+            (descriptor.agents, RemoteViewPermission::Agents),
+        ] {
+            if !allowed {
+                continue;
+            }
+            let caps = self.permission_capabilities(target, permission)?;
+            if let Some(first) = &merged {
+                if first["source_id"] != caps["source_id"]
+                    || first["view_root"]["id"] != caps["view_root"]["id"]
+                    || (permission != RemoteViewPermission::Agents
+                        && first["view_root"] != caps["view_root"])
+                {
+                    return Err(RemoteWorkspaceTargetError {
+                        code: WebErrorCode::Conflict,
+                        message: "remote Workspace capability roots disagree",
+                        source_id: None,
+                        scope_id: None,
+                    });
+                }
+            } else {
+                merged = Some(caps);
             }
         }
+        let mut merged = merged
+            .ok_or_else(|| denied("remote Workspace target has no read permission", None, None))?;
         let object = merged
             .as_object_mut()
             .ok_or_else(|| unavailable("remote Workspace capability payload is malformed"))?;
         object.insert("files".into(), Value::Bool(descriptor.files));
         object.insert("git_read".into(), Value::Bool(descriptor.git));
+        if descriptor.agents {
+            object.insert("agents".into(), Value::Bool(true));
+        }
         object.insert("git_write".into(), Value::Bool(false));
         object.insert("terminals".into(), Value::Bool(false));
         object.insert("sites".into(), Value::Array(Vec::new()));

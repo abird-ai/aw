@@ -19,6 +19,56 @@ use std::{
     time::Instant,
 };
 
+/// Owner-admitted remote read routes shared by native and HTTP consumers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteWorkspaceTargetDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub files: bool,
+    pub git: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agents: bool,
+    pub expires_at: i64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteWorkspaceTargetErrorCode {
+    SourceChanged,
+    ScopeChanged,
+    Denied,
+    Invalid,
+    Conflict,
+    Limit,
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteWorkspaceTargetError {
+    pub code: RemoteWorkspaceTargetErrorCode,
+    pub message: &'static str,
+    pub source_id: Option<String>,
+    pub scope_id: Option<String>,
+}
+
+pub trait RemoteWorkspaceTargetRouter: Send + Sync {
+    fn descriptors(&self) -> Vec<RemoteWorkspaceTargetDescriptor>;
+    fn capabilities(
+        &self,
+        target_id: &str,
+    ) -> std::result::Result<serde_json::Value, RemoteWorkspaceTargetError>;
+    fn execute(
+        &self,
+        target_id: &str,
+        command: Command,
+    ) -> std::result::Result<serde_json::Value, RemoteWorkspaceTargetError>;
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -66,7 +116,7 @@ pub struct Capabilities {
     pub max_terminals: usize,
     pub terminal_lease_seconds: u64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub key: String,

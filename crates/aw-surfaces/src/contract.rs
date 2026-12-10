@@ -127,6 +127,12 @@ pub enum ViewRequest {
     Review {
         review_id: String,
     },
+    Agents,
+    Agent {
+        store_id: String,
+        session_id: String,
+        branch_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

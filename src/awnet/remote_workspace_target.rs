@@ -25,7 +25,13 @@ pub struct RemoteWorkspaceTargetDescriptor {
     pub label: String,
     pub files: bool,
     pub git: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub agents: bool,
     pub expires_at: i64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone)]
@@ -180,6 +186,7 @@ impl RemoteWorkspaceTargetAdmission {
                 label,
                 files: grant.permissions.contains(&RemoteViewPermission::Files),
                 git: grant.permissions.contains(&RemoteViewPermission::Git),
+                agents: grant.permissions.contains(&RemoteViewPermission::Agents),
                 expires_at: grant.expires_at,
             },
             route,
@@ -226,10 +233,7 @@ impl RemoteWorkspaceTargetAdmission {
                 "remote Workspace target does not grant this read surface",
             ));
         }
-        let required = match permission {
-            RemoteViewPermission::Files => MachineCapability::FileRead,
-            RemoteViewPermission::Git => MachineCapability::GitRead,
-        };
+        let required = MachineCapability::remote_view(permission);
         Ok(MachineServiceRequestOptions {
             link: MachineLinkConnectOptions {
                 route: self.route.clone(),

@@ -14,6 +14,7 @@ pub enum MachineCapability {
     FileRead,
     GitRead,
     SessionRead,
+    AgentViewRead,
     Pty,
     RemoteSession,
     SemanticSyncRead,
@@ -37,6 +38,13 @@ pub enum MachineCapability {
 }
 
 impl MachineCapability {
+    pub fn remote_view(permission: aw_store::RemoteViewPermission) -> Self {
+        match permission {
+            aw_store::RemoteViewPermission::Files => Self::FileRead,
+            aw_store::RemoteViewPermission::Git => Self::GitRead,
+            aw_store::RemoteViewPermission::Agents => Self::AgentViewRead,
+        }
+    }
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "machine_info" | "machine-info" => Ok(Self::MachineInfo),
@@ -44,6 +52,7 @@ impl MachineCapability {
             "file_read" | "file-read" => Ok(Self::FileRead),
             "git_read" | "git-read" => Ok(Self::GitRead),
             "session_read" | "session-read" => Ok(Self::SessionRead),
+            "agent_view_read" | "agent-view-read" => Ok(Self::AgentViewRead),
             "pty" => Ok(Self::Pty),
             "remote_session" | "remote-session" => Ok(Self::RemoteSession),
             "semantic_sync_read" | "semantic-sync-read" => Ok(Self::SemanticSyncRead),

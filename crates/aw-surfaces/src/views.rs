@@ -115,6 +115,11 @@ impl SurfaceHost {
                 item_id,
             } => self.git_open(inner, Some(scope), Some(&inventory_id), &item_id)?,
             ViewRequest::Review { review_id } => self.review(inner, Some(scope), &review_id)?,
+            ViewRequest::Agents | ViewRequest::Agent { .. } => {
+                return Err(Error::Denied(
+                    "Agent views require a separately authorized history reader",
+                ))
+            }
         };
         self.check_view_budget(scope, &result)?;
         let response = json!({"source_id":source,"scope_id":scope,"result":result});

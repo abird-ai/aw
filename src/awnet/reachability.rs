@@ -22,20 +22,160 @@ const RENDEZVOUS_RETRY: Duration = Duration::from_millis(250);
 const PUNCH_ROUNDS: usize = 8;
 const PUNCH_DELAY: Duration = Duration::from_millis(20);
 
+// Route liveness only, not authority. Both exact registrations must echo
+// a fresh challenge before the reusable service releases the match.
 #[derive(Clone, Debug)]
+struct PendingPeer {
+    address: SocketAddr,
+    registration: RendezvousRegistration,
+    confirmed: bool,
+    expires_at: u64,
+}
+
+impl PendingPeer {
+    fn new(address: SocketAddr, registration: RendezvousRegistration, expires_at: u64) -> Self {
+        Self {
+            address,
+            registration,
+            confirmed: false,
+            expires_at,
+        }
+    }
+
+    fn same_generation(&self, registration: &RendezvousRegistration) -> bool {
+        self.registration.node_id == registration.node_id
+            && self.registration.nonce == registration.nonce
+    }
+
+    fn exact(&self, address: SocketAddr, registration: &RendezvousRegistration) -> bool {
+        self.address == address && self.registration == *registration
+    }
+}
+
+struct PendingRoom {
+    first: PendingPeer,
+    second: Option<PendingPeer>,
+    challenge: Option<String>,
+}
+
+impl PendingRoom {
+    fn new(first: PendingPeer) -> Self {
+        Self {
+            first,
+            second: None,
+            challenge: None,
+        }
+    }
+
+    // Keep the other live registration when one side expires.
+    fn retain_live(&mut self, now: u64) -> bool {
+        if self.first.expires_at <= now {
+            let Some(second) = self.second.take().filter(|p| p.expires_at > now) else {
+                return false;
+            };
+            self.first = second;
+            self.first.confirmed = false;
+            self.challenge = None;
+        } else if self.second.as_ref().is_some_and(|p| p.expires_at <= now) {
+            self.second = None;
+            self.first.confirmed = false;
+            self.challenge = None;
+        }
+        true
+    }
+
+    fn register(&mut self, peer: PendingPeer, confirmation: Option<&str>) -> Result<()> {
+        let slot = if self.first.registration.node_id == peer.registration.node_id {
+            &mut self.first
+        } else if let Some(second) = &mut self.second {
+            if second.registration.node_id != peer.registration.node_id {
+                return Ok(());
+            }
+            second
+        } else {
+            self.second = Some(peer);
+            self.first.confirmed = false;
+            self.challenge = Some(new_room()?);
+            return Ok(());
+        };
+        if slot.exact(peer.address, &peer.registration) {
+            if self
+                .challenge
+                .as_deref()
+                .is_some_and(|c| Some(c) == confirmation)
+            {
+                slot.confirmed = true;
+            }
+        } else {
+            *slot = peer;
+            self.first.confirmed = false;
+            if let Some(second) = &mut self.second {
+                second.confirmed = false;
+                self.challenge = Some(new_room()?);
+            }
+        }
+        Ok(())
+    }
+
+    fn confirmed(&self) -> bool {
+        self.first.confirmed && self.second.as_ref().is_some_and(|p| p.confirmed)
+    }
+
+    fn matched(self) -> Result<RecentRendezvousMatch> {
+        let second = self
+            .second
+            .ok_or(Error::Protocol("missing rendezvous peer"))?;
+        Ok(RecentRendezvousMatch {
+            expires_at: self.first.expires_at.min(second.expires_at),
+            first: self.first,
+            second,
+            challenge: self
+                .challenge
+                .ok_or(Error::Protocol("missing rendezvous challenge"))?,
+        })
+    }
+
+    fn unconfirmed_at(&self, address: SocketAddr, registration: &RendezvousRegistration) -> bool {
+        std::iter::once(&self.first)
+            .chain(self.second.iter())
+            .any(|p| !p.confirmed && p.exact(address, registration))
+    }
+}
+
 struct RecentRendezvousMatch {
-    first_node_id: String,
-    first_nonce: String,
-    second_node_id: String,
-    second_nonce: String,
+    first: PendingPeer,
+    second: PendingPeer,
+    challenge: String,
     expires_at: u64,
 }
 
 impl RecentRendezvousMatch {
     fn contains(&self, registration: &RendezvousRegistration) -> bool {
-        (registration.node_id == self.first_node_id && registration.nonce == self.first_nonce)
-            || (registration.node_id == self.second_node_id
-                && registration.nonce == self.second_nonce)
+        self.first.same_generation(registration) || self.second.same_generation(registration)
+    }
+
+    fn reply(
+        &self,
+        address: SocketAddr,
+        registration: &RendezvousRegistration,
+    ) -> Option<RendezvousServerPacket> {
+        if self.first.exact(address, registration) {
+            Some(self.ready(&self.first, &self.second))
+        } else if self.second.exact(address, registration) {
+            Some(self.ready(&self.second, &self.first))
+        } else {
+            None
+        }
+    }
+
+    fn ready(&self, recipient: &PendingPeer, peer: &PendingPeer) -> RendezvousServerPacket {
+        RendezvousServerPacket::Ready {
+            room: recipient.registration.room.clone(),
+            nonce: recipient.registration.nonce.clone(),
+            challenge: self.challenge.clone(),
+            peer_addr: peer.address.to_string(),
+            peer: peer.registration.clone(),
+        }
     }
 }
 
@@ -139,7 +279,7 @@ pub struct DirectRoute {
     pub discovered_candidates: Vec<RouteCandidate>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RendezvousRegistration {
     pub(super) version: u16,
@@ -158,6 +298,8 @@ pub(super) struct RendezvousRegistration {
 enum RendezvousClientPacket {
     Register {
         registration: RendezvousRegistration,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<String>,
     },
 }
 
@@ -167,6 +309,18 @@ enum RendezvousClientPacket {
 enum RendezvousServerPacket {
     Peer {
         room: String,
+        peer_addr: String,
+        peer: RendezvousRegistration,
+    },
+    Confirm {
+        room: String,
+        nonce: String,
+        challenge: String,
+    },
+    Ready {
+        room: String,
+        nonce: String,
+        challenge: String,
         peer_addr: String,
         peer: RendezvousRegistration,
     },
@@ -530,7 +684,7 @@ where
                 Ok(packet) => packet,
                 Err(_) => continue,
             };
-            let RendezvousClientPacket::Register { registration } = packet;
+            let RendezvousClientPacket::Register { registration, .. } = packet;
             if validate_registration_signature(&registration).is_err() {
                 continue;
             }
@@ -584,6 +738,25 @@ where
     })
 }
 
+async fn send_rendezvous_packet(
+    socket: &tokio::net::UdpSocket,
+    address: SocketAddr,
+    packet: &RendezvousServerPacket,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(packet)
+        .map_err(|_| Error::Protocol("cannot encode reusable rendezvous response"))?;
+    if bytes.len() > MAX_RENDEZVOUS_PACKET {
+        return Err(Error::Limit(
+            "reusable rendezvous response exceeds packet bound",
+        ));
+    }
+    socket
+        .send_to(&bytes, address)
+        .await
+        .map_err(|_| Error::Transport("reusable rendezvous send failed"))?;
+    Ok(())
+}
+
 pub fn serve_rendezvous_service<F>(
     opts: RendezvousServiceOptions,
     announce: F,
@@ -617,15 +790,9 @@ where
             expires_at: now_secs().saturating_add(opts.lifetime.as_secs()),
         })?;
         let deadline = tokio::time::Instant::now() + opts.lifetime;
-        let mut rooms: HashMap<String, (SocketAddr, RendezvousRegistration, u64)> = HashMap::new();
-        // A registration is retransmitted every RENDEZVOUS_RETRY while its
-        // caller waits for a peer. After a successful match, one already-sent
-        // duplicate may still arrive. Without an exact-generation tombstone,
-        // that stale datagram can become the first side of the next reuse of
-        // the same room and pair a fresh service with an old connection
-        // attempt. Keep only the exact signed (node, nonce) registrations from
-        // recent matches; a fresh registration has a fresh nonce and remains
-        // immediately eligible to reuse the room.
+        let mut rooms: HashMap<String, PendingRoom> = HashMap::new();
+        // Retain the latest completed pair for exact retransmits only.
+        // A lost Ready datagram must not consume a new generation.
         let mut recent_matches: HashMap<String, RecentRendezvousMatch> = HashMap::new();
         let mut buffer = vec![0u8; MAX_RENDEZVOUS_PACKET];
         let mut registrations = 0u64;
@@ -637,9 +804,7 @@ where
         for _ in 0..MAX_RENDEZVOUS_SERVICE_PACKETS {
             let now_epoch = now_secs();
             let before = rooms.len();
-            rooms.retain(|_, (_, entry, expires)| {
-                *expires > now_epoch && entry.expires_at > now_epoch
-            });
+            rooms.retain(|_, room| room.retain_live(now_epoch));
             recent_matches.retain(|_, matched| matched.expires_at > now_epoch);
             rooms_expired = rooms_expired.saturating_add((before - rooms.len()) as u64);
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -669,83 +834,89 @@ where
                     continue;
                 }
             };
-            let RendezvousClientPacket::Register { registration } = packet;
+            let RendezvousClientPacket::Register {
+                registration,
+                confirmation,
+            } = packet;
             if validate_registration_signature(&registration).is_err() {
                 invalid_packets = invalid_packets.saturating_add(1);
                 continue;
             }
             registrations = registrations.saturating_add(1);
-            if recent_matches
-                .get(&registration.room)
-                .is_some_and(|matched| matched.contains(&registration))
-            {
-                continue;
-            }
-            if let Some((first_addr, first, _)) = rooms.remove(&registration.room) {
-                if first.node_id == registration.node_id {
-                    let expires = registration
-                        .expires_at
-                        .min(now_secs().saturating_add(opts.room_ttl.as_secs()));
-                    rooms.insert(registration.room.clone(), (source, registration, expires));
+            if let Some(matched) = recent_matches.get(&registration.room) {
+                if matched.contains(&registration) {
+                    if let Some(reply) = matched.reply(source, &registration) {
+                        // Recover a lost Ready, or a delayed earlier challenge.
+                        let reply = if confirmation.as_deref() == Some(matched.challenge.as_str()) {
+                            reply
+                        } else {
+                            RendezvousServerPacket::Confirm {
+                                room: registration.room.clone(),
+                                nonce: registration.nonce.clone(),
+                                challenge: matched.challenge.clone(),
+                            }
+                        };
+                        send_rendezvous_packet(&socket, source, &reply).await?;
+                    }
                     continue;
                 }
-                let first_reply = RendezvousServerPacket::Peer {
-                    room: registration.room.clone(),
-                    peer_addr: source.to_string(),
-                    peer: registration.clone(),
-                };
-                let second_reply = RendezvousServerPacket::Peer {
-                    room: registration.room.clone(),
-                    peer_addr: first_addr.to_string(),
-                    peer: first.clone(),
-                };
-                let first_bytes = serde_json::to_vec(&first_reply)
-                    .map_err(|_| Error::Protocol("cannot encode reusable rendezvous response"))?;
-                let second_bytes = serde_json::to_vec(&second_reply)
-                    .map_err(|_| Error::Protocol("cannot encode reusable rendezvous response"))?;
-                if first_bytes.len() > MAX_RENDEZVOUS_PACKET
-                    || second_bytes.len() > MAX_RENDEZVOUS_PACKET
-                {
-                    return Err(Error::Limit(
-                        "reusable rendezvous response exceeds packet bound",
-                    ));
-                }
-                socket
-                    .send_to(&first_bytes, first_addr)
-                    .await
-                    .map_err(|_| Error::Transport("reusable rendezvous send failed"))?;
-                socket
-                    .send_to(&second_bytes, source)
-                    .await
-                    .map_err(|_| Error::Transport("reusable rendezvous send failed"))?;
-                let recent_expires = now_secs().saturating_add(opts.room_ttl.as_secs());
-                remember_recent_rendezvous_match(
-                    &mut recent_matches,
-                    opts.max_rooms,
-                    registration.room.clone(),
-                    RecentRendezvousMatch {
-                        first_node_id: first.node_id.clone(),
-                        first_nonce: first.nonce.clone(),
-                        second_node_id: registration.node_id.clone(),
-                        second_nonce: registration.nonce.clone(),
-                        expires_at: recent_expires,
-                    },
-                );
-                pairs_matched = pairs_matched.saturating_add(1);
-                continue;
             }
-            if rooms.len() >= opts.max_rooms {
-                let denied = serde_json::to_vec(&RendezvousServerPacket::Error {
-                    message: "rendezvous room capacity reached".into(),
-                })
-                .map_err(|_| Error::Protocol("cannot encode rendezvous capacity response"))?;
-                let _ = socket.send_to(&denied, source).await;
-                continue;
-            }
+            let room = registration.room.clone();
             let expires = registration
                 .expires_at
                 .min(now_secs().saturating_add(opts.room_ttl.as_secs()));
-            rooms.insert(registration.room.clone(), (source, registration, expires));
+            let peer = PendingPeer::new(source, registration.clone(), expires);
+            if let Some(pending) = rooms.get_mut(&room) {
+                pending.register(peer, confirmation.as_deref())?;
+                if pending.confirmed() {
+                    let matched = rooms.remove(&room).expect("present room").matched()?;
+                    send_rendezvous_packet(
+                        &socket,
+                        matched.first.address,
+                        &matched.ready(&matched.first, &matched.second),
+                    )
+                    .await?;
+                    send_rendezvous_packet(
+                        &socket,
+                        matched.second.address,
+                        &matched.ready(&matched.second, &matched.first),
+                    )
+                    .await?;
+                    remember_recent_rendezvous_match(
+                        &mut recent_matches,
+                        opts.max_rooms,
+                        room,
+                        matched,
+                    );
+                    pairs_matched = pairs_matched.saturating_add(1);
+                } else if let Some(challenge) = &pending.challenge {
+                    if pending.unconfirmed_at(source, &registration) {
+                        send_rendezvous_packet(
+                            &socket,
+                            source,
+                            &RendezvousServerPacket::Confirm {
+                                room,
+                                nonce: registration.nonce,
+                                challenge: challenge.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                continue;
+            }
+            if rooms.len() >= opts.max_rooms {
+                send_rendezvous_packet(
+                    &socket,
+                    source,
+                    &RendezvousServerPacket::Error {
+                        message: "rendezvous room capacity reached".into(),
+                    },
+                )
+                .await?;
+                continue;
+            }
+            rooms.insert(room, PendingRoom::new(peer));
             rooms_created = rooms_created.saturating_add(1);
         }
         Ok(RendezvousServiceStats {
@@ -766,18 +937,27 @@ fn rendezvous_exchange(
     registration: &RendezvousRegistration,
     timeout: Duration,
 ) -> Result<(SocketAddr, RendezvousRegistration)> {
-    let packet = serde_json::to_vec(&RendezvousClientPacket::Register {
-        registration: registration.clone(),
-    })
-    .map_err(|_| Error::Protocol("cannot encode rendezvous registration"))?;
-    if packet.len() > MAX_RENDEZVOUS_PACKET {
-        return Err(Error::Limit("rendezvous registration exceeds packet bound"));
-    }
+    let encode = |confirmation: Option<String>| -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&RendezvousClientPacket::Register {
+            registration: registration.clone(),
+            confirmation,
+        })
+        .map_err(|_| Error::Protocol("cannot encode rendezvous registration"))?;
+        if bytes.len() > MAX_RENDEZVOUS_PACKET {
+            return Err(Error::Limit("rendezvous registration exceeds packet bound"));
+        }
+        Ok(bytes)
+    };
+    let mut confirmation = None;
+    let mut packet = encode(None)?;
     let previous = socket.read_timeout()?;
     socket.set_read_timeout(Some(RENDEZVOUS_RETRY))?;
     let deadline = Instant::now() + timeout;
     let mut buffer = vec![0u8; MAX_RENDEZVOUS_PACKET];
     let result = loop {
+        if Instant::now() >= deadline {
+            break Err(Error::Timeout);
+        }
         socket
             .send_to(&packet, rendezvous)
             .map_err(|_| Error::Transport("failed to register with temporary rendezvous"))?;
@@ -791,13 +971,43 @@ fn rendezvous_exchange(
                         peer_addr,
                         peer,
                     } => {
-                        if room != registration.room {
-                            return Err(Error::Protocol("rendezvous room mismatch"));
+                        if room != registration.room || confirmation.is_some() {
+                            return Err(Error::Protocol("unexpected legacy rendezvous response"));
                         }
                         let addr = peer_addr
                             .parse()
                             .map_err(|_| Error::Protocol("invalid rendezvous peer address"))?;
                         break Ok((addr, peer));
+                    }
+                    RendezvousServerPacket::Confirm {
+                        room,
+                        nonce,
+                        challenge,
+                    } => {
+                        if room == registration.room && nonce == registration.nonce {
+                            validate_room(&challenge)?;
+                            if confirmation.as_ref() != Some(&challenge) {
+                                packet = encode(Some(challenge.clone()))?;
+                                confirmation = Some(challenge);
+                            }
+                        }
+                    }
+                    RendezvousServerPacket::Ready {
+                        room,
+                        nonce,
+                        challenge,
+                        peer_addr,
+                        peer,
+                    } => {
+                        if room == registration.room
+                            && nonce == registration.nonce
+                            && confirmation.as_ref() == Some(&challenge)
+                        {
+                            let addr = peer_addr
+                                .parse()
+                                .map_err(|_| Error::Protocol("invalid rendezvous peer address"))?;
+                            break Ok((addr, peer));
+                        }
                     }
                     RendezvousServerPacket::Error { .. } => {
                         return Err(Error::Denied("temporary rendezvous rejected registration"));
@@ -811,9 +1021,6 @@ fn rendezvous_exchange(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
             Err(_) => return Err(Error::Transport("temporary rendezvous receive failed")),
-        }
-        if Instant::now() >= deadline {
-            break Err(Error::Timeout);
         }
     };
     let _ = socket.set_read_timeout(previous);
@@ -1156,30 +1363,48 @@ mod tests {
     }
 
     #[test]
-    fn recent_rendezvous_match_ignores_only_exact_retransmits() {
-        let registration = |node_id: &str, nonce: &str| RendezvousRegistration {
-            version: RENDEZVOUS_VERSION,
-            room: "a".repeat(64),
-            node_id: node_id.into(),
-            public_key: "00".repeat(32),
-            cert_der: "certificate".into(),
-            nonce: nonce.into(),
-            expires_at: 100,
-            candidates: Vec::new(),
-            signature: "signature".into(),
+    fn rendezvous_replaces_retired_generation_before_releasing_pair() {
+        let peer = |node_id: &str, nonce: &str, port: u16| {
+            PendingPeer::new(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                RendezvousRegistration {
+                    version: RENDEZVOUS_VERSION,
+                    room: "a".repeat(64),
+                    node_id: node_id.into(),
+                    public_key: "00".repeat(32),
+                    cert_der: "certificate".into(),
+                    nonce: nonce.into(),
+                    expires_at: 100,
+                    candidates: Vec::new(),
+                    signature: "signature".into(),
+                },
+                100,
+            )
         };
-        let matched = RecentRendezvousMatch {
-            first_node_id: "node_a".into(),
-            first_nonce: "nonce_a1".into(),
-            second_node_id: "node_b".into(),
-            second_nonce: "nonce_b1".into(),
-            expires_at: 100,
-        };
-
-        assert!(matched.contains(&registration("node_a", "nonce_a1")));
-        assert!(matched.contains(&registration("node_b", "nonce_b1")));
-        assert!(!matched.contains(&registration("node_a", "nonce_a2")));
-        assert!(!matched.contains(&registration("node_b", "nonce_b2")));
-        assert!(!matched.contains(&registration("node_c", "nonce_a1")));
+        let retired = peer("node_b", "b1", 1001);
+        let live = peer("node_a", "a1", 1002);
+        let replacement = peer("node_b", "b2", 1003);
+        let mut room = PendingRoom::new(retired.clone());
+        room.register(live.clone(), None).unwrap();
+        let old = room.challenge.clone().unwrap();
+        room.register(live.clone(), Some(&old)).unwrap();
+        assert!(!room.confirmed());
+        room.register(replacement.clone(), None).unwrap();
+        let new = room.challenge.clone().unwrap();
+        assert_ne!(old, new);
+        room.register(live.clone(), Some(&old)).unwrap();
+        room.register(replacement.clone(), Some(&new)).unwrap();
+        assert!(!room.confirmed());
+        room.register(live.clone(), Some(&new)).unwrap();
+        assert!(room.confirmed());
+        let matched = room.matched().unwrap();
+        assert!(!matched.contains(&retired.registration));
+        assert!(matched.contains(&live.registration));
+        assert!(matches!(matched.reply(live.address, &live.registration),
+            Some(RendezvousServerPacket::Ready { peer_addr, challenge, .. })
+                if peer_addr == replacement.address.to_string() && challenge == new));
+        assert!(matched
+            .reply(retired.address, &replacement.registration)
+            .is_none());
     }
 }

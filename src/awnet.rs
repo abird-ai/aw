@@ -40,10 +40,11 @@ mod fleet_dispatch;
 mod identity_continuity;
 mod machinelink;
 mod reachability;
+mod remote_agent_view;
 #[cfg(target_os = "linux")]
 mod remote_control;
 mod remote_sessions;
-#[cfg(all(feature = "web", feature = "surfaces"))]
+#[cfg(all(feature = "surfaces", any(feature = "web", feature = "workspace")))]
 pub(crate) mod remote_workspace_registry;
 #[cfg(feature = "surfaces")]
 #[allow(dead_code)] // Serving-side SurfaceHost adapter is consumed by remote Workspace hosting.
@@ -481,7 +482,8 @@ fn validate_pairing_code(code: &PairingCode) -> Result<()> {
     Ok(())
 }
 
-async fn write_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> Result<()> {
+// Intermediate challenge/response messages keep the send half open.
+async fn write_open_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Error::Protocol("cannot encode AwNet pairing frame"))?;
     if bytes.len() > MAX_FRAME_BYTES {
@@ -495,6 +497,11 @@ async fn write_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> R
     send.write_all(&bytes)
         .await
         .map_err(|_| Error::Transport("failed to write QUIC pairing frame"))?;
+    Ok(())
+}
+
+async fn write_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> Result<()> {
+    write_open_frame(send, value).await?;
     send.finish()
         .map_err(|_| Error::Transport("failed to finish QUIC pairing stream"))?;
     match send

@@ -10,12 +10,31 @@ use std::collections::BTreeSet;
 const MAX_TTL_SECS: u64 = 60 * 60;
 const MIN_TTL_SECS: u64 = 5;
 const MAX_ACTIVE_GRANTS: i64 = 32;
+const MAX_LISTED_GRANTS: usize = 128;
+
+// Same authority for inspection and revocation. The local continuity
+// accepter can withdraw grants from its exact imported device binding;
+// replica-only membership is never elevated to a Domain role.
+const GRANT_MANAGER: &str = "(g.user_id=?1 OR EXISTS(
+    SELECT 1 FROM domain_memberships m
+    WHERE m.domain_id=g.domain_id AND m.user_id=?1 AND m.status='active'
+      AND m.role IN ('owner','admin')
+) OR EXISTS(
+    SELECT 1 FROM portable_identity_bindings b
+    JOIN identity_continuity_grants ic
+      ON ic.domain_id=b.domain_id AND ic.source_node_id=b.source_node_id
+    WHERE b.binding_id=g.device_binding_id AND b.domain_id=g.domain_id
+      AND b.user_id=g.user_id AND b.kind='device_key'
+      AND b.device_id=g.device_id AND b.public_key=g.device_public_key
+      AND ic.accepted_by_user_id=?1
+))";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteViewPermission {
     Files,
     Git,
+    Agents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +85,149 @@ pub struct RemoteViewGrant {
     pub expires_at: i64,
     pub updated_at: i64,
     pub revoked_at: Option<i64>,
+}
+
+/// Authorized, display-only Agent discovery in one locally hosted Workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceAgentTarget {
+    pub session_id: String,
+    pub branch_id: String,
+    pub title: String,
+    pub branch_name: String,
+}
+
+const MAX_WORKSPACE_AGENT_SCAN: usize = 512;
+pub const MAX_WORKSPACE_AGENT_TARGETS: usize = 128;
+
+fn check_workspace_agent_host(c: &Connection, workspace_id: &str) -> Result<()> {
+    crate::resources::active_local_hosted_workspace_exact_in(c, workspace_id)?
+        .map(|_| ())
+        .ok_or(Error::Denied("Agent view Workspace unavailable"))
+}
+
+fn workspace_agent_branch(
+    c: &Connection,
+    actor: &PrincipalId,
+    workspace_id: &str,
+    session_id: &str,
+    branch_id: &str,
+) -> Result<crate::BranchInfo> {
+    // The Workspace's durable history may be readable even when its
+    // execution placement is absent or remote. Never activate or repair it.
+    let in_workspace: bool = db(c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sessions WHERE id=?1 AND workspace_id=?2
+        )",
+        params![session_id, workspace_id],
+        |row| row.get(0),
+    ))?;
+    if !in_workspace {
+        return Err(Error::Denied("Agent view unavailable in this Workspace"));
+    }
+    let branch = crate::branch_in(c, session_id, branch_id)?;
+    if branch.id != branch_id {
+        return Err(Error::Denied("Agent view requires an exact branch ID"));
+    }
+    // Agent ACL is the current disclosure authority, including group membership
+    // and protected-source audience. Session read membership is not an ACL.
+    crate::agent_owner::authorize_permission(
+        c,
+        actor,
+        crate::agent_owner::AgentKey::new(session_id, branch_id),
+        crate::AgentPermission::View,
+    )?;
+    Ok(branch)
+}
+
+impl SessionStore {
+    /// Bounded recent discovery, never enumerates another Workspace or returns
+    /// metadata before exact Agent ACL admission. The authenticated actor is
+    /// supplied by the serving owner, never a client-supplied principal.
+    pub fn workspace_agent_targets(
+        &self,
+        actor: &PrincipalId,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkspaceAgentTarget>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
+        check_workspace_agent_host(&tx, workspace_id)?;
+        let mut query = db(tx.prepare(
+            "SELECT a.session_id,a.branch_id FROM agent_state_current a
+             JOIN sessions s ON s.id=a.session_id
+             WHERE s.workspace_id=?1
+             ORDER BY s.updated_at DESC,a.session_id,a.branch_id LIMIT ?2",
+        ))?;
+        let candidates = db(db(query.query_map(
+            params![workspace_id, MAX_WORKSPACE_AGENT_SCAN as u64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ))?
+        .collect::<rusqlite::Result<Vec<_>>>())?;
+        let mut targets = Vec::new();
+        for (session_id, branch_id) in candidates {
+            match workspace_agent_branch(&tx, actor, workspace_id, &session_id, &branch_id) {
+                Ok(branch) => {
+                    let title = db(tx.query_row(
+                        "SELECT title FROM sessions WHERE id=?1",
+                        [&session_id],
+                        |row| row.get(0),
+                    ))?;
+                    targets.push(WorkspaceAgentTarget {
+                        session_id,
+                        branch_id,
+                        title,
+                        branch_name: branch.name,
+                    });
+                    if targets.len() == MAX_WORKSPACE_AGENT_TARGETS {
+                        break;
+                    }
+                }
+                Err(Error::Denied(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Reuse the idle Agent history owner under the exact hosted Workspace
+    /// and branch ACL in the same read transaction. No activation or effects.
+    pub fn read_workspace_agent_view(
+        &self,
+        actor: &PrincipalId,
+        workspace_id: &str,
+        session_id: &str,
+        branch_id: &str,
+    ) -> Result<crate::SessionView> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
+        check_workspace_agent_host(&tx, workspace_id)?;
+        let branch = workspace_agent_branch(&tx, actor, workspace_id, session_id, branch_id)?;
+        if branch.active_run.is_some() {
+            return Err(Error::Conflict(
+                "branch has an active or unreconciled owner run",
+            ));
+        }
+        crate::project_agent_view_in(&tx, session_id, branch, crate::history_in)
+    }
+
+    /// Final publication check for exactly the resources in a prepared reply.
+    pub fn authorize_workspace_agent_views<'a>(
+        &self,
+        actor: &PrincipalId,
+        workspace_id: &str,
+        targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
+        check_workspace_agent_host(&tx, workspace_id)?;
+        for (index, (session_id, branch_id)) in targets.into_iter().enumerate() {
+            if index >= MAX_WORKSPACE_AGENT_TARGETS {
+                return Err(Error::Limit("Agent view publication bound exceeded"));
+            }
+            workspace_agent_branch(&tx, actor, workspace_id, session_id, branch_id)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -437,7 +599,7 @@ fn validate_authenticated_device(
 }
 
 fn validate_permissions(permissions: &BTreeSet<RemoteViewPermission>) -> Result<()> {
-    if permissions.is_empty() || permissions.len() > 2 {
+    if permissions.is_empty() || permissions.len() > 3 {
         return Err(Error::Denied("remote-view permission set is invalid"));
     }
     Ok(())
@@ -660,10 +822,45 @@ impl SessionStore {
         Ok(grant)
     }
 
-    /// Explicit persisted revocation. The grantee may revoke its own view; a
-    /// current Domain owner/admin may revoke any grant in that Domain. Trust,
-    /// device, membership and epoch revocations also fail authorization without
-    /// requiring this row to be rewritten.
+    /// List bounded recent grants for an exact Workspace, visible only to
+    /// their grantee, Domain owner/admin or exact continuity accepter.
+    /// Active, unexpired grants sort first. This describes persisted rows,
+    /// not current read authorization; every read revalidates all fences.
+    pub fn remote_view_grants(
+        &self,
+        actor: &PrincipalId,
+        workspace_id: &str,
+    ) -> Result<Vec<RemoteViewGrant>> {
+        let c = self.connection()?;
+        let user =
+            user_for_principal(&c, actor)?.ok_or(Error::Denied("remote-view grant unavailable"))?;
+        let query = format!(
+            "SELECT g.grant_id FROM remote_view_grants g
+             WHERE g.workspace_id=?2 AND {GRANT_MANAGER}
+             ORDER BY (g.status='active' AND g.expires_at>?3) DESC,
+                      g.issued_at DESC,g.grant_id DESC LIMIT ?4"
+        );
+        let mut q = db(c.prepare(&query))?;
+        let ids = db(db(q
+            .query_map(params![user, workspace_id, now(), MAX_LISTED_GRANTS], |r| {
+                r.get::<_, String>(0)
+            }))?
+        .collect::<rusqlite::Result<Vec<_>>>())?;
+        ids.iter().map(|id| grant_row(&c, id)).collect()
+    }
+
+    /// Exact inspection, including expired and revoked rows.
+    pub fn remote_view_grant(
+        &self,
+        actor: &PrincipalId,
+        grant_id: &str,
+    ) -> Result<RemoteViewGrant> {
+        let c = self.connection()?;
+        managed_grant(&c, actor, grant_id).map(|(_, grant)| grant)
+    }
+
+    /// Explicit persisted revocation, using the exact same management scope
+    /// as inspection. No renewal or change to other grants or Domain roles.
     pub fn revoke_remote_view_grant(
         &self,
         actor: &PrincipalId,
@@ -671,24 +868,7 @@ impl SessionStore {
     ) -> Result<RemoteViewGrant> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let grant = grant_row(&tx, grant_id)?;
-        let actor_user = user_for_principal(&tx, actor)?.ok_or(Error::Denied(
-            "remote-view grant revocation requires an active known user",
-        ))?;
-        let admin: bool = db(tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM domain_memberships
-                WHERE domain_id=?1 AND user_id=?2 AND status='active'
-                  AND role IN ('owner','admin')
-             )",
-            params![grant.domain_id, actor_user],
-            |r| r.get(0),
-        ))?;
-        if actor_user != grant.user_id && !admin {
-            return Err(Error::Denied(
-                "remote-view grant revocation requires grantee or Domain owner/admin",
-            ));
-        }
+        let (actor_user, grant) = managed_grant(&tx, actor, grant_id)?;
         if grant.state != RemoteViewGrantState::Active {
             return Err(Error::Conflict("remote-view grant already revoked"));
         }
@@ -699,9 +879,35 @@ impl SessionStore {
              WHERE grant_id=?2 AND status='active'",
             params![at, grant_id],
         ))?;
+        crate::identity_continuity::security_audit(
+            &tx,
+            &actor_user,
+            "remote_view.grant_revoked",
+            "remote_view_grant",
+            Some(grant_id),
+            serde_json::json!({"workspace_id": grant.workspace_id}),
+        )?;
         db(tx.commit())?;
         grant_row(&c, grant_id)
     }
+}
+
+fn managed_grant(
+    c: &Connection,
+    actor: &PrincipalId,
+    grant_id: &str,
+) -> Result<(String, RemoteViewGrant)> {
+    let user =
+        user_for_principal(c, actor)?.ok_or(Error::Denied("remote-view grant unavailable"))?;
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM remote_view_grants g
+         WHERE g.grant_id=?2 AND {GRANT_MANAGER})"
+    );
+    let allowed: bool = db(c.query_row(&query, params![user, grant_id], |r| r.get(0)))?;
+    if !allowed {
+        return Err(Error::Denied("remote-view grant unavailable"));
+    }
+    Ok((user, grant_row(c, grant_id)?))
 }
 
 #[cfg(test)]
@@ -828,6 +1034,151 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_workspace_views_use_current_branch_acl_not_session_membership() {
+        let f = fixture();
+        let store = &f.store;
+        let owner = &f.owner;
+        let workspace = &f.workspace_id;
+        let target = store
+            .workspace_agent_targets(owner, workspace)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let before = store
+            .read_workspace_agent_view(owner, workspace, &target.session_id, &target.branch_id)
+            .unwrap();
+
+        let other = store
+            .create_workspace(owner, Some(&f.authenticated.domain_id), "Other workspace")
+            .unwrap();
+        let (foreign, foreign_branch) = store
+            .create_in_workspace(owner, "Foreign", binding(), None, Some(&other.id), None)
+            .unwrap();
+        assert!(store
+            .read_workspace_agent_view(owner, workspace, &foreign.id, &foreign_branch.id)
+            .is_err());
+        assert!(store
+            .read_workspace_agent_view(owner, workspace, &target.session_id, "main")
+            .is_err());
+        assert_eq!(
+            store.workspace_agent_targets(owner, workspace).unwrap(),
+            vec![target.clone()]
+        );
+
+        let member = PrincipalId::new("internal:remote-view:member").unwrap();
+        store
+            .grant(owner, &target.session_id, &member, Some(false))
+            .unwrap();
+        assert!(store
+            .read_branch_view(&member, &target.session_id, &target.branch_id)
+            .is_ok());
+        assert!(store
+            .workspace_agent_targets(&member, workspace)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .read_workspace_agent_view(&member, workspace, &target.session_id, &target.branch_id)
+            .is_err());
+
+        let revision = store
+            .agent_public_revision(owner, &target.session_id, &target.branch_id)
+            .unwrap();
+        let revision = store
+            .set_agent_collaboration_access(
+                owner,
+                &target.session_id,
+                &target.branch_id,
+                &member,
+                crate::SessionParticipationPermissions::VIEW_ONLY,
+                revision,
+            )
+            .unwrap();
+        assert_eq!(
+            store.workspace_agent_targets(&member, workspace).unwrap(),
+            vec![target.clone()]
+        );
+        let read = store
+            .read_workspace_agent_view(&member, workspace, &target.session_id, &target.branch_id)
+            .unwrap();
+        assert_eq!(
+            (read.branch.head, read.branch.revision),
+            (before.branch.head, before.branch.revision)
+        );
+        store
+            .authorize_workspace_agent_views(
+                &member,
+                workspace,
+                [(target.session_id.as_str(), target.branch_id.as_str())],
+            )
+            .unwrap();
+
+        // Removing only Agent View, while retaining legacy Session membership
+        // and the same branch head, withdraws discovery, reads and publication.
+        store
+            .set_agent_collaboration_access(
+                owner,
+                &target.session_id,
+                &target.branch_id,
+                &member,
+                crate::SessionParticipationPermissions::default(),
+                revision,
+            )
+            .unwrap();
+        assert!(store
+            .workspace_agent_targets(&member, workspace)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .authorize_workspace_agent_views(
+                &member,
+                workspace,
+                [(target.session_id.as_str(), target.branch_id.as_str())]
+            )
+            .is_err());
+        assert!(store
+            .read_workspace_agent_view(&member, workspace, &target.session_id, &target.branch_id)
+            .is_err());
+        assert!(store
+            .read_branch_view(&member, &target.session_id, &target.branch_id)
+            .is_ok());
+
+        let files_git = issue(&f);
+        assert!(store
+            .authorize_remote_view(
+                &files_git.grant_id,
+                &f.authenticated,
+                &f.peer_node,
+                RemoteViewPermission::Agents
+            )
+            .is_err());
+        let agent_grant = store
+            .issue_remote_view_grant(
+                &f.authenticated,
+                &f.peer_node,
+                workspace,
+                BTreeSet::from([RemoteViewPermission::Agents]),
+                60,
+            )
+            .unwrap();
+        assert!(store
+            .authorize_remote_view(
+                &agent_grant.grant_id,
+                &f.authenticated,
+                &f.peer_node,
+                RemoteViewPermission::Agents
+            )
+            .is_ok());
+        assert!(store
+            .authorize_remote_view(
+                &agent_grant.grant_id,
+                &f.authenticated,
+                &f.peer_node,
+                RemoteViewPermission::Files
+            )
+            .is_err());
+    }
+
+    #[test]
     fn remote_view_v34_to_v35_migration_preserves_store_identity() {
         let mut c = Connection::open_in_memory().unwrap();
         crate::initialize_through(&mut c, 34).unwrap();
@@ -947,6 +1298,127 @@ mod tests {
                 &f.authenticated,
                 &f.peer_node,
                 RemoteViewPermission::Files,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn remote_view_management_is_exact_and_revokes_only_selected_grant() {
+        let f = fixture();
+        let grant = issue(&f);
+        let sibling = issue(&f);
+        let operator = PrincipalId::new("internal:remote-view:accepter").unwrap();
+        let other = PrincipalId::new("internal:remote-view:unrelated").unwrap();
+        let operator_user = f.store.current_user(&operator).unwrap();
+        f.store.current_user(&other).unwrap();
+        {
+            let c = f.store.connection().unwrap();
+            c.execute(
+                "UPDATE identity_continuity_grants SET accepted_by_user_id=?1
+                 WHERE grant_id='icg_remote_view'",
+                [&operator_user.user_id],
+            )
+            .unwrap();
+        }
+        // The exact accepter is not a Domain member or the grantee.
+        assert_ne!(operator_user.user_id, grant.user_id);
+        assert_eq!(
+            f.store
+                .remote_view_grants(&operator, &f.workspace_id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(f
+            .store
+            .remote_view_grants(&operator, "different-workspace")
+            .unwrap()
+            .is_empty());
+        assert!(f
+            .store
+            .remote_view_grants(&other, &f.workspace_id)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            f.store.remote_view_grant(&other, &grant.grant_id),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            f.store.revoke_remote_view_grant(&other, &grant.grant_id),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            f.store
+                .remote_view_grant(&operator, &grant.grant_id)
+                .unwrap(),
+            grant
+        );
+        // A binding mismatch must not grant management of another identity.
+        {
+            let c = f.store.connection().unwrap();
+            c.execute(
+                "UPDATE remote_view_grants SET device_public_key=?1 WHERE grant_id=?2",
+                params!["ff".repeat(32), sibling.grant_id],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            f.store.remote_view_grant(&operator, &sibling.grant_id),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            f.store
+                .revoke_remote_view_grant(&operator, &sibling.grant_id),
+            Err(Error::Denied(_))
+        ));
+        {
+            let c = f.store.connection().unwrap();
+            c.execute(
+                "UPDATE remote_view_grants SET device_public_key=?1 WHERE grant_id=?2",
+                params![sibling.device_public_key, sibling.grant_id],
+            )
+            .unwrap();
+        }
+        let revoked = f
+            .store
+            .revoke_remote_view_grant(&operator, &grant.grant_id)
+            .unwrap();
+        assert_eq!(revoked.state, RemoteViewGrantState::Revoked);
+        assert_eq!(revoked.revision, grant.revision + 1);
+        assert!(matches!(
+            f.store.revoke_remote_view_grant(&operator, &grant.grant_id),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            f.store
+                .remote_view_grant(&operator, &grant.grant_id)
+                .unwrap(),
+            revoked
+        );
+        assert_eq!(
+            f.store
+                .remote_view_grants(&operator, &f.workspace_id)
+                .unwrap()[0],
+            sibling
+        );
+        assert_eq!(
+            f.store
+                .authorize_remote_view(
+                    &sibling.grant_id,
+                    &f.authenticated,
+                    &f.peer_node,
+                    RemoteViewPermission::Files
+                )
+                .unwrap(),
+            sibling
+        );
+        assert!(f
+            .store
+            .authorize_remote_view(
+                &grant.grant_id,
+                &f.authenticated,
+                &f.peer_node,
+                RemoteViewPermission::Files
             )
             .is_err());
     }

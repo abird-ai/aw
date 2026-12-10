@@ -2216,14 +2216,7 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let c = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
         let branch = idle_agent_branch_in(&c, actor, session_id, branch_id)?;
-        let session = session_in(&c, session_id)?;
-        let history = project(&c, &session, &branch)?;
-        Conversation::validate_history(&session.binding.system_prompt, &history)?;
-        Ok(SessionView {
-            session,
-            branch,
-            history,
-        })
+        project_agent_view_in(&c, session_id, branch, project)
     }
 
     /// The idle branch's reconciliation flag, without reading conversation history.
@@ -5189,6 +5182,22 @@ pub(crate) fn nodes_in(c: &Connection, session: &str) -> Result<Vec<Node>> {
         .collect::<rusqlite::Result<Vec<_>>>())?;
     ids.iter().map(|n| node_in(c, session, n)).collect()
 }
+fn project_agent_view_in(
+    c: &Connection,
+    session_id: &str,
+    branch: BranchInfo,
+    project: impl FnOnce(&Connection, &SessionInfo, &BranchInfo) -> Result<HistoryState>,
+) -> Result<SessionView> {
+    let session = session_in(c, session_id)?;
+    let history = project(c, &session, &branch)?;
+    Conversation::validate_history(&session.binding.system_prompt, &history)?;
+    Ok(SessionView {
+        session,
+        branch,
+        history,
+    })
+}
+
 fn idle_agent_branch_in(
     c: &Connection,
     actor: &PrincipalId,

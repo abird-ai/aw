@@ -48,6 +48,12 @@ pub enum RemoteWorkspaceViewRequest {
     Review {
         review_id: String,
     },
+    Agents,
+    Agent {
+        store_id: String,
+        session_id: String,
+        branch_id: String,
+    },
 }
 
 impl RemoteWorkspaceViewRequest {
@@ -59,6 +65,7 @@ impl RemoteWorkspaceViewRequest {
             Self::GitList { .. } | Self::GitOpen { .. } | Self::Review { .. } => {
                 RemoteViewPermission::Git
             }
+            Self::Agents | Self::Agent { .. } => RemoteViewPermission::Agents,
         }
     }
 }
@@ -158,10 +165,9 @@ impl MachineReadRequest {
             | Self::ViewFileList { .. }
             | Self::ViewFileRead { .. } => MachineCapability::FileRead,
             Self::GitStatus | Self::ViewGitStatus => MachineCapability::GitRead,
-            Self::RemoteWorkspace { workspace } => match workspace.permission() {
-                RemoteViewPermission::Files => MachineCapability::FileRead,
-                RemoteViewPermission::Git => MachineCapability::GitRead,
-            },
+            Self::RemoteWorkspace { workspace } => {
+                MachineCapability::remote_view(workspace.permission())
+            }
             Self::Sessions => MachineCapability::SessionRead,
         }
     }
@@ -456,6 +462,11 @@ fn remote_workspace_response(
     projection: Option<&dyn RemoteWorkspaceProjection>,
     request: &RemoteWorkspaceRequest,
 ) -> Result<MachineReadResponse> {
+    if request.permission() == RemoteViewPermission::Agents {
+        return Err(Error::Denied(
+            "Agent views require authenticated remote disclosure",
+        ));
+    }
     let projection = projection.ok_or(Error::Denied(
         "remote Workspace projection was not enabled by the serving host",
     ))?;
@@ -616,8 +627,9 @@ pub fn serve_machine_service(
     let peer = store.awnet_peer_by_node_id(&opts.link.route.peer_node_id)?;
     let identity = ensure_identity(store, state_dir)?;
     let target_store_id = store.store_id()?;
+    let exchange_timeout = opts.link.route.timeout;
     let link = open_punched_quic(store, state_dir, opts.link.route)?;
-    let result = link.runtime.block_on(async {
+    let exchange = async {
         let lease = negotiate_server(
             &link.connection,
             &identity,
@@ -667,59 +679,125 @@ pub fn serve_machine_service(
                 request_sha256: request_sha256(&envelope.request)?,
                 nonce: remote_view_nonce()?,
             };
-            write_frame(&mut send, &challenge).await?;
+            write_open_frame(&mut send, &challenge).await?;
             let proof: RemoteViewReadProof = read_frame(&mut recv).await?;
-            let authenticated = authenticate_remote_view_read(
+            authenticate_remote_view_read(
                 store,
                 &peer.node_id,
                 workspace_id,
                 permission,
                 &challenge,
                 &proof,
-            )?;
-            Some((
-                authenticated,
-                permission,
-                hello.grant_id.clone(),
-                workspace_id.to_owned(),
-            ))
+            )
+            .map(|authenticated| {
+                Some((
+                    authenticated,
+                    permission,
+                    hello.grant_id.clone(),
+                    workspace_id.to_owned(),
+                ))
+            })
         } else {
             if envelope.remote_view.is_some() {
                 return Err(Error::Protocol(
                     "remote-view authorization was attached to a legacy Machine read",
                 ));
             }
-            None
+            Ok(None)
         };
-        let response = execute_read_request(
-            store,
-            &opts.actor,
-            &root,
-            &opts.git,
-            &lease,
-            &envelope.request,
-            opts.remote_workspace.as_deref(),
-        )?;
-        if let Some((authenticated, permission, grant_id, workspace_id)) = &remote_authorization {
-            let grant =
-                store.authorize_remote_view(grant_id, authenticated, &peer.node_id, *permission)?;
-            if grant.workspace_id != *workspace_id {
-                return Err(Error::Denied(
-                    "remote-view grant changed before response publication",
-                ));
+        let response = remote_authorization.and_then(|authorization| {
+            // Every protected read must be allowed by the negotiated lease,
+            // including Agent projection which never uses the service actor.
+            require_capability(
+                &lease.capabilities,
+                envelope.request.required_capability(),
+                "MachineLink lease does not grant this typed service",
+            )?;
+            if lease.expires_at <= now_secs() {
+                return Err(Error::Denied("MachineLink lease expired"));
             }
+            let response = match (&authorization, &envelope.request) {
+                (
+                    Some((authenticated, RemoteViewPermission::Agents, _, workspace_id)),
+                    MachineReadRequest::RemoteWorkspace { workspace },
+                ) => super::remote_agent_view::response(
+                    store,
+                    authenticated,
+                    workspace_id,
+                    opts.remote_workspace.as_deref(),
+                    workspace,
+                )?,
+                _ => execute_read_request(
+                    store,
+                    &opts.actor,
+                    &root,
+                    &opts.git,
+                    &lease,
+                    &envelope.request,
+                    opts.remote_workspace.as_deref(),
+                )?,
+            };
+            if let Some((authenticated, permission, grant_id, workspace_id)) = authorization {
+                let grant = store.authorize_remote_view(
+                    &grant_id,
+                    &authenticated,
+                    &peer.node_id,
+                    permission,
+                )?;
+                if grant.workspace_id != workspace_id {
+                    return Err(Error::Denied(
+                        "remote-view grant changed before response publication",
+                    ));
+                }
+                if permission == RemoteViewPermission::Agents {
+                    super::remote_agent_view::authorize_publication(
+                        store,
+                        &authenticated,
+                        &workspace_id,
+                        &response,
+                    )?;
+                }
+                if lease.expires_at <= now_secs() {
+                    return Err(Error::Denied(
+                        "MachineLink lease expired before publication",
+                    ));
+                }
+            }
+            Ok(response)
+        });
+        // After the proof exchange, an authorization refusal is a bounded
+        // result of this read, not the end of the resident Workspace service.
+        // Do not disclose private authority facts or an unapproved projection.
+        let response = match response {
+            Err(Error::Denied(_)) if protocol_version == REMOTE_WORKSPACE_SERVICE_VERSION => {
+                MachineReadResponse::RemoteWorkspace {
+                    workspace: RemoteWorkspaceResponse::Error {
+                        source_id: None,
+                        scope_id: None,
+                        code: RemoteWorkspaceErrorCode::Denied,
+                        message: "remote Workspace read denied".into(),
+                    },
+                }
+            }
+            other => other?,
+        };
+        let response_envelope = ServiceResponseEnvelope {
+            version: protocol_version,
+            lease_id: lease.lease_id.clone(),
+            request_id: envelope.request_id,
+            response: response.clone(),
+        };
+        if protocol_version == REMOTE_WORKSPACE_SERVICE_VERSION {
+            write_data_frame(&mut send, &response_envelope).await?;
+        } else {
+            write_frame(&mut send, &response_envelope).await?;
         }
-        write_frame(
-            &mut send,
-            &ServiceResponseEnvelope {
-                version: protocol_version,
-                lease_id: lease.lease_id.clone(),
-                request_id: envelope.request_id,
-                response: response.clone(),
-            },
-        )
-        .await?;
         Ok::<_, Error>(MachineServiceResult { lease, response })
+    };
+    let result = link.runtime.block_on(async {
+        tokio::time::timeout(exchange_timeout, exchange)
+            .await
+            .map_err(|_| Error::Timeout)?
     });
     link.connection
         .close(0u32.into(), b"Machine service complete");
@@ -786,8 +864,9 @@ pub fn request_machine_service(
             ));
         }
     }
+    let exchange_timeout = opts.link.route.timeout;
     let link = open_punched_quic(store, state_dir, opts.link.route)?;
-    let result = link.runtime.block_on(async {
+    let exchange = async {
         let lease = negotiate_client(
             &link.connection,
             &identity,
@@ -814,17 +893,18 @@ pub fn request_machine_service(
             domain_id: remote.grant.domain_id.clone(),
             public_key: hex(&remote.signing_key.verifying_key().to_bytes()),
         });
-        write_frame(
-            &mut send,
-            &ServiceRequestEnvelope {
-                version: protocol_version,
-                lease_id: lease.lease_id.clone(),
-                request_id: request_id.clone(),
-                request: opts.request.clone(),
-                remote_view: remote_hello,
-            },
-        )
-        .await?;
+        let request = ServiceRequestEnvelope {
+            version: protocol_version,
+            lease_id: lease.lease_id.clone(),
+            request_id: request_id.clone(),
+            request: opts.request.clone(),
+            remote_view: remote_hello,
+        };
+        if opts.remote_view.is_some() {
+            write_open_frame(&mut send, &request).await?;
+        } else {
+            write_frame(&mut send, &request).await?;
+        }
         if let Some(remote) = &opts.remote_view {
             let challenge: RemoteViewReadChallenge = read_frame(&mut recv).await?;
             if challenge.version != protocol_version
@@ -864,7 +944,12 @@ pub fn request_machine_service(
             )
             .await?;
         }
-        let response: ServiceResponseEnvelope = read_frame(&mut recv).await?;
+        let response: ServiceResponseEnvelope =
+            if protocol_version == REMOTE_WORKSPACE_SERVICE_VERSION {
+                read_data_frame(&mut recv).await?
+            } else {
+                read_frame(&mut recv).await?
+            };
         if response.version != protocol_version
             || response.lease_id != lease.lease_id
             || response.request_id != request_id
@@ -877,6 +962,11 @@ pub fn request_machine_service(
             lease,
             response: response.response,
         })
+    };
+    let result = link.runtime.block_on(async {
+        tokio::time::timeout(exchange_timeout, exchange)
+            .await
+            .map_err(|_| Error::Timeout)?
     });
     link.connection
         .close(0u32.into(), b"Machine service complete");
@@ -984,6 +1074,31 @@ mod tests {
             Some(RemoteViewPermission::Files)
         );
         assert_eq!(validate_service_mode(None, &legacy).unwrap(), None);
+        let agent = MachineReadRequest::RemoteWorkspace {
+            workspace: RemoteWorkspaceRequest::View {
+                source_id: "surface_fixture".into(),
+                scope_id: "scope_fixture".into(),
+                request: RemoteWorkspaceViewRequest::Agent {
+                    store_id: "store_fixture".into(),
+                    session_id: "session_fixture".into(),
+                    branch_id: "branch_fixture".into(),
+                },
+            },
+        };
+        assert_eq!(
+            agent.required_capability(),
+            MachineCapability::AgentViewRead
+        );
+        assert_eq!(
+            machine_service_version(&agent),
+            REMOTE_WORKSPACE_SERVICE_VERSION
+        );
+        assert!(validate_service_mode(None, &agent).is_err());
+        assert_eq!(
+            validate_service_mode(Some("ws_fixture"), &agent).unwrap(),
+            Some(RemoteViewPermission::Agents)
+        );
+        assert!(validate_service_mode(Some("ws_fixture"), &MachineReadRequest::Sessions).is_err());
     }
 
     #[test]

@@ -63,8 +63,10 @@ fn map_error(error: SurfaceError) -> RemoteWorkspaceProjectionError {
     }
 }
 
-fn request(value: &RemoteWorkspaceViewRequest) -> ViewRequest {
-    match value {
+fn request(
+    value: &RemoteWorkspaceViewRequest,
+) -> Result<ViewRequest, RemoteWorkspaceProjectionError> {
+    Ok(match value {
         RemoteWorkspaceViewRequest::Files { path } => ViewRequest::Files { path: path.clone() },
         RemoteWorkspaceViewRequest::FileSearch { query, limit } => ViewRequest::FileSearch {
             query: query.clone(),
@@ -88,7 +90,13 @@ fn request(value: &RemoteWorkspaceViewRequest) -> ViewRequest {
         RemoteWorkspaceViewRequest::Review { review_id } => ViewRequest::Review {
             review_id: review_id.clone(),
         },
-    }
+        RemoteWorkspaceViewRequest::Agents | RemoteWorkspaceViewRequest::Agent { .. } => {
+            return Err(RemoteWorkspaceProjectionError {
+                code: RemoteWorkspaceErrorCode::Denied,
+                message: "Agent views require the authenticated device principal",
+            })
+        }
+    })
 }
 
 impl RemoteWorkspaceProjection for SurfaceRemoteWorkspaceProjection {
@@ -99,6 +107,17 @@ impl RemoteWorkspaceProjection for SurfaceRemoteWorkspaceProjection {
         let caps = self.host.capabilities();
         let files = permission == RemoteViewPermission::Files;
         let git = permission == RemoteViewPermission::Git;
+        let agents = permission == RemoteViewPermission::Agents;
+        // Agent-only admission must not disclose the filesystem root label.
+        if agents {
+            return Ok(json!({
+                "schema": caps.schema, "root": {"id": "root", "label": "Agents"},
+                "source_id": caps.source_id, "view_root": {"id": caps.view_root.id, "label": "Agents"},
+                "files": false, "git_read": false, "agents": true,
+                "git_write": false, "terminals": false, "sites": [],
+                "max_terminals": 0, "terminal_lease_seconds": 0
+            }));
+        }
         Ok(json!({
             "schema": caps.schema,
             "root": caps.root,
@@ -126,7 +145,7 @@ impl RemoteWorkspaceProjection for SurfaceRemoteWorkspaceProjection {
                 Command::View {
                     source_id: source_id.to_owned(),
                     scope_id: scope_id.to_owned(),
-                    request: request(value),
+                    request: request(value)?,
                 },
             )
             .map_err(map_error)

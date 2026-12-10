@@ -205,20 +205,13 @@ fn require_capability(
     }
 }
 
-fn remote_view_capability(permission: RemoteViewPermission) -> MachineCapability {
-    match permission {
-        RemoteViewPermission::Files => MachineCapability::FileRead,
-        RemoteViewPermission::Git => MachineCapability::GitRead,
-    }
-}
-
 fn validate_remote_view_request<'a>(
     request: &RemoteViewGrantRequest,
     capabilities: impl IntoIterator<Item = &'a MachineCapability>,
     max_ttl: u64,
 ) -> Result<()> {
     if request.permissions.is_empty()
-        || request.permissions.len() > 2
+        || request.permissions.len() > 3
         || request.ttl_secs < 5
         || request.ttl_secs > max_ttl
         || max_ttl > 60 * 60
@@ -229,7 +222,7 @@ fn validate_remote_view_request<'a>(
     }
     let capabilities = capabilities.into_iter().copied().collect::<BTreeSet<_>>();
     for permission in &request.permissions {
-        if !capabilities.contains(&remote_view_capability(*permission)) {
+        if !capabilities.contains(&MachineCapability::remote_view(*permission)) {
             return Err(Error::Denied(
                 "MachineLink lease does not grant the requested remote-view surface",
             ));
@@ -293,6 +286,7 @@ pub fn identity_device_auth_transcript(
                 .map(|permission| match permission {
                     RemoteViewPermission::Files => "files",
                     RemoteViewPermission::Git => "git",
+                    RemoteViewPermission::Agents => "agents",
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -882,6 +876,30 @@ mod tests {
             &[
                 MachineCapability::IdentityAuthenticate,
                 MachineCapability::FileRead,
+            ],
+            60,
+        )
+        .is_err());
+        let agent_request = RemoteViewGrantRequest {
+            permissions: BTreeSet::from([RemoteViewPermission::Agents]),
+            ..request.clone()
+        };
+        assert!(validate_remote_view_request(
+            &agent_request,
+            &[
+                MachineCapability::IdentityAuthenticate,
+                MachineCapability::AgentViewRead
+            ],
+            60,
+        )
+        .is_ok());
+        assert!(validate_remote_view_request(
+            &agent_request,
+            &[
+                MachineCapability::IdentityAuthenticate,
+                MachineCapability::SessionRead,
+                MachineCapability::FileRead,
+                MachineCapability::GitRead
             ],
             60,
         )

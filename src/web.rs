@@ -198,51 +198,11 @@ struct AppInner {
     #[cfg(feature = "surfaces")]
     dock: Mutex<dock::Registry>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteWorkspaceTargetDescriptor {
-    pub id: String,
-    pub kind: String,
-    pub label: String,
-    pub files: bool,
-    pub git: bool,
-    pub expires_at: i64,
-}
-
 #[cfg(feature = "surfaces")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteWorkspaceTargetErrorCode {
-    SourceChanged,
-    ScopeChanged,
-    Denied,
-    Invalid,
-    Conflict,
-    Limit,
-    Unavailable,
-}
-
-#[cfg(feature = "surfaces")]
-#[derive(Clone, Debug)]
-pub struct RemoteWorkspaceTargetError {
-    pub code: RemoteWorkspaceTargetErrorCode,
-    pub message: &'static str,
-    pub source_id: Option<String>,
-    pub scope_id: Option<String>,
-}
-
-#[cfg(feature = "surfaces")]
-pub trait RemoteWorkspaceTargetRouter: Send + Sync {
-    fn descriptors(&self) -> Vec<RemoteWorkspaceTargetDescriptor>;
-    fn capabilities(
-        &self,
-        target_id: &str,
-    ) -> std::result::Result<serde_json::Value, RemoteWorkspaceTargetError>;
-    fn execute(
-        &self,
-        target_id: &str,
-        command: aw_surfaces::Command,
-    ) -> std::result::Result<serde_json::Value, RemoteWorkspaceTargetError>;
-}
+pub use aw_surfaces::{
+    RemoteWorkspaceTargetDescriptor, RemoteWorkspaceTargetError, RemoteWorkspaceTargetErrorCode,
+    RemoteWorkspaceTargetRouter,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ResourceSummary {
@@ -4774,7 +4734,8 @@ mod tests {
     }
 
     fn local_app_with_targets(
-        remote_workspace_targets: Vec<RemoteWorkspaceTargetDescriptor>,
+        #[cfg(feature = "surfaces")] remote_workspace_targets: Vec<RemoteWorkspaceTargetDescriptor>,
+        #[cfg(not(feature = "surfaces"))] remote_workspace_targets: Vec<()>,
     ) -> (Router, AppState, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("aw-local-web-test-{}", random_token().unwrap()));
@@ -4985,6 +4946,7 @@ mod tests {
             label: "Remote build host".into(),
             files: true,
             git: true,
+            agents: false,
             expires_at: 123456789,
         };
         let (router, _, root) = local_app_with_targets(vec![descriptor.clone()]);
@@ -5026,6 +4988,7 @@ mod tests {
             label: "Remote build host".into(),
             files: true,
             git: true,
+            agents: false,
             expires_at: 123456789,
         };
         let (router, _, root) = local_app_with_targets(vec![descriptor.clone()]);

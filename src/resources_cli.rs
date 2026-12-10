@@ -2810,6 +2810,24 @@ pub(crate) enum IdentityCommand {
         #[command(flatten)]
         store: IdentityStoreArgs,
     },
+    /// List recent persisted remote-view grants for one exact Workspace ID.
+    RemoteViewGrants {
+        workspace: String,
+        #[command(flatten)]
+        store: IdentityStoreArgs,
+    },
+    /// Inspect one exact persisted remote-view grant (including expired/revoked).
+    RemoteViewShow {
+        grant: String,
+        #[command(flatten)]
+        store: IdentityStoreArgs,
+    },
+    /// Revoke one exact persisted remote-view grant.
+    RemoteViewRevoke {
+        grant: String,
+        #[command(flatten)]
+        store: IdentityStoreArgs,
+    },
     /// Inspect imported portable device/OIDC bindings for one Domain ID.
     Bindings {
         /// Exact Domain ID whose imported portable bindings should be inspected.
@@ -2992,6 +3010,21 @@ pub(crate) fn identity(command: IdentityCommand) -> Result<u8> {
         IdentityCommand::ContinuityRevoke { grant, store: o } => {
             let (s, actor) = identity_store_and_actor(&o)?;
             print(&s.revoke_identity_continuity_grant(&actor, &grant)?, o.json)?;
+        }
+        IdentityCommand::RemoteViewGrants {
+            workspace,
+            store: o,
+        } => {
+            let (s, actor) = identity_store_and_actor(&o)?;
+            print(&s.remote_view_grants(&actor, &workspace)?, o.json)?;
+        }
+        IdentityCommand::RemoteViewShow { grant, store: o } => {
+            let (s, actor) = identity_store_and_actor(&o)?;
+            print(&s.remote_view_grant(&actor, &grant)?, o.json)?;
+        }
+        IdentityCommand::RemoteViewRevoke { grant, store: o } => {
+            let (s, actor) = identity_store_and_actor(&o)?;
+            print(&s.revoke_remote_view_grant(&actor, &grant)?, o.json)?;
         }
         IdentityCommand::Bindings {
             domain_id,
@@ -3759,6 +3792,7 @@ pub(crate) enum MachineReadArg {
 pub(crate) enum RemoteViewGrantArg {
     Files,
     Git,
+    Agents,
 }
 
 #[cfg(feature = "net")]
@@ -5406,6 +5440,9 @@ pub(crate) fn net(command: NetCommand) -> Result<u8> {
                     allowed.insert(match grant {
                         RemoteViewGrantArg::Files => crate::awnet::MachineCapability::FileRead,
                         RemoteViewGrantArg::Git => crate::awnet::MachineCapability::GitRead,
+                        RemoteViewGrantArg::Agents => {
+                            crate::awnet::MachineCapability::AgentViewRead
+                        }
                     });
                 }
                 let result = crate::awnet::serve_identity_auth(
@@ -5997,10 +6034,11 @@ pub(crate) fn net(command: NetCommand) -> Result<u8> {
                 {
                     if !allowed.contains(&crate::awnet::MachineCapability::IdentityAuthenticate)
                         || (!allowed.contains(&crate::awnet::MachineCapability::FileRead)
-                            && !allowed.contains(&crate::awnet::MachineCapability::GitRead))
+                            && !allowed.contains(&crate::awnet::MachineCapability::GitRead)
+                            && !allowed.contains(&crate::awnet::MachineCapability::AgentViewRead))
                     {
                         return Err(Error::Config(
-                                "--remote-view-workspace requires --grant identity-authenticate and file-read and/or git-read"
+                                "--remote-view-workspace requires --grant identity-authenticate and file-read, git-read and/or agent-view-read"
                                     .into(),
                             ));
                     }
