@@ -454,6 +454,7 @@ impl Reader {
     ) -> (Self, JoinHandle<()>) {
         const PIPE_BUFFER: usize = 16 * 1024;
         const SINK_BATCH: usize = 64 * 1024;
+        const SINK_FLUSH_DELAY: Duration = Duration::from_millis(20);
         const SINK_QUEUE: usize = 4;
 
         let state = Arc::new(Mutex::new(CaptureState::default()));
@@ -506,10 +507,16 @@ impl Reader {
                 Vec::new()
             };
             let mut buffer = [0u8; PIPE_BUFFER];
+            let flush = sleep_until(Instant::now());
+            tokio::pin!(flush);
             let mut failed = loop {
-                tokio::select! {
+                // A quiet, open pipe must publish small logs too. Start the
+                // deadline on the first byte, not on every read. Empty
+                // batches never arm/poll a periodic timer.
+                let flush_batch = tokio::select! {
                     biased;
                     _ = reader_stop.notified() => break true,
+                    _ = &mut flush, if !batch.is_empty() => true,
                     read = input.read(&mut buffer) => match read {
                         Ok(0) => break false,
                         Ok(n) => {
@@ -517,22 +524,26 @@ impl Reader {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .append(&buffer[..n]);
-                            if let Some(ref tx) = sender {
-                                batch.extend_from_slice(&buffer[..n]);
-                                if batch.len() >= SINK_BATCH {
-                                    let full = std::mem::replace(
-                                        &mut batch,
-                                        Vec::with_capacity(SINK_BATCH),
-                                    );
-                                    if tx.send(full).await.is_err() {
-                                        sender = None;
-                                        break true;
-                                    }
+                            if sender.is_some() {
+                                if batch.is_empty() {
+                                    flush.as_mut().reset(Instant::now() + SINK_FLUSH_DELAY);
                                 }
+                                batch.extend_from_slice(&buffer[..n]);
                             }
+                            batch.len() >= SINK_BATCH
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break true,
+                    }
+                };
+                if flush_batch {
+                    let Some(ref tx) = sender else {
+                        break true;
+                    };
+                    let full = std::mem::replace(&mut batch, Vec::with_capacity(SINK_BATCH));
+                    if tx.send(full).await.is_err() {
+                        sender = None;
+                        break true;
                     }
                 }
             };
@@ -2139,6 +2150,40 @@ mod tests {
         fn finish(&mut self) -> std::result::Result<(), SinkError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn reader_publishes_small_sink_batches_while_pipe_is_open() {
+        let retained = Arc::new(Mutex::new(Vec::new()));
+        let (mut producer, input) = tokio::io::duplex(64);
+        let (reader, task) = Reader::start(input, Some(Box::new(RecordingSink(retained.clone()))));
+
+        for (chunk, expected) in [
+            (b"one".as_slice(), b"one".as_slice()),
+            (b"two".as_slice(), b"onetwo".as_slice()),
+        ] {
+            producer.write_all(chunk).await.unwrap();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if retained.lock().unwrap().as_slice() == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("small batch must be retained before EOF");
+            assert!(!reader.snapshot().closed);
+        }
+
+        producer.write_all(b"end").await.unwrap();
+        drop(producer);
+        task.await.unwrap();
+        assert_eq!(retained.lock().unwrap().as_slice(), b"onetwoend");
+        let snapshot = reader.snapshot();
+        assert!(snapshot.closed);
+        assert!(!snapshot.read_failed);
+        assert_eq!(snapshot.total_bytes, 9);
     }
 
     #[tokio::test]
