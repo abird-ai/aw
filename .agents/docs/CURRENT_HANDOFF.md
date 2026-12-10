@@ -1,5 +1,15 @@
 # Current handoff — aw live programmable harness and DL-200 R6
 
+**Current cut: 10 December 2026.** Start at [the comprehensive takeover](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md) and [complete history, original design catalog and open-work index](AW-HISTORY-THROUGH-2026-12-10.md). [Copy-ready next-agent prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+
+Signed implementation checkpoint `d8a4cde4f1c203e5f8cb848cca65b34716682784` (or descendant). The four later checkpoints after `9f37b92` are now committed: pinned repository worker (`63ad532`), shared Process short-output flush (`c4fc33b`), application-side draft PR and hard worker-loss fixture (`4fbdbe7`), and native explicit unstarted text Input recovery (`d8a4cde`). The following documentation commit records this handoff. Verify the actual remote and checkout; no new commit/push without fresh explicit authorization.
+
+[Next checkpoint](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-next-implementation-checkpoint--durable-unanswered-required-question): durable recovery of a still-unanswered required question after owner loss; reuse the original Actor/Turn/Tool and actual journal continuation boundaries. [Current product and phase status](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#7-current-actual-phase-and-product-parity-status). Live source uses SQLite schema 77; inherited schema-33 wording is stale. The new checkpoints do not change schema. No external publication, deployment, paid provider or upstream benchmark is qualified merely by the local fixture.
+
+Read AGENTS.md and the plan conventions first. L5 only for authoring; existing main; reserved .agents/plans/ux/ stays opaque including staging. The remaining material below is retained historical context, not the current starting instruction.
+
+## Earlier pointer — 9 December 2026
+
 Read the [9 December handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md) and its [history and complete commit index](AW-HISTORY-THROUGH-2026-12-09.md). The stock Linux foreground CLI checkpoint is signed `75e8f17`. Its parent `313bb44` is the verified published checkpoint. The implementation and handoff are retained on L5’s local `main` by request. The [starting prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#starting-prompt) includes the repository, verification command and first work item.
 
 The [parity tables](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#codex-and-pi-product-status) distinguish runnable local workflows from milestone, interoperability and release gates. The [next checkpoint](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#next-checkpoint) is isolated descendant cancellation and inspection of the original Job after loss of its owner during execution. Both fresh-CLI recovery of a settled SQLite Turn and foreground execution without persistent state passed on unprivileged Linux.

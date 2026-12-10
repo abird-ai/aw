@@ -828,7 +828,8 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] Ask a tool-free side question on a live private web Turn and recover its reply on that owner while a foreground Process runs. Side attempts have separate journaled usage and the main transcript stays unchanged. [Stock workflow](../../../examples/sdk-client/test_web_side.py)
 - [x] Approve one original native text write before it starts on a private Linux web owner. The [stock coding workflow](../../../examples/sdk-client/test_web_approval.py) repaired a failing test, declined a revert and recovered both decisions after restart. Five loopback provider requests.
 - [x] Review the original and proposed text on the browser approval card. After the approved edit passes its repository test, open its Git Review and recover that snapshot by ID after another editor changes the file.
-- [ ] Resume still-unanswered required work after owner loss under fresh authority, and complete direct prompt recovery before dispatch.
+- [x] `d8a4cde` — Qualify explicit recovery of an accepted unstarted private text Input on the original native receipt/Turn anchor with fresh admission and exact retained client payload; reject changed identity and a second recovery attempt. [Executed workflow](CODEX_PARITY.md#explicit-recovery-of-an-unstarted-direct-text-input)
+- [ ] Resume still-unanswered required work after owner loss under fresh authority; qualify remaining direct-prompt recovery profiles and browser/IDE recovery gestures.
 - [x] Attach or paste media on the private browser Actor, recover its original Turn after a lost response, and download the same bytes after owner restart. [Stock check](../../../examples/sdk-client/test_web_attachments.py)
 - [x] Pin a caller-selected final schema to the private Actor Input. Recover the original validated value or validation failure and all reported usage after owner restart through the browser and the attached Rust client. [Executed workflow](../../../examples/sdk-client/test_web_structured.py)
 - [ ] Qualify image-only understanding on a live vision model.
@@ -848,7 +849,10 @@ Current product priority follows the [Codex-style daily coding delivery plan](CO
 - [x] Expose and qualify native/real-editor queued follow-ups and exact question decisions; native cold resume and original receipt recovery. [Executed workflows](CODEX_PARITY.md#ide-queued-follow-ups-and-question-decisions)
 - [x] Expose the existing exact native tool approval decisions in the SDK/CLI and real editor; qualify write repair, decline, stale conditional write, trusted Bash and cold receipt lookup. [Executed workflows](CODEX_PARITY.md#native-and-ide-tool-approval)
 - [x] Qualify typed IDE Turn/Process/Graph observation, finite output inspection, keyed stdin/EOF/cancellation, admitted follow-up Turn and cold operation recovery. [Executed workflows](CODEX_PARITY.md#typed-ide-job-observation-and-control)
-- [ ] Qualify the isolated hosted task with recoverable draft PR publication.
+- [x] `63ad532` — Qualify an operator-provisioned pinned isolated repository worker, real failing/passing tests, original Input/Turn recovery and matching Git Review after settled restart. [Executed workflow](CODEX_PARITY.md#pinned-isolated-repository-worker)
+- [x] `4fbdbe7` — Qualify explicit application-side draft publication from an independently reviewed/published head, original task and approval digest, decline, lost response and exact original PR lookup without replay on the disposable Git/HTTP service. [Executed workflow](CODEX_PARITY.md#explicit-reviewed-draft-publication)
+- [x] `4fbdbe7` / `c4fc33b` — Qualify hard worker loss during the isolated repair: live short output, original interrupted Input/Turn and journaled logs, descendant retirement, inspectable Git result, new submission/publication refusal and no replay. [Executed workflow](CODEX_PARITY.md#hard-worker-loss-recovery-during-the-isolated-repair)
+- [ ] Qualify the selected live repository connector, external head publication and actual hosted deployment.
 
 - [ ] Migrate remaining callers and legacy data incrementally; preserve the working foundation default and normal startup.
 - [ ] Apply actual component migrations/adapters through their existing owners and shared compatibility rules.

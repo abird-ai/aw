@@ -23,6 +23,10 @@ UX plan and frozen physical Sandbox implementation remain outside this work.
 
 ## Start here
 
+**Current takeover (10 December 2026):** [full comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md) · [history and original design catalog](../../docs/AW-HISTORY-THROUGH-2026-12-10.md) · [copy-ready next-agent prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md). The signed M1 exit at `0ea8293` qualifies its supported profiles. The four later implementation checkpoints after `9f37b92` are now signed and committed through `d8a4cde`, including pinned worker, reviewed draft publication fixture, hard owner-loss and unstarted native text recovery. The following documentation commit records this handoff. The next local coding gate is unanswered required-question continuation after owner loss. Use the live [CODEX_PARITY](CODEX_PARITY.md), [FOUNDATIONS](FOUNDATIONS.md) and [TODO](TODO.md) for exact scoped status. The long status in the original header is historical, not a new instruction to finish HP-1.
+
+Earlier design/recovery record:
+
 Current checkpoint, original design and full available historical context:
 [November 30 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md).
 Copy-ready continuation: [November 30 next-agent prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).

@@ -446,8 +446,198 @@ browser, one-shot SDK subprocess per conditional read. The initial
 typed Job surface is qualified for the tested Linux owner profiles;
 full product parity is not claimed.
 
-Next: isolated hosted execution and recoverable draft PR publication
-under the original owner and explicit external write authority.
+#### Pinned isolated repository worker
+
+`63ad532` — The existing private Bash profile optionally selects `initial_git_base`.
+The reusable `aw_git::source_driver::verify_pinned_checkout` checks an
+operator-provisioned standalone detached checkout at that exact commit,
+using the existing source restore verifier for the complete Git-normalized
+index/worktree and physical namespace. It refuses alternate/replacement
+objects, submodules, hidden entries, extra ignored files and changed
+base/mapping. The profile requires private checkout custody and read-only
+Git metadata. Runtime mounts and Bash remain pinned by the existing
+prepared sandbox; no new Agent loop, source grant, provisioning mutation,
+receipt ledger, or storage schema. The check is startup-only; the
+operator excludes external writers and shared mount/hard-link aliases.
+Native non-Bash tools retain their separate grants.
+
+The stock [hosted repository fixture](../../../examples/sdk-client/test_hosted_task.py)
+passed on an unprivileged (UID 1000) L5 KVM guest, Linux 7.3.7,
+Bubblewrap 0.12.0, with no host mounts or external network device.
+An independent non-local Git clone at the approved commit rejected
+wrong-base, ignored-file and broad writable-root admission with zero
+provider requests. A private SQLite-backed owner granted Bash and its
+existing Job controls, with read-only Git metadata, read-only test
+script, writable source/build directories and no network. The actual
+test failed, a Bash call repaired one line, and the identical test
+passed. The first test and retest each appended one marker; the original
+repository and host-private sibling were unchanged.
+
+The consumer saved the original Input, owner origin, checkout/base,
+profile digest and effective tool list before submission. It discarded
+the initial response and attached to the original Input while the
+owner continued. Four loopback provider calls, three actual Bash
+calls; the settled result includes the failed/passed test output.
+The original Session reopened under read-only tool grants without
+another call, recovered the exact receipt/Turn, and reobserved the
+identical Git Review digest and lines. The dirty checkout was refused
+as a fresh pinned-base startup. The outer connector also passed
+`--admission-only`. All 35 real Git tests, strict affected Git/CLI
+Clippy, and full and reduced web/client CLI builds passed (two
+existing reduced-build dead-code warnings).
+
+This is the first hosted workflow cut: operator-provisioned local
+isolated execution and recovery after consumer disconnect and settled
+owner restart. It does not qualify remote dispatch, a hosted scheduler,
+recovery from a crash during the repair, unjournaled finite bytes after
+owner loss or external PR publication.
+
+#### Explicit reviewed draft publication
+
+`4fbdbe7` — The [application-side publisher](../../../examples/sdk-client/publish_draft.py)
+uses the stock instance-pinned native client to recover the original
+Input and completed Turn, not to submit another task. It takes an
+independently reviewed, separately published commit on a unique
+`aw/<key>` head, exact repository ID, base/head SHA, selected Review
+identity and draft text. The operator owns commit preparation, signing,
+branch publication and repository credentials. The publisher checks
+the original durable receipt, remote repository/ref/ancestry facts and
+absence of an existing PR, then returns an approval digest over the
+exact proposal and task witness. Confirmation rechecks that digest and
+exclusively records/fsyncs the original private intent before external
+dispatch. Decline writes only the local decision.
+
+The bounded GitHub-shaped REST adapter keeps credentials outside AW,
+sends a draft create once and inspects the original head and intent
+commitment after response loss. An exact result identifies the repository,
+PR ID/number and approved base/head. Missing, changed or ambiguous
+results do not permit a second POST. Current read authority suffices
+for repository lookup; local decline needs no external credential.
+No new core tool, Agent, Store schema or execution receipt ledger.
+
+The [combined hosted fixture](../../../examples/sdk-client/test_draft_pr.py)
+passed twice in the unprivileged L5 Linux 7.3.7 KVM guest with
+Bubblewrap 0.12.0. It reused the actual isolated repair and cold Turn/
+Review recovery (four provider calls), then an independent disposable
+clone committed only the reviewed source file; its committed patch
+matched the original worker's tracked patch. Its explicitly published
+head lived in a local bare repository. A loopback GitHub-shaped HTTP
+service read the real refs and recorded a draft before dropping the
+response. Fresh publisher processes recovered the same original
+repository, PR ID and exact head. Changed approval, stale head,
+changed original Input and explicit decline caused zero create requests.
+A mismatched observed head remained unknown. A second dropped request
+with no created PR remained unknown and could not be replayed. The
+final run also verified ordinary HTTP 201 and its exact recovery:
+three create requests over distinct authorized keys, two created drafts,
+no duplicate and no extra model call. Local decline was readable without
+a repository endpoint or token.
+
+The current profile requires an already published head and independently
+reviewed committed diff; the selected original Review ID is not itself
+authority or proof of the commit. GitHub's create endpoint does not offer
+an atomic expected-SHA condition in this adapter. Operator exclusion of
+external writers remains required; changed facts after dispatch remain
+uncertain. The private intent must survive in its original directory.
+The real GitHub credential/API path, external branch publication
+workflow, hard worker-loss reconciliation and actual hosted deployment
+remain separate gates.
+
+#### Hard worker-loss recovery during the isolated repair
+
+`4fbdbe7` / `c4fc33b` — The existing hosted fixture now has an `--owner-loss` scenario. It
+runs the original failing check and starts one background repair,
+whose descendant writes the repaired line and a unique log/marker,
+then blocks with HUP/TERM ignored. The attached reader obtains the
+exact stdout bytes by the canonical Process reference and absolute
+offset. The original Turn journals a Bash handoff and a running
+`jobs_get` observation, including the log, before the next provider
+request is held. The fixture opens a pidfd for the identified live
+descendant and kills only the original owner with SIGKILL.
+
+This exposed a shared Process output bug: a short batch in an open
+pipe reached the in-memory capture but not the retained output sink
+until 64 KiB or EOF. The shared reader now flushes on the first-byte
+deadline (20 ms, subject to existing sink backpressure), or the
+existing 64 KiB threshold, and still flushes on EOF/stop. No idle
+periodic polling, additional writer, or storage dependency.
+A focused reader regression verifies multiple short batches before
+EOF and complete final accounting.
+
+The stock fixture passed in the unprivileged Linux 7.3.7 L5 KVM guest
+with Bubblewrap 0.12.0. The observed descendant retired. Reopening
+the same Store, Session and Agent through a new private socket
+(the existing owner refuses a leftover pathname) recovered the
+original interrupted Input receipt, failed Turn, original failed
+test output, Bash handoff and last running Process observation.
+Typed Turn inspection retained provider-dispatch uncertainty and
+reconciliation required. The dead owner's finite Job was unavailable
+to the replacement owner; no terminal receipt or additional retained
+bytes were invented. The visible repair and its Git Review were
+inspectable, but a new submission was fenced and the actual publisher's
+task-witness gate refused the interrupted result. Four fixture provider
+calls, one repair marker, one failed check, no passing retest and no
+automatic replay or publication. The complete settled repair/draft
+publication fixture also passed after the shared reader change.
+
+All 15 Process library tests and 29 adapter Process tests passed,
+strict affected Process/CLI Clippy passed, and full/reduced CLI builds
+passed (the reduced build retains two existing dead-code warnings).
+The original Process library run lacked the configured test Bash;
+rerunning with the installed AW_BASH passed the entire group.
+
+#### Explicit recovery of an unstarted direct text Input
+
+`d8a4cde` — The private Linux native owner offers `prompt-resume` and
+`Command::ResumePrompt { original, expected_revision }` through the
+existing ordinary command adapter. The client keeps the exact original
+plain-text Input; the current view revision and owner instance are
+separate from its original fingerprint.
+
+Exclusive Store recovery distinguishes an Accepted Input retired after
+owner loss before dispatch from Prepared-only, withdrawn and uncertain
+Inputs. Under the existing writer, branch and future-admission fences,
+one fresh deterministic admission (`wi_resume_...`) retains the original
+web receipt/key, branch/head/revision, writer epoch, next Turn and payload
+hash. The old rejected admission is immutable. The original provider
+identity is exact except for a fresh grant revision; the ordinary Actor
+and provider-selection path remains authoritative. The existing receipt
+projection follows the exact new admission by the original receipt;
+no new Store schema or operation ledger. Normal Prompt replay and
+PromptStatus still never wake work. A second recovery attempt is refused.
+
+The [native regression](../../../src/web/native.rs) admitted the real
+original Actor Input, dropped the original owner before dispatch, and
+reopened the same on-disk Store. A real framed Unix socket and aw-client
+observed the original interrupted receipt, rejected altered text and a
+stale current view, explicitly resumed and recovered its exact final
+Turn. One provider call, one Turn, one original rejected admission and
+one settled fresh admission. The [Store regression](../../../crates/aw-store/src/coordination.rs)
+also refused a changed provider/payload, recovered the new admission's
+interrupted receipt after a second reopen, and refused another recovery
+attempt. These are actual Store/Actor/SDK tests, not an end-to-end
+SIGKILL-before-dispatch stock CLI race test. All 56 aw-client tests and
+three doc tests, 14 native web tests and 50 Actor-owner tests passed.
+Stock executable steering, required-question answer and queued
+follow-up cold resume passed. Strict affected Clippy, full CLI and
+reduced web/client builds passed; the reduced build emitted its
+feature-cut dead-code warnings.
+
+This initial recovery profile requires application-retained text,
+an owned saved Session, exclusive local Linux owner and original
+unstarted acceptance evidence. It does not cover legacy unproven
+receipts, prepared-only/dispatching effects, media/schema, unsaved
+prompts or an unanswered required question's in-flight continuation.
+The browser/IDE resume gesture and retained recovery metadata remain
+consumer work. The current required-question wait is process-local;
+persist a safe continuation before claiming recovery of the same
+in-flight Turn, never manufacture a replacement question or replay
+its completed tools.
+
+Next: required-question safe continuation and remaining Codex
+acceptance. The selected external repository connector and actual hosted
+deployment gates still require explicit operator-provided authority and
+environment.
 
 - **Isolated execution.** Wire an explicitly advertised sandbox profile through the ordinary command, Job and descendant process owner. Reuse the existing root validation, Bubblewrap launcher and cancellation custody. Qualify a writable workspace, a denied outside write, configured network restrictions, descendant cleanup and original receipt recovery on real Linux. Report unavailable when the selected backend cannot enforce policy. The operator's trusted shell keeps its explicit meaning. Verify macOS and Windows independently before claiming those hosts. [Sandbox policy](../../../crates/aw-tools/src/sandbox.rs) · [Linux launcher](../../../crates/aw-tools/src/sandbox_linux.rs)
 - **IDE workflow.** Start with a thin VS Code client. Send an explicitly selected document, range, unsaved text and version/digest to the same owner. Stream work and decisions through the same interaction contract. Preview the exact diff and apply through the editor's version-checked edit so concurrent typing produces a visible conflict. For worktree handoff, capture a pinned base, staged and unstaged edits and selected untracked files. Show conflicts at a changed base and preserve the original checkout. [Git Review and managed worktrees](../../../crates/aw-git/src/lib.rs) · [Dirty source capture](../../../crates/aw-git/src/source_driver.rs)

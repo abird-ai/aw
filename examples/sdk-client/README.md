@@ -598,3 +598,155 @@ To exercise both consumers against a stock owner with a local provider fixture, 
 scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example alarm
 python3 -B examples/sdk-client/test_owner_alarm.py --aw target/debug/aw --alarm target/debug/examples/alarm
 ```
+
+
+## Qualify a pinned isolated repository worker
+
+On Linux with Bubblewrap and user/mount/network namespace support,
+set `AW_TEST_BWRAP`, `AW_TEST_BASH` and `AW_TEST_RUNTIME_DIRS` as for
+`test_sandbox_bash.py`. The same stock owner profile accepts
+`initial_git_base`; the operator provisions the standalone detached
+checkout. Run:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw target/debug/aw
+```
+
+The fixture rejects a wrong commit, ignored foreign file and writable
+Git metadata before model dispatch. It then starts the private owner
+with its sandboxed Bash and existing Job controls, saves the original
+Input and environment selection, discards the submission reply, and
+observes a failing test, one repair and the passing retest. It reopens
+the original Session with read-only tool authority and recovers the
+same Turn, journaled logs and Git Review content/identity without
+another model request. Use `--admission-only` to exercise startup
+without a kernel sandbox launch. See [profile contract](../../.agents/docs/CLI.md#pin-an-isolated-repository-workers-initial-checkout).
+
+To exercise hard owner loss during the repair, use the same fixture
+and runtime with `--owner-loss`:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw target/debug/aw --owner-loss
+```
+
+The test observes a live short stdout page and a journaled running
+Process receipt before killing the owner. It verifies descendant
+retirement, original interrupted Input/Turn recovery on a new private
+socket, retained failed-test and running-Job observations, current Git
+Review, new-submission fencing and publication refusal. A visible
+repair does not establish completed execution or passing tests.
+Finite output not journaled or copied before owner loss is not
+guaranteed recoverable; the old JobManager's stream may be unavailable.
+
+These fixtures qualify an operator-provisioned worker, not a hosted
+scheduler, remote repository credential setup, or complete durable
+finite-stream retention after owner loss.
+
+### Publish a reviewed draft
+
+The [operator-side publisher](publish_draft.py) consumes the original
+private task record (the hosted example's `original.json`), current
+authorized owner, and an independently reviewed **already published**
+head. The operator prepares, reviews, signs and publishes that commit
+separately; this example has no Git push, merge or Agent submission
+operation. Keep the task, plan and publication intents in a private
+operator directory outside all worker mounts. Use one retained state
+directory and one unique UUID per approved publication.
+
+The version-1 plan contains:
+- `key`: canonical UUID; the exact remote head branch must be `aw/<key>`.
+- `owner`, `repo`, `repo_id`: exact GitHub repository coordinates and numeric ID.
+- `base_ref`, `base_sha`, `head_sha`: ordinary named base and full 40-character
+  commit IDs. The same-repository head must descend from the exact base.
+- `turn_id`, `review_id`: original completed Turn and the operator-selected
+  Git Review ID. The operator must review the full committed delta;
+  the Review ID is a correlation, not a grant or proof of commit content.
+- `title`, `body`: exact human-approved PR text, without a reserved
+  publication marker.
+
+Set `version: 1`. Supply an explicit `AW_DRAFT_PR_TOKEN` only to the
+publisher process, not to the Agent, worker or saved plan. The GitHub
+REST adapter uses verified HTTPS to the fixed API origin, no redirects,
+credential discovery or automatic POST retry. Choose the minimum
+repository-specific read and pull-request write grants. For inspection,
+use only current read authority.
+
+```sh
+# The path must be <key>.json in the retained private operator directory.
+python3 examples/sdk-client/publish_draft.py review \
+  --state "$INTENT" --plan "$PLAN" --task "$TASK" --aw "$AW" --socket "$SOCKET"
+# Inspect the exact repository/base/head and original task; review the commit.
+# Pass the approved digest, or use decline instead of publish.
+python3 examples/sdk-client/publish_draft.py publish \
+  --state "$INTENT" --plan "$PLAN" --task "$TASK" --aw "$AW" --socket "$SOCKET" \
+  --approval-sha256 "$DIGEST"
+# Read the same original intent; no task/owner or write permission required.
+python3 examples/sdk-client/publish_draft.py recover --state "$INTENT"
+```
+
+Review verifies the original idle Agent's exact Input fingerprint and
+settled completed Turn without dispatch, verifies the remote repository,
+refs and ancestry, and requires no existing PR for that head. Confirmation
+repeats those checks, matches the approved digest, and exclusively creates
+and fsyncs the immutable intent before the external request. The unique
+head and original intent commitment are included in the draft proposal.
+Lookup verifies the repository, original head/base SHAs and refs, exact
+title/body marker and draft state. Missing, ambiguous, inaccessible or
+changed facts remain unknown; never delete an intent or change its
+directory/key to retry. A local decline is recoverable without credentials.
+
+This narrow API does not provide a remote compare-and-set between the
+last ref read and PR creation. The operator must exclude concurrent
+repository/ref/PR writers during admission. A mismatch after dispatch
+requires inspection, not automatic close, overwrite or retry. A moved
+base/head or edited draft can make exact recovery unavailable.
+The local application intent is not an AW execution receipt or a copy of
+the remote service's publication state.
+
+The optional real-worker regression uses the same Linux guest/runtime
+requirements as the preceding fixture:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_draft_pr.py --aw target/debug/aw
+```
+
+It stages only the reviewed repair in an independent disposable clone,
+publishes the fixture head to a local bare repository, and runs the actual
+publisher against a loopback GitHub-shaped service backed by those real
+Git refs. It covers normal creation, a committed draft with a dropped
+response, missing outcome, changed ref/receipt, refusal and exact lookup
+from fresh processes. This is not a live GitHub authentication or API
+qualification and creates no external PR.
+
+
+## Explicitly resume an unstarted original text Input
+
+Retain the complete original `--attach-submit` JSON (including its
+original Input revision) in private application custody. Inspect the
+receipt after exclusive owner restart. For a proven unstarted private
+text Input only, use the current snapshot instance and idle revision
+in the ordinary typed command adapter. For example, given the original
+submission file and the current snapshot from the explicitly selected
+socket:
+
+```sh
+aw attach --server-socket "$SOCKET" --attach-snapshot > "$SNAPSHOT"
+jq -n --slurpfile original "$ORIGINAL" --slurpfile view "$SNAPSHOT" \
+  '{expected_instance:$view[0].instance, command:{op:"resume_prompt",
+     expected_revision:$view[0].revision, original:$original[0].input}}' \
+  | aw attach --server-socket "$SOCKET" --attach-command
+```
+
+This is an explicit recovery action, not an automatic retry. Review the
+original interrupted receipt and confirm its exact original target before
+invoking it. Only the transport instance and current idle view revision
+are refreshed. The original Input fingerprint, receipt and Turn anchor
+remain fixed. The old admission is retained and a single separate fresh
+admission is recorded. Refusal does not grant permission to send the
+text with a new key. A changed provider, anchor, payload, uncertain
+dispatch or a second owner loss remains outside this recovery profile.
+See [the native contract](../../.agents/docs/LOCAL-PROTOCOL.md#explicit-recovery-of-an-unstarted-saved-text-input).
+
+The SDK/Store regression exercises actual accepted Actor delivery,
+exclusive SQLite reopen, a framed Unix socket, explicit recovery and
+the linked settled result, not a provider retry.
