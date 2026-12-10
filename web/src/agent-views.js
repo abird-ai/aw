@@ -47,9 +47,11 @@ function freezeJson(value) {
   return value;
 }
 
-function snapshotCopy(reply, target) {
-  if (!reply || Object.keys(reply).length !== responseFields.length
-    || responseFields.some(key => !Object.hasOwn(reply, key)) || !sameTarget(reply, target)
+function snapshotCopy(reply, target, remote) {
+  const fields = remote ? [...responseFields, "omitted_turns"] : responseFields;
+  if (!reply || Object.keys(reply).length !== fields.length
+    || fields.some(key => !Object.hasOwn(reply, key)) || !sameTarget(reply, target)
+    || (remote && (!Number.isSafeInteger(reply.omitted_turns) || reply.omitted_turns < 0))
     || typeof reply.title !== "string" || typeof reply.branch_name !== "string"
     || typeof reply.head !== "string" || encoder.encode(reply.head).length > 128
     || typeof reply.revision !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(reply.revision)
@@ -68,7 +70,7 @@ function snapshotCopy(reply, target) {
     throw new Error("Invalid exact read-only Agent response.");
   }
   // Fixed public field order also makes equivalent envelope key order harmless.
-  const encoded = JSON.stringify(Object.fromEntries(responseFields.map(key => [key, reply[key]])));
+  const encoded = JSON.stringify(Object.fromEntries(fields.map(key => [key, reply[key]])));
   const bytes = encoder.encode(encoded).length;
   if (bytes > AGENT_VIEW_LIMITS.snapshotBytes) {
     throw new Error("Read-only transcript exceeds the 4 MiB display limit.");
@@ -205,7 +207,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
         discard(entry, "expired", "Read-only reply expired; refresh to revalidate access.");
         return false;
       }
-      const data = snapshotCopy(reply, entry.view.target);
+      const data = snapshotCopy(reply, entry.view.target, entry.view.remote);
       const expiresAt = started + data.snapshot.expires_in_ms;
       // Validation/copying is bounded work, but it can still consume the last
       // moments of a grant. Recheck at publication, not only at network return.
@@ -239,7 +241,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
           const sameAuthority = entry.authorityKey === null
             ? other.authorityKey === null
             : other.authorityKey === entry.authorityKey;
-          if (sameAuthority && sameTarget(other.view.target, entry.view.target)) {
+          if (sameAuthority && other.view.remote === entry.view.remote && sameTarget(other.view.target, entry.view.target)) {
             tokens.push(invalidate(other, "error", "Read-only Agent access denied; refresh after permission is restored."));
           }
         }
@@ -258,7 +260,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     return accepted;
   }
 
-  function openWithReader(target, reader, authorityKey) {
+  function openWithReader(target, reader, authorityKey, remote = false) {
     if (disposed) throw new Error("Read-only views have been disposed.");
     if (typeof reader !== "function") throw new Error("Read-only Agent view needs a reader.");
     if (authorityKey !== null && (typeof authorityKey !== "string" || !authorityKey
@@ -268,7 +270,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     const exact = targetCopy(target);
     if (entries.size >= AGENT_VIEW_LIMITS.views) throw new Error("At most 8 read-only Agent views may be open.");
     const id = `agent-view-${allocate()}`;
-    const view = Object.freeze({ id, target: exact, delegated: authorityKey !== null,
+    const view = Object.freeze({ id, target: exact, delegated: authorityKey !== null && !remote, remote,
       snapshot: null, status: "idle", error: "",
       pending: false, refreshAt: 0, expiresAt: null, find: emptyFind(),
       viewport: Object.freeze({ top: 0, left: 0, follow: false }), selection: null });
@@ -281,6 +283,10 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     open(target) { return openWithReader(target, read, null); },
     openDelegated(target, delegatedRead, authorityKey) {
       return openWithReader(target, delegatedRead, authorityKey);
+    },
+    openRemote(target, remoteRead, authorityKey) {
+      if (!authorityKey) throw new Error("Remote Agent view requires an exact reader binding.");
+      return openWithReader(target, remoteRead, authorityKey, true);
     },
     get(id) { expire(); return entries.get(id)?.view || null; },
     list() { expire(); return Object.freeze(Array.from(entries.values(), entry => entry.view)); },

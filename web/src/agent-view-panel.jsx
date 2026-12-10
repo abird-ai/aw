@@ -168,7 +168,7 @@ export function AgentViewPanel(props) {
     <section class="pinned-agent-panel" data-agent-view-id={props.id} hidden={!props.active} aria-label={`Read-only Agent view ${title()}`}>
       <div class="surface-bar pinned-agent-bar">
         <span class="surface-path">{title()}{props.snapshot ? ` · ${props.snapshot.branch_name}` : ""}</span>
-        <span class="surface-badge">read only</span>
+        <span class="surface-badge">{props.remote ? "remote · read only" : "read only"}</span>
         <Show when={props.delegatable && props.recipients?.length}>
           <select class="agent-delegate-recipient" value={recipient()} onChange={event => setRecipient(event.currentTarget.value)}
             aria-label={`Recipient for ${title()}`} disabled={props.delegating}>
@@ -200,7 +200,7 @@ export function AgentViewPanel(props) {
         <button class="mini-icon" type="button" onClick={() => jump(1)} disabled={!count()} aria-label={`Next match in ${title()}`}><Icon name="chevronDown" size={13} /></button>
       </div>
       <div class="agent-view-state" role="status">
-        {props.error || (props.pending ? "Checking read access…" : props.snapshot?.needs_inspection ? "History needs inspection. Viewing takes no recovery action." : "Pinned branch · Agent unchanged")}
+        {props.error || (props.pending ? "Checking read access…" : props.snapshot?.needs_inspection ? "History needs inspection. Viewing takes no recovery action." : props.remote ? "Pinned remote committed branch · Local Agent unchanged" : "Pinned branch · Agent unchanged")}
       </div>
       <div class="chat-scroll pinned-agent-scroll" ref={scroller} onScroll={() => { if (props.active && props.snapshot) props.onViewport({ top: scroller.scrollTop, left: scroller.scrollLeft, follow: false }); }}>
         <Show when={props.snapshot} fallback={<div class="navigator-empty">{props.error || "Loading authorized read-only view…"}</div>}>

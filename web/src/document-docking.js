@@ -556,7 +556,7 @@ export function createAgentDocking({
 
   async function send(viewId, recipientId, { external = false } = {}) {
     const initial = agentViews.get(viewId);
-    if (disposed || !initial?.snapshot || initial.pending || initial.status !== "ready"
+    if (disposed || !initial?.snapshot || initial.remote || initial.pending || initial.status !== "ready"
       || !validTarget(initial.target) || !opaqueIdSyntax.test(recipientId)) {
       throw new Error("Only a loaded read-only Agent view can be delegated.");
     }

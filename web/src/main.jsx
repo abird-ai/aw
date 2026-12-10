@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { render } from "solid-js/web";
 import { api, workspaceAction } from "./api.js";
 import { renderMarkdown } from "./markdown.js";
@@ -6,6 +6,7 @@ import { Icon } from "./icons.jsx";
 import { toolPresentation } from "./tool-presentation.js";
 import { AgentViewPanel } from "./agent-view-panel.jsx";
 import { createAgentViews } from "./agent-views.js";
+import { discoverRemoteAgents, remoteAgentReader } from "./remote-agent-views.js";
 import { createWorkspaceViews } from "./workspace-views.js";
 import {
   createAgentDocking, createDelegatedSurfaceDocking, createDocumentDocking,
@@ -2105,6 +2106,12 @@ function App() {
   const [workspaceSource, setWorkspaceSource] = createSignal(null);
   const [workspaceSourceMode, setWorkspaceSourceMode] = createSignal(null);
   const [workspaceTargets, setWorkspaceTargets] = createSignal([]);
+  const [remoteAgentTarget, setRemoteAgentTarget] = createSignal("");
+  const [remoteAgentListing, setRemoteAgentListing] = createSignal(null);
+  const [remoteAgentPending, setRemoteAgentPending] = createSignal(false);
+  const [remoteAgentError, setRemoteAgentError] = createSignal("");
+  const remoteAgentTargets = createMemo(() => workspaceTargets().filter(target => target.agents));
+  let remoteAgentRequest = null;
   const [workspaceLocalSource, setWorkspaceLocalSource] = createSignal(null);
   const [activeWorkspaceTarget, setActiveWorkspaceTarget] = createSignal(null);
   const [workspaceToken, setWorkspaceToken] = createSignal({});
@@ -2127,11 +2134,12 @@ function App() {
   function normalizeWorkspaceTargets(value) {
     if (!Array.isArray(value)) return Object.freeze([]);
     const targets = value.map(target => {
-      if (!target || Object.keys(target).some(key => !["id", "kind", "label", "files", "git", "expires_at"].includes(key))
+      if (!target || Object.keys(target).some(key => !["id", "kind", "label", "files", "git", "agents", "expires_at"].includes(key))
         || typeof target.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(target.id)
         || target.kind !== "machine" || typeof target.label !== "string" || target.label.length < 1
         || target.label.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(target.label)
         || typeof target.files !== "boolean" || typeof target.git !== "boolean"
+        || (target.agents !== undefined && typeof target.agents !== "boolean")
         || !Number.isSafeInteger(target.expires_at) || target.expires_at < 0) {
         throw new Error("Invalid remote Workspace target descriptor.");
       }
@@ -2277,33 +2285,38 @@ function App() {
     }));
   }
   function installWorkspaceSource(capabilities, mode, targetId, followers = followerSnapshot()) {
-    const oldActive = activeTab();
-    const oldContainerId = oldActive.startsWith("workspace-container-tab-")
-      ? oldActive.slice("workspace-container-tab-".length) : null;
-    const replacements = new Map();
-    workspaceRetargeting = true;
-    try {
-      const changed = workspaceViews.setSource(capabilities);
-      if (changed) {
-        for (const follower of followers) {
-          const allowed = follower.kind === "files" ? Boolean(capabilities.files) : Boolean(capabilities.git_read);
-          if (!allowed) continue;
-          const next = workspaceViews.openContainer(follower.kind);
-          workspaceViews.patchNavigator(next, follower.navigator);
-          replacements.set(follower.id, next);
+    // Controller notifications may mount navigator effects immediately. Publish
+    // the source, its reader route and follower replacement as one transition;
+    // no navigator may dispatch a new source through the previous target.
+    return batch(() => {
+      const oldActive = activeTab();
+      const oldContainerId = oldActive.startsWith("workspace-container-tab-")
+        ? oldActive.slice("workspace-container-tab-".length) : null;
+      const replacements = new Map();
+      workspaceRetargeting = true;
+      try {
+        const changed = workspaceViews.setSource(capabilities);
+        if (changed) {
+          for (const follower of followers) {
+            const allowed = follower.kind === "files" ? Boolean(capabilities.files) : Boolean(capabilities.git_read);
+            if (!allowed) continue;
+            const next = workspaceViews.openContainer(follower.kind);
+            workspaceViews.patchNavigator(next, follower.navigator);
+            replacements.set(follower.id, next);
+          }
         }
+      } finally {
+        workspaceRetargeting = false;
       }
-    } finally {
-      workspaceRetargeting = false;
-    }
-    setWorkspaceSourceMode(mode);
-    setWorkspaceSource({ ...capabilities });
-    setWorkspaceEnabled(true);
-    setActiveWorkspaceTarget(targetId);
-    if (oldContainerId && replacements.has(oldContainerId)) {
-      setActiveTab(containerTabId(replacements.get(oldContainerId)));
-    }
-    return replacements;
+      setWorkspaceSourceMode(mode);
+      setWorkspaceSource({ ...capabilities });
+      setWorkspaceEnabled(true);
+      setActiveWorkspaceTarget(targetId);
+      if (oldContainerId && replacements.has(oldContainerId)) {
+        setActiveTab(containerTabId(replacements.get(oldContainerId)));
+      }
+      return replacements;
+    });
   }
   async function selectWorkspaceTarget(targetId, { lifetime = observationLifetime } = {}) {
     const ticket = ++workspaceTargetRequest;
@@ -2527,9 +2540,86 @@ function App() {
   }
   const pinnedIds = createMemo(() => { viewChange(); return agentViews.list().map(view => view.id); });
   const pinnedView = id => { viewChange(); return agentViews.get(id); };
+  function clearRemoteAgentCatalog() {
+    remoteAgentRequest?.abort();
+    remoteAgentRequest = null;
+    setRemoteAgentTarget("");
+    setRemoteAgentListing(null);
+    setRemoteAgentPending(false);
+    setRemoteAgentError("");
+  }
+  const agentDescriptor = id => remoteAgentTargets().find(target => target.id === id && target.expires_at > Date.now() * 1000);
+  function expireRemoteAgentCatalog() {
+    const selected = remoteAgentTarget();
+    if (selected && !agentDescriptor(selected)) {
+      clearRemoteAgentCatalog();
+      setRemoteAgentError("Remote Agent target is no longer admitted.");
+    } else if (remoteAgentListing()?.expiresAt <= Date.now()) {
+      setRemoteAgentListing(null);
+      setRemoteAgentError("Remote Agent discovery expired; refresh to revalidate access.");
+    }
+  }
+  const executeRemoteAgent = (id, command, options) => workspaceReaderFor("remote", id)(command, options);
+  async function loadRemoteAgents(id) {
+    clearRemoteAgentCatalog();
+    if (!id) return false;
+    const descriptor = agentDescriptor(id);
+    if (!descriptor) { setRemoteAgentError("Remote Agent target is unavailable."); return false; }
+    const lifetime = observationLifetime;
+    const control = new AbortController();
+    remoteAgentRequest = control;
+    setRemoteAgentTarget(id);
+    setRemoteAgentPending(true);
+    try {
+      const listing = await discoverRemoteAgents(descriptor, (target_id, { signal }) =>
+        api("/api/workspace/target/capabilities", { target_id }, 15000, { signal }), executeRemoteAgent,
+        { signal: control.signal });
+      if (lifetime !== observationLifetime || remoteAgentRequest !== control || !agentDescriptor(id)) return false;
+      setRemoteAgentListing(listing);
+      return true;
+    } catch (error) {
+      if (lifetime !== observationLifetime || remoteAgentRequest !== control) return false;
+      if (error.status === 401) expireBrowserAccess();
+      else setRemoteAgentError(error.message || "Remote Agent discovery unavailable.");
+      return false;
+    } finally {
+      if (remoteAgentRequest === control) {
+        remoteAgentRequest = null;
+        setRemoteAgentPending(false);
+      }
+    }
+  }
+  function openRemoteAgent(item) {
+    try {
+      const listing = remoteAgentListing();
+      const descriptor = agentDescriptor(remoteAgentTarget());
+      if (!listing || !descriptor) throw new Error("Remote Agent selection expired; refresh explicitly.");
+      workspaceViews.assertCanOpenDocument();
+      const binding = remoteAgentReader(listing, descriptor, item, executeRemoteAgent, {
+        admitted: () => Boolean(agentDescriptor(descriptor.id)),
+      });
+      const read = async (...args) => {
+        try { return await binding.read(...args); }
+        catch (error) {
+          // Only the catalog from this exact read source becomes stale.
+          if (error.status === 403 && remoteAgentListing()?.route === listing.route) {
+            setRemoteAgentListing(null);
+            setRemoteAgentError("Remote Agent read access changed; refresh discovery explicitly.");
+          }
+          throw error;
+        }
+      };
+      const id = agentViews.openRemote(binding.target, read, binding.authorityKey);
+      upsertTab({ id, kind: "agent-view", title: "Remote Agent view" });
+      setMobileNav(false);
+      void agentViews.refresh(id);
+      return true;
+    } catch (error) { setRemoteAgentError(error.message); return false; }
+  }
   function clearAgentViews(reason, keepCatalogRequest = false) {
     if (!keepCatalogRequest && sessionCatalogRequest < Number.MAX_SAFE_INTEGER) sessionCatalogRequest += 1;
     agentViews.clear(reason);
+    clearRemoteAgentCatalog();
     setViewSource(null);
     setSessions([]);
   }
@@ -2567,8 +2657,9 @@ function App() {
       return document?.data ? (tab.kind === "review" ? "Diff: " : "") + basename(document.data.path || "file") : tab.title;
     }
     if (tab.kind !== "agent-view") return tab.title;
-    const data = pinnedView(tab.id)?.snapshot;
-    return data ? `View: ${data.title || "Untitled"} · ${data.branch_name}` : tab.title;
+    const view = pinnedView(tab.id);
+    const data = view?.snapshot;
+    return data ? `${view.remote ? "Remote" : "View"}: ${data.title || "Untitled"} · ${data.branch_name}` : tab.title;
   }
   function tabDescription(tab) {
     if (tab.kind !== "file" && tab.kind !== "review") return tabTitle(tab);
@@ -2582,6 +2673,7 @@ function App() {
   }
   function pulseAgentViews() {
     agentViews.expire();
+    expireRemoteAgentCatalog();
     if (document.hidden) return;
     const now = performance.now();
     for (const view of agentViews.list().slice().sort((a, b) => a.refreshAt - b.refreshAt)) {
@@ -2797,6 +2889,7 @@ function App() {
       const targets = normalizeWorkspaceTargets(local?.targets);
       const localCapabilities = local?.enabled ? Object.freeze({ ...local.capabilities }) : null;
       setWorkspaceTargets(targets);
+      expireRemoteAgentCatalog();
       setWorkspaceLocalSource(localCapabilities);
 
       const selected = activeWorkspaceTarget();
@@ -3240,6 +3333,7 @@ function App() {
     const previous = source;
     source = null;
     previous?.close();
+    clearRemoteAgentCatalog();
     agentViews.dispose();
     workspaceViews.dispose();
     clearTimeout(presencePending);
@@ -3957,7 +4051,7 @@ function App() {
   const workspaceTargetChoices = createMemo(() => {
     const choices = [];
     if (workspaceLocalSource()) choices.push({ id: "local", label: "Local" });
-    for (const target of workspaceTargets()) choices.push({ id: target.id, label: target.label });
+    for (const target of workspaceTargets()) if (target.files || target.git) choices.push({ id: target.id, label: target.label });
     return choices;
   });
   const projectLabel = createMemo(() => {
@@ -4038,6 +4132,33 @@ function App() {
             </div>
             <div class="sidebar-body">
               <div class="scoped-navigator" hidden={nav() !== "sessions"}>
+                <Show when={remoteAgentTargets().length || remoteAgentError()}>
+                  <div class="navigator">
+                    <div class="navigator-caption">Remote Agents · read only</div>
+                    <div class="navigator-views">
+                      <select aria-label="Remote Agent target" value={remoteAgentTarget()} onChange={event => void loadRemoteAgents(event.currentTarget.value)}>
+                        <option value="">Choose target</option>
+                        <For each={remoteAgentTargets()}>{target => <option value={target.id}>{target.label}</option>}</For>
+                      </select>
+                      <button class="mini-icon" type="button" aria-label="Refresh remote Agents" disabled={!remoteAgentTarget() || remoteAgentPending()}
+                        onClick={() => void loadRemoteAgents(remoteAgentTarget())}><Icon name="refresh" size={13}/></button>
+                    </div>
+                    <Show when={remoteAgentPending() || remoteAgentError()}>
+                      <div class="navigator-empty" role="status">{remoteAgentError() || "Checking authorized remote Agents…"}</div>
+                    </Show>
+                    <Show when={remoteAgentListing() && !remoteAgentListing().targets.length}>
+                      <div class="navigator-empty">No authorized recent Agents.</div>
+                    </Show>
+                    <For each={remoteAgentListing()?.targets || []}>{target =>
+                      <button class="nav-row" type="button" onClick={() => openRemoteAgent(target)}
+                        aria-label={`Open remote read-only view of ${target.title} · ${target.branch_name}`}>
+                        <Icon name="chat" size={13}/>
+                        <span class="nav-row-main"><span class="nav-row-name">{target.title || "Untitled"}</span>
+                          <span class="nav-row-detail">{target.branch_name} · read only</span></span>
+                      </button>
+                    }</For>
+                  </div>
+                </Show>
                 <SessionNavigator sessions={sessions()} snapshot={snapshot()} openSession={openSession} openReadonly={openReadonly} canInspect={Boolean(viewSource())} />
               </div>
               <Show when={nav() !== "sessions"}>
@@ -4121,7 +4242,7 @@ function App() {
                 <button class="icon-button mobile-nav" onClick={() => setMobileNav(true)} aria-label="Open Explorer">☰</button>
                 <strong class="workspace-wordmark">aw</strong>
                 <span class="breadcrumb-sep">/</span>
-                <Show when={workspaceTargetChoices().length > 1 || workspaceTargets().length > 0}
+                <Show when={workspaceTargetChoices().length > 1 || workspaceTargets().some(target => target.files || target.git)}
                   fallback={<span>{activeWorkspaceTargetLabel()}</span>}>
                   <select class="workspace-target-switch" aria-label="Workspace target"
                     value={activeWorkspaceTarget() || ""}
@@ -4460,11 +4581,14 @@ function App() {
                 return (
                   <AgentViewPanel id={id} active={activeTab() === id} snapshot={data()} pending={view()?.pending} error={view()?.error}
                     find={view()?.find} viewport={view()?.viewport}
-                    delegatable={!view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
+                    remote={view()?.remote} delegatable={!view()?.remote && !view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
                     delegating={dockingAgentView() === id} handoffLink={agentHandoffLink()?.viewId === id ? agentHandoffLink().url : null}
                     onDelegate={recipientId => void delegateAgentView(id, recipientId)} onCopyLink={value => void copyPrivateLink(value)}
                     onFind={find => agentViews.updateView(id, { find })} onViewport={viewport => agentViews.updateView(id, { viewport })}
                     onRefresh={() => void agentViews.refresh(id)} onCheckAccess={() => Boolean(agentViews.get(id)?.snapshot)}>
+                    <Show when={data()?.omitted_turns > 0}>
+                      <div class="navigator-empty">Earlier {data().omitted_turns} committed turns are outside this bounded remote view.</div>
+                    </Show>
                     <For each={data()?.turns || []}>
                       {(turn, index) => <>
                         <For each={(data()?.context_blocks || []).filter(block => block.before_turn === index())}>{block => <ContextCard block={block} />}</For>
