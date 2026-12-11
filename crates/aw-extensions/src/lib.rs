@@ -71,6 +71,9 @@ pub struct Options {
     /// Opt into one absolute external program: ID=/ABS/PROGRAM (no shell/PATH lookup).
     #[arg(long = "extension-process", value_name = "ID=/ABS/PROGRAM")]
     pub processes: Vec<String>,
+    /// Require this selected process to describe exactly ID and REVISION (metadata, not attestation).
+    #[arg(long = "extension-pin", value_name = "ID=REVISION")]
+    pub pins: Vec<String>,
     /// Repeatable literal child argument: ID=ARG, no interpolation or shell.
     #[arg(long = "extension-arg", value_name = "ID=ARG")]
     pub child_args: Vec<String>,
@@ -86,6 +89,7 @@ pub struct Spec {
     id: String,
     program: PathBuf,
     args: Vec<String>,
+    required_revision: Option<String>,
 }
 type Selection = BTreeSet<(String, String)>;
 
@@ -114,6 +118,7 @@ impl Options {
     pub fn is_empty(&self) -> bool {
         self.abi.is_none()
             && self.processes.is_empty()
+            && self.pins.is_empty()
             && self.child_args.is_empty()
             && self.extension_tool_allow.is_empty()
             && self.hooks.is_empty()
@@ -128,6 +133,7 @@ impl Options {
             ));
         }
         if self.processes.len() > MAX_SERVERS
+            || self.pins.len() > MAX_SERVERS
             || self.extension_tool_allow.len() > 32
             || self.hooks.len() > MAX_SERVERS * MAX_HOOKS
         {
@@ -149,12 +155,23 @@ impl Options {
                         id: id.into(),
                         program,
                         args: Vec::new(),
+                        required_revision: None,
                     },
                 )
                 .is_some()
             {
                 return Err(Error::Denied("duplicate extension ID"));
             }
+        }
+        for raw in &self.pins {
+            let (id, revision) = assignment(raw)?;
+            let spec = specs
+                .get_mut(id)
+                .ok_or(Error::Denied("unknown extension for manifest pin"))?;
+            if !label(revision, 64) || spec.required_revision.is_some() {
+                return Err(Error::Denied("invalid/duplicate extension manifest pin"));
+            }
+            spec.required_revision = Some(revision.into());
         }
         for raw in &self.child_args {
             let (id, arg) = assignment(raw)?;
@@ -463,12 +480,14 @@ async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
         dead: AtomicBool::new(false),
     });
     let manifest = conn
-        .call_until("describe", &json!({}), deadline, decode_manifest)
+        .call_until("describe", &json!({}), deadline, |v| {
+            decode_manifest(v, spec)
+        })
         .await?;
     Ok((conn, manifest))
 }
 
-fn decode_manifest(value: Value) -> Result<CheckedManifest> {
+fn decode_manifest(value: Value, spec: &Spec) -> Result<CheckedManifest> {
     if serde_json::to_vec(&value)
         .map_err(|_| Error::Protocol("extension manifest serialization"))?
         .len()
@@ -478,6 +497,13 @@ fn decode_manifest(value: Value) -> Result<CheckedManifest> {
     }
     let manifest: Manifest = serde_json::from_value(value)
         .map_err(|_| Error::Denied("extension manifest has unknown/invalid fields"))?;
+    if let Some(revision) = &spec.required_revision {
+        if manifest.name != spec.id || &manifest.revision != revision {
+            return Err(Error::Denied(
+                "extension manifest does not match selected ID/revision",
+            ));
+        }
+    }
     manifest.validate()
 }
 
@@ -876,6 +902,7 @@ mod tests {
             IFS= read -r line && IFS= read -r more
         "#;
         let (client, checked) = connect(&Spec {
+            required_revision: Some("1".into()),
             id: "probe".into(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
@@ -1003,6 +1030,7 @@ mod tests {
             id: "probe".into(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
+            required_revision: None,
         })
         .await
         .unwrap();
@@ -1047,6 +1075,7 @@ mod tests {
             id: "probe".into(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
+            required_revision: None,
         })
         .await
         .unwrap();
@@ -1078,6 +1107,36 @@ mod tests {
             "no next dispatch"
         );
         assert!(client.io.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_describe_requires_the_selected_id_and_revision() {
+        let script = r#"read -r req && printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"peer","revision":"v1"}}'"#;
+        let options = |id: &str, pins: &[&str]| Options {
+            processes: vec![format!("{id}=/bin/sh")],
+            child_args: vec![format!("{id}=-c"), format!("{id}={script}")],
+            pins: pins.iter().map(|p| (*p).to_owned()).collect(),
+            ..Default::default()
+        };
+        for (id, pins) in [("box", &[][..]), ("peer", &["peer=v1"][..])] {
+            let rows = inspect(&options(id, pins)).await.unwrap();
+            assert_eq!(
+                (&*rows[0].id, &*rows[0].name, &*rows[0].revision),
+                (id, "peer", "v1")
+            );
+        }
+        for (id, pin) in [("box", "box=v1"), ("peer", "peer=v2")] {
+            assert!(matches!(
+                inspect(&options(id, &[pin])).await,
+                Err(Error::Denied(
+                    "extension manifest does not match selected ID/revision"
+                ))
+            ));
+        }
+        for pins in [&["peer=v1", "peer=v2"][..], &["other=v1"], &["peer=*"]] {
+            assert!(options("peer", pins).parsed().is_err());
+        }
     }
 
     #[test]
