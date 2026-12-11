@@ -1387,8 +1387,14 @@ async fn journaled_local_turn_tree_resumes_inside_graph_then_visits_next_job() {
     let store = SessionStore::in_memory().unwrap();
     let actor = PrincipalId::new("local").unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
-    let mut local =
-        JournalAgent::start(&root, &store, &actor, router, Script::new(2, "payload.txt")).await;
+    let mut local = JournalAgent::start(
+        &root,
+        &store,
+        &actor,
+        router.clone(),
+        Script::new(2, "payload.txt"),
+    )
+    .await;
     let turn = format!("{}/t:1", agent_ref(&local.binding));
     let newer = local.flat_job(1);
     let older = local.flat_job(0);
@@ -1431,6 +1437,40 @@ async fn journaled_local_turn_tree_resumes_inside_graph_then_visits_next_job() {
     assert!(local.children(&newer, Some(inside)).await.is_error);
     assert_eq!(local.tree("t:2", None).await, ToolOutput::text(""));
     assert!(local.tree("t:2", Some(inside)).await.is_error);
+
+    // Same principal, filesystem root and Turn number, but a separate exposure
+    // Store. A live manager and real local Graph there are not a routing grant.
+    let other = SessionStore::in_memory().unwrap();
+    let other_router = Arc::new(agent_jobs::Router::new(other.clone(), actor.clone(), 8).unwrap());
+    let mut peer = JournalAgent::start(
+        &root,
+        &other,
+        &actor,
+        other_router,
+        Script::new(1, "payload.txt"),
+    )
+    .await;
+    let peer_ref = agent_ref(&peer.binding);
+    let peer_turn = format!("{peer_ref}/t:1");
+    let page = peer.tree(&peer_turn, None).await;
+    let (peer_row, peer_cursor) = continued(&page);
+    peer.listed_job(peer_row, 0);
+    assert!(matches!(
+        router.register_live_owner_with_jobs(
+            &peer_ref,
+            peer.attach_owner(&other),
+            None,
+            peer.agent.tool_binding_authority(),
+            Some(&peer.runtime),
+        ),
+        Err(Error::Denied("live Agent Service belongs to another Store"))
+    ));
+    assert!(local.tree(&peer_turn, None).await.is_error);
+    assert!(local.tree("t:1", Some(peer_cursor)).await.is_error);
+    assert!(peer.tree("t:1", Some(root_cursor)).await.is_error);
+    let page = peer.tree(&peer_turn, Some(peer_cursor)).await;
+    peer.assert_node(continued(&page).0, &peer.flat_job(0), 0, 1);
+    assert_no_output_credit(&peer.host, &peer.jobs[0]);
     for id in &local.jobs {
         assert_no_output_credit(&local.host, id);
     }
