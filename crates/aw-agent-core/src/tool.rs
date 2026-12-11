@@ -2885,6 +2885,62 @@ mod binding_authority_tests {
         authority.revalidate(&actor, &two).unwrap();
     }
 
+    #[test]
+    fn refused_host_grants_do_not_reach_agent_dispatch_or_a_later_publication() {
+        struct NoModel;
+        impl crate::Provider for NoModel {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [crate::Message],
+                _: &'a str,
+                _: &'a mut crate::DeltaSink<'_>,
+            ) -> crate::CompletionFuture<'a> {
+                panic!("tool configuration must not call the provider")
+            }
+        }
+        let mut agent = crate::Agent::builder(
+            Arc::new(NoModel),
+            crate::AgentOptions::new("fixture", "model"),
+        )
+        .tool(ReadTool("ungranted"))
+        .build()
+        .unwrap();
+        let actor = agent.actor().clone();
+        agent
+            .register_host_tool(Arc::new(ReadTool("original")))
+            .unwrap();
+        let authority = agent.tool_binding_authority();
+        let original = authority.permitted_binding(&actor, "original").unwrap();
+        authority.inner.view.write().unwrap().next_generation = u64::MAX;
+        for refused in [
+            agent.register_host_tool(Arc::new(ReadTool("candidate"))),
+            agent.permit_registered_host_tool(actor.clone(), "ungranted"),
+            agent.permit_host_capability(actor.clone(), "input", &ToolEffect::Control),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(Error::Limit("tool authority generations exhausted"))
+            ));
+        }
+        assert_eq!(agent.registered_tool_names(), ["original", "ungranted"]);
+        assert_eq!(
+            agent
+                .tool_specs()
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["original"]
+        );
+        authority.revalidate(&actor, &original).unwrap();
+        // Removing the original grant needs no new generation, and must not
+        // incidentally publish any rejected addition, including non-model input.
+        agent
+            .revoke_registered_source_tool(&actor, "original", &ToolSource::trusted_host())
+            .unwrap();
+        assert!(authority.revalidate(&actor, &original).is_err());
+        assert!(agent.tool_specs().is_empty());
+    }
+
     #[tokio::test]
     async fn binding_change_wait_ignores_unrelated_publish_and_finishes_on_exact_revoke() {
         let actor = PrincipalId::new("a").unwrap();

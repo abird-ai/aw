@@ -1279,21 +1279,14 @@ impl Agent {
         self.require_unfrozen_harness()?;
         // Register once and grant the exact validated cached name; do not
         // re-read a potentially stateful third-party Tool::spec implementation.
-        let name =
-            self.tools
-                .register_with_name(tool, crate::tool::ToolSource::trusted_host(), None)?;
-        let effect = self
-            .tools
+        let mut tools = self.tools.clone();
+        let name = tools.register_with_name(tool, ToolSource::trusted_host(), None)?;
+        let effect = tools
             .effect_of(&name)
             .ok_or(Error::Denied("registered trusted host tool effect missing"))?;
-        self.tool_policy.permit_source(
-            self.default_actor.clone(),
-            &name,
-            &crate::tool::ToolSource::trusted_host(),
-            effect,
-        )?;
-        self.binding_authority
-            .publish(&self.tools, &self.tool_policy)
+        let mut policy = self.tool_policy.clone();
+        policy.permit_host(self.default_actor.clone(), &name, effect)?;
+        self.publish_tool_update(Some(tools), policy)
     }
     /// Register a third-party tool without granting it to anyone. Its source
     /// epoch is host-minted; neither an MCP schema nor a plugin may claim
@@ -1342,9 +1335,7 @@ impl Agent {
             for (actor, name, source) in grants {
                 policy.permit_registered_source(&tools, actor, &name, &source)?;
             }
-            self.binding_authority.publish(&tools, &policy)?;
-            self.tools = tools;
-            self.tool_policy = policy;
+            self.publish_tool_update(Some(tools), policy)?;
         }
         if let Some(hooks) = hooks {
             self.extensions = hooks;
@@ -1362,7 +1353,21 @@ impl Agent {
     ) -> Result<()> {
         let mut policy = self.tool_policy.clone();
         policy.permit_registered_source(&self.tools, actor, name, expected_source)?;
-        self.binding_authority.publish(&self.tools, &policy)?;
+        self.publish_tool_update(None, policy)
+    }
+
+    // Do not install registrations or mint grants on the Agent until its
+    // live binding reader accepts them.
+    fn publish_tool_update(
+        &mut self,
+        tools: Option<ToolRegistry>,
+        policy: ToolPolicy,
+    ) -> Result<()> {
+        self.binding_authority
+            .publish(tools.as_ref().unwrap_or(&self.tools), &policy)?;
+        if let Some(tools) = tools {
+            self.tools = tools;
+        }
         self.tool_policy = policy;
         Ok(())
     }
@@ -1382,9 +1387,9 @@ impl Agent {
             .tools
             .effect_of(name)
             .ok_or(Error::Denied("tool effect missing"))?;
-        self.tool_policy.permit_host(actor, name, effect)?;
-        self.binding_authority
-            .publish(&self.tools, &self.tool_policy)
+        let mut policy = self.tool_policy.clone();
+        policy.permit_host(actor, name, effect)?;
+        self.publish_tool_update(None, policy)
     }
 
     /// Trusted-host capability that deliberately has no model ToolSpec, such
@@ -1396,9 +1401,9 @@ impl Agent {
         name: &str,
         effect: &crate::ToolEffect,
     ) -> Result<()> {
-        self.tool_policy.permit_host(actor, name, effect)?;
-        self.binding_authority
-            .publish(&self.tools, &self.tool_policy)
+        let mut policy = self.tool_policy.clone();
+        policy.permit_host(actor, name, effect)?;
+        self.publish_tool_update(None, policy)
     }
 
     /// Revoke a non-model trusted-host capability while leaving the provider
