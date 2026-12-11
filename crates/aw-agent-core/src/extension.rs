@@ -291,7 +291,7 @@ impl HookEvent {
 
 /// One hook callback in the Rust public SDK. Multiple verbs or legacy
 /// before_*/after_* methods are deliberately NOT part of this trait.
-pub trait Extension: Send + Sync {
+pub trait Hook: Send + Sync {
     fn name(&self) -> &str;
     /// Host-selected metadata disclosure scope over original registered Tools.
     /// A selection creates no grant; an unsupported callback receives no port.
@@ -313,8 +313,11 @@ pub trait Extension: Send + Sync {
     }
 }
 
+/// Compatibility name for the original hook-only SDK trait.
+pub use Hook as Extension;
+
 pub(crate) fn validate_tool_scopes(
-    extensions: &[Arc<dyn Extension>],
+    extensions: &[Arc<dyn Hook>],
     authority: &crate::tool::ToolBindingAuthority,
     registry: &crate::ToolRegistry,
 ) -> Result<()> {
@@ -332,7 +335,7 @@ pub(crate) fn validate_tool_scopes(
     .map_err(|_| Error::Denied("native Tool scope panicked"))?
 }
 
-pub(crate) fn validate_extensions(extensions: &[Arc<dyn Extension>]) -> Result<()> {
+pub(crate) fn validate_extensions(extensions: &[Arc<dyn Hook>]) -> Result<()> {
     if extensions.len() > crate::limits::MAX_EXTENSIONS {
         return Err(Error::Limit("too many extensions"));
     }

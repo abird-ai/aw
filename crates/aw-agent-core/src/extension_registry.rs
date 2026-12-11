@@ -22,12 +22,12 @@ use crate::{
     view::{self, ViewSnapshot},
     ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, DriverKey,
     DriverRegistration, Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry,
-    EventKey, EventPayload, EventTypeDescriptor, EventTypeRegistry, Extension, HookDescriptor,
-    HookKey, HookRegistry, LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey,
-    LoopStrategyRegistry, NativeStateKey, Result, SandboxDriverHandle, SandboxDriverRegistry,
-    SchemaRegistration, SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas,
-    StateContract, StateDescriptor, StateRegistry, VaultProjection, VaultProviderHandle,
-    VaultProviderRegistry, View, ViewHandle, ViewRegistry,
+    EventKey, EventPayload, EventTypeDescriptor, EventTypeRegistry, Hook, HookDescriptor, HookKey,
+    HookRegistry, LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
+    NativeStateKey, Result, SandboxDriverHandle, SandboxDriverRegistry, SchemaRegistration,
+    SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas, StateContract, StateDescriptor,
+    StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View, ViewHandle,
+    ViewRegistry,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
@@ -59,6 +59,18 @@ fn validate_snapshot(snapshot: &DefinitionSnapshot) -> Result<()> {
     snapshot.source_drivers.validate()?;
     snapshot.sandbox_drivers.validate()?;
     snapshot.vault_providers.validate()
+}
+
+/// A compiled-in unit of definitions, not an Agent callback. The host selects
+/// the namespace and implementation revision. Returned handles are inert.
+/// `register` receives staging access only; publication cannot undo side effects
+/// performed by trusted native author code outside the registry.
+pub trait Extension: Send + Sync + 'static {
+    const ID: &'static str;
+    const REVISION: &'static str;
+    type Handles;
+
+    fn register(&self, stage: &mut ExtensionRegistration<'_>) -> Result<Self::Handles>;
 }
 
 /// One publication root for existing typed native definition registries.
@@ -129,6 +141,23 @@ impl ExtensionRegistry {
 
     pub fn vault_providers(&self) -> VaultProviderRegistry {
         VaultProviderRegistry::from_owner(self.owner.clone())
+    }
+
+    /// Publish an explicitly selected native unit through the same root CAS.
+    /// The unit revision identifies author code, not a root generation or a
+    /// replacement for the individual component pins.
+    pub fn install<E: Extension>(
+        &self,
+        id: &str,
+        revision: &str,
+        expected_generation: Option<u64>,
+        unit: &E,
+    ) -> Result<E::Handles> {
+        if id != E::ID || revision != E::REVISION {
+            return Err(Error::Denied("native Extension selection mismatch"));
+        }
+        registry::validate_implementation_revision(revision)?;
+        self.register(id, expected_generation, |stage| unit.register(stage))
     }
 
     /// Stage one namespace's contributions, validate all leaves, then publish once.
@@ -383,7 +412,7 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
-    pub fn hook<H: Extension + 'static>(
+    pub fn hook<H: Hook + 'static>(
         &mut self,
         id: &str,
         implementation_revision: &str,
@@ -500,14 +529,11 @@ impl ExtensionRegistrySnapshot {
         loop_strategy_registry::descriptor_in(&self.version.value.strategies, key)
     }
 
-    pub fn hook<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
+    pub fn hook<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
         hook_registry::get_in(&self.version.value.hooks, key)
     }
 
-    pub fn hook_descriptor<H: Extension + 'static>(
-        &self,
-        key: &HookKey<H>,
-    ) -> Result<HookDescriptor> {
+    pub fn hook_descriptor<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<HookDescriptor> {
         hook_registry::descriptor_in(&self.version.value.hooks, key)
     }
 }

@@ -1,11 +1,23 @@
-//! An ordinary Rust library implementing the public aw SDK extension trait.
+//! An ordinary Rust library publishing a typed Hook definition with the public aw SDK.
 //! The literal gate is a mechanics example, NOT a production secret detector.
 use aw_agent_core::{
-    Error, Extension, HookContext, HookEvent, HookFlow, HookFuture, Message, Role,
+    extension_registry::Extension, Error, ExtensionRegistration, Hook, HookContext, HookEvent,
+    HookFlow, HookFuture, HookKey, Message, Result, Role,
 };
 
+pub struct PolicyExtension;
+impl Extension for PolicyExtension {
+    const ID: &'static str = "example-policy";
+    const REVISION: &'static str = "v1";
+    type Handles = HookKey<ExamplePolicy>;
+
+    fn register(&self, stage: &mut ExtensionRegistration<'_>) -> Result<Self::Handles> {
+        stage.hook("prompt", Self::REVISION, 1, ExamplePolicy)
+    }
+}
+
 pub struct ExamplePolicy;
-impl Extension for ExamplePolicy {
+impl Hook for ExamplePolicy {
     fn name(&self) -> &str {
         "example-policy"
     }

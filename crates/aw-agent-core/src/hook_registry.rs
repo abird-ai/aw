@@ -1,4 +1,4 @@
-//! Exact native Hook definitions over the existing [`Extension`] contract.
+//! Exact native Hook definitions over the existing [`Hook`] contract.
 //!
 //! Registration publishes inert definitions. The original Agent owns ordered
 //! dispatch, deadlines, cancellation, validation and authority. Stable native
@@ -9,7 +9,7 @@ use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
     registry::{self, NativeDefinition, StagedRegistry},
-    Error, Extension, Result,
+    Error, Hook, Result,
 };
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
@@ -25,13 +25,13 @@ pub struct HookDescriptor {
 }
 
 /// Exact registration identity and native type; possession grants no authority.
-pub struct HookKey<H: Extension + 'static> {
+pub struct HookKey<H: Hook + 'static> {
     descriptor: HookDescriptor,
     registration: Arc<()>,
     implementation: PhantomData<fn() -> H>,
 }
 
-impl<H: Extension + 'static> Clone for HookKey<H> {
+impl<H: Hook + 'static> Clone for HookKey<H> {
     fn clone(&self) -> Self {
         Self {
             descriptor: self.descriptor.clone(),
@@ -41,7 +41,7 @@ impl<H: Extension + 'static> Clone for HookKey<H> {
     }
 }
 
-impl<H: Extension + 'static> fmt::Debug for HookKey<H> {
+impl<H: Hook + 'static> fmt::Debug for HookKey<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HookKey")
             .field("descriptor", &self.descriptor)
@@ -49,14 +49,14 @@ impl<H: Extension + 'static> fmt::Debug for HookKey<H> {
     }
 }
 
-impl<H: Extension + 'static> PartialEq for HookKey<H> {
+impl<H: Hook + 'static> PartialEq for HookKey<H> {
     fn eq(&self, other: &Self) -> bool {
         self.descriptor == other.descriptor && Arc::ptr_eq(&self.registration, &other.registration)
     }
 }
-impl<H: Extension + 'static> Eq for HookKey<H> {}
+impl<H: Hook + 'static> Eq for HookKey<H> {}
 
-impl<H: Extension + 'static> HookKey<H> {
+impl<H: Hook + 'static> HookKey<H> {
     pub fn descriptor(&self) -> &HookDescriptor {
         &self.descriptor
     }
@@ -139,7 +139,7 @@ pub(crate) fn validate_snapshot(snapshot: &HookSnapshot) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn register_in<H: Extension + 'static>(
+pub(crate) fn register_in<H: Hook + 'static>(
     snapshot: &mut HookSnapshot,
     extension: &str,
     id: &str,
@@ -185,7 +185,7 @@ pub(crate) fn register_in<H: Extension + 'static>(
     })
 }
 
-fn entry_in<'a, H: Extension + 'static>(
+fn entry_in<'a, H: Hook + 'static>(
     snapshot: &'a HookSnapshot,
     key: &HookKey<H>,
 ) -> Result<&'a HookEntry> {
@@ -199,14 +199,14 @@ fn entry_in<'a, H: Extension + 'static>(
         .ok_or(Error::Denied("Hook registration unavailable"))
 }
 
-pub(crate) fn get_in<H: Extension + 'static>(
+pub(crate) fn get_in<H: Hook + 'static>(
     snapshot: &HookSnapshot,
     key: &HookKey<H>,
 ) -> Result<Arc<H>> {
     entry_in(snapshot, key)?.implementation.get()
 }
 
-pub(crate) fn descriptor_in<H: Extension + 'static>(
+pub(crate) fn descriptor_in<H: Hook + 'static>(
     snapshot: &HookSnapshot,
     key: &HookKey<H>,
 ) -> Result<HookDescriptor> {
@@ -263,7 +263,7 @@ impl HookRegistry {
 
     /// Register an exact native definition without invoking any Hook methods.
     /// The original Agent still validates its installed extension chain.
-    pub fn register<H: Extension + 'static>(
+    pub fn register<H: Hook + 'static>(
         &self,
         extension: &str,
         id: &str,
@@ -282,7 +282,7 @@ impl HookRegistry {
     }
 
     /// The expected revision is local to this leaf, not the shared root.
-    pub fn register_if<H: Extension + 'static>(
+    pub fn register_if<H: Hook + 'static>(
         &self,
         extension: &str,
         id: &str,
@@ -311,11 +311,11 @@ impl HookRegistry {
         self.owner.publish(stage).map(|(_, key)| key)
     }
 
-    pub fn get<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
+    pub fn get<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
         get_in(&self.owner.current()?.value.hooks, key)
     }
 
-    pub fn descriptor<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<HookDescriptor> {
+    pub fn descriptor<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<HookDescriptor> {
         descriptor_in(&self.owner.current()?.value.hooks, key)
     }
 
@@ -326,7 +326,7 @@ impl HookRegistry {
     /// Withdraw an idle definition. Shared root facades, Hook readers, owned
     /// snapshots and retained native Arc/Weak handles must first release custody.
     /// Withdrawal never edits an installed Agent or changes its grants.
-    pub fn remove<H: Extension + 'static>(
+    pub fn remove<H: Hook + 'static>(
         &mut self,
         key: &HookKey<H>,
         expected_revision: Option<u64>,
@@ -357,11 +357,11 @@ impl HookRegistryReader {
         Ok(self.reader.snapshot()?.value.hooks.revision)
     }
 
-    pub fn get<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
+    pub fn get<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<Arc<H>> {
         get_in(&self.reader.snapshot()?.value.hooks, key)
     }
 
-    pub fn descriptor<H: Extension + 'static>(&self, key: &HookKey<H>) -> Result<HookDescriptor> {
+    pub fn descriptor<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<HookDescriptor> {
         descriptor_in(&self.reader.snapshot()?.value.hooks, key)
     }
 
@@ -375,7 +375,7 @@ mod tests {
     use super::*;
 
     struct Prefix(&'static str);
-    impl Extension for Prefix {
+    impl Hook for Prefix {
         fn name(&self) -> &str {
             "fixture-prefix"
         }

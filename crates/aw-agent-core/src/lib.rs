@@ -2,7 +2,7 @@
 //! subprocess, account discovery or durable store is initialized here.
 //!
 //! Use [`Agent::builder`] to provide a model transport and optional trusted Rust
-//! [`Extension`] modules. Both shipped frontends call this same SDK.
+//! [`Hook`] callbacks. Both shipped frontends call this same SDK.
 //! APIs are pre-1.0 and versioned with the workspace. Nothing is a stable Rust ABI.
 pub mod accounts;
 pub mod agent;
@@ -89,7 +89,9 @@ pub use event_type::{
     EventKey, EventPayload, EventSchemaRef, EventTypeDescriptor, EventTypeRegistry,
     EventTypeRegistryReader,
 };
-pub use extension::{DecisionKind, DecisionPhase, Extension, HookContext, HookEvent, HookFuture};
+pub use extension::{
+    DecisionKind, DecisionPhase, Extension, Hook, HookContext, HookEvent, HookFuture,
+};
 pub use extension_registry::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};

@@ -570,6 +570,17 @@ case release, isolation and budgeting. A Turn receipt is not proof that a caller
 followed the recipe. No wire endpoint, immutable model attestation, sealed
 report, promotion or activation authority is implied.
 
+## Install a compiled-in Extension and select a Hook
+
+Implement `aw_agent_core::extension_registry::Extension` for the installed unit and `aw_agent_core::Hook` for an in-flight callback. The [example author](../../examples/rust-extension/src/lib.rs) returns a `HookKey<ExamplePolicy>` from `register`. The [host](../../examples/sdk-host/src/main.rs) makes two separate choices:
+
+```rust
+let key = registry.install("example-policy", "v1", Some(0), &PolicyExtension)?;
+let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
+```
+
+The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant. `aw_agent_core::Extension` remains the compatibility name for `Hook`; existing `.extension(...)` calls still attach callbacks, not installed units.
+
 ## Pin a native Event, handler or View
 
 For checked harness preparation, pass a `ComponentVersion` in place of the

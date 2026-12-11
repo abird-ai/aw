@@ -168,7 +168,7 @@ pub enum AgentEvent {
 pub struct AgentBuilder {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
-    extensions: Vec<Arc<dyn Extension>>,
+    extensions: Vec<Arc<dyn Hook>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: Vec<(Arc<dyn Tool>, Option<ComponentVersion>)>,
     tool_policy: ToolPolicy,
@@ -190,13 +190,20 @@ impl AgentBuilder {
         self.context_program = Some(program);
         self
     }
-    pub fn extension(mut self, extension: impl Extension + 'static) -> Self {
-        self.extensions.push(Arc::new(extension));
+    pub fn hook(self, hook: impl Hook + 'static) -> Self {
+        self.shared_hook(Arc::new(hook))
+    }
+    pub fn shared_hook(mut self, hook: Arc<dyn Hook>) -> Self {
+        self.extensions.push(hook);
         self
     }
-    pub fn shared_extension(mut self, extension: Arc<dyn Extension>) -> Self {
-        self.extensions.push(extension);
-        self
+    /// Compatibility spelling for `hook`; does not install registry definitions.
+    pub fn extension(self, extension: impl Hook + 'static) -> Self {
+        self.hook(extension)
+    }
+    /// Compatibility spelling for `shared_hook`.
+    pub fn shared_extension(self, extension: Arc<dyn Hook>) -> Self {
+        self.shared_hook(extension)
     }
     pub fn tool(self, tool: impl Tool + 'static) -> Self {
         self.shared_tool(Arc::new(tool))
@@ -532,7 +539,7 @@ struct TurnHookDelivery<'a> {
 impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
     async fn deliver(
         &mut self,
-        extension: &dyn Extension,
+        extension: &dyn Hook,
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> Result<HookFlow<HookEvent>> {
@@ -548,7 +555,7 @@ pub struct Agent {
     conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
     options: AgentOptions,
-    extensions: Vec<Arc<dyn Extension>>,
+    extensions: Vec<Arc<dyn Hook>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: ToolRegistry,
     tool_policy: ToolPolicy,
@@ -798,7 +805,7 @@ impl Agent {
         pin: crate::HarnessExecutionPin,
         system_prompt: String,
         limits: aw_agent_kernel::envelope::Budget,
-        ordered_hooks: Vec<Arc<dyn Extension>>,
+        ordered_hooks: Vec<Arc<dyn Hook>>,
         custody: Arc<dyn Send + Sync>,
     ) -> Result<crate::FrozenHarnessInstallation<'_>> {
         self.require_unfrozen_harness()?;
@@ -889,7 +896,7 @@ impl Agent {
         next: crate::HarnessExecutionPin,
         system_prompt: String,
         limits: aw_agent_kernel::envelope::Budget,
-        ordered_hooks: Vec<Arc<dyn Extension>>,
+        ordered_hooks: Vec<Arc<dyn Hook>>,
         hook_custody: Arc<dyn Send + Sync>,
     ) -> Result<crate::FrozenHarnessInstallation<'_>> {
         self.prepare_frozen_harness_replacement(expected, next, system_prompt, limits)?
@@ -898,8 +905,8 @@ impl Agent {
 
     pub(crate) fn prepare_harness_hook_chain(
         &self,
-        ordered_hooks: Vec<Arc<dyn Extension>>,
-    ) -> Result<Vec<Arc<dyn Extension>>> {
+        ordered_hooks: Vec<Arc<dyn Hook>>,
+    ) -> Result<Vec<Arc<dyn Hook>>> {
         let count = self.extensions.len().saturating_add(ordered_hooks.len());
         if count > crate::limits::MAX_EXTENSIONS {
             return Err(Error::Limit("too many extensions"));
@@ -914,7 +921,7 @@ impl Agent {
 
     // Immutable for the lifetime of the Turn's exclusive Agent borrow; changed
     // only through the original staged native installation.
-    fn turn_extensions(&self) -> &[Arc<dyn Extension>] {
+    fn turn_extensions(&self) -> &[Arc<dyn Hook>] {
         self.frozen_harness.as_ref().map_or_else(
             || self.extensions.as_slice(),
             |harness| harness.effective_extensions.as_slice(),
@@ -1261,7 +1268,7 @@ impl Agent {
     }
     /// Attach a trusted-host selected hook to the existing Agent. The same
     /// ordered, bounded hook gates apply to CLI full and JSONL minimal.
-    pub fn register_host_extension(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
+    pub fn register_host_extension(&mut self, extension: Arc<dyn Hook>) -> Result<()> {
         self.install_source_batch(vec![extension], Vec::new(), Vec::new())
     }
 
@@ -1304,7 +1311,7 @@ impl Agent {
     /// Publish once, after every hook, registration and grant has validated.
     pub fn install_source_batch(
         &mut self,
-        hooks: Vec<Arc<dyn Extension>>,
+        hooks: Vec<Arc<dyn Hook>>,
         registrations: Vec<(Arc<dyn Tool>, ToolSource)>,
         grants: Vec<(PrincipalId, String, ToolSource)>,
     ) -> Result<()> {

@@ -1,6 +1,6 @@
 # Rust extension consumer library
 
-This independent workspace library depends only on `aw-agent-core`. Its `ExamplePolicy` implements one typed `on_hook` method for the `prompt` stage (a literal gate and request-local system contribution). The marker is not a secret detector or safety certification.
+This library depends only on `aw-agent-core`. `PolicyExtension` publishes a typed `HookKey<ExamplePolicy>` under `example-policy`, revision `v1`. Installing the definition alone does not run it. The host resolves that key from the registry snapshot and selects it for one Agent. `ExamplePolicy` gates a literal prompt marker and adds a request-local system message; it is not a secret detector.
 
 [Source](src/lib.rs) · [SDK guide](../../.agents/docs/SDK.md) · [host consumer](../sdk-host/README.md).
 
