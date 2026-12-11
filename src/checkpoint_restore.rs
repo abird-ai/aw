@@ -49,6 +49,9 @@ pub(crate) struct Args {
     /// Requires the original task from stdin; never starts a new restore.
     #[arg(long = "agent-baseline-controller", requires_all = ["task_stdin", "rpc_request"])]
     baseline_controller: Option<String>,
+    /// Approve inspection of this exact checkpoint's initial task for same-Domain import.
+    #[arg(long = "agent-checkpoint-restore-task-sha256", requires_all = ["baseline_controller", "project"], value_parser = crate::source_construction_rpc::task_digest)]
+    task_sha256: Option<String>,
     /// Inspect/publish the original prepared restore; never rematerialize.
     #[arg(long = "agent-recover", conflicts_with = "abandon")]
     recover: bool,
@@ -307,6 +310,10 @@ pub(crate) fn run(args: Args) -> Result<u8> {
             template,
             args.approval,
         );
+        let baseline = match args.task_sha256 {
+            Some(digest) => baseline.for_history_task_import(request.checkpoint.clone(), digest),
+            None => baseline,
+        };
         if args.abandon {
             baseline.abandon(&request, &request_id)?;
             super::print_json(&serde_json::json!({"status":"rejected"}))?;

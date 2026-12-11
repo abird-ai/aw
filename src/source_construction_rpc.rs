@@ -82,6 +82,15 @@ pub(crate) struct Approvals {
         requires = "rpc_checkpoint_restore_root"
     )]
     pub checkpoint_restore_history: Option<String>,
+    /// Instead of taskless import, approve exactly these initial task bytes (lowercase SHA-256).
+    #[arg(long = "checkpoint-restore-task-sha256", requires = "checkpoint_restore_history", value_parser = task_digest)]
+    pub checkpoint_restore_task_sha256: Option<String>,
+}
+
+pub(crate) fn task_digest(value: &str) -> std::result::Result<String, &'static str> {
+    aw_agent_core::context::valid_digest(value)
+        .then(|| value.to_owned())
+        .ok_or("expected lowercase SHA-256 of the exact initial task bytes")
 }
 
 impl Approvals {
@@ -94,6 +103,7 @@ impl Approvals {
             && self.checkpoint_capture_root.is_none()
             && self.checkpoint_restore_approval.is_none()
             && self.checkpoint_restore_history.is_none()
+            && self.checkpoint_restore_task_sha256.is_none()
     }
 
     pub(super) fn create_sandbox(

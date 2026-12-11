@@ -152,8 +152,8 @@ pub use checkpoint_owner::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, CheckpointCreateScope,
     CheckpointDeleteOutcome, CheckpointLifecycle, CheckpointRestoreLayout,
     CheckpointRestoreRequest, CheckpointRestoreResult, CheckpointSnapshot, CheckpointSourceSummary,
-    InspectedCheckpointCapture, InspectedCheckpointRestore, PreparedCheckpointCapture,
-    PreparedCheckpointRestore,
+    EmptyBaselineScope, InspectedCheckpointCapture, InspectedCheckpointRestore,
+    PreparedCheckpointCapture, PreparedCheckpointRestore,
 };
 pub use context::{
     ApplyContext, ApplyMode, ContextApplied, ContextJournal, ContextNode, ContextPlan,

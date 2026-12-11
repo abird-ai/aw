@@ -75,6 +75,41 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
     let auto = store
         .checkpoint_create_empty_auto(&actor, &controller, None, "fixture:auto")
         .unwrap();
+    let other = store
+        .create_workspace(&actor, None, "history source")
+        .unwrap();
+    let other_root = root.join("source-controller");
+    aw_platform::ensure_private_dir(&other_root).unwrap();
+    let (source, branch2) = store
+        .create_in_workspace(
+            &actor,
+            "source",
+            SessionBinding {
+                working_directory: other_root.clone(),
+                tool_root: other_root,
+                ..binding
+            },
+            Some(&other.domain_id),
+            Some(&other.id),
+            None,
+        )
+        .unwrap();
+    let src = store
+        .agent_binding(&actor, &source.id, &branch2.id)
+        .unwrap();
+    let src_project = format!(
+        "/d:{}/i:{}/p:{}",
+        src.domain_handle, src.identity_handle, src.project_handle
+    );
+    assert_ne!(src_project, project);
+    let imported = store
+        .checkpoint_create_history_only(
+            &actor,
+            &format!("{src_project}/a:{}", src.agent_handle),
+            None,
+            "fixture:other",
+        )
+        .unwrap();
     drop(store);
 
     let command = || {
@@ -92,7 +127,7 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         child.stdin.take().unwrap().write_all(input).unwrap();
         child.wait_with_output().unwrap()
     };
-    let rpc = |path: &Path, requests: &[Value]| {
+    let rpc_with = |path: &Path, args: &[&str], requests: &[Value]| {
         let mut c = command();
         c.args(["rpc", "--agent-stdio", "--agent-actor-owner", "--state-dir"])
             .arg(&state)
@@ -116,13 +151,15 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
                 "off",
                 "--agent-checkpoint-restore-root",
             ])
-            .arg(path);
+            .arg(path)
+            .args(args);
         let input = requests
             .iter()
             .map(|r| format!("{r}\n"))
             .collect::<String>();
         frames(&run(c, input.as_bytes()))
     };
+    let rpc = |path: &Path, requests: &[Value]| rpc_with(path, &[], requests);
     fn reply<'a>(events: &'a [Value], id: &str, kind: &str) -> &'a Value {
         &events
             .iter()
@@ -137,23 +174,28 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
             json!({"id":checkpoint,"title":id,"task":task}),
         )
     };
+    let offline_with =
+        |path: &Path, checkpoint: &str, id: &str, mode: &str, payload: &[u8], args: &[&str]| {
+            let mut c = command();
+            c.args(["checkpoint-restore", "--state-dir"])
+                .arg(&state)
+                .arg(path)
+                .args([
+                    checkpoint,
+                    id,
+                    "--session-title",
+                    id,
+                    "--agent-rpc-request",
+                    mode,
+                    "--agent-task-stdin",
+                    "--agent-baseline-controller",
+                    &controller,
+                ])
+                .args(args);
+            run(c, payload)
+        };
     let offline = |path: &Path, checkpoint: &str, id: &str, mode: &str, payload: &[u8]| {
-        let mut c = command();
-        c.args(["checkpoint-restore", "--state-dir"])
-            .arg(&state)
-            .arg(path)
-            .args([
-                checkpoint,
-                id,
-                "--session-title",
-                id,
-                "--agent-rpc-request",
-                mode,
-                "--agent-task-stdin",
-                "--agent-baseline-controller",
-                &controller,
-            ]);
-        run(c, payload)
+        offline_with(path, checkpoint, id, mode, payload, &[])
     };
     let verify = |value: &Value, path: &Path| {
         let store = open();
@@ -262,13 +304,14 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    let interrupt = |path: &Path, checkpoint: &str, id: &str| -> Value {
+    let interrupt = |path: &Path, args: &[&str], request: Value| -> Value {
+        let id = request["id"].as_str().unwrap();
         sql("CREATE TRIGGER fixture_fail_baseline BEFORE INSERT ON audit
             WHEN NEW.action='construction.preparation'
               AND json_extract(NEW.data_json,'$.operation')='checkpoint_restore'
               AND json_extract(NEW.data_json,'$.state')='applied'
             BEGIN SELECT RAISE(ABORT,'fixture baseline publication'); END;");
-        let events = rpc(path, &[restore(id, checkpoint)]);
+        let events = rpc_with(path, args, std::slice::from_ref(&request));
         reply(&events, id, "error");
         sql("DROP TRIGGER fixture_fail_baseline");
         let receipt: Value = serde_json::from_str(&sql(&format!(
@@ -296,7 +339,7 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         receipt
     };
 
-    let receipt = interrupt(&pending, &auto.id, "pending");
+    let receipt = interrupt(&pending, &[], restore("pending", &auto.id));
     let retry = rpc(&pending, &[restore("pending", &auto.id)]);
     assert_eq!(reply(&retry, "pending", "error")["needs_inspection"], true);
     assert!(
@@ -350,7 +393,7 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
     );
     assert_eq!(queue.payload_sha256, receipt["task"]["payload_sha256"]);
 
-    let receipt = interrupt(&abandoned, &history.id, "abandoned");
+    let receipt = interrupt(&abandoned, &[], restore("abandoned", &history.id));
     fs::write(abandoned.join("foreign"), b"keep").unwrap();
     assert!(!offline(
         &absent,
@@ -383,6 +426,150 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
     reply(
         &rpc(&abandoned, &[restore("abandoned", &history.id)]),
         "abandoned",
+        "error",
+    );
+    // Same-Domain, different source Project. Neither root nor history-only
+    // selection admits this input; recovery uses the original queued ciphertext.
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(task.as_bytes()));
+    let other_digest = format!("{:x}", Sha256::digest(b"different"));
+    let cross = root.join("import");
+    aw_platform::ensure_private_dir(&cross).unwrap();
+    let request = |id: &str| {
+        frame(
+            id,
+            "checkpoint_restore",
+            json!({"id":imported.id,"title":id,"task":task,"project":project}),
+        )
+    };
+    let approve = [
+        "--agent-checkpoint-restore-history",
+        &imported.id,
+        "--agent-checkpoint-restore-task-sha256",
+        &digest,
+    ];
+    let inspect = [
+        "--agent-project",
+        &project,
+        "--agent-checkpoint-restore-task-sha256",
+        &digest,
+    ];
+    let wrong_digest = [
+        "--agent-project",
+        &project,
+        "--agent-checkpoint-restore-task-sha256",
+        &other_digest,
+    ];
+    let cross_offline = |path: &Path, id: &str, mode: &str, args: &[&str]| {
+        offline_with(path, &imported.id, id, mode, task.as_bytes(), args)
+    };
+    for args in [
+        &approve[..0],
+        &approve[..2],
+        &[approve[0], approve[1], approve[2], &other_digest],
+    ] {
+        reply(
+            &rpc_with(&cross, args, &[request("cross")]),
+            "cross",
+            "error",
+        );
+    }
+    let held = interrupt(&cross, &approve, request("cross"));
+    assert_eq!(
+        reply(
+            &rpc_with(&cross, &approve, &[request("cross")]),
+            "cross",
+            "error"
+        )["needs_inspection"],
+        true
+    );
+    for args in [&inspect[..2], &wrong_digest] {
+        for mode in ["--agent-recover", "--agent-abandon"] {
+            assert!(!cross_offline(&cross, "cross", mode, args).status.success());
+        }
+    }
+    let output = cross_offline(&cross, "cross", "--agent-recover", &inspect);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replay = rpc_with(&absent, &approve, &[request("cross")]);
+    let queue = verify(reply(&replay, "cross", "response"), &cross);
+    assert_eq!(queue.request.request_id, held["task"]["queue_request_id"]);
+    assert_eq!(queue.payload_ref, held["task"]["payload_ref"]);
+    assert_eq!(queue.payload_sha256, digest);
+    assert!(
+        !cross_offline(&absent, "cross", "--agent-abandon", &inspect)
+            .status
+            .success()
+    );
+    reply(&rpc(&absent, &[request("cross")]), "cross", "error");
+
+    let rejected = interrupt(&wrong, &approve, request("reject"));
+    // Rotate only the disposable Store's destination writer. Returning to the
+    // same node is not the original epoch. No peer transport or provider runs.
+    {
+        let store = open();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[64; 32])
+            .verifying_key()
+            .to_bytes();
+        let node = format!("node_{:x}", Sha256::digest(key));
+        let hex = key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        store
+            .trust_awnet_peer(&node, &hex, "fixture writer")
+            .unwrap();
+        store
+            .register_remote_machine(&actor, None, &node, None)
+            .unwrap();
+        let writer = store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap();
+        let transfer = |epoch, to: &str| {
+            store
+                .failover_workspace_writer(
+                    &actor,
+                    None,
+                    &session.workspace_id,
+                    epoch,
+                    to,
+                    "fixture transfer",
+                )
+                .unwrap()
+                .writer_epoch
+        };
+        let away = transfer(writer.writer_epoch, &node);
+        assert!(transfer(away, &writer.writer_node_id) > writer.writer_epoch);
+    }
+    let output = cross_offline(&wrong, "reject", "--agent-recover", &inspect);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("original baseline restore boundary changed"));
+    assert_eq!(
+        open()
+            .local_secret_store()
+            .unwrap()
+            .get(rejected["task"]["payload_ref"].as_str().unwrap())
+            .unwrap()
+            .as_slice(),
+        task.as_bytes()
+    );
+    assert!(
+        cross_offline(&absent, "reject", "--agent-abandon", &inspect)
+            .status
+            .success()
+    );
+    assert!(open()
+        .local_secret_store()
+        .unwrap()
+        .get(rejected["task"]["payload_ref"].as_str().unwrap())
+        .is_err());
+    reply(
+        &rpc_with(&wrong, &approve, &[request("reject")]),
+        "reject",
         "error",
     );
     let store = open();

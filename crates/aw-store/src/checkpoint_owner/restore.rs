@@ -862,7 +862,7 @@ fn restore_fingerprint(request: &CheckpointRestoreRequest, request_id: &str) -> 
                 &request.project,
                 &request.title,
                 &request.access,
-                format!("{:x}", Sha256::digest(task.as_bytes())),
+                crate::actor_queue::hash_payload(task.as_bytes()),
             ),
         )
     } else {
@@ -896,6 +896,7 @@ fn replay_restore_in(
     creator: &str,
     request_id: &str,
     fingerprint: &str,
+    empty_task_scope: Option<EmptyBaselineScope<'_>>,
 ) -> Result<Option<CheckpointRestoreResult>> {
     let Some(receipt) = construction_receipt::lookup_in(
         connection,
@@ -911,6 +912,17 @@ fn replay_restore_in(
             "checkpoint restore request identity reused with different semantics",
         ));
     }
+    if let Some(scope) = empty_task_scope {
+        scope.require_empty_task_receipt(&receipt)?;
+    }
+    applied_restore_in(connection, actor, &receipt).map(Some)
+}
+
+fn applied_restore_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    receipt: &ConstructionPreparation,
+) -> Result<CheckpointRestoreResult> {
     if receipt.state != PreparationState::Applied {
         return Err(Error::Conflict(
             "checkpoint restore is non-retryable; inspect original receipt",
@@ -938,10 +950,10 @@ fn replay_restore_in(
     if &agent.sandbox_ref != sandbox {
         return Err(Error::Storage("restored Agent Sandbox identity changed"));
     }
-    Ok(Some(CheckpointRestoreResult {
+    Ok(CheckpointRestoreResult {
         agent,
         source_coverage: boundary.coverage,
-    }))
+    })
 }
 
 fn require_baseline_owner(store: &SessionStore) -> Result<()> {
@@ -1019,28 +1031,103 @@ fn task_baseline_receipt(
     Ok(receipt)
 }
 
-// Configured empty-baseline recovery accepts only the original semantic
-// request, Project and source-free task claim. The trusted lower APIs
-// retain their existing receipt-ID-only contract for embedded owners.
+/// Trusted host selection, independent of the request and the Store's ordinary
+/// restore authority. A bare Project never selects a cross-Project source.
+#[derive(Clone, Copy)]
+pub enum EmptyBaselineScope<'a> {
+    Project(&'a str),
+    HistoryImport {
+        destination: &'a str,
+        checkpoint: &'a str,
+        task_sha256: Option<&'a str>,
+    },
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for EmptyBaselineScope<'a> {
+    fn from(project: &'a T) -> Self {
+        Self::Project(project.as_ref())
+    }
+}
+
+impl EmptyBaselineScope<'_> {
+    pub fn require_request(self, request: &CheckpointRestoreRequest) -> Result<()> {
+        if let Self::HistoryImport {
+            destination,
+            checkpoint,
+            task_sha256,
+        } = self
+        {
+            if request.project.as_deref() != Some(destination)
+                || request.checkpoint != checkpoint
+                || request.access != AgentHistoryForkAccess::Private
+                || request
+                    .task
+                    .as_ref()
+                    .map(|t| crate::actor_queue::hash_payload(t.as_bytes()))
+                    .as_deref()
+                    != task_sha256
+            {
+                return Err(Error::Denied(
+                    "restore differs from approved history import",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_projects(self, source: &str, destination: &str) -> Result<()> {
+        let allowed = match self {
+            Self::Project(project) => source == project && destination == project,
+            Self::HistoryImport {
+                destination: approved,
+                ..
+            } => {
+                destination == approved
+                    && parse_project_ref(source)?.domain == parse_project_ref(destination)?.domain
+            }
+        };
+        if !allowed {
+            return Err(Error::Denied(
+                "checkpoint source outside approved Project or Domain",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_empty_task_receipt(self, receipt: &ConstructionPreparation) -> Result<()> {
+        let boundary = receipt
+            .restore_boundary
+            .as_ref()
+            .ok_or(Error::Storage("baseline restore lost its boundary"))?;
+        let (source, _) = boundary
+            .source_agent_ref
+            .rsplit_once("/a:")
+            .ok_or(Error::Storage("checkpoint source Agent identity invalid"))?;
+        self.require_projects(source, &boundary.destination_project)?;
+        let task = receipt.initial_task()?;
+        if receipt.sources.is_some()
+            || boundary.baseline_sources.is_some()
+            || boundary.baseline_digest.as_deref() != Some(baseline_digest(&[])?.as_str())
+            || matches!(self, Self::HistoryImport { checkpoint, task_sha256, .. } if checkpoint != boundary.checkpoint || task_sha256 != Some(task.payload_sha256.as_str()))
+        {
+            return Err(Error::Denied(
+                "empty baseline restore differs from original selection",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn require_exact_empty_task_baseline(
     receipt: &ConstructionPreparation,
     request: &CheckpointRestoreRequest,
-    project: &str,
+    scope: EmptyBaselineScope<'_>,
 ) -> Result<()> {
-    let digest = baseline_digest(&[])?;
-    if receipt.fingerprint != restore_fingerprint(request, &receipt.request_id)?
-        || !receipt.restore_boundary.as_ref().is_some_and(|boundary| {
-            boundary.destination_project == project
-                && boundary
-                    .source_agent_ref
-                    .rsplit_once("/a:")
-                    .is_some_and(|(source, _)| source == project)
-                && boundary.baseline_sources.is_none()
-                && boundary.baseline_digest.as_deref() == Some(digest.as_str())
-        })
-    {
+    scope.require_request(request)?;
+    scope.require_empty_task_receipt(receipt)?;
+    if receipt.fingerprint != restore_fingerprint(request, &receipt.request_id)? {
         return Err(Error::Denied(
-            "empty baseline restore differs from original request or Project",
+            "empty baseline restore differs from original request",
         ));
     }
     Ok(())
@@ -1131,12 +1218,40 @@ impl SessionStore {
         request: &CheckpointRestoreRequest,
         request_id: &str,
     ) -> Result<Option<CheckpointRestoreResult>> {
+        self.replay_restore(actor, request, request_id, None)
+    }
+
+    /// Check the current host selection before disclosing an original task
+    /// receipt. No layout inspection or new task admission on Applied replay.
+    pub fn checkpoint_replay_empty_baseline(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        scope: EmptyBaselineScope<'_>,
+    ) -> Result<Option<CheckpointRestoreResult>> {
+        scope.require_request(request)?;
+        self.replay_restore(
+            actor,
+            request,
+            request_id,
+            request.task.as_ref().map(|_| scope),
+        )
+    }
+
+    fn replay_restore(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        scope: Option<EmptyBaselineScope<'_>>,
+    ) -> Result<Option<CheckpointRestoreResult>> {
         let fingerprint = restore_fingerprint(request, request_id)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         let creator = user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
-        let result = replay_restore_in(&tx, actor, &creator, request_id, &fingerprint)?;
+        let result = replay_restore_in(&tx, actor, &creator, request_id, &fingerprint, scope)?;
         db(tx.commit())?;
         Ok(result)
     }
@@ -1176,7 +1291,9 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let creator = user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
-        if let Some(result) = replay_restore_in(&tx, actor, &creator, request_id, &fingerprint)? {
+        if let Some(result) =
+            replay_restore_in(&tx, actor, &creator, request_id, &fingerprint, None)?
+        {
             db(tx.commit())?;
             return Ok(result);
         }
@@ -1266,25 +1383,19 @@ impl SessionStore {
 
     /// Inspect the exact original empty-baseline task receipt before
     /// opening any current host layout. None means unresolved, not absent.
-    pub fn checkpoint_replay_empty_baseline_task(
+    pub fn checkpoint_replay_empty_baseline_task<'a>(
         &self,
         actor: &PrincipalId,
         request: &CheckpointRestoreRequest,
-        project: &str,
+        scope: impl Into<EmptyBaselineScope<'a>>,
         request_id: &str,
     ) -> Result<Option<CheckpointRestoreResult>> {
         require_baseline_owner(self)?;
         let connection = self.connection()?;
         let receipt = task_baseline_receipt(&connection, actor, request_id)?;
-        require_exact_empty_task_baseline(&receipt, request, project)?;
+        require_exact_empty_task_baseline(&receipt, request, scope.into())?;
         match receipt.state {
-            PreparationState::Applied => replay_restore_in(
-                &connection,
-                actor,
-                &receipt.creator,
-                request_id,
-                &receipt.fingerprint,
-            ),
+            PreparationState::Applied => applied_restore_in(&connection, actor, &receipt).map(Some),
             state if state.unresolved() => Ok(None),
             _ => Err(Error::Conflict("task-only baseline already rejected")),
         }
@@ -1292,15 +1403,21 @@ impl SessionStore {
 
     /// Exact configured recovery. The original task bytes authorize
     /// inspection, never rewriting missing encrypted custody.
-    pub fn checkpoint_resume_empty_baseline_task(
+    pub fn checkpoint_resume_empty_baseline_task<'a>(
         &self,
         actor: &PrincipalId,
         request: &CheckpointRestoreRequest,
-        project: &str,
+        scope: impl Into<EmptyBaselineScope<'a>>,
         request_id: &str,
         binding: &SessionBinding,
     ) -> Result<CheckpointRestoreResult> {
-        self.resume_task_baseline(actor, request_id, binding, &[], Some((request, project)))
+        self.resume_task_baseline(
+            actor,
+            request_id,
+            binding,
+            &[],
+            Some((request, scope.into())),
+        )
     }
 
     /// Inspect the original encrypted input and publish the exact
@@ -1322,23 +1439,16 @@ impl SessionStore {
         request_id: &str,
         binding: &SessionBinding,
         baseline_sources: &[SourceBinding],
-        exact: Option<(&CheckpointRestoreRequest, &str)>,
+        exact: Option<(&CheckpointRestoreRequest, EmptyBaselineScope<'_>)>,
     ) -> Result<CheckpointRestoreResult> {
         require_baseline_owner(self)?;
         let mut connection = self.connection()?;
         let receipt = task_baseline_receipt(&connection, actor, request_id)?;
-        if let Some((request, project)) = exact {
-            require_exact_empty_task_baseline(&receipt, request, project)?;
+        if let Some((request, scope)) = exact {
+            require_exact_empty_task_baseline(&receipt, request, scope)?;
         }
         if receipt.state == PreparationState::Applied {
-            return replay_restore_in(
-                &connection,
-                actor,
-                &receipt.creator,
-                request_id,
-                &receipt.fingerprint,
-            )?
-            .ok_or(Error::Storage("applied baseline receipt disappeared"));
+            return applied_restore_in(&connection, actor, &receipt);
         }
         if !receipt.state.unresolved() {
             return Err(Error::Conflict("task-only baseline already rejected"));
@@ -1366,27 +1476,27 @@ impl SessionStore {
 
     /// Exact configured abandonment, with no filesystem cleanup. A
     /// terminal Rejected replay remains inert under the original identity.
-    pub fn checkpoint_abandon_empty_baseline_task(
+    pub fn checkpoint_abandon_empty_baseline_task<'a>(
         &self,
         actor: &PrincipalId,
         request: &CheckpointRestoreRequest,
-        project: &str,
+        scope: impl Into<EmptyBaselineScope<'a>>,
         request_id: &str,
     ) -> Result<()> {
-        self.abandon_task_baseline(actor, request_id, Some((request, project)))
+        self.abandon_task_baseline(actor, request_id, Some((request, scope.into())))
     }
 
     fn abandon_task_baseline(
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        exact: Option<(&CheckpointRestoreRequest, &str)>,
+        exact: Option<(&CheckpointRestoreRequest, EmptyBaselineScope<'_>)>,
     ) -> Result<()> {
         require_baseline_owner(self)?;
         let mut connection = self.connection()?;
         let receipt = task_baseline_receipt(&connection, actor, request_id)?;
-        if let Some((request, project)) = exact {
-            require_exact_empty_task_baseline(&receipt, request, project)?;
+        if let Some((request, scope)) = exact {
+            require_exact_empty_task_baseline(&receipt, request, scope)?;
         }
         if receipt.state == PreparationState::Applied {
             return Err(Error::Conflict("published baseline cannot be abandoned"));

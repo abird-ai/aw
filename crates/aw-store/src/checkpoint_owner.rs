@@ -20,7 +20,7 @@ pub use capture::{
     PreparedCheckpointCapture,
 };
 pub use restore::{
-    CheckpointRestoreLayout, CheckpointRestoreRequest, CheckpointRestoreResult,
+    CheckpointRestoreLayout, CheckpointRestoreRequest, CheckpointRestoreResult, EmptyBaselineScope,
     InspectedCheckpointRestore, PreparedCheckpointRestore,
 };
 pub use retirement::CheckpointDeleteOutcome;

@@ -8115,7 +8115,10 @@ impl aw::headless::Driver for Host {
         .with_initial_task_allowed(recoverable_template);
         #[cfg(feature = "workspace")]
         let baseline = match &self.source_construction.checkpoint_restore_history {
-            Some(id) => baseline.for_history_import(id.clone()),
+            Some(id) => match &self.source_construction.checkpoint_restore_task_sha256 {
+                Some(digest) => baseline.for_history_task_import(id.clone(), digest.clone()),
+                None => baseline.for_history_import(id.clone()),
+            },
             None => baseline,
         };
         Some(std::sync::Arc::new(StdioCheckpointRestorePort { baseline }))

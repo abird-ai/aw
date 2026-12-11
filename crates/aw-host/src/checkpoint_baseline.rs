@@ -4,7 +4,7 @@
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::{
     AgentHistoryForkAccess, CheckpointLifecycle, CheckpointRestoreRequest, CheckpointRestoreResult,
-    SessionBinding, SessionStore,
+    EmptyBaselineScope, SessionBinding, SessionStore,
 };
 use std::path::PathBuf;
 
@@ -20,7 +20,7 @@ pub struct EmptyCheckpointRestore {
     template: SessionBinding,
     root: PathBuf,
     initial_task_allowed: bool,
-    import_checkpoint: Option<String>,
+    history_import: Option<(String, Option<String>)>,
 }
 
 impl EmptyCheckpointRestore {
@@ -41,7 +41,7 @@ impl EmptyCheckpointRestore {
             template,
             root,
             initial_task_allowed: true,
-            import_checkpoint: None,
+            history_import: None,
         }
     }
 
@@ -56,23 +56,25 @@ impl EmptyCheckpointRestore {
     /// Independently selected checkpoint, not an RPC argument. Narrows this
     /// port to private taskless import into its explicitly named Project.
     pub fn for_history_import(mut self, checkpoint: String) -> Self {
-        self.import_checkpoint = Some(checkpoint);
+        self.history_import = Some((checkpoint, None));
         self
     }
 
-    fn require_selection(&self, request: &CheckpointRestoreRequest) -> Result<()> {
-        if let Some(checkpoint) = &self.import_checkpoint {
-            if checkpoint != &request.checkpoint
-                || request.project.as_deref() != Some(self.project.as_str())
-                || request.access != AgentHistoryForkAccess::Private
-                || request.task.is_some()
-            {
-                return Err(Error::Denied(
-                    "restore differs from approved history import",
-                ));
-            }
+    /// Restrict a trusted history import to these exact initial task bytes.
+    pub fn for_history_task_import(mut self, checkpoint: String, task_sha256: String) -> Self {
+        self.history_import = Some((checkpoint, Some(task_sha256)));
+        self
+    }
+
+    fn scope(&self) -> EmptyBaselineScope<'_> {
+        match &self.history_import {
+            Some((checkpoint, digest)) => EmptyBaselineScope::HistoryImport {
+                destination: &self.project,
+                checkpoint,
+                task_sha256: digest.as_deref(),
+            },
+            None => EmptyBaselineScope::Project(&self.project),
         }
-        Ok(())
     }
 
     fn require_project(&self, project: &str) -> Result<()> {
@@ -128,7 +130,6 @@ impl EmptyCheckpointRestore {
     }
 
     fn require_task_request(&self, request: &CheckpointRestoreRequest) -> Result<()> {
-        self.require_selection(request)?;
         if request.task.is_none() || request.access != AgentHistoryForkAccess::Private {
             return Err(Error::Denied(
                 "empty-baseline task restore requires private access and the original task",
@@ -151,19 +152,10 @@ impl EmptyCheckpointRestore {
             .source_agent_ref
             .rsplit_once("/a:")
             .ok_or(Error::Storage("checkpoint source Agent identity invalid"))?;
-        self.require_project(request.project.as_deref().unwrap_or(source_project))?;
-        if source_project != self.project {
-            let (domain, _) = source_project
-                .split_once("/i:")
-                .ok_or(Error::Storage("checkpoint source Domain missing"))?;
-            if self.import_checkpoint.is_none()
-                || self.project.split_once("/i:").map(|(d, _)| d) != Some(domain)
-            {
-                return Err(Error::Denied(
-                    "checkpoint source outside approved Project or Domain",
-                ));
-            }
-        }
+        self.scope().require_projects(
+            source_project,
+            request.project.as_deref().unwrap_or(source_project),
+        )?;
         if checkpoint.lifecycle != CheckpointLifecycle::Live || !checkpoint.sources.is_empty() {
             return Err(Error::Conflict(
                 "restore requires a live checkpoint with no captured sources",
@@ -185,11 +177,12 @@ impl EmptyCheckpointRestore {
         request: &CheckpointRestoreRequest,
         request_id: &str,
     ) -> Result<CheckpointRestoreResult> {
-        self.require_selection(request)?;
-        if let Some(result) =
-            self.store
-                .checkpoint_replay_restore(&self.actor, request, request_id)?
-        {
+        if let Some(result) = self.store.checkpoint_replay_empty_baseline(
+            &self.actor,
+            request,
+            request_id,
+            self.scope(),
+        )? {
             self.require_project(&result.agent.project_ref)?;
             return Ok(result);
         }
@@ -223,10 +216,11 @@ impl EmptyCheckpointRestore {
         request_id: &str,
     ) -> Result<CheckpointRestoreResult> {
         self.require_task_request(request)?;
+        self.scope().require_request(request)?;
         if let Some(result) = self.store.checkpoint_replay_empty_baseline_task(
             &self.actor,
             request,
-            &self.project,
+            self.scope(),
             request_id,
         )? {
             return Ok(result);
@@ -235,7 +229,7 @@ impl EmptyCheckpointRestore {
         let result = self.store.checkpoint_resume_empty_baseline_task(
             &self.actor,
             request,
-            &self.project,
+            self.scope(),
             request_id,
             &binding,
         );
@@ -247,10 +241,11 @@ impl EmptyCheckpointRestore {
     /// or directory was owned by the operation; never inspect/remove it.
     pub fn abandon(&self, request: &CheckpointRestoreRequest, request_id: &str) -> Result<()> {
         self.require_task_request(request)?;
+        self.scope().require_request(request)?;
         self.store.checkpoint_abandon_empty_baseline_task(
             &self.actor,
             request,
-            &self.project,
+            self.scope(),
             request_id,
         )
     }
