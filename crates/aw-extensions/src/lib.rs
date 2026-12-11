@@ -220,8 +220,14 @@ pub struct Manifest {
     #[serde(default)]
     pub prompts: Vec<PromptDescriptor>,
 }
+struct CheckedManifest {
+    manifest: Manifest,
+    // Compiled in descriptor order. A selected tool uses its original schema.
+    validators: Vec<jsonschema::Validator>,
+}
+
 impl Manifest {
-    fn validate(&self) -> Result<()> {
+    fn validate(self) -> Result<CheckedManifest> {
         if self.protocol != ABI
             || !label(&self.name, 64)
             || !label(&self.revision, 64)
@@ -263,7 +269,11 @@ impl Manifest {
                 }
             }
         }
-        Ok(())
+        let validators = self.tools.iter().map(schema).collect::<Result<_>>()?;
+        Ok(CheckedManifest {
+            manifest: self,
+            validators,
+        })
     }
 }
 #[derive(Serialize)]
@@ -370,7 +380,7 @@ impl Client {
         .map_err(|_| Error::Timeout)?
     }
 }
-async fn connect(spec: &Spec) -> Result<(Arc<Client>, Manifest)> {
+async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(Stdio::piped())
@@ -408,8 +418,7 @@ async fn connect(spec: &Spec) -> Result<(Arc<Client>, Manifest)> {
     }
     let manifest: Manifest = serde_json::from_value(value)
         .map_err(|_| Error::Denied("extension manifest has unknown/invalid fields"))?;
-    manifest.validate()?;
-    Ok((conn, manifest))
+    Ok((conn, manifest.validate()?))
 }
 
 fn schema(tool: &ToolDescriptor) -> Result<jsonschema::Validator> {
@@ -619,7 +628,7 @@ pub async fn inspect(options: &Options) -> Result<Vec<Inspected>> {
     }
     let mut rows = Vec::new();
     for spec in specs {
-        let (_, manifest) = connect(&spec).await?;
+        let (_, CheckedManifest { manifest, .. }) = connect(&spec).await?;
         rows.push(Inspected {
             id: spec.id,
             name: manifest.name,
@@ -645,7 +654,7 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
         .iter()
         .find(|s| s.id == id)
         .ok_or(Error::Denied("prompt extension not selected"))?;
-    let (client, manifest) = connect(spec).await?;
+    let (client, CheckedManifest { manifest, .. }) = connect(spec).await?;
     let desc = manifest
         .prompts
         .iter()
@@ -701,10 +710,16 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
     let mut names = BTreeSet::new();
     let mut offered = BTreeSet::new();
     for spec in specs {
-        let (client, manifest) = connect(&spec).await?;
+        let (
+            client,
+            CheckedManifest {
+                manifest,
+                validators,
+            },
+        ) = connect(&spec).await?;
         let source = ToolSource::new(SourceKind::Extension, &spec.id, epoch()?)?;
         let mut tools = Vec::new();
-        for tool in manifest.tools {
+        for (tool, validator) in manifest.tools.into_iter().zip(validators) {
             let local = format!("ext__{}__{}", spec.id, tool.name);
             if !label(&local, 64) || !names.insert(local.clone()) {
                 return Err(Error::Denied(
@@ -713,7 +728,6 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
             }
             offered.insert((spec.id.clone(), tool.name.clone()));
             if tool_grants.contains(&(spec.id.clone(), tool.name.clone())) {
-                let validator = schema(&tool)?;
                 tools.push((
                     tool.name,
                     ToolSpec {
@@ -879,10 +893,15 @@ mod tests {
                 "input_schema":{"type":"object","properties":{"message":{"type":"string"}}}}],
             "hooks":["prompt"],"prompts":[{"name":"greet","description":"user data","arguments":["name"]}]
         })).unwrap();
-        manifest.validate().unwrap();
-        assert!(schema(&manifest.tools[0])
-            .unwrap()
-            .is_valid(&json!({"message":"ok"})));
+        let mut invalid_offer = manifest.clone();
+        invalid_offer.tools.push(ToolDescriptor {
+            name: "unselected".into(),
+            description: "not granted".into(),
+            input_schema: json!({"type":"object","properties":[]}),
+        });
+        assert!(invalid_offer.validate().is_err());
+        let checked = manifest.validate().unwrap();
+        assert!(checked.validators[0].is_valid(&json!({"message":"ok"})));
         assert!(serde_json::from_value::<Manifest>(
             json!({"protocol":2,"name":"x","revision":"v1","tools":[],"unsafe":true})
         )
