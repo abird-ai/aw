@@ -4,6 +4,7 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { serveExtension } from "./sdk.mts";
+import { serveViewOffer } from "./discovery.mts";
 
 const fixture = fileURLToPath(import.meta.url);
 const example = fileURLToPath(new URL("hello.mts", import.meta.url));
@@ -42,7 +43,57 @@ if (process.argv[2] === "plain-child") {
       },
     },
   });
+} else if (process.argv[2] === "bad-view-port") {
+  await serveViewOffer({
+    name: "review",
+    revision: "1",
+    views: [{
+      id: "brief",
+      revision: "1",
+      contract_version: 1,
+      input_schema: {},
+      result_schema: true,
+      requested_ports: ["state_append"],
+    }],
+  });
 } else {
+  test("ABI 3 View describes the selected identity once; requesting a port does not invoke it", () => {
+    const child = [fileURLToPath(new URL("review.mts", import.meta.url))];
+    const id = "h:18446744073709551615";
+    const request = (extension, rid = id) =>
+      JSON.stringify({ v: 3, id: rid, method: "describe", params: { extension } }) + "\n";
+    const { status, replies } = run(request("review") + request("review", "h:2"), child);
+    assert.equal(status, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].id, id);
+    assert.equal(replies[0].ok, true);
+    const [view] = replies[0].result.definitions;
+    assert.deepEqual(view.definition, {
+      owner: "review",
+      role: "view",
+      id: "brief",
+      revision: "v1",
+      contract_version: 1,
+    });
+    assert.deepEqual(view.requested_ports, ["state_read"]);
+    assert.deepEqual(run(request("another"), child).replies, [{
+      v: 3,
+      id,
+      ok: false,
+      error: "permission_denied",
+    }]);
+    for (
+      const [input, program] of [[describe, child], [request("review", "c:1"), child], [request("review"), [
+        fixture,
+        "bad-view-port",
+      ]]]
+    ) {
+      const refused = run(input, program);
+      assert.notEqual(refused.status, 0);
+      assert.deepEqual(refused.replies, []);
+    }
+  });
+
   test("typed author: exact-limit describe, veto, tool and inert render on one connection", () => {
     const padded = describe.trimEnd().padEnd(256 * 1024 - 1) + "\n";
     const { status, replies } = run(

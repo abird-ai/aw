@@ -20,9 +20,19 @@ aw extension --extension-process "box=$node_bin" --extension-arg "box=$example" 
 - Reserve stdout for the SDK. Requests are serialized, newline-terminated UTF-8 JSON (256 KiB including newline; 128 KiB manifest). The SDK requires increasing positive, safe-integer request IDs and rejects unsafe integers in arguments rather than dispatching on a rounded identity. Use strings for larger domain identifiers.
 - This SDK has no child-to-host capabilities, automatic reload, or durable Event handlers. There is no package installer or second Agent runtime.
 
-Check the typed author and the plain-JS child regressions without fetching packages:
+## Advertise a View (ABI 3, discovery only)
+
+[`review.mts`](review.mts) uses `serveViewOffer` from [`discovery.mts`](discovery.mts). It answers one `describe` for the exact name `review`, then closes. The example advertises `brief` and requests `state_read`; it cannot read State or run a View callback. The host validates the full offer, including both JSON Schemas. No ABI negotiation or fallback.
 
 ```sh
-deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/hello.mts
+aw extension --extension-abi 3 --extension-process "review=$node_bin" \
+  --extension-arg "review=$PWD/examples/process-extension-ts/review.mts" \
+  --extension-pin review=demo.1 --output-json
+```
+
+Check the typed authors and the plain-JS child regressions without fetching packages:
+
+```sh
+deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review}.mts
 node --test examples/process-extension-ts/sdk.test.mjs
 ```

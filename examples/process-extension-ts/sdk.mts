@@ -1,9 +1,8 @@
 // Trusted ABI 2 child SDK. The host validates schemas and owns every grant.
 import { Buffer } from "node:buffer";
-import { stdin, stdout } from "node:process";
+import { check, fields, FRAME, frames, MANIFEST, object, type ObjectValue, writeFrame } from "./stdio.mts";
 
-const FRAME = 256 * 1024, MANIFEST = 128 * 1024, ARGUMENTS = 64 * 1024;
-type ObjectValue = Record<string, unknown>;
+const ARGUMENTS = 64 * 1024;
 type Awaitable<T> = T | Promise<T>;
 export type ToolResult = { content: string; is_error: boolean };
 type Tool = {
@@ -49,18 +48,6 @@ export type Extension = {
   hooks?: { [K in keyof HookInputs]?: (params: HookInputs[K]) => Awaitable<boolean> };
 };
 
-function check(condition: unknown): asserts condition {
-  if (!condition) throw new Error("invalid ABI 2 extension data");
-}
-function object(value: unknown): ObjectValue {
-  check(typeof value === "object" && value !== null && !Array.isArray(value));
-  return value as ObjectValue;
-}
-function fields(value: unknown, ...keys: string[]): ObjectValue {
-  const obj = object(value);
-  check(Object.keys(obj).length === keys.length && keys.every((k) => Object.hasOwn(obj, k)));
-  return obj;
-}
 function label(value: unknown, max: number): string {
   check(typeof value === "string" && value.length > 0 && value.length <= max && !/[^\w-]/u.test(value));
   return value;
@@ -195,44 +182,6 @@ function decision(allow: boolean) {
   return { allow };
 }
 
-// One bounded buffer even for arbitrary byte splits and unterminated lines.
-async function* frames() {
-  const line = Buffer.allocUnsafe(FRAME);
-  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let used = 0;
-  for await (const chunk of stdin) {
-    check(Buffer.isBuffer(chunk));
-    for (let start = 0; start < chunk.length;) {
-      const nl = chunk.indexOf(10, start);
-      const end = nl < 0 ? chunk.length : nl;
-      check(used + end - start < FRAME);
-      used += chunk.copy(line, used, start, end);
-      if (nl < 0) break;
-      let value: unknown;
-      try {
-        value = JSON.parse(utf8.decode(line.subarray(0, used)), (_key, v: unknown) => {
-          // No rounded integer identifiers in callback arguments either.
-          if (typeof v === "number") {
-            check(Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)));
-          }
-          return v;
-        });
-      } catch {
-        throw new Error("invalid ABI 2 JSON frame");
-      }
-      yield value;
-      used = 0;
-      start = nl + 1;
-    }
-  }
-  check(used === 0);
-}
-async function reply(id: number, ok: boolean, result: unknown) {
-  const frame = JSON.stringify({ v: 2, id, ok, result }) + "\n";
-  check(Buffer.byteLength(frame) <= FRAME);
-  await new Promise<void>((resolve, reject) => stdout.write(frame, (err) => err ? reject(err) : resolve()));
-}
-
 /** Serve one original stdio connection. No reconnect, nested host calls or retry. */
 export async function serveExtension(def: Extension): Promise<void> {
   const dispatch = prepare(def);
@@ -248,9 +197,9 @@ export async function serveExtension(def: Extension): Promise<void> {
       result = await dispatch(req.method, req.params);
     } catch {
       // Never disclose a callback exception or run a queued successor after failure.
-      await reply(id, false, null);
+      await writeFrame({ v: 2, id, ok: false, result: null });
       return;
     }
-    await reply(id, true, result);
+    await writeFrame({ v: 2, id, ok: true, result });
   }
 }

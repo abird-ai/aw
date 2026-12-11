@@ -601,7 +601,7 @@ Publish a native `extension_registry::authoring::ProcessHook` with `stage.proces
 
 ### Inspect a Process definition offer
 
-`aw_extensions::inspect_definitions(&options).await?` requires `options.abi = Some(aw_extensions::DEFINITION_ABI)` and explicit process selection. It returns bounded `aw_control::process_extension::Manifest` values after `describe`, identity/pin checks and local compilation of every declaration’s input and result schemas. It neither constructs an Agent nor publishes or activates the declarations. For ABI 2 metadata use `aw_extensions::inspect` as before.
+`aw_extensions::inspect_definitions(&options).await?` requires `options.abi = Some(aw_extensions::DEFINITION_ABI)` and explicit process selection. It returns bounded `aw_control::process_extension::Manifest` values after `describe`, identity/pin checks and local compilation of every declaration’s input and result schemas. It neither constructs an Agent nor publishes or activates the declarations. For ABI 2 metadata use `aw_extensions::inspect` as before. The dependency-free [TypeScript View example](../../examples/process-extension-ts/review.mts) serves an ABI 3 offer for one selected name. Its `requested_ports` describe what the View would need, not what the child may call.
 
 ### Suspend only the Handler activation you observed
 
