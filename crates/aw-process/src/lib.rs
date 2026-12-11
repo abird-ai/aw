@@ -29,7 +29,7 @@ mod linux_spawn;
 mod request_socket;
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream},
     process::{Child, ChildStdin, Command},
     sync::{mpsc, oneshot, Notify},
     task::JoinHandle,
@@ -452,6 +452,14 @@ impl Reader {
         input: R,
         sink: Option<Box<dyn OutputSink>>,
     ) -> (Self, JoinHandle<()>) {
+        Self::start_forwarding(input, sink, None)
+    }
+
+    fn start_forwarding<R: AsyncRead + Unpin + Send + 'static>(
+        input: R,
+        sink: Option<Box<dyn OutputSink>>,
+        mut forward: Option<DuplexStream>,
+    ) -> (Self, JoinHandle<()>) {
         const PIPE_BUFFER: usize = 16 * 1024;
         const SINK_BATCH: usize = 64 * 1024;
         const SINK_FLUSH_DELAY: Duration = Duration::from_millis(20);
@@ -506,6 +514,8 @@ impl Reader {
             } else {
                 Vec::new()
             };
+            let protocol = forward.is_some();
+            let mut consumer_lost = false;
             let mut buffer = [0u8; PIPE_BUFFER];
             let flush = sleep_until(Instant::now());
             tokio::pin!(flush);
@@ -518,12 +528,29 @@ impl Reader {
                     _ = reader_stop.notified() => break true,
                     _ = &mut flush, if !batch.is_empty() => true,
                     read = input.read(&mut buffer) => match read {
-                        Ok(0) => break false,
+                        Ok(0) => break consumer_lost,
                         Ok(n) => {
-                            shared
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .append(&buffer[..n]);
+                            if protocol {
+                                // A protocol owns framing, not the OS pipe or a second
+                                // stdout log. Backpressure must not block Scope drain.
+                                {
+                                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    state.total = state.total.saturating_add(n as u64);
+                                }
+                                if let Some(output) = &mut forward {
+                                    tokio::select! {
+                                        biased;
+                                        _ = reader_stop.notified() => break true,
+                                        written = output.write_all(&buffer[..n]) => if written.is_err() {
+                                            // Keep draining without retaining discarded protocol data.
+                                            forward = None;
+                                            consumer_lost = true;
+                                        },
+                                    }
+                                }
+                            } else {
+                                shared.lock().unwrap_or_else(|error| error.into_inner()).append(&buffer[..n]);
+                            }
                             if sender.is_some() {
                                 if batch.is_empty() {
                                     flush.as_mut().reset(Instant::now() + SINK_FLUSH_DELAY);
@@ -884,6 +911,9 @@ pub struct ProcessResult {
     pub output: ProcessSnapshot,
 }
 
+/// Backpressured, read-only protocol bytes. Not a child handle or a Process grant.
+pub type ProtocolStdout = tokio::io::ReadHalf<DuplexStream>;
+
 /// Sole asynchronous owner of one Process/Job execution lifetime.
 pub struct Process {
     #[cfg(target_os = "linux")]
@@ -892,7 +922,7 @@ pub struct Process {
     stdin: Option<ChildStdin>,
     stdout: Reader,
     stderr: Reader,
-    readers: [JoinHandle<()>; 2],
+    readers: [Option<JoinHandle<()>>; 2],
     execution_deadline: Option<Instant>,
     known_exit: Option<ProcessExit>,
     known_occupancy: Option<Occupancy>,
@@ -910,13 +940,38 @@ impl Process {
         Self::spawn_with_containment(command, options, ContainmentRequirement::BestAvailable).await
     }
 
+    /// Serialized protocol traffic: the host frames the byte stream and uses
+    /// ordinary bounded Process writes. No stderr or second stdout transcript.
+    /// Dropping the consumer cannot release the Scope or claim a clean exit.
+    pub async fn spawn_protocol(
+        command: Command,
+        requirement: ContainmentRequirement,
+    ) -> Result<(Self, ProtocolStdout)> {
+        let (reader, writer) = tokio::io::duplex(16 * 1024);
+        let options = SpawnOptions {
+            stdin_open: true,
+            ..Default::default()
+        };
+        let process = Self::spawn_inner(command, options, requirement, Some(writer)).await?;
+        Ok((process, tokio::io::split(reader).0))
+    }
+
     /// Finalize only a Scope satisfying the trusted minimum. Reject an
     /// unsupported requirement before entering any external launch fence,
     /// spawn lane, or command execution. No weaker retry.
     pub async fn spawn_with_containment(
+        command: Command,
+        options: SpawnOptions,
+        requirement: ContainmentRequirement,
+    ) -> Result<Self> {
+        Self::spawn_inner(command, options, requirement, None).await
+    }
+
+    async fn spawn_inner(
         mut command: Command,
         options: SpawnOptions,
         requirement: ContainmentRequirement,
+        forward: Option<DuplexStream>,
     ) -> Result<Self> {
         requirement.require_supported()?;
         let SpawnOptions {
@@ -935,7 +990,11 @@ impl Process {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if forward.is_some() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .kill_on_drop(true);
 
         #[cfg(unix)]
@@ -965,17 +1024,30 @@ impl Process {
                 "process launched but stdout setup outcome is uncertain",
             ));
         };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            let _ = platform.terminate();
-            let _ = child.start_kill();
-            return Err(Error::SetupUncertain(
-                "process launched but stderr setup outcome is uncertain",
-            ));
+        let (stderr_reader, stderr_task) = if forward.is_some() {
+            (
+                Reader {
+                    state: Arc::new(Mutex::new(CaptureState {
+                        closed: true,
+                        ..Default::default()
+                    })),
+                    stop: Arc::new(Notify::new()),
+                },
+                None,
+            )
+        } else {
+            let Some(stderr_pipe) = child.stderr.take() else {
+                let _ = platform.terminate();
+                let _ = child.start_kill();
+                return Err(Error::SetupUncertain(
+                    "process launched but stderr setup outcome is uncertain",
+                ));
+            };
+            let (reader, task) = Reader::start(stderr_pipe, stderr);
+            (reader, Some(task))
         };
         let stdin = child.stdin.take();
-
-        let (stdout_reader, stdout_task) = Reader::start(stdout_pipe, stdout);
-        let (stderr_reader, stderr_task) = Reader::start(stderr_pipe, stderr);
+        let (stdout_reader, stdout_task) = Reader::start_forwarding(stdout_pipe, stdout, forward);
 
         Ok(Self {
             #[cfg(target_os = "linux")]
@@ -984,7 +1056,7 @@ impl Process {
             stdin,
             stdout: stdout_reader,
             stderr: stderr_reader,
-            readers: [stdout_task, stderr_task],
+            readers: [Some(stdout_task), stderr_task],
             execution_deadline,
             known_exit: None,
             known_occupancy: None,
@@ -1015,6 +1087,13 @@ impl Process {
     }
 
     pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write_until(bytes, Instant::now() + Duration::from_secs(2))
+            .await
+    }
+
+    /// One bounded write under the caller's original deadline. Timeout may
+    /// follow a partial write; the caller must not replay uncertain input.
+    pub async fn write_until(&mut self, bytes: &[u8], deadline: Instant) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -1025,7 +1104,7 @@ impl Process {
             .stdin
             .as_mut()
             .ok_or(Error::InputClosed("stdin not open"))?;
-        timeout(Duration::from_secs(2), async {
+        tokio::time::timeout_at(deadline, async {
             stdin.write_all(bytes).await?;
             stdin.flush().await
         })
@@ -1281,7 +1360,7 @@ impl Process {
         // per-stream deadlines would let two inherited FDs double the bounded
         // settlement window even though they belong to one Process lifetime.
         let drained = timeout(READER_DRAIN_DEADLINE, async {
-            for task in &mut self.readers {
+            for task in self.readers.iter_mut().flatten() {
                 if !task.is_finished() {
                     let _ = task.await;
                 }
@@ -1296,7 +1375,7 @@ impl Process {
             self.stdout.stop();
             self.stderr.stop();
             let quiesced = timeout(READER_DRAIN_DEADLINE, async {
-                for task in &mut self.readers {
+                for task in self.readers.iter_mut().flatten() {
                     if !task.is_finished() {
                         let _ = task.await;
                     }
@@ -1305,14 +1384,14 @@ impl Process {
             .await
             .is_ok();
             if !quiesced {
-                for task in &self.readers {
+                for task in self.readers.iter().flatten() {
                     if !task.is_finished() {
                         task.abort();
                     }
                 }
                 // Sink failure must never hold containment cleanup forever.
                 let _ = timeout(READER_DRAIN_DEADLINE, async {
-                    for task in &mut self.readers {
+                    for task in self.readers.iter_mut().flatten() {
                         if !task.is_finished() {
                             let _ = task.await;
                         }
@@ -1491,7 +1570,7 @@ impl Drop for Process {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         self.request_socket.take();
-        for reader in &self.readers {
+        for reader in self.readers.iter().flatten() {
             reader.abort();
         }
         // Scope drops after this body and performs the final fail-safe
@@ -1692,6 +1771,26 @@ mod tests {
             occupancy(Err(io::Error::other("unavailable"))),
             Occupancy::Unknown
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_protocol_reader_drains_without_a_transcript() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf '%131072s' x; printf diagnostic >&2"]);
+        let (process, reader) = Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable)
+            .await
+            .unwrap();
+        drop(reader);
+        let result = process
+            .wait(std::future::pending(), Duration::from_secs(5))
+            .await;
+        assert_eq!(result.terminal.exit, ProcessExit::Code(0));
+        assert_eq!(result.output.stdout.total_bytes, 131072);
+        assert!(result.output.stdout.head.is_empty() && result.output.stdout.tail.is_empty());
+        assert!(!result.terminal.output.stdout_complete);
+        assert!(result.terminal.output.stderr_complete);
+        assert_eq!(result.output.stderr.total_bytes, 0);
     }
 
     #[cfg(unix)]

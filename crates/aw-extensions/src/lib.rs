@@ -16,13 +16,12 @@ use aw_agent_kernel::{
     capability::SourceKind,
     hook_contract::{HookFlow, Stage},
 };
-use futures_util::StreamExt;
+use aw_process::{ContainmentRequirement, Process, ProtocolStdout, MAX_STDIN_WRITE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -30,11 +29,10 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, BufWriter},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
     sync::Mutex,
 };
-use tokio_util::codec::{FramedRead, LinesCodec};
 
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;
@@ -293,27 +291,26 @@ struct Response {
 }
 
 struct Io {
-    child: Child,
-    writer: BufWriter<ChildStdin>,
-    reader: FramedRead<ChildStdout, LinesCodec>,
+    process: Process,
+    reader: BufReader<ProtocolStdout>,
 }
 struct Client {
-    io: Mutex<Io>,
+    io: Mutex<Option<Io>>,
     next_id: AtomicU64,
     dead: AtomicBool,
 }
-/// Armed just before the first possible frame write. Fence the connection
-/// before releasing its I/O lock; an incomplete response may hide an effect.
+/// Armed before the first possible frame write. Drop the original Process
+/// under the I/O lock; only its Scope owns termination and pipe cleanup.
 struct InFlight<'a> {
     dead: &'a AtomicBool,
-    io: &'a mut Io,
+    io: &'a mut Option<Io>,
     finished: bool,
 }
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.dead.store(true, Ordering::Release);
-            let _ = self.io.child.start_kill();
+            self.io.take();
         }
     }
 }
@@ -321,16 +318,26 @@ impl Client {
     fn poison(&self) {
         self.dead.store(true, Ordering::Release);
         if let Ok(mut io) = self.io.try_lock() {
-            let _ = io.child.start_kill();
+            io.take();
         }
     }
-    async fn call(&self, method: &str, params: &Value, deadline: Duration) -> Result<Value> {
+    async fn call(&self, method: &str, params: &Value, budget: Duration) -> Result<Value> {
+        self.call_until(method, params, tokio::time::Instant::now() + budget)
+            .await
+    }
+
+    async fn call_until(
+        &self,
+        method: &str,
+        params: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value> {
         if self.dead.load(Ordering::Acquire) {
             return Err(Error::Denied(
                 "extension process is unavailable; restart/regrant required",
             ));
         }
-        tokio::time::timeout(deadline, async {
+        tokio::time::timeout_at(deadline, async {
             let mut io = self.io.lock().await;
             if self.dead.load(Ordering::Acquire) {
                 return Err(Error::Denied("extension process unavailable"));
@@ -341,7 +348,7 @@ impl Client {
                     value.checked_add(1)
                 })
                 .map_err(|_| Error::Limit("extension request ID exhausted"))?;
-            let bytes = serde_json::to_vec(&Request {
+            let mut bytes = serde_json::to_vec(&Request {
                 v: ABI,
                 id,
                 method,
@@ -351,22 +358,40 @@ impl Client {
             if bytes.len() > MAX_FRAME - 1 {
                 return Err(Error::Limit("extension request exceeds frame budget"));
             }
+            bytes.push(b'\n');
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
             let mut sent = InFlight {
                 dead: &self.dead,
                 io: &mut io,
                 finished: false,
             };
-            sent.io.writer.write_all(&bytes).await?;
-            sent.io.writer.write_all(b"\n").await?;
-            sent.io.writer.flush().await?;
-            let frame = sent
+            let io = sent
                 .io
-                .reader
-                .next()
-                .await
-                .ok_or(Error::Transport("extension closed before responding"))?
-                .map_err(|_| Error::Transport("extension response exceeded frame/UTF-8 bounds"))?;
-            let response: Response = serde_json::from_str(&frame)
+                .as_mut()
+                .ok_or(Error::Denied("extension process unavailable"))?;
+            // One locked frame even when more than one Process write is needed.
+            for chunk in bytes.chunks(MAX_STDIN_WRITE) {
+                io.process
+                    .write_until(chunk, deadline)
+                    .await
+                    .map_err(|error| match error {
+                        aw_process::Error::Timeout => Error::Timeout,
+                        _ => Error::Transport("extension request write incomplete"),
+                    })?;
+            }
+            let mut frame = Vec::new();
+            (&mut io.reader)
+                .take(MAX_FRAME as u64)
+                .read_until(b'\n', &mut frame)
+                .await?;
+            if frame.last() != Some(&b'\n') {
+                return Err(Error::Transport(
+                    "missing or oversized extension response frame",
+                ));
+            }
+            let response: Response = serde_json::from_slice(&frame)
                 .map_err(|_| Error::Protocol("malformed extension response"))?;
             if response.v != ABI || response.id != id || !response.ok || response.result.is_none() {
                 return Err(Error::Denied(
@@ -382,33 +407,25 @@ impl Client {
 }
 async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear()
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| Error::Transport("cannot start selected extension"))?;
-    let writer = child
-        .stdin
-        .take()
-        .ok_or(Error::Protocol("extension stdin unavailable"))?;
-    let reader = child
-        .stdout
-        .take()
-        .ok_or(Error::Protocol("extension stdout unavailable"))?;
+    cmd.args(&spec.args).env_clear();
+    // ABI 2 is explicitly selected OS-user-trusted code, not a Sandbox.
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let (process, stdout) = tokio::time::timeout_at(
+        deadline,
+        Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable),
+    )
+    .await
+    .map_err(|_| Error::Timeout)?
+    .map_err(|_| Error::Transport("cannot start selected extension"))?;
     let conn = Arc::new(Client {
-        io: Mutex::new(Io {
-            child,
-            writer: BufWriter::new(writer),
-            reader: FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME)),
-        }),
+        io: Mutex::new(Some(Io {
+            process,
+            reader: BufReader::new(stdout),
+        })),
         next_id: AtomicU64::new(1),
         dead: AtomicBool::new(false),
     });
-    let value = conn.call("describe", &json!({}), HANDSHAKE_TIMEOUT).await?;
+    let value = conn.call_until("describe", &json!({}), deadline).await?;
     if serde_json::to_vec(&value)
         .map_err(|_| Error::Protocol("extension manifest serialization"))?
         .len()
@@ -816,7 +833,7 @@ mod tests {
             printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1"}}'
             IFS= read -r line || exit 2
             case "$line" in *'"method":"probe"'*) ;; *) exit 3;; esac
-            printf '%s\n' '{"v":2,"id":2,"ok":true,"result":"original child"}'
+            printf '{"v":2,"id":2,"ok":true,"result":%s}\n' "$line"
             IFS= read -r line && IFS= read -r more
         "#;
         let (client, _) = connect(&Spec {
@@ -828,17 +845,25 @@ mod tests {
         .unwrap();
         let params = json!({});
         let occupied = client.io.lock().await;
+        #[cfg(target_os = "linux")]
+        let original = {
+            let pid = occupied.as_ref().unwrap().process.pid();
+            tokio::io::unix::AsyncFd::new(aw_platform::pid_identity::open(pid).unwrap()).unwrap()
+        };
         assert!(matches!(
             client.call("never-written", &params, Duration::ZERO).await,
             Err(Error::Timeout)
         ));
         drop(occupied);
+        // Span multiple stdin writes and stdout buffers in both directions.
+        let payload = json!({"echo": "x".repeat(MAX_STDIN_WRITE * 2)});
+        let reply = client
+            .call("probe", &payload, HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
         assert_eq!(
-            client
-                .call("probe", &params, HANDSHAKE_TIMEOUT)
-                .await
-                .unwrap(),
-            "original child"
+            reply,
+            json!({"v": ABI, "id": 2, "method": "probe", "params": payload})
         );
         {
             let call = client.call("no-reply", &params, HANDSHAKE_TIMEOUT);
@@ -853,11 +878,19 @@ mod tests {
             client.call("no-reply", &params, HANDSHAKE_TIMEOUT).await,
             Err(Error::Denied(_))
         ));
-        let mut io = client.io.lock().await;
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, io.child.wait())
-            .await
-            .expect("poisoned child must exit")
-            .unwrap();
+        assert!(
+            client.io.lock().await.is_none(),
+            "original Scope must be dropped"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsFd;
+            let _ready = tokio::time::timeout(HANDSHAKE_TIMEOUT, original.readable())
+                .await
+                .expect("original child must exit")
+                .unwrap();
+            assert!(aw_platform::pid_identity::exited(original.get_ref().as_fd()).unwrap());
+        }
     }
 
     #[test]
