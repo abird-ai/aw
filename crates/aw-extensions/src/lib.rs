@@ -292,16 +292,18 @@ struct Client {
     next_id: AtomicU64,
     dead: AtomicBool,
 }
-/// A cancelled request can have had an external effect. Poison the connection
-/// on ANY dropped/incomplete response; never pair a stale reply with a new ID.
+/// Armed just before the first possible frame write. Fence the connection
+/// before releasing its I/O lock; an incomplete response may hide an effect.
 struct InFlight<'a> {
-    client: &'a Client,
+    dead: &'a AtomicBool,
+    io: &'a mut Io,
     finished: bool,
 }
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.client.poison();
+            self.dead.store(true, Ordering::Release);
+            let _ = self.io.child.start_kill();
         }
     }
 }
@@ -318,11 +320,7 @@ impl Client {
                 "extension process is unavailable; restart/regrant required",
             ));
         }
-        let mut guard = InFlight {
-            client: self,
-            finished: false,
-        };
-        let outcome = tokio::time::timeout(deadline, async {
+        tokio::time::timeout(deadline, async {
             let mut io = self.io.lock().await;
             if self.dead.load(Ordering::Acquire) {
                 return Err(Error::Denied("extension process unavailable"));
@@ -343,10 +341,16 @@ impl Client {
             if bytes.len() > MAX_FRAME - 1 {
                 return Err(Error::Limit("extension request exceeds frame budget"));
             }
-            io.writer.write_all(&bytes).await?;
-            io.writer.write_all(b"\n").await?;
-            io.writer.flush().await?;
-            let frame = io
+            let mut sent = InFlight {
+                dead: &self.dead,
+                io: &mut io,
+                finished: false,
+            };
+            sent.io.writer.write_all(&bytes).await?;
+            sent.io.writer.write_all(b"\n").await?;
+            sent.io.writer.flush().await?;
+            let frame = sent
+                .io
                 .reader
                 .next()
                 .await
@@ -359,17 +363,11 @@ impl Client {
                     "extension response denied/mismatched request",
                 ));
             }
+            sent.finished = true;
             Ok(response.result.expect("validated result presence"))
         })
-        .await;
-        match outcome {
-            Ok(Ok(result)) => {
-                guard.finished = true;
-                Ok(result)
-            }
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::Timeout),
-        }
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 }
 async fn connect(spec: &Spec) -> Result<(Arc<Client>, Manifest)> {
@@ -793,6 +791,61 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsent_wait_leaves_stdio_live_but_dropped_dispatch_poisons_it() {
+        // A real child acknowledges describe and the first dispatched probe,
+        // then withholds its next reply. No tools, grants or provider access.
+        let script = r#"
+            IFS= read -r line || exit 1
+            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1"}}'
+            IFS= read -r line || exit 2
+            case "$line" in *'"method":"probe"'*) ;; *) exit 3;; esac
+            printf '%s\n' '{"v":2,"id":2,"ok":true,"result":"original child"}'
+            IFS= read -r line && IFS= read -r more
+        "#;
+        let (client, _) = connect(&Spec {
+            id: "probe".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        })
+        .await
+        .unwrap();
+        let params = json!({});
+        let occupied = client.io.lock().await;
+        assert!(matches!(
+            client.call("never-written", &params, Duration::ZERO).await,
+            Err(Error::Timeout)
+        ));
+        drop(occupied);
+        assert_eq!(
+            client
+                .call("probe", &params, HANDSHAKE_TIMEOUT)
+                .await
+                .unwrap(),
+            "original child"
+        );
+        {
+            let call = client.call("no-reply", &params, HANDSHAKE_TIMEOUT);
+            tokio::pin!(call);
+            tokio::select! { biased;
+                result = &mut call => panic!("unexpected reply: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(client.io.try_lock().is_err());
+        }
+        assert!(matches!(
+            client.call("no-reply", &params, HANDSHAKE_TIMEOUT).await,
+            Err(Error::Denied(_))
+        ));
+        let mut io = client.io.lock().await;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, io.child.wait())
+            .await
+            .expect("poisoned child must exit")
+            .unwrap();
+    }
+
     #[test]
     fn option_grants_never_infer_execution() {
         assert!(matches!(
