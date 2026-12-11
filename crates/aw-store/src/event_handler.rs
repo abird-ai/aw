@@ -1117,7 +1117,7 @@ mod tests {
             n: u64,
         }
         #[derive(Default)]
-        struct Indexer(std::sync::Mutex<Vec<u64>>);
+        struct Indexer(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
         impl Indexer {
             fn apply(&self, event: Ready) {
                 self.0.lock().unwrap().push(event.n);
@@ -1247,22 +1247,60 @@ mod tests {
             EventHandlerPoll::Suspended
         );
 
+        // Replace the executable, not the product state or Store cursor. Merely
+        // registering the compatible version does not make its receipt usable.
+        registry
+            .event_handlers()
+            .remove(&key, Some(key.registration_revision()))
+            .unwrap();
+        assert!(reader.get(&key).is_err());
+        let prior = definition;
+        let next = registry
+            .register("fixture", None, |stage| {
+                stage.event_handler(
+                    "indexer",
+                    subject.as_str(),
+                    aw_agent_core::ComponentVersion::new("fixture-v3", 1)?,
+                    Indexer(indexer.0.clone()),
+                )
+            })
+            .unwrap();
+        let definition = reader.descriptor(&next).unwrap();
+        assert_ne!(
+            definition.registration_revision,
+            prior.registration_revision
+        );
+        assert!(matches!(
+            store.events_handler_poll(&definition, &authority),
+            Err(Error::Conflict(_))
+        ));
         let resumed = store
             .events_handler_activate(&definition, &authority, EventHandlerStart::Now)
             .unwrap();
         assert!(resumed.changed);
         assert_eq!(resumed.activation_generation, 1);
+        assert!(matches!(
+            store.events_handler_poll(&prior, &authority),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            store.events_handler_ack(&prior, &authority, &second.receipt),
+            Err(Error::Conflict(_))
+        ));
         let replay_after_resume = match store.events_handler_poll(&definition, &authority).unwrap()
         {
             EventHandlerPoll::Delivery(delivery) => delivery,
             other => panic!("unexpected resumed Handler receipt: {other:?}"),
         };
         assert_eq!(replay_after_resume.receipt, second.receipt);
+        assert_eq!(replay_after_resume.event.id, second.event.id);
         assert_eq!(
             replay_after_resume.event.data,
             Some(serde_json::json!({"n":2}))
         );
-        indexer.apply(
+        let replacement = reader.get(&next).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&replacement, &indexer));
+        replacement.apply(
             event_reader
                 .decode(
                     &event,
