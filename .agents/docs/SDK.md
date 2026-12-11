@@ -130,6 +130,8 @@ Continue through an empty page if it carries `next_cursor`. With the same caller
 
 A finite snapshot reports the exact Job ref, its kind, state, settlement and finished/total node counts. A Job can finish with an unknown outcome. An unresolved journal transition can also report `unknown` while work is outstanding, so use `settled` to distinguish the two cases. To wait for visible status to change, pass the same ref, the returned `version` as `after`, and `wait_ms` up to 30,000. An `unchanged` response retains the version. After `stale`, request a fresh snapshot under current authority. The original manager must still serve the Job. A host restart can make the ref unavailable. Status reads preserve output delivery and acknowledgement credits.
 
+Native finite `jobs_get({ref, rev, wait_ms})` has a different wait condition. A positive wait observes settlement of the exact root or node, not new output or a change to `rev`; an older `rev` does not make it return early. At the deadline it returns current status. An unknown journal ends the wait without proving settlement. To wait for bytes or writer EOF, use `jobs_read` with an absolute offset. Cancelling an observation does not stop the Process.
+
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
 ## Cancel a listed Process or Graph
@@ -280,7 +282,7 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Page the bound Agent’s Turn refs | `jobs_list_turns(ListTurnsRequest::new(origin, limit))` | `aw_jobs_list({scope: "turns", ref, cursor?, limit})` | `jobs_list({scope: "turns", ref, cursor?, limit})` under its model tool grant |
 | List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
-| Wait for that snapshot to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. Native finite Jobs: `jobs_get({ref, rev, wait_ms})`. |
+| Wait for visible snapshot data to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. For a native finite Job, `jobs_get({ref, wait_ms})` waits for settlement instead. |
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
 | Deliver an exact node page for later ACK | `jobs_read_for_ack(request)` | `aw_jobs_read({ref, view, offset, limit, for_ack: true})` | `jobs_read({ref, view, offset, limit})` credits the native consumer |
 | Acknowledge a delivered prefix or finish a terminal node | `jobs_ack(key, AckNodeRequest { node, boundary })` | `aw_jobs_ack({ref, boundary, operation_key})` | `jobs_ack({ref, view, offset})` for Through, `jobs_ack({ref})` for Finish |
