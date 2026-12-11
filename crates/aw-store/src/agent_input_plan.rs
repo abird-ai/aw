@@ -2488,6 +2488,7 @@ impl SessionStore {
             captured
         };
 
+        self.signal_event_wake();
         if let Some(custody) = control_staged_custody {
             let _ = self.discard_prepared_queue_custody(&custody);
         }
@@ -2996,7 +2997,37 @@ mod tests {
                 "prepared Input Send belongs to another live Store owner"
             ))
         ));
-        let sent = store.host_inputs_commit_send(&actor, &first, None).unwrap();
+        // A bound draft is not queued. The original status watch must wake on
+        // Send publication, without a runtime starting the next Turn.
+        use crate::{ObservationOutcome, ObservationValue, SnapshotContent};
+        let ObservationOutcome::Snapshot {
+            cursor,
+            value:
+                ObservationValue::Agent {
+                    agent: before,
+                    activity: Some(activity),
+                    ..
+                },
+        } = store
+            .observation_read(SnapshotContent::Status, &actor, &target, &target, None)
+            .unwrap()
+        else {
+            panic!("expected the owner's Agent status");
+        };
+        assert_eq!(activity.queued.get(), 0);
+        let (changed, sent) = tokio::join!(biased;
+            tokio::time::timeout(std::time::Duration::from_secs(3), store.observation_watch(
+                SnapshotContent::Status, &actor, &target, &target, &cursor, crate::MAX_OBSERVATION_WAIT_MS,
+            )),
+            async { store.host_inputs_commit_send(&actor, &first, None) },
+        );
+        let sent = sent.unwrap();
+        let changed = changed
+            .expect("committed Input Send must wake the parked status reader")
+            .unwrap();
+        assert!(matches!(changed, ObservationOutcome::Snapshot {
+            value: ObservationValue::Agent { agent, activity: Some(state), .. }, ..
+        } if agent.rev == before.rev + 1 && state.queued.get() == 1 && agent.active_turn.is_none()));
         assert_eq!(sent.operation, AgentInputMutationOperation::Send);
         assert_eq!(sent.input_ids, vec![added.input_ids[0].clone()]);
         assert_eq!(sent.resulting_revision, Some(5));
