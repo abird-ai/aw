@@ -18,7 +18,7 @@ use aw_agent_kernel::{
 };
 use aw_process::{ContainmentRequirement, Process, ProtocolStdout, MAX_STDIN_WRITE};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -314,11 +314,12 @@ struct Request<'a> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Response {
+struct Response<'a> {
     v: u32,
     id: u64,
     ok: bool,
-    result: Option<Value>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
 }
 
 struct Io {
@@ -375,7 +376,7 @@ impl Client {
         method: &str,
         params: &Value,
         budget: Duration,
-        decode: impl FnOnce(Value) -> Result<T>,
+        decode: impl FnOnce(&RawValue) -> Result<T>,
     ) -> Result<T> {
         self.call_until(method, params, tokio::time::Instant::now() + budget, decode)
             .await
@@ -386,7 +387,7 @@ impl Client {
         method: &str,
         params: &Value,
         deadline: tokio::time::Instant,
-        decode: impl FnOnce(Value) -> Result<T>,
+        decode: impl FnOnce(&RawValue) -> Result<T>,
     ) -> Result<T> {
         if self.dead.load(Ordering::Acquire) {
             return Err(Error::Denied(
@@ -462,7 +463,7 @@ impl Client {
                     "missing or oversized extension response frame",
                 ));
             }
-            let response: Response = serde_json::from_slice(&frame)
+            let response: Response<'_> = serde_json::from_slice(&frame)
                 .map_err(|_| Error::Protocol("malformed extension response"))?;
             if response.v != ABI || response.id != id || !response.ok || response.result.is_none() {
                 return Err(Error::Denied(
@@ -507,15 +508,11 @@ async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     Ok((conn, manifest))
 }
 
-fn decode_manifest(value: Value, spec: &Spec) -> Result<CheckedManifest> {
-    if serde_json::to_vec(&value)
-        .map_err(|_| Error::Protocol("extension manifest serialization"))?
-        .len()
-        > MAX_MANIFEST
-    {
+fn decode_manifest(value: &RawValue, spec: &Spec) -> Result<CheckedManifest> {
+    if value.get().len() > MAX_MANIFEST {
         return Err(Error::Limit("extension manifest exceeds 128 KiB"));
     }
-    let manifest: Manifest = serde_json::from_value(value)
+    let manifest: Manifest = serde_json::from_str(value.get())
         .map_err(|_| Error::Denied("extension manifest has unknown/invalid fields"))?;
     if let Some(revision) = &spec.required_revision {
         if manifest.name != spec.id || &manifest.revision != revision {
@@ -628,14 +625,14 @@ impl Tool for RemoteTool {
     }
 }
 
-fn decode_tool(response: Value) -> Result<ToolOutput> {
+fn decode_tool(response: &RawValue) -> Result<ToolOutput> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Output {
         content: String,
         is_error: bool,
     }
-    let output: Output = serde_json::from_value(response)
+    let output: Output = serde_json::from_str(response.get())
         .map_err(|_| Error::Protocol("invalid extension tool result"))?;
     if output.content.len() > MAX_TOOL_RESULT_BYTES {
         return Err(Error::Limit("extension output exceeds 128 KiB"));
@@ -666,7 +663,7 @@ impl RemoteHook {
         let decision: Decision = self
             .client
             .call(phase, &params(), REQUEST_TIMEOUT, |value| {
-                serde_json::from_value(value)
+                serde_json::from_str(value.get())
                     .map_err(|_| Error::Protocol("invalid extension hook decision"))
             })
             .await?;
@@ -803,13 +800,13 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
         .await
 }
 
-fn decode_text(result: Value) -> Result<String> {
+fn decode_text(result: &RawValue) -> Result<String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Text {
         text: String,
     }
-    let text: Text = serde_json::from_value(result)
+    let text: Text = serde_json::from_str(result.get())
         .map_err(|_| Error::Protocol("invalid extension prompt text"))?;
     if text.text.len() > 128 * 1024 {
         return Err(Error::Limit("extension prompt too large"));
@@ -919,6 +916,11 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn probe_value(raw: &RawValue) -> Result<Value> {
+        serde_json::from_str(raw.get()).map_err(|_| Error::Protocol("invalid fixture value"))
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn unsent_wait_leaves_stdio_live_but_cancelled_dispatch_poisons_it() {
         use aw_agent_core::{
@@ -995,7 +997,7 @@ mod tests {
         };
         assert!(matches!(
             client
-                .call("never-written", &params, Duration::ZERO, Ok)
+                .call("never-written", &params, Duration::ZERO, probe_value)
                 .await,
             Err(Error::Timeout)
         ));
@@ -1009,7 +1011,7 @@ mod tests {
         // Span multiple stdin writes and stdout buffers in both directions.
         let payload = json!({"echo": "x".repeat(MAX_STDIN_WRITE * 2)});
         let reply = client
-            .call("probe", &payload, HANDSHAKE_TIMEOUT, Ok)
+            .call("probe", &payload, HANDSHAKE_TIMEOUT, probe_value)
             .await
             .unwrap();
         assert_eq!(
@@ -1034,18 +1036,20 @@ mod tests {
         let oversized = json!(format!("{text}x"));
         assert!(matches!(
             client
-                .call("probe", &oversized, HANDSHAKE_TIMEOUT, Ok)
+                .call("probe", &oversized, HANDSHAKE_TIMEOUT, probe_value)
                 .await,
             Err(Error::Limit("extension request exceeds frame budget"))
         ));
         assert!(matches!(
-            client.call("probe", &params, Duration::ZERO, Ok).await,
+            client
+                .call("probe", &params, Duration::ZERO, probe_value)
+                .await,
             Err(Error::Timeout)
         ));
         assert_eq!(client.next_id.load(Ordering::Acquire), 3);
         assert_eq!(
             client
-                .call("probe", &json!(text), HANDSHAKE_TIMEOUT, Ok)
+                .call("probe", &json!(text), HANDSHAKE_TIMEOUT, probe_value)
                 .await
                 .unwrap(),
             json!(MAX_FRAME - 1)
@@ -1068,7 +1072,7 @@ mod tests {
         }
         assert!(matches!(
             client
-                .call("no-reply", &params, HANDSHAKE_TIMEOUT, Ok)
+                .call("no-reply", &params, HANDSHAKE_TIMEOUT, probe_value)
                 .await,
             Err(Error::Denied(_))
         ));
@@ -1121,7 +1125,7 @@ mod tests {
         assert_eq!(client.next_id.load(Ordering::Acquire), 3);
         assert!(matches!(
             client
-                .call("probe", &json!({}), HANDSHAKE_TIMEOUT, Ok)
+                .call("probe", &json!({}), HANDSHAKE_TIMEOUT, probe_value)
                 .await,
             Err(Error::Denied("selected extension process exited"))
         ));
@@ -1172,7 +1176,7 @@ mod tests {
                 assert!(client.io.try_lock().is_err(), "decode must own the connection");
                 decode_tool(value)
             }),
-            client.call("probe", &params, HANDSHAKE_TIMEOUT, Ok),
+            client.call("probe", &params, HANDSHAKE_TIMEOUT, probe_value),
         );
         assert!(matches!(
             bad,
@@ -1309,6 +1313,33 @@ mod tests {
         assert_eq!(agent.registered_tool_names(), ["ext__box__echo"]);
         assert_eq!(agent.registered_extension_names(), ["ext_box"]);
         assert!(agent.turns().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn describe_bounds_received_manifest_before_decoding() {
+        let manifest = r#"{"protocol":2,"name":"probe","revision":"1"}"#;
+        // Valid JSON whitespace inside the manifest, not outside its result value.
+        let program =
+            r#"read -r req && printf '{"v":2,"id":1,"ok":true,"result":{%*s%s}\n' "$1" '' "$2""#;
+        let spec = |bytes: usize| Spec {
+            id: "probe".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                program.into(),
+                "sh".into(),
+                (bytes - manifest.len()).to_string(),
+                manifest[1..].into(),
+            ],
+            required_revision: Some("1".into()),
+        };
+        let (_, offer) = connect(&spec(MAX_MANIFEST)).await.unwrap();
+        assert_eq!(offer.manifest.name, "probe");
+        assert!(matches!(
+            connect(&spec(MAX_MANIFEST + 1)).await,
+            Err(Error::Limit("extension manifest exceeds 128 KiB"))
+        ));
     }
 
     #[cfg(unix)]
