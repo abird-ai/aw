@@ -2451,7 +2451,7 @@ function App() {
       const navigator = kind === "review" ? "git" : "files";
       setSelectedContainers(current => ({ ...current, [navigator]: containerId }));
       setNav(navigator);
-      setActiveTab(documentId);
+      showStandaloneDocument(documentId, kind);
       setMobileNav(false);
     },
     close: documentId => closeTab(documentId),
@@ -3490,13 +3490,14 @@ function App() {
       setError("Could not pin this document to its exact Workspace target.");
       return false;
     }
-    setBrokenOutDocuments(current => {
-      const next = new Set(current);
-      next.add(id);
-      return next;
-    });
-    upsertTab({ id, kind: document.kind, title: document.kind === "file" ? "File" : "Diff" });
+    showStandaloneDocument(id, document.kind);
     return true;
+  }
+
+  // Presentation only: a received Review need not own a Git navigator scope.
+  function showStandaloneDocument(id, kind) {
+    setBrokenOutDocuments(current => new Set(current).add(id));
+    upsertTab({ id, kind, title: kind === "file" ? "File" : "Diff" });
   }
 
   function toggleContainerMax(containerId, pane) {

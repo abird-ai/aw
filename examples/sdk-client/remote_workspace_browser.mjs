@@ -12,7 +12,7 @@ const [chrome, profile, origin, target, marker] = process.argv.slice(2);
 const browser = spawn(chrome, [
   "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
   "--disable-background-networking", "--disable-sync", "--disable-component-update",
-  "--no-first-run", "--no-default-browser-check",
+  "--no-first-run", "--no-default-browser-check", "--password-store=basic",
   "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
   "--user-data-dir=" + profile, "--window-size=1440,1000", "about:blank",
@@ -221,38 +221,107 @@ async function receiverDock(action, ticket) {
 async function network(offline) {
   await call("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
 }
-let disconnectedAt;
+async function startPartitionTerminal() {
+  await tab("Review");
+  await click(terminalPane + "button", "Start terminal");
+  await click(terminalPane + "button", "Take input");
+  pid = await shell("PARTITIONBEFORE");
+  terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
+  originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
+}
+async function holdQueuedInput() {
+  // Accept one genuine input at the owner, then withhold its reply while
+  // more input is queued locally. No fabricated successful response.
+  await evaluate(() => {
+    const screen = document.querySelector(".review-terminal-pane .terminal-screen.controlled");
+    const paste = text => {
+      const data = new DataTransfer(); data.setData("text/plain", text);
+      screen.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    };
+    const enter = () => screen.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    window.fixtureHoldEnter = true;
+    paste(`printf '%s\\n' "$$" >> pty-once`); enter();
+    paste("touch pty-queued"); enter();
+  });
+  await until(() => evaluate(() => !!window.fixtureDropAck), "owner queued input");
+}
+async function finishPartitionTerminal(label) {
+  await click(terminalPane + "button", "Take input");
+  assert.equal(await shell(label), pid);
+  assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
+  const fresh = (await requests()).findLast(r => r.body?.op === "terminal_input" && r.status === 200).body;
+  assert.notEqual(fresh.lease, originalLease);
+  await click(terminalPane + "button", "Stop");
+  await click(terminalPane + "button", "Confirm stop");
+  const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "explicit stop");
+  assert.equal(stopped.body.terminal_id, terminalId);
+  assert.equal(stopped.status, 200);
+  return pid;
+}
+let disconnectedAt, rendererCrashed = false;
 const phases = {
+  async crash_offer() {
+    await tab("Review"); await setDraft();
+    await openFile(marker);
+    fileTab = await pinFile();
+    // Delay the source's one genuine release before transport, not the ACK.
+    await evaluate(() => { window.fixtureHoldRelease = true; });
+    await click('button[aria-label="Move File to another paired browser"]');
+    return until(() => evaluate(() => document.querySelector('.dock-link-share input')?.value), "original File offer");
+  },
+  async crash_receive(link) {
+    loaded = false;
+    const nav = await call("Page.navigate", { url: link });
+    assert(!nav.errorText, nav.errorText);
+    await until(() => loaded, "receiving page load");
+    await waitText(marker);
+    assert.equal(await evaluate(() => location.hash), "");
+  },
+  async crash_release_pending() {
+    await until(() => evaluate(() => !!window.fixtureResumeRelease), "source saw post-confirmation ACK");
+  },
+  async crash_renderer() {
+    await startPartitionTerminal(); await holdQueuedInput();
+    await call("Inspector.enable");
+    // Page.crash need not return. Require Chrome's positive crash event.
+    socket.send(JSON.stringify({ id: ++id, method: "Page.crash" }));
+    await until(() => rendererCrashed, "Inspector.targetCrashed");
+    assert.equal(browser.exitCode, null);
+    disconnectedAt = Date.now();
+  },
+  async crash_refused() {
+    await until(() => evaluate(async () => (await window.fixtureDockStatus()).state === "confirming"), "owner retired stale ACK");
+    await evaluate(() => { window.fixtureResumeRelease(); });
+    await until(() => evaluate(() => window.fixtureReleaseStatus === 409), "original release refused");
+    assert.equal(await activeTab(), fileTab);
+    await waitText(marker); await checkDraft();
+  },
+  async crash_reload() {
+    loaded = false;
+    await call("Page.reload");
+    await until(() => loaded, "replacement renderer load");
+    await tab("Review");
+    await until(() => visible(terminalPane + ".terminal-screen.viewer", "PARTITIONBEFORE:" + pid), "replacement views original shell");
+    assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
+    assert.equal(await evaluate(() => location.hash), "");
+    await until(() => Date.now() >= disconnectedAt + 16500, "past dead renderer lease TTL", 20000);
+    const trace = await requests();
+    assert(!trace.some(r => ["terminal_start", "terminal_claim", "terminal_input"].includes(r.body?.op)));
+    assert(!trace.some(r => r.path.startsWith("/api/dock/")), "replacement must not replay the invitation");
+    return finishPartitionTerminal("CRASHAFTER");
+  },
   async terminal_prepare({ ticket, source_id, scope_id }) {
     const description = await receiverDock("inspect", ticket);
     assert.equal(description.source_id, source_id); assert.equal(description.scope_id, scope_id);
     assert.equal(description.path, "remote.txt");
     await openFile(marker);
     assert.equal((await receiverDock("accept")).state, "accepted");
-    await tab("Review");
-    await click(terminalPane + "button", "Start terminal");
-    await click(terminalPane + "button", "Take input");
-    pid = await shell("PARTITIONBEFORE");
-    terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
-    originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
+    await startPartitionTerminal();
     await setDraft();
     await call("Network.enable");
   },
   async terminal_disconnect() {
-    // Accept one genuine input at the owner, then withhold its reply while
-    // more input is queued locally. No fabricated successful response.
-    await evaluate(() => {
-      const screen = document.querySelector(".review-terminal-pane .terminal-screen.controlled");
-      const paste = text => {
-        const data = new DataTransfer(); data.setData("text/plain", text);
-        screen.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
-      };
-      const enter = () => screen.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-      window.fixtureHoldEnter = true;
-      paste(`printf '%s\\n' "$$" >> pty-once`); enter();
-      paste("touch pty-queued"); enter();
-    });
-    await until(() => evaluate(() => !!window.fixtureDropAck), "owner queued input");
+    await holdQueuedInput();
     assert.equal((await receiverDock("heartbeat")).state, "accepted");
     await network(true);
     disconnectedAt = Date.now();
@@ -276,17 +345,9 @@ const phases = {
     assert.equal(trace.filter(r => r.body?.op === "terminal_start").length, 1);
     assert.equal(trace.filter(r => r.body?.op === "terminal_claim").length, 1);
     assert(!trace.some(r => r.body?.input?.text === "touch pty-queued"));
-    await click(terminalPane + "button", "Take input");
-    assert.equal(await shell("PARTITIONAFTER"), pid);
-    assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
-    const fresh = (await requests()).findLast(r => r.body?.op === "terminal_input" && r.status === 200).body;
-    assert.notEqual(fresh.lease, originalLease);
+    const original = await finishPartitionTerminal("PARTITIONAFTER");
     await checkDraft();
-    await click(terminalPane + "button", "Stop");
-    await click(terminalPane + "button", "Confirm stop");
-    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "explicit stop");
-    assert.equal(stopped.body.terminal_id, terminalId);
-    assert.equal(stopped.status, 200);
+    return original;
   },
   async agent_unavailable() {
     await agentRead(agentOldTab, agentOldScope, 503, "read unavailable");
@@ -478,7 +539,7 @@ try {
     if (browser.exitCode !== null) throw new Error("Chrome exited: " + browser.exitCode);
     try { return (await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]; }
     catch { return null; }
-  }, "private Chrome debugging endpoint");
+  }, "private Chrome debugging endpoint", 45000);
   const pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
   socket = new WebSocket(pages.find(p => p.type === "page").webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -487,6 +548,7 @@ try {
   });
   socket.addEventListener("message", event => {
     const message = JSON.parse(event.data);
+    if (message.method === "Inspector.targetCrashed") rendererCrashed = true;
     if (message.method === "Page.loadEventFired") loaded = true;
     if (message.method === "Runtime.exceptionThrown") browserErrors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") browserErrors.push(message.params.entry.text);
@@ -501,6 +563,17 @@ try {
     window.fixtureRequests = [];
     window.fetch = async (path, options) => {
       const url = new URL(path, location.href);
+      if (url.pathname.startsWith("/api/dock/")) {
+        window.fixtureRequests.push({ path: url.pathname }); // never record proofs
+        if (url.pathname === "/api/dock/release" && window.fixtureHoldRelease) {
+          window.fixtureHoldRelease = false;
+          window.fixtureDockStatus = async () => (await fetchReal("/api/dock/status", options)).json();
+          await new Promise(resolve => { window.fixtureResumeRelease = resolve; });
+          const reply = await fetchReal(path, options);
+          window.fixtureReleaseStatus = reply.status;
+          return reply;
+        }
+      }
       if (!url.pathname.startsWith("/api/workspace/")) return fetchReal(path, options);
       const body = options?.body ? JSON.parse(options.body) : null;
       const record = { path: url.pathname, body };
@@ -533,11 +606,11 @@ try {
   for await (const line of createInterface({ input: process.stdin })) {
     try {
       const { phase, scope } = JSON.parse(line);
-      await phases[phase](scope);
-      console.log(JSON.stringify({ ok: true }));
+      const value = await phases[phase](scope);
+      console.log(JSON.stringify({ ok: true, value }));
     } catch (error) {
       let state;
-      if (!String(error).includes("CDP timeout")) try { state = await evaluate(() => ({ url: location.href, text: document.body.innerText.slice(-1800), tabs: [...document.querySelectorAll(".doc-tab-target")].map(e => e.innerText), requests: window.fixtureRequests?.filter(r => r.path.includes("/target/") || r.body?.op === "view").slice(-12).map(r => ({ path: r.path, op: r.body?.op || r.body?.command?.request?.op, status: r.status })) })); } catch {}
+      if (!String(error).includes("CDP timeout")) try { state = await evaluate(() => ({ url: location.origin + location.pathname, text: document.body?.innerText.slice(-1800), tabs: [...document.querySelectorAll(".doc-tab-target")].map(e => e.innerText), requests: window.fixtureRequests?.filter(r => r.path.includes("/target/") || r.body?.op === "view").slice(-12).map(r => ({ path: r.path, op: r.body?.op || r.body?.command?.request?.op, status: r.status })) })); } catch {}
       console.log(JSON.stringify({ ok: false, error: String(error.stack || error), state, browserErrors: browserErrors.slice(-8) }));
       break;
     }

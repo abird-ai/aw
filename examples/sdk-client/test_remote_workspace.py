@@ -115,6 +115,7 @@ def rendered_browser(root, env, chrome, origin, target, marker):
             result = json.loads(line)
             assert result["ok"], result
             print(f"Rendered browser {name} passed.", flush=True)
+            return result.get("value")
         try:
             yield phase
         finally:
@@ -657,7 +658,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
         check()
 
 
-def terminal_partition(root, aw, chrome):
+def terminal_partition(root, aw, chrome, *, crash=False):
     # No remote grant, provider, Agent or second execution owner is needed.
     env = owner_env(root)
     env["AW_GIT"] = shutil.which("git")
@@ -668,31 +669,48 @@ def terminal_partition(root, aw, chrome):
     with BrowserOwner(root, aw, None, env, workspace=workspace, single_user=True,
                       extra_args=("--web-workspace", "--web-allow-terminals")) as owner:
         session = owner.api("session")
-        origin = owner.api("dock/register", {})
-        document = "workspace-document-partition"
-        identity = {k: origin[k] for k in ("window_id", "window_proof")}
-        ticket = owner.api("dock/prepare", {**identity, **{k: origin[k] for k in ("source_id", "scope_id", "owner_epoch")},
-                                             "document_id": document, "path": "remote.txt"})["ticket"]
-        source = {**identity, "ticket": ticket}
-        with rendered_browser(root, env, chrome, owner.origin, "local", marker) as browser:
-            browser("terminal_prepare", {"ticket": ticket, "source_id": origin["source_id"], "scope_id": origin["scope_id"]})
-            assert owner.api("dock/confirm", source)["state"] == "confirming"
-            browser("terminal_disconnect")
-            # Recent ACK admits presentation release despite a real partition.
-            # Lose the source's response too: inspect the same ticket, never resend release.
-            owner.api("dock/release", source, drop_reply=True)
-            assert owner.api("dock/status", source) == {"document_id": document, "state": "released"}
-            terminal, = owner.api("workspace/action", {"op": "terminals"})
-            claim = {"op": "terminal_claim", "terminal_id": terminal["id"], "client_id": "fixture_other_window"}
-            owner.api("workspace/action", claim, status=409)
-            browser("terminal_reconnect")
-            after, = owner.api("workspace/action", {"op": "terminals"})
-            assert after["id"] == terminal["id"]
+        if crash:
+            with rendered_browser(root, env, chrome, owner.origin, "local", marker) as source:
+                link = source("crash_offer")
+                assert link.startswith(owner.origin + "/#aw-dock=")
+                with rendered_browser(root, env, chrome, "about:blank", "local", marker) as receiver:
+                    receiver("crash_receive", link)
+                    source("crash_release_pending")
+                    receiver("crash_renderer")
+                    terminal, = owner.api("workspace/action", {"op": "terminals"})
+                    owner.api("workspace/action", {"op": "terminal_claim", "terminal_id": terminal["id"],
+                                                    "client_id": "fixture_other_window"}, status=409)
+                    source("crash_refused")
+                    shell_pid = receiver("crash_reload")
+                    after, = owner.api("workspace/action", {"op": "terminals"})
+                    assert after["id"] == terminal["id"]
+        else:
+            origin = owner.api("dock/register", {})
+            document = "workspace-document-partition"
+            identity = {k: origin[k] for k in ("window_id", "window_proof")}
+            ticket = owner.api("dock/prepare", {**identity, **{k: origin[k] for k in ("source_id", "scope_id", "owner_epoch")},
+                                                 "document_id": document, "path": "remote.txt"})["ticket"]
+            source = {**identity, "ticket": ticket}
+            with rendered_browser(root, env, chrome, owner.origin, "local", marker) as browser:
+                browser("terminal_prepare", {"ticket": ticket, "source_id": origin["source_id"], "scope_id": origin["scope_id"]})
+                assert owner.api("dock/confirm", source)["state"] == "confirming"
+                browser("terminal_disconnect")
+                # Recent ACK admits presentation release despite a real partition.
+                # Lose the source's response too: inspect the same ticket, never resend release.
+                owner.api("dock/release", source, drop_reply=True)
+                assert owner.api("dock/status", source) == {"document_id": document, "state": "released"}
+                terminal, = owner.api("workspace/action", {"op": "terminals"})
+                claim = {"op": "terminal_claim", "terminal_id": terminal["id"], "client_id": "fixture_other_window"}
+                owner.api("workspace/action", claim, status=409)
+                shell_pid = browser("terminal_reconnect")
+                after, = owner.api("workspace/action", {"op": "terminals"})
+                assert after["id"] == terminal["id"]
         pid, = (workspace / "pty-once").read_text().splitlines()
-        assert pid.isdigit() and not (workspace / "pty-queued").exists()
+        assert pid == shell_pid and pid.isdigit() and not (workspace / "pty-queued").exists()
         current = owner.api("session")
         assert all(current[key] == session[key] for key in ("saved", "turns", "identity"))
-        print("Post-ACK partition: original ticket released, original PTY retained, explicit new input lease; no command replay.", flush=True)
+        outcome = "renderer crashed; stale File release refused" if crash else "network partition; original File ticket released"
+        print(f"Post-ACK {outcome}; same PTY, explicit new input lease, no replay.", flush=True)
 
 
 def main():
@@ -706,10 +724,12 @@ def main():
     p.add_argument("--agent-native", action="store_true", help="with --agents, exercise native remote Agent documents")
     p.add_argument("--native-expiry", action="store_true", help="with --native, exercise a real grant deadline instead of explicit revoke")
     p.add_argument("--agent-expiry", action="store_true", help="with an Agent renderer, qualify known grant expiry instead of revoke")
-    p.add_argument("--terminal-partition", action="store_true", help="with --chrome, run only the post-ACK browser/PTY partition fixture")
+    fault = p.add_mutually_exclusive_group()
+    fault.add_argument("--terminal-crash", action="store_true", help="with --chrome, crash the receiving renderer after its File ACK")
+    fault.add_argument("--terminal-partition", action="store_true", help="with --chrome, run only the post-ACK browser/PTY partition fixture")
     args = p.parse_args()
-    if args.terminal_partition and not args.chrome:
-        p.error("--terminal-partition requires --chrome")
+    if (args.terminal_partition or args.terminal_crash) and not args.chrome:
+        p.error("browser terminal fault fixtures require --chrome")
     if args.agent_expiry and not (args.agent_native or args.agent_chrome):
         p.error("--agent-expiry requires an Agent renderer")
     if args.native_expiry and not args.native:
@@ -717,8 +737,8 @@ def main():
     if (args.agent_chrome or args.agent_native) and not args.agents:
         p.error("--agent-chrome and --agent-native require --agents")
     with tempfile.TemporaryDirectory(prefix="aw-remote-view-") as d:
-        if args.terminal_partition:
-            terminal_partition(Path(d).resolve(), args.aw.resolve(), args.chrome.resolve())
+        if args.terminal_partition or args.terminal_crash:
+            terminal_partition(Path(d).resolve(), args.aw.resolve(), args.chrome.resolve(), crash=args.terminal_crash)
         elif args.chrome or args.native or args.agents:
             with HTTPServer(("127.0.0.1", 0), AgentSeedProvider if args.agents else SeedProvider) as provider:
                 provider.calls = 0
