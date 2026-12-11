@@ -111,7 +111,7 @@ function viewPatch(patch, current) {
   return next;
 }
 
-export function createAgentViews({ read, onChange = () => {}, now = () => performance.now() }) {
+export function createAgentViews({ read, onChange = () => {}, now = () => performance.now(), wallTime = Date.now }) {
   if (typeof read !== "function" || typeof onChange !== "function" || typeof now !== "function") {
     throw new Error("Read-only views require a reader, clock and change callback.");
   }
@@ -142,6 +142,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     retained -= entry.bytes;
     entry.bytes = 0;
     publish(entry, { snapshot: null, status, error, expiresAt: null,
+      ...(entry.view.remote ? { viewport: Object.freeze({ top: 0, left: 0, follow: false }) } : {}),
       find: emptyFind(), selection: null, pending: Boolean(entry.token) });
   }
   function invalidate(entry, status, error = "") {
@@ -173,11 +174,16 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     let changed = false;
     const tokens = [];
     for (const entry of entries.values()) {
-      if (entry.token && time >= entry.token.deadline) {
-        tokens.push(invalidate(entry, "expired", "Read-only view expired; refresh to revalidate access."));
+      if (entry.view.remote && !entry.view.blocked && (wallTime() * 1000 >= entry.grantExpiry || time >= entry.grantDeadline)) {
+        tokens.push(retire(entry, "Remote Agent grant expired. Obtain a new grant and select it explicitly."));
+        changed = true;
+      } else if (entry.token && time >= entry.token.deadline) {
+        tokens.push(invalidate(entry, entry.view.remote ? "stale" : "expired", entry.view.remote
+          ? "Remote Agent read timed out. Refresh this exact branch to retry." : "Read-only view expired; refresh to revalidate access."));
         changed = true;
       } else if (entry.view.snapshot && time >= entry.view.expiresAt) {
-        discard(entry, entry.token ? "loading" : "expired", "Read-only view expired; revalidating access.");
+        discard(entry, entry.token ? "loading" : entry.view.remote ? "stale" : "expired", entry.view.remote
+          ? "Remote Agent snapshot is stale. Refresh this exact branch to revalidate." : "Read-only view expired; revalidating access.");
         changed = true;
       }
     }
@@ -186,11 +192,16 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     return changed;
   }
 
+  function retire(entry, message) {
+    entry.reader = null;
+    publish(entry, { blocked: true });
+    return invalidate(entry, "error", message);
+  }
   async function refresh(id) {
     if (disposed) return false;
     expire();
     const entry = entries.get(id);
-    if (!entry || entry.token || outstanding.size >= AGENT_VIEW_LIMITS.pending) return false;
+    if (!entry || entry.view.blocked || entry.token || outstanding.size >= AGENT_VIEW_LIMITS.pending) return false;
     const started = clock();
     const token = { sequence: allocate(), control: new AbortController(),
       deadline: started + AGENT_VIEW_LIMITS.expiryMs };
@@ -203,6 +214,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     try {
       const reply = await entry.reader(entry.view.target, { signal: token.control.signal });
       if (disposed || entries.get(id) !== entry || entry.token !== token) return false;
+      if (entry.view.remote) { expire(); if (entry.token !== token) return false; }
       if (clock() >= token.deadline) {
         discard(entry, "expired", "Read-only reply expired; refresh to revalidate access.");
         return false;
@@ -211,6 +223,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
       const expiresAt = started + data.snapshot.expires_in_ms;
       // Validation/copying is bounded work, but it can still consume the last
       // moments of a grant. Recheck at publication, not only at network return.
+      if (entry.view.remote) { expire(); if (entry.token !== token) return false; }
       const time = clock();
       if (time >= expiresAt) {
         discard(entry, "expired", "Read-only reply expired; refresh to revalidate access.");
@@ -232,9 +245,27 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
         ...(unchanged ? {} : { find: Object.freeze({ ...entry.view.find, selected: 0 }), selection: null }) });
       accepted = true;
     } catch (error) {
+      if (entry.view.remote && error?.status !== 401) expire();
       if (disposed || entries.get(id) !== entry || entry.token !== token) return false;
       if (error?.status === 401) {
         clear();
+      } else if (entry.view.remote && error?.status === 403) {
+        const route = entry.route;
+        const exact = error.source_id === route.source_id && error.scope_id === route.scope_id;
+        const source = exact && error.code === "source_changed", scope = exact && error.code === "scope_denied";
+        const message = source ? "Remote Agent source changed. Select the target again."
+          : scope ? "Remote Agent scope changed. Select a new scope."
+          : error.code === "identity_changed" ? "Remote Agent branch identity changed. Select it again."
+          : error.code === "grant_expired" ? "Remote Agent grant expired. Obtain a new grant."
+          : "Remote Agent access denied. Select a newly authorized view.";
+        const tokens = [];
+        for (const other of entries.values()) {
+          if (other.view.blocked || other.route?.target_id !== route.target_id || other.route.source_id !== route.source_id) continue;
+          if (source || (other.route.scope_id === route.scope_id && (scope || sameTarget(entry.view.target, other.view.target)))) {
+            tokens.push(retire(other, message));
+          }
+        }
+        for (const item of tokens) item?.control.abort();
       } else if (error?.status === 403) {
         const tokens = [];
         for (const other of entries.values()) {
@@ -247,7 +278,8 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
         }
         for (const token of tokens) token?.control.abort();
       } else {
-        discard(entry, "error", String(error?.message || "Read-only Agent view unavailable.").slice(0, 1024));
+        discard(entry, "error", entry.view.remote && (error?.status >= 500 || error?.name === "AbortError" || error instanceof TypeError)
+          ? "Remote Agent read unavailable. Refresh this exact branch to retry." : String(error?.message || "Read-only Agent view unavailable.").slice(0, 1024));
       }
     } finally {
       outstanding.delete(token);
@@ -260,21 +292,23 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     return accepted;
   }
 
-  function openWithReader(target, reader, authorityKey, remote = false) {
+  function openWithReader(target, reader, authorityKey, binding = null) {
     if (disposed) throw new Error("Read-only views have been disposed.");
     if (typeof reader !== "function") throw new Error("Read-only Agent view needs a reader.");
     if (authorityKey !== null && (typeof authorityKey !== "string" || !authorityKey
       || encoder.encode(authorityKey).length > 1024 || controls.test(authorityKey))) {
       throw new Error("Invalid read-only Agent authority lifetime.");
     }
+    const remote = Boolean(binding);
     const exact = targetCopy(target);
     if (entries.size >= AGENT_VIEW_LIMITS.views) throw new Error("At most 8 read-only Agent views may be open.");
     const id = `agent-view-${allocate()}`;
     const view = Object.freeze({ id, target: exact, delegated: authorityKey !== null && !remote, remote,
       snapshot: null, status: "idle", error: "",
-      pending: false, refreshAt: 0, expiresAt: null, find: emptyFind(),
+      blocked: false, pending: false, refreshAt: 0, expiresAt: null, find: emptyFind(),
       viewport: Object.freeze({ top: 0, left: 0, follow: false }), selection: null });
-    entries.set(id, { view, bytes: 0, token: null, reader, authorityKey });
+    entries.set(id, { view, bytes: 0, token: null, reader, authorityKey, route: binding?.route, grantExpiry: binding?.grantExpiry,
+      grantDeadline: remote ? clock() + Math.max(0, binding.grantExpiry / 1000 - wallTime()) : null });
     onChange();
     return id;
   }
@@ -284,16 +318,17 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     openDelegated(target, delegatedRead, authorityKey) {
       return openWithReader(target, delegatedRead, authorityKey);
     },
-    openRemote(target, remoteRead, authorityKey) {
-      if (!authorityKey) throw new Error("Remote Agent view requires an exact reader binding.");
-      return openWithReader(target, remoteRead, authorityKey, true);
+    openRemote(binding) {
+      if (!binding?.route?.target_id || !binding.route.scope_id || binding.route.source_id !== binding.target?.source_epoch
+        || !Number.isSafeInteger(binding.grantExpiry)) throw new Error("Remote Agent view requires an exact reader binding.");
+      return openWithReader(binding.target, binding.read, null, binding);
     },
     get(id) { expire(); return entries.get(id)?.view || null; },
     list() { expire(); return Object.freeze(Array.from(entries.values(), entry => entry.view)); },
     updateView(id, patch) {
       expire();
       const entry = entries.get(id);
-      if (!entry) return false;
+      if (!entry || (entry.view.remote && !entry.view.snapshot)) return false;
       publish(entry, viewPatch(patch, entry.view));
       onChange();
       return true;

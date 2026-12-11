@@ -197,6 +197,32 @@ test('delegated denial scrubs only the exact grant lifetime, including held dupl
   assert.equal(await held, false);
 });
 
+test('a held remote Agent reply cannot cross the grant deadline or affect Local', async () => {
+  let time = 1000;
+  const held = deferred();
+  const state = createAgentViews({ now: () => time, wallTime: () => time, read: exact => payload(exact) });
+  const exact = target(), route = { target_id: 'peer', source_id: exact.source_epoch, scope_id: 'root' };
+  const local = state.open(exact);
+  await state.refresh(local);
+  let calls = 0;
+  const pin = state.openRemote({ target: exact, route, grantExpiry: 3000000, read: () => ++calls === 1
+    ? { ...payload(exact), omitted_turns: 0 } : held.promise });
+  assert(await state.refresh(pin));
+  state.updateView(pin, { find: { query: 'private' }, viewport: { top: 9 } });
+  const pending = state.refresh(pin);
+  time = 3000;
+  held.resolve({ ...payload(exact), omitted_turns: 0 });
+  assert.equal(await pending, false);
+  const view = state.get(pin);
+  assert.match(view.error, /grant expired/);
+  assert.equal(view.snapshot, null);
+  assert.equal(view.find.query, '');
+  assert.equal(view.viewport.top, 0);
+  assert.equal(await state.refresh(pin), false);
+  assert.equal(calls, 2);
+  assert(state.get(local).snapshot);
+});
+
 test('closed and reopened exact IDs cannot accept a held real Promise reply', async () => {
   const f = fixture(), old = f.state.open(target());
   const held = f.state.refresh(old), stale = f.calls[0];

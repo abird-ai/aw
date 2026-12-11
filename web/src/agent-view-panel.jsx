@@ -181,7 +181,7 @@ export function AgentViewPanel(props) {
             {props.delegating ? "Waiting…" : "Create read-only link"}
           </button>
         </Show>
-        <button class="mini-icon" type="button" onClick={props.onRefresh} disabled={props.pending} aria-label={`Refresh ${title()}`} title="Refresh read-only view">
+        <button class="mini-icon" type="button" onClick={props.onRefresh} disabled={props.pending || props.blocked} aria-label={`Refresh ${title()}`} title="Refresh read-only view">
           <Icon name="refresh" size={13} />
         </button>
       </div>
@@ -193,7 +193,7 @@ export function AgentViewPanel(props) {
         </div>
       </Show>
       <div class="agent-view-find" role="search" aria-label={`Find in ${title()}`}>
-        <input ref={search} type="search" value={query()} onInput={event => changeQuery(event.currentTarget.value)} aria-label={`Find in ${title()}`} placeholder="Find in this view" maxLength={1024}
+        <input ref={search} type="search" disabled={props.remote && !props.snapshot} value={query()} onInput={event => changeQuery(event.currentTarget.value)} aria-label={`Find in ${title()}`} placeholder="Find in this view" maxLength={1024}
           onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); jump(event.shiftKey ? -1 : 1); } }} />
         <span role="status" aria-live="polite">{query() ? count() ? `${selected() + 1} of ${count()}${limited() ? "+" : ""}` : "No matches" : ""}</span>
         <button class="mini-icon" type="button" onClick={() => jump(-1)} disabled={!count()} aria-label={`Previous match in ${title()}`}><Icon name="chevronDown" class="find-previous" size={13} /></button>

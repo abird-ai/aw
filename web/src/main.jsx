@@ -5,7 +5,7 @@ import { renderMarkdown } from "./markdown.js";
 import { Icon } from "./icons.jsx";
 import { toolPresentation } from "./tool-presentation.js";
 import { AgentViewPanel } from "./agent-view-panel.jsx";
-import { createAgentViews } from "./agent-views.js";
+import { AGENT_VIEW_LIMITS, createAgentViews } from "./agent-views.js";
 import { discoverRemoteAgents, remoteAgentReader } from "./remote-agent-views.js";
 import { createWorkspaceViews } from "./workspace-views.js";
 import {
@@ -2116,6 +2116,7 @@ function App() {
   const [remoteAgentError, setRemoteAgentError] = createSignal("");
   const remoteAgentTargets = createMemo(() => workspaceTargets().filter(target => target.agents));
   let remoteAgentRequest = null;
+  let remoteAgentDeadline = 0;
   const [workspaceLocalSource, setWorkspaceLocalSource] = createSignal(null);
   const [activeWorkspaceTarget, setActiveWorkspaceTarget] = createSignal(null);
   const [workspaceToken, setWorkspaceToken] = createSignal({});
@@ -2548,12 +2549,18 @@ function App() {
     setRemoteAgentError("");
   }
   const agentDescriptor = id => remoteAgentTargets().find(target => target.id === id && target.expires_at > Date.now() * 1000);
+  const missingAgentGrant = id => remoteAgentTargets().some(target => target.id === id && target.expires_at <= Date.now() * 1000)
+    ? "Remote Agent grant expired. Obtain a new grant." : "Remote Agent target is no longer admitted.";
   function expireRemoteAgentCatalog() {
     const selected = remoteAgentTarget();
     if (selected && !agentDescriptor(selected)) {
       clearRemoteAgentCatalog();
-      setRemoteAgentError("Remote Agent target is no longer admitted.");
-    } else if (remoteAgentListing()?.expiresAt <= Date.now()) {
+      setRemoteAgentError(missingAgentGrant(selected));
+    } else if (remoteAgentRequest && performance.now() >= remoteAgentDeadline) {
+      remoteAgentRequest.abort(); remoteAgentRequest = null;
+      setRemoteAgentPending(false);
+      setRemoteAgentError("Remote Agent discovery timed out. Refresh explicitly.");
+    } else if (remoteAgentListing() && (remoteAgentListing().expiresAt <= Date.now() || performance.now() >= remoteAgentDeadline)) {
       setRemoteAgentListing(null);
       setRemoteAgentError("Remote Agent discovery expired; refresh to revalidate access.");
     }
@@ -2563,9 +2570,10 @@ function App() {
     clearRemoteAgentCatalog();
     if (!id) return false;
     const descriptor = agentDescriptor(id);
-    if (!descriptor) { setRemoteAgentError("Remote Agent target is unavailable."); return false; }
+    if (!descriptor) { setRemoteAgentError(missingAgentGrant(id)); return false; }
     const lifetime = observationLifetime;
     const control = new AbortController();
+    remoteAgentDeadline = performance.now() + AGENT_VIEW_LIMITS.expiryMs;
     remoteAgentRequest = control;
     setRemoteAgentTarget(id);
     setRemoteAgentPending(true);
@@ -2573,6 +2581,7 @@ function App() {
       const listing = await discoverRemoteAgents(descriptor, (target_id, { signal }) =>
         api("/api/workspace/target/capabilities", { target_id }, 15000, { signal }), executeRemoteAgent,
         { signal: control.signal });
+      expireRemoteAgentCatalog();
       if (lifetime !== observationLifetime || remoteAgentRequest !== control || !agentDescriptor(id)) return false;
       setRemoteAgentListing(listing);
       return true;
@@ -2597,18 +2606,26 @@ function App() {
       const binding = remoteAgentReader(listing, descriptor, item, executeRemoteAgent, {
         admitted: () => Boolean(agentDescriptor(descriptor.id)),
       });
+      const route = binding.route;
+      const lifetime = observationLifetime;
       const read = async (...args) => {
         try { return await binding.read(...args); }
         catch (error) {
           // Only the catalog from this exact read source becomes stale.
-          if (error.status === 403 && remoteAgentListing()?.route === listing.route) {
+          if (lifetime !== observationLifetime || args[1]?.signal?.aborted) throw error;
+          const listed = remoteAgentListing()?.route;
+          if (remoteAgentTarget() === route.target_id && ((error.status === 403 && remoteAgentRequest) ||
+            (listed?.source_id === route.source_id && (listed.scope_id === route.scope_id || error.code === "source_changed")))) {
+            remoteAgentRequest?.abort();
+            remoteAgentRequest = null;
+            setRemoteAgentPending(false);
             setRemoteAgentListing(null);
-            setRemoteAgentError("Remote Agent read access changed; refresh discovery explicitly.");
+            setRemoteAgentError("Remote Agent listing no longer verified. Refresh discovery explicitly.");
           }
           throw error;
         }
       };
-      const id = agentViews.openRemote(binding.target, read, binding.authorityKey);
+      const id = agentViews.openRemote({ ...binding, read });
       upsertTab({ id, kind: "agent-view", title: "Remote Agent view" });
       setMobileNav(false);
       void agentViews.refresh(id);
@@ -2677,6 +2694,7 @@ function App() {
     if (document.hidden) return;
     const now = performance.now();
     for (const view of agentViews.list().slice().sort((a, b) => a.refreshAt - b.refreshAt)) {
+      if (view.remote && (view.id !== activeTab() || !["idle", "ready"].includes(view.status))) continue;
       if (!view.pending && view.refreshAt <= now) void agentViews.refresh(view.id);
     }
   }
@@ -4574,7 +4592,7 @@ function App() {
                 const view = createMemo(() => pinnedView(id));
                 const data = createMemo(() => view()?.snapshot);
                 return (
-                  <AgentViewPanel id={id} active={activeTab() === id} snapshot={data()} pending={view()?.pending} error={view()?.error}
+                  <AgentViewPanel id={id} active={activeTab() === id} snapshot={data()} pending={view()?.pending} blocked={view()?.blocked} error={view()?.error}
                     find={view()?.find} viewport={view()?.viewport}
                     remote={view()?.remote} delegatable={!view()?.remote && !view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
                     delegating={dockingAgentView() === id} handoffLink={agentHandoffLink()?.viewId === id ? agentHandoffLink().url : null}

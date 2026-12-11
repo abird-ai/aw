@@ -7,19 +7,21 @@ const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(
 const text = value => typeof value === "string" && encoder.encode(value).length <= 4096;
 const keys = (value, fields) => value && typeof value === "object"
   && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
-const denied = message => Object.assign(new Error(message), { status: 403 });
+const denied = (message, code = "read_denied", route) => Object.assign(new Error(message), { status: 403, code, ...route });
 
 function remaining(descriptor, now) {
   const ms = Math.floor(descriptor.expires_at / 1000 - now());
-  if (!descriptor.agents || !id(descriptor.id) || !Number.isSafeInteger(descriptor.expires_at) || ms <= 0) {
-    throw denied("Remote Agent grant unavailable or expired; reconnect explicitly.");
+  if (!descriptor.agents || !id(descriptor.id) || !Number.isSafeInteger(descriptor.expires_at)) {
+    throw denied("Remote Agent grant unavailable; reconnect explicitly.");
   }
+  if (ms <= 0) throw denied("Remote Agent grant expired. Obtain a new grant.", "grant_expired");
   return Math.min(AGENT_VIEW_LIMITS.expiryMs, ms);
 }
 
 function resultFor(envelope, route) {
   if (!envelope || envelope.source_id !== route.source_id || envelope.scope_id !== route.scope_id) {
-    throw denied("Remote Agent response changed source or scope; reopen explicitly.");
+    throw denied("Remote Agent response changed source or scope; reopen explicitly.",
+      envelope?.source_id !== route.source_id ? "source_changed" : "scope_denied", route);
   }
   return envelope.result;
 }
@@ -32,11 +34,13 @@ export async function discoverRemoteAgents(descriptor, capabilities, execute, { 
     throw denied("Remote Agent capability unavailable.");
   }
   const route = Object.freeze({ target_id: descriptor.id, source_id: caps.source_id, scope_id: caps.view_root.id });
+  remaining(descriptor, now);
+  if (now() >= expiry) throw new Error("Remote Agent discovery is stale; refresh explicitly.");
   const result = resultFor(await execute(route.target_id, {
     op: "view", source_id: route.source_id, scope_id: route.scope_id, request: { op: "agents" },
   }, { signal }), route);
-  if (now() >= expiry) throw denied("Remote Agent discovery expired; refresh explicitly.");
   remaining(descriptor, now);
+  if (now() >= expiry) throw new Error("Remote Agent discovery is stale; refresh explicitly.");
   if (!keys(result, ["kind", "store_id", "targets", "bounded_recent", "read_only"])
     || result.kind !== "agents" || !id(result.store_id) || result.read_only !== true || result.bounded_recent !== true
     || !Array.isArray(result.targets) || result.targets.length > 128) {
@@ -63,21 +67,23 @@ export function remoteAgentReader(listing, descriptor, item, execute, { admitted
   const route = listing.route;
   const target = Object.freeze({ store_id: listing.store_id, source_epoch: route.source_id,
     session_id: item.session_id, branch_id: item.branch_id });
-  const authorityKey = "remote-agent:" + JSON.stringify([route.target_id, route.source_id, route.scope_id]);
   const read = async (exact, { signal } = {}) => {
-    if (!admitted() || Object.keys(target).some(key => exact[key] !== target[key])) throw denied("Exact remote Agent target unavailable.");
     const expires_in_ms = remaining(descriptor, now);
+    if (!admitted() || Object.keys(target).some(key => exact[key] !== target[key])) throw denied("Exact remote Agent target unavailable.");
     const started = now();
     const result = resultFor(await execute(route.target_id, {
       op: "view", source_id: route.source_id, scope_id: route.scope_id,
       request: { op: "agent", store_id: target.store_id, session_id: target.session_id, branch_id: target.branch_id },
     }, { signal }), route);
-    if (!admitted() || now() >= started + expires_in_ms) throw denied("Remote Agent reply expired; refresh explicitly.");
     remaining(descriptor, now);
+    if (!admitted()) throw denied("Remote Agent admission changed; reopen explicitly.");
+    if (now() >= started + expires_in_ms) throw new Error("Remote Agent reply is stale; refresh explicitly.");
+    if (["store_id", "session_id", "branch_id"].some(key => result?.[key] !== target[key])) {
+      throw denied("Remote Agent branch identity changed; select it again.", "identity_changed");
+    }
     if (!keys(result, ["kind", "store_id", "session_id", "branch_id", "title", "branch_name", "head", "revision",
       "turns", "omitted_turns", "needs_inspection", "read_only"])
       || result.kind !== "agent" || result.read_only !== true
-      || ["store_id", "session_id", "branch_id"].some(key => result[key] !== target[key])
       || !text(result.title) || !text(result.branch_name) || !id(result.head)
       || !Number.isSafeInteger(result.revision) || result.revision < 0
       || !Number.isSafeInteger(result.omitted_turns) || result.omitted_turns < 0
@@ -94,5 +100,5 @@ export function remoteAgentReader(listing, descriptor, item, execute, { admitted
       omitted_turns: result.omitted_turns, context_blocks: [], needs_inspection: result.needs_inspection,
       retained_bytes, expires_in_ms };
   };
-  return Object.freeze({ target, authorityKey, read });
+  return Object.freeze({ target, route, grantExpiry: descriptor.expires_at, read });
 }
