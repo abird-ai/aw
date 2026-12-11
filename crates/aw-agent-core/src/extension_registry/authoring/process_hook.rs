@@ -1,6 +1,6 @@
 use super::{
     DefinitionName, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
-    ProcessHookHandle,
+    ProcessHookDecision, ProcessHookHandle,
 };
 use crate::{ComponentVersion, Error, Result};
 use std::sync::Arc;
@@ -10,13 +10,6 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedProcessInfo {
     pub stdin_open: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessHookDecision {
-    /// No objection; all original launch checks still apply.
-    Continue,
-    Veto,
 }
 
 /// Trusted native hook; not an Agent Hook hosted by a Process Extension.

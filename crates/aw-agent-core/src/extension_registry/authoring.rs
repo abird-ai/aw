@@ -4,7 +4,17 @@
 //! validation and resolution contracts; headless consumers do not link it.
 
 mod process_hook;
-pub use process_hook::{PreparedProcessInfo, ProcessHook, ProcessHookDecision};
+mod provider_hook;
+pub use process_hook::{PreparedProcessInfo, ProcessHook};
+pub use provider_hook::{PreparedProviderInfo, ProviderHook, SelectedProviderHook};
+
+/// A preflight can object, never authorize the underlying operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreflightDecision {
+    Continue,
+    Veto,
+}
+pub use PreflightDecision as ProcessHookDecision;
 
 use super::{
     DefinitionSnapshot, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
@@ -59,6 +69,7 @@ handle!(ResourceHandle);
 handle!(ProviderHandle);
 handle!(CompactorHandle);
 handle!(ProcessHookHandle);
+handle!(ProviderHookHandle);
 
 #[derive(Clone)]
 pub struct ActionDescriptor {
@@ -76,6 +87,7 @@ pub(super) struct AuthoringDefinitions {
     providers: NamedDefinitions,
     compactors: NamedDefinitions,
     process_hooks: NamedDefinitions,
+    provider_hooks: NamedDefinitions,
     #[cfg(feature = "native-ui")]
     surface: Arc<aw_ui_extension::Registry>,
 }

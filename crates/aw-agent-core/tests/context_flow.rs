@@ -299,6 +299,91 @@ async fn summary_is_separate_from_main_history_and_has_typed_identity() {
     assert_eq!(j.finished.lock().unwrap().len(), 1);
 }
 #[tokio::test]
+async fn summary_provider_hook_sees_only_the_model_and_cannot_authorize_dispatch() -> Result<()> {
+    use extension_registry::authoring::{PreflightDecision, PreparedProviderInfo, ProviderHook};
+    struct Gate<F>(F);
+    impl<F: Fn(&str) -> PreflightDecision + Send + Sync + 'static> ProviderHook for Gate<F> {
+        fn before_request(&self, request: PreparedProviderInfo<'_>) -> PreflightDecision {
+            (self.0)(request.model)
+        }
+    }
+    for (decision, revoke) in [
+        (PreflightDecision::Veto, false),
+        (PreflightDecision::Continue, true),
+        (PreflightDecision::Continue, false),
+    ] {
+        let (agent, calls, contexts, journal) = setup(false, false, false, false);
+        let journal = Arc::new(journal);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let root = ExtensionRegistry::new();
+        let hook = {
+            let began = journal.clone();
+            let entered = entered.clone();
+            let accounts = agent.provider_accounts().clone();
+            Gate(move |model: &str| {
+                assert_eq!(model, "summary-model");
+                assert!(began.began.load(Ordering::SeqCst));
+                entered.fetch_add(1, Ordering::SeqCst);
+                if revoke {
+                    accounts.revoke("my-account").unwrap();
+                }
+                decision
+            })
+        };
+        let key = root.register("local-policy", Some(0), |s| {
+            s.provider_hook("summary", ComponentVersion::new("v1", 1)?, Arc::new(hook))
+        })?;
+        let payer = selection(&agent);
+        let executor = agent.summary_executor()?;
+        assert_eq!(root.snapshot()?.provider_hooks().len(), 1);
+        assert!(ExtensionRegistry::new()
+            .select_provider_hook(&key, &payer)
+            .is_err());
+        journal.allowed.store(false, Ordering::SeqCst);
+        assert!(executor
+            .execute_with_provider_hook(
+                root.select_provider_hook(&key, &payer)?,
+                &input(),
+                journal.as_ref(),
+                pending()
+            )
+            .await
+            .is_err());
+        assert_eq!(entered.load(Ordering::SeqCst), 0);
+        assert!(!journal.began.load(Ordering::SeqCst));
+        journal.allowed.store(true, Ordering::SeqCst);
+        let result = executor
+            .execute_with_provider_hook(
+                root.select_provider_hook(&key, &payer)?,
+                &input(),
+                journal.as_ref(),
+                pending(),
+            )
+            .await?;
+        let expected = usize::from(decision == PreflightDecision::Continue && !revoke);
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+        assert_eq!(journal.finished.lock().unwrap().len(), 1);
+        if expected == 0 {
+            assert_eq!(result.outcome, Outcome::Failed);
+            assert!(result.text.is_empty() && result.meta.is_none());
+            let error = result.error.as_deref().unwrap();
+            assert!(error.contains(if revoke {
+                "provider grant revoked"
+            } else {
+                "ProviderHook vetoed request"
+            }));
+        } else {
+            assert_eq!(result.outcome, Outcome::Completed);
+            assert_eq!(contexts.lock().unwrap()[0].identity, *payer.identity());
+            assert_eq!(result.meta.unwrap().usage.output_tokens, Some(6));
+        }
+        assert!(agent.turns().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn denied_source_never_polls_provider_or_records_start() {
     let (a, c, _, j) = setup(false, false, false, false);
     j.allowed.store(false, Ordering::SeqCst);

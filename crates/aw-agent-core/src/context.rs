@@ -4,6 +4,9 @@
 //! A trusted host journal supplies authorization, exact source evidence and a
 //! durable invocation identity. This module owns no store, HTTP or filesystem.
 use crate::{
+    extension_registry::authoring::{
+        PreflightDecision, PreparedProviderInfo, ProviderHook, SelectedProviderHook,
+    },
     CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext, InvocationContext,
     InvocationIdentity, JournalFuture, Message, Outcome, ProviderSelection, Result, Role,
 };
@@ -349,6 +352,36 @@ impl SummaryExecutor {
     where
         C: Future<Output = ()> + Send,
     {
+        self.execute_inner(selected, None, input, journal, cancel)
+            .await
+    }
+
+    /// As `execute`, with a model-only native preflight selected for this call.
+    pub async fn execute_with_provider_hook<C: Future<Output = ()> + Send>(
+        &self,
+        selected: SelectedProviderHook<'_>,
+        input: &SummaryInput,
+        journal: &dyn SummaryJournal,
+        cancel: C,
+    ) -> Result<SummaryResult> {
+        self.execute_inner(
+            selected.payer,
+            Some(selected.hook.as_ref()),
+            input,
+            journal,
+            cancel,
+        )
+        .await
+    }
+
+    async fn execute_inner<C: Future<Output = ()> + Send>(
+        &self,
+        selected: &ProviderSelection,
+        provider_hook: Option<&dyn ProviderHook>,
+        input: &SummaryInput,
+        journal: &dyn SummaryJournal,
+        cancel: C,
+    ) -> Result<SummaryResult> {
         let messages = input.messages()?;
         let mut selection_reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
@@ -467,6 +500,18 @@ impl SummaryExecutor {
                             "journal supplied a mismatched summary invocation",
                         ))
                     }
+                }
+                if let Some(hook) = provider_hook {
+                    let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hook.before_request(PreparedProviderInfo {
+                            model: &selected.identity().model,
+                        })
+                    }))
+                    .map_err(|_| Error::Protocol("native ProviderHook failed"))?;
+                    if decision == PreflightDecision::Veto {
+                        return Err(Error::Denied("native ProviderHook vetoed request"));
+                    }
+                    delivery.revalidate().await?;
                 }
                 delivery
                     .window

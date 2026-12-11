@@ -585,6 +585,10 @@ let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
 
 The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant. `aw_agent_core::Extension` remains the compatibility name for `Hook`; existing `.extension(...)` calls still attach callbacks, not installed units.
 
+### Veto one tool-free summary request
+
+Register a native `extension_registry::authoring::ProviderHook` with `stage.provider_hook(id, version, hook)`. The host passes `registry.select_provider_hook(&key, &payer)?` to `SummaryExecutor::execute_with_provider_hook` for one request. The callback sees the selected model only, after the executor checks the journaled summary intent. It cannot change request bytes, obtain credentials or select another payer. `Continue` still requires live source and account authority; a veto settles the existing intent without calling the Provider. Ordinary `execute` and other inference paths do not install or inherit this hook.
+
 ### Veto one prepared pipe launch
 
 Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. `Veto` returns no prepared launch; `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
