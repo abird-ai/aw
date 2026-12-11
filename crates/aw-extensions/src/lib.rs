@@ -39,6 +39,9 @@ const MAX_SERVERS: usize = 8;
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_MANIFEST: usize = 128 * 1024;
 const MAX_TOOLS: usize = 32;
+const MAX_TOOL_NAME: usize = 40;
+const MAX_PROMPT_NAME: usize = 48;
+const MAX_PROMPT_ARGS: usize = 16;
 const MAX_HOOKS: usize = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -102,14 +105,21 @@ fn assignment(raw: &str) -> Result<(&str, &str)> {
     }
     Ok((id, value))
 }
-fn selected(raw: &str) -> Result<(String, String)> {
+fn selected(raw: &str, valid_name: impl FnOnce(&str) -> bool) -> Result<(String, String)> {
     let (id, value) = raw
         .split_once(':')
         .ok_or(Error::Denied("extension approval requires ID:NAME"))?;
-    if !label(id, 24) || !(label(value, 48) || approved_hook(value)) {
+    if !label(id, 24) || !valid_name(value) {
         return Err(Error::Denied("invalid extension approval ID/name"));
     }
     Ok((id.into(), value.into()))
+}
+fn scoped_tool_name(id: &str, name: &str) -> Result<String> {
+    let local = format!("ext__{id}__{name}");
+    if local.len() > aw_agent_kernel::capability::MAX_NAME_BYTES {
+        return Err(Error::Denied("invalid scoped extension tool name"));
+    }
+    Ok(local)
 }
 fn approved_hook(value: &str) -> bool {
     matches!(value, "prompt" | "tool.call" | "tool.result")
@@ -184,16 +194,20 @@ impl Options {
             spec.args.push(arg.into());
         }
         let mut tools = BTreeSet::new();
+        let mut scoped_names = BTreeSet::new();
         for raw in &self.extension_tool_allow {
-            let value = selected(raw)?;
-            if !specs.contains_key(&value.0) || !tools.insert(value) {
+            let value = selected(raw, |name| label(name, MAX_TOOL_NAME))?;
+            if !specs.contains_key(&value.0)
+                || !scoped_names.insert(scoped_tool_name(&value.0, &value.1)?)
+            {
                 return Err(Error::Denied("invalid/duplicate extension tool approval"));
             }
+            tools.insert(value);
         }
         let mut hooks = BTreeSet::new();
         for raw in &self.hooks {
-            let value = selected(raw)?;
-            if !specs.contains_key(&value.0) || !approved_hook(&value.1) || !hooks.insert(value) {
+            let value = selected(raw, approved_hook)?;
+            if !specs.contains_key(&value.0) || !hooks.insert(value) {
                 return Err(Error::Denied("invalid/duplicate extension hook approval"));
             }
         }
@@ -254,7 +268,7 @@ impl Manifest {
         }
         let mut tools = BTreeSet::new();
         for tool in &self.tools {
-            if !label(&tool.name, 40)
+            if !label(&tool.name, MAX_TOOL_NAME)
                 || !tools.insert(&tool.name)
                 || tool.description.len() > 8192
                 || tool.description.chars().any(char::is_control)
@@ -270,10 +284,10 @@ impl Manifest {
         }
         let mut prompts = BTreeSet::new();
         for prompt in &self.prompts {
-            if !label(&prompt.name, 48)
+            if !label(&prompt.name, MAX_PROMPT_NAME)
                 || !prompts.insert(&prompt.name)
                 || prompt.description.len() > 4096
-                || prompt.arguments.len() > 16
+                || prompt.arguments.len() > MAX_PROMPT_ARGS
             {
                 return Err(Error::Denied("invalid extension prompt descriptor"));
             }
@@ -744,13 +758,10 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
         .iter()
         .find(|s| s.id == id)
         .ok_or(Error::Denied("prompt extension not selected"))?;
-    let (client, CheckedManifest { manifest, .. }) = connect(spec).await?;
-    let desc = manifest
-        .prompts
-        .iter()
-        .find(|p| p.name == prompt)
-        .ok_or(Error::Denied("prompt not advertised"))?;
-    if args.len() > 16 {
+    if !label(prompt, MAX_PROMPT_NAME) {
+        return Err(Error::Denied("invalid extension prompt name"));
+    }
+    if args.len() > MAX_PROMPT_ARGS {
         return Err(Error::Limit("too many prompt variables"));
     }
     let mut map = BTreeMap::new();
@@ -766,6 +777,12 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
             return Err(Error::Denied("invalid/duplicate prompt variable"));
         }
     }
+    let (client, CheckedManifest { manifest, .. }) = connect(spec).await?;
+    let desc = manifest
+        .prompts
+        .iter()
+        .find(|p| p.name == prompt)
+        .ok_or(Error::Denied("prompt not advertised"))?;
     if map.len() != desc.arguments.len() || map.keys().any(|name| !desc.arguments.contains(name)) {
         return Err(Error::Denied(
             "extension prompt variables must match advertised template",
@@ -815,8 +832,8 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
         ) = connect(&spec).await?;
         let source = ToolSource::new(SourceKind::Extension, &spec.id, epoch()?)?;
         for (tool, validator) in manifest.tools.into_iter().zip(validators) {
-            let local = format!("ext__{}__{}", spec.id, tool.name);
-            if !label(&local, 64) || !names.insert(local.clone()) {
+            let local = scoped_tool_name(&spec.id, &tool.name)?;
+            if !names.insert(local.clone()) {
                 return Err(Error::Denied(
                     "extension tool collision/invalid scoped identifier",
                 ));
@@ -1110,12 +1127,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const EMPTY_OFFER: &str = r#"read -r req && printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"peer","revision":"v1"}}'"#;
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn pinned_describe_requires_the_selected_id_and_revision() {
-        let script = r#"read -r req && printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"peer","revision":"v1"}}'"#;
         let options = |id: &str, pins: &[&str]| Options {
             processes: vec![format!("{id}=/bin/sh")],
-            child_args: vec![format!("{id}=-c"), format!("{id}={script}")],
+            child_args: vec![format!("{id}=-c"), format!("{id}={EMPTY_OFFER}")],
             pins: pins.iter().map(|p| (*p).to_owned()).collect(),
             ..Default::default()
         };
@@ -1137,6 +1156,30 @@ mod tests {
         for pins in [&["peer=v1", "peer=v2"][..], &["other=v1"], &["peer=*"]] {
             assert!(options("peer", pins).parsed().is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_validates_host_input_before_describe() {
+        // A syntactically valid but unknown prompt requires the actual offer.
+        let options = Options {
+            processes: vec!["box=/bin/sh".into()],
+            child_args: vec!["box=-c".into(), format!("box={EMPTY_OFFER}")],
+            ..Default::default()
+        };
+        assert!(matches!(
+            render(&options, "box", "bad.name", &[]).await,
+            Err(Error::Denied("invalid extension prompt name"))
+        ));
+        let duplicate = ["name=a".into(), "name=b".into()];
+        assert!(matches!(
+            render(&options, "box", "hello", &duplicate).await,
+            Err(Error::Denied("invalid/duplicate prompt variable"))
+        ));
+        assert!(matches!(
+            render(&options, "box", "hello", &[]).await,
+            Err(Error::Denied("prompt not advertised"))
+        ));
     }
 
     #[test]
@@ -1163,7 +1206,28 @@ mod tests {
         .is_err());
         assert!(!approved_hook("transform_context"));
         assert!(!approved_hook("after_dispatch"));
-        assert!(selected("x:../escape").is_err());
+        let executable = std::env::current_exe().unwrap();
+        let check = |ids: &[&str], names: &[&str]| {
+            Options {
+                processes: ids
+                    .iter()
+                    .map(|id| format!("{id}={}", executable.display()))
+                    .collect(),
+                extension_tool_allow: names.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            }
+            .parsed()
+        };
+        for bad in ["../escape", "tool.call", &"a".repeat(MAX_TOOL_NAME + 1)] {
+            assert!(check(&["x"], &[&format!("x:{bad}")]).is_err());
+        }
+        assert!(check(&["a", "a__b"], &["a:b__c", "a__b:c"]).is_err());
+        let id = "s".repeat(24);
+        let exact =
+            "t".repeat(aw_agent_kernel::capability::MAX_NAME_BYTES - id.len() - "ext____".len());
+        assert!(check(&[&id], &[&format!("{id}:{exact}")]).is_ok());
+        assert!(check(&[&id], &[&format!("{id}:{exact}t")]).is_err());
+        assert!(check(&["x"], &["x:prompt"]).is_ok());
     }
     #[test]
     fn remote_descriptors_and_effects_are_not_permissions() {
