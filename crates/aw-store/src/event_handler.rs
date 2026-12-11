@@ -486,6 +486,7 @@ impl SessionStore {
                 return Ok(EventHandlerPoll::Lagged);
             }
         };
+        let fence = EventScanFence::capture(&tx)?;
         if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
             lag_handler(&tx, &current, "retention_overtook_scan")?;
             db(tx.commit())?;
@@ -495,6 +496,7 @@ impl SessionStore {
         let receipt = receipt_row(&tx, &current.extension, &current.handler)?;
         let result = scan_handler_once(
             &tx,
+            &fence,
             &current,
             authority,
             &pattern,
@@ -575,6 +577,21 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         receipt_id: &str,
     ) -> Result<EventHandlerAck> {
+        self.ack_if_retained(
+            definition,
+            authority,
+            receipt_id,
+            event_retention::expired_now,
+        )
+    }
+
+    fn ack_if_retained(
+        &self,
+        definition: &EventHandlerDescriptor,
+        authority: &EventHandlerAuthority,
+        receipt_id: &str,
+        expired: impl FnOnce(&Connection, StorePos) -> Result<bool>,
+    ) -> Result<EventHandlerAck> {
         let (pattern, _declared_placement) = validate_definition(definition)?;
         validate_authority(authority)?;
         validate_receipt_id(receipt_id)?;
@@ -624,8 +641,15 @@ impl SessionStore {
                 return Err(Error::Conflict("EventHandler became stale before ACK"));
             }
         };
+        let fence = EventScanFence::capture(&tx)?;
+        if expired(&tx, StorePos::new(current.scan_position))? {
+            lag_handler(&tx, &current, "retention_overtook_scan")?;
+            db(tx.commit())?;
+            return Err(Error::Conflict("EventHandler retention expired before ACK"));
+        }
         match scan_handler_once(
             &tx,
+            &fence,
             &current,
             authority,
             &pattern,
@@ -845,18 +869,18 @@ fn handler_placement_check(
 
 fn scan_handler_once(
     connection: &Connection,
+    fence: &EventScanFence,
     current: &StoredHandler,
     authority: &EventHandlerAuthority,
     pattern: &EventPattern,
     placement: &EventSelectorPlacement,
     placement_snapshot: &EventPlacementSnapshot,
 ) -> Result<EventScanResult<event_authority::EventSourceEvidence, event_authority::EventEnvelope>> {
-    let fence = EventScanFence::capture(connection)?;
     let mut authority_cache =
         HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
     event_scan::scan_events(
         connection,
-        &fence,
+        fence,
         StorePos::new(current.scan_position),
         pattern,
         MAX_EVENT_SCAN_ROWS,
@@ -1332,17 +1356,50 @@ mod tests {
             EventHandlerPoll::Empty
         );
 
-        {
-            let connection = store.connection().unwrap();
-            connection
-                .execute(
-                    "UPDATE event_handler_cursors_current
-                     SET state='lagged',lag_reason='fixture'
-                     WHERE extension_id='fixture' AND handler_id='indexer'",
-                    [],
-                )
-                .unwrap();
-        }
+        store
+            .events_publish_typed(&event_reader, &event, &actor, &agent_ref, &Ready { n: 3 })
+            .unwrap();
+        let EventHandlerPoll::Delivery(third) =
+            store.events_handler_poll(&definition, &authority).unwrap()
+        else {
+            panic!("expected third Handler delivery");
+        };
+        store
+            .events_publish_typed(&event_reader, &event, &actor, &agent_ref, &Ready { n: 4 })
+            .unwrap();
+        // Scale the same time/count floor to one Event: the receipt still exists,
+        // but its unacknowledged range has left the promised history before ACK.
+        let newest_only = |connection: &Connection, position| {
+            event_retention::expired_with_minimum(connection, position, i64::MAX, 1)
+        };
+        // A dirty projection cannot establish lag or discard the receipt.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE event_projection_index SET event_rev=event_rev WHERE event_id=?1",
+                [&third.event.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.ack_if_retained(&definition, &authority, &third.receipt, newest_only),
+            Err(Error::Storage(
+                "Event projection is unavailable; owner normalization required"
+            ))
+        ));
+        crate::event_projection::normalize(&mut store.connection().unwrap()).unwrap();
+        assert!(matches!(
+            store.ack_if_retained(&definition, &authority, &third.receipt, newest_only),
+            Err(Error::Conflict("EventHandler retention expired before ACK"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority).unwrap(),
+            EventHandlerPoll::Lagged
+        );
+        let prior_ack = store
+            .events_handler_ack(&definition, &authority, &second.receipt)
+            .unwrap();
+        assert!(!prior_ack.advanced);
         let still_lagged = store
             .events_handler_activate(&definition, &authority, EventHandlerStart::Now)
             .unwrap();
