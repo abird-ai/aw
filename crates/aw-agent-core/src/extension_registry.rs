@@ -471,6 +471,18 @@ impl ExtensionRegistrySnapshot {
         view::get_in(&self.version.value.views, &self.identity, handle)
     }
 
+    /// Resolve a wire facet in this definition snapshot. The caller supplies
+    /// an already-authorized resource; the snapshot grants no read authority.
+    pub fn read_wire_view<R: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        resource: &R,
+        query: serde_json::Value,
+        max_bytes: usize,
+    ) -> crate::ViewOutcome {
+        view::read_wire_in(&self.version.value.views, name, resource, query, max_bytes)
+    }
+
     pub fn source_driver<T: Send + Sync + 'static>(
         &self,
         handle: &SourceDriverHandle<T>,

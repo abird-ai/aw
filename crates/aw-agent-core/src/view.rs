@@ -404,12 +404,16 @@ pub(crate) fn read_wire_in<R: Send + Sync + 'static>(
     let result = (|| {
         let entry = snapshot.entries.get(name).ok_or(ViewFailure::Unknown)?;
         let read = entry.wire.ok_or(ViewFailure::Unavailable)?;
-        read(
-            &entry.implementation,
-            resource,
-            query,
-            max_bytes.min(MAX_VIEW_RESULT_BYTES),
-        )
+        // An unwinding author callback or codec fails only this wire facet.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read(
+                &entry.implementation,
+                resource,
+                query,
+                max_bytes.min(MAX_VIEW_RESULT_BYTES),
+            )
+        }))
+        .unwrap_or(Err(ViewFailure::ExecutionFailed))
     })();
     match result {
         Ok(value) => ViewOutcome::Ok { value },
