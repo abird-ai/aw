@@ -1109,11 +1109,22 @@ impl ToolPolicy {
 }
 
 pub(crate) struct RegisteredTool {
-    tool: Arc<dyn Tool>,
-    spec: ToolSpec,
-    source: ToolSource,
-    result_ceiling_bytes: usize,
+    definition: CapturedTool,
     registered_revision: u64,
+}
+impl std::ops::Deref for RegisteredTool {
+    type Target = CapturedTool;
+    fn deref(&self) -> &CapturedTool {
+        &self.definition
+    }
+}
+
+/// Immutable metadata captured once before catalog publication or binding.
+pub(crate) struct CapturedTool {
+    tool: Arc<dyn Tool>,
+    pub(crate) spec: ToolSpec,
+    pub(crate) source: ToolSource,
+    result_ceiling_bytes: usize,
     component_version: Option<ComponentVersion>,
     claim_route: Option<ToolClaimRoute>,
     pub(crate) requires_native_approval: bool,
@@ -1122,7 +1133,8 @@ impl RegisteredTool {
     fn allowed(&self, actor: &PrincipalId, policy: &ToolPolicy) -> bool {
         self.tool.is_available() && policy.allows_registration(actor, self)
     }
-
+}
+impl CapturedTool {
     fn capability(&self) -> Result<Capability<'_>> {
         Capability::new(
             &self.spec.name,
@@ -1131,26 +1143,11 @@ impl RegisteredTool {
         )
         .map_err(|_| Error::Config("invalid registered tool capability".into()))
     }
-}
-#[derive(Clone, Default)]
-pub struct ToolRegistry {
-    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
-    revision: u64,
-}
-impl ToolRegistry {
-    pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
-        self.register_from(tool, ToolSource::trusted_host())
-    }
-    /// Trusted host registration with explicit origin. No grant is created.
-    pub fn register_from(&mut self, tool: Arc<dyn Tool>, source: ToolSource) -> Result<()> {
-        self.register_with_name(tool, source, None).map(|_| ())
-    }
-    pub(crate) fn register_with_name(
-        &mut self,
+    pub(crate) fn capture(
         tool: Arc<dyn Tool>,
         source: ToolSource,
         component_version: Option<ComponentVersion>,
-    ) -> Result<String> {
+    ) -> Result<Self> {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
         let requires_native_approval = tool.native_approval().is_some();
@@ -1197,9 +1194,8 @@ impl ToolRegistry {
                 "invalid registered tool result ceiling".into(),
             ));
         }
-        let candidate =
-            Capability::new(&spec.name, source.as_kernel()?, kernel_effect(&spec.effect))
-                .map_err(|_| Error::Config("invalid tool definition or source".into()))?;
+        Capability::new(&spec.name, source.as_kernel()?, kernel_effect(&spec.effect))
+            .map_err(|_| Error::Config("invalid tool definition or source".into()))?;
         if spec.description.len() > 8192 || !spec.parameters.is_object() {
             return Err(Error::Config("invalid tool definition".into()));
         }
@@ -1210,6 +1206,61 @@ impl ToolRegistry {
         {
             return Err(Error::Limit("tool schema too large"));
         }
+        Ok(Self {
+            tool,
+            spec,
+            source,
+            result_ceiling_bytes,
+            component_version,
+            claim_route,
+            requires_native_approval,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    revision: u64,
+}
+impl ToolRegistry {
+    pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
+        self.register_from(tool, ToolSource::trusted_host())
+    }
+    /// Trusted host registration with explicit origin. No grant is created.
+    pub fn register_from(&mut self, tool: Arc<dyn Tool>, source: ToolSource) -> Result<()> {
+        self.register_with_name(tool, source, None).map(|_| ())
+    }
+    pub(crate) fn register_with_name(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        source: ToolSource,
+        component_version: Option<ComponentVersion>,
+    ) -> Result<String> {
+        Ok(self
+            .insert_captured(CapturedTool::capture(tool, source, component_version)?)?
+            .spec
+            .name
+            .clone())
+    }
+    pub(crate) fn insert_captured(
+        &mut self,
+        definition: CapturedTool,
+    ) -> Result<Arc<RegisteredTool>> {
+        let revision = self.check_insert(&definition)?;
+        let entry = Arc::new(RegisteredTool {
+            definition,
+            registered_revision: revision,
+        });
+        self.insert_checked(entry.clone(), revision);
+        Ok(entry)
+    }
+    pub(crate) fn bind_entry(&mut self, entry: Arc<RegisteredTool>) -> Result<()> {
+        let revision = self.check_insert(&entry)?;
+        self.insert_checked(entry, revision);
+        Ok(())
+    }
+    fn check_insert(&self, definition: &CapturedTool) -> Result<u64> {
         if self.tools.len() >= 32 {
             return Err(Error::Config("at most 32 registered tools".into()));
         }
@@ -1223,29 +1274,18 @@ impl ToolRegistry {
             .map(|entry| entry.capability())
             .collect::<Result<Vec<_>>>()?;
         let mut descriptors = existing;
-        descriptors.push(candidate);
+        descriptors.push(definition.capability()?);
         Catalog::new(next_revision, &descriptors).map_err(|e| match e {
             aw_agent_kernel::capability::Error::DuplicateCapability => {
                 Error::Config("tool names must be unique across all origins".into())
             }
             _ => Error::Config("invalid tool registry snapshot".into()),
         })?;
-        let name = spec.name.clone();
-        self.tools.insert(
-            name.clone(),
-            Arc::new(RegisteredTool {
-                tool,
-                spec,
-                source,
-                result_ceiling_bytes,
-                registered_revision: next_revision,
-                component_version,
-                claim_route,
-                requires_native_approval,
-            }),
-        );
-        self.revision = next_revision;
-        Ok(name)
+        Ok(next_revision)
+    }
+    fn insert_checked(&mut self, entry: Arc<RegisteredTool>, revision: u64) {
+        self.revision = revision.max(entry.registered_revision);
+        self.tools.insert(entry.spec.name.clone(), entry);
     }
     pub fn revision(&self) -> u64 {
         self.revision

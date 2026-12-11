@@ -186,6 +186,91 @@ fn setup() -> (Agent, Arc<AtomicUsize>, Arc<AtomicUsize>, ToolSource) {
 }
 
 #[tokio::test]
+async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Result<()> {
+    use extension_registry::authoring::PreparedExtensionTool;
+    let root = ExtensionRegistry::new();
+    let before = root.snapshot()?;
+    let spec_calls = Arc::new(AtomicUsize::new(0));
+    let executions = Arc::new(AtomicUsize::new(0));
+    let prepare = |owner: &str| {
+        PreparedExtensionTool::new(
+            owner,
+            7,
+            ComponentVersion::new("v1", 1)?,
+            Arc::new(CountingTool {
+                effect: ToolEffect::Write,
+                spec_calls: spec_calls.clone(),
+                executions: executions.clone(),
+            }),
+        )
+    };
+    let mut aborted = None;
+    let tentative = prepare("files")?;
+    let wrong_owner = prepare("other")?;
+    assert!(root
+        .register("files", Some(0), |stage| {
+            aborted = Some(stage.tool(tentative)?);
+            let _ = stage.tool(wrong_owner);
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(root.snapshot()?.tool_revision(), 0);
+    let prepared = prepare("files")?;
+    let key = root.register("files", Some(0), |s| {
+        s.event_type::<u8>("edited", 1)?;
+        s.tool(prepared)
+    })?;
+    let snapshot = root.snapshot()?;
+    assert_eq!(before.registered_tools().len(), 0);
+    assert_eq!(
+        (snapshot.tool_revision(), snapshot.registered_tools().len()),
+        (1, 1)
+    );
+    assert!(before.tool_spec(&key).is_err());
+    assert!(snapshot.tool_spec(&aborted.unwrap()).is_err());
+    assert_eq!(snapshot.tool_spec(&key)?.effect, ToolEffect::Write);
+    let make_agent = || {
+        Agent::builder(
+            Arc::new(Proposed {
+                name: "shared_name",
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .build()
+    };
+    let (mut first, mut other) = (make_agent()?, make_agent()?);
+    assert!(ExtensionRegistry::new()
+        .bind_tool(&key, &mut first)
+        .is_err());
+    assert!(first.registered_tool_names().is_empty());
+    root.bind_tool(&key, &mut first)?;
+    root.bind_tool(&key, &mut other)?;
+    assert!(root.bind_tool(&key, &mut first).is_err());
+    assert!(first.tool_specs().is_empty() && other.tool_specs().is_empty());
+    assert_eq!(first.registered_tool_names(), [key.name()]);
+    let source = ToolSource::new(SourceKind::Extension, "files", 7)?;
+    let wrong_epoch = ToolSource::new(SourceKind::Extension, "files", 8)?;
+    let actor = first.actor().clone();
+    assert!(first
+        .permit_registered_source_tool(actor.clone(), key.name(), &wrong_epoch)
+        .is_err());
+    first.permit_registered_source_tool(actor.clone(), key.name(), &source)?;
+    assert_eq!(
+        first
+            .prompt("authorized", pending(), |_| Ok(()))
+            .await?
+            .outcome,
+        Outcome::Completed
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert!(other.tool_specs().is_empty());
+    first.revoke_registered_source_tool(&actor, key.name(), &source)?;
+    assert!(first.tool_specs().is_empty());
+    assert_eq!(spec_calls.load(Ordering::SeqCst), 3); // one per preparation, not per Agent
+    Ok(())
+}
+
+#[tokio::test]
 async fn extension_origin_requires_exact_host_epoch_and_revocation_fences_tool() {
     let (mut agent, executions, _, origin) = setup_kind(SourceKind::Extension);
     let actor = PrincipalId::new("local").unwrap();

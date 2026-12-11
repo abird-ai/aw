@@ -5,8 +5,10 @@
 
 mod process_hook;
 mod provider_hook;
+mod tool_catalog;
 pub use process_hook::{PreparedProcessInfo, ProcessHook};
 pub use provider_hook::{PreparedProviderInfo, ProviderHook, SelectedProviderHook};
+pub use tool_catalog::{ExtensionToolKey, PreparedExtensionTool};
 
 /// A preflight can object, never authorize the underlying operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,7 @@ pub struct ActionDescriptor {
 // erasure and idle checks stay in the original NativeDefinition primitive.
 #[derive(Default, Clone)]
 pub(super) struct AuthoringDefinitions {
+    tools: Arc<crate::ToolRegistry>,
     actions: Arc<Vec<(ActionDescriptor, NativeDefinition)>>,
     resources: NamedDefinitions,
     providers: NamedDefinitions,

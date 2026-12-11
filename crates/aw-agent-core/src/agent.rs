@@ -1308,6 +1308,16 @@ impl Agent {
         self.install_source_batch(Vec::new(), vec![(tool, source)], Vec::new())
     }
 
+    pub(crate) fn bind_catalog_tool(
+        &mut self,
+        entry: Arc<crate::tool::RegisteredTool>,
+    ) -> Result<()> {
+        self.require_unfrozen_harness()?;
+        let mut tools = self.tools.clone();
+        tools.bind_entry(entry)?;
+        self.publish_tool_update(Some(tools), self.tool_policy.clone())
+    }
+
     /// Install host-selected hooks and external tools on this Agent. Registrations
     /// are inert unless independently granted by exact Actor, name and source.
     /// Publish once, after every hook, registration and grant has validated.
