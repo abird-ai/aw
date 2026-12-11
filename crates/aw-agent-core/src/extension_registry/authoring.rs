@@ -1,4 +1,4 @@
-//! Native host/user actions, content and Provider definitions. Definition lookup never enters
+//! Native host/user actions, content, Providers and Compactors. Definition lookup never enters
 //! user code. Neither a key, a UI binding nor a retained snapshot is a grant.
 //! The surface owner (`native-ui`) supplies the existing presentation, settings,
 //! validation and resolution contracts; headless consumers do not link it.
@@ -7,9 +7,10 @@ use super::{
     DefinitionSnapshot, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
 };
 use crate::{
+    compaction::{CompactionPreview, Compactor},
     registry::{self, NativeDefinition},
-    AccountDescriptor, ComponentVersion, Error, Provider, ProviderAccounts, ProviderComponent,
-    Result,
+    AccountDescriptor, CompactionPolicy, ComponentVersion, Error, HistoryState, Provider,
+    ProviderAccounts, ProviderComponent, Result,
 };
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
@@ -53,6 +54,7 @@ macro_rules! handle {
 handle!(ActionHandle);
 handle!(ResourceHandle);
 handle!(ProviderHandle);
+handle!(CompactorHandle);
 
 #[derive(Clone)]
 pub struct ActionDescriptor {
@@ -68,6 +70,7 @@ pub(super) struct AuthoringDefinitions {
     actions: Arc<Vec<(ActionDescriptor, NativeDefinition)>>,
     resources: NamedDefinitions,
     providers: NamedDefinitions,
+    compactors: NamedDefinitions,
     #[cfg(feature = "native-ui")]
     surface: Arc<aw_ui_extension::Registry>,
 }
@@ -209,6 +212,21 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
+    pub fn compactor<C: Compactor>(
+        &mut self,
+        id: &str,
+        version: ComponentVersion,
+        compactor: Arc<C>,
+    ) -> Result<CompactorHandle<C>> {
+        let result = self
+            .snapshot
+            .authoring
+            .compactors
+            .insert(self.extension, id, version, compactor)
+            .map(|name| CompactorHandle(name, PhantomData));
+        self.contribution(result)
+    }
+
     /// Publish a host-local adapter definition, not an account or model grant.
     pub fn provider<P: Provider + 'static>(
         &mut self,
@@ -232,6 +250,26 @@ impl ExtensionRegistrySnapshot {
     }
     pub fn resources(&self) -> impl Iterator<Item = &DefinitionName> {
         self.version.value.authoring.resources.names()
+    }
+
+    pub fn compactors(&self) -> impl ExactSizeIterator<Item = &DefinitionName> {
+        self.version.value.authoring.compactors.names()
+    }
+
+    pub fn compactor_revision(&self) -> u64 {
+        self.version.value.authoring.compactors.revision
+    }
+
+    /// The caller authorizes the input history and output audience. No callback
+    /// runs on registration, on failed lookup, or before policy checks.
+    pub fn preview_compaction<C: Compactor>(
+        &self,
+        key: &CompactorHandle<C>,
+        policy: &CompactionPolicy,
+        released: &HistoryState,
+    ) -> Result<CompactionPreview> {
+        let implementation: Arc<C> = self.version.value.authoring.compactors.get(&key.0)?;
+        policy.preview(released, implementation.as_ref())
     }
 
     pub fn providers(&self) -> impl ExactSizeIterator<Item = &DefinitionName> {
@@ -328,6 +366,14 @@ impl ExtensionRegistry {
         expected: Option<u64>,
     ) -> Result<u64> {
         self.withdraw_authored(expected, |defs| defs.resources.remove(&key.0))
+    }
+
+    pub fn remove_compactor<C: Compactor>(
+        &mut self,
+        key: &CompactorHandle<C>,
+        expected: Option<u64>,
+    ) -> Result<u64> {
+        self.withdraw_authored(expected, |defs| defs.compactors.remove(&key.0))
     }
 
     /// An account or selection retaining the adapter prevents withdrawal.

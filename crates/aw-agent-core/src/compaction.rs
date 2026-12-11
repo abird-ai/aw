@@ -11,6 +11,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod preview;
+pub use preview::{CompactionPrefix, CompactionPreview, Compactor, PrefixTurn};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -168,33 +171,15 @@ fn prefix_source(session: &str, keep_from_turn: u64, sha256: String) -> Result<E
         sha256,
     })
 }
-impl CompactionPlan {
-    pub fn prepare(
-        history: &HistoryState,
-        session_id: &str,
-        request_id: &str,
-        policy: &CompactionPolicy,
-    ) -> Result<Self> {
-        policy.validate()?;
-        if policy.mode == Mode::Off || history.needs_reconciliation {
+impl CompactionPolicy {
+    fn materialize_prefix(&self, history: &HistoryState) -> Result<(usize, String)> {
+        self.validate()?;
+        if self.mode == Mode::Off || history.needs_reconciliation {
             return Err(Error::Denied(
                 "compaction disabled or session needs effect inspection",
             ));
         }
-        if session_id.is_empty()
-            || session_id.len() > 128
-            || request_id.is_empty()
-            || request_id.len() > 96
-            || ![session_id, request_id].iter().all(|id| {
-                id.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            })
-        {
-            return Err(Error::Config(
-                "invalid compaction session/request ID".into(),
-            ));
-        }
-        if history.turns.len() <= policy.keep_recent {
+        if history.turns.len() <= self.keep_recent {
             return Err(Error::Limit(
                 "compaction must retain a nonempty complete tail",
             ));
@@ -211,12 +196,36 @@ impl CompactionPlan {
         {
             return Err(Error::Denied("unsafe or inconsistent compaction history"));
         }
-        let cutoff = history.turns.len() - policy.keep_recent;
-        let keep_from_turn = history.turns[cutoff].id;
-        if keep_from_turn <= history.compacted_through {
+        let cutoff = history.turns.len() - self.keep_recent;
+        if history.turns[cutoff].id <= history.compacted_through {
             return Err(Error::Protocol("compaction cannot regress its active tail"));
         }
-        let evidence_json = public_evidence(history, policy.keep_recent)?;
+        Ok((cutoff, public_evidence(history, self.keep_recent)?))
+    }
+}
+
+impl CompactionPlan {
+    pub fn prepare(
+        history: &HistoryState,
+        session_id: &str,
+        request_id: &str,
+        policy: &CompactionPolicy,
+    ) -> Result<Self> {
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || request_id.is_empty()
+            || request_id.len() > 96
+            || ![session_id, request_id].iter().all(|id| {
+                id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            })
+        {
+            return Err(Error::Config(
+                "invalid compaction session/request ID".into(),
+            ));
+        }
+        let (cutoff, evidence_json) = policy.materialize_prefix(history)?;
+        let keep_from_turn = history.turns[cutoff].id;
         let hash = digest(evidence_json.as_bytes());
         let input = SummaryInput {
             plan_id: format!("cmp_{request_id}"),
@@ -364,6 +373,82 @@ mod tests {
         changed.next_turn_id += 1;
         assert!(plan.projected(&changed, &result).is_err());
     }
+    #[test]
+    fn native_compactor_sees_only_the_checked_prefix_and_cannot_apply_it() -> Result<()> {
+        use crate::{ComponentVersion, ExtensionRegistry, Message, Role};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct Outline(Arc<AtomicUsize>);
+        impl Compactor for Outline {
+            fn project(&self, prefix: CompactionPrefix<'_>) -> Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut turns = prefix.turns();
+                let first = turns.next().unwrap();
+                let last = turns.next_back().unwrap();
+                assert_eq!(
+                    (first.id, first.prompt, last.id, last.answer),
+                    (1, "prompt 1", 2, "answer 2")
+                );
+                Ok("two completed attempts".into())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut root = ExtensionRegistry::new();
+        let old = root.snapshot()?;
+        let install = |stage: &mut crate::ExtensionRegistration<'_>| {
+            stage.compactor(
+                "outline",
+                ComponentVersion::new("v1", 1)?,
+                Arc::new(Outline(calls.clone())),
+            )
+        };
+        let key = root.register("fixture", Some(0), install)?;
+        let mut h = history(3);
+        let mut policy = CompactionPolicy {
+            keep_recent: 1,
+            ..Default::default()
+        };
+        assert!(old.preview_compaction(&key, &policy, &h).is_err());
+        drop(old);
+        let snap = root.snapshot()?;
+        assert_eq!(snap.compactors().len(), 1);
+        policy.mode = Mode::Off;
+        assert!(snap.preview_compaction(&key, &policy, &h).is_err());
+        policy.mode = Mode::Ask;
+        let mut private = Message::text(1, Role::Assistant, "public reply");
+        private.provider_context = Some("fixture continuation".into());
+        h.turns[0].context_messages.push(private);
+        assert!(snap.preview_compaction(&key, &policy, &h).is_err());
+        h.turns[0].context_messages.clear();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let paid_plan = CompactionPlan::prepare(&h, "js_one", "fixture", &policy)?;
+        let preview = snap.preview_compaction(&key, &policy, &h)?;
+        assert_eq!(preview.source_sha256, paid_plan.source_sha256);
+        assert_eq!(preview.through_turn, paid_plan.keep_from_turn - 1);
+        assert_eq!(preview.text, "two completed attempts");
+        policy.max_summary_bytes = 3;
+        assert!(matches!(
+            snap.preview_compaction(&key, &policy, &h),
+            Err(Error::Limit(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(h.turns.len(), 3);
+        assert!(h.summary.is_none());
+        drop(snap);
+        root.remove_compactor(&key, Some(1))?;
+        let _new = root.register("fixture", Some(2), install)?;
+        assert_eq!(root.snapshot()?.compactor_revision(), 3);
+        assert!(matches!(
+            root.snapshot()?.preview_compaction(&key, &policy, &h),
+            Err(Error::Unavailable(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[test]
     fn no_implicit_paid_auto_without_known_window_and_explicit_consent() {
         let h = history(72);

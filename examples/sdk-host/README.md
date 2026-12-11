@@ -6,6 +6,10 @@ The [lightweight executable](src/main.rs) embeds `aw-agent-core` with the exampl
 cargo run --locked -p aw-sdk-example
 ```
 
+## Preview a history prefix without changing it
+
+`cargo run --locked --offline -p aw-sdk-example --example prefix_outline` runs three local echo Turns. The [native Compactor](examples/prefix_outline.rs) sees only the two older attempts. It returns a text outline; the host reports the checked prefix digest and all three original Turns. No summary request, journal write or automatic context insertion occurs on preview. The host must authorize the history and the output audience before using this API.
+
 ## Change the next Turn’s Route
 
 The [native example](src/native_harness.rs) uses the same fixture and public `aw-host`, `aw-control`, `aw-store`, `aw-store-api` and `aw-agent-core` APIs. Its Cargo target belongs to `aw-host` so only this run needs the `service,harness` features and SQLite. On a host with private Store support:
