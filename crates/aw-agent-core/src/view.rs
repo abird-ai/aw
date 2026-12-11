@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::{any::Any, collections::BTreeMap, io, marker::PhantomData, sync::Arc};
+use std::{any::Any, collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 pub const MAX_VIEW_NAMES: usize = 16;
 pub const MAX_VIEW_NAME_BYTES: usize = 97;
@@ -444,23 +444,6 @@ impl ViewRegistryReader {
     }
 }
 
-struct BoundedJson {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("View output exceeds bound"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn wire_read<V: View>(
     implementation: &NativeDefinition,
     resource: &dyn Any,
@@ -479,12 +462,9 @@ where
         .map_err(|_| ViewFailure::Unavailable)?;
     let query = serde_json::from_value(query).map_err(|_| ViewFailure::ExecutionFailed)?;
     let output = view.read(resource, query)?;
-    let mut writer = BoundedJson {
-        bytes: Vec::new(),
-        limit: max_bytes,
-    };
-    serde_json::to_writer(&mut writer, &output).map_err(|_| ViewFailure::ExecutionFailed)?;
-    serde_json::from_slice(&writer.bytes).map_err(|_| ViewFailure::ExecutionFailed)
+    let bytes = crate::limits::bounded_json(&output, max_bytes)
+        .map_err(|_| ViewFailure::ExecutionFailed)?;
+    serde_json::from_slice(&bytes).map_err(|_| ViewFailure::ExecutionFailed)
 }
 
 #[cfg(test)]

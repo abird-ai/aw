@@ -407,26 +407,32 @@ impl Client {
                 io.take();
                 return Err(Error::Denied("selected extension process exited"));
             }
-            let id = self
-                .next_id
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                    value.checked_add(1)
-                })
-                .map_err(|_| Error::Limit("extension request ID exhausted"))?;
-            let mut bytes = serde_json::to_vec(&Request {
-                v: ABI,
-                id,
-                method,
-                params,
-            })
-            .map_err(|_| Error::Protocol("cannot serialize extension request"))?;
-            if bytes.len() > MAX_FRAME - 1 {
-                return Err(Error::Limit("extension request exceeds frame budget"));
-            }
+            // The I/O lock serializes allocation. Preview the ID for encoding;
+            // an oversized or expired unsent frame does not consume it.
+            let id = self.next_id.load(Ordering::Relaxed);
+            let next = id
+                .checked_add(1)
+                .ok_or(Error::Limit("extension request ID exhausted"))?;
+            let mut bytes = aw_agent_core::limits::bounded_json(
+                &Request {
+                    v: ABI,
+                    id,
+                    method,
+                    params,
+                },
+                MAX_FRAME - 1,
+            )
+            .map_err(|error| match error.io_error_kind() {
+                Some(std::io::ErrorKind::FileTooLarge) => {
+                    Error::Limit("extension request exceeds frame budget")
+                }
+                _ => Error::Protocol("cannot serialize extension request"),
+            })?;
             bytes.push(b'\n');
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
+            self.next_id.store(next, Ordering::Release);
             let mut sent = InFlight {
                 dead: &self.dead,
                 io: &mut io,
@@ -908,14 +914,16 @@ mod tests {
             AccountOwner, BillingOwner, CancellationToken, CredentialCustody,
             ExecutionOwnershipScope, InvocationIdentity, PrincipalId,
         };
-        // A real child acknowledges describe and the first probe, then
-        // withholds its tool reply. Exercise the adapter directly, no provider.
+        // Echo one probe, report the next line length, then withhold the tool
+        // reply. Exercise the original stdio connection without a provider.
         let script = r#"
             IFS= read -r line || exit 1
             printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1","tools":[{"name":"probe","description":"fixture","input_schema":{"type":"object"}}]}}'
             IFS= read -r line || exit 2
             case "$line" in *'"method":"probe"'*) ;; *) exit 3;; esac
             printf '{"v":2,"id":2,"ok":true,"result":%s}\n' "$line"
+            IFS= read -r line || exit 4
+            printf '{"v":2,"id":3,"ok":true,"result":%s}\n' "${#line}"
             IFS= read -r line && IFS= read -r more
         "#;
         let (client, checked) = connect(&Spec {
@@ -997,6 +1005,40 @@ mod tests {
             reply,
             json!({"v": ABI, "id": 2, "method": "probe", "params": payload})
         );
+        // Escaping doubles each quote. Count the actual envelope and newline.
+        let overhead = serde_json::to_vec(&Request {
+            v: ABI,
+            id: 3,
+            method: "probe",
+            params: &json!(""),
+        })
+        .unwrap()
+        .len()
+            + 1;
+        let room = MAX_FRAME - overhead;
+        let mut text = "\"".repeat(room / 2);
+        if !room.is_multiple_of(2) {
+            text.push('x');
+        }
+        let oversized = json!(format!("{text}x"));
+        assert!(matches!(
+            client
+                .call("probe", &oversized, HANDSHAKE_TIMEOUT, Ok)
+                .await,
+            Err(Error::Limit("extension request exceeds frame budget"))
+        ));
+        assert!(matches!(
+            client.call("probe", &params, Duration::ZERO, Ok).await,
+            Err(Error::Timeout)
+        ));
+        assert_eq!(client.next_id.load(Ordering::Acquire), 3);
+        assert_eq!(
+            client
+                .call("probe", &json!(text), HANDSHAKE_TIMEOUT, Ok)
+                .await
+                .unwrap(),
+            json!(MAX_FRAME - 1)
+        );
         {
             let owner = CancellationToken::new();
             let ctx = context(&owner);
@@ -1008,7 +1050,7 @@ mod tests {
                 () = std::future::ready(()) => {}
             }
             assert!(client.io.try_lock().is_err());
-            assert_eq!(client.next_id.load(Ordering::Acquire), 4);
+            assert_eq!(client.next_id.load(Ordering::Acquire), 5);
             owner.cancel();
             assert!(matches!(call.await, Err(Error::Cancelled)));
             assert!(!invocation.is_cancelled());
