@@ -45,6 +45,34 @@ pub struct AuthoritySteerRequest {
 }
 
 impl AuthoritySteerRequest {
+    /// Preparation does not reserve the running Turn for later acceptance.
+    fn active_target_in(&self, c: &rusqlite::Connection) -> Result<crate::BranchInfo> {
+        let branch = branch_in(c, &self.session_id, &self.branch_id)?;
+        let turn = crate::turn_observation::running_turn_in(
+            c,
+            &self.session_id,
+            &self.branch_id,
+            branch.active_run.as_deref(),
+        )?
+        .ok_or(Error::Conflict(
+            "AuthoritySteer requires an active durable Turn",
+        ))?;
+        if self.turn_id != turn {
+            return Err(Error::Conflict(
+                "AuthoritySteer targets a different active Turn",
+            ));
+        }
+        let key = crate::agent_owner::AgentKey::new(&self.session_id, &self.branch_id);
+        if self.canonical_target
+            != format!("{}/t:{turn}", crate::agent_owner::canonical_ref(c, key)?)
+        {
+            return Err(Error::Denied(
+                "AuthoritySteer targets a different Agent Turn",
+            ));
+        }
+        Ok(branch)
+    }
+
     fn validate(&self) -> Result<()> {
         let valid = |value: &str, max: usize| {
             !value.is_empty()
@@ -211,6 +239,7 @@ fn accept_in(
     if current != prepared {
         return Err(Error::Conflict("AuthoritySteer fact changed before accept"));
     }
+    prepared.request.active_target_in(connection)?;
     let mut next = prepared.clone();
     next.state = AuthoritySteerState::Accepted;
     next.revision = next
@@ -277,21 +306,7 @@ impl SessionStore {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-            let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
-            let active_run = branch.active_run.as_deref().ok_or(Error::Conflict(
-                "AuthoritySteer requires an active durable Turn",
-            ))?;
-            let active_turn: u64 = db(tx.query_row(
-                "SELECT turn_id FROM runs
-                 WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
-                params![active_run, request.session_id, request.branch_id],
-                |row| row.get(0),
-            ))?;
-            if active_turn != request.turn_id {
-                return Err(Error::Conflict(
-                    "AuthoritySteer targets a different active Turn",
-                ));
-            }
+            let branch = request.active_target_in(&tx)?;
             if let Some(participant) = &request.participant {
                 if participant.actor == *owner {
                     return Err(Error::Denied(
@@ -300,16 +315,6 @@ impl SessionStore {
                 }
                 let key =
                     crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
-                let target = format!(
-                    "{}/t:{}",
-                    crate::agent_owner::canonical_ref(&tx, key)?,
-                    active_turn
-                );
-                if request.canonical_target != target {
-                    return Err(Error::Denied(
-                        "participant Control targets a different Agent Turn",
-                    ));
-                }
                 participant.require_current_in(&tx, key, SessionParticipationAction::Control)?;
                 context::authorize_node(
                     &tx,

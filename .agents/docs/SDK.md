@@ -415,6 +415,8 @@ If the send receipt is already `pending`, the owner has accepted the Input. Its 
 
 At the Store boundary, holding admission stops future Turns but still allows authorized edits to a pending Queue item. Once the recipient Agent starts closing, `actor_queue_update` and the legacy model update cannot replace its payload. The existing receipt remains inspectable; an owner can still explicitly delete an unclaimed item.
 
+For same-Turn steer or interrupt, `AuthoritySteerRequest::canonical_target` must name the running Turn on the requested Session and branch. The Store checks it at preparation and again at acceptance. If the Turn has settled, inspect the original receipt; a `Prepared` receipt neither proves delivery nor authorizes sending the text to the next Turn.
+
 Reopening a read-only browser Agent view finds the child’s committed history in the original Store.
 
 A host can submit work to several Control-created children at once. Within one Store, the native bound workers serialize ordinary Turns that share the same tool root. Execution order across sibling queues is unspecified. While one child holds that root, a sibling’s original Input stays `pending` with no Turn assigned. Keep the send key and the creation key (only the creation key for an initial task). Read `operations.get` while the Input waits. Once the journal admits the Input, a child Turn attachment can use `jobs.get` during execution. For a follow-up, use `Client::into_control_for_child(&parent, &creation_key, Some(&send_key))`. The same keys and Turn ref continue to work after settlement.

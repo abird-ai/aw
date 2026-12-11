@@ -13554,6 +13554,91 @@ async fn aw_p6_9d2b_model_disposition_is_same_tx_once_per_turn_and_owner_restart
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn prepared_steer_cannot_be_accepted_for_a_later_turn() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (mut agent, calls, _) = agent();
+    let actor = agent.actor().clone();
+    let (session, branch) = store.create(&actor, "steer target", binding())?;
+    let binding = turn_children_owner(&store.agent_binding(&actor, &session.id, &branch.id)?);
+    let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    agent.load_history(view.history, Some(Arc::new(journal)))?;
+    let request = AuthoritySteerRequest {
+        request_id: "delayed-steer".into(),
+        session_id: session.id.clone(),
+        branch_id: branch.id,
+        writer_epoch: store
+            .workspace_writer(&actor, None, &session.workspace_id)?
+            .writer_epoch,
+        turn_id: 1,
+        canonical_target: format!("{}/t:1", binding.canonical_ref()),
+        participant: None,
+    };
+    let mut prepared = None;
+    let first = agent
+        .prompt("first", pending::<()>(), |event| {
+            if let AgentEvent::Started { .. } = event {
+                let wrong = AuthoritySteerRequest {
+                    canonical_target: format!("{}/t:2", binding.canonical_ref()),
+                    ..request.clone()
+                };
+                assert!(matches!(
+                    store.authority_steer_prepare(&actor, wrong, "not for this Turn"),
+                    Err(Error::Denied(_))
+                ));
+                prepared = Some(store.authority_steer_prepare(
+                    &actor,
+                    request.clone(),
+                    "only for Turn 1",
+                )?);
+            }
+            Ok(())
+        })
+        .await?;
+    assert_eq!((first.id, first.outcome), (1, Outcome::Completed));
+    let prepared = prepared.unwrap();
+    let segment = AuthoritySegment {
+        ordinal: 2,
+        boundary: AuthorityBoundaryKind::Steer,
+        boundary_id: request.request_id.clone(),
+        fingerprint: [1; 32],
+        evidence: None,
+    };
+    let accept = || store.authority_steer_accept(&actor, &prepared, &segment);
+    assert!(matches!(
+        accept(),
+        Err(Error::Conflict(
+            "AuthoritySteer requires an active durable Turn"
+        ))
+    ));
+    let second = agent
+        .prompt("second", pending::<()>(), |event| {
+            if let AgentEvent::Started { .. } = event {
+                assert!(matches!(
+                    accept(),
+                    Err(Error::Conflict(
+                        "AuthoritySteer targets a different active Turn"
+                    ))
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+    assert_eq!((second.id, second.outcome), (2, Outcome::Completed));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.authority_steer_fact(&actor, &session.id, &request.request_id)?,
+        prepared
+    );
+    let rejected =
+        store.authority_steer_reject_prepared(&actor, &prepared, "not staged in Runtime")?;
+    assert_eq!(rejected.state, AuthoritySteerState::Rejected);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<()> {
     use aw_store_api::SessionBackend as _;
     let temp = Temp::new();
