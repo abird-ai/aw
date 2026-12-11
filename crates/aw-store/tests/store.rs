@@ -4414,6 +4414,95 @@ mod agent_tree_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn delegated_lifecycle_follows_its_branch_and_wakes_its_status_reader() {
+        let tree = Tree::new(SessionStore::in_memory().unwrap());
+        tree.begin(&tree.root).await;
+        let edge = tree.delegate(None, "child");
+        let store = &tree.store;
+        let owner = &tree.identity.actor;
+        let child = &edge.agent;
+        let session = child.session_id();
+        let target = child.canonical_ref();
+        let relation = &edge.relation.id;
+        let before = store.agent_get(owner, target).unwrap();
+        let sibling = store
+            .fork(owner, session, "history-only", &before.history_head)
+            .unwrap();
+        let sibling_ref =
+            turn_children_owner(&store.agent_binding(owner, session, &sibling.id).unwrap());
+        let sibling_before = store.agent_get(owner, sibling_ref.canonical_ref()).unwrap();
+        store.mark_subagent_running(owner, relation).unwrap();
+        let request = format!("ac_{:064x}", 1);
+        let close = |branch: &str| store.request_subagent_close(owner, session, branch, &request);
+        assert!(matches!(close(&sibling.id), Err(Error::Denied(_))));
+        assert!(!store.subagent_close_requested(owner, session).unwrap());
+        assert!(matches!(
+            store.settle_agent_job(owner, relation, &sibling.id, "completed", None),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            store
+                .delegation_root(owner, &edge.allocation.root_id)
+                .unwrap()
+                .active_children,
+            1
+        );
+
+        let origin = tree.root.canonical_ref();
+        let viewer = &tree.viewer;
+        let ObservationOutcome::Snapshot { mut cursor, .. } = store
+            .observation_read(SnapshotContent::Status, viewer, origin, target, None)
+            .unwrap()
+        else {
+            panic!("expected child status");
+        };
+        for (offset, expected) in [(1, AgentLifecycle::Closing), (2, AgentLifecycle::Closed)] {
+            let wait = store.observation_watch(
+                SnapshotContent::Status,
+                viewer,
+                origin,
+                target,
+                &cursor,
+                MAX_OBSERVATION_WAIT_MS,
+            );
+            let (observed, ()) = tokio::join!(biased; tokio::time::timeout(std::time::Duration::from_secs(3), wait), async {
+                if expected == AgentLifecycle::Closing {
+                    close(child.branch_id()).unwrap();
+                    assert!(matches!(close(&sibling.id), Err(Error::Denied(_))));
+                    close(child.branch_id()).unwrap();
+                } else {
+                    store.settle_subagent(owner, relation, "completed", None).unwrap();
+                }
+            });
+            let ObservationOutcome::Snapshot {
+                cursor: next,
+                value: ObservationValue::Agent { agent, .. },
+            } = observed
+                .expect("committed child lifecycle must wake the reader")
+                .unwrap()
+            else {
+                panic!("expected changed child status");
+            };
+            assert_eq!(
+                (agent.lifecycle, agent.rev),
+                (expected, before.rev + offset)
+            );
+            cursor = next;
+        }
+        assert_eq!(
+            store.agent_get(owner, sibling_ref.canonical_ref()).unwrap(),
+            sibling_before
+        );
+        assert_eq!(
+            store
+                .delegation_root(owner, &edge.allocation.root_id)
+                .unwrap()
+                .active_children,
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn agent_tree_cut_requires_both_session_creation_and_original_admission() {
         let temp = Temp::new();
         let tree = Tree::new(SessionStore::open(&temp.0).unwrap());

@@ -100,6 +100,22 @@ pub struct SubagentInfo {
     pub error: Option<String>,
 }
 
+impl SubagentInfo {
+    fn lifecycle_branch(&self, c: &rusqlite::Connection, expected: Option<&str>) -> Result<String> {
+        let branch = crate::agent_owner::delegated_child_branch(
+            c,
+            &self.child_session_id,
+            crate::agent_owner::AgentKey::new(&self.parent_session_id, &self.parent_branch_id),
+        )?;
+        if expected.is_some_and(|selected| selected != branch) {
+            return Err(Error::Denied(
+                "branch does not own the delegated Agent lifecycle",
+            ));
+        }
+        Ok(branch)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubagentExecutionBindingInfo {
     pub id: String,
@@ -3227,14 +3243,13 @@ impl SessionStore {
         let relation = row(&tx, &id)?;
         authorize(&tx, &relation.parent_session_id, actor, false)?;
         authorize(&tx, child_session, actor, false)?;
-        let child_branch = branch_in(&tx, child_session, child_branch)?;
         if relation.identity.actor != *actor {
             return Err(Error::Denied("Agent close belongs to another actor"));
         }
-        let child_ref = crate::agent_owner::canonical_ref(
-            &tx,
-            crate::agent_owner::AgentKey::new(child_session, &child_branch.id),
-        )?;
+        let selected = branch_in(&tx, child_session, child_branch)?;
+        let branch = relation.lifecycle_branch(&tx, Some(&selected.id))?;
+        let child = crate::agent_owner::AgentKey::new(child_session, &branch);
+        let child_ref = crate::agent_owner::canonical_ref(&tx, child)?;
         let existing: bool = db(tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM audit
@@ -3245,9 +3260,12 @@ impl SessionStore {
             |row| row.get(0),
         ))?;
         if existing {
-            crate::agent_job_events::retire_recipient_in(&tx, &child_ref)?;
-            db(tx.commit())?;
-            return Ok(());
+            let changed = crate::agent_job_events::retire_recipient_in(&tx, &child_ref)?;
+            return if changed > 0 {
+                self.commit_and_wake(tx)
+            } else {
+                db(tx.commit())
+            };
         }
         if relation.state != "running" {
             return Err(Error::Conflict("Agent is already closed"));
@@ -3264,14 +3282,12 @@ impl SessionStore {
                 "parent_branch_id": relation.parent_branch_id,
             }),
         )?;
-        crate::agent_owner::request_close(
-            &tx,
-            crate::agent_owner::AgentKey::new(child_session, &child_branch.id),
-        )?;
+        if !crate::agent_owner::request_close(&tx, child)? {
+            return Err(Error::Conflict("Agent close did not apply"));
+        }
         crate::agent_job_events::retire_recipient_in(&tx, &child_ref)?;
         crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
-        db(tx.commit())?;
-        Ok(())
+        self.commit_and_wake(tx)
     }
 
     pub fn subagent_close_requested(
@@ -3506,16 +3522,14 @@ impl SessionStore {
                 return Err(Error::Conflict("delegation allocation is not bound"));
             }
         }
-        let child_branch = crate::agent_owner::delegated_child_branch(
-            &tx,
-            &info.child_session_id,
-            crate::agent_owner::AgentKey::new(&info.parent_session_id, &info.parent_branch_id),
-        )?;
+        let child_branch = info.lifecycle_branch(&tx, None)?;
         let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &child_branch);
         let child_ref = crate::agent_owner::canonical_ref(&tx, child_key)?;
-        crate::agent_owner::close(&tx, child_key)?;
+        if !crate::agent_owner::close(&tx, child_key)? {
+            return Err(Error::Conflict("Agent terminal close did not apply"));
+        }
         crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         row(&c, id)
     }
 
@@ -3563,6 +3577,7 @@ impl SessionStore {
         if !principal_is_session_owner(&tx, &info.parent_session_id, actor)? {
             return Err(Error::Denied("subagent lifecycle belongs to another owner"));
         }
+        let owned_branch = info.lifecycle_branch(&tx, child_branch)?;
         let at = now();
         let changed = db(tx.execute(
             "UPDATE subagent_sessions
@@ -3623,27 +3638,13 @@ impl SessionStore {
             Some(actor),
             serde_json::json!({"state":state}),
         )?;
-        let owned_branch = child_branch.map(str::to_owned).map_or_else(
-            || {
-                crate::agent_owner::delegated_child_branch(
-                    &tx,
-                    &info.child_session_id,
-                    crate::agent_owner::AgentKey::new(
-                        &info.parent_session_id,
-                        &info.parent_branch_id,
-                    ),
-                )
-            },
-            Ok,
-        )?;
         let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &owned_branch);
         let child_ref = crate::agent_owner::canonical_ref(&tx, child_key)?;
-        crate::agent_owner::close(&tx, child_key)?;
-        crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
-        db(tx.commit())?;
-        if child_branch.is_some() {
-            self.signal_event_wake();
+        if !crate::agent_owner::close(&tx, child_key)? {
+            return Err(Error::Conflict("Agent terminal close did not apply"));
         }
+        crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
+        self.commit_and_wake(tx)?;
         row(&c, id)
     }
 
