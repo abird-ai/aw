@@ -101,13 +101,8 @@ When working on a repo-owned Cargo project:
 
 ## Repository
 
-Start with the plan index, then the selected plan's `TODO.md`.
-The checklist rules — plan layout, the optional `README.md` details with
-`Author:`/`Co-authors:`, the commit-grouped `TODO.md`, and the `## Tests and
-verification` section — are in README.md.
-Read the relevant live documentation under `.agents/docs/` and actual source
-before changing behavior. Git, source and executed tests outrank dated prose.
-There is no requirement to reconstruct or read old comprehensive handoffs.
+Read the relevant live documentation under `.agents/docs/` and source before
+changing behavior.
 
 The user accepted `47ee8a03abecbb3aee84a49c0a590096d76ed1a7` as the checkpoint
 for previously verified work. That acceptance does not complete the unchecked
@@ -121,24 +116,13 @@ tests, release or external gates in current plans.
   A built-in application role requires explicit project-owner authorization.
 - **XDG project:** `abird/aw`.
 
-### Planning and handoff
-
-Use a temp sibling and rename for plan reconciliation. Review the combined
-change and use the expected-parent Git commit check. Run TODOs are excluded
-from source validation/export; plan TODOs remain validation inputs.
-
 ### Ownership and Git
 
-Another owner reserves `.agents/plans/ux/`, including its staging. Never list,
-read, write, stage, reset, stash or commit that subtree or inspect its staged
-entries. Inspect only owned work; preserve other agents' files/staging as opaque
-data. Isolated worktrees must exclude the reserved subtree before checkout.
-The coordinator owns reconciliation, commits, pushes and deletion decisions
-unless explicitly delegated.
+The coordinator owns commits, pushes and deletion decisions unless explicitly
+delegated.
 
-Preserve signed history and historical tags. Do not commit credentials,
-runtime databases, transcripts, real grants, caches or build outputs. Review
-exact owned paths before an atomic, expected-parent commit.
+Preserve signed history and historical tags. Do not commit credentials, runtime
+databases, transcripts, real grants, caches or build outputs.
 
 ### Repository and history layout
 
