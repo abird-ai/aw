@@ -209,7 +209,7 @@ Standard full and JSONL-minimal builds expose one typed CLI for independently co
 
 To require a specific manifest, use the advertised name as the process ID: `--extension-process rust-hello=/ABS/PATH/extension --extension-pin rust-hello=v1`. Discovery, rendering and Agent attachment all refuse a different name or revision after `describe`, before using the offer. Without a pin, `box` remains a local alias. A pin checks the selected child’s metadata; it neither authenticates the executable nor grants a tool or hook.
 
-AW rejects malformed Tool approvals, colliding selected model names, and malformed render arguments before starting the child. A well-formed name or argument set can still be refused after `describe`: only the child’s manifest says which tools, hooks and template variables it offers.
+AW rejects malformed Tool approvals, colliding selected model names, and malformed render arguments before starting the child. When attaching to an Agent, AW also checks selected Tool and Hook names against existing registrations and remaining capacity before starting any child in the batch. Only `describe` can establish what the child offers: an unadvertised selection or invalid manifest still fails after startup.
 
 For a Node-hosted child, select the absolute Node executable and pass the script with `--extension-arg box=/ABS/PATH/hello.mts`. See the [TypeScript/JavaScript SDK and example](../../examples/process-extension-ts/README.md).
 

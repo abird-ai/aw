@@ -823,6 +823,33 @@ fn decode_text(result: Value) -> Result<String> {
 /// into a name advertised by that exact process.
 pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
     let (specs, tool_grants, hook_grants) = options.parsed()?;
+    // A known conflict does not need a child to describe its offer.
+    let registered: BTreeSet<_> = agent.registered_tool_names().into_iter().collect();
+    let tool_conflict =
+        || Error::Denied("extension tool name collision or registry capacity exceeded");
+    if registered.len() + tool_grants.len() > MAX_TOOLS {
+        return Err(tool_conflict());
+    }
+    for (id, tool) in &tool_grants {
+        if registered.contains(&scoped_tool_name(id, tool)?) {
+            return Err(tool_conflict());
+        }
+    }
+    let mut selected_hooks = BTreeMap::<_, BTreeSet<_>>::new();
+    for (id, hook) in hook_grants {
+        selected_hooks
+            .entry(format!("ext_{id}"))
+            .or_default()
+            .insert(hook);
+    }
+    let existing_hooks = agent.registered_extension_names();
+    if existing_hooks.len() + selected_hooks.len() > aw_agent_core::limits::MAX_EXTENSIONS
+        || existing_hooks
+            .iter()
+            .any(|name| selected_hooks.contains_key(name))
+    {
+        return Err(Error::Denied("extension hook registry collision/capacity"));
+    }
     let mut registrations: Vec<(Arc<dyn Tool>, ToolSource)> = Vec::new();
     let mut grants = Vec::new();
     let mut hooks: Vec<Arc<dyn Extension>> = Vec::new();
@@ -839,6 +866,9 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
         let source = ToolSource::new(SourceKind::Extension, &spec.id, epoch()?)?;
         for (tool, validator) in manifest.tools.into_iter().zip(validators) {
             let local = scoped_tool_name(&spec.id, &tool.name)?;
+            if registered.contains(&local) {
+                return Err(tool_conflict());
+            }
             if !names.insert(local.clone()) {
                 return Err(Error::Denied(
                     "extension tool collision/invalid scoped identifier",
@@ -865,17 +895,13 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
                 ));
             }
         }
-        let allowed = hook_grants
-            .iter()
-            .filter(|(id, _)| id == &spec.id)
-            .map(|(_, hook)| hook.clone())
-            .collect::<BTreeSet<_>>();
-        if allowed.iter().any(|hook| !manifest.hooks.contains(hook)) {
-            return Err(Error::Denied("extension hook grant not advertised"));
-        }
-        if !allowed.is_empty() {
+        let name = format!("ext_{}", spec.id);
+        if let Some(allowed) = selected_hooks.remove(&name) {
+            if allowed.iter().any(|hook| !manifest.hooks.contains(hook)) {
+                return Err(Error::Denied("extension hook grant not advertised"));
+            }
             hooks.push(Arc::new(ProcessHook {
-                name: format!("ext_{}", spec.id),
+                name,
                 allowed,
                 client,
             }));
@@ -884,21 +910,7 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
     if tool_grants.iter().any(|grant| !offered.contains(grant)) {
         return Err(Error::Denied("extension tool grant not advertised"));
     }
-    let registered: BTreeSet<_> = agent.registered_tool_names().into_iter().collect();
     let count = registrations.len();
-    if count + registered.len() > MAX_TOOLS || names.iter().any(|name| registered.contains(name)) {
-        return Err(Error::Denied(
-            "extension tool name collision or registry capacity exceeded",
-        ));
-    }
-    let existing_hooks: BTreeSet<_> = agent.registered_extension_names().into_iter().collect();
-    if existing_hooks.len() + hooks.len() > aw_agent_core::limits::MAX_EXTENSIONS
-        || hooks
-            .iter()
-            .any(|hook| existing_hooks.contains(hook.name()))
-    {
-        return Err(Error::Denied("extension hook registry collision/capacity"));
-    }
     agent.install_source_batch(hooks, registrations, grants)?;
     Ok(count)
 }
@@ -1198,6 +1210,98 @@ mod tests {
         for pins in [&["peer=v1", "peer=v2"][..], &["other=v1"], &["peer=*"]] {
             assert!(options("peer", pins).parsed().is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn known_agent_conflicts_start_no_extension_process() {
+        use aw_agent_core::{AgentOptions, CompletionFuture, DeltaSink, Message, Provider};
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+        struct NoModel;
+        impl Provider for NoModel {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                _: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                panic!("attachment must not call a provider")
+            }
+        }
+        let starts = std::env::temp_dir().join(format!(
+            "aw-extension-starts-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&starts)
+            .unwrap();
+        let program = r#"printf x >> "$1" && read -r req && printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"peer","revision":"v1","tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"}}],"hooks":["prompt","tool.call"]}}' && read -r more"#;
+        let options = |ids: &[&str], tools: &[&str], hooks: &[&str]| Options {
+            processes: ids.iter().map(|id| format!("{id}=/bin/sh")).collect(),
+            child_args: ids
+                .iter()
+                .flat_map(|id| {
+                    [
+                        format!("{id}=-c"),
+                        format!("{id}={program}"),
+                        format!("{id}=sh"),
+                        format!("{id}={}", starts.display()),
+                    ]
+                })
+                .collect(),
+            extension_tool_allow: tools.iter().map(|s| (*s).into()).collect(),
+            hooks: hooks.iter().map(|s| (*s).into()).collect(),
+            ..Default::default()
+        };
+        let mut agent = Agent::builder(Arc::new(NoModel), AgentOptions::new("fixture", "model"))
+            .build()
+            .unwrap();
+        assert_eq!(
+            attach(
+                &mut agent,
+                &options(&["box"], &["box:echo"], &["box:prompt", "box:tool.call"])
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(agent.registered_extension_names(), ["ext_box"]);
+        let ids = ["ahead", "box"];
+        assert!(matches!(
+            attach(&mut agent, &options(&ids, &["box:echo"], &[])).await,
+            Err(Error::Denied(
+                "extension tool name collision or registry capacity exceeded"
+            ))
+        ));
+        assert!(matches!(
+            attach(&mut agent, &options(&ids, &[], &["box:tool.result"])).await,
+            Err(Error::Denied("extension hook registry collision/capacity"))
+        ));
+        let mut full = options(&ids, &[], &[]);
+        full.extension_tool_allow = (0..MAX_TOOLS).map(|n| format!("ahead:t{n}")).collect();
+        assert!(matches!(
+            attach(&mut agent, &full).await,
+            Err(Error::Denied(
+                "extension tool name collision or registry capacity exceeded"
+            ))
+        ));
+        assert_eq!(
+            fs::read(&starts).unwrap(),
+            b"x",
+            "no rejected batch may start even its first child"
+        );
+        assert!(matches!(
+            attach(&mut agent, &options(&["fresh"], &["fresh:absent"], &[])).await,
+            Err(Error::Denied("extension tool grant not advertised"))
+        ));
+        assert_eq!(fs::read(&starts).unwrap(), b"xx");
+        fs::remove_file(starts).unwrap();
+        assert_eq!(agent.registered_tool_names(), ["ext__box__echo"]);
+        assert_eq!(agent.registered_extension_names(), ["ext_box"]);
+        assert!(agent.turns().is_empty());
     }
 
     #[cfg(unix)]
