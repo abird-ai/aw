@@ -584,8 +584,24 @@ fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorInputFact) 
     )
 }
 impl SessionStore {
-    /// Preclaim check before consuming the original in-memory Input. The
-    /// durable Dispatching transition repeats it inside the writer fence.
+    /// Check current admission before consuming the live Runtime message. This
+    /// read neither reserves dispatch nor replaces its transactional checks.
+    pub fn preflight_actor_input_claim(
+        &self,
+        owner: &PrincipalId,
+        admission: &ActorInputAdmission,
+    ) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        writer_guard(&tx, owner, admission, true)?;
+        agent_owner::require_open_admission(
+            &tx,
+            agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
+        )?;
+        db(tx.commit())
+    }
+
+    /// Recheck participant authority only; this does not authorize claim or dispatch.
     pub fn revalidate_participant_input(&self, admission: &ActorInputAdmission) -> Result<()> {
         let participant = admission.participant.as_ref().ok_or(Error::Denied(
             "participant Input requires original admission evidence",

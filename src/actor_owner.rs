@@ -3921,13 +3921,14 @@ impl Service {
             admission
         };
         let participant_selected = (|| -> Result<Option<aw_agent_core::ProviderSelection>> {
+            self.store
+                .preflight_actor_input_claim(&self.owner, &admission)?;
             if let Some(participant) = &admission.participant {
                 if selected.is_some() {
                     return Err(Error::Denied(
                         "participant Input provider is fixed by its durable admission",
                     ));
                 }
-                self.store.revalidate_participant_input(&admission)?;
                 Ok(Some(
                     agent
                         .provider_accounts()
@@ -6537,6 +6538,29 @@ mod tests {
             .owner
             .submit(&f.agent, "req_1", input(&f.owner, 1, 1, "hello"))
             .is_err());
+        let reference = f
+            .agent
+            .execution_binding()
+            .unwrap()
+            .canonical_ref()
+            .to_owned();
+        let set_admission = |state| {
+            let actor = &f.owner.owner;
+            let rev = f.store.agent_get(actor, &reference).unwrap().rev;
+            f.store
+                .host_agent_admission(actor, &reference, &reference, state, Some(rev))
+                .unwrap()
+        };
+        let held = set_admission(aw_store::AgentAdmission::Held);
+        assert!(matches!(
+            f.owner.run_once(&mut f.agent, |_| Ok(())).await,
+            Err(Error::Denied("Agent admission is held"))
+        ));
+        assert_eq!(f.owner.fact("req_1").unwrap(), accepted);
+        assert_eq!(f.store.agent_get(&f.owner.owner, &reference).unwrap(), held);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+        set_admission(aw_store::AgentAdmission::Open);
+        // Explicit drive of the same accepted Runtime message; no second submit.
         let turn = f
             .owner
             .run_once(&mut f.agent, |_| Ok(()))
