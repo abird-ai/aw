@@ -1133,25 +1133,7 @@ impl SessionStore {
             crate::sandbox_owner::execution::read(if admits { source } else { None }, self)?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if admits {
-            match guard.as_ref() {
-                Some(guard) => crate::sandbox_owner::execution::require_future_in(
-                    &tx,
-                    actor,
-                    agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
-                    Some(guard),
-                )?,
-                None => crate::sandbox_owner::require_execution_in(&tx, &admission.session_id)?,
-            }
-        }
-        writer_guard(
-            &tx,
-            actor,
-            admission,
-            next != InputAdmissionState::Settled
-                && next != InputAdmissionState::Unknown
-                && next != InputAdmissionState::Rejected,
-        )?;
+        writer_guard(&tx, actor, admission, admits)?;
         let events = events(&tx, &admission.session_id)?;
         let old = current(&events, &admission.request_id)
             .ok_or(Error::Denied("no prepared Actor Input exists"))?;
@@ -1161,6 +1143,12 @@ impl SessionStore {
             ));
         }
         if admits {
+            crate::sandbox_owner::execution::require_future_in(
+                &tx,
+                actor,
+                agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
+                guard.as_ref(),
+            )?;
             match (old.sponsorship.as_deref(), funding) {
                 (None, None) => {}
                 (Some(original), Some(proposal))
@@ -1228,8 +1216,10 @@ impl SessionStore {
                 &tx,
                 agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
             )?;
+            self.commit_and_wake(tx)?;
+        } else {
+            db(tx.commit())?;
         }
-        db(tx.commit())?;
         Ok(fact)
     }
     /// Read-only inspection: an unfinished admission is NOT a replay token.
@@ -1491,10 +1481,39 @@ mod tests {
         assert_eq!(events(&c, &fact.admission.session_id).unwrap(), [fact]);
     }
 
-    #[test]
-    fn sqlite_prepare_accept_dispatch_is_cas_and_never_a_receipt() {
+    #[tokio::test]
+    async fn sqlite_prepare_accept_dispatch_is_cas_and_never_a_receipt() {
+        use crate::{AgentAdmission, ObservationOutcome, ObservationValue, SnapshotContent};
+        use InputAdmissionState::{Accepted, Dispatching, Prepared, Unknown};
         let (store, request) = store();
         let principal = owner();
+        let reference = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            agent_owner::AgentKey::new(&request.session_id, &request.branch_id),
+        )
+        .unwrap();
+        let set = |state| {
+            let rev = store.agent_get(&principal, &reference).unwrap().rev;
+            store
+                .host_agent_admission(&principal, &reference, &reference, state, Some(rev))
+                .unwrap()
+        };
+        let transition = |from, to| store.actor_input_transition(&principal, &request, from, to);
+        let fact = || {
+            store
+                .actor_input_fact(&principal, &request.session_id, &request.request_id)
+                .unwrap()
+        };
+        let refuse_while_held = |before: &ActorInputFact, next| {
+            let held = set(AgentAdmission::Held);
+            assert!(matches!(
+                transition(before.state, next),
+                Err(Error::Denied("Agent admission is held"))
+            ));
+            assert_eq!(&fact(), before);
+            assert_eq!(store.agent_get(&principal, &reference).unwrap(), held);
+            set(AgentAdmission::Open).rev
+        };
         let prepared = store
             .actor_input_prepare(&principal, request.clone())
             .unwrap();
@@ -1535,14 +1554,34 @@ mod tests {
                 InputAdmissionState::Dispatching
             )
             .is_err());
-        store
-            .actor_input_transition(
+        let rev = refuse_while_held(&prepared, Accepted);
+        let ObservationOutcome::Snapshot { cursor, .. } = store
+            .observation_read(
+                SnapshotContent::Status,
                 &principal,
-                &request,
-                InputAdmissionState::Prepared,
-                InputAdmissionState::Accepted,
+                &reference,
+                &reference,
+                None,
             )
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected Agent status")
+        };
+        let watch = store.observation_watch(
+            SnapshotContent::Status,
+            &principal,
+            &reference,
+            &reference,
+            &cursor,
+            crate::MAX_OBSERVATION_WAIT_MS,
+        );
+        let (changed, accepted) = tokio::join!(biased;
+            tokio::time::timeout(std::time::Duration::from_secs(3), watch),
+            async { transition(Prepared, Accepted).unwrap() }
+        );
+        assert!(
+            matches!(changed.expect("Accepted must wake the parked reader").unwrap(), ObservationOutcome::Snapshot {value: ObservationValue::Agent {agent, ..}, ..} if agent.rev == rev + 1 && agent.active_turn.is_none())
+        );
         assert!(store
             .actor_input_prepare(
                 &principal,
@@ -1561,21 +1600,9 @@ mod tests {
                 InputAdmissionState::Settled
             )
             .is_err());
-        store
-            .actor_input_transition(
-                &principal,
-                &request,
-                InputAdmissionState::Accepted,
-                InputAdmissionState::Dispatching,
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .actor_input_fact(&principal, &request.session_id, "req1")
-                .unwrap()
-                .state,
-            InputAdmissionState::Dispatching
-        );
+        refuse_while_held(&accepted, Dispatching);
+        transition(Accepted, Dispatching).unwrap();
+        assert_eq!(fact().state, Dispatching);
         assert!(store
             .actor_input_prepare(
                 &PrincipalId::new("another").unwrap(),
@@ -1586,14 +1613,9 @@ mod tests {
                 }
             )
             .is_err());
-        store
-            .actor_input_transition(
-                &principal,
-                &request,
-                InputAdmissionState::Dispatching,
-                InputAdmissionState::Unknown,
-            )
-            .unwrap();
+        set(AgentAdmission::Held);
+        transition(Dispatching, Unknown).unwrap();
+        set(AgentAdmission::Open);
         assert!(store
             .actor_input_prepare(
                 &principal,
