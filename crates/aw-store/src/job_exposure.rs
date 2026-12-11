@@ -30,7 +30,7 @@ pub use pager::{
     TurnTimelineItem, TurnTimelinePage,
 };
 
-use crate::store_scope::StorePos;
+use crate::store_scope::{StorePos, StoreScope};
 use crate::{
     agent_binding_in, db, durability, workspace_writer, AgentBindingInfo, Error, PrincipalId,
     Result, SessionStore,
@@ -469,33 +469,68 @@ fn projected_agent_exposure_seeds(c: &rusqlite::Connection) -> Result<Vec<AgentE
     db(rows.collect::<rusqlite::Result<Vec<_>>>())
 }
 
-/// Owner-lock/open-time self-heal for the rebuildable Agent exposure index.
-///
-/// agent_state_current is the sole Agent-envelope authority after v38.
-/// commit_log contributes only the immutable original publication position.
-/// This emits no event/audit and never mutates Agent owner state.
-pub(crate) fn normalize_agent_exposures(c: &mut rusqlite::Connection) -> Result<usize> {
-    let expected = authoritative_agent_exposure_seeds(c)?;
-    if projected_agent_exposure_seeds(c)? == expected {
-        return Ok(0);
+/// Private replacement for only the Agent rows of the Jobs projection.
+struct AgentExposureRepair {
+    scope: StoreScope,
+    through: StorePos,
+    rows: Vec<AgentExposureSeed>,
+}
+
+impl AgentExposureRepair {
+    fn prepare(c: &mut rusqlite::Connection) -> Result<Option<Self>> {
+        let tx = db(c.transaction())?;
+        let rows = authoritative_agent_exposure_seeds(&tx)?;
+        let repair = if rows == projected_agent_exposure_seeds(&tx)? {
+            None
+        } else {
+            Some(Self {
+                scope: StoreScope::load(&tx)?,
+                through: StorePos::tail(&tx)?,
+                rows,
+            })
+        };
+        db(tx.commit())?;
+        Ok(repair)
     }
 
-    let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-    let expected = authoritative_agent_exposure_seeds(&tx)?;
-    db(tx.execute(
-        "DELETE FROM job_exposure_current WHERE kind='agent' AND generation=''",
-        [],
-    ))?;
-    for seed in &expected {
-        insert_agent_projection(&tx, seed)?;
+    fn install(self, c: &mut rusqlite::Connection) -> Result<usize> {
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if StoreScope::load(&tx)? != self.scope {
+            return Err(Error::Conflict(
+                "Agent exposure repair Store generation changed",
+            ));
+        }
+        // A concurrent publication invalidates the prepared set, not the
+        // publication. In that case rebuild from the owner under the write fence.
+        let rows = if StorePos::tail(&tx)? == self.through {
+            self.rows
+        } else {
+            authoritative_agent_exposure_seeds(&tx)?
+        };
+        db(tx.execute(
+            "DELETE FROM job_exposure_current WHERE kind='agent' AND generation=''",
+            [],
+        ))?;
+        for seed in &rows {
+            insert_agent_projection(&tx, seed)?;
+        }
+        if projected_agent_exposure_seeds(&tx)? != rows {
+            return Err(Error::Storage(
+                "authoritative Agent exposure rebuild did not converge",
+            ));
+        }
+        db(tx.commit())?;
+        Ok(rows.len())
     }
-    if projected_agent_exposure_seeds(&tx)? != expected {
-        return Err(Error::Storage(
-            "authoritative Agent exposure rebuild did not converge",
-        ));
+}
+
+/// Owner-open self-heal. Agent state supplies identities, the original commit
+/// supplies order. No changes to owner state, finite reservations or history.
+pub(crate) fn normalize_agent_exposures(c: &mut rusqlite::Connection) -> Result<usize> {
+    match AgentExposureRepair::prepare(c)? {
+        Some(repair) => repair.install(c),
+        None => Ok(0),
     }
-    db(tx.commit())?;
-    Ok(expected.len())
 }
 
 pub(crate) fn project_commit_event(
@@ -1537,36 +1572,45 @@ mod tests {
                 8,
             )
             .unwrap();
+        let repair = {
+            let mut connection = store.connection().unwrap();
+            connection
+                .execute(
+                    "DELETE FROM job_exposure_current WHERE kind='agent' AND generation=''",
+                    [],
+                )
+                .unwrap();
+            AgentExposureRepair::prepare(&mut connection)
+                .unwrap()
+                .unwrap()
+        };
+        // Real owner publication after the replacement read its cut. The
+        // candidate has two Agent rows; installing it as-is would lose this one.
+        let (late, branch) = store.create(&actor, "late Agent", binding()).unwrap();
+        let late = store.agent_binding(&actor, &late.id, &branch.id).unwrap();
+        let late_position = store.agent_job_exposure_position(&actor, &late).unwrap();
+        assert!(late_position > repair.through.get());
         store
             .finite_job_exposure_publish(&actor, &first_binding, "rebuild-generation", &finite_ref)
             .unwrap();
         let finite_before = store
             .finite_job_exposures(&actor, &first_binding, "rebuild-generation", 8)
             .unwrap();
-        let commits_before: u64 = {
-            let connection = store.connection().unwrap();
-            connection
-                .query_row("SELECT count(*) FROM commit_log", [], |row| row.get(0))
-                .unwrap()
-        };
-
-        {
+        let commits_before = {
             let mut connection = store.connection().unwrap();
-            connection
-                .execute(
-                    "DELETE FROM job_exposure_current
-                     WHERE kind='agent' AND generation=''",
-                    [],
-                )
-                .unwrap();
-            assert_eq!(normalize_agent_exposures(&mut connection).unwrap(), 2);
+            let before = StorePos::tail(&connection).unwrap();
+            assert_eq!(repair.install(&mut connection).unwrap(), 3);
             assert_eq!(
                 normalize_agent_exposures(&mut connection).unwrap(),
                 0,
                 "already-exact projection must not churn on Store open"
             );
-        }
-
+            before
+        };
+        assert_eq!(
+            store.agent_job_exposure_position(&actor, &late).unwrap(),
+            late_position
+        );
         assert_eq!(store.agent_get(&actor, &first_ref).unwrap(), held);
         assert_eq!(store.agent_get(&actor, &second_ref).unwrap(), second);
         assert_eq!(
@@ -1588,12 +1632,7 @@ mod tests {
             finite_before,
             "Agent projection rebuild must not disturb finite Job rows"
         );
-        let commits_after: u64 = {
-            let connection = store.connection().unwrap();
-            connection
-                .query_row("SELECT count(*) FROM commit_log", [], |row| row.get(0))
-                .unwrap()
-        };
+        let commits_after = StorePos::tail(&store.connection().unwrap()).unwrap();
         assert_eq!(
             commits_after, commits_before,
             "projection rebuild must not manufacture publication evidence"
