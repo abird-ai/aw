@@ -513,14 +513,24 @@ impl SessionStore {
             return Err(Error::Limit("observation wait_ms must be 0..30000"));
         }
         let caller = caller.into();
+        self.watch_snapshot(wait_ms, || {
+            self.observation_read(content, caller, origin_ref, canonical_ref, Some(after))
+        })
+        .await
+    }
+
+    async fn watch_snapshot(
+        &self,
+        wait_ms: u64,
+        mut read: impl FnMut() -> Result<ObservationOutcome>,
+    ) -> Result<ObservationOutcome> {
         if wait_ms == 0 {
-            return self.observation_read(content, caller, origin_ref, canonical_ref, Some(after));
+            return read();
         }
         let mut wake = self.event_wake_receiver();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
-            let outcome =
-                self.observation_read(content, caller, origin_ref, canonical_ref, Some(after))?;
+            let outcome = read()?;
             if !matches!(outcome, ObservationOutcome::Unchanged { .. })
                 || tokio::time::Instant::now() >= deadline
             {
@@ -528,15 +538,7 @@ impl SessionStore {
             }
             match tokio::time::timeout_at(deadline, wake.changed()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => {
-                    return self.observation_read(
-                        content,
-                        caller,
-                        origin_ref,
-                        canonical_ref,
-                        Some(after),
-                    );
-                }
+                Ok(Err(_)) | Err(_) => return read(),
             }
         }
     }
@@ -621,26 +623,38 @@ mod tests {
             ObservationOutcome::Unchanged { .. }
         ));
 
-        // Subscribe before the original edit; its commit hint wakes the same
-        // durable read path without creating an observation registration.
+        // Commit in the registration / first-read gap, without a timer or a
+        // scheduler race. Only the original authorized read can return a value.
         let revision = store.agent_get(&owner, &agent).unwrap().rev;
-        let (changed, _) = tokio::join!(
-            store.observation_watch(
-                SnapshotContent::Full,
-                &owner,
-                &agent,
-                &agent,
-                &initial,
-                1_000
-            ),
-            async {
-                tokio::task::yield_now().await;
-                store
-                    .agent_edit(&owner, &agent, revision, "Edited")
-                    .unwrap()
-            }
+        let mut reads = 0;
+        let changed = store
+            .watch_snapshot(MAX_OBSERVATION_WAIT_MS, || {
+                reads += 1;
+                assert_eq!(reads, 1, "the first comparison should already see the edit");
+                assert_eq!(store.inner.event_wake.receiver_count(), 1);
+                store.agent_edit(&owner, &agent, revision, "First read")?;
+                read(&owner, &agent, Some(&initial))
+            })
+            .await
+            .unwrap();
+        let (version, value) = snapshot(changed);
+        assert!(
+            matches!(value, ObservationValue::Agent { agent, .. } if agent.title == "First read")
         );
-        let changed = changed.unwrap();
+
+        // The Session/branch setter must also wake an already parked public
+        // observer. A reread only at the 30s deadline doesn't qualify.
+        let revision = store.agent_get(&owner, &agent).unwrap().rev;
+        let (changed, edited) = tokio::join!(biased;
+            tokio::time::timeout(std::time::Duration::from_secs(3), store.observation_watch(
+                SnapshotContent::Full, &owner, &agent, &agent, &version, MAX_OBSERVATION_WAIT_MS,
+            )),
+            async { store.set_agent_title(&owner, &session.id, &branch.id, revision, "Edited") }
+        );
+        edited.unwrap();
+        let changed = changed
+            .expect("title commit must wake the original Store comparison")
+            .unwrap();
         assert!(matches!(&changed,
             ObservationOutcome::Snapshot { value: ObservationValue::Agent { agent: value, .. }, .. }
                 if value.title == "Edited"));

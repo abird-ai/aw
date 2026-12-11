@@ -1886,6 +1886,7 @@ impl SessionStore {
             title,
         )?;
         db(tx.commit())?;
+        self.signal_event_wake();
         Ok(next)
     }
 
