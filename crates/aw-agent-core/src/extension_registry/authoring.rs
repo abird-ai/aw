@@ -1,4 +1,4 @@
-//! Native host/user actions and inert content. Definition lookup never enters
+//! Native host/user actions, content and Provider definitions. Definition lookup never enters
 //! user code. Neither a key, a UI binding nor a retained snapshot is a grant.
 //! The surface owner (`native-ui`) supplies the existing presentation, settings,
 //! validation and resolution contracts; headless consumers do not link it.
@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     registry::{self, NativeDefinition},
-    ComponentVersion, Error, Result,
+    AccountDescriptor, ComponentVersion, Error, Provider, ProviderAccounts, ProviderComponent,
+    Result,
 };
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
@@ -51,6 +52,7 @@ macro_rules! handle {
 }
 handle!(ActionHandle);
 handle!(ResourceHandle);
+handle!(ProviderHandle);
 
 #[derive(Clone)]
 pub struct ActionDescriptor {
@@ -64,7 +66,8 @@ pub struct ActionDescriptor {
 #[derive(Default, Clone)]
 pub(super) struct AuthoringDefinitions {
     actions: Arc<Vec<(ActionDescriptor, NativeDefinition)>>,
-    resources: Arc<Vec<(Arc<DefinitionName>, NativeDefinition)>>,
+    resources: NamedDefinitions,
+    providers: NamedDefinitions,
     #[cfg(feature = "native-ui")]
     surface: Arc<aw_ui_extension::Registry>,
 }
@@ -92,6 +95,58 @@ fn new_name<'a>(
         id: id.into(),
         version,
     }))
+}
+
+#[derive(Clone, Default)]
+struct NamedDefinitions {
+    entries: Arc<Vec<(Arc<DefinitionName>, NativeDefinition)>>,
+    revision: u64,
+}
+
+impl NamedDefinitions {
+    fn names(&self) -> impl ExactSizeIterator<Item = &DefinitionName> {
+        self.entries.iter().map(|(name, _)| name.as_ref())
+    }
+
+    fn next_revision(&self) -> Result<u64> {
+        self.revision
+            .checked_add(1)
+            .ok_or(Error::Limit("native definition revision exhausted"))
+    }
+
+    fn insert<T: Send + Sync + 'static>(
+        &mut self,
+        extension: &str,
+        id: &str,
+        version: ComponentVersion,
+        value: Arc<T>,
+    ) -> Result<Arc<DefinitionName>> {
+        let name = new_name(extension, id, version, self.names())?;
+        let revision = self.next_revision()?;
+        Arc::make_mut(&mut self.entries).push((name.clone(), NativeDefinition::from_arc(value)));
+        self.revision = revision;
+        Ok(name)
+    }
+
+    fn index(&self, key: &Arc<DefinitionName>) -> Result<usize> {
+        self.entries
+            .iter()
+            .position(|(name, _)| Arc::ptr_eq(name, key))
+            .ok_or(Error::Unavailable("native definition not in snapshot"))
+    }
+
+    fn get<T: Send + Sync + 'static>(&self, key: &Arc<DefinitionName>) -> Result<Arc<T>> {
+        self.entries[self.index(key)?].1.get()
+    }
+
+    fn remove(&mut self, key: &Arc<DefinitionName>) -> Result<()> {
+        let index = self.index(key)?;
+        self.entries[index].1.require_idle()?;
+        let revision = self.next_revision()?;
+        Arc::make_mut(&mut self.entries).remove(index);
+        self.revision = revision;
+        Ok(())
+    }
 }
 
 impl ExtensionRegistration<'_> {
@@ -145,17 +200,28 @@ impl ExtensionRegistration<'_> {
         version: ComponentVersion,
         content: Arc<T>,
     ) -> Result<ResourceHandle<T>> {
-        let resources = &mut self.snapshot.authoring.resources;
-        let result = new_name(
-            self.extension,
-            id,
-            version,
-            resources.iter().map(|(n, _)| n.as_ref()),
-        )
-        .map(|name| {
-            Arc::make_mut(resources).push((name.clone(), NativeDefinition::from_arc(content)));
-            ResourceHandle(name, PhantomData)
-        });
+        let result = self
+            .snapshot
+            .authoring
+            .resources
+            .insert(self.extension, id, version, content)
+            .map(|name| ResourceHandle(name, PhantomData));
+        self.contribution(result)
+    }
+
+    /// Publish a host-local adapter definition, not an account or model grant.
+    pub fn provider<P: Provider + 'static>(
+        &mut self,
+        id: &str,
+        version: ComponentVersion,
+        provider: Arc<P>,
+    ) -> Result<ProviderHandle<P>> {
+        let result = self
+            .snapshot
+            .authoring
+            .providers
+            .insert(self.extension, id, version, provider)
+            .map(|name| ProviderHandle(name, PhantomData));
         self.contribution(result)
     }
 }
@@ -165,12 +231,15 @@ impl ExtensionRegistrySnapshot {
         self.version.value.authoring.actions.iter().map(|(d, _)| d)
     }
     pub fn resources(&self) -> impl Iterator<Item = &DefinitionName> {
-        self.version
-            .value
-            .authoring
-            .resources
-            .iter()
-            .map(|(n, _)| n.as_ref())
+        self.version.value.authoring.resources.names()
+    }
+
+    pub fn providers(&self) -> impl ExactSizeIterator<Item = &DefinitionName> {
+        self.version.value.authoring.providers.names()
+    }
+
+    pub fn provider_revision(&self) -> u64 {
+        self.version.value.authoring.providers.revision
     }
 
     pub fn action<A: Action>(&self, key: &ActionHandle<A>) -> Result<Arc<A>> {
@@ -185,19 +254,37 @@ impl ExtensionRegistrySnapshot {
             .get()
     }
     pub fn resource<T: Send + Sync + 'static>(&self, key: &ResourceHandle<T>) -> Result<Arc<T>> {
-        self.version
-            .value
-            .authoring
-            .resources
-            .iter()
-            .find(|(n, _)| Arc::ptr_eq(n, &key.0))
-            .ok_or(Error::Unavailable("Resource not in snapshot"))?
-            .1
-            .get()
+        self.version.value.authoring.resources.get(&key.0)
     }
 }
 
 impl ExtensionRegistry {
+    /// Host-only: bind an exact adapter through the existing local account
+    /// owner. Neither a definition snapshot nor an account pool can extract it.
+    pub fn bind_provider<P: Provider + 'static>(
+        &self,
+        key: &ProviderHandle<P>,
+        accounts: &ProviderAccounts,
+        account: AccountDescriptor,
+    ) -> Result<()> {
+        let provider: Arc<P> = self
+            .owner
+            .current()?
+            .value
+            .authoring
+            .providers
+            .get(&key.0)?;
+        accounts.register_versioned(
+            account,
+            provider,
+            ProviderComponent {
+                owner: key.0.extension.clone(),
+                id: key.0.id.clone(),
+                version: key.0.version.clone(),
+            },
+        )
+    }
+
     // Like the native leaves: no shared facade, snapshot or reader during
     // withdrawal. Compare the expected *root* revision at this root API.
     fn withdraw_authored(
@@ -240,16 +327,16 @@ impl ExtensionRegistry {
         key: &ResourceHandle<T>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| {
-            let index = defs
-                .resources
-                .iter()
-                .position(|(n, _)| Arc::ptr_eq(n, &key.0))
-                .ok_or(Error::Unavailable("Resource not registered"))?;
-            defs.resources[index].1.require_idle()?;
-            Arc::make_mut(&mut defs.resources).remove(index);
-            Ok(())
-        })
+        self.withdraw_authored(expected, |defs| defs.resources.remove(&key.0))
+    }
+
+    /// An account or selection retaining the adapter prevents withdrawal.
+    pub fn remove_provider<P: Provider + 'static>(
+        &mut self,
+        key: &ProviderHandle<P>,
+        expected: Option<u64>,
+    ) -> Result<u64> {
+        self.withdraw_authored(expected, |defs| defs.providers.remove(&key.0))
     }
 }
 

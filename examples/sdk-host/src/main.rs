@@ -1,17 +1,40 @@
 //! Run with `cargo run -p aw-sdk-example`. No HTTP, CLI editor or server dependency.
 mod fixture;
 
-use aw_agent_core::{Agent, AgentEvent, AgentOptions, ExtensionRegistry, Result};
+use aw_agent_core::{
+    extension_registry::authoring::ProviderHandle, AccountDescriptor, Agent, AgentEvent,
+    AgentOptions, ComponentVersion, ExtensionRegistry, PrincipalId, ProviderAccounts, Result,
+};
 use aw_example_extension::PolicyExtension;
 use fixture::LocalFixture;
 use std::{future::pending, sync::Arc};
+
+fn publish_fixture(registry: &ExtensionRegistry) -> Result<ProviderHandle<LocalFixture>> {
+    registry.register("sdk-demo", None, |stage| {
+        stage.provider(
+            "local-echo",
+            ComponentVersion::new("v1", 1)?,
+            Arc::new(LocalFixture),
+        )
+    })
+}
+
+fn fixture_account(actor: &PrincipalId) -> AccountDescriptor {
+    AccountDescriptor::personal("fixture", actor.clone(), "local", ["echo".into()])
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let registry = ExtensionRegistry::new();
     let key = registry.install("example-policy", "v1", Some(0), &PolicyExtension)?;
-    let mut agent = Agent::builder(Arc::new(LocalFixture), AgentOptions::new("fixture", "echo"))
-        .shared_hook(registry.snapshot()?.hook(&key)?)
+    let provider = publish_fixture(&registry)?;
+    let snapshot = registry.snapshot()?;
+    let actor = PrincipalId::new("local")?;
+    let accounts = ProviderAccounts::new("local")?;
+    registry.bind_provider(&provider, &accounts, fixture_account(&actor))?;
+    let selected = accounts.select(&actor, "fixture", "echo")?;
+    let mut agent = Agent::builder_from_selection(selected, AgentOptions::new("fixture", "echo"))
+        .shared_hook(snapshot.hook(&key)?)
         .build()?;
     let turn = agent
         .prompt("Hello from another Rust crate.", pending(), |event| {
@@ -32,6 +55,80 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_provider_requires_a_separate_account_binding() -> Result<()> {
+        let mut root = ExtensionRegistry::new();
+        let before = root.snapshot()?;
+        let key = publish_fixture(&root)?;
+        root.install("example-policy", "v1", Some(1), &PolicyExtension)?;
+        assert!(root
+            .register("sdk-demo", Some(2), |stage| {
+                let version = ComponentVersion::new("v1", 1)?;
+                stage.resource("note", version.clone(), Arc::new("inert"))?;
+                let _ = stage.provider("local-echo", version, Arc::new(LocalFixture));
+                Ok(())
+            })
+            .is_err());
+        let snapshot = root.snapshot()?;
+        assert_eq!(root.revision()?, 2);
+        assert_eq!(snapshot.resources().count(), 0);
+        let actor = PrincipalId::new("local")?;
+        let accounts = ProviderAccounts::new("local")?;
+        let descriptor = fixture_account(&actor);
+        let foreign = publish_fixture(&ExtensionRegistry::new())?;
+        assert_eq!(before.providers().len(), 0);
+        assert!(root
+            .bind_provider(&foreign, &accounts, descriptor.clone())
+            .is_err());
+        assert!(accounts.visible_accounts(&actor)?.is_empty());
+        assert!(accounts.select(&actor, "fixture", "echo").is_err());
+        assert_eq!(snapshot.provider_revision(), 1);
+        assert_eq!(snapshot.providers().len(), 1);
+        assert!(root
+            .bind_provider(&key, &ProviderAccounts::new("other")?, descriptor.clone())
+            .is_err());
+        root.bind_provider(&key, &accounts, descriptor)?;
+        assert!(accounts
+            .select(&PrincipalId::new("other")?, "fixture", "echo")
+            .is_err());
+        assert!(accounts.select(&actor, "fixture", "other").is_err());
+        let selection = accounts.select(&actor, "fixture", "echo")?;
+        let component = selection.authorized_component()?.unwrap();
+        assert_eq!(component.owner, "sdk-demo");
+        assert_eq!(component.id, "local-echo");
+        assert_eq!(&component.version, &key.name().version);
+        let mut agent =
+            Agent::builder_from_selection(selection.clone(), AgentOptions::new("fixture", "echo"))
+                .build()?;
+        assert!(agent
+            .prompt("hi", pending(), |_| Ok(()))
+            .await?
+            .answer
+            .contains("echo: hi"));
+        drop(before);
+        drop(snapshot);
+        assert!(root.remove_provider(&key, Some(2)).is_err());
+        accounts.revoke("fixture")?;
+        assert!(selection.revalidate().is_err());
+        assert!(agent
+            .prompt("no fallback", pending(), |_| Ok(()))
+            .await
+            .is_err());
+        assert_eq!(agent.turns().len(), 1);
+        assert!(root.remove_provider(&key, Some(2)).is_err());
+        drop(agent);
+        drop(selection);
+        assert_eq!(root.remove_provider(&key, Some(2))?, 3);
+        let replacement = publish_fixture(&root)?;
+        let after = root.snapshot()?;
+        assert_eq!(after.provider_revision(), 3);
+        assert!(root
+            .bind_provider(&key, &accounts, fixture_account(&actor))
+            .is_err());
+        root.bind_provider(&replacement, &accounts, fixture_account(&actor))?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn publishing_a_native_unit_does_not_activate_its_hook() -> Result<()> {

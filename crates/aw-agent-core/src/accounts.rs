@@ -350,8 +350,10 @@ impl ProviderAccounts {
         Ok(())
     }
     pub fn revoke(&self, account: &str) -> Result<()> {
+        // Release the revoked adapter from both publication slots. Actual
+        // selections still pin it, even though they can no longer execute.
         self.state
-            .update(|state| {
+            .update_if(None, true, |state| {
                 let mut next = state.clone();
                 next.entries.remove(account);
                 Ok((next, ()))

@@ -442,7 +442,9 @@ The example compares the admitted items with the messages the fixture provider r
 
 ## Pin the Provider behind a native Route
 
-Register the local adapter on its existing `ProviderAccounts` pool:
+A native Extension can stage a local adapter with `stage.provider(id, version, Arc::new(adapter))`. Publication does not add an account. A definition snapshot lists names and pins; only the trusted `ExtensionRegistry` owner can call `bind_provider(&handle, &accounts, descriptor)`. Binding uses the existing `ProviderAccounts::register_versioned` checks; selecting an Actor, account and model is still separate. Revoking an account invalidates its selections, not the definition. See the [local SDK consumer](../../examples/sdk-host/src/main.rs).
+
+A trusted host that already owns the adapter can also register it on its existing `ProviderAccounts` pool:
 
 ```rust
 accounts.register_versioned(account, provider, ProviderComponent {
