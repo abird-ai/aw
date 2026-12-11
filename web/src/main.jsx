@@ -1154,7 +1154,7 @@ function ReviewLayout(props) {
             <Show when={data()} fallback={
               <div class="review-pane-empty">Select a change in Git to project its exact immutable Review here.</div>
             }>
-              <CodeDiff review={data()} active={active()} onCheckAccess={() => Boolean(review()?.data)} />
+              <CodeDiff review={data()} active={active()} onCheckAccess={() => props.canRead(review()?.id)} />
             </Show>
           </div>
         </section>
@@ -1187,7 +1187,8 @@ function WorkspaceContainerPanel(props) {
     const name = basename(value.path || value.file || "");
     return kind() === "files" ? (name || "Preview") : "Diff · " + (name || "review");
   };
-  const activePath = () => document()?.kind === "file" ? (document()?.target?.path || data()?.path || "") : "";
+  const activePath = () => document()?.kind === "file" ? data()?.path || "" : "";
+  const checkAccess = () => Boolean(props.controller.getDocument(document()?.id)?.data);
 
   return (
     <div class="contained-surface">
@@ -1217,6 +1218,10 @@ function WorkspaceContainerPanel(props) {
           <div class="pane-bar">
             <span>{previewTitle()}</span>
             <div class="pane-actions">
+              <Show when={document()?.unavailable && !document()?.blocked}>
+                <button class="pane-icon" type="button" aria-label="Retry exact preview" disabled={document()?.pending}
+                  onClick={() => void props.controller.refreshDocument(document().id)}><Icon name="refresh" size={13} /></button>
+              </Show>
               <Show when={document()}>
                 <button class="pane-icon" type="button" onClick={() => props.breakOut(document().id)}
                   aria-label={document()?.kind === "review" ? "Break out Diff into a standalone tab" : "Break out File into a standalone tab"}
@@ -1243,10 +1248,9 @@ function WorkspaceContainerPanel(props) {
               <Show when={document()?.error}><div class="document-state" role="status">{document().error}</div></Show>
               <Show when={data()} fallback={<div class="contained-empty">{document()?.pending ? "" : "This preview is unavailable."}</div>}>
                 <Show when={document()?.kind === "file"} fallback={
-                  <CodeDiff review={data()} active={active()} onCheckAccess={() => Boolean(document()?.data)} />
+                  <CodeDiff review={data()} active={active()} onCheckAccess={checkAccess} />
                 }>
-                  <CodeFile text={data()?.text || ""} path={data()?.path || ""} active={active()}
-                    onCheckAccess={() => Boolean(document()?.data)} />
+                  <CodeFile text={data()?.text || ""} path={data()?.path || ""} active={active()} onCheckAccess={checkAccess} />
                 </Show>
               </Show>
             </Show>
@@ -2115,7 +2119,7 @@ function App() {
   const [workspaceLocalSource, setWorkspaceLocalSource] = createSignal(null);
   const [activeWorkspaceTarget, setActiveWorkspaceTarget] = createSignal(null);
   const [workspaceToken, setWorkspaceToken] = createSignal({});
-  let workspaceTargetRequest = 0;
+  let workspaceTargetRequest = null;
   let workspaceRetargeting = false;
   const [selectedContainers, setSelectedContainers] = createSignal({ files: null, git: null });
   const [containedDocuments, setContainedDocuments] = createSignal({});
@@ -2213,7 +2217,7 @@ function App() {
       setSelectedContainers(current => Object.fromEntries(["files", "git"].map(kind => [kind,
         containers.some(container => container.id === current[kind] && container.kind === kind)
           ? current[kind] : containers.find(container => container.kind === kind)?.id || null])));
-      if (["clear", "source", "source-clear", "scope-denied", "refresh", "close-container"].includes(event.type)) setWorkspaceToken({});
+      if (["clear", "source", "source-clear", "scope-denied", "remote-suspended", "refresh", "close-container"].includes(event.type)) setWorkspaceToken({});
       if (event.type === "clear" || (event.type === "source-clear" && !workspaceRetargeting)) {
         workspaceDiscoveryLifetime = {};
         setWorkspaceSource(null);
@@ -2273,18 +2277,9 @@ function App() {
     if (!terminals && activeTab() === "build-layout") setActiveTab("review-layout");
   });
   function followerSnapshot() {
-    return workspaceViews.listContainers().map(container => ({
-      id: container.id,
-      kind: container.kind,
-      navigator: {
-        ...container.navigator,
-        expanded: [...container.navigator.expanded],
-        collapsed: [...container.navigator.collapsed],
-        selected: null,
-      },
-    }));
+    return workspaceViews.listContainers().map(({ id, kind, navigator: { mode, view } }) => ({ id, kind, mode, view }));
   }
-  function installWorkspaceSource(capabilities, mode, targetId, followers = followerSnapshot()) {
+  function installWorkspaceSource(capabilities, mode, targetId, followers = followerSnapshot(), descriptor = null) {
     // Controller notifications may mount navigator effects immediately. Publish
     // the source, its reader route and follower replacement as one transition;
     // no navigator may dispatch a new source through the previous target.
@@ -2295,13 +2290,14 @@ function App() {
       const replacements = new Map();
       workspaceRetargeting = true;
       try {
-        const changed = workspaceViews.setSource(capabilities);
+        const changed = workspaceViews.setSource(capabilities, descriptor);
         if (changed) {
           for (const follower of followers) {
             const allowed = follower.kind === "files" ? Boolean(capabilities.files) : Boolean(capabilities.git_read);
             if (!allowed) continue;
             const next = workspaceViews.openContainer(follower.kind);
-            workspaceViews.patchNavigator(next, follower.navigator);
+            // Queries and expanded paths belong to their old source.
+            workspaceViews.patchNavigator(next, { mode: follower.mode, view: follower.view });
             replacements.set(follower.id, next);
           }
         }
@@ -2319,7 +2315,8 @@ function App() {
     });
   }
   async function selectWorkspaceTarget(targetId, { lifetime = observationLifetime } = {}) {
-    const ticket = ++workspaceTargetRequest;
+    workspaceTargetRequest?.abort();
+    const ticket = workspaceTargetRequest = new AbortController();
     const followers = followerSnapshot();
     if (targetId === "local") {
       const capabilities = workspaceLocalSource();
@@ -2332,10 +2329,10 @@ function App() {
     if (!target) throw new Error("Remote Workspace target is unavailable.");
     if (target.expires_at <= Date.now() * 1000) throw new Error("Remote Workspace target grant expired; reconnect the owner.");
     try {
-      const capabilities = await api("/api/workspace/target/capabilities", { target_id: target.id });
+      const capabilities = await api("/api/workspace/target/capabilities", { target_id: target.id }, 15000, { signal: ticket.signal });
       if (ticket !== workspaceTargetRequest || lifetime !== observationLifetime
         || !workspaceTargets().some(item => item.id === target.id)) return false;
-      installWorkspaceSource(capabilities, "remote", target.id, followers);
+      installWorkspaceSource(capabilities, "remote", target.id, followers, target);
       return true;
     } catch (error) {
       if (ticket === workspaceTargetRequest && lifetime === observationLifetime) {
@@ -2372,6 +2369,8 @@ function App() {
     setWorkspaceEnabled(false);
   }
   function clearWorkspaceViews() {
+    workspaceTargetRequest?.abort();
+    workspaceTargetRequest = null;
     workspaceViews.clear();
     setWorkspaceSource(null);
     setWorkspaceSourceMode(null);
@@ -2672,6 +2671,7 @@ function App() {
       owner ? `${owner.kind === "files" ? "Files" : "Git"} view ${position}` : ""].filter(Boolean).join(" · ");
   }
   function pulseAgentViews() {
+    workspaceViews.expire();
     agentViews.expire();
     expireRemoteAgentCatalog();
     if (document.hidden) return;
@@ -2889,24 +2889,19 @@ function App() {
       const targets = normalizeWorkspaceTargets(local?.targets);
       const localCapabilities = local?.enabled ? Object.freeze({ ...local.capabilities }) : null;
       setWorkspaceTargets(targets);
+      workspaceViews.revalidateTargets(targets);
       expireRemoteAgentCatalog();
       setWorkspaceLocalSource(localCapabilities);
 
       const selected = activeWorkspaceTarget();
       if (selected && selected !== "local") {
         if (!targets.some(target => target.id === selected)) {
-          ++workspaceTargetRequest;
-          workspaceRetargeting = true;
-          try { workspaceViews.clearSource(); } finally { workspaceRetargeting = false; }
-          setWorkspaceSource(null);
-          setWorkspaceSourceMode(null);
-          setWorkspaceEnabled(false);
-          setActiveWorkspaceTarget(null);
+          workspaceTargetRequest?.abort();
+          workspaceTargetRequest = null;
           setError("The selected remote Workspace target is no longer admitted.");
-          if (nav() !== "sessions") setNav("sessions");
-          return;
         }
-        await selectWorkspaceTarget(selected, { lifetime });
+        // Discovery is passive. Never replace an existing source (or choose
+        // Local) just because the browser transport reconnected.
         return;
       }
 
@@ -4054,10 +4049,10 @@ function App() {
     for (const target of workspaceTargets()) if (target.files || target.git) choices.push({ id: target.id, label: target.label });
     return choices;
   });
-  const projectLabel = createMemo(() => {
-    const root = workspaceSource()?.view_root?.label || snapshot()?.saved?.directory || "";
-    return basename(root) || "workspace";
-  });
+  const workspaceRootLabel = createMemo(() => workspaceSourceMode() === "remote"
+    ? (workspaceContainers().some(view => view.unavailable) ? "Remote Workspace" : workspaceSource()?.view_root?.label)
+    : workspaceSource()?.view_root?.label || snapshot()?.saved?.directory);
+  const projectLabel = createMemo(() => basename(workspaceRootLabel() || "") || "workspace");
   const branchLabel = createMemo(() => snapshot()?.saved?.branch_name || "main");
   const dirtyLabel = createMemo(() => workspaceSource()?.view_root?.dirty ? "M" : "");
 
@@ -4092,7 +4087,7 @@ function App() {
               </div>
             </div>
             <div class="project-summary">
-              <button class="project-row active" type="button" onClick={showChat} title={workspaceSource()?.view_root?.label || snapshot()?.saved?.directory || projectLabel()}>
+              <button class="project-row active" type="button" onClick={showChat} title={workspaceRootLabel() || projectLabel()}>
                 <span class="project-chevron">▾</span>
                 <strong>{projectLabel()}</strong>
                 <Show when={dirtyLabel()}><span class="project-dirty">{dirtyLabel()}</span></Show>
@@ -4238,7 +4233,7 @@ function App() {
         <main class="main">
           <header class="workspace-chrome">
             <div class="command-row">
-              <div class="workspace-breadcrumb" title={workspaceSource()?.view_root?.label || snapshot()?.saved?.directory || ""}>
+              <div class="workspace-breadcrumb" title={workspaceRootLabel() || ""}>
                 <button class="icon-button mobile-nav" onClick={() => setMobileNav(true)} aria-label="Open Explorer">☰</button>
                 <strong class="workspace-wordmark">aw</strong>
                 <span class="breadcrumb-sep">/</span>
@@ -4518,7 +4513,7 @@ function App() {
             <ReviewLayout
               active={() => activeTab() === "review-layout"}
               maximized={() => reviewMaximizedPane()}
-              review={() => reviewDocument()}
+              review={() => reviewDocument()} canRead={id => Boolean(workspaceViews.getDocument(id)?.data)}
               agentTitle={agentTabTitle}
               snapshot={snapshot}
               ui={presentationUi}
@@ -4693,7 +4688,7 @@ function App() {
                         <Icon name="link" size={13} />
                       </button>
                     </Show>
-                    <button class="mini-icon" type="button" aria-label="Refresh document" title="Refresh this exact document" onClick={() => void workspaceViews.refreshDocument(id)}><Icon name="refresh" size={13} /></button>
+                    <button class="mini-icon" type="button" aria-label="Refresh document" title="Refresh this exact document" disabled={document()?.blocked} onClick={() => void workspaceViews.refreshDocument(id)}><Icon name="refresh" size={13} /></button>
                     <button class="mini-icon document-zoom" type="button"
                       aria-label={immersive() ? "Restore Workspace around document" : (document()?.kind === "review" ? "Maximize Diff" : "Maximize File")}
                       title={immersive() ? "Restore Workspace" : "Maximize"}
@@ -4723,7 +4718,7 @@ function App() {
                   </Show>
                   <Show when={document()?.pending}><div class="document-state" role="status">Loading…</div></Show>
                   <Show when={document()?.error}><div class="document-state" role="status">{document().error}</div></Show>
-                  <Show when={data()} fallback={<div class="navigator-empty">{document()?.pending ? "" : "This document is unavailable. Refresh to try again."}</div>}>
+                  <Show when={data()} fallback={<div class="navigator-empty">{document()?.pending ? "" : document()?.blocked ? "This document is unavailable." : "This document is unavailable. Refresh to try again."}</div>}>
                     <Show when={document()?.kind === "file"} fallback={<CodeDiff review={data()} active={activeTab() === id} onCheckAccess={checkAccess}
                       onPresentationReady={controller => bindPresentation(id, controller)} />}>
                       <CodeFile text={data()?.text || ""} path={data()?.path || ""} active={activeTab() === id} onCheckAccess={checkAccess}

@@ -27,11 +27,11 @@ test('finite view cap',()=>{let s=initialLayout();for(let i=0;i<23;i++)s=open(s,
 
 // Shipping Solid controller. The historical reducer cases above remain intact.
 const wsSource = (source_id = 'surface-owner') => ({ source_id, view_root: { id: 'launch-scope', label: '/fixture/launch' } });
-function wsFixture() {
+function wsFixture(clocks = {}) {
   const calls = [], events = [];
   let external = 1;
   let subscriber = () => {};
-  const state = createWorkspaceViews({ externalDocumentCount: () => external, onChange: event => { events.push(event); subscriber(event); },
+  const state = createWorkspaceViews({ ...clocks, externalDocumentCount: () => external, onChange: event => { events.push(event); subscriber(event); },
     request(body, options) {
       let resolve, reject;
       const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -292,6 +292,36 @@ test('source replacement clears same-named scopes, pending data and metadata bef
   assert.equal(await reading, false);
   assert.equal(f.state.getDocument(fresh).data, null);
   await wsSettleFile(f, fresh, 'new source');
+});
+
+test('remote read freshness scrubs navigation and refuses late replies without inventing grant expiry', async () => {
+  let now = 0;
+  const f = wsFixture({ now: () => now, wallTime: () => now });
+  f.state.setSource(wsSource('remote'), { id: 'target', expires_at: 60000000 });
+  const owner = f.state.openContainer('files');
+  const load = f.state.loadNavigator(owner, { op: 'files', path: '' });
+  const listing = f.calls.at(-1);
+  listing.resolve(wsReply(listing, wsList(listing)));
+  assert(await load);
+  f.state.patchNavigator(owner, { query: 'secret', selected: 'src/lib.rs' });
+  const id = f.state.openFile(owner, 'src/lib.rs');
+  await wsSettleFile(f, id, 'protected');
+  const pending = f.state.refreshDocument(id), held = f.calls.at(-1);
+  now = WORKSPACE_VIEW_LIMITS.freshnessMs;
+  assert.equal(f.state.getDocument(id).data, null); // synchronous access, before a timer
+  assert.match(f.state.getDocument(id).error, /timed out/);
+  assert.equal(f.state.getContainer(owner).navigator.query, '');
+  assert.deepEqual(f.state.getContainer(owner).listings, {});
+  held.resolve(wsReply(held, wsFile(held, 'late')));
+  assert.equal(await pending, false);
+  const retry = f.state.refreshDocument(id), fresh = f.calls.at(-1);
+  assert.deepEqual(fresh.body, held.body);
+  fresh.resolve(wsReply(fresh, wsFile(fresh, 'fresh')));
+  assert(await retry);
+  now = 60000;
+  assert.match(f.state.getDocument(id).error, /grant expired/);
+  assert.equal(await f.state.refreshDocument(id), false);
+  assert.equal(f.calls.at(-1), fresh, 'no dispatch after grant expiry');
 });
 
 test('explicitly pinned breakout survives follower source replacement on its exact reader', async () => {

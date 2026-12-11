@@ -1,7 +1,7 @@
 // Memory-only human views over the existing SurfaceHost. Descriptors request
 // retained capabilities; labels and browser paths never create a grant.
 export const WORKSPACE_VIEW_LIMITS = Object.freeze({
-  containers: 8, documents: 32, pending: 4,
+  containers: 8, documents: 32, pending: 4, freshnessMs: 15000,
   replyBytes: 4 * 1024 * 1024, retainedBytes: 8 * 1024 * 1024,
   navigatorBytes: 64 * 1024, directories: 128,
 });
@@ -103,7 +103,8 @@ function replyCopy(value, target, request) {
   return { data: freeze(r), bytes: bytes(encoded) };
 }
 
-export function createWorkspaceViews({ request, onChange = () => {}, externalDocumentCount = () => 1 }) {
+export function createWorkspaceViews({ request, onChange = () => {}, externalDocumentCount = () => 1,
+  now = () => performance.now(), wallTime = Date.now }) {
   if (typeof request !== "function" || typeof onChange !== "function" || typeof externalDocumentCount !== "function") throw new Error("Workspace views need a reader and document count.");
   const containers = new Map(), documents = new Map(), scopes = new Map(), outstanding = new Set();
   let source = null, sequence = 0, retained = 0, disposed = false;
@@ -181,24 +182,76 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     emit("scope-denied", scope_id);
     for (const token of tokens) token.control.abort();
   }
-  function cache(entry, slot, result) {
+  // Remote entries keep the admitted target and deadline even when pinned away
+  // from the navigator. Neither the timer nor a failure discovers a new source.
+  const expired = remote => remote && wallTime() * 1000 >= remote.expires_at;
+  function suspend(entry, error, blocked, tokens) {
+    tokens.push(...cancelAll(entry));
+    scrub(entry, error, true);
+    publish(entry, { blocked });
+  }
+  function notifySuspended(tokens) {
+    emit("remote-suspended");
+    for (const token of tokens) token.control.abort();
+  }
+  function expire() {
+    const time = now(), tokens = [];
+    let changed = false;
+    for (const entries of [containers, documents]) for (const entry of entries.values()) {
+      if (!entry.remote || entry.value.blocked) continue;
+      if (expired(entry.remote)) {
+        suspend(entry, "Remote grant expired. Obtain a new grant and select it explicitly.", true, tokens);
+      } else if ([...entry.tokens.values()].some(token => time >= token.deadline)) {
+        suspend(entry, "Remote read timed out. Refresh this exact view to retry.", false, tokens);
+      } else if ([...entry.cache.values()].some(item => time >= item.deadline)) {
+        scrub(entry, "Remote snapshot is stale. Refresh this exact view to revalidate.", true);
+      } else continue;
+      changed = true;
+    }
+    if (changed) notifySuspended(tokens);
+  }
+  function remoteFailure(entry, target, error, received) {
+    const exact = error?.source_id === target.source_id && error?.scope_id === target.scope_id;
+    const changed = exact && error.status === 403 && error.code === "source_changed";
+    const scopeChanged = exact && error.status === 403 && error.code === "scope_denied";
+    const denied = error?.status === 403;
+    const failed = !received && (!error?.status || error.status >= 500);
+    const message = changed ? "Remote source changed. Select the target again."
+      : scopeChanged ? "Remote scope changed. Select a new scope."
+      : denied ? "Remote read denied. Select a newly authorized view."
+      : failed ? "Remote read unavailable. Refresh this exact view to retry." : error.message;
+    const tokens = [];
+    const family = item => item.value.kind === "files" || item.value.kind === "file" ? "files" : "git";
+    for (const entries of [containers, documents]) for (const other of entries.values()) {
+      if (!other.remote || other.value.blocked || other.remote.id !== entry.remote.id
+        || other.remote.source_id !== target.source_id) continue;
+      const duplicate = other.document && entry.document && sameResource(other, entry);
+      if (other !== entry && !changed && !duplicate && !(exact && (scopeChanged || denied)
+        && (other.document ? other.value.target.scope_id : other.value.scope_id) === target.scope_id
+        && (scopeChanged || family(other) === family(entry)))) continue;
+      suspend(other, message, denied, tokens);
+    }
+    notifySuspended(tokens);
+  }
+  function cache(entry, slot, result, deadline) {
     const previous = entry.cache.get(slot);
     if (retained - (previous?.bytes || 0) + result.bytes > WORKSPACE_VIEW_LIMITS.retainedBytes) throw new Error("Workspace snapshots exceed the 8 MiB cache limit; close a view and refresh.");
     if (!entry.document && slot.startsWith("dir:") && !previous
       && [...entry.cache.keys()].filter(key => key.startsWith("dir:")).length >= WORKSPACE_VIEW_LIMITS.directories) throw new Error("Directory cache limit reached; refresh this navigator.");
     const same = previous && JSON.stringify(previous.data) === JSON.stringify(result.data);
     retained += result.bytes - (previous?.bytes || 0);
-    entry.cache.set(slot, { bytes: result.bytes, data: same ? previous.data : result.data });
+    entry.cache.set(slot, { bytes: result.bytes, data: same ? previous.data : result.data, deadline });
     const scope_id = entry.document ? entry.value.target.scope_id : entry.value.scope_id;
     const scope = scopes.get(scope_id);
-    if (scope?.unavailable) scopes.set(scope_id, Object.freeze({ ...scope, unavailable: false }));
+    if (!entry.reader && scope?.unavailable) scopes.set(scope_id, Object.freeze({ ...scope, unavailable: false }));
     publish(entry, { error: "", unavailable: false });
     if (!entry.document) publish(entry, { label: scopes.get(entry.value.scope_id)?.label || entry.value.label });
     refreshValue(entry);
   }
   async function run(entry, slot, raw, { signal, accept, transient = false } = {}) {
     const command = requestCopy(raw);
-    if ((!source && !entry.reader) || disposed || signal?.aborted) return null;
+    if (entry.remote) expire();
+    if ((!source && !entry.reader) || disposed || signal?.aborted || entry.value.blocked) return null;
     cancel(entry, slot)?.control.abort();
     if (outstanding.size >= WORKSPACE_VIEW_LIMITS.pending) { publish(entry, { error: "Workspace readers busy; refresh when a pending request finishes." }); emit(); return null; }
     const target = Object.freeze({
@@ -207,33 +260,43 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     });
     const reader = entry.reader || request;
     const authorityKey = entry.authorityKey;
-    const token = { sequence: allocate(), control: new AbortController() };
+    const token = { sequence: allocate(), control: new AbortController(), deadline: now() + WORKSPACE_VIEW_LIMITS.freshnessMs };
     entry.tokens.set(slot, token); outstanding.add(token);
     const abort = () => { if (entry.tokens.get(slot) === token) { cancel(entry, slot); emit(); } token.control.abort(); };
     signal?.addEventListener("abort", abort, { once: true });
     const current = () => (entry.reader ? entry.authorityKey === authorityKey : source?.source_id === target.source_id)
       && entry.tokens.get(slot) === token && (entry.document ? documents : containers).get(entry.value.id) === entry;
     publish(entry, { pending: true, error: "" }); emit();
+    let received = false;
     try {
       if (!current()) return null;
       const reply = await reader({ op: "view", ...target, request: command }, { signal: token.control.signal });
       if (!current() || signal?.aborted) return null;
+      received = true;
+      if (entry.remote && reply && (reply.source_id !== target.source_id || reply.scope_id !== target.scope_id)) {
+        throw Object.assign(new Error("Mismatched remote response"), target, { status: 403,
+          code: reply.source_id !== target.source_id ? "source_changed" : "scope_denied" });
+      }
       const result = replyCopy(reply, target, command);
+      if (entry.remote) expire();
       if (!current() || signal?.aborted) return null;
       if (accept) accept(result.data);
-      if (!transient) cache(entry, slot, result);
+      if (!transient) cache(entry, slot, result, token.deadline);
       emit(); return result.data;
     } catch (error) {
       if (!current()) return null;
       const message = String(error?.message || "Workspace read unavailable.").slice(0, 1024);
-      if (entry.reader && error?.status === 401) {
+      if (error?.status === 401) {
         clear();
+      } else if (entry.remote) {
+        expire();
+        if (current()) remoteFailure(entry, target, error, received);
       } else if (entry.reader && error?.status === 403) {
         // Independent readers (delegated grants or explicit target pins) own
         // their exact authority lifetime. Never scrub a follower on another source.
         removeCache(entry, slot); publish(entry, { error: message, unavailable: true }); refreshValue(entry); emit("independent-denied");
-      } else if (error?.status === 401 || (error?.status === 403 && error.code === "source_changed"
-        && error.source_id === target.source_id && error.scope_id === target.scope_id)) clearSource();
+      } else if (error?.status === 403 && error.code === "source_changed"
+        && error.source_id === target.source_id && error.scope_id === target.scope_id) clearSource();
       else if (error?.status === 403 && error.code === "scope_denied" && error.source_id === target.source_id && error.scope_id === target.scope_id) denyScope(target.scope_id, message);
       else {
         if (error?.status === 403) removeCache(entry, slot);
@@ -248,8 +311,9 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
   }
   function openDocument(owner, kind, target, origin) {
     ready(); assertCanOpenDocument();
+    if (owner.value.blocked || expired(owner.remote)) throw new Error("Select an authorized Workspace view first.");
     const documentId = `workspace-document-${allocate()}`;
-    const entry = { document: true, cache: new Map(), tokens: new Map(), origin,
+    const entry = { document: true, remote: owner.remote, cache: new Map(), tokens: new Map(), origin,
       value: Object.freeze({ id: documentId, containerId: owner.value.id, kind, target: Object.freeze(target), delegated: false, authorityKey: null, data: null, pending: false, error: "", unavailable: false }) };
     documents.set(documentId, entry); emit(); void refreshDocument(documentId);
     return documentId;
@@ -321,7 +385,7 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     ready();
     const entry = documents.get(documentId);
     if (!entry || entry.value.delegated || !entry.value.pinned || !entry.reader
-      || entry.value.target.source_id !== source.source_id
+      || entry.value.blocked || entry.remote?.id !== source.remote?.id || entry.value.target.source_id !== source.source_id
       || !entry.value.containerId || !containers.has(entry.value.containerId)
       || !scopes.has(entry.value.target.scope_id)) {
       return false;
@@ -375,30 +439,46 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     return run(entry, slot, command).then(Boolean);
   }
   return Object.freeze({
-    setSource(value) {
+    setSource(value, descriptor = null) {
       if (value === null) { clearSource(); return true; }
       if (disposed || !value || !id(value.source_id) || !id(value.view_root?.id) || !text(value.view_root?.label, 1024)) throw new Error("Invalid workspace source capability.");
-      if (source?.source_id === value.source_id && source.view_root.id === value.view_root.id) return false;
-      clearSource(); source = freeze({ source_id: value.source_id, view_root: { id: value.view_root.id, label: value.view_root.label } });
+      if (descriptor && (!id(descriptor.id) || !Number.isSafeInteger(descriptor.expires_at) || expired(descriptor))) throw new Error("Remote grant unavailable or expired. Select an authorized target.");
+      if (source?.source_id === value.source_id && source.view_root.id === value.view_root.id && source.remote?.id === descriptor?.id
+        && ![...containers.values()].some(entry => entry.value.blocked)) return false;
+      const remote = descriptor && Object.freeze({ id: descriptor.id, source_id: value.source_id, expires_at: descriptor.expires_at });
+      clearSource(); source = freeze({ source_id: value.source_id, remote, view_root: { id: value.view_root.id, label: value.view_root.label } });
       scopes.set(source.view_root.id, source.view_root); emit("source"); return true;
     },
     openContainer(kind, scope_id = source?.view_root.id) {
       ready();
       if (!["files", "git"].includes(kind) || !scopes.has(scope_id) || (kind === "files" && scope_id !== source.view_root.id)) throw new Error("Scope is not an authorized navigator binding.");
-      if (scopes.get(scope_id).unavailable) throw new Error("Workspace scope unavailable; refresh an existing view explicitly.");
+      if (expired(source.remote) || scopes.get(scope_id).unavailable || [...containers.values()].some(entry => entry.value.kind === kind && entry.value.scope_id === scope_id && entry.value.blocked)) throw new Error("Workspace scope unavailable; refresh an existing view explicitly.");
       if (containers.size >= WORKSPACE_VIEW_LIMITS.containers) throw new Error("At most 8 Files/Git containers may be open.");
       const generation = allocate(), containerId = `workspace-container-${generation}`;
       const navigator = kind === "git"
         ? Object.freeze({ ...defaultNavigator(), view: "list" })
         : defaultNavigator();
-      containers.set(containerId, { document: false, tokens: new Map(), cache: new Map(), value: Object.freeze({ id: containerId,
+      containers.set(containerId, { document: false, remote: source.remote, tokens: new Map(), cache: new Map(), value: Object.freeze({ id: containerId,
         kind, scope_id, label: scopes.get(scope_id).label, generation, navigator, listings: Object.freeze({}), search: null, inventory: null, pending: false, error: "", unavailable: false }) });
       emit(); return containerId;
+    },
+    expire,
+    revalidateTargets(targets) {
+      expire();
+      const tokens = [];
+      let changed = false;
+      for (const entries of [containers, documents]) for (const entry of entries.values()) {
+        if (entry.remote && !entry.value.blocked && !targets.some(target => target.id === entry.remote.id)) {
+          suspend(entry, "Remote target is no longer admitted. Select a newly authorized view.", true, tokens);
+          changed = true;
+        }
+      }
+      if (changed) notifySuspended(tokens);
     },
     listContainers: () => Object.freeze([...containers.values()].map(entry => entry.value)),
     getContainer: containerId => containers.get(containerId)?.value || null,
     listDocuments: () => Object.freeze([...documents.values()].map(entry => entry.value)),
-    getDocument: documentId => documents.get(documentId)?.value || null,
+    getDocument(documentId) { if (documents.get(documentId)?.remote) expire(); return documents.get(documentId)?.value || null; },
     patchNavigator(containerId, patch) {
       const entry = container(containerId), next = navigatorCopy(patch, entry.value.navigator);
       const tokens = [];
@@ -410,6 +490,7 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     loadNavigator,
     async refreshNavigator(containerId) {
       const entry = container(containerId), navigator = entry.value.navigator;
+      if (entry.value.blocked) return false;
       const tokens = cancelAll(entry); scrub(entry); publish(entry, { generation: allocate() });
       const generation = entry.value.generation;
       publish(entry, { navigator }); emit("refresh");
