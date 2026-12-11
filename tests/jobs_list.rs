@@ -1933,7 +1933,10 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
 #[cfg(unix)]
 #[tokio::test]
 async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
-    use aw_store::{ActorQueueRequest, QueueState, QueueTarget};
+    use aw_store::{
+        ActorQueueRequest, ObservationOutcome, ObservationValue, QueueState, QueueTarget,
+        SnapshotContent,
+    };
     let root = Temp::payload();
     let state = Temp::empty();
     let store = SessionStore::open(&state.0.join("store")).unwrap();
@@ -2001,7 +2004,42 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
     assert_eq!(status["activity"]["queued"], "1");
     assert_eq!(status["activity"]["current_turn"], s.next_turn.to_string());
     absent(&mut caller).await;
-    enqueue(&main.id, "matching-exact", QueueTarget::Exact(s.next_turn));
+    let next_status = async |reference: &str| {
+        let ObservationOutcome::Snapshot { cursor, .. } = store
+            .observation_read(SnapshotContent::Status, &actor, &main_ref, reference, None)
+            .unwrap()
+        else {
+            panic!("expected initial status");
+        };
+        let watch = store.observation_watch(
+            SnapshotContent::Status,
+            &actor,
+            &main_ref,
+            reference,
+            &cursor,
+            aw_store::MAX_OBSERVATION_WAIT_MS,
+        );
+        let ObservationOutcome::Snapshot { value, .. } =
+            tokio::time::timeout(Duration::from_secs(3), watch)
+                .await
+                .expect("queue commit must wake the parked Jobs observer")
+                .unwrap()
+        else {
+            panic!("expected changed queue status");
+        };
+        value
+    };
+    let (waiting, _) = tokio::join!(biased; next_status(&turn_ref), async {
+        enqueue(&main.id, "matching-exact", QueueTarget::Exact(s.next_turn))
+    });
+    assert!(matches!(
+        waiting,
+        ObservationValue::Turn {
+            observation: None,
+            activity: Some(aw_control::TurnJobActivity::Waiting),
+            ..
+        }
+    ));
     for agent in [&main_ref, &sibling_ref] {
         let turn = format!("{agent}/t:{}", s.next_turn);
         let status = caller.job_snapshot(&turn).await;
@@ -2017,17 +2055,24 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
         .all(|f| f.state == QueueState::Pending && f.revision == 1 && f.claim.is_none()));
 
     // An explicit owner claim changes the Session inspection flag, not the other branch's count.
-    let claimed = store
-        .actor_queue_claim_next(
-            &actor,
-            &s.id,
-            &sibling.id,
-            "local",
-            "fixture-receiver",
-            epoch,
-        )
-        .unwrap()
-        .unwrap();
+    let claim = async {
+        store
+            .actor_queue_claim_next(
+                &actor,
+                &s.id,
+                &sibling.id,
+                "local",
+                "fixture-receiver",
+                epoch,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let (blocked, claimed) = tokio::join!(biased; next_status(&main_ref), claim);
+    assert!(
+        matches!(blocked, ObservationValue::Agent { activity: Some(state), .. }
+        if state.state == aw_control::AgentJobState::Blocked && state.queued.get() == 2)
+    );
     assert_eq!(claimed.fact.state, QueueState::Claimed);
     drop(claimed);
     let status = caller.job_snapshot(&main_ref).await;

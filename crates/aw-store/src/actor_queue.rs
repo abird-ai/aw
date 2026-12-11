@@ -1218,7 +1218,7 @@ impl SessionStore {
                     &fact.request.branch_id,
                 ),
             )?;
-            db(tx.commit())?;
+            self.commit_and_wake(tx)?;
             Ok((fact, true))
         })();
         if !matches!(&result, Ok((fact, _)) if fact.payload_ref == blob_ref) {
@@ -1654,6 +1654,9 @@ impl SessionStore {
         })();
         match outcome {
             Ok((view, retired)) => {
+                if request.kind == ModelQueueDispositionKind::Delete {
+                    self.signal_event_wake();
+                }
                 // Postcommit unlink errors represent UNCERTAINTY, not a
                 // failed no-effect disposition. The original Tool journal
                 // must require inspection and MUST NOT repeat the request.
@@ -2179,7 +2182,7 @@ impl SessionStore {
             ..selected.clone()
         };
         audit_fact(&tx, owner, &fact)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(QueueAdmission::Claimed((
             ClaimedQueueInput { fact, payload },
             reservation,
@@ -2246,7 +2249,7 @@ impl SessionStore {
             ..expected.clone()
         };
         audit_fact(&tx, owner, &fact)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(fact)
     }
 
@@ -2290,7 +2293,7 @@ impl SessionStore {
             ));
         }
         let fact = retire_in(&tx, owner, old, QueueState::Settled, None)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         self.local_secret_store()?.delete(&fact.payload_ref)?;
         Ok(Some(fact))
     }
@@ -2319,7 +2322,7 @@ impl SessionStore {
             ..old
         };
         audit_fact(&tx, owner, &fact)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         // Unlink the custody item after the immutable deletion; a failed
         // unlink is reported, never interpreted as successful erasure.
         self.local_secret_store()?.delete(&fact.payload_ref)?;
@@ -2363,7 +2366,7 @@ impl SessionStore {
             }
         }
         let fact = retire_in(&tx, owner, old, QueueState::Inspected, Some(note))?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         // An explicit inspection retires the unexecutable private queue
         // payload, but never clears independent 9A or paid/tool hazards.
         self.local_secret_store()?.delete(&fact.payload_ref)?;

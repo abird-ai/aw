@@ -367,7 +367,7 @@ impl SessionStore {
         if let Some(host) = host {
             host.operation.record_in(&tx)?;
         }
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(crate::HostControlStart::Prepared(fact))
     }
     /// Terminal fact for one synchronous authenticated Runtime Control
@@ -423,7 +423,7 @@ impl SessionStore {
                 crate::agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
             )?;
         }
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(fact)
     }
     pub fn actor_control_fact(
@@ -480,7 +480,7 @@ impl SessionStore {
             owner_store_generation: old.owner_store_generation,
         };
         append(&tx, actor, &fact)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(fact)
     }
 }

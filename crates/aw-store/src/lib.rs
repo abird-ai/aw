@@ -1413,6 +1413,13 @@ impl SessionStore {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
+    /// Wake process-local readers only after their authoritative changes commit.
+    fn commit_and_wake(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        db(tx.commit())?;
+        self.signal_event_wake();
+        Ok(())
+    }
+
     fn coordination_connection(&self) -> Result<MutexGuard<'_, Connection>> {
         let process = self.process_identity()?;
         let conn = self

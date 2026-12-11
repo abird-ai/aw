@@ -10600,6 +10600,8 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
 #[cfg(unix)]
 #[tokio::test]
 async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_replay() {
+    use aw_store_api::SessionBackend as _;
+
     let temp = Temp::new();
     let (actor, session_id, control) = {
         let store = SessionStore::open(&temp.0).unwrap();
@@ -10679,9 +10681,49 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             ..control.clone()
         };
         assert!(store.actor_control_prepare(&actor, wrong_turn).is_err());
-        let prepared = store
-            .actor_control_prepare(&actor, control.clone())
-            .unwrap();
+        let owner = turn_children_owner(
+            &store
+                .agent_binding(&actor, &session.id, &branch.id)
+                .unwrap(),
+        );
+        let origin = owner.canonical_ref();
+        let turn = format!("{origin}/t:1");
+        let ObservationOutcome::Snapshot {
+            cursor,
+            value:
+                ObservationValue::Turn {
+                    activity: Some(aw_control::TurnJobActivity::Running),
+                    ..
+                },
+        } = store
+            .observation_read(SnapshotContent::Status, &actor, origin, &turn, None)
+            .unwrap()
+        else {
+            panic!("expected running Turn before cancellation");
+        };
+        let watch = store.observation_watch(
+            SnapshotContent::Status,
+            &actor,
+            origin,
+            &turn,
+            &cursor,
+            MAX_OBSERVATION_WAIT_MS,
+        );
+        let (changed, prepared) = tokio::join!(biased; tokio::time::timeout(std::time::Duration::from_secs(3), watch), async {
+            store.actor_control_prepare(&actor, control.clone()).unwrap()
+        });
+        assert!(matches!(
+            changed
+                .expect("Control preparation must wake the pending status reader")
+                .unwrap(),
+            ObservationOutcome::Snapshot {
+                value: ObservationValue::Turn {
+                    activity: Some(aw_control::TurnJobActivity::Cancelling),
+                    ..
+                },
+                ..
+            }
+        ));
         assert_eq!(prepared.state, ActorControlState::Prepared);
         assert!(prepared.owner_process_id.is_some());
         assert!(store
