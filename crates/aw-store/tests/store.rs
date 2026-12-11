@@ -12039,10 +12039,24 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
             0,
         )
         .unwrap();
+    without_vault_material(&tmp, || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let actor = owner.clone();
+        let session_id = session.id.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(writer.actor_queue_delete(&actor, &session_id, "queue_retired", epoch));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("post-commit cleanup must not reacquire its own Store lock");
+        assert!(matches!(result, Err(Error::Io(_))));
+    });
     let terminal = store
-        .actor_queue_delete(&owner, &session.id, "queue_retired", epoch)
+        .actor_queue_fact(&owner, &session.id, "queue_retired")
         .unwrap();
     assert_eq!(terminal.state, QueueState::Deleted);
+    assert_eq!(terminal.revision, changed.revision + 1);
     let notice = store
         .actor_notice_prepare(
             &owner,
@@ -12068,10 +12082,12 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
         .unwrap();
     assert_eq!(retired.state, ActorNoticeState::Inspected);
     let vault = store.local_secret_store().unwrap();
-    // Recreate a retired ciphertext *after* its terminal ledger commit to
-    // model a power-cut between durable audit and unlink. The sweep may
-    // remove exactly these known closed refs, not any live/private credential.
-    for r in [&old.payload_ref, &changed.payload_ref, &other.payload_ref] {
+    assert_eq!(
+        &*vault.get(&changed.payload_ref).unwrap(),
+        b"replacement payload"
+    );
+    // Also model crash leftovers from the earlier replacement and notice.
+    for r in [&old.payload_ref, &other.payload_ref] {
         vault.put(r, b"retired encrypted custody").unwrap();
     }
     let credential = provider_secret_ref("other_authority", "acct", 1).unwrap();
@@ -12097,9 +12113,12 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
     let next = store
         .actor_reclaim_retired_custody(&owner, &session.id, epoch, 16)
         .unwrap();
-    assert!(
-        one.unlinked + next.unlinked >= 3,
-        "crash-retained ciphertext reclaimed"
+    assert_eq!(one.unlinked + next.unlinked, 3);
+    assert_eq!(
+        store
+            .actor_queue_fact(&owner, &session.id, "queue_retired")
+            .unwrap(),
+        terminal
     );
     assert!(vault.exists(&live_queue.payload_ref).unwrap());
     assert!(vault.exists(&notice.payload_ref).unwrap());

@@ -2246,6 +2246,18 @@ impl SessionStore {
         Ok(fact)
     }
 
+    /// Commit the fact first. Unlink failure does not roll it back; the
+    /// original custody sweep can retry cleanup after the vault is restored.
+    fn commit_queue_retirement(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        fact: &ActorQueueFact,
+    ) -> Result<()> {
+        self.commit_and_wake(tx)?;
+        self.existing_local_secret_store()?
+            .delete(&fact.payload_ref)
+    }
+
     /// After the ORIGINAL 9A admission has a terminal factual Turn receipt,
     /// retire the opaque queue ACK and release private encrypted payload
     /// custody. `Settled` here says only that the existing Turn journal was
@@ -2286,8 +2298,7 @@ impl SessionStore {
             ));
         }
         let fact = retire_in(&tx, owner, old, QueueState::Settled, None)?;
-        self.commit_and_wake(tx)?;
-        self.local_secret_store()?.delete(&fact.payload_ref)?;
+        self.commit_queue_retirement(tx, &fact)?;
         Ok(Some(fact))
     }
 
@@ -2315,10 +2326,7 @@ impl SessionStore {
             ..old
         };
         audit_fact(&tx, owner, &fact)?;
-        self.commit_and_wake(tx)?;
-        // Unlink the custody item after the immutable deletion; a failed
-        // unlink is reported, never interpreted as successful erasure.
-        self.local_secret_store()?.delete(&fact.payload_ref)?;
+        self.commit_queue_retirement(tx, &fact)?;
         Ok(fact)
     }
     pub fn actor_queue_inspect(
@@ -2359,10 +2367,7 @@ impl SessionStore {
             }
         }
         let fact = retire_in(&tx, owner, old, QueueState::Inspected, Some(note))?;
-        self.commit_and_wake(tx)?;
-        // An explicit inspection retires the unexecutable private queue
-        // payload, but never clears independent 9A or paid/tool hazards.
-        self.local_secret_store()?.delete(&fact.payload_ref)?;
+        self.commit_queue_retirement(tx, &fact)?;
         Ok(fact)
     }
 }

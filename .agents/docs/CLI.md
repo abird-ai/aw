@@ -13,7 +13,7 @@ This is a breaking source change; release/version decisions and unfinished quali
 
 In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. A direct parent can queue work or request close on its delegated child, not on a sibling history fork in the child’s Session. Attached RPC clients use canonical refs instead.
 
-An admission hold pauses future Turns; it does not freeze pending queue text. Closing the recipient Agent does: even a pending item at its current revision cannot receive replacement text after close begins.
+An admission hold pauses future Turns; it does not freeze pending queue text. Closing the recipient Agent does: even a pending item at its current revision cannot receive replacement text after close begins. If explicit deletion reports a vault error, inspect the Queue receipt before taking further action: `Deleted` can already be committed even though its encrypted file remains.
 
 A host steer or interrupt targets one exact running Turn. If that Turn ends before acceptance, the update does not carry over to the next Turn. An `Unknown` receipt still needs inspection after the Turn ends; do not resend the update.
 
