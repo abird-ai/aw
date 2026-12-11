@@ -9,11 +9,14 @@ use aw_example_extension::PolicyExtension;
 use fixture::LocalFixture;
 use std::{future::pending, sync::Arc};
 
-fn publish_fixture(registry: &ExtensionRegistry) -> Result<ProviderHandle<LocalFixture>> {
+fn publish_fixture(
+    registry: &ExtensionRegistry,
+    revision: &str,
+) -> Result<ProviderHandle<LocalFixture>> {
     registry.register("sdk-demo", None, |stage| {
         stage.provider(
             "local-echo",
-            ComponentVersion::new("v1", 1)?,
+            ComponentVersion::new(revision, 1)?,
             Arc::new(LocalFixture),
         )
     })
@@ -27,7 +30,7 @@ fn fixture_account(actor: &PrincipalId) -> AccountDescriptor {
 async fn main() -> Result<()> {
     let registry = ExtensionRegistry::new();
     let key = registry.install("example-policy", "v1", Some(0), &PolicyExtension)?;
-    let provider = publish_fixture(&registry)?;
+    let provider = publish_fixture(&registry, "v1")?;
     let snapshot = registry.snapshot()?;
     let actor = PrincipalId::new("local")?;
     let accounts = ProviderAccounts::new("local")?;
@@ -60,7 +63,7 @@ mod tests {
     async fn published_provider_requires_a_separate_account_binding() -> Result<()> {
         let mut root = ExtensionRegistry::new();
         let before = root.snapshot()?;
-        let key = publish_fixture(&root)?;
+        let key = publish_fixture(&root, "v1")?;
         root.install("example-policy", "v1", Some(1), &PolicyExtension)?;
         assert!(root
             .register("sdk-demo", Some(2), |stage| {
@@ -76,7 +79,7 @@ mod tests {
         let actor = PrincipalId::new("local")?;
         let accounts = ProviderAccounts::new("local")?;
         let descriptor = fixture_account(&actor);
-        let foreign = publish_fixture(&ExtensionRegistry::new())?;
+        let foreign = publish_fixture(&ExtensionRegistry::new(), "v1")?;
         assert_eq!(before.providers().len(), 0);
         assert!(root
             .bind_provider(&foreign, &accounts, descriptor.clone())
@@ -120,13 +123,51 @@ mod tests {
         drop(agent);
         drop(selection);
         assert_eq!(root.remove_provider(&key, Some(2))?, 3);
-        let replacement = publish_fixture(&root)?;
+        let replacement = publish_fixture(&root, "v1")?;
         let after = root.snapshot()?;
         assert_eq!(after.provider_revision(), 3);
         assert!(root
             .bind_provider(&key, &accounts, fixture_account(&actor))
             .is_err());
         root.bind_provider(&replacement, &accounts, fixture_account(&actor))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retire_replaced_provider_without_revoking_the_current_account() -> Result<()> {
+        let mut root = ExtensionRegistry::new();
+        let actor = PrincipalId::new("local")?;
+        let accounts = ProviderAccounts::new("local")?;
+        let old = publish_fixture(&root, "v1")?;
+        root.bind_provider(&old, &accounts, fixture_account(&actor))?;
+        let retained = accounts.select(&actor, "fixture", "echo")?;
+
+        let new = publish_fixture(&root, "v2")?;
+        retained.revalidate()?; // publication alone did not change the account
+        root.bind_provider(&new, &accounts, fixture_account(&actor))?;
+        let current = accounts.select(&actor, "fixture", "echo")?;
+        let identity = current.identity().clone();
+        assert_eq!(
+            current.authorized_component()?.unwrap().version,
+            new.name().version
+        );
+        assert!(retained.revalidate().is_err());
+        assert!(matches!(
+            root.remove_provider(&old, Some(2)),
+            Err(aw_agent_core::Error::Conflict(
+                "native definition still has live users"
+            ))
+        ));
+        drop(retained);
+        assert_eq!(root.remove_provider(&old, Some(2))?, 3);
+        accounts.select_exact(&actor, &identity)?;
+        let mut agent =
+            Agent::builder_from_selection(current, AgentOptions::new("fixture", "echo")).build()?;
+        assert!(agent
+            .prompt("replacement", pending(), |_| Ok(()))
+            .await?
+            .answer
+            .contains("echo: replacement"));
         Ok(())
     }
 

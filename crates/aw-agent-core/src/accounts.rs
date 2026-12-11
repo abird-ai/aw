@@ -269,8 +269,10 @@ impl ProviderAccounts {
         {
             return Err(Error::Denied("this account belongs to another inference executor; use explicit delegated registration, never forward credentials"));
         }
+        // Local registration can replace an account in place. Do not pin its
+        // old adapter in the inactive slot until an unrelated account update.
         self.state
-            .update(move |state| {
+            .update_if(None, true, move |state| {
                 if state.entries.len() >= 128 && !state.entries.contains_key(&descriptor.id) {
                     return Err(Error::Limit("account registry full"));
                 }
