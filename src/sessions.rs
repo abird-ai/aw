@@ -41,10 +41,7 @@ pub fn default_directory() -> Result<PathBuf> {
 pub fn open_sqlite_owner(directory: &Path) -> Result<SessionStore> {
     #[cfg(feature = "workspace")]
     {
-        let git = std::env::var_os("AW_GIT")
-            .map(PathBuf::from)
-            .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from));
-        open_sqlite_owner_with_git(directory, git.as_deref())
+        open_sqlite_owner_with_definitions(directory).map(|(store, _)| store)
     }
     #[cfg(not(feature = "workspace"))]
     {
@@ -52,13 +49,30 @@ pub fn open_sqlite_owner(directory: &Path) -> Result<SessionStore> {
     }
 }
 
+/// A trusted opening host may compose additional native definitions on this
+/// same root. Existing Store readers never receive a registry publisher.
 #[cfg(feature = "workspace")]
-fn open_sqlite_owner_with_git(directory: &Path, git: Option<&Path>) -> Result<SessionStore> {
-    let registry = aw_agent_core::SourceDriverRegistry::new();
+pub fn open_sqlite_owner_with_definitions(
+    directory: &Path,
+) -> Result<(SessionStore, aw_agent_core::ExtensionRegistry)> {
+    let git = std::env::var_os("AW_GIT")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from));
+    open_sqlite_owner_with_git(directory, git.as_deref())
+}
+
+#[cfg(feature = "workspace")]
+fn open_sqlite_owner_with_git(
+    directory: &Path,
+    git: Option<&Path>,
+) -> Result<(SessionStore, aw_agent_core::ExtensionRegistry)> {
+    let definitions = aw_agent_core::ExtensionRegistry::new();
+    let registry = definitions.source_drivers();
     if let Some(executable) = git {
         aw_git::source_driver::GitSourceDriver::new(executable)?.register(&registry)?;
     }
-    SessionStore::open_with_sources(directory, registry, Default::default())
+    let store = SessionStore::open_with_sources(directory, registry, Default::default())?;
+    Ok((store, definitions))
 }
 
 pub fn actor(_context: &ExecutionContext, web: bool) -> Result<PrincipalId> {
@@ -587,8 +601,20 @@ mod phase48_tests {
             "invalid explicit executable must fail before owner open"
         );
 
-        let store = open_sqlite_owner_with_git(&state, Some(&git)).unwrap();
+        let (store, definitions) = open_sqlite_owner_with_git(&state, Some(&git)).unwrap();
         let original_handle = store.source_driver_handle::<GitSourceDriver>(&key).unwrap();
+        let prior = definitions.snapshot().unwrap();
+        let sandbox = aw_host::source_filesystem::NativeFilesystemDriver
+            .register(&definitions.sandbox_drivers())
+            .unwrap();
+        let current = definitions.snapshot().unwrap();
+        assert!(prior.sandbox_driver(&sandbox).is_err());
+        assert!(current.sandbox_driver(&sandbox).is_ok());
+        assert!(std::sync::Arc::ptr_eq(
+            &current.source_driver(&original_handle).unwrap(),
+            &store.source_driver(&original_handle).unwrap()
+        ));
+        drop((prior, current, definitions));
         let driver = store.source_driver(&original_handle).unwrap();
         let (session, branch) = store
             .create(&actor, "source-free", binding(&initial, "fixture"))
@@ -622,7 +648,7 @@ mod phase48_tests {
         // only the definition restores schema compatibility, not materialization
         // or execution authority. A missing checkout must not be probed on open.
         fs::rename(&repo, root.join("offline-repo")).unwrap();
-        let store = open_sqlite_owner_with_git(&state, None).unwrap();
+        let (store, _) = open_sqlite_owner_with_git(&state, None).unwrap();
         let mut degraded = original.clone();
         degraded.sources[0].compatibility = SourceCompatibility::RecoveryRequired;
         assert_eq!(
@@ -632,7 +658,7 @@ mod phase48_tests {
         assert!(store.source_driver_handle::<GitSourceDriver>(&key).is_err());
         drop(store);
 
-        let store = open_sqlite_owner_with_git(&state, Some(&git)).unwrap();
+        let (store, _) = open_sqlite_owner_with_git(&state, Some(&git)).unwrap();
         let handle = store.source_driver_handle::<GitSourceDriver>(&key).unwrap();
         assert!(store.source_driver(&original_handle).is_err());
         assert!(store.source_driver(&handle).is_ok());

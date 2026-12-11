@@ -31,6 +31,7 @@ pub(crate) struct Selection {
 }
 
 pub(crate) struct Activation<'a> {
+    pub sandbox_definitions: SandboxDriverRegistry,
     pub manager: &'a PrincipalId,
     pub session: &'a SessionInfo,
     pub branch: &'a str,
@@ -93,6 +94,7 @@ impl Selection {
     /// Store creates a new independent live policy, never restores a grant.
     pub(crate) fn activate(&self, store: SessionStore, input: Activation<'_>) -> Result<Activated> {
         let Activation {
+            sandbox_definitions,
             manager,
             session,
             branch,
@@ -219,9 +221,8 @@ impl Selection {
             store.clone(),
             account,
         )?;
-        let registry = SandboxDriverRegistry::new();
-        let native = NativeFilesystemDriver.register(&registry)?;
-        let host = GitNativeSourceHost::new(approval, git, registry, native)?;
+        let native = NativeFilesystemDriver.register(&sandbox_definitions)?;
+        let host = GitNativeSourceHost::new(approval, git, sandbox_definitions, native)?;
 
         // Fresh live authority cannot match a previous process's grant.
         // Only the explicit CAS requested at startup can publish it.

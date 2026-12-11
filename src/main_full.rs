@@ -2727,6 +2727,8 @@ fn run_agent_with_shell_containment(
         None
     };
 
+    #[cfg(feature = "workspace")]
+    let mut native_sandbox_definitions = None;
     let mut store = if !using_jsonl
         && (managing
             || (local_single_web && directory.is_some())
@@ -2736,11 +2738,21 @@ fn run_agent_with_shell_containment(
             || args.workspace.is_some()
             || args.domain.is_some())
     {
-        Some(sessions::open_sqlite_owner(
-            directory
-                .as_deref()
-                .ok_or(Error::Denied("state disabled"))?,
-        )?)
+        let path = directory
+            .as_deref()
+            .ok_or(Error::Denied("state disabled"))?;
+        #[cfg(feature = "workspace")]
+        let store = {
+            let (store, definitions) = sessions::open_sqlite_owner_with_definitions(path)?;
+            native_sandbox_definitions = args
+                .rpc_native_source
+                .as_ref()
+                .map(|_| definitions.sandbox_drivers());
+            store
+        };
+        #[cfg(not(feature = "workspace"))]
+        let store = sessions::open_sqlite_owner(path)?;
+        Some(store)
     } else {
         None
     };
@@ -3166,6 +3178,9 @@ fn run_agent_with_shell_containment(
                     let activated = selection.activate(
                         s,
                         native_source_root::Activation {
+                            sandbox_definitions: native_sandbox_definitions.take().ok_or(
+                                Error::Unavailable("native source startup definitions missing"),
+                            )?,
                             manager: &actor,
                             session: info,
                             branch: &args.branch,
