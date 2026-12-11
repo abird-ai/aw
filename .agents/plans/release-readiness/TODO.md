@@ -84,6 +84,11 @@ permission. Source 0.15.0, SQLite v33 and JSONL v1 remain unchanged.
 
 ## Uncommitted
 
+- [ ] Decide whether current first-party Full release size and startup latency
+  need comparable measurements across supported targets. The
+  [R13 record](AGENTC-PARITY-R13-CERTIFICATION-2026-10-10.md#measured-footprint-and-performance)
+  has Full debug results, not Full release qualification. Do not revive the
+  old comparison runners or infer a release threshold.
 - [ ] Complete remaining release-asset native-host execution: Linux ARM64, macOS ARM64 and Windows x86_64/ARM64, locally or with hosted jobs when available. Current five-target compilation/assembly, Linux x86_64 fixtures and the prepared [manual native workflow](../../../.github/workflows/native-release.yml) are recorded above; hosted jobs remain unexecuted and cross-builds or emulation cannot certify missing hosts.
 - [ ] Agree the version/release decision after the [completed compatibility review](CLI-COMPATIBILITY.md), including source SDK revision pinning, one-way native layout upgrade and mixed-version capabilities policy; obtain explicit release authorization before distribution. 0.16.0 remains a proposal; source stays 0.15.0.
 - [ ] Decide/configure Developer ID/Authenticode signing and notarization requirements; ad-hoc signatures and checksums do not supply those identities.

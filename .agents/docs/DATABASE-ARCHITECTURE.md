@@ -2,7 +2,7 @@
 
 **Status:** adopted design amendment on top of Phase 11 / source 0.12.0. This document is architecture, not a claim that the new database/sync/auth features compile or run. Phase 11's full Rust/Nix gate remains the first implementation acceptance step.
 
-**Source input:** [accepted history](../plans/accepted-history/TODO.md). The uploaded v2 handoff extends the earlier storage handoff with semantic subscriptions/sync, durable identity/authentication/OIDC/OAuth2/SSO, security audit and provider-credential custody. This document adapts those requirements to the current aw implementation rather than replacing the existing Phase 10/11 store contracts.
+**Source input:** [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md). The uploaded v2 handoff extends the earlier storage handoff with semantic subscriptions/sync, durable identity/authentication/OIDC/OAuth2/SSO, security audit and provider-credential custody. This document adapts those requirements to the current aw implementation rather than replacing the existing Phase 10/11 store contracts.
 
 ## 1. Adopted architecture in one sentence
 
@@ -579,7 +579,7 @@ Phase 35 intentionally uses one conservative `store:ordinary-access` coordinatio
 
 Real provider execution leases, unknown-effect no-replay ordering, two-transaction paid-result settlement, exact request/head/revision/Workspace-writer-epoch CAS, staged restore-generation fencing, SecretStore/OIDC/user/context authority and semantic replication remain unchanged.
 
-See [accepted history](../plans/accepted-history/TODO.md) for the full implementation and adversarial proof.
+See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) for the full implementation and adversarial proof.
 
 ## Phase 38 implementation checkpoint — schema 21 / shared drafts
 

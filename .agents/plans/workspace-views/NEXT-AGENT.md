@@ -47,7 +47,7 @@ coherent checkpoint, update durable state, then pause.
 1. `AGENTS.md`
 2. `.agents/plans/README.md`
 3. `.agents/plans/TODO.md`
-4. `.agents/docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md`
+4. `.agents/archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md`
 5. `.agents/docs/CURRENT_HANDOFF.md`
 6. `.agents/plans/workspace-views/TODO.md`
 7. `.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md`

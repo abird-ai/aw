@@ -28,9 +28,9 @@ UX plan and frozen physical Sandbox implementation remain outside this work.
 Earlier design/recovery record:
 
 Current checkpoint, original design and full available historical context:
-[November 30 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md).
-Copy-ready continuation: [November 30 next-agent prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
-The [November 29 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md)
+[November 30 comprehensive handoff](../../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md).
+Copy-ready continuation: [November 30 next-agent prompt](../../archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md).
+The [November 29 comprehensive handoff](../../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md)
 is preserved unchanged as the detailed earlier recovery record.
 
 Read [IMPLEMENTATION.md](IMPLEMENTATION.md) for the phase map, dependencies,

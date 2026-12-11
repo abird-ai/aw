@@ -4,7 +4,7 @@ Author: GPT-6 (Codex)
 
 > **Current owner priority (10 December 2026):** finish Workspace views next, after the
 > scoped Toolset and shared-runtime closeouts. Follow the [current handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first) and [live TODO](TODO.md).
-> This README preserves the original design lineage. The [November 15 handoff](../../docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md)
+> This README preserves the original design lineage. The [November 15 handoff](../../archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md)
 > is historical; live source and executed tests determine current V1.5/remote-view status.
 
 Read-only Agent tabs, scoped Files and native Git containers let people inspect

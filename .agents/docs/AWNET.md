@@ -74,7 +74,7 @@ This is intentionally different from a single centralized network controller.
 
 ## 4. Direct pairing
 
-`aw net pair` creates persistent peer trust without requiring AwNet membership. Phase 14 implements the first direct form: a short-lived `awpair1_` capability carries the inviter identity, exact temporary TLS certificate and reachable endpoint; certificate-pinned QUIC plus signed Ed25519 request/response transcripts establish possession of both stable Node identities before either peer is trusted. See [accepted history](../plans/accepted-history/TODO.md). Pairing itself grants no Domain/Workspace capabilities.
+`aw net pair` creates persistent peer trust without requiring AwNet membership. Phase 14 implements the first direct form: a short-lived `awpair1_` capability carries the inviter identity, exact temporary TLS certificate and reachable endpoint; certificate-pinned QUIC plus signed Ed25519 request/response transcripts establish possession of both stable Node identities before either peer is trusted. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md). Pairing itself grants no Domain/Workspace capabilities.
 
 Pairing establishes stable node identity first. Routes are discovered separately.
 

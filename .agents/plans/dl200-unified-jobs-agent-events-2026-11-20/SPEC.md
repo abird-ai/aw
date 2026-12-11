@@ -6850,7 +6850,7 @@ simplifications. Do not duplicate the full invariant set here.
 ## 31. Decision history
 
 R1–R5 design-resolution history is preserved intact in
-[DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md](../../docs/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
+[DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md](../../archive/2026-q4/notes/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
 It is historical evidence, not a second normative specification.
 
 R6's proposed simplification is defined only by the current normative sections—especially

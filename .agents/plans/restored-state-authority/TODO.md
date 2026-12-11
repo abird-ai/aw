@@ -11,6 +11,9 @@ Design-only and blocked. No runnable activation, quarantine removal, final exter
 
 ## Uncommitted
 
+The [W9 design](AW-P6-10W9-FRESH-HUMAN-AND-CROSS-CLONE-AUTHORITY-PREREQUISITES-2026-10-15.md)
+details the still-blocked prerequisites. It grants no execution authority.
+
 - [ ] Verify every unknown provider attempt against provider-owned usage/invoice or an independently verified human accounting disposition for its original payer/account/credential. Missing evidence stays possibly charged/unresolved, never zero-cost.
 - [ ] Reconcile original Tool/OS effects from exact host/Process/site/intent/result records. Failed/interrupted signals do not prove the process stopped; unverifiable effects remain unresolved/abandoned for a fresh proposal, not successfully executed/rolled back.
 - [ ] Reconcile Pending/Claimed/Accepted Queue and Actor Input/Control admissions individually against original Session/branch/writer facts. No old grants/admissions automatically survive and no historical Queue item auto-dispatches.

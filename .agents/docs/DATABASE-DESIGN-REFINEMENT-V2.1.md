@@ -2,7 +2,7 @@
 
 **Status:** adopted design refinement on Phase 11 / source 0.12.0. This file updates design/navigation only; it does not claim that sync/auth/SecretStore/direct-multi-process storage is implemented or compiled.
 
-**Provenance:** Revision 2 is part of the [accepted history](../plans/accepted-history/TODO.md). Git retains the original source handoff; this document preserves the applicable design contract.
+**Provenance:** Revision 2 is part of the [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md). Git retains the original source handoff; this document preserves the applicable design contract.
 
 ## 1. What Revision 2 adds beyond the earlier database handoff
 

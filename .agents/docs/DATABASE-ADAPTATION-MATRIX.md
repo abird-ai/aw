@@ -1,7 +1,7 @@
 # Database handoff v2 → current aw adaptation matrix
 
 **Baseline compared:** Phase 11 / source 0.12.0 (Phase 10 schema 2 plus Phase 11 SDK/validation hardening).  
-**Input:** [accepted history](../plans/accepted-history/TODO.md).
+**Input:** [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 **Status words:** **implemented-source** means present in authored source, not compiled/validated; **designed** means present in accepted design but not runtime; **new** means the v2 handoff adds a material target not already implemented.
 
 

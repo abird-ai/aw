@@ -16,7 +16,7 @@ E5 adds crates/aw-embedded-ffi, a portable no_std+alloc rlib containing isolated
 
 ABI v1 public header crates/aw-embedded-ffi/include/aw_embedded_ffi.h uses version+size fields, uint32 status/event codes, pointer+length borrowed bytes, opaque single-owner handles and a separate disjoint Atomic BUSY gate to reject reentrancy before mutable EngineState aliasing. All config/source/identity strings copied into immutable Rust-owned storage. Callbacks are synchronous, never retain pointers, and fill borrowed output buffers with explicit cap/written; answer and trace APIs copy into host-owned buffers and return exact required sizes. C host owns its context/clock/secure entropy/durable append+flush/paid model transport and tool execution. If a committed ModelStarted is not committed ModelSettled after an error, E5 marks reconciliation required conservatively; existing kernel separately tracks unknown tool intent/receipt. Destructor refuses to discard either ambiguity without explicit host choice. No implicit retries or provider grants.
 
-A separate examples/sdk-embedded-ffi-staticlib std packaging wrapper builds a native C-test-linkable staticlib with panic=abort. The actual independent C11 executable passes positive and fail-closed tests and dynamically links libc; this does NOT change E4's independent native Linux libc-free ELF proof, nor produce a native bare-metal C firmware library. The portable C ABI rlib passes wasm32v1-none no_std+alloc compile. E6 firmware/real board/target transport and non-Linux C consumer certification still future. Complete decisions [accepted history](../plans/accepted-history/TODO.md), [portable ABI contract](../../crates/aw-embedded-ffi/README.md).
+A separate examples/sdk-embedded-ffi-staticlib std packaging wrapper builds a native C-test-linkable staticlib with panic=abort. The actual independent C11 executable passes positive and fail-closed tests and dynamically links libc; this does NOT change E4's independent native Linux libc-free ELF proof, nor produce a native bare-metal C firmware library. The portable C ABI rlib passes wasm32v1-none no_std+alloc compile. E6 firmware/real board/target transport and non-Linux C consumer certification still future. Complete decisions [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md), [portable ABI contract](../../crates/aw-embedded-ffi/README.md).
 
 ---
 
@@ -310,7 +310,7 @@ One generation-safe `tui::terminal_session::TerminalSession` now owns native phy
 
 The Agent UI also gains one shared `tui::agent_chrome` projection. Agent-only and Workspace Agent-tab presentation therefore share loaded-resource, prompt/Thinking/tool/assistant/Markdown/syntax semantics and composer placeholder logic rather than duplicating style/transcript code. Scrollback remains headerless except actual loaded-resource metadata; embedded Workspace omits redundant outer product/help lines. Context/Skills are host UI metadata and never inferred from model text. Workspace removes visible numeric tab/navigation prefixes and the redundant Explorer title while preserving positional shortcuts.
 
-See [accepted history](../plans/accepted-history/TODO.md) and [Workspace](WORKSPACE.md).
+See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) and [Workspace](WORKSPACE.md).
 
 
 ## Phase 56 — non-blocking native UI work graph

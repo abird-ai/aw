@@ -17,7 +17,7 @@ Control and exact receipts. The two overlapping verification entries are not
 new engines. No duplicated registry/runtime, unsafe generic credential
 projection, new schema, or thaw of generic mount/config-v13 work by implication.
 
-Current implementation: manifest-preserving private manual context transfer (this checkpoint; local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../docs/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
+Current implementation: manifest-preserving private manual context transfer (this checkpoint; local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
 
 ## Committed
 
@@ -2188,7 +2188,7 @@ Current implementation: manifest-preserving private manual context transfer (thi
       Remaining Vault production Process dispatch, raw credential projection and broader/interactive broker contracts, broader provider-specific protected metadata/Views, general physical retention authority/Project retention-admin authorization,
       cross-Domain and cross-Project empty-baseline restore, broader source capture/restore authority,
       ambiguous/non-exact or changed-binding cleanup and remaining Sandbox/Vault host RPCs held.
-      See [November 27 late comprehensive handoff](../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md) §5 and CURRENT_HANDOFF for next cuts, limitations and acceptance. Schema v62.
+      See [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md) §5 and CURRENT_HANDOFF for next cuts, limitations and acceptance. Schema v62.
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
 - [ ] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
@@ -2210,7 +2210,7 @@ remain binding wherever R6 only refactors mechanics.
 
 The complete prior checked design checklist (including the original Phase-0 and
 seal-gate decisions) is preserved in
-[`DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md`](../../docs/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
+[`DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md`](../../archive/2026-q4/notes/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
 It is **not** implementation evidence. Follow the actual R6 queue above and
 the grouped phase gates in `IMPLEMENTATION.md` instead.
 

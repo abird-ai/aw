@@ -202,24 +202,17 @@ Historical checks remain historical; the rename needs a fresh focused AW+dotlink
    internal roles/semantics. Detailed owner contracts remain in their existing sections.
 2. **`IMPLEMENTATION.md`** — seven phases, implementation boundaries and grouped acceptance.
 3. **`TODO.md`** — short current work/approval gates; its design-resolution checklist is history.
-4. **`../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md`** — current
-   comprehensive R6/Phase-1/2/3 context, exact chronology through `a747e78`, owner map,
-   historical design appendix and next implementation boundary.
-5. **`../../docs/AW-DL200-PHASE3-NEXT-AGENT-2026-11-26.md`** — copy-ready next-agent prompt.
-6. **`../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25-LATE.md`**,
-   **`../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25.md`**,
-   **`../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24-LATE.md`**,
-   **`../../docs/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24.md`**,
-   **`../../docs/AW-DL200-PHASE1-FULL-COMPREHENSIVE-HANDOFF-2026-11-23.md`** and
-   **`../../docs/AW-DL200-R6-FULL-COMPREHENSIVE-HANDOFF-2026-11-22.md`** — historical implementation/design provenance.
-7. **`.agents/docs/`** — dated R1–R5 review history and release evidence.
-8. **Live source/tests** — outrank plans for claims of implemented behavior.
+4. [Current handoff](../../docs/CURRENT_HANDOFF.md) — latest continuation context.
+5. **Live source/tests** — outrank plans for claims of implemented behavior.
 
-Historical references: `../dotlink-tool-port/reference/DL150-LIVE-CA89F959-README.md`,
-`../../docs/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md`,
-`../../docs/AW-DOTLINK-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md`, and
-`../../docs/AW-DL200-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md`, and the
-[archived R1–R5 design checklist](../../docs/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
+Historical reference: [Phase 3 handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md)
+(chronology through `a747e78`), [paired prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-26.md),
+and [R1–R5 design checklist](../../archive/2026-q4/notes/DL200-R1-R5-RESOLVED-DESIGN-CHECKLIST-2026-11-21.md).
+The earlier Phase 1–3 and R6 handoffs are in [history/notes](../../archive/2026-q4/notes/).
+See also the [DL150 snapshot](../dotlink-tool-port/reference/DL150-LIVE-CA89F959-README.md),
+[Nov 14 jobs handoff](../../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md),
+[Nov 20 Dotlink handoff](../../docs/AW-DOTLINK-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md),
+and [Nov 20 DL-200 handoff](../../archive/2026-q4/notes/AW-DL200-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md).
 
 **Design gate:** R6 is sealed and is now the normative DL-200 design. The prior separate
 implementation promotion remains in force for Phase 0. Do not report any R6 source behavior

@@ -23,7 +23,7 @@
 
 ## Closed
 
-- [x] 017-stop-provenance-2026-11-18 — `796225e` — 2026-11-18 — physical signal identity/lifecycle separation; remaining work absorbed by shared runtime master plan
-- [x] accepted-history — `47ee8a0` — 2026-10-18
-- [x] handoff-process — 2026-10-18
-- [x] ux-convergence — 2026-10-18 — visual/interaction scope
+- [x] 017-stop-provenance-2026-11-18 — `796225e` — 2026-11-18 — physical signal identity/lifecycle separation; remaining work absorbed by shared runtime master plan — [record](../archive/2026-q4/plans/017-stop-provenance-2026-11-18/TODO.md)
+- [x] Phases 0–68 source checkpoint — `47ee8a0` — 2026-10-18 — [record](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md)
+- [x] handoff-process — 2026-10-18 — [record](../archive/2026-q4/plans/handoff-process/TODO.md)
+- [x] ux-convergence — 2026-10-18 — visual/interaction scope — [TODO](ux-convergence/TODO.md)

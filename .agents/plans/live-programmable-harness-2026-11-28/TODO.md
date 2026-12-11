@@ -2710,8 +2710,8 @@ minimal builds and broader platform/pinned toolchain gates were not rerun.
 HP-1–3 and V1–V7 stay open. No benchmark or external paid-model claim.
 
 Documentation now links the complete retained context through
-[the November 29 comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md)
-and [copy-ready prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
+[the November 29 comprehensive handoff](../../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-29.md)
+and [copy-ready prompt](../../archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-29.md).
 The handoff records all 25 harness commits, three preceding DL-200 bridge
 implementations, the cumulative historical handoffs and direct current paths to
 all 143 archived original plan records. Current pointers and narrowly stale
@@ -6774,8 +6774,8 @@ remain unqualified.
 ## 2026-11-30 checkpoint — comprehensive handoff consolidation
 
 This turn changes documentation only. The new
-[comprehensive handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md)
-and [copy-ready next-agent prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md)
+[comprehensive handoff](../../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md)
+and [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md)
 consolidate original AW design, the DL-200 specification/decision chain, all
 143 retained archived plan records, all 50 exact live-harness commits and the
 current native foundation. Current implemented behavior, proposed contracts,
@@ -7152,8 +7152,8 @@ All paths below are relative to AW:
 - `crates/aw-tools-adapter/src/lib.rs`
 - `crates/aw-tools-adapter/tests/finite_job_ack.rs`
 - `.agents/docs/CURRENT_HANDOFF.md`
-- `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
-- `.agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/README.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/API_AND_PROTOCOLS.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md`
@@ -7363,8 +7363,8 @@ two new Rust modules. Owned index empty; unrelated staging remains opaque.
 - `crates/aw-tools-adapter/src/lib.rs`
 - `crates/aw-tools-adapter/tests/finite_job_ack.rs`
 - `.agents/docs/CURRENT_HANDOFF.md`
-- `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
-- `.agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/README.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/API_AND_PROTOCOLS.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md`
@@ -7564,8 +7564,8 @@ formatting and whitespace checks passed.
 - `crates/aw-tools-adapter/src/process.rs`
 - `crates/aw-tools-adapter/tests/finite_job_ack.rs`
 - `.agents/docs/CURRENT_HANDOFF.md`
-- `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
-- `.agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/README.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/API_AND_PROTOCOLS.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md`
@@ -7768,8 +7768,8 @@ checkpoint. Fourteen tracked modifications, two new files, empty owned index.
 Documentation:
 
 - `.agents/docs/CURRENT_HANDOFF.md`
-- `.agents/docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
-- `.agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md`
+- `.agents/archive/2026-q4/notes/AW-LIVE-HARNESS-NEXT-AGENT-2026-11-30.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/README.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/API_AND_PROTOCOLS.md`
 - `.agents/plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md`

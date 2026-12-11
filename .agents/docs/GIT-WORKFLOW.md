@@ -8,7 +8,7 @@ use an explicitly synthetic `aw archive import` identity and identify their
 original revision/hash in the commit message. No prior Git authorship is implied.
 
 The import has 52 commits, 52 verified snapshot trees and tags `phase-0` through
-`phase-7` at the exact delivered archive heads. See [accepted history](../plans/accepted-history/TODO.md); Git retains the original mapping.
+`phase-7` at the exact delivered archive heads. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md); Git retains the original mapping.
 Uncommitted historical experiments cannot be recovered; no history is invented.
 All subsequent work is ordinary commits on `main`. `phase-8` labels the source
 candidate, not a tested release. Earlier build limitations remain honest history.
@@ -86,4 +86,4 @@ Commit actual resolver output, formatter/compiler corrections and real host evid
 
 ## Phase11 validation receipts
 
-[The new gate](../plans/TODO-SPEC.md) hashes working-source bytes/executable bits and the actual lock, excluding generated validation evidence. Commit the exact tested source after corrections; an unchanged content digest can remain valid across that commit. New edits or missing test logs invalidate it. Full-history bundle creation remains independent of execution evidence: a verified clone/bundle is not a native build result. Run `git archive` to export only reviewed report/log/lock/patch evidence; do not commit a host scratch directory or actual runtime databases.
+The historical Phase11 gate hashed working-source bytes/executable bits and the actual lock, excluding generated validation evidence. For current guidance, see the [planning spec](../plans/README.md) and [build status](BUILD-STATUS.md). Commit the exact tested source after corrections; an unchanged content digest can remain valid across that commit. New edits or missing test logs invalidate it. Full-history bundle creation remains independent of execution evidence: a verified clone/bundle is not a native build result. Run `git archive` to export only reviewed report/log/lock/patch evidence; do not commit a host scratch directory or actual runtime databases.

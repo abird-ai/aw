@@ -63,7 +63,7 @@ Read AGENTS.md and the plan conventions first. L5 only for authoring; existing m
 
 ## Earlier pointer — 9 December 2026
 
-Read the [9 December handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md) and its [history and complete commit index](AW-HISTORY-THROUGH-2026-12-09.md). The stock Linux foreground CLI checkpoint is signed `75e8f17`. Its parent `313bb44` is the verified published checkpoint. The implementation and handoff are retained on L5’s local `main` by request. The [starting prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#starting-prompt) includes the repository, verification command and first work item.
+Read the [9 December handoff](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md) and its [history and complete commit index](../archive/2026-q4/notes/AW-HISTORY-THROUGH-2026-12-09.md). The stock Linux foreground CLI checkpoint is signed `75e8f17`. Its parent `313bb44` is the verified published checkpoint. The implementation and handoff are retained on L5’s local `main` by request. The [starting prompt](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#starting-prompt) includes the repository, verification command and first work item.
 
 The [parity tables](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#codex-and-pi-product-status) distinguish runnable local workflows from milestone, interoperability and release gates. The [next checkpoint](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-09.md#next-checkpoint) is isolated descendant cancellation and inspection of the original Job after loss of its owner during execution. Both fresh-CLI recovery of a settled SQLite Turn and foreground execution without persistent state passed on unprivileged Linux.
 
@@ -75,7 +75,7 @@ The [Codex-style daily coding delivery plan](../plans/live-programmable-harness-
 
 The [roadmap and Codex / Pi comparison](AW-ROADMAP-AND-CODEX-PI-PARITY-2026-12-08.md) records the current L5 checkout, scoped milestones, local browser and child-recovery checks, and the remaining product and release gates.
 
-The [commit ledger](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#complete-commit-ledger) covers all 886 reachable commits through that implementation. The [historical reading map](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#original-design-and-implementation-history), [143 original plan records](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md#appendix-b-all-143-retained-original-plan-records) and [open work by owner](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#remaining-work-and-acceptance) give the supporting decisions, specs, qualification and outstanding gates. Entries below are dated checkpoints.
+The [commit ledger](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#complete-commit-ledger) covers all 886 reachable commits through that implementation. The [historical reading map](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#original-design-and-implementation-history), [143 original plan records](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-03.md#appendix-b-all-143-retained-original-plan-records) and [open work by owner](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-08.md#remaining-work-and-acceptance) give the supporting decisions, specs, qualification and outstanding gates. Entries below are dated checkpoints.
 
 ## Shared Control — 2026-12-03
 
@@ -451,7 +451,7 @@ empty owned index**. All five owned jobs are terminal, consumed and ACKed.
 No fetch/push or second commit; unrelated/UX staging and physical Sandbox remain
 untouched. Signed finite operations and original reconciliation remain intact.
 
-Use [comprehensive §19](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#19-signed-send-and-typed-list-continuation)
+Use [comprehensive §19](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#19-signed-send-and-typed-list-continuation)
 and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
 for exact hashes, commands, scope and next boundary. Revalidate List, then qualify
 typed finite Subscribe through the existing source-wake/replay owner. Broader
@@ -486,7 +486,7 @@ file, empty owned index**. All six owned jobs are terminal, consumed and ACKed.
 No fetch/push or second commit; unrelated/UX staging and physical Sandbox remain
 untouched. Signed Read/ACK/Finish/Get/Cancel and original reconciliation remain.
 
-Use [comprehensive §18](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#18-signed-cancel-and-typed-send-continuation)
+Use [comprehensive §18](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#18-signed-cancel-and-typed-send-continuation)
 and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
 for source hashes, commands, exact scope and next boundary. Revalidate Send before
 continuing to the next original-owner operation/native consumer. Generic invocation,
@@ -524,7 +524,7 @@ empty owned index**. All six owned jobs are terminal, fully read and ACKed.
 No fetch/push or second commit; reserved UX/unrelated staging and physical Sandbox
 remain untouched.
 
-Use [comprehensive §17](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#17-signed-get-and-typed-cancel-continuation)
+Use [comprehensive §17](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#17-signed-get-and-typed-cancel-continuation)
 and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
 for exact hashes, commands and scope. Revalidate Cancel before choosing the next
 original-owner operation; finite Send needs a separate stdin/replay/outcome audit.
@@ -558,7 +558,7 @@ Main is **25 ahead / 0 behind** recorded origin/main f33c8c2. Current scope is
 empty owned index**. All six owned durable jobs are terminal, fully read and ACKed.
 No push/fetch or second commit; unrelated/UX work and staging stayed opaque.
 
-Use [comprehensive §16](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#16-signed-ackfinish-and-typed-get-continuation)
+Use [comprehensive §16](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#16-signed-ackfinish-and-typed-get-continuation)
 and the latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
 for exact hashes, commands, paths and remaining gates. Revalidate this slice before
 selecting another concrete original-owner operation; typed Cancel still needs its
@@ -567,7 +567,7 @@ own replay/cancellation/outcome audit. Broader HP-1–3/V1–V7 remain open.
 ## Prior typed Finish implementation checkpoint — 2026-11-30
 
 Typed Through-ACK and Finish are validated and uncommitted. The current
-[comprehensive continuation §15](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#15-typed-finish-continuation)
+[comprehensive continuation §15](../archive/2026-q4/notes/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-11-30.md#15-typed-finish-continuation)
 and latest [live-plan TODO](../plans/live-programmable-harness-2026-11-28/TODO.md)
 carry exact source hashes, executed commands, corrected fixtures and remaining gates.
 The earlier sections below remain historical checkpoint evidence.
@@ -2528,16 +2528,16 @@ the current plan and this checkpoint supersede their pending-resolver instructio
 No commit, push, release, reserved UX inspection or frozen Sandbox change in this turn.
 
 Previous Phase-3, Phase-1 and R6 comprehensive handoffs remain historical design/implementation provenance:
-- [November 27 late comprehensive](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md)
-- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md)
-- [November 27 earlier next-agent prompt](AW-DL200-PHASE3-NEXT-AGENT-2026-11-27.md)
-- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md)
-- [November 26 next-agent prompt](AW-DL200-PHASE3-NEXT-AGENT-2026-11-26.md)
-- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25.md)
-- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24-LATE.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24-LATE.md)
-- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24.md](AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24.md)
-- [AW-DL200-PHASE1-FULL-COMPREHENSIVE-HANDOFF-2026-11-23.md](AW-DL200-PHASE1-FULL-COMPREHENSIVE-HANDOFF-2026-11-23.md)
-- [AW-DL200-R6-FULL-COMPREHENSIVE-HANDOFF-2026-11-22.md](AW-DL200-R6-FULL-COMPREHENSIVE-HANDOFF-2026-11-22.md)
+- [November 27 late comprehensive](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md)
+- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27.md)
+- [November 27 earlier next-agent prompt](../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27.md)
+- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-26.md)
+- [November 26 next-agent prompt](../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-26.md)
+- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25.md](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-25.md)
+- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24-LATE.md](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24-LATE.md)
+- [AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24.md](../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-24.md)
+- [AW-DL200-PHASE1-FULL-COMPREHENSIVE-HANDOFF-2026-11-23.md](../archive/2026-q4/notes/AW-DL200-PHASE1-FULL-COMPREHENSIVE-HANDOFF-2026-11-23.md)
+- [AW-DL200-R6-FULL-COMPREHENSIVE-HANDOFF-2026-11-22.md](../archive/2026-q4/notes/AW-DL200-R6-FULL-COMPREHENSIVE-HANDOFF-2026-11-22.md)
 
 Normative R6 design:
 - [README](../plans/dl200-unified-jobs-agent-events-2026-11-20/README.md)

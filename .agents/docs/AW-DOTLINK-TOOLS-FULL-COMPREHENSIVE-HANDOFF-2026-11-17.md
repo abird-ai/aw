@@ -63,13 +63,13 @@ Initially AW ported useful dotlink tool semantics. Two code implementations woul
 
 | Period/phase | What happened / decision | Source of detailed record |
 | --- | --- | --- |
-| Sep–Oct 2026, AW foundation | Original Agent/Turn lifecycle, Store, runtime, tools/permissions, source/journal authority, workspace/agent views. Do **not** reinterpret a model-facing tool as its own authority source. | AW .agents/docs/AW-COMPREHENSIVE-HANDOFF-2026-10-19.md; .agents/docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md sections 2–5 |
+| Sep–Oct 2026, AW foundation | Original Agent/Turn lifecycle, Store, runtime, tools/permissions, source/journal authority, workspace/agent views. Do **not** reinterpret a model-facing tool as its own authority source. | AW .agents/archive/2026-q4/notes/AW-COMPREHENSIVE-HANDOFF-2026-10-19.md; .agents/archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md sections 2–5 |
 | Oct 25–29, dotlink-native hardening | Reviewed dotlink native `ls/grep/read/write/edit/patch/bread/bwrite/bedit`, safe path/FD handling, mutation staging, byte budgets, symlinks, file types, replay and shell. | AW .agents/plans/dotlink-tool-port/README.md, PARITY-AUDIT-2026-10-31.md, PORT-RESULTS-2026-10-30.md; dotlink's native-tool plans |
 | Oct 26–31, AW native port | Landed dotlink-style native tooling inside AW's existing Agent and platform backends; `find` is not a separate advertised model operation. Commit **7ce39d9** is the native port anchor. Fixed grep ranking/pagination/context/ignore behavior, read offset/binary checks, staged writes/patches/binary edits and Unix/Windows correctness. | AW .agents/plans/dotlink-tool-port/{README,TODO}.md, NEXT-FIVE*, NEXT-TEN*, REVIEW-FIX* |
 | Oct 30–31, DL-150 design | Sealed compact text result, 25 canonical operation identities, Graph and durable-job semantics, explicit file vs dir search and bounded work. `c34ea5a`, `81a54ce` and later sealed snapshots are **historical design anchors**, not a reason to replace current source. | AW dotlink-tool-port/reference/DL150-SEALED-*.md, SHARED-TOOLSET-2026-10-30.md; dotlink AI-native filesystem plan |
 | Oct 31–Nov 9, extraction **A0–A8** | Renamed `aw-tools-core → aw-tools`, the former AW-specific `aw-tools → aw-tools-adapter`; moved canonical filesystem/Graph/mutation/private output and `JobManager` into shared core; kept AW Process/PTY, policy/journal and projection in adapter. Hardening covers A1 rename, A2 adapter thinning, A3 native path safety, A4 mutation/private lifecycle, A5 shared Jobs, A6 AW binding, A7 consumer readiness, A8 dotlink cutover. | AW .agents/plans/dotlink-tool-port/SHARED-AW-TOOLS-CONVERGENCE-2026-10-31.md; TODO.md; dotlink .agents/plans/dotlink-ai-native-filesystem-2026-10-31/FULL-COMPREHENSIVE-HANDOFF-2026-11-09.md |
 | Nov 9 convergence | AW final reviewed historical baseline `4a23e92`; dotlink cutover `b31683c` to shared AW tool source. Consolidated shared limits, Graph footprints, Job admission, dynamic narrowing and security reviews. | AW dotlink-tool-port/TODO.md and reference handoff; Git history |
-| Nov 10–14 unified Jobs/Agent design | Replaced overlapping batch/Agent/workflow abstractions with one unified Jobs runtime and Graph; canonical IDs `/d:<id>/i:<id>/p:<id>/a:<id>`, host-local aliases and scoped refs; actor/wake/control semantics, policy/envelope, typed execution strategies. After design checkpoint `890e9a3`, AW implementation landed at `0a6c6a0`; dotlink bridge/replay landed at `c90a660`. | AW .agents/docs/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md; AW unified runtime plans; dotlink .agents/docs/CURRENT_HANDOFF.md |
+| Nov 10–14 unified Jobs/Agent design | Replaced overlapping batch/Agent/workflow abstractions with one unified Jobs runtime and Graph; canonical IDs `/d:<id>/i:<id>/p:<id>/a:<id>`, host-local aliases and scoped refs; actor/wake/control semantics, policy/envelope, typed execution strategies. After design checkpoint `890e9a3`, AW implementation landed at `0a6c6a0`; dotlink bridge/replay landed at `c90a660`. | AW .agents/archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md; AW unified runtime plans; dotlink .agents/docs/CURRENT_HANDOFF.md |
 | Nov 14–15 parallel dotlink **0.16 / 0.17.1** | Independent release lines kept evolving from dotlink's older implementation. **Decision: do not rebase main onto 0.17.x**; selectively port operational improvements (phases 1–3), **leave AW tool design last**. | dotlink .agents/docs/RELEASE-017-OPERATIONS-PORT-2026-11-15.md; Git tags `v0.16.8`, `v0.17.1` |
 | Nov 15 selective operational port | Config/schema v12 + migration, NixOS, CLI/env precedence and no-tunnel, response-window/progress behavior, verification and iterative security fixes moved to main without importing release-line `job_*` or its JobManager. Pushed in `44b4bee`; later local `6723e3e` drops abird cache kind. | dotlink RELEASE-017-OPERATIONS-PORT-2026-11-15.md, corresponding sources/tests; Git log |
 | Nov 15 AW builder and receipts | Implemented immutable configurable Toolset, per-tool metadata hooks, grep limits, Job profiles and typed compact receipts in shared AW; selected focused single-file `edit` + Graph. Merged `0d2b4e3`, AW HEAD `7d09d5f`. | AW .agents/plans/ai-native-toolset-builder-2026-11-15/{README,DESIGN,TODO}.md; .agents/docs/CURRENT_HANDOFF.md |
@@ -346,8 +346,8 @@ Dotlink before/after a reviewed pin (avoid running wide suites if compiler envir
 - `.agents/plans/dotlink-tool-port/reference/DL150-SEALED-*.md` — sealed earlier model-side spec snapshots; do not override newer accepted decisions.
 - `.agents/plans/ai-native-toolset-builder-2026-11-15/{README.md,DESIGN.md,TODO.md}` — builder profiles, metadata hooks, edit Option A, receipts, exact B/R/P checkpoints and B6 product follow-ups.
 - `.agents/plans/ai-native-tool-output-grep-2026-11-15/{README.md,DESIGN.md,TODO.md}` — **authoritative current shared Job/output/grep plan** and detailed every-post-merge checkpoint tests.
-- `.agents/docs/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md` — original unified Jobs/Agent/authority design and implementation lineage.
-- `.agents/docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md` — broader AW product/Workspace context, not current Job status.
+- `.agents/archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md` — original unified Jobs/Agent/authority design and implementation lineage.
+- `.agents/archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md` — broader AW product/Workspace context, not current Job status.
 - `.agents/docs/CURRENT_HANDOFF.md` — older post-merge review status; newer Job plan and live source supersede its recorded open wait work.
 
 ### dotlink sources/historical plans
@@ -461,23 +461,23 @@ This is a **source-linked index generated from the existing plan/handoff heading
 
 ### Unified Jobs/Agent foundational decision sections
 
-- L25: [0. Immediate state — do not edit before reading](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L89: [1. Exact reading order for the next agent](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L138: [2. Historical lineage — why the current design looks like this](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L281: [3. Permanent architecture and decision record](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L639: [4. Current AW implementation reality](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L809: [5. Current dotlink D1 implementation reality](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L908: [6. Final exact cross-repo pin — complete](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L963: [7. Runtime completion and final qualification](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1057: [8. Validation discipline](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1087: [9. Git and concurrent-work safety](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1114: [10. Source map for the next implementation agent](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1156: [11. Known decision boundaries / do not improvise](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1178: [12. What not to do next](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1194: [13. Next coherent work sequence](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1210: [14. Copy/paste prompt for the next agent](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1221: [15. Archival/reference map](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
-- L1244: [16. Accuracy rule for future handoffs](UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L25: [0. Immediate state — do not edit before reading](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L89: [1. Exact reading order for the next agent](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L138: [2. Historical lineage — why the current design looks like this](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L281: [3. Permanent architecture and decision record](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L639: [4. Current AW implementation reality](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L809: [5. Current dotlink D1 implementation reality](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L908: [6. Final exact cross-repo pin — complete](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L963: [7. Runtime completion and final qualification](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1057: [8. Validation discipline](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1087: [9. Git and concurrent-work safety](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1114: [10. Source map for the next implementation agent](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1156: [11. Known decision boundaries / do not improvise](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1178: [12. What not to do next](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1194: [13. Next coherent work sequence](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1210: [14. Copy/paste prompt for the next agent](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1221: [15. Archival/reference map](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
+- L1244: [16. Accuracy rule for future handoffs](../archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md)
 
 *Indexed 17 section headings from this authority file.*
 

@@ -814,7 +814,7 @@ AgentBuilder::tool_policy(ToolPolicy) now defaults to resource ceilings of 16 co
 
 Source grant/actor/site/epoch and provider binding are rechecked after durable intent and before results are disclosed. Results and after_tool hooks are processed in proposal order. The canonical full/minimal native CLI uses --tools-parallel model|off, --tools-parallel-limit 16 by default and optional stricter read/Bash limits. Current native read schemas expose parallel:boolean for read, ls, grep and bread, and the trusted Bash/PowerShell schema also exposes it; mutations are serial
 barriers. Current native schemas additionally expose dotlink's shell input
-options, conditional atomic write preconditions and bounded discovery knobs. Earlier builds also advertised a separate find tool; recursive ls supersedes it. The alloc-only kernel still has zero Tokio/OS dependencies; aw-embedded stays explicitly host-driven and sequential. Result bytes are apportioned across the existing 1MiB context/trace cap and are explicitly marked truncated rather than rejecting all 16 small calls because of imaginary maximum-size outputs. See [accepted history](../plans/accepted-history/TODO.md).
+options, conditional atomic write preconditions and bounded discovery knobs. Earlier builds also advertised a separate find tool; recursive ls supersedes it. The alloc-only kernel still has zero Tokio/OS dependencies; aw-embedded stays explicitly host-driven and sequential. Result bytes are apportioned across the existing 1MiB context/trace cap and are explicitly marked truncated rather than rejecting all 16 small calls because of imaginary maximum-size outputs. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ---
 
@@ -826,7 +826,7 @@ A separate aw-embedded crate (--no-default-features --features alloc) is a real 
 
 Independent aw-embedded-example is a no_std fake firmware consumer that executes an actual provider→tool→receipt→answer turn. the removed aw_r8_embedded_smoke helper compiles both core-only and alloc cuts for wasm32v1-none, links the final no_std module with a **temporary host-owned allocator/panic handler**, checks that it imports **zero functions**, and runs that module in Node WebAssembly. crates/aw-agent-core/tests/portable_embedded_parity.rs compares an independently driven embedded event trace with an actual standard Agent provider/tool/journal invocation and checks failed receipt no-replay. Tested compiler/target and module digest are reported separately; neither these tests nor static musl establish a production native ELF/C-ABI/cross-toolchain firmware certification. No std/Tokio/HTTP, SecretStore, SQLite or libc import is added to the kernel or embedded crate.
 
-See [accepted history](../plans/accepted-history/TODO.md) and [independent no_std host example](../../examples/sdk-embedded/README.md). Hosted MCP/provider/UI/Session capabilities remain standard Rust; optional firmware work is tracked separately.
+See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) and [independent no_std host example](../../examples/sdk-embedded/README.md). Hosted MCP/provider/UI/Session capabilities remain standard Rust; optional firmware work is tracked separately.
 
 ---
 
@@ -840,11 +840,11 @@ The independent `aw-kernel-embed-example` is a core-only capability consumer; `a
 
 ## R5a MCP SDK integration (2026-10-09)
 
-Standard Rust consumers can depend on aw-mcp as an optional external-tool host layer. The official rmcp 3.5.0 client handles stdio/Streamable HTTP 2026/2025 negotiation, while aw-agent-core remains the only Agent ToolRegistry and effect/journal executor. aw_mcp::Options::parsed validates explicit server/grant selection; aw_mcp::inspect returns bounded ungranted names; aw_mcp::attach registers remote Tool objects through Agent::register_source_tool and permits only exact host-selected grants through Agent::permit_registered_source_tool. Local JSON Schema validation occurs before every tools/call; non-text/interactivity require future media adapters. All rmcp/transport/Reqwest crates remain std-only, never dependencies of core-only aw-agent-kernel. See [accepted history](../plans/accepted-history/TODO.md).
+Standard Rust consumers can depend on aw-mcp as an optional external-tool host layer. The official rmcp 3.5.0 client handles stdio/Streamable HTTP 2026/2025 negotiation, while aw-agent-core remains the only Agent ToolRegistry and effect/journal executor. aw_mcp::Options::parsed validates explicit server/grant selection; aw_mcp::inspect returns bounded ungranted names; aw_mcp::attach registers remote Tool objects through Agent::register_source_tool and permits only exact host-selected grants through Agent::permit_registered_source_tool. Local JSON Schema validation occurs before every tools/call; non-text/interactivity require future media adapters. All rmcp/transport/Reqwest crates remain std-only, never dependencies of core-only aw-agent-kernel. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## R5b deprecated SSE transport SDK boundary (2026-10-09)
 
-aw-mcp::Options adds --mcp-sse for explicit old MCP 2024-11-05 two-endpoint compatibility. The transport-only bridge feeds standard rmcp AsyncRwTransport and ClientLifecycleMode::Initialize with protocol version V_2024_11_05. The canonical Agent ToolRegistry/authorization/journal remain unchanged. Untrusted server-announced POST URIs must match scheme/host/port; transport/HTTP/TLS/stream tasks stay entirely in standard Rust aw-mcp. R5a modern HTTP and stdio remain independent and neither retries uncertain effects. See [accepted history](../plans/accepted-history/TODO.md).
+aw-mcp::Options adds --mcp-sse for explicit old MCP 2024-11-05 two-endpoint compatibility. The transport-only bridge feeds standard rmcp AsyncRwTransport and ClientLifecycleMode::Initialize with protocol version V_2024_11_05. The canonical Agent ToolRegistry/authorization/journal remain unchanged. Untrusted server-announced POST URIs must match scheme/host/port; transport/HTTP/TLS/stream tasks stay entirely in standard Rust aw-mcp. R5a modern HTTP and stdio remain independent and neither retries uncertain effects. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## Hosted Agent and journal boundary
 
@@ -867,7 +867,7 @@ Policy admission uses the caller's authenticated grant and the host's determinis
 
 ## Phase 11 — same API shape, tighter boundaries
 
-Current code preserves the same headless Agent/provider/tool/journal architecture and wire/schema versions. The [accepted history](../plans/accepted-history/TODO.md) adds sticky sink errors, post-intent account/source revalidation, summary invocation consistency checks and post-hook publication revalidation. A callback rejection now remains a failure even if a custom Provider incorrectly ignores it. Chat invocation records can report `stream_rejected`; do not interpret that as completion or verified billing. Summary failures expose no partial candidate.
+Current code preserves the same headless Agent/provider/tool/journal architecture and wire/schema versions. The [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) adds sticky sink errors, post-intent account/source revalidation, summary invocation consistency checks and post-hook publication revalidation. A callback rejection now remains a failure even if a custom Provider incorrectly ignores it. Chat invocation records can report `stream_rejected`; do not interpret that as completion or verified billing. Summary failures expose no partial candidate.
 
 Standalone SummaryExecutor registrations now obey the same extension name/count/uniqueness rules as AgentBuilder. Invalid/duplicate names that previously slipped through the standalone path now fail at construction. Compiled hooks/providers/journals remain trusted code, not a sandbox; denying output cannot undo external effects.
 

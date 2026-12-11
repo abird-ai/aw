@@ -4,7 +4,7 @@
 
 Schema4 adds durable Domain/Workspace/Machine/Fleet/AwNet-peer metadata while retaining the Phase12 owner lock and local SQLite ownership model. Every Session now has one `workspace_id`; existing Sessions are backfilled into the reserved `local` Workspace of their legacy-realm Domain and local Machine target. New FleetWorkspaces are virtual control-plane objects and new Sessions created in one pin its Fleet membership revision. No remote transport executes from these records yet.
 
-The migration does not rewrite historical principal strings, provider provenance, retry attempts or context dependencies. New code uses Domain terminology while `realm_id` remains legacy compatibility data. See [accepted history](../plans/accepted-history/TODO.md).
+The migration does not rewrite historical principal strings, provider provenance, retry attempts or context dependencies. New code uses Domain terminology while `realm_id` remains legacy compatibility data. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ---
 
@@ -178,7 +178,7 @@ Autonomous retry state must itself be durable (`due_at`, attempt count, backoff/
 
 Schema3 adds a semantic `commit_log`, branch-ref events, durable logical LLM operations, immutable attempt lineage, retry schedules/claims and UI recovery hints. A provider dispatch that may have happened survives process death as an unknown attempt; a retry is a new attempt, never replay or erasure of the old receipt. Interactive sessions require explicit retry. Autonomous policy may schedule a bounded retry only when no external-effect hazard blocks it. Completed results are persisted before branch attachment, so a stale branch CAS preserves the result with `attach_status=conflict` instead of discarding paid work.
 
-`owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../plans/accepted-history/TODO.md).
+`owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## Phase 38 / schema 21 — shared prompt draft state
 

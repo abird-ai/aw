@@ -44,7 +44,7 @@ These are child implementation modules of the same Rust `Ui` type, not parallel 
 
 The split is guarded by `cargo test --locked -p aw-workspace`, which checks method ownership and prevents the heavy command/input/async/render reducers from drifting back into the façade. Historical Workspace source checkers inspect the logical source set across the façade and these four partitions so their behavioral assertions remain valid after the move.
 
-See [accepted history](../plans/accepted-history/TODO.md).
+See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## Layout and surfaces
 

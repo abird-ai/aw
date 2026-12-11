@@ -133,7 +133,7 @@ Treat local `release/0.17` as a **read-only behavioral reference** and
 5. AW .agents/plans/017-shared-runtime-convergence-2026-11-18/DESIGN.md
 6. AW .agents/plans/017-shared-runtime-convergence-2026-11-18/AUDIT.md
 7. AW .agents/plans/017-shared-runtime-convergence-2026-11-18/TODO.md
-8. AW .agents/docs/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md
+8. AW .agents/archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md
 9. dotlink AGENTS.md
 10. dotlink .agents/docs/CURRENT_HANDOFF.md
 11. dotlink 017 README
@@ -1163,10 +1163,10 @@ Before editing:
 Historical deep context:
 
 - `.agents/docs/AW-DOTLINK-TOOLS-FULL-COMPREHENSIVE-HANDOFF-2026-11-17.md`
-- `.agents/docs/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md`
-- `.agents/docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md`
+- `.agents/archive/2026-q4/notes/UNIFIED-JOBS-AGENT-FINAL-HANDOFF-2026-11-14.md`
+- `.agents/archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md`
 - the superseded
-  `.agents/docs/AW-DOTLINK-017-FULL-COMPREHENSIVE-HANDOFF-2026-11-18.md`
+  `.agents/archive/2026-q4/notes/AW-DOTLINK-017-FULL-COMPREHENSIVE-HANDOFF-2026-11-18.md`
 
 Use those for history, not current refs/status.
 

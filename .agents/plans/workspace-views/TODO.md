@@ -5,7 +5,7 @@ Provenance: 5a8e90ae5000fdf5edeaea3fb90be21fec086de6
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
 Design and binding decisions: [README.md](README.md).
-Current full handoff: [10 December takeover and continuation order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first). The [November 15 handoff](../../docs/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md) is historical.
+Current full handoff: [10 December takeover and continuation order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first). The [November 15 handoff](../../archive/2026-q4/notes/AW-FULL-COMPREHENSIVE-HANDOFF-2026-11-15.md) is historical.
 
 ## Owner-priority checkpoint — 2026-12-10
 

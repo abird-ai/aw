@@ -6,7 +6,7 @@ Use canonical options only. For example: aw --state-memory-only --provider-profi
 
 The same typed Clap Arg IDs, short flags, value parsers, environment names, static defaults, source-bound tool permissions and durable Session checks remain authoritative. Offline aw cli schema now reports schema v2 with supported canonical flags only (no before, old_aliases or deprecated_aliases). The compiled feature cut determines which command paths and options are available through --help. For independent RPC clients, use aw rpc --agent-stdio with canonical provider/state options.
 
-This is a breaking source change; release/version decisions and unfinished qualification are tracked in [release readiness](../plans/release-readiness/TODO.md). Historical implementation is accepted at the [recorded Git checkpoint](../plans/accepted-history/TODO.md).
+This is a breaking source change; release/version decisions and unfinished qualification are tracked in [release readiness](../plans/release-readiness/TODO.md). Historical implementation is accepted at the [recorded Git checkpoint](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 
 ## Native terminal custody

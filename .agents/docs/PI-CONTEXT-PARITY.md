@@ -32,7 +32,7 @@ These are source findings, not compiled or end-to-end validated feature claims. 
 - [src/web.rs](../../src/web.rs), lines 569–584: Phase 9 team mode preserves the owned-only open guard before changing its participant view.
 - [crates/aw-store/migrations/001_initial.sql](../../crates/aw-store/migrations/001_initial.sql), lines 15–38: Persisted node kinds are root, prompt, turn and checkpoint; ancestry is single-parent and immutable. Adding a new node kind requires an actual migration.
 
-The [accepted checkpoint](../plans/accepted-history/TODO.md) retains this design history in Git. Current source and executable tests determine implementation behavior.
+The [accepted checkpoint](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) retains this design history in Git. Current source and executable tests determine implementation behavior.
 
 The important missing distinction is **replacement versus addition**. Current checkpoint projection discards older active messages in favor of the supplied summary while retaining raw history on disk. Inserting a summary of branch B through this method would not preserve branch A's full pre-import active context. A dedicated ordered context-import block is required; a string concatenation workaround loses provenance, audience constraints and event ordering.
 
