@@ -23,10 +23,34 @@ pub async fn compact(
             "current Agent actor/account differs from JSONL Session",
         ));
     }
+    // Compaction updates the current projection; it is not a Session switch.
+    let turn_journal = cursor.journal();
+    let scope = turn_journal
+        .invocation_scope()?
+        .ok_or(Error::Denied("missing JSONL journal scope"))?;
+    if scope.session_id != view.session.id
+        || scope.branch_id != view.branch.id
+        || agent
+            .execution_binding()
+            .is_some_and(|b| b.session_id() != scope.session_id || b.branch_id() != scope.branch_id)
+    {
+        return Err(Error::Denied(
+            "compaction target differs from bound Session/branch",
+        ));
+    }
+    if (agent.is_journaled() || agent.harness_execution_pin().is_some())
+        && (agent.journal_scope()?.as_ref() != Some(&scope)
+            || turn_journal.owner_incarnation().is_none()
+            || agent.journal_owner_incarnation() != turn_journal.owner_incarnation())
+    {
+        return Err(Error::Denied(
+            "compaction target differs from attached journal",
+        ));
+    }
     if let Some(request) = cursor.compaction_ready()? {
         let projected = cursor.apply_compaction(&request)?;
         let through = projected.compacted_through;
-        agent.load_history(projected, Some(cursor.journal()))?;
+        agent.load_history(projected, Some(turn_journal))?;
         return Ok(through);
     }
     if agent.needs_reconciliation() || view.history.needs_reconciliation {
@@ -65,7 +89,7 @@ pub async fn compact(
     }
     let projected = cursor.apply_compaction(&plan.request_id)?;
     let through = projected.compacted_through;
-    agent.load_history(projected, Some(cursor.journal()))?;
+    agent.load_history(projected, Some(turn_journal))?;
     Ok(through)
 }
 

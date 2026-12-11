@@ -114,6 +114,7 @@ struct Loaded {
 
 struct Inner {
     root: PathBuf,
+    incarnation: String,
     _owner_lock: File,
     gate: Mutex<()>,
 }
@@ -371,6 +372,7 @@ impl JsonlStore {
         Ok(Self {
             inner: Arc::new(Inner {
                 root,
+                incarnation: id("jsonl_owner")?,
                 _owner_lock: lock,
                 gate: Mutex::new(()),
             }),
@@ -1476,6 +1478,10 @@ impl TurnJournal for JsonlCursor {
             }
             Ok(())
         })
+    }
+
+    fn owner_incarnation(&self) -> Option<&str> {
+        Some(&self.store.inner.incarnation)
     }
 
     fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
