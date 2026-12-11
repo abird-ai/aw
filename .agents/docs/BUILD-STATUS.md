@@ -17,9 +17,19 @@ The architecture and security contracts remain in the live [State](STATE.md), [D
 
 ## Local worktree build cache
 
-On Linux with Cargo 1.95+, keep the primary checkout's `target/` warm. In the AW `nix develop` environment, ordinary `cargo build`, `test`, and `run` use `scripts/aw-cargo`. Outside it, use `git aw-cargo` on the configured L5 clone, or invoke the **primary checkout's** `scripts/aw-cargo` from the desired worktree (including older branches) or trusted AW source export. Plain Cargo outside this setup keeps its normal isolated default. No global Cargo settings or Git hooks are needed.
+Use plain Cargo, including in `nix develop`. Leave the primary checkout's warm
+`target/` alone. In a linked worktree, set an absolute `CARGO_TARGET_DIR` to the
+primary checkout's `.cache/build/<worktree-id>/` (never a relative path, which
+resolves against the CWD) and do not share `CARGO_BUILD_BUILD_DIR` with another
+checkout. Follow the [shared Rust rules](../../AGENTS.md#rust) for reflink
+seeding and the [scratch rules](../../AGENTS.md#worktrees-and-scratch) for
+cleanup. Keep kache where configured; do not assume it is active in every shell
+or that a reflink produces a cache hit.
 
-All these builds share the heavy intermediate files in `<primary>/target`; each checkout keeps its own final `target/debug/aw` or `target/release/aw`. The helper gives mutable workspace crates a source-tree-specific fingerprint; unmodified registry dependencies with matching features, flags, toolchain and profile can be reused. Keep local path dependencies in the workspace. Do **not** share a raw `CARGO_TARGET_DIR` across different source trees: alternating builds can report `Fresh` and run the wrong binary. Never use `cargo clean` in the primary checkout to retire one worktree. Explicit Cargo directory/wrapper settings take precedence. Clippy replaces the workspace wrapper; it and other external Cargo subcommands keep their normal local caches to avoid stale results.
+For probes that execute a built binary, take the path from Cargo's artifact
+output or pass the actual path via the probe's override (for example
+`AW_TEST_BINARY`). `cargo metadata --locked --no-deps --format-version 1` gives
+`target_directory` for the selected checkout and environment.
 
 ## Validate the current candidate
 

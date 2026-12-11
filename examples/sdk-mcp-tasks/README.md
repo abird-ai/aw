@@ -8,11 +8,20 @@ replacement operation key.
 
 ## Try it (Bash)
 
+Run the native debug examples from the workspace root. Resolve Cargo's target
+once in the same shell and checkout as the builds, after setting any
+worktree-specific `CARGO_TARGET_DIR`:
+
+```sh
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+```
+
 Build the client and a Tasks-capable AW from this checkout:
 
 ```sh
-scripts/aw-cargo build --locked --offline -j2 -p aw-cli --bin aw
-scripts/aw-cargo build --locked --offline -j2 -p aw-mcp-tasks-example
+cargo build --locked --offline -j2 -p aw-cli --bin aw
+cargo build --locked --offline -j2 -p aw-mcp-tasks-example
 ```
 
 Use an existing durable Session with **no other active owner**. Set `STATE_DIR`
@@ -23,7 +32,7 @@ returns `agent_ref`. Keep the same Store, exact branch, caller, configuration
 and working directory when reconnecting. Do not substitute “most recent.”
 
 ```bash
-client=(./target/debug/aw-mcp-tasks-example --aw "$PWD/target/debug/aw"
+client=("$target_dir/debug/aw-mcp-tasks-example" --aw "$target_dir/debug/aw"
         --state-dir "$STATE_DIR" --session-id "$SESSION_ID" --branch-id "$BRANCH_ID")
 # If necessary, append your existing --provider-profile and --model-id selection.
 # Choose and retain KEY once, before this real send; don't put secrets in argv.
@@ -68,8 +77,8 @@ make it a write-free Store opener.
 To exercise both paths without a live model, run the fixture twice:
 
 ```sh
-python3 examples/sdk-mcp-tasks/test_stdio.py --aw ./target/debug/aw --client ./target/debug/aw-mcp-tasks-example
-python3 examples/sdk-mcp-tasks/test_stdio.py --aw ./target/debug/aw --client ./target/debug/aw-mcp-tasks-example --deliver
+python3 examples/sdk-mcp-tasks/test_stdio.py --aw "$target_dir/debug/aw" --client "$target_dir/debug/aw-mcp-tasks-example"
+python3 examples/sdk-mcp-tasks/test_stdio.py --aw "$target_dir/debug/aw" --client "$target_dir/debug/aw-mcp-tasks-example" --deliver
 ```
 
 It uses an isolated Store and a loopback provider fixture. The first run drops

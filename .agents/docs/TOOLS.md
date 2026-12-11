@@ -70,8 +70,8 @@ For an ordinary Rust Agent, prepare `aw_tools_adapter::BashSandbox` with the lau
 The [Process check](../../crates/aw-process/tests/sandbox_repository.rs) and [Agent workflow](../../crates/aw-tools-adapter/tests/sandbox_bash.rs) use `AW_TEST_BWRAP`, `AW_TEST_BASH` and `AW_TEST_RUNTIME_DIRS`. Set the last to a colon-separated list of read-only runtime directories containing Bash, its loader and its libraries. Run these checks on a Linux worker that permits user namespaces and mounts.
 
 ```sh
-scripts/aw-cargo test --locked --offline -p aw-process --test sandbox_repository -- --ignored
-scripts/aw-cargo test --locked --offline -p aw-tools-adapter --test sandbox_bash -- --ignored
+cargo test --locked --offline -p aw-process --test sandbox_repository -- --ignored
+cargo test --locked --offline -p aw-tools-adapter --test sandbox_bash -- --ignored
 python3 examples/sdk-client/test_sandbox_bash.py --aw target/debug/aw
 ```
 

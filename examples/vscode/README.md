@@ -205,10 +205,17 @@ explicit host reconciliation.
 
 ## Qualification
 
-From the repository root:
+Run the native debug examples from the workspace root. Resolve Cargo's target
+once in the same shell and checkout as the builds, after setting any
+worktree-specific `CARGO_TARGET_DIR`:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py --aw target/debug/aw
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+```
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py --aw "$target_dir/debug/aw"
 ```
 
 This runs the actual stock owner, CLI attachment, Node consumer, and loopback
@@ -222,7 +229,7 @@ shell launcher) and use a host with Xvfb:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_editor_selection.py \
-  --aw target/debug/aw --vscode /absolute/path/to/VSCode-linux-x64/code
+  --aw "$target_dir/debug/aw" --vscode /absolute/path/to/VSCode-linux-x64/code
 ```
 
 The optional run creates a disposable profile and development host with a
@@ -242,7 +249,7 @@ runtime, Python and Xvfb, run:
 
 ```sh
 AW_GIT="$(command -v git)" AW_TEST_VSCODE=/absolute/path/to/code \
-  scripts/aw-cargo test --locked --offline -p aw-cli --test native_source_rpc \
+  cargo test --locked --offline -p aw-cli --test native_source_rpc \
   configured_construction_and_retention_stdio_use_original_owners -- --nocapture
 ```
 
@@ -258,9 +265,9 @@ fixture and desktop runner:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_web_steer.py \
-  --aw target/debug/aw --native
+  --aw "$target_dir/debug/aw" --native
 PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_web_steer.py \
-  --aw target/debug/aw --vscode /absolute/path/to/code
+  --aw "$target_dir/debug/aw" --vscode /absolute/path/to/code
 ```
 
 The native branch verifies stale targets, original keyed receipt lookup
@@ -270,10 +277,10 @@ the active Agent. Both verify the original delivery after owner restart.
 
 
 The same optional desktop runner exercises queued follow-ups and required
-question decisions. Use `test_web_followup.py --aw target/debug/aw --native
+question decisions. Use `test_web_followup.py --aw "$target_dir/debug/aw" --native
 --restart` for the original pending Input cold-resume path, and
-`test_web_followup.py --aw target/debug/aw --vscode /path/to/code` for
-desktop queue/settlement. `test_web_question.py --aw target/debug/aw
+`test_web_followup.py --aw "$target_dir/debug/aw" --vscode /path/to/code` for
+desktop queue/settlement. `test_web_question.py --aw "$target_dir/debug/aw"
 --required answer|skip --vscode /path/to/code` selects either real
 desktop decision (substitute one value for `answer|skip`). Both reuse
 the existing private Process/provider fixtures.

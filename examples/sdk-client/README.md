@@ -8,13 +8,22 @@ cargo run --locked -p aw-owner-client-example -- /absolute/private/owner.sock
 
 This accesses the existing owner's configured accounts and history. It is not a user-device inference bridge, a credential transfer, or a multi-user login.
 
+Run the native debug examples from the workspace root. Resolve Cargo's target
+once in the same shell and checkout as the builds, after setting any
+worktree-specific `CARGO_TARGET_DIR`:
+
+```sh
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+```
+
 ## Create and recover a private child
 
 Start a persistent Linux owner with its usual Session and provider configuration and `--server-control --server-control-writes agents.create`. Save the parent's canonical origin and the creation key before sending. The Rust commands below print the durable creation receipt.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
-observe=target/debug/examples/observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
+observe="$target_dir/debug/examples/observe_turn"
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 "$observe" "$SOCKET" "$origin" --create-agent "$CREATE_KEY" 'Private reviewer'
 "$observe" "$SOCKET" "$origin" --recover-create "$CREATE_KEY"
@@ -251,8 +260,8 @@ For MCP, attach with `--mcp-profile harness --mcp-writes harnesses.activate --mc
 Run the application’s reviewer against the stock owner and Rust observer. The fixture reads a workspace file, invokes a separately running MCP server and checks an undeclared write. It also exercises a sibling using the same revision and restores the original child after the owner withdraws the external grant.
 
 ```sh
-scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
-python3 -B examples/sdk-client/test_owner_harness.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_harness.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 ## Recover siblings sharing a Tool root
@@ -262,8 +271,8 @@ On the running owner, create each child with its own saved creation key and init
 On graceful shutdown, the admitted Turn can finish and a waiting Input stays in the Store. After reopening the same parent, a receipt lookup with writes disabled leaves that Input pending. To resume it, use an owner with `agents.create` and `--server-control-create-task`, then repeat the original create command with the same key, title and task. The worker runs the existing Input. After settlement, `--resume-child` and `--mcp-child-turn` use each child's own creation key to read its result.
 
 ```sh
-scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
-python3 -B examples/sdk-client/test_owner_siblings.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_siblings.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 The writer edits a workspace file. Once its Turn settles, the application reads its answer and saves it as the editor's initial task in SQLite, together with the source Turn, parent origin, creation key and selected harness revision. The reviewer is using the shared root when the editor is published. The application loses the editor's creation reply, and the owner shuts down with its initial Input still pending.
@@ -279,14 +288,14 @@ The application preserves ordinary nonblank answers verbatim. A direct send cann
 The example discards the send reply, recovers the accepted Input through `aw_operations_get` at the original parent, and reads the second Turn with the child’s creation key and the saved send key. Rust and MCP check the original children, Inputs, admitted revisions and Turns. The loopback provider handles one request per child. [Consumer source](test_owner_join.py)
 
 ```sh
-scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
-python3 -B examples/sdk-client/test_owner_join.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_join.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 To exercise a concurrent change, run the [binding workflow](test_owner_join_binding.py) with the same binaries.
 
 ```sh
-python3 -B examples/sdk-client/test_owner_join_binding.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+python3 -B examples/sdk-client/test_owner_join_binding.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 One review Input is already queued when a second coordinator saves its decision. Another client switches the reviewer away and back to the same harness revision and digest. A fresh send from the second checkpoint gets a conflict. Its key has no receipt and the first Input is still the only one queued. When that Input runs, Rust and MCP can recover its answer. The first coordinator withholds the review because the Turn was admitted under the later binding generation.
@@ -308,8 +317,8 @@ On the write-enabled reopen, the application replays the taskless creation and o
 On a native foreground run, the owner can grant delegation with `--subagent-enabled` and expose the `harness` tool with `--tools-allow harness`. The parent model prepares a harness, then passes the returned `revision` as `harness_revision` to `agent` along with the child's first task. The child runs that task under the selected revision and the parent's delegation budget. The example runs twice with a loopback provider. The caller supplies review instructions in one Store and planning instructions in another. Both children use the same constructor, receive one child model attempt and have a positive tool-call limit. The owner sets `--subagent-tools off`. Even with `tools: ["read"]` in its definition, the child receives zero tool declarations.
 
 ```sh
-scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
-python3 -B examples/sdk-client/test_owner_delegation.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+python3 -B examples/sdk-client/test_owner_delegation.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 After the foreground run exits, `aw session show` recovers the parent's tool results and `aw subagent list --output-json` reports the child relation, payer, allocation and usage. The example reads the admitted revision and answer through standalone MCP Inspect on the original parent, then reopens the child's Session with Turn reads and checks the same result with the Rust observer.
@@ -319,10 +328,10 @@ After the foreground run exits, `aw session show` recovers the parent's tool res
 Start a persistent Linux owner with its configured provider and `--server-control --server-control-turns --server-control-writes agents.send`. Save the operation key and bound Agent ref before submitting.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
-target/debug/examples/observe_turn "$SOCKET" "$origin" --send "$SEND_KEY" 'Summarize this Session.'
-target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
+"$target_dir/debug/examples/observe_turn" "$SOCKET" "$origin" --send "$SEND_KEY" 'Summarize this Session.'
+"$target_dir/debug/examples/observe_turn" "$SOCKET" "$origin" --resume-run "$SEND_KEY"
 ```
 
 The first command to the observer returns an Input receipt. The second looks up that key and reads the exact Turn once the queue reports settlement. A web prompt and a direct Input share the same foreground Agent. While an Input is running, the browser shows the Agent as working and the composer holds the draft. A fresh request refused with `conflict/not_started` can use its original key when the Agent is free.
@@ -346,9 +355,9 @@ Negotiate MCP 2026-07-28 with the Tasks extension. Save the `taskId` from `aw_ag
 Save the operation key before submitting `agents.send` on the original queue-driving connection. After reopening that SQLite Session with the same principal, the stock Linux owner can recover the Input and its Turn with writes disabled. Start the owner with `--server-control --server-control-turns --server-control-writes none`.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
-target/debug/examples/observe_turn "$SOCKET" "$origin" --resume-run "$SEND_KEY"
+"$target_dir/debug/examples/observe_turn" "$SOCKET" "$origin" --resume-run "$SEND_KEY"
 ```
 
 The example uses the bound Agent as both origin and target. It looks up the original key, then reads the exact Turn if the receipt is settled and Turn observation is available. On a receipt-only connection the returned submission still identifies the Input. Use the reported `admitted_harness` for the revision recorded on that Turn. For MCP Inspect, recover the same key with `aw_operations_get`, then open an attachment with `--mcp-turn TURN_REF` and call `aw_jobs_get`.
@@ -356,8 +365,8 @@ The example uses the bound Agent as both origin and target. It looks up the orig
 Run the recovery example from the repository root. It holds child provider calls open for observation and cancellation, recovers the original receipts and checks that replay leaves the next Turn running through completion.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-cli --bin aw
-python3 -B examples/sdk-client/test_owner_resume_run.py --aw target/debug/aw --observer target/debug/examples/observe_turn
+cargo build --locked -p aw-cli --bin aw
+python3 -B examples/sdk-client/test_owner_resume_run.py --aw "$target_dir/debug/aw" --observer "$target_dir/debug/examples/observe_turn"
 ```
 
 ## Page the bound Agent's Turn history
@@ -365,8 +374,8 @@ python3 -B examples/sdk-client/test_owner_resume_run.py --aw target/debug/aw --o
 Start the Linux owner with `--server-control --server-control-turn-history`. The example accepts a page size from 1 to 64 and an optional cursor. To follow a Turn through `jobs.get`, enable `--server-control-turns` on the owner as well.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
-observe=target/debug/examples/observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
+observe="$target_dir/debug/examples/observe_turn"
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 "$observe" "$SOCKET" "$origin" --turn-history 1
 "$observe" "$SOCKET" "$origin" --turn-history 1 "$NEXT_CURSOR" --max-pages 3
@@ -380,8 +389,8 @@ Each Rust command prints one JSON page per line. The default is one page. `--max
 Start the Linux owner with `--server-control --server-control-agent`. For a workflow that follows the discovered Turn through settlement, also enable `--server-control-turns`. Discover the bound Agent and read it directly.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
-observe=target/debug/examples/observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
+observe="$target_dir/debug/examples/observe_turn"
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 "$observe" "$SOCKET" "$origin" --active-turn
 ```
@@ -400,8 +409,8 @@ On MCP, call `aw_jobs_get` with the bound Agent ref. The snapshot carries the de
 Start the Linux owner with `--server-control --server-control-turns` and its usual Session options. An observer needs the private socket and a canonical Turn ref from that Agent. Save the ref and the opaque `version` returned by `jobs.get` to resume on a new connection.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example observe_turn
-observe=target/debug/examples/observe_turn
+cargo build --locked -p aw-owner-client-example --example observe_turn
+observe="$target_dir/debug/examples/observe_turn"
 "$observe" "$SOCKET" "$TURN_REF"
 "$observe" "$SOCKET" "$TURN_REF" "$VERSION" 15000
 ```
@@ -435,8 +444,8 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN_REF" \
 The Linux workflow uses a local provider fixture to observe and cancel running Turns, recover a dropped cancellation reply and let a later Turn finish after a delayed request for its predecessor.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-cli --bin aw
-python3 -B examples/sdk-client/test_owner_turn.py --aw target/debug/aw --observer "$observe"
+cargo build --locked -p aw-cli --bin aw
+python3 -B examples/sdk-client/test_owner_turn.py --aw "$target_dir/debug/aw" --observer "$observe"
 ```
 
 ## Copy a finite output stream
@@ -446,8 +455,8 @@ The `copy_finite` example copies a finite node’s output into an application-ow
 Start the Linux owner with `aw agent --server-control --server-socket "$SOCKET"` and its usual Session, provider and tool options. Use an absolute socket path inside a private, user-owned directory. For a shell Process, select the original Bash tool grant. In another terminal, discover the Agent once and save its ref with the node ref for reconnects.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example copy_finite
-copy=target/debug/examples/copy_finite
+cargo build --locked -p aw-owner-client-example --example copy_finite
+copy="$target_dir/debug/examples/copy_finite"
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 "$copy" --pages 64 "$COPY_DB" "$HOST_CALLER" "$origin" "$NODE_REF" stdout --socket "$SOCKET"
 ```
@@ -467,9 +476,9 @@ When the writer has finished and all bytes are copied, export the raw stream to 
 To exercise the stock Linux owner with its Rust, CLI and MCP clients, build the example as above and run the following with Bash and Python 3 on `PATH`. The first test starts a real `aw agent` with a local fixture provider. Separate MCP Work connections can send stdin, cancel a Job, or acknowledge output on that same owner. A Process and a Graph node consume UTF-8 input and EOF. The test recovers lost replies by their original keys, observes the Graph settle after cancellation, and finishes the 32,771-byte binary copy through the Rust client. The second test exercises lost ACK replies and cold Store recovery.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-cli --bin aw
-python3 examples/sdk-client/test_owner_copy.py --aw target/debug/aw --copy "$copy"
-AW_COPY_FINITE_EXAMPLE="$PWD/$copy" scripts/aw-cargo test --locked -p aw-cli \
+cargo build --locked -p aw-cli --bin aw
+python3 examples/sdk-client/test_owner_copy.py --aw "$target_dir/debug/aw" --copy "$copy"
+AW_COPY_FINITE_EXAMPLE="$copy" cargo test --locked -p aw-cli \
   --features client,mcp-server --test jobs_list copy_finite:: -- --ignored
 ```
 
@@ -480,13 +489,13 @@ The `durable_changes` example can register a recursive directory watch on Linux 
 Start `aw agent` with `--server-control --server-control-register-watch --server-control-watch-events --server-socket "$SOCKET"` and the usual Session and provider options. Select `--tools-mode read-only --tools-allow read --tools-root "$SOURCE"` for the native file grant. In another terminal, select an existing Turn belonging to that Agent. Save its canonical ref and a stable registration key before creating the watch.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example durable_changes
+cargo build --locked -p aw-owner-client-example --example durable_changes
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 # Use the id of an existing Turn from aw attach --server-socket "$SOCKET" --attach-snapshot.
 turn="$origin/t:$TURN_ID"
 WATCH_KEY=histate:src
-target/debug/examples/durable_changes --register "$SOCKET" "$turn" "$WATCH_KEY" .
-target/debug/examples/durable_changes "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
+"$target_dir/debug/examples/durable_changes" --register "$SOCKET" "$turn" "$WATCH_KEY" .
+"$target_dir/debug/examples/durable_changes" "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
   aw attach --server-socket "$SOCKET" --attach-control-stdio "$origin"
 ```
 
@@ -495,7 +504,7 @@ target/debug/examples/durable_changes "$STATE_DB" "$HOST_CALLER" "$origin" "$WAT
 To run the Session as a foreground stdio owner instead, use its original state directory, working directory and tool configuration.
 
 ```sh
-scripts/aw-cargo run --locked -p aw-owner-client-example --example durable_changes -- \
+cargo run --locked -p aw-owner-client-example --example durable_changes -- \
   --follow "$STATE_DB" "$HOST_CALLER" "$ORIGIN_AGENT_REF" "$WATCH_KEY" -- \
   aw rpc --agent-stdio --session-id "$SESSION_ID" --state-dir "$AW_STATE" \
     --tools-mode read-only --tools-allow read,fs_watch --tools-root "$SOURCE" \
@@ -516,7 +525,7 @@ The example retains reconciliation work. The application owns file reads, deleti
 Add `--server-control-writes events.subscribe` to the watch-enabled owner command. Save a new operation key for each change to delivery. The example resolves the subject from the original `WATCH_KEY` and selects its bound Agent as the recipient.
 
 ```sh
-changes=target/debug/examples/durable_changes
+changes="$target_dir/debug/examples/durable_changes"
 "$changes" --delivery "$SOCKET" "$origin" "$WATCH_KEY" enable "$ENABLE_KEY"
 # Drain from the application's saved checkpoint, including changes recorded before enable.
 "$changes" "$STATE_DB" "$HOST_CALLER" "$origin" "$WATCH_KEY" -- \
@@ -531,7 +540,7 @@ A new generation starts at the current Event position. Repeating the original en
 Save the `ref` printed by `--register` as `SOURCE_REF`. With watch replay enabled, query the source's current status. To allow cancellation, also start the owner with `--server-control-writes jobs.cancel`. Save a cancellation key before submitting the call.
 
 ```sh
-changes=target/debug/examples/durable_changes
+changes="$target_dir/debug/examples/durable_changes"
 "$changes" --status "$SOCKET" "$SOURCE_REF"
 # Use the version from that response to compare against the same Job.
 "$changes" --status "$SOCKET" "$SOURCE_REF" "$VERSION"
@@ -544,8 +553,8 @@ The cancellation response is a keyed receipt. If it is lost, recover it with `op
 To exercise independent watches, lost subscription and cancellation replies, recipient delivery, withdrawal and replay after settlement, build `aw` and `durable_changes`, then run the stock-owner workflow.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes
-python3 examples/sdk-client/test_owner_changes.py --aw target/debug/aw --changes target/debug/examples/durable_changes
+cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example durable_changes
+python3 examples/sdk-client/test_owner_changes.py --aw "$target_dir/debug/aw" --changes "$target_dir/debug/examples/durable_changes"
 ```
 
 ## Resume an alarm by its saved key
@@ -553,8 +562,8 @@ python3 examples/sdk-client/test_owner_changes.py --aw target/debug/aw --changes
 Start the Linux owner with `--server-control --server-control-register-alarm --server-control-alarms --server-socket "$SOCKET"` and its usual Session and provider options. Select an existing Turn on the bound Agent. Save its origin, the alarm registration key and the UTC Unix deadline in milliseconds. The example submits a one-shot alarm with wake disabled.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-owner-client-example --example alarm
-alarm=target/debug/examples/alarm
+cargo build --locked -p aw-owner-client-example --example alarm
+alarm="$target_dir/debug/examples/alarm"
 origin=$(aw attach --server-socket "$SOCKET" --attach-control-origin)
 # Use the id of an existing Turn from aw attach --server-socket "$SOCKET" --attach-snapshot.
 turn="$origin/t:$TURN_ID"
@@ -595,8 +604,8 @@ Use `aw_jobs_cancel` with the alarm’s exact `ref`, the cancellation `operation
 To exercise both consumers against a stock owner with a local provider fixture, build the binaries and run the workflow on Linux.
 
 ```sh
-scripts/aw-cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example alarm
-python3 -B examples/sdk-client/test_owner_alarm.py --aw target/debug/aw --alarm target/debug/examples/alarm
+cargo build --locked -p aw-cli --bin aw -p aw-owner-client-example --example alarm
+python3 -B examples/sdk-client/test_owner_alarm.py --aw "$target_dir/debug/aw" --alarm "$target_dir/debug/examples/alarm"
 ```
 
 
@@ -609,7 +618,7 @@ set `AW_TEST_BWRAP`, `AW_TEST_BASH` and `AW_TEST_RUNTIME_DIRS` as for
 checkout. Run:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw target/debug/aw
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw "$target_dir/debug/aw"
 ```
 
 The fixture rejects a wrong commit, ignored foreign file and writable
@@ -626,7 +635,7 @@ To exercise hard owner loss during the repair, use the same fixture
 and runtime with `--owner-loss`:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw target/debug/aw --owner-loss
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_hosted_task.py --aw "$target_dir/debug/aw" --owner-loss
 ```
 
 The test observes a live short stdout page and a journaled running
@@ -707,7 +716,7 @@ The optional real-worker regression uses the same Linux guest/runtime
 requirements as the preceding fixture:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_draft_pr.py --aw target/debug/aw
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_draft_pr.py --aw "$target_dir/debug/aw"
 ```
 
 It stages only the reviewed repair in an independent disposable clone,
@@ -755,7 +764,7 @@ the linked settled result, not a provider retry.
 ## Qualify the production protected remote Workspace
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw"
 ```
 
 Optional Linux loopback integration: two independent durable AwNodes,
@@ -782,7 +791,7 @@ Optional shipping-renderer exercise (Node with built-in WebSocket,
 Chrome and Xvfb installed):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --chrome "$(command -v google-chrome)"
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw" --chrome "$(command -v google-chrome)"
 ```
 
 The same private two-node fixture seeds one local Session with a
@@ -798,7 +807,7 @@ for the executed renderer checkpoint and remaining gates.
 Optional actual native Workspace TTY (Linux, no Chrome required):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --native
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw" --native
 ```
 
 The stock fixture additionally issues a fresh grant for the native
@@ -817,7 +826,7 @@ and [§17](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#17-native-
 Optional protected Agent/member reader API exercise:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --agents
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw" --agents
 ```
 
 Seeds actual committed history using a private loopback fake provider,
@@ -830,7 +839,7 @@ or additional model call. See [§18](../../.agents/plans/workspace-views/REMOTE-
 The optional shipping renderers are also qualified:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --agents --agent-chrome "$(command -v google-chrome)" --agent-native
+PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw" --agents --agent-chrome "$(command -v google-chrome)" --agent-native
 ```
 
 Use the existing private Chrome/Xvfb font configuration on L5. Native

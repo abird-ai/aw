@@ -1,6 +1,6 @@
 //! Explain a pinned recipe's decisions and compare them with admitted Turn evidence
 //! and actual fixture messages. All three branches inherit the same Turn.
-//! Run: `scripts/aw-cargo run --locked --offline -j2 -p aw-context-example --example recent_pinned`.
+//! Run: `cargo run --locked --offline -j2 -p aw-context-example --example recent_pinned`.
 use aw_agent_core::{
     context_program::{PinnedContextDecision, RecentPinnedContext},
     Agent, AgentOptions, CompletionFuture, CompletionMeta, ContextFuture, ContextInput,

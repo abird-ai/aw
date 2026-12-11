@@ -30,15 +30,6 @@ in
     AW_GIT = "${pkgs.git}/bin/git";
     RUST_BACKTRACE = "1";
     AW_BASH = "${pkgs.bash}/bin/bash";
-    # Resolve per invocation: one shell may visit multiple linked worktrees.
-    shellHook = ''
-      aw_git_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)
-      aw_dev_bin="''${aw_git_dir%/.git}/scripts/dev-bin"
-      if [ -n "$aw_git_dir" ] && [ -x "$aw_dev_bin/cargo" ]; then
-        export AW_DEV_CARGO_BIN=${validationToolchain}/bin/cargo
-        export PATH="$aw_dev_bin:$PATH"
-      fi
-    '';
   };
   formatter = pkgs.nixfmt-rfc-style;
 }

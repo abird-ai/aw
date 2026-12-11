@@ -1,5 +1,5 @@
 //! Turn a draft into a changelog bullet: agree on the plan, format, review, emit.
-//! `scripts/aw-cargo run --locked --offline -j2 -p aw-host --features pipeline-strategy --example plan_work_review -- 3 '  Fixed the scrollbar.  '`
+//! `cargo run --locked --offline -j2 -p aw-host --features pipeline-strategy --example plan_work_review -- 3 '  Fixed the scrollbar.  '`
 //! Answer `yes`/`no` at each gate. One credit permits one `advance`, which may
 //! commit several steps. Credits never approve a gate. Rejection is terminal
 //! (zero repairs). The in-memory Store lasts until exit. No Agent or tool runs.
