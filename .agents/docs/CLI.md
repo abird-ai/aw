@@ -11,7 +11,7 @@ This is a breaking source change; release/version decisions and unfinished quali
 
 ## Native Agent references
 
-In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. Attached RPC clients use canonical refs instead.
+In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. A direct parent can queue work or request close on its delegated child, not on a sibling history fork in the child’s Session. Attached RPC clients use canonical refs instead.
 
 ## Native terminal custody
 

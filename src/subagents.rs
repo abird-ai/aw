@@ -7430,6 +7430,29 @@ mod tests {
             "fixture provider reports complete usage for every child Turn"
         );
 
+        let fork = store
+            .fork(
+                &actor,
+                &child_session,
+                "history-only",
+                &store.agent_get(&actor, &canonical).unwrap().history_head,
+            )
+            .unwrap();
+        let fork_binding = store
+            .agent_binding(&actor, &child_session, &fork.id)
+            .unwrap();
+        let fork_ref = format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            fork_binding.domain_handle,
+            fork_binding.identity_handle,
+            fork_binding.project_handle,
+            fork_binding.agent_handle
+        );
+        let fork_before = store.agent_get(&actor, &fork_ref).unwrap();
+        assert!(matches!(
+            store.subagent_for_child_branch(&actor, &child_session, &fork.id),
+            Err(Error::Denied(_))
+        ));
         let cancel_ctx = ToolContext {
             call_id: "close-stable-agent".into(),
             ..send_ctx
@@ -7493,6 +7516,28 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(get.content.contains(" agent closed "));
+        // The terminal no-op belongs to the original child, not every Agent in its Session.
+        let unchanged = aw_tools_adapter::agent_jobs::AgentJobRouter::cancel(
+            router.as_ref(),
+            &cancel_ctx,
+            aw_tools_adapter::agent_jobs::AgentJobCancel {
+                reference: format!("a:{}", child_binding.agent_handle),
+                revision: None,
+            },
+        )
+        .await;
+        let fork_close = aw_tools_adapter::agent_jobs::AgentJobRouter::cancel(
+            router.as_ref(),
+            &cancel_ctx,
+            aw_tools_adapter::agent_jobs::AgentJobCancel {
+                reference: fork_ref.clone(),
+                revision: None,
+            },
+        )
+        .await;
+        assert!(unchanged.unwrap().unwrap().content.ends_with(" unchanged"));
+        assert!(matches!(fork_close, Err(Error::Denied(_))));
+        assert_eq!(store.agent_get(&actor, &fork_ref).unwrap(), fork_before);
         let closed_root = store.delegation_root(&actor, &root_id).unwrap();
         assert_eq!(
             closed_root.active_children, 0,

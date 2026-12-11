@@ -2064,7 +2064,7 @@ impl Service {
         }
         let relation = self
             .store
-            .subagent_for_child_session(&self.owner, &self.session)?
+            .subagent_for_child_branch(&self.owner, &self.session, &self.branch)?
             .ok_or(Error::Denied(
                 "cross-Agent jobs_send target is not a durable delegated Agent",
             ))?;

@@ -2865,6 +2865,43 @@ impl SessionStore {
         child_session: &str,
     ) -> Result<Option<SubagentInfo>> {
         let c = self.connection()?;
+        Self::subagent_for_child_session_in(&c, actor, child_session)
+    }
+
+    /// Read the relation for an exact Agent. A history-only fork does not share it.
+    pub fn subagent_for_child_branch(
+        &self,
+        actor: &PrincipalId,
+        child_session: &str,
+        child_branch: &str,
+    ) -> Result<Option<SubagentInfo>> {
+        use crate::agent_owner::{authorize_permission, AgentKey};
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        authorize_permission(
+            &tx,
+            actor,
+            AgentKey::new(child_session, child_branch),
+            crate::AgentPermission::View,
+        )?;
+        let relation = Self::subagent_for_child_session_in(&tx, actor, child_session)?;
+        if let Some(info) = &relation {
+            authorize_permission(
+                &tx,
+                actor,
+                AgentKey::new(&info.parent_session_id, &info.parent_branch_id),
+                crate::AgentPermission::View,
+            )?;
+            info.lifecycle_branch(&tx, Some(child_branch))?;
+        }
+        Ok(relation)
+    }
+
+    fn subagent_for_child_session_in(
+        c: &rusqlite::Connection,
+        actor: &PrincipalId,
+        child_session: &str,
+    ) -> Result<Option<SubagentInfo>> {
         let id: Option<String> = db(c
             .query_row(
                 "SELECT id FROM subagent_sessions WHERE child_session_id=?1 LIMIT 1",
@@ -2875,8 +2912,8 @@ impl SessionStore {
         let Some(id) = id else {
             return Ok(None);
         };
-        let info = row(&c, &id)?;
-        authorize(&c, &info.parent_session_id, actor, false)?;
+        let info = row(c, &id)?;
+        authorize(c, &info.parent_session_id, actor, false)?;
         Ok(Some(info))
     }
 

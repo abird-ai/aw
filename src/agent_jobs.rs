@@ -1695,8 +1695,8 @@ impl Router {
     fn authorize_parent_agent_control(
         &self,
         ctx: &ToolContext,
-        binding: &AgentBindingInfo,
-    ) -> Result<aw_store::SubagentInfo> {
+        relation: &aw_store::SubagentInfo,
+    ) -> Result<()> {
         let scope = ctx
             .scope
             .as_ref()
@@ -1718,12 +1718,6 @@ impl Router {
         {
             return Err(Error::Denied("invalid parent Agent control context"));
         }
-        let relation = self
-            .store
-            .subagent_for_child_session(&self.actor, &binding.session_id)?
-            .ok_or(Error::Denied(
-                "target Agent has no delegated parent relation",
-            ))?;
         if relation.parent_session_id != scope.session_id
             || relation.parent_branch_id != scope.branch_id
             || self.store.active_turn_for_branch(
@@ -1736,7 +1730,7 @@ impl Router {
                 "Agent control caller is not the active direct parent",
             ));
         }
-        Ok(relation)
+        Ok(())
     }
 
     fn wake_authority_ref(
@@ -3654,10 +3648,11 @@ impl AgentJobRouter for Router {
             };
             match target {
                 Target::Agent { canonical, binding } => {
-                    let relation = match self
-                        .store
-                        .subagent_for_child_session(&self.actor, &binding.session_id)?
-                    {
+                    let relation = match self.store.subagent_for_child_branch(
+                        &ctx.actor,
+                        &binding.session_id,
+                        &binding.branch_id,
+                    )? {
                         Some(relation) => relation,
                         None => {
                             return Err(Error::Denied(
@@ -3671,7 +3666,7 @@ impl AgentJobRouter for Router {
                             "{canonical} agent closed rev={revision} unchanged"
                         ))));
                     }
-                    self.authorize_parent_agent_control(ctx, &binding)?;
+                    self.authorize_parent_agent_control(ctx, &relation)?;
                     if request
                         .revision
                         .is_some_and(|expected| expected != revision)

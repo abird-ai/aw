@@ -56,6 +56,8 @@ On a Linux owner with `--server-control --server-control-agent`, attach to the s
 
 For native Jobs and model history-source navigation, `aw::agent_jobs::resolve_agent_reference` resolves `^` to the current Agent’s visible parent, never the parent of another branch in its Session. A history fork alone establishes no parent. Resolution does not authorize a subsequent read or operation; attached clients still use their canonical refs.
 
+For native direct-parent controls, `SessionStore::subagent_for_child_branch` checks View on both ends of a delegation, the existing Session access check, and the exact child branch. A readable root without a relation returns `None`; a sibling of a delegated child is refused. The Session-level inventory method is not a control check.
+
 ## Page the bound Agent's Turn history
 
 Start the Linux owner with `--server-control --server-control-turn-history`. Check `client.supports_turn_timeline()` and call `client.jobs_list_turns(ListTurnsRequest::new(origin.clone(), 16))`. Save the returned `next_cursor` to continue through the same set of Turns after reconnecting. On the next request assign it to `request.cursor`. A fresh request includes later admissions. If the owner restarts, start a new listing.
