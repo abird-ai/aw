@@ -29,6 +29,8 @@ use aw::{Error, Result};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, IsTerminal};
 
+const REMOTE_VIEW_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub(super) struct Returned {
     pub host: Host,
     pub draft: String,

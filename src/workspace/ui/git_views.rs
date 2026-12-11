@@ -163,6 +163,9 @@ impl Ui {
             .collect::<Vec<_>>();
         for (tab, review, resource_changed) in changed {
             if resource_changed {
+                if git::remote_id(&review) {
+                    self.find.remove(&tab);
+                }
                 self.discard_git_derived(tab);
             } else if self.find_cancel.contains_key(&tab) {
                 if let Some(find) = self.find.get(&tab).cloned() {

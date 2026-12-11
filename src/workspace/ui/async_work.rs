@@ -524,9 +524,15 @@ impl Ui {
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Ok(Content::RemoteUnavailable(message)) = &response.result {
             if let Some(token) = job.token() {
-                self.retire_remote_files(token.access.scope_id(), message.clone());
+                self.retire_remote_files(token.access.scope_id(), *message);
             }
             return;
+        }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if response.result.is_ok() {
+            if let Some(token) = job.token() {
+                self.file_scopes.failures.remove(token.access.scope_id());
+            }
         }
         match job {
             Job::List { pane, path, .. } => {
@@ -878,6 +884,9 @@ impl Ui {
             })
             .collect::<Vec<_>>();
         for (tab, key) in files {
+            if self.file_scopes.access(&key.scope_id).is_none() {
+                continue;
+            }
             self.request_file_view(browser, tab, key.clone());
             if self.files.contains_key(&key) {
                 if !self.file_highlights.contains_key(&key) {
@@ -894,7 +903,13 @@ impl Ui {
         {
             let pane = self.layout.focused;
             let n = self.nav.entry((pane, Navigator::Files)).or_default();
-            if !n.loaded && n.pending.is_none() {
+            if !n.loaded
+                && n.pending.is_none()
+                && self
+                    .layout
+                    .files_scope_for(pane)
+                    .is_some_and(|scope| self.file_scopes.access(scope).is_some())
+            {
                 let path = n.directory.clone();
                 self.list_files(browser, pane, path);
             }

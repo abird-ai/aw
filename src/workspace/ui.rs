@@ -2295,6 +2295,10 @@ pub async fn event_loop(
                 return Ok((ui, exit));
             }
         }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        {
+            dirty |= ui.expire_remote_documents();
+        }
         ui.visible_files(browser);
         let chord_deadline = ui
             .chord
@@ -2314,9 +2318,21 @@ pub async fn event_loop(
                 .iter()
                 .any(|item| matches!(item.state.as_str(), "admitted" | "running"));
         let animation_deadline = last_animation + Duration::from_millis(260);
+        let watch_agents = ui
+            .layout
+            .tabs
+            .values()
+            .any(|tab| matches!(tab.target, Target::AgentView { .. }));
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        let watch_remote = ui.remote_catalog.is_some();
+        #[cfg(not(all(feature = "net", feature = "surfaces")))]
+        let watch_remote = false;
         tokio::select! {
-            _=view_refresh.tick(),if ui.layout.tabs.values().any(|tab|matches!(tab.target,Target::AgentView{..}))=>{ui.branch_reader=worker.branch_reader();ui.schedule_agent_views();dirty=true;},
-            event=input.next()=>{match event{Some(Ok(Event::Key(key)))=>ui.key(key,worker,browser),Some(Ok(Event::Paste(text)))=>{
+            _=view_refresh.tick(),if watch_agents || watch_remote=>{if watch_agents {ui.branch_reader=worker.branch_reader();ui.schedule_agent_views();dirty=true;}},
+            event=input.next()=>{
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                ui.expire_remote_documents();
+                match event{Some(Ok(Event::Key(key)))=>ui.key(key,worker,browser),Some(Ok(Event::Paste(text)))=>{
                 if let Some(p)=&mut ui.palette{if let Err(e)=p.paste(&text){ui.notice=e.to_string();}else{let query=p.text().to_owned();ui.sync_palette_file_search(browser,&query);}}
                 else if ui.terminal_paste(&text){}
                 else if ui.input&&matches!(ui.layout.active(ui.layout.focused).map(|t|&t.target),Some(Target::Conversation)){if let Err(e)=ui.draft.insert(&text){ui.notice=e.to_string();}else{ui.composer.reset_after_external_edit();}}
@@ -2353,7 +2369,10 @@ pub async fn event_loop(
             },if chord_deadline.is_some()=>{
                 if ui.expire_chord(){dirty=true;}
             },
-            _=tokio::time::sleep_until(last+Duration::from_millis(16)),if dirty=>{terminal.draw(|f|ui.draw(f))?;ui.schedule_visible_background_work();last=tokio::time::Instant::now();dirty=false;},
+            _=tokio::time::sleep_until(last+Duration::from_millis(16)),if dirty=>{
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                ui.expire_remote_documents();
+                terminal.draw(|f|ui.draw(f))?;ui.schedule_visible_background_work();last=tokio::time::Instant::now();dirty=false;},
         }
     }
 }

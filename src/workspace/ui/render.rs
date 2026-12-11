@@ -20,6 +20,9 @@ impl Ui {
     }
 
     pub(super) fn file_key_context(&self, key: &FileKey) -> String {
+        if super::super::files::remote_scope(&key.scope_id) && !self.files.contains_key(key) {
+            return self.file_scope_label(&key.scope_id);
+        }
         format!(
             "{} · {}",
             self.file_scope_label(&key.scope_id),
@@ -80,8 +83,10 @@ impl Ui {
                                 ) {
                                     (true, true) => "Loading remote file preview…".into(),
                                     (true, false) => "Loading explicit local file preview…".into(),
-                                    (false, true) => "Remote Files unavailable. Open a new remote Files view explicitly.".into(),
-                                    (false, false) => "Folder unavailable. Choose Reconnect Files folder….".into(),
+                                    (false, true) => "Remote Files unavailable.".into(),
+                                    (false, false) => {
+                                        "Folder unavailable. Choose Reconnect Files folder….".into()
+                                    }
                                 }
                             })
                         })
@@ -505,7 +510,20 @@ impl Ui {
             Target::SessionTree => "Session tree".into(),
             Target::ContextFlow => "Context".into(),
             Target::Activity => "Activity".into(),
+            Target::File { scope_id, path }
+                if super::super::files::remote_scope(scope_id)
+                    && !self
+                        .files
+                        .contains_key(&FileKey::new(scope_id.clone(), path.clone())) =>
+            {
+                "Remote File".into()
+            }
             Target::File { path, .. } => path.rsplit('/').next().unwrap_or(path).to_owned(),
+            Target::Diff { review }
+                if git::remote_id(review) && !self.git.reviews.contains_key(review) =>
+            {
+                "Remote Review".into()
+            }
             Target::Diff { review } => {
                 let path = self
                     .git

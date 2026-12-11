@@ -1,6 +1,7 @@
 //! Exact owner-admitted native read binding, shared by Files, Git and Agents.
 use aw_surfaces::{
-    Command, RemoteWorkspaceTargetDescriptor, RemoteWorkspaceTargetRouter, ViewRequest,
+    Command, RemoteWorkspaceTargetDescriptor, RemoteWorkspaceTargetErrorCode as Code,
+    RemoteWorkspaceTargetRouter, ViewRequest,
 };
 use aw_workspace::RemoteAgentSource;
 use serde::Deserialize;
@@ -97,6 +98,9 @@ impl Selection {
         {
             return Err("remote Workspace capability is not read-only".into());
         }
+        if !target_active(&self.target) {
+            return Err("remote Workspace grant expired".into());
+        }
         Ok(self.bind(source, scope, label))
     }
     fn bind(self, source: &str, scope: &str, label: &str) -> Reader {
@@ -135,14 +139,53 @@ impl Family {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ReadFailure {
+    Stale,
+    GrantExpired,
+    Read(Code, &'static str),
+}
+impl ReadFailure {
+    pub(super) fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Stale
+                | Self::Read(
+                    Code::Unavailable | Code::Limit | Code::Conflict | Code::Invalid,
+                    _
+                )
+        )
+    }
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Stale => "remote snapshot stale; refresh to revalidate",
+            Self::GrantExpired => "remote Workspace grant expired",
+            Self::Read(_, message) => message,
+        }
+    }
+}
+impl From<&'static str> for ReadFailure {
+    fn from(message: &'static str) -> Self {
+        Self::Read(Code::Invalid, message)
+    }
+}
+impl From<ReadFailure> for String {
+    fn from(error: ReadFailure) -> Self {
+        error.message().into()
+    }
+}
+
 impl Reader {
+    pub(super) fn expired(&self) -> bool {
+        !grant_active(self.expires_at)
+    }
     pub(super) fn label(&self) -> &str {
         &self.label
     }
     pub(super) fn scope_id(&self) -> &str {
         &self.scope_id
     }
-    pub(super) fn execute(&self, request: ViewRequest) -> Result<Value, String> {
+    pub(super) fn execute(&self, request: ViewRequest) -> Result<Value, ReadFailure> {
         let allowed = matches!(
             (&request, self.family),
             (
@@ -161,12 +204,15 @@ impl Reader {
             )
         );
         if !allowed {
-            return Err("remote Workspace permission family changed".into());
+            return Err(ReadFailure::Read(
+                Code::Denied,
+                "remote Workspace permission family changed",
+            ));
         }
-        if !grant_active(self.expires_at) {
-            return Err("remote Workspace grant expired".into());
+        if self.expired() {
+            return Err(ReadFailure::GrantExpired);
         }
-        let mut envelope = self
+        let result = self
             .router
             .execute(
                 &self.target_id,
@@ -176,12 +222,22 @@ impl Reader {
                     request,
                 },
             )
-            .map_err(|e| e.message.to_owned())?;
-        if envelope["source_id"] != self.source_id || envelope["scope_id"] != self.scope_id {
-            return Err("remote Workspace response changed source or scope".into());
+            .map_err(|e| ReadFailure::Read(e.code, e.message));
+        if self.expired() {
+            return Err(ReadFailure::GrantExpired);
         }
-        if !grant_active(self.expires_at) {
-            return Err("remote Workspace grant expired before publication".into());
+        let mut envelope = result?;
+        if envelope["source_id"] != self.source_id {
+            return Err(ReadFailure::Read(
+                Code::SourceChanged,
+                "remote Workspace response changed source",
+            ));
+        }
+        if envelope["scope_id"] != self.scope_id {
+            return Err(ReadFailure::Read(
+                Code::ScopeChanged,
+                "remote Workspace response changed scope",
+            ));
         }
         Ok(envelope["result"].take())
     }

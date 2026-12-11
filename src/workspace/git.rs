@@ -1149,6 +1149,20 @@ impl Views {
         Ok(())
     }
     #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn expire_remote(&mut self) -> bool {
+        let expired: Vec<_> = self
+            .contexts
+            .bindings
+            .iter()
+            .filter(|(_, a)| a.remote().is_some_and(|reader| reader.expired()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.retire_remote(id, "remote Workspace grant expired".into());
+        }
+        !expired.is_empty()
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
     fn retire_remote(&mut self, context: &GitContextId, error: String) {
         self.contexts.close(context);
         let reviews = self
@@ -1169,6 +1183,9 @@ impl Views {
             nav.loaded = true;
             nav.access = None;
             nav.remote_inventory = None;
+            nav.filter.clear();
+            nav.collapsed.clear();
+            nav.selected = 0;
             nav.notice = format!("Remote Git unavailable: {error}; reopen explicitly.");
         }
         self.revision = self.revision.wrapping_add(1);

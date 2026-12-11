@@ -1,6 +1,6 @@
 //! Native Files projection of the shared remote view reader.
 use super::{Content, Request};
-use crate::workspace::remote::Reader;
+use crate::workspace::remote::{ReadFailure, Reader};
 use aw_surfaces::ViewRequest;
 use aw_tools_adapter::browse::{Entry, EntryKind, Listing};
 use serde::Deserialize;
@@ -12,7 +12,7 @@ struct WireEntry {
     path: String,
     kind: String,
 }
-fn entries(value: Value) -> Result<Vec<Entry>, String> {
+fn entries(value: Value) -> Result<Vec<Entry>, ReadFailure> {
     let entries: Vec<WireEntry> =
         serde_json::from_value(value).map_err(|_| "invalid remote Files entries")?;
     if entries.len() > 4096 {
@@ -43,17 +43,40 @@ fn entries(value: Value) -> Result<Vec<Entry>, String> {
         .collect()
 }
 
-pub(super) struct Files(pub(super) Reader);
-
+pub(super) struct Files {
+    pub(super) reader: Reader,
+    // Listings, previews and pending work share one conservative scope epoch.
+    // A later successful read must not extend older data in another slot.
+    pub(super) started: std::sync::OnceLock<std::time::Instant>,
+}
 impl Files {
+    pub(super) fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            started: Default::default(),
+        }
+    }
+    pub(super) fn failure(&self) -> Option<ReadFailure> {
+        if self.reader.expired() {
+            Some(ReadFailure::GrantExpired)
+        } else if self
+            .started
+            .get()
+            .is_some_and(|t| t.elapsed() >= super::super::REMOTE_VIEW_FRESHNESS)
+        {
+            Some(ReadFailure::Stale)
+        } else {
+            None
+        }
+    }
     pub(super) fn label(&self) -> &str {
-        self.0.label()
+        self.reader.label()
     }
     pub(super) fn read(&self, request: Request) -> Content {
         self.read_exact(request)
             .unwrap_or_else(Content::RemoteUnavailable)
     }
-    fn read_exact(&self, request: Request) -> Result<Content, String> {
+    fn read_exact(&self, request: Request) -> Result<Content, ReadFailure> {
         let view = match &request {
             Request::List(path) => ViewRequest::Files { path: path.clone() },
             Request::Read(path) => ViewRequest::File { path: path.clone() },
@@ -62,9 +85,12 @@ impl Files {
                 limit: *limit,
             },
         };
-        let mut result = self.0.execute(view)?;
-        if result["context"] != self.0.scope_id() {
-            return Err("remote Files response changed scope".into());
+        let mut result = self.reader.execute(view)?;
+        if result["context"] != self.reader.scope_id() {
+            return Err(ReadFailure::Read(
+                aw_surfaces::RemoteWorkspaceTargetErrorCode::ScopeChanged,
+                "remote Files response changed scope",
+            ));
         }
         match request {
             Request::List(path) if result["path"] == path => {

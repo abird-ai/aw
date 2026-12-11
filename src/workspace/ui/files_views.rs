@@ -2,6 +2,21 @@
 use super::*;
 
 impl Ui {
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn expire_remote_documents(&mut self) -> bool {
+        if self.remote_catalog.is_none() {
+            return false;
+        }
+        let files = self.file_scopes.expired_remote();
+        for (id, failure) in &files {
+            self.retire_remote_files(id, *failure);
+        }
+        let git = self.git.expire_remote();
+        if git {
+            self.reconcile_git_views();
+        }
+        git || !files.is_empty()
+    }
     pub(super) fn current_file_scope(&self) -> ScopeId {
         self.layout
             .active(self.layout.focused)
@@ -14,9 +29,25 @@ impl Ui {
     }
 
     pub(super) fn file_scope_label(&self, scope_id: &ScopeId) -> String {
-        #[cfg(all(feature = "net", feature = "surfaces"))]
-        if let Some(label) = self.file_scopes.remote_label(scope_id) {
-            return aw_workspace::editor::display(label);
+        if super::super::files::remote_scope(scope_id) {
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            {
+                if let Some(failure) = self.file_scopes.failures.get(scope_id) {
+                    return format!(
+                        "Remote Files unavailable: {}{}",
+                        failure.message(),
+                        if failure.retryable() {
+                            " · refresh to retry"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                if let Some(label) = self.file_scopes.remote_label(scope_id) {
+                    return aw_workspace::editor::display(label);
+                }
+            }
+            return "Remote Files unavailable".into();
         }
         self.file_scopes
             .label(scope_id)
@@ -397,8 +428,19 @@ impl Ui {
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    pub(super) fn retire_remote_files(&mut self, scope: &ScopeId, message: String) {
-        if !super::super::files::remote_scope(scope) || !self.file_scopes.close(scope) {
+    pub(super) fn retire_remote_files(
+        &mut self,
+        scope: &ScopeId,
+        failure: super::super::remote::ReadFailure,
+    ) {
+        let retry = failure.retryable();
+        if !super::super::files::remote_scope(scope)
+            || !(if retry {
+                self.file_scopes.suspend_remote(scope)
+            } else {
+                self.file_scopes.close(scope)
+            })
+        {
             return;
         }
         let obsolete = self
@@ -443,6 +485,7 @@ impl Ui {
             }
             self.find_generation.remove(&tab);
             self.rendered.remove(&tab);
+            self.find.remove(&tab);
             self.discard_file_derived(tab);
         }
         if &self.palette_file_scope == scope {
@@ -461,12 +504,28 @@ impl Ui {
         {
             self.layout_generation = self.layout_generation.wrapping_add(1);
         }
+        self.file_scopes.failures.insert(scope.clone(), failure);
+        // A dormant File aging out must not erase feedback in the active view.
+        if self.current_file_scope() != *scope {
+            return;
+        }
         self.notice = format!(
-            "Remote Files unavailable: {message}; open a new remote Files view explicitly."
+            "Remote Files unavailable: {}. {}",
+            failure.message(),
+            if retry {
+                "Refresh to retry this scope."
+            } else {
+                "Select a newly admitted view."
+            }
         );
     }
 
     pub(super) fn refresh_file(&mut self, browser: &Browser, key: FileKey) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Err(error) = self.file_scopes.retry_remote(&key.scope_id) {
+            self.notice = error.to_string();
+            return;
+        }
         self.invalidate_file_work();
         self.files.remove(&key);
         self.file_lines.remove(&key);
@@ -486,6 +545,13 @@ impl Ui {
     }
 
     pub(super) fn refresh_files_navigator(&mut self, browser: &Browser, pane: Id, path: String) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Some(scope) = self.layout.files_scope_for(pane) {
+            if let Err(error) = self.file_scopes.retry_remote(scope) {
+                self.notice = error.to_string();
+                return;
+            }
+        }
         self.invalidate_file_work();
         self.list_files(browser, pane, path);
     }

@@ -58,7 +58,7 @@ impl Resource {
     }
     fn freshness(&self) -> Duration {
         if self.remote.is_some() {
-            Duration::from_secs(15)
+            super::super::REMOTE_VIEW_FRESHNESS
         } else {
             FRESH_FOR
         }
@@ -397,7 +397,7 @@ impl Ui {
         self.remote_agent_pending = None;
         match reply.result {
             Ok(listing)
-                if reply.started.elapsed() < Duration::from_secs(15)
+                if reply.started.elapsed() < super::super::REMOTE_VIEW_FRESHNESS
                     && self.remote_catalog.as_ref().is_some_and(|catalog| {
                         catalog.retained_agent(&listing.source).is_some()
                     }) =>
@@ -422,7 +422,7 @@ impl Ui {
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) fn remote_agent_listing(&self) -> Option<&Discovery> {
         self.remote_agent_listing.as_ref().filter(|entry| {
-            entry.started.elapsed() < Duration::from_secs(15)
+            entry.started.elapsed() < super::super::REMOTE_VIEW_FRESHNESS
                 && self
                     .remote_catalog
                     .as_ref()

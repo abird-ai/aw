@@ -132,6 +132,8 @@ impl fmt::Debug for Access {
 pub struct Scopes {
     launch_root: PathBuf,
     bindings: BTreeMap<ScopeId, Access>,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) failures: BTreeMap<ScopeId, super::remote::ReadFailure>,
     next_epoch: u64,
 }
 impl Scopes {
@@ -140,6 +142,8 @@ impl Scopes {
         let mut scopes = Self {
             launch_root: grant.local_root().expect("local launch grant").to_owned(),
             bindings: BTreeMap::new(),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            failures: BTreeMap::new(),
             next_epoch: 0,
         };
         scopes.bind(ScopeId::launch(), grant)?;
@@ -170,6 +174,47 @@ impl Scopes {
             Reader::Remote(files) => Some(files.label()),
             Reader::Local { .. } => None,
         }
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn expired_remote(&self) -> Vec<(ScopeId, super::remote::ReadFailure)> {
+        self.bindings
+            .iter()
+            .filter_map(|(id, a)| match &a.binding.grant.reader {
+                Reader::Remote(files) => files
+                    .failure()
+                    .filter(|failure| a.is_valid() || !failure.retryable())
+                    .map(|failure| (id.clone(), failure)),
+                _ => None,
+            })
+            .collect()
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn suspend_remote(&self, id: &ScopeId) -> bool {
+        if let Some(access) = self
+            .access(id)
+            .filter(|a| matches!(&a.binding.grant.reader, Reader::Remote(_)))
+        {
+            access.revoke();
+            true
+        } else {
+            false
+        }
+    }
+    /// Explicit refresh only. Old worker clones remain invalid; same private
+    /// reader and exact target/source/scope, never discovery or a local root.
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn retry_remote(&mut self, id: &ScopeId) -> Result<()> {
+        let Some(a) = self.bindings.get(id).filter(|a| !a.is_valid()) else {
+            return Ok(());
+        };
+        if let Reader::Remote(files) = &a.binding.grant.reader {
+            if files.reader.expired() {
+                return Err(Error::Denied("remote Workspace grant expired"));
+            }
+            let reader = Reader::Remote(remote::Files::new(files.reader.clone()));
+            self.bind(id.clone(), Grant { reader })?;
+        }
+        Ok(())
     }
     pub fn install(&mut self, grant: Grant) -> Result<ScopeId> {
         let mut nonce = [0u8; 16];
@@ -242,6 +287,8 @@ impl Scopes {
         }
     }
     pub fn retain(&mut self, referenced: &BTreeSet<ScopeId>) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.failures.retain(|scope, _| referenced.contains(scope));
         self.bindings.retain(|scope_id, access| {
             let keep = *scope_id == ScopeId::launch() || referenced.contains(scope_id);
             if !keep {
@@ -282,7 +329,7 @@ pub enum Content {
         entries: Vec<Entry>,
     },
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    RemoteUnavailable(String),
+    RemoteUnavailable(super::remote::ReadFailure),
 }
 #[derive(Debug)]
 pub struct Response {
@@ -342,7 +389,7 @@ impl Browser {
             move || {
                 let result = selection.open().map(|files| {
                     Content::Authorized(Grant {
-                        reader: Reader::Remote(remote::Files(files)),
+                        reader: Reader::Remote(remote::Files::new(files)),
                     })
                 });
                 let _ = out.blocking_send(Response {
@@ -363,6 +410,10 @@ impl Browser {
     pub fn request(&self, ticket: u64, access: &Access, request: Request) -> Result<()> {
         if !access.is_valid() {
             return Err(Error::Denied("Files scope is no longer authorized"));
+        }
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        if let Reader::Remote(files) = &access.binding.grant.reader {
+            files.started.get_or_init(std::time::Instant::now);
         }
         let access = access.clone();
         let panic_access = access.clone();
