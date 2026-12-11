@@ -557,14 +557,6 @@ impl JobRootPager {
     }
 }
 
-// Check the raw slice before *any* closure probes; corrupt projections may
-// violate the normal reservation cap. OFFSET visits at most MAX_EXPOSURES+1
-// index entries even if every released reservation was marked published.
-const OVERSIZED_SLICE_SQL: &str =
-    "SELECT EXISTS(SELECT 1 FROM job_exposure_current INDEXED BY job_exposure_finite_page
-    WHERE kind='finite' AND domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
-      AND generation=?4 AND state='published' LIMIT 1 OFFSET ?5)";
-
 // The ref PK includes unlimited released reservations. Instead, seek the finite
 // page index's published slice for this project/generation: at most MAX_EXPOSURES
 // (8,192) entries, even across all Turns. Filter the Turn ref range there before
@@ -572,19 +564,15 @@ const OVERSIZED_SLICE_SQL: &str =
 // is necessary, not sufficient; the first closure must be a publication <= ceiling.
 // Without a publication-order index each page revisits that bounded slice and
 // ranks eligible publications with a limit+1 top-K, not a whole-index sort.
-const FINITE_PAGE_SQL: &str = "SELECT e.canonical_ref,r.actor,p.seq
-    FROM job_exposure_current e INDEXED BY job_exposure_finite_page
-    CROSS JOIN commit_log r ON r.seq=e.position
-    CROSS JOIN commit_log p ON p.seq=(
-        SELECT c.seq FROM commit_log c
-        WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id AND c.seq>r.seq
-        ORDER BY c.seq LIMIT 1)
-    WHERE e.kind='finite' AND e.domain_handle=?1 AND e.identity_handle=?2 AND e.project_handle=?3
-      AND e.generation=?4 AND e.state='published' AND e.position<?9
-      AND e.canonical_ref>=?5 AND e.canonical_ref<?6 AND e.session_id=?7 AND e.branch_id=?8
-      AND r.kind='job.exposure.reserved' AND r.entity_type='job_exposure'
-      AND p.kind='job.exposure.published' AND p.seq<=?9
-    ORDER BY p.seq DESC LIMIT ?10";
+const FINITE_PAGE_SQL: &str = concat!(
+    "SELECT canonical_ref,producer,page_position FROM (",
+    finite_publication_source!(),
+    ")
+    WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
+      AND generation=?4 AND position<?9 AND page_position<=?9
+      AND canonical_ref>=?5 AND canonical_ref<?6 AND session_id=?7 AND branch_id=?8
+    ORDER BY page_position DESC,canonical_ref LIMIT ?10"
+);
 
 pub(super) fn finite_publications(
     tx: &Transaction<'_>,
@@ -596,20 +584,7 @@ pub(super) fn finite_publications(
     checkpoint: impl Fn() -> Result<()>,
 ) -> Result<Vec<JobExposureListItem>> {
     checkpoint()?;
-    let mut slice = db(tx.prepare_cached(OVERSIZED_SLICE_SQL))?;
-    let oversized: bool = db(slice.query_row(
-        params![
-            binding.domain_handle,
-            binding.identity_handle,
-            binding.project_handle,
-            generation,
-            super::super::MAX_EXPOSURES
-        ],
-        |row| row.get(0),
-    ))?;
-    if oversized {
-        return Err(Error::Limit("finite publication slice exceeds capacity"));
-    }
+    super::super::require_bounded_publications(tx, binding, generation)?;
     // ';' is the immediate successor of ':' under BINARY collation.
     let agent_ref = super::root_ref(binding);
     let prefix = match turn_id {

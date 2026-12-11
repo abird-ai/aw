@@ -128,7 +128,7 @@ impl JobRuntime {
         let local = host.clone();
         let (observer, projection) = read
             .observe(on_store_worker(&router, ctx, move |r, ctx| {
-                // The v2 cursor freezes membership. Live authority is recaptured on
+                // The publication cut freezes membership. Live authority is recaptured on
                 // every call; no host, writer or Agent status lives inside it.
                 let observer = ctx.capture_peer_tool_observation(&binding)?;
                 let writer = observer.as_ref().and_then(|o| o.writer_epoch());

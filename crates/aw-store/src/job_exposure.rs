@@ -6,6 +6,23 @@
 //! Agent lifecycle/history stay in SessionStore and finite lifecycle stays in
 //! JobManager.
 
+// One finite publication is the reservation's first closure, not the
+// reservation itself. Shared by all fixed-cut public Jobs pages.
+macro_rules! finite_publication_source {
+    () => {
+        "SELECT e.*,r.actor AS producer,p.seq AS page_position
+         FROM job_exposure_current e INDEXED BY job_exposure_finite_page
+         CROSS JOIN commit_log r ON r.seq=e.position
+         CROSS JOIN commit_log p ON p.seq=(
+            SELECT c.seq FROM commit_log c
+            WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id AND c.seq>r.seq
+            ORDER BY c.seq LIMIT 1)
+         WHERE e.kind='finite' AND e.state='published'
+           AND r.kind='job.exposure.reserved' AND r.entity_type='job_exposure'
+           AND p.kind='job.exposure.published'"
+    };
+}
+
 mod pager;
 pub(crate) use pager::original_publication;
 pub use pager::{
@@ -705,8 +722,38 @@ struct SelectedRoot {
 struct RootRange<'a> {
     cancel: Option<&'a aw_agent_core::CancellationToken>,
     before: Option<u64>,
-    // A resumed traversal must also prove when a finite reservation became public.
+    // None only for the raw reservation-position seek.
     published_through: Option<StorePos>,
+}
+
+// Check the raw slice before *any* closure probes; corrupt projections may
+// violate the normal reservation cap. OFFSET visits at most MAX_EXPOSURES+1
+// index entries even if every released reservation was marked published.
+const OVERSIZED_SLICE_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM job_exposure_current INDEXED BY job_exposure_finite_page
+    WHERE kind='finite' AND domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
+      AND generation=?4 AND state='published' LIMIT 1 OFFSET ?5)";
+
+fn require_bounded_publications(
+    c: &rusqlite::Connection,
+    binding: &AgentBindingInfo,
+    generation: &str,
+) -> Result<()> {
+    let mut slice = db(c.prepare_cached(OVERSIZED_SLICE_SQL))?;
+    let oversized: bool = db(slice.query_row(
+        params![
+            binding.domain_handle,
+            binding.identity_handle,
+            binding.project_handle,
+            generation,
+            MAX_EXPOSURES
+        ],
+        |row| row.get(0),
+    ))?;
+    if oversized {
+        return Err(Error::Limit("finite publication slice exceeds capacity"));
+    }
+    Ok(())
 }
 
 fn visible_projection_page(
@@ -729,13 +776,13 @@ fn visible_projection_page(
     }
     let batch = limit.clamp(32, 257);
     let mut out = Vec::with_capacity(limit);
-    let mut query = db(c.prepare_cached(
-        "SELECT e.canonical_ref,e.position,e.session_id,e.branch_id,
+    macro_rules! visible_page {
+        ($source:expr) => { concat!("WITH exposure AS (", $source, ")
+        SELECT e.canonical_ref,e.page_position,e.session_id,e.branch_id,
                 CASE WHEN e.kind='agent' THEN a.rev ELSE (
                     SELECT w.writer_epoch FROM sessions s JOIN workspace_writer_state w ON w.workspace_id=s.workspace_id WHERE s.id=e.session_id
-                ) END,
-                CASE WHEN e.kind='finite' THEN (SELECT r.actor FROM commit_log r WHERE r.seq=e.position) END
-             FROM job_exposure_current e
+                ) END,e.producer
+             FROM exposure e
              JOIN agent_state_current a
                ON a.session_id=e.session_id AND a.branch_id=e.branch_id
              WHERE e.domain_handle=?1
@@ -743,13 +790,7 @@ fn visible_projection_page(
                AND e.project_handle=?3
                AND e.kind=?4 AND e.generation=?5 AND e.state='published'
                AND e.position<=?6
-               AND (?9 IS NULL OR e.kind='agent' OR EXISTS(
-                    SELECT 1 FROM commit_log r JOIN commit_log p
-                      ON p.entity_type=r.entity_type AND p.entity_id=r.entity_id
-                     AND p.seq>r.seq AND p.seq<=?9 AND p.kind='job.exposure.published'
-                    WHERE r.seq=e.position AND r.kind='job.exposure.reserved'
-                      AND r.entity_type='job_exposure'
-               ))
+               AND e.page_position<=?6
                AND ?7 IS NOT NULL
                AND (
                     (a.owner_kind='user' AND a.owner_handle=?7)
@@ -787,9 +828,20 @@ fn visible_projection_page(
                           AND p.principal_kind='group' AND p.can_view=1
                     )
                )
-             ORDER BY e.position DESC,e.canonical_ref
-             LIMIT ?8",
-    ))?;
+             ORDER BY e.page_position DESC,e.canonical_ref
+             LIMIT ?8") };
+    }
+    let query = if kind == "finite" && through.is_some() {
+        require_bounded_publications(c, binding, generation)?;
+        visible_page!(finite_publication_source!())
+    } else {
+        visible_page!(
+            "SELECT e.*,e.position AS page_position, CASE WHEN e.kind='finite' THEN
+           (SELECT r.actor FROM commit_log r WHERE r.seq=e.position) END AS producer
+           FROM job_exposure_current e"
+        )
+    };
+    let mut query = db(c.prepare_cached(query))?;
     while out.len() < limit {
         let rows = db(query.query_map(
             params![
@@ -801,7 +853,6 @@ fn visible_projection_page(
                 ceiling,
                 actor_user,
                 batch as i64,
-                through,
             ],
             |row| {
                 Ok((

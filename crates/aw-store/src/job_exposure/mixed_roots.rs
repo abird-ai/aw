@@ -52,7 +52,7 @@ impl JobRootPager {
         }
         let scope = self
             .caller_scope(
-                b"aw-mixed-root-page-v2\0",
+                b"aw-mixed-root-page-v3\0",
                 &StoreScope::load(tx)?,
                 viewer,
                 binding,
@@ -75,7 +75,7 @@ impl JobRootPager {
         };
         let range = RootRange {
             before,
-            published_through: fixed.or(before.map(|_| through)),
+            published_through: Some(through),
             cancel,
         };
         let rows = mixed_projection_page(
@@ -188,14 +188,14 @@ impl JobRootPager {
             if let Some(actor) = &r.producer {
                 let (parent, _) = r.item.canonical_ref.rsplit_once("/t:").ok_or(UNAVAILABLE)?;
                 let owner = owners.get(parent).ok_or(UNAVAILABLE)?;
-                let (publication, at) = original_publication(
+                let (_, at) = original_publication(
                     &tx,
                     actor,
                     owner,
                     self.generation(),
                     &r.item.canonical_ref,
                 )?;
-                if publication.position != r.item.position || at > now.through.get() {
+                if at != r.item.position || at > now.through.get() {
                     return Err(UNAVAILABLE);
                 }
             } else {

@@ -201,6 +201,15 @@ fn mixed_job_exposure_positions_interleave_agents_and_finite_jobs_without_duplic
     let resumed = fixed(Some(cursor));
     assert_eq!(resumed.items[0].reference, first_agent_ref);
     assert!(resumed.next_cursor.is_none());
+    // The original cut excluded this delayed publication. A fresh traversal
+    // must put it *ahead* of the Agent created after its reservation.
+    let newest = fixed(None);
+    assert_eq!(newest.items[0].reference, finite_ref);
+    let middle = fixed(newest.next_cursor);
+    assert_eq!(middle.items[0].reference, live(None)[0].canonical_ref);
+    let oldest = fixed(middle.next_cursor);
+    assert_eq!(oldest.items[0].reference, first_agent_ref);
+    assert!(oldest.next_cursor.is_none());
     assert_eq!(
         published.position, reserved.position,
         "publication must retain its pre-effect reservation position"
