@@ -13554,6 +13554,86 @@ async fn aw_p6_9d2b_model_disposition_is_same_tx_once_per_turn_and_owner_restart
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let owner = PrincipalId::new("local")?;
+    let (session, branch) = store.create(&owner, "queue close boundary", binding())?;
+    let queued = aw_p6_9d2b_seed_actual_prior_model_turn(
+        &store,
+        &owner,
+        &session,
+        &branch,
+        "r9g1a1g1",
+        "first",
+        ModelEnqueueFixtureReceipt::Succeeded,
+    )
+    .await;
+    let req = &queued.request;
+    let current =
+        aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, &req.sender, 4);
+    let agent = turn_children_owner(&store.agent_binding(&owner, &session.id, &branch.id)?);
+    let target = agent.canonical_ref();
+    let edit = |revision, text| {
+        store.actor_queue_update(
+            &owner,
+            &session.id,
+            &req.request_id,
+            req.writer_epoch,
+            revision,
+            text,
+            1,
+        )
+    };
+    store.host_agent_admission(&owner, target, target, AgentAdmission::Held, None)?;
+    let saved = edit(queued.revision, "keep this")?;
+    assert_eq!(saved.revision, queued.revision + 1);
+    let closing = store.agent_request_close(&owner, target, None)?;
+    assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+    assert!(matches!(
+        edit(saved.revision, "host edit"),
+        Err(Error::Denied("Agent is closing or closed"))
+    ));
+    let model = ModelQueueDispositionRequest {
+        intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
+        originating_input_request_id: current.request_id.clone(),
+        originating_turn_id: current.turn_id,
+        session_id: session.id.clone(),
+        branch_id: branch.id.clone(),
+        recipient_site: req.recipient_site.clone(),
+        sender: req.sender.clone(),
+        writer_epoch: req.writer_epoch,
+        target_request_id: req.request_id.clone(),
+        expected_revision: saved.revision,
+        kind: ModelQueueDispositionKind::Update,
+    };
+    assert!(matches!(
+        store.actor_queue_model_disposition(&owner, model, Some("model edit")),
+        Err(Error::Denied("Agent is closing or closed"))
+    ));
+    assert_eq!(store.agent_get(&owner, target)?, closing);
+    assert_eq!(
+        store.actor_queue_fact(&owner, &session.id, &req.request_id)?,
+        saved
+    );
+    let vault = store.local_secret_store()?;
+    assert_eq!(vault.get(&saved.payload_ref)?.as_slice(), b"keep this");
+    assert_eq!(
+        store
+            .actor_input_fact(&owner, &session.id, &current.request_id)?
+            .state,
+        InputAdmissionState::Dispatching
+    );
+    let deleted =
+        store.actor_queue_delete(&owner, &session.id, &req.request_id, req.writer_epoch)?;
+    assert_eq!(deleted.state, QueueState::Deleted);
+    assert!(!vault.exists(&saved.payload_ref)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn aw_p6_9d2b_model_delete_rejects_user_and_retains_unrelated_private_custody() {
     let temp = Temp::new();
     let owner = PrincipalId::new("local").unwrap();

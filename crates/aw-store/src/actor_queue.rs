@@ -175,6 +175,18 @@ fn token(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-:.@".contains(&b))
 }
 impl ActorQueueRequest {
+    fn recipient(&self) -> crate::agent_owner::AgentKey<'_> {
+        crate::agent_owner::AgentKey::new(&self.session_id, &self.branch_id)
+    }
+
+    // A hold stops future Turns, not queue edits. Close freezes new payload custody.
+    fn require_open_for_payload(&self, c: &rusqlite::Connection) -> Result<()> {
+        if crate::agent_owner::lifecycle(c, self.recipient())?.0 != "open" {
+            return Err(Error::Denied("Agent is closing or closed"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !token(&self.request_id, 128)
             || self.request_id.starts_with("qi_")
@@ -1147,12 +1159,9 @@ impl SessionStore {
                     "queued Input requires its exact Agent branch",
                 ));
             }
-            let agent = crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
-            if crate::agent_owner::lifecycle(&tx, agent)?.0 != "open" {
-                return Err(Error::Denied("Agent is closing or closed"));
-            }
+            request.require_open_for_payload(&tx)?;
             if let Some(expected) = expected_rev {
-                if crate::agent_owner::revision(&tx, agent)? != expected {
+                if crate::agent_owner::revision(&tx, request.recipient())? != expected {
                     return Err(Error::Conflict("stale Agent revision"));
                 }
             }
@@ -1211,13 +1220,7 @@ impl SessionStore {
             if let Some((send, _)) = direct_send {
                 send.operation.record_in(&tx)?;
             }
-            crate::agent_owner::changed(
-                &tx,
-                crate::agent_owner::AgentKey::new(
-                    &fact.request.session_id,
-                    &fact.request.branch_id,
-                ),
-            )?;
+            crate::agent_owner::changed(&tx, fact.request.recipient())?;
             self.commit_and_wake(tx)?;
             Ok((fact, true))
         })();
@@ -1270,6 +1273,7 @@ impl SessionStore {
                     "queue edit requires exact pending revision",
                 ));
             }
+            old.request.require_open_for_payload(&tx)?;
             reserve_audit(&all, 1, future_facts(&all))?;
             let mut next = old.clone();
             next.revision += 1;
@@ -1624,6 +1628,7 @@ impl SessionStore {
             next.revision = revision;
             match request.kind {
                 ModelQueueDispositionKind::Update => {
+                    old.request.require_open_for_payload(&tx)?;
                     let body = replacement.ok_or(Error::Denied("missing model update text"))?;
                     next.payload_ref = new_ref
                         .as_ref()
