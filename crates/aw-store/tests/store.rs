@@ -5702,6 +5702,88 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
 
 #[cfg(unix)]
 #[test]
+fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Ready {
+        n: u64,
+    }
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let actor = PrincipalId::new("local")?;
+    let (session, branch) = store.create(&actor, "handler source", binding())?;
+    let owner = store.agent_binding(&actor, &session.id, &branch.id)?;
+    let reference = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        owner.domain_handle, owner.identity_handle, owner.project_handle, owner.agent_handle
+    );
+    let registry = ExtensionRegistry::new();
+    let (event, handler) = registry.register("fixture", Some(0), |stage| {
+        let event = stage.event_type::<Ready>("ready", 1)?;
+        let subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&reference, event.event())
+                .unwrap();
+        let handler = stage.event_handler("indexer", subject.as_str(), 1, ())?;
+        Ok((event, handler))
+    })?;
+    let definition = registry.snapshot()?.event_handler_descriptor(&handler)?;
+    let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:indexer", 1)?;
+    let reader = registry.event_types().reader()?;
+    let active = store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
+    store.events_publish_typed(&reader, &event, &actor, &reference, &Ready { n: 1 })?;
+    let EventHandlerPoll::Delivery(first) = store.events_handler_poll(&definition, &authority)?
+    else {
+        panic!("expected first event")
+    };
+    let backup = temp.0.join("handler.sqlite3");
+    store.backup(&backup)?;
+    store.restore_backup(&backup)?;
+    assert_eq!(
+        store.events_handler_poll(&definition, &authority)?,
+        EventHandlerPoll::Lagged
+    );
+    let disabled = store.events_handler_suspend("fixture", "indexer", &authority)?;
+    assert_eq!(disabled.state, EventHandlerState::Lagged);
+    assert!(!disabled.changed);
+    drop(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    let reinstall =
+        store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
+    assert_eq!(reinstall, disabled);
+    assert!(store
+        .events_handler_ack(&definition, &authority, &first.receipt)
+        .is_err());
+    let recovered =
+        store.events_handler_rebaseline(&definition, &authority, EventHandlerStart::Now)?;
+    assert_eq!(
+        recovered.activation_generation,
+        active.activation_generation + 1
+    );
+    assert_eq!(
+        store.events_handler_poll(&definition, &authority)?,
+        EventHandlerPoll::Empty
+    );
+    store.events_publish_typed(&reader, &event, &actor, &reference, &Ready { n: 2 })?;
+    let EventHandlerPoll::Delivery(next) = store.events_handler_poll(&definition, &authority)?
+    else {
+        panic!("expected post-recovery event")
+    };
+    assert_ne!(next.event.id, first.event.id);
+    assert_ne!(next.receipt, first.receipt);
+    assert_eq!(next.event.data, Some(serde_json::json!({"n":2})));
+    assert!(
+        store
+            .events_handler_ack(&definition, &authority, &next.receipt)?
+            .advanced
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
     use aw_store_api::SessionBackend as _;
     use aw_tools::jobs_list::JobListRequest;

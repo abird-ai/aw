@@ -415,14 +415,16 @@ impl SessionStore {
         let current = handler_row(&tx, extension, handler)?
             .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
         require_authority(&current, authority)?;
-        if current.state == EventHandlerState::Suspended {
+        // Lag already stops delivery. Disabling the handler cannot clear its
+        // recovery requirement or turn a later reinstall into a fresh baseline.
+        if current.state != EventHandlerState::Active {
             db(tx.commit())?;
             return Ok(handler_activation(&current, false));
         }
         let changed = db(tx.execute(
             "UPDATE event_handler_cursors_current
-             SET state='suspended',lag_reason=NULL,updated_at=?1
-             WHERE extension_id=?2 AND handler_id=?3 AND activation_generation=?4",
+             SET state='suspended',updated_at=?1
+             WHERE extension_id=?2 AND handler_id=?3 AND activation_generation=?4 AND state='active'",
             params![now(), extension, handler, current.activation_generation],
         ))?;
         if changed != 1 {
