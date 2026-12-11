@@ -5,7 +5,7 @@
 
 use aw_agent_core::{
     agent::Agent,
-    extension::{Extension, HookContext, HookEvent, HookFuture},
+    extension::{Hook, HookContext, HookEvent, HookFuture},
     tool::{
         ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSource, ToolSpec,
         MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_RESULT_BYTES,
@@ -647,13 +647,14 @@ fn decode_tool(response: Value) -> Result<ToolOutput> {
     })
 }
 
-struct ProcessHook {
+/// Agent Prompt/Tool callbacks served over ABI 2, not a Process launch hook.
+struct RemoteHook {
     name: String,
     allowed: BTreeSet<String>,
     client: Arc<Client>,
 }
-impl ProcessHook {
-    async fn gate(&self, phase: &str, params: Value) -> Result<()> {
+impl RemoteHook {
+    async fn gate(&self, phase: &str, params: impl FnOnce() -> Value) -> Result<()> {
         if !self.allowed.contains(phase) {
             return Ok(());
         }
@@ -664,7 +665,7 @@ impl ProcessHook {
         }
         let decision: Decision = self
             .client
-            .call(phase, &params, REQUEST_TIMEOUT, |value| {
+            .call(phase, &params(), REQUEST_TIMEOUT, |value| {
                 serde_json::from_value(value)
                     .map_err(|_| Error::Protocol("invalid extension hook decision"))
             })
@@ -675,7 +676,7 @@ impl ProcessHook {
         Ok(())
     }
 }
-impl Extension for ProcessHook {
+impl Hook for RemoteHook {
     fn name(&self) -> &str {
         &self.name
     }
@@ -692,25 +693,23 @@ impl Extension for ProcessHook {
         Box::pin(async move {
             match &event {
                 HookEvent::Prompt { input, .. } => {
-                    self.gate("prompt", json!({"turn":ctx.turn_id,"prompt":input}))
+                    self.gate("prompt", || json!({"turn":ctx.turn_id,"prompt":input}))
                         .await?;
                 }
                 HookEvent::ToolCall { call, spec } => {
-                    self.gate(
-                        "tool.call",
+                    self.gate("tool.call", || {
                         json!({"turn":ctx.turn_id,"tool":call.name,"id":call.id,
-                        "arguments":call.arguments,"effect":spec.effect}),
-                    )
+                        "arguments":call.arguments,"effect":spec.effect})
+                    })
                     .await?;
                 }
                 HookEvent::ToolResult { call, receipt, .. } => {
                     // Only factual, already-journaled result fields go to this
                     // explicitly selected hook. Private thought never escapes.
-                    self.gate(
-                        "tool.result",
+                    self.gate("tool.result", || {
                         json!({"turn":ctx.turn_id,"tool":call.name,
-                        "id":call.id,"is_error":receipt.is_error,"content":receipt.content}),
-                    )
+                        "id":call.id,"is_error":receipt.is_error,"content":receipt.content})
+                    })
                     .await?;
                 }
                 HookEvent::Step { .. } | HookEvent::Observation { .. } => {}
@@ -852,7 +851,7 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
     }
     let mut registrations: Vec<(Arc<dyn Tool>, ToolSource)> = Vec::new();
     let mut grants = Vec::new();
-    let mut hooks: Vec<Arc<dyn Extension>> = Vec::new();
+    let mut hooks: Vec<Arc<dyn Hook>> = Vec::new();
     let mut names = BTreeSet::new();
     let mut offered = BTreeSet::new();
     for spec in specs {
@@ -900,7 +899,7 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
             if allowed.iter().any(|hook| !manifest.hooks.contains(hook)) {
                 return Err(Error::Denied("extension hook grant not advertised"));
             }
-            hooks.push(Arc::new(ProcessHook {
+            hooks.push(Arc::new(RemoteHook {
                 name,
                 allowed,
                 client,
@@ -1135,8 +1134,9 @@ mod tests {
     async fn veto_keeps_connection_but_malformed_result_fences_next_caller() {
         let script = r#"
             IFS= read -r line || exit 1
-            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1","hooks":["prompt"]}}'
+            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1","hooks":["tool.call","tool.result"]}}'
             IFS= read -r line || exit 2
+            case "$line" in *'"method":"tool.call"'*) ;; *) exit 4;; esac
             printf '%s\n' '{"v":2,"id":2,"ok":true,"result":{"allow":false}}'
             IFS= read -r line || exit 3
             printf '%s\n' '{"v":2,"id":3,"ok":true,"result":{"content":"missing is_error"}}'
@@ -1150,13 +1150,20 @@ mod tests {
         })
         .await
         .unwrap();
-        let hook = ProcessHook {
+        let hook = RemoteHook {
             name: "probe".into(),
-            allowed: BTreeSet::from(["prompt".into()]),
+            allowed: BTreeSet::from(["tool.call".into()]),
             client: client.clone(),
         };
+        assert!(hook.wants_stage(Stage::Tool));
+        hook.gate("tool.result", || {
+            panic!("unselected receipt must not be projected")
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.next_id.load(Ordering::Acquire), 2);
         assert!(matches!(
-            hook.gate("prompt", json!({})).await,
+            hook.gate("tool.call", || json!({})).await,
             Err(Error::Denied("external extension hook veto"))
         ));
         let params = json!({});
