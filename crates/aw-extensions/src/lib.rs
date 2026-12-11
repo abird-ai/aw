@@ -570,10 +570,12 @@ impl Tool for RemoteTool {
     }
     fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
+            ctx.check_cancellation()?;
             self.validate(args)?;
             let request = json!({"name":self.name,"arguments":args,"turn":ctx.turn_id});
             tokio::select! {
-                _ = ctx.cancellation.cancelled() => Err(Error::Cancelled),
+                biased;
+                _ = ctx.cancelled() => Err(Error::Cancelled),
                 result = self.client.call("tool.execute", &request, REQUEST_TIMEOUT, decode_tool) => result,
             }
         })
@@ -858,24 +860,69 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unsent_wait_leaves_stdio_live_but_dropped_dispatch_poisons_it() {
-        // A real child acknowledges describe and the first dispatched probe,
-        // then withholds its next reply. No tools, grants or provider access.
+    async fn unsent_wait_leaves_stdio_live_but_cancelled_dispatch_poisons_it() {
+        use aw_agent_core::{
+            AccountOwner, BillingOwner, CancellationToken, CredentialCustody,
+            ExecutionOwnershipScope, InvocationIdentity, PrincipalId,
+        };
+        // A real child acknowledges describe and the first probe, then
+        // withholds its tool reply. Exercise the adapter directly, no provider.
         let script = r#"
             IFS= read -r line || exit 1
-            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1"}}'
+            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1","tools":[{"name":"probe","description":"fixture","input_schema":{"type":"object"}}]}}'
             IFS= read -r line || exit 2
             case "$line" in *'"method":"probe"'*) ;; *) exit 3;; esac
             printf '{"v":2,"id":2,"ok":true,"result":%s}\n' "$line"
             IFS= read -r line && IFS= read -r more
         "#;
-        let (client, _) = connect(&Spec {
+        let (client, checked) = connect(&Spec {
             id: "probe".into(),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
         })
         .await
         .unwrap();
+        let descriptor = checked.manifest.tools.into_iter().next().unwrap();
+        let tool = RemoteTool {
+            spec: ToolSpec {
+                name: "ext__probe__probe".into(),
+                description: descriptor.description,
+                parameters: descriptor.input_schema,
+                effect: ToolEffect::Unknown,
+            },
+            name: descriptor.name,
+            validator: checked.validators.into_iter().next().unwrap(),
+            client: client.clone(),
+        };
+        let actor = PrincipalId::new("local:extension-test").unwrap();
+        let context = |owner_token: &CancellationToken| ToolContext {
+            actor: actor.clone(),
+            turn_id: 1,
+            call_id: "fixture".into(),
+            source: ToolSource::new(SourceKind::Extension, "probe", 1).unwrap(),
+            effect: ToolEffect::Unknown,
+            execution_site: "local".into(),
+            cancellation: CancellationToken::new(),
+            result_budget_bytes: MAX_TOOL_RESULT_BYTES,
+            identity: InvocationIdentity {
+                actor: actor.clone(),
+                account_id: "fixture".into(),
+                account_owner: AccountOwner::User(actor.clone()),
+                payer: BillingOwner::User(actor.clone()),
+                credential_custody: CredentialCustody::UserDevice("fixture".into()),
+                credential_version: None,
+                inference_executor: "local".into(),
+                model: "fixture".into(),
+                grant_revision: 1,
+            },
+            scope: None,
+            execution_owner: None,
+            live_step_gate: None,
+            execution_scope: Some(
+                ExecutionOwnershipScope::from_trusted_host("/fixture/node", owner_token.clone())
+                    .unwrap(),
+            ),
+        };
         let params = json!({});
         let occupied = client.io.lock().await;
         #[cfg(target_os = "linux")]
@@ -889,7 +936,13 @@ mod tests {
                 .await,
             Err(Error::Timeout)
         ));
-        drop(occupied);
+        let owner = CancellationToken::new();
+        let (queued, ()) = tokio::join!(biased;
+            tool.execute(context(&owner), &params),
+            async { owner.cancel(); drop(occupied); },
+        );
+        assert!(matches!(queued, Err(Error::Cancelled)));
+        assert_eq!(client.next_id.load(Ordering::Acquire), 2);
         // Span multiple stdin writes and stdout buffers in both directions.
         let payload = json!({"echo": "x".repeat(MAX_STDIN_WRITE * 2)});
         let reply = client
@@ -901,13 +954,20 @@ mod tests {
             json!({"v": ABI, "id": 2, "method": "probe", "params": payload})
         );
         {
-            let call = client.call("no-reply", &params, HANDSHAKE_TIMEOUT, Ok);
+            let owner = CancellationToken::new();
+            let ctx = context(&owner);
+            let invocation = ctx.cancellation.clone();
+            let call = tool.execute(ctx, &params);
             tokio::pin!(call);
             tokio::select! { biased;
                 result = &mut call => panic!("unexpected reply: {result:?}"),
                 () = std::future::ready(()) => {}
             }
             assert!(client.io.try_lock().is_err());
+            assert_eq!(client.next_id.load(Ordering::Acquire), 4);
+            owner.cancel();
+            assert!(matches!(call.await, Err(Error::Cancelled)));
+            assert!(!invocation.is_cancelled());
         }
         assert!(matches!(
             client
