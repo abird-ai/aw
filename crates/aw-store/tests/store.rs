@@ -14429,9 +14429,10 @@ async fn aw_p6_9d2b2b2_model_agent_pause_survives_crash_and_unknown_turn_cannot_
 #[tokio::test]
 async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_exact_owner_release()
 {
+    use aw_store_api::SessionBackend as _;
     let temp = Temp::new();
     let owner = PrincipalId::new("local").unwrap();
-    let (session_id, branch_id, epoch, original) = {
+    let (session_id, branch_id, epoch, original, agent_ref) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (session, branch) = store
             .create(&owner, "settled model pause persisted", binding())
@@ -14497,6 +14498,26 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
             )
             .unwrap();
         assert_eq!(armed.state, ModelAgentPauseState::Armed);
+        let binding = turn_children_owner(
+            &store
+                .agent_binding(&owner, &session.id, &branch.id)
+                .unwrap(),
+        );
+        let agent_ref = binding.canonical_ref();
+        let running = store.agent_get(&owner, agent_ref).unwrap();
+        let held = store
+            .host_agent_admission(
+                &owner,
+                agent_ref,
+                agent_ref,
+                AgentAdmission::Held,
+                Some(running.rev),
+            )
+            .unwrap();
+        assert_eq!(
+            (held.admission, held.active_turn),
+            (AgentAdmission::Held, Some(1))
+        );
         journal
             .finish(Turn {
                 id: 1,
@@ -14523,9 +14544,20 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
                 InputAdmissionState::Settled,
             )
             .unwrap();
-        (session.id, branch.id, epoch, original)
+        (session.id, branch.id, epoch, original, agent_ref.to_owned())
     };
     let restored = SessionStore::open(&temp.0).unwrap();
+    let host_admission = |state, rev| {
+        restored
+            .host_agent_admission(&owner, &agent_ref, &agent_ref, state, Some(rev))
+            .unwrap()
+    };
+    let settled = restored.agent_get(&owner, &agent_ref).unwrap();
+    assert_eq!(
+        (settled.admission, settled.active_turn),
+        (AgentAdmission::Held, None)
+    );
+    let open = host_admission(AgentAdmission::Open, settled.rev);
     let factual = restored
         .model_agent_pause_current(&owner, &session_id, &branch_id, epoch)
         .unwrap()
@@ -14548,12 +14580,15 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
         participant: None,
         ..original
     };
+    assert_eq!(open.admission, AgentAdmission::Open);
     assert!(
-        restored
-            .actor_input_prepare(&owner, admission.clone())
-            .is_err(),
-        "even a new OS Process incarnation with same writer epoch cannot silently unpause"
+        matches!(
+            restored.actor_input_prepare(&owner, admission.clone()),
+            Err(Error::Conflict(_))
+        ),
+        "opening canonical admission must not release the legacy pause"
     );
+    host_admission(AgentAdmission::Held, open.rev);
     assert!(restored
         .model_agent_pause_release(
             &PrincipalId::new("wrong_user").unwrap(),
@@ -14579,6 +14614,19 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
         .model_agent_pause_current(&owner, &session_id, &branch_id, epoch)
         .unwrap()
         .is_none());
+    assert!(
+        matches!(
+            restored.actor_input_prepare(&owner, admission.clone()),
+            Err(Error::Denied("Agent admission is held"))
+        ),
+        "releasing the original pause must not reopen canonical admission"
+    );
+    assert!(restored
+        .actor_input_fact(&owner, &session_id, &admission.request_id)
+        .is_err());
+    let still_held = restored.agent_get(&owner, &agent_ref).unwrap();
+    assert_eq!(still_held.admission, AgentAdmission::Held);
+    host_admission(AgentAdmission::Open, still_held.rev);
     let prepared = restored.actor_input_prepare(&owner, admission).unwrap();
     assert_eq!(prepared.state, InputAdmissionState::Prepared);
 }
