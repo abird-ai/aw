@@ -128,7 +128,7 @@ async function refresh(tabId, op, expected, status) {
   await click('button[aria-label="Refresh document"]');
   const record = await until(async () => (await requests()).slice(before).find(r =>
     r.body?.command?.request?.op === op && r.status), "exact " + op + " response");
-  assert.equal(record.status, status);
+  assert([].concat(status).includes(record.status), `Expected ${status}, received ${record.status}`);
   assert.equal(record.body.target_id, target);
   assert.equal(record.body.command.source_id, expected.source_id);
   assert.equal(record.body.command.scope_id, expected.scope_id);
@@ -298,12 +298,47 @@ const phases = {
     await openFile("different local source");
     await checkTerminal("AWPTYRETAINED");
   },
+  async unavailable() {
+    await refresh(fileTab, "file", scope, 503);
+    await waitText("Remote read unavailable");
+    assert(!(await evaluate(() => document.body.innerText)).includes(marker));
+    assert.equal(await evaluate(() => document.querySelector('.doc-tab-target[aria-selected="true"]').innerText), "File");
+  },
+  async recovered() {
+    // Each retry is an explicit click on the same pin while the interrupted
+    // rendezvous exchange drains. No client-side reconnect or auto-replay.
+    await until(async () => (await refresh(fileTab, "file", scope, [503, 200])).status === 200, "same-source recovery", 24000);
+    await waitText("newer");
+    const record = await refresh(diffTab, "review", scope, 200);
+    assert.equal(record.body.command.request.review_id, reviewId);
+    await waitText("modified");
+    await checkTerminal("AWPTYRECOVERED");
+  },
+  async expiry({ expires_at }) {
+    await until(() => evaluate(t => [...document.querySelectorAll('.workspace-target-switch option')].some(o => o.value === t), target), "fresh descriptor");
+    await selectTarget(target);
+    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "fresh remote source");
+    await openFile("newer");
+    const pinned = await pinFile();
+    await evaluate(() => { window.fixtureHoldFile = true; });
+    await click('button[aria-label="Refresh document"]');
+    await until(() => evaluate(() => !!window.fixtureRelease), "held authorized File reply");
+    await selectTarget("local");
+    await click("#" + CSSescape(pinned));
+    await until(() => visible(".document-state", "Remote grant expired"), "real grant deadline", Math.max(1000, expires_at / 1000 - Date.now() + 3000));
+    await evaluate(() => { window.fixtureRelease(); });
+    await until(() => evaluate(() => !window.fixtureRelease), "late reply delivered");
+    assert(!(await evaluate(() => document.body.innerText)).includes(marker));
+    assert(await evaluate(() => [...document.querySelectorAll('.code-surface:not([hidden]) button[aria-label="Refresh document"]')].every(b => b.disabled)));
+    await openFile("different local source");
+  },
   async replacement(expected) {
     await refresh(diffTab, "review", scope, 403);
     await waitText("This document is unavailable");
     assert(!(await evaluate(() => document.body.innerText)).includes(marker));
-    await refresh(fileTab, "file", scope, 403);
-    await waitText("This document is unavailable");
+    await click("#" + CSSescape(fileTab));
+    await waitText("Remote source changed");
+    assert(await evaluate(() => document.querySelector('.code-surface:not([hidden]) button[aria-label="Refresh document"]').disabled));
     await selectTarget(target);
     await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "replacement breadcrumb");
     await openFile("newer");
@@ -364,8 +399,9 @@ try {
       if (body?.command?.request?.op === "git_open" && response.ok) {
         record.reviewId = (await response.clone().json()).result.id;
       }
-      if (url.pathname.endsWith("/target/capabilities") && window.fixtureHold) {
-        window.fixtureHold = false;
+      if ((url.pathname.endsWith("/target/capabilities") && window.fixtureHold)
+        || (body?.command?.request?.op === "file" && response.ok && window.fixtureHoldFile)) {
+        window.fixtureHold = window.fixtureHoldFile = false;
         await new Promise(resolve => { window.fixtureRelease = resolve; });
         window.fixtureRelease = null;
       }

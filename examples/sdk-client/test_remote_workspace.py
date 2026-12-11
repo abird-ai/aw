@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -60,6 +61,7 @@ class Nodes:
                     if p.poll() is not None and (p.returncode or require_running):
                         err.seek(0)
                         raise RuntimeError(f"{node} {args[:2]}: exit {p.returncode}: {err.read().decode(errors='replace')[-1200:]}")
+                    return p
                 def finish():
                     p.wait(timeout=40)
                     check()
@@ -87,8 +89,9 @@ def rendered_browser(root, env, chrome, origin, target, marker):
         number = display.stdout.readline().decode().strip()
         assert number.isdigit(), number
         browser_env["DISPLAY"] = ":" + number
+        profile = display_stack.enter_context(tempfile.TemporaryDirectory(prefix="browser-", dir=root))
         process = display_stack.enter_context(subprocess.Popen(
-            ["node", driver, chrome, root / "browser-profile", origin, target, marker],
+            ["node", driver, chrome, profile, origin, target, marker],
             env=browser_env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         def phase(name, scope=None):
             process.stdin.write(json.dumps({"phase": name, "scope": scope}) + "\n")
@@ -125,7 +128,7 @@ class AgentSeedProvider(Provider):
 
 
 def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
-             agent_chrome=None, agent_native=False):
+             agent_chrome=None, agent_native=False, native_expiry=False):
     env = owner_env(root)
     env["AW_GIT"] = shutil.which("git")
     for n in ("a", "b"):
@@ -220,7 +223,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             "version": 1, "peer_node_id": b, "room": room,
             "rendezvous": address, "domain_id": domain, "workspace_id": workspace,
             "device_key": str(device), "permissions": ["files", "git"],
-            "listen": "127.0.0.1:0", "timeout_secs": 12, "view_ttl_secs": 240,
+            "listen": "127.0.0.1:0", "timeout_secs": 4, "view_ttl_secs": 240,
         }))
         auth_service = ("net", "identity-auth-serve", a, domain,
                         "--net-remote-view-max-ttl", "240",
@@ -321,6 +324,18 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                     print("Protected capabilities, Files/search, >16 KiB File, Git inventory/open, retained Review, reconnect and exact-source refusal passed.", flush=True)
                     if browser:
                         browser("retained")
+                        # Interrupt only this disposable peer, not the owner,
+                        # grant, rendezvous config or host networking.
+                        peer = check_service(True)
+                        peer.send_signal(signal.SIGSTOP)
+                        try:
+                            browser("unavailable")
+                        finally:
+                            peer.send_signal(signal.SIGCONT)
+                        try:
+                            browser("recovered")
+                        finally:
+                            check_service(True)
                     check_service(True)
                     # The owner CLI must not acquire a second Store handle.
                     try:
@@ -392,6 +407,8 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                 print("Direct persisted grant revoke via owner CLI: exact row, continuity unchanged, two typed denials after immediate rematch; no Local fallback.", flush=True)
         # A new explicit device proof is the only way to obtain another
         # grant; a revoked grant is not refreshed in place.
+        if chrome:
+            config.write_text(json.dumps({**json.loads(config.read_text()), "view_ttl_secs": 16}))
         with nodes.serve("b", *auth_service) as (_, finish, _):
             with BrowserOwner(root / "a", aw, None, env, single_user=True,
                               extra_args=("--web-remote-target", config, "--web-workspace")) as renewed:
@@ -411,6 +428,9 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                             "op": "view", "source_id": cap["source_id"], "scope_id": cap["view_root"]["id"],
                             "request": {"op": "file", "path": "remote.txt"}}})
                     assert result["result"]["text"] == marker + "\nnewer\n"
+                    if chrome:
+                        with rendered_browser(root, env, chrome, renewed.origin, descriptor["id"], marker) as browser:
+                            browser("expiry", {"expires_at": descriptor["expires_at"]})
                     check_fresh(True)
         print("Fresh explicit device authentication issued a new grant; revoked row and old target did not revive.", flush=True)
         if agents:
@@ -547,6 +567,8 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             original_index = index_state()
             original_sessions = nodes.run("a", "session", "list")
             old_grants = {row["grant_id"] for row in nodes.run("b", "identity", "remote-view-grants", workspace)}
+            if native_expiry:
+                config.write_text(json.dumps({**json.loads(config.read_text()), "view_ttl_secs": 100}))
             with nodes.serve("b", *auth_service) as (_, finish, _):
                 with native_workspace(root / "a", aw, env, config, provider) as tui:
                     finish()
@@ -554,14 +576,49 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                                      if row["grant_id"] not in old_grants and row["state"] == "active"]
                     with nodes.serve("b", *service) as (_, _, check_native):
                         identities = tui.initial(root / "a", marker)
+                        tui.action(">maximize")
+                        tui.contains("snapshot stale")
+                        tui.action(">refresh")
+                        tui.contains(marker)
+                        peer = check_native(True)
+                        peer.send_signal(signal.SIGSTOP)
+                        try:
+                            tui.action(">refresh")
+                            tui.contains("target unavailable")
+                            tui.redraw()
+                            assert marker not in tui.plain()
+                        finally:
+                            peer.send_signal(signal.SIGCONT)
+                        tui.action(">refresh")
+                        try:
+                            tui.contains(marker)
+                        finally:
+                            check_native(True)
+                        tui.action(">maximize")
                         git_identities = tui.git_initial(root / "a", exported, marker)
                         check_native(True)
-                    row = nodes.run("b", "identity", "remote-view-revoke", native_grant["grant_id"])
-                    assert row["state"] == "revoked"
-                    with nodes.serve("b", *service) as (_, _, check_native):
-                        tui.git_revoked(git_identities)
-                        tui.revoked(root / "a", identities)
-                        check_native(True)
+                        if native_expiry:
+                            tui.focus(identities[0])
+                            tui.action(">maximize")
+                            tui.contains("stale")
+                            tui.redraw()
+                            assert marker not in tui.plain()
+                            tui.action(">refresh")
+                            tui.contains(marker)
+                            tui.wait(lambda: time.time_ns() // 1000 >= native_grant["expires_at"], "grant deadline", 100)
+                            tui.redraw()
+                            tui.contains("grant expired")
+                            assert marker not in tui.plain()
+                            tui.action(">maximize")
+                            tui.git_revoked(git_identities)
+                            tui.revoked(root / "a", identities)
+                    if not native_expiry:
+                        row = nodes.run("b", "identity", "remote-view-revoke", native_grant["grant_id"])
+                        assert row["state"] == "revoked"
+                        with nodes.serve("b", *service) as (_, _, check_native):
+                            tui.git_revoked(git_identities)
+                            tui.revoked(root / "a", identities)
+                            check_native(True)
             assert index_state() == original_index
             sessions = nodes.run("a", "session", "list")
             assert len(sessions) == len(original_sessions) + 1
@@ -571,7 +628,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             assert len(stored["history"]["turns"]) == 1 and provider.calls == 1
             assert stored["history"]["turns"][0]["prompt"] == "Create the original native Session."
             assert local.read_text() == "different local source\n"
-            print("Real native remote Files/Git/Review selection, independent Local scope, durable Session and same live shell across revocation passed.", flush=True)
+            print("Real native same-peer Files recovery and independent Local Session/shell across " + ("expiry" if native_expiry else "revocation") + " passed.", flush=True)
         check()
 
 
@@ -584,7 +641,10 @@ def main():
     client.add_argument("--agents", action="store_true", help="also exercise protected remote Agent API using a real handed-off transcript")
     p.add_argument("--agent-chrome", type=Path, help="with --agents, exercise the shipping remote Agent renderer")
     p.add_argument("--agent-native", action="store_true", help="with --agents, exercise native remote Agent documents")
+    p.add_argument("--native-expiry", action="store_true", help="with --native, exercise a real grant deadline instead of explicit revoke")
     args = p.parse_args()
+    if args.native_expiry and not args.native:
+        p.error("--native-expiry requires --native")
     if (args.agent_chrome or args.agent_native) and not args.agents:
         p.error("--agent-chrome and --agent-native require --agents")
     with tempfile.TemporaryDirectory(prefix="aw-remote-view-") as d:
@@ -595,7 +655,7 @@ def main():
                 try:
                     exercise(Path(d).resolve(), args.aw.resolve(), args.chrome.resolve() if args.chrome else None,
                              provider, args.native, args.agents,
-                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native)
+                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native, args.native_expiry)
                 finally:
                     provider.shutdown()
         else:

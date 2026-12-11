@@ -1084,3 +1084,47 @@ transport positive Agent case is the original author after writer
 handoff; member ACL withdrawal is Store-qualified, not a separate
 real remote member render. Running remote transcripts are not enabled.
 No concurrent target administration or reserved UX access.
+
+
+## 20. Offline, stale snapshot and known expiry — scoped continuation
+
+- Browser Files/Git/Review: followers and pins retain their admitted target,
+  exact source/scope and grant deadline. A 503 hides the failed read; an
+  explicit retry uses the same binding. Source replacement, scope change,
+  read denial and elapsed grant deadline block that binding. Browser 401
+  still belongs to the original browser session. Discovery on reconnect
+  does not select a replacement or fall back to Local.
+- Browser requests and cached data are bounded from request start (15 s,
+  also capped by grant expiry). Suspension clears protected listings, titles,
+  search/selection and editor data; late replies cannot republish. The timer
+  does not issue network reads. Native Files use a conservative 15 s window
+  from the first request in each scope lifetime. An explicit retry uses the
+  original private reader with a new worker epoch, not a new device proof.
+  Native Files and Git/Review retire expired grants even when no read returns.
+- Real Chrome (`examples/sdk-client/test_remote_workspace.py --aw
+  target/debug/aw --chrome PATH`): paused disposable peer → HTTP 503 and
+  hidden File; resumed same process → exact File and original immutable Review
+  readable. Replacement required a new selection, revoke denied the new pin.
+  Local draft, backward selection, Session, shell PID and input lease survived.
+  A separate real 16 s grant expired with a successful File response held in
+  Chrome: no late plaintext, no retry on that pin, Local File still readable.
+- The initial pause exposed a resident exit on interrupted UDP receive. Retry
+  `Interrupted` within the original rendezvous deadline/registration, before
+  the protected read. No application request replay or change to authority.
+- Real native (`--native --native-expiry`): stale File hidden before grant
+  expiry; explicit exact refresh restored it. A separate refresh during peer
+  suspension reported unavailable; after resume it read the same File. At
+  the 100 s grant deadline the File was hidden without a read; both retained
+  Reviews refused refresh. Independent Local File, durable Session/Turn,
+  draft/caret and original shell survived. A dormant File's freshness timer
+  no longer overwrites feedback in the active Git Review.
+- Checks: locked/offline CLI build; Workspace 206 passed, one existing ignore;
+  AwNet 35/35 serial with fixture process `umask 077` and isolated Git config;
+  Node Agent/docking/Workspace 101/101. After the final notice fix, native
+  Files 12/12, real native fixture, strict `aw-cli --all-targets` Clippy and
+  reduced `workspace,net,surfaces` / `workspace` checks passed. Reduced builds
+  retain existing dead-code warnings. No schema or transport protocol change.
+- **Still open:** native Git/Review same-source transient recovery and bounded
+  snapshot freshness (non-expiry failures still retire the context); complete
+  Agent-specific offline/denial/expiry presentation in both clients. This is
+  not completion of §10.2.1, post-ACK partition, PTY transfer or broader gates.

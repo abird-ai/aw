@@ -351,7 +351,7 @@ class NativeWorkspace:
             self.redraw()
             assert "SIDE_NATIVE" not in self.plain() and "+newer" not in self.plain()
             self.action(">maximize")
-        print("Native: exact revoked Reviews scrubbed with no Local fallback.", flush=True)
+        print("Native: unavailable Reviews scrubbed with no Local fallback.", flush=True)
 
     def revoked(self, root, identities):
         remote_group, local_group, remote_scope, terminal, pid = identities
