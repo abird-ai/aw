@@ -441,11 +441,40 @@ mod tests {
                 "unresolved source mutation custody prevents registry maintenance"
             ))
         ));
+        // Reopen under owner.lock with freshly installed compatible definitions.
+        // No binding row identifies the driver; an empty inventory is not clearance.
+        drop(store);
+        let fresh = SourceDriverRegistry::new();
+        let current = fresh.register((driver.clone(), v2), schemas, 7u32).unwrap();
+        let unused = fresh
+            .register(unused.driver().clone(), schemas, ())
+            .unwrap();
+        let rev = fresh.revision().unwrap();
+        let mut store = SessionStore::open_with_sources(&temp.0, fresh, limit).unwrap();
+        assert!(store
+            .source_driver_dependencies(&driver)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            store.replace_source_driver(&current, schemas, 8u32, Some(rev)),
+            Err(Error::Conflict(
+                "unresolved source mutation custody prevents registry maintenance"
+            ))
+        ));
+        assert!(matches!(
+            store.remove_source_driver(&unused, Some(rev)),
+            Err(Error::Conflict(
+                "unresolved source mutation custody prevents registry maintenance"
+            ))
+        ));
         // Only the existing exact recovery owner can consume that hazard.
         let recovered = {
             let mut connection = store.connection().unwrap();
             let tx =
                 db(connection.transaction_with_behavior(TransactionBehavior::Immediate)).unwrap();
+            assert!(store
+                .recover_source_mutation_barrier_in(&tx, &set, "another-request")
+                .is_err());
             let recovered = store
                 .recover_source_mutation_barrier_in(&tx, &set, "fixture-unknown")
                 .unwrap();
@@ -456,8 +485,8 @@ mod tests {
             .settle(crate::SourceMutationOutcome::Settled)
             .unwrap();
         assert_eq!(
-            store.remove_source_driver(&next, Some(rev + 1)).unwrap(),
-            rev + 2
+            store.remove_source_driver(&current, Some(rev)).unwrap(),
+            rev + 1
         );
         assert!(store
             .inner
@@ -467,8 +496,8 @@ mod tests {
             .handle::<u32>(&driver)
             .is_err());
         assert_eq!(
-            store.remove_source_driver(&unused, Some(rev + 2)).unwrap(),
-            rev + 3
+            store.remove_source_driver(&unused, Some(rev + 1)).unwrap(),
+            rev + 2
         );
     }
 }
