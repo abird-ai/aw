@@ -2,6 +2,9 @@
 use super::super::branch_view;
 use super::*;
 
+#[cfg(all(feature = "net", feature = "surfaces"))]
+use super::super::remote::ReadFailure;
+
 const REFRESH: Duration = Duration::from_secs(1);
 const FRESH_FOR: Duration = Duration::from_secs(3);
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -90,15 +93,27 @@ pub(super) struct View {
     width: u16,
     config: aw::config::UiConfig,
     error: String,
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    failure: Option<ReadFailure>,
 }
 
+pub(super) enum ViewError {
+    Other(String),
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    Remote(ReadFailure),
+}
+impl From<&str> for ViewError {
+    fn from(s: &str) -> Self {
+        Self::Other(s.into())
+    }
+}
 pub(super) struct Reply {
     pub tab: Id,
     pub target: Resource,
     pub generation: u64,
     pub mode: ReadMode,
     pub owner_generation: u64,
-    pub result: std::result::Result<ViewCache, String>,
+    pub result: std::result::Result<ViewCache, ViewError>,
 }
 
 pub(super) fn resource(target: &Target) -> Option<Resource> {
@@ -340,7 +355,14 @@ impl Ui {
             .as_ref()
             .and_then(|catalog| catalog.select(id, super::super::remote::Family::Agents))
         else {
-            self.notice = "Select an admitted remote Agent target from the palette.".into();
+            self.notice = self
+                .remote_catalog
+                .as_ref()
+                .and_then(|c| c.agent_admission(id).err())
+                .map_or_else(
+                    || "Select an admitted remote Agent target from the palette.".into(),
+                    |f| f.message().into(),
+                );
             return false;
         };
         if self.remote_agent_pending.is_some() {
@@ -359,7 +381,17 @@ impl Ui {
         if let Err(error) = self.background.try_submit_with_panic(
             "agent-view",
             move || {
-                let result = selection.open().and_then(|reader| reader.agent_targets());
+                if started.elapsed() >= super::super::REMOTE_VIEW_FRESHNESS {
+                    return;
+                }
+                let result = selection.open().and_then(|reader| {
+                    if started.elapsed() >= super::super::REMOTE_VIEW_FRESHNESS {
+                        return Err(
+                            "Remote Agent discovery is stale; select the target again.".into()
+                        );
+                    }
+                    reader.agent_targets()
+                });
                 let _ =
                     out.blocking_send(UiBackgroundResult::RemoteAgentDiscovery(DiscoveryReply {
                         generation,
@@ -380,7 +412,7 @@ impl Ui {
             self.notice = error.to_string();
             return false;
         }
-        self.remote_agent_pending = Some(generation);
+        self.remote_agent_pending = Some((generation, started, id.to_owned()));
         self.open_palette();
         if let Some(palette) = &mut self.palette {
             let _ = palette.set(">remote agent view");
@@ -391,7 +423,7 @@ impl Ui {
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) fn apply_remote_agent_discovery(&mut self, reply: DiscoveryReply) {
-        if self.remote_agent_pending != Some(reply.generation) {
+        if self.remote_agent_pending.as_ref().map(|p| p.0) != Some(reply.generation) {
             return;
         }
         self.remote_agent_pending = None;
@@ -423,10 +455,11 @@ impl Ui {
     pub(super) fn remote_agent_listing(&self) -> Option<&Discovery> {
         self.remote_agent_listing.as_ref().filter(|entry| {
             entry.started.elapsed() < super::super::REMOTE_VIEW_FRESHNESS
-                && self
-                    .remote_catalog
-                    .as_ref()
-                    .is_some_and(|catalog| catalog.retained_agent(&entry.listing.source).is_some())
+                && self.remote_catalog.as_ref().is_some_and(|catalog| {
+                    catalog
+                        .agent_admission(&entry.listing.source.target_id)
+                        .is_ok()
+                })
         })
     }
 
@@ -462,6 +495,13 @@ impl Ui {
 
     pub(super) fn refresh_agent_view(&mut self, tab: Id) {
         if let Some(view) = self.agent_views.get_mut(&tab) {
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            if view.target.remote.is_some() {
+                if view.pending.is_some() || view.failure.is_some_and(|f| !f.retryable()) {
+                    return;
+                }
+                view.failure = None;
+            }
             view.attempted = None;
         }
         self.schedule_agent_views();
@@ -538,32 +578,159 @@ impl Ui {
         }
     }
 
-    pub(super) fn expire_agent_views(&mut self) {
-        #[cfg(all(feature = "net", feature = "surfaces"))]
-        if self.remote_agent_listing().is_none() {
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    fn suspend_remote_agent(&mut self, id: Id, failure: ReadFailure, cancel: bool) {
+        self.clear_agent_view_content(id);
+        self.find.remove(&id);
+        self.scroll.remove(&id);
+        let view = self.agent_views.get_mut(&id).expect("remote view checked");
+        if cancel {
+            view.pending = None;
+        }
+        view.failure = Some(failure);
+        view.error = format!(
+            "Remote Agent view unavailable: {}. {}",
+            failure.message(),
+            if failure.retryable() {
+                "Refresh this exact branch to retry."
+            } else {
+                "Select a newly authorized view."
+            }
+        );
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    fn fail_remote_agent(&mut self, id: Id, failure: ReadFailure) {
+        use aw_surfaces::RemoteWorkspaceTargetErrorCode as Code;
+        let target = &self.agent_views[&id].target;
+        let Some(source) = &target.remote else { return };
+        if self
+            .remote_agent_listing
+            .as_ref()
+            .is_some_and(|entry| entry.listing.source == *source)
+        {
             self.remote_agent_listing = None;
         }
+        if failure.retryable() {
+            self.suspend_remote_agent(id, failure, true);
+            return;
+        }
+        let affected: Vec<_> = self
+            .agent_views
+            .iter()
+            .filter(|(_, v)| {
+                v.target.remote.as_ref().is_some_and(|r| {
+                    r.target_id == source.target_id
+                        && r.source_id == source.source_id
+                        && (matches!(failure, ReadFailure::Read(Code::SourceChanged, _))
+                            || (r.scope_id == source.scope_id
+                                && (matches!(failure, ReadFailure::Read(Code::ScopeChanged, _))
+                                    || v.target == *target)))
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if self
+            .remote_agent_pending
+            .as_ref()
+            .is_some_and(|p| p.2 == source.target_id)
+        {
+            self.remote_agent_pending = None;
+        }
+        for tab in affected {
+            self.suspend_remote_agent(tab, failure, true);
+        }
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn expire_remote_agents(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .remote_agent_pending
+            .as_ref()
+            .is_some_and(|(_, at, id)| {
+                at.elapsed() >= super::super::REMOTE_VIEW_FRESHNESS
+                    || self
+                        .remote_catalog
+                        .as_ref()
+                        .is_none_or(|c| c.agent_admission(id).is_err())
+            })
+        {
+            self.remote_agent_pending = None;
+            self.notice =
+                "Remote Agent discovery is no longer fresh. Select the target again.".into();
+            changed = true;
+        }
+        if self.remote_agent_listing.is_some() && self.remote_agent_listing().is_none() {
+            self.remote_agent_listing = None;
+            changed = true;
+        }
+        let expired: Vec<_> = self
+            .agent_views
+            .iter()
+            .filter_map(|(id, view)| {
+                let source = view.target.remote.as_ref()?;
+                if view.failure.is_some_and(|f| !f.retryable()) {
+                    return None;
+                }
+                let admission = self
+                    .remote_catalog
+                    .as_ref()
+                    .ok_or(ReadFailure::Read(
+                        aw_surfaces::RemoteWorkspaceTargetErrorCode::Denied,
+                        "exact remote Agent grant is not admitted",
+                    ))
+                    .and_then(|c| c.agent_admission(&source.target_id));
+                if let Err(f) = admission {
+                    return Some((*id, f, true));
+                }
+                let overdue = view
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.started.elapsed() >= view.target.freshness());
+                if overdue {
+                    return Some((
+                        *id,
+                        ReadFailure::Read(
+                            aw_surfaces::RemoteWorkspaceTargetErrorCode::Unavailable,
+                            "remote Agent read timed out",
+                        ),
+                        true,
+                    ));
+                }
+                view.checked
+                    .is_some_and(|t| t.elapsed() >= view.target.freshness())
+                    .then_some((*id, ReadFailure::Stale, false))
+            })
+            .collect();
+        changed |= !expired.is_empty();
+        for (id, failure, cancel) in expired {
+            self.suspend_remote_agent(id, failure, cancel);
+        }
+        changed
+    }
+
+    pub(super) fn expire_agent_views(&mut self) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.expire_remote_agents();
         let stale = self
             .agent_views
             .iter()
             .filter_map(|(id, view)| {
-                ((!self.published_source_matches(&view.target))
-                    || (view.live && !self.current_resource(&view.target))
-                    || view
-                        .checked
-                        .is_some_and(|at| at.elapsed() >= view.target.freshness()))
+                (view.target.remote.is_none()
+                    && ((!self.published_source_matches(&view.target))
+                        || (view.live && !self.current_resource(&view.target))
+                        || view
+                            .checked
+                            .is_some_and(|at| at.elapsed() >= view.target.freshness())))
                 .then_some(*id)
             })
             .collect::<Vec<_>>();
         for id in stale {
             self.clear_agent_view_content(id);
             if let Some(view) = self.agent_views.get_mut(&id) {
-                // A slow remote request is already bounded by its worker and
-                // start-time freshness. Do not multiply it when a cache ages.
-                if view.target.remote.is_none() {
-                    view.pending = None;
-                    view.attempted = None;
-                }
+                view.pending = None;
+                view.attempted = None;
                 view.error = "Revalidating read-only view…".into();
             }
         }
@@ -606,12 +773,19 @@ impl Ui {
                 width,
                 config: self.ui_config.clone(),
                 error: "Loading authorized read-only view…".into(),
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                failure: None,
             });
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            if state.failure.is_some() {
+                continue;
+            }
             if state.pending.is_some() {
                 continue;
             }
             let geometry_changed = state.width != width || state.config != self.ui_config;
-            if !geometry_changed
+            // Resizing may reflow a Local view, but cannot accelerate remote reads.
+            if (!geometry_changed || target.remote.is_some())
                 && state
                     .attempted
                     .is_some_and(|at| at.elapsed() < target.refresh_interval())
@@ -654,7 +828,8 @@ impl Ui {
             state.generation = generation;
             state.width = width;
             state.config = self.ui_config.clone();
-            state.attempted = Some(Instant::now());
+            let started = Instant::now();
+            state.attempted = Some(started);
             let generation = state.generation;
             let mode = if live {
                 ReadMode::Live
@@ -666,7 +841,7 @@ impl Ui {
                 generation,
                 mode,
                 cancel: cancel.clone(),
-                started: Instant::now(),
+                started,
             });
             let ui = self.ui_config.clone();
             // Arc transcript clones are bounded owner projections; only these
@@ -689,16 +864,16 @@ impl Ui {
             let panic_out = out.clone();
             let panic_target = target.clone();
             if let Err(error) = self.background.try_submit_with_panic("agent-view", move || {
-                if cancel.load(Ordering::Acquire) { return; }
+                if cancel.load(Ordering::Acquire) || (target.remote.is_some() && started.elapsed() >= target.freshness()) { return; }
                 let branch_target = target.branch_target();
                 #[cfg(all(feature = "net", feature = "surfaces"))]
-                let remote_result = remote_reader.map(|reader| reader.read_agent(&branch_target).and_then(|(snapshot, omitted)| render_snapshot(snapshot, &ui, width, Some(omitted))));
+                let remote_result = remote_reader.map(|reader| reader.read_agent(&branch_target).map_err(ViewError::Remote).and_then(|(snapshot, omitted)| render_snapshot(snapshot, &ui, width, Some(omitted)).map_err(ViewError::Other)));
                 #[cfg(not(all(feature = "net", feature = "surfaces")))]
-                let remote_result: Option<std::result::Result<ViewCache, String>> = None;
+                let remote_result: Option<std::result::Result<ViewCache, ViewError>> = None;
                 let result = if let Some(result) = remote_result {
                     result
                 } else if let (Some(reader), Some((turns, resources, pending, answer, tools, title, branch))) = (reader.as_ref(), live_data) {
-                    reader.authorize(&branch_target).map_err(|error| error.to_string()).map(|()| {
+                    reader.authorize(&branch_target).map_err(|error| ViewError::Other(error.to_string())).map(|()| {
                         let (turns, limited) = bounded_turns(&turns);
                         let pending = aw::presentation::tail_text(&pending, 8 * 1024);
                         let answer = aw::presentation::tail_text(&answer, 16 * 1024);
@@ -717,7 +892,7 @@ impl Ui {
                         cache(format!("{title} · {branch}"), lines)
                     })
                 } else if let Some(reader) = reader {
-                    reader.read(&branch_target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width, None))
+                    reader.read(&branch_target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width, None)).map_err(ViewError::Other)
                 } else {
                     Err("Exact Agent reader unavailable".into())
                 };
@@ -725,12 +900,19 @@ impl Ui {
             }, move || {
                 let _ = panic_out.blocking_send(UiBackgroundResult::AgentView(Reply { tab, target: panic_target, generation, mode, owner_generation, result: Err("Read-only view reader failed; no Agent action was taken.".into()) }));
             }) {
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                if self.agent_views[&tab].target.remote.is_some() {
+                    self.suspend_remote_agent(tab, "remote Agent read queue unavailable".into(), true);
+                    continue;
+                }
                 if let Some(state) = self.agent_views.get_mut(&tab) { state.pending = None; state.error = error.to_string(); }
             }
         }
     }
 
     pub(super) fn apply_agent_view_reply(&mut self, reply: Reply) {
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.expire_remote_agents();
         let Some(view) = self.agent_views.get(&reply.tab) else {
             return;
         };
@@ -776,6 +958,11 @@ impl Ui {
         }
         let started = view.pending.as_ref().expect("pending checked").started;
         if started.elapsed() >= reply.target.freshness() {
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            if reply.target.remote.is_some() {
+                self.suspend_remote_agent(reply.tab, ReadFailure::Stale, true);
+                return;
+            }
             self.clear_agent_view_content(reply.tab);
             let view = self
                 .agent_views
@@ -819,6 +1006,10 @@ impl Ui {
                     .expect("validated view");
                 view.cache = Some(cache);
                 view.checked = Some(started);
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                {
+                    view.failure = None;
+                }
                 view.live = reply.mode == ReadMode::Live;
                 view.owner_generation = reply.owner_generation;
                 view.error.clear();
@@ -835,7 +1026,14 @@ impl Ui {
                     }
                 }
             }
-            Err(error) => {
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Err(ViewError::Remote(failure)) => self.fail_remote_agent(reply.tab, failure),
+            Err(ViewError::Other(error)) => {
+                #[cfg(all(feature = "net", feature = "surfaces"))]
+                if reply.target.remote.is_some() {
+                    self.fail_remote_agent(reply.tab, "remote Agent projection unavailable".into());
+                    return;
+                }
                 self.clear_agent_view_content(reply.tab);
                 self.agent_views
                     .get_mut(&reply.tab)
@@ -851,7 +1049,7 @@ impl Ui {
             return self
                 .remote_catalog
                 .as_ref()
-                .is_some_and(|catalog| catalog.retained_agent(source).is_some());
+                .is_some_and(|catalog| catalog.agent_admission(&source.target_id).is_ok());
             #[cfg(not(all(feature = "net", feature = "surfaces")))]
             {
                 let _ = source;
@@ -889,7 +1087,9 @@ impl Ui {
                 .lines
                 .clone(),
             Some(view) => Arc::new(vec![Line::raw(
-                if !self.published_source_matches(&view.target) {
+                if view.target.remote.is_some() && !view.error.is_empty() {
+                    view.error.clone()
+                } else if !self.published_source_matches(&view.target) {
                     if view.target.remote.is_some() {
                         "Remote Agent view unavailable: exact target grant is not admitted; reopen explicitly.".into()
                     } else {

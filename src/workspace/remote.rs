@@ -24,6 +24,19 @@ impl Catalog {
     }
     /// A retained descriptor is resolved only through this live, privately
     /// admitted catalog. No capability refresh or source replacement here.
+    pub(super) fn agent_admission(&self, id: &str) -> Result<(), ReadFailure> {
+        let Some(target) = self.targets.iter().find(|t| t.id == id && t.agents) else {
+            return Err(ReadFailure::Read(
+                Code::Denied,
+                "exact remote Agent grant is not admitted",
+            ));
+        };
+        if target_active(target) {
+            Ok(())
+        } else {
+            Err(ReadFailure::GrantExpired)
+        }
+    }
     pub(super) fn retained_agent(&self, source: &RemoteAgentSource) -> Option<Reader> {
         if !identifier(&source.source_id) || !identifier(&source.scope_id) {
             return None;
@@ -343,7 +356,7 @@ impl Reader {
     pub(super) fn read_agent(
         &self,
         target: &super::branch_view::Target,
-    ) -> Result<(super::branch_view::Snapshot, usize), String> {
+    ) -> Result<(super::branch_view::Snapshot, usize), ReadFailure> {
         let value = self.execute(ViewRequest::Agent {
             store_id: target.store_id.clone(),
             session_id: target.session_id.clone(),
@@ -357,17 +370,23 @@ impl Reader {
         }
         let snapshot: AgentSnapshot =
             serde_json::from_value(value).map_err(|_| "invalid remote Agent transcript")?;
-        if snapshot.kind != "agent"
-            || !snapshot.read_only
-            || snapshot.store_id != target.store_id
+        if snapshot.store_id != target.store_id
             || snapshot.session_id != target.session_id
             || snapshot.branch_id != target.branch_id
+        {
+            return Err(ReadFailure::Read(
+                Code::Denied,
+                "remote Agent branch identity changed",
+            ));
+        }
+        if snapshot.kind != "agent"
+            || !snapshot.read_only
             || !identifier(&snapshot.head)
             || snapshot.title.len() > 4096
             || snapshot.branch_name.len() > 4096
             || snapshot.turns.len() > 128
         {
-            return Err("remote Agent response changed exact identity".into());
+            return Err("invalid remote Agent projection".into());
         }
         let turns = snapshot
             .turns

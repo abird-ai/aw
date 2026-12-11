@@ -724,7 +724,7 @@ pub struct Ui {
     agent_views: BTreeMap<Id, agent_views::View>,
     agent_view_generation: u64,
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    remote_agent_pending: Option<u64>,
+    remote_agent_pending: Option<(u64, Instant, String)>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     remote_agent_listing: Option<agent_views::Discovery>,
     saved_selections: BTreeMap<Id, TextSelection>,

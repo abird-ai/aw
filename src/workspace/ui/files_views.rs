@@ -15,7 +15,7 @@ impl Ui {
         if git {
             self.reconcile_git_views();
         }
-        git || !files.is_empty()
+        self.expire_remote_agents() || git || !files.is_empty()
     }
     pub(super) fn current_file_scope(&self) -> ScopeId {
         self.layout
