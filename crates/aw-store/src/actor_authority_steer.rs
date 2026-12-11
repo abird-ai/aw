@@ -578,13 +578,28 @@ impl SessionStore {
                 "AuthoritySteer payload requires exact Accepted custody",
             ));
         }
-        self.actor_input_writer_fence(owner, &fact.request.session_id, fact.request.writer_epoch)?;
-        let bytes = self.local_secret_store()?.get(&fact.payload_ref)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(
+            &tx,
+            owner,
+            &fact.request.session_id,
+            fact.request.writer_epoch,
+        )?;
+        let all = events(&tx, &fact.request.session_id)?;
+        if latest(&all, &fact.request.request_id) != Some(fact) {
+            return Err(Error::Conflict("AuthoritySteer payload receipt changed"));
+        }
+        let directory = self.directory().ok_or(Error::Denied(
+            "AuthoritySteer payload needs the original SecretStore",
+        ))?;
+        let bytes = crate::LocalSecretStore::open_existing(directory)?.get(&fact.payload_ref)?;
         if hash_payload(&bytes) != fact.payload_sha256 {
             return Err(Error::Denied(
                 "AuthoritySteer encrypted payload hash changed",
             ));
         }
+        db(tx.commit())?;
         let text = String::from_utf8(bytes.to_vec())
             .map_err(|_| Error::Denied("AuthoritySteer payload is not UTF-8"))?;
         Ok(ClaimedAuthoritySteer {

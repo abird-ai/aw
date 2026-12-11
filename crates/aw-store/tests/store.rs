@@ -13576,6 +13576,7 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
         .await?;
     let finalize = || store.authority_steer_finalize_turn(owner, &session.id, &branch.id, epoch, 1);
     let mut unknown = None;
+    let mut prior_acceptances = Vec::new();
     for (ordinal, id, boundary) in [
         (1, "input", AuthorityBoundaryKind::Input),
         (2, "uncertain", AuthorityBoundaryKind::Steer),
@@ -13601,9 +13602,27 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
             let prepared = store.authority_steer_prepare(owner, request, "private update")?;
             let accepted = store.authority_steer_accept(owner, &prepared, &segment)?;
             if id == "uncertain" {
+                let read = |fact| store.authority_steer_payload(owner, fact);
+                let vault = temp.0.join("secrets");
+                let saved = temp.0.join("fixture-vault");
+                std::fs::rename(&vault, &saved)?;
+                let mut changed = accepted.clone();
+                changed.revision += 1;
+                assert!(matches!(
+                    read(&changed),
+                    Err(Error::Conflict("AuthoritySteer payload receipt changed"))
+                ));
+                assert!(read(&accepted).is_err());
+                assert!(
+                    !vault.exists(),
+                    "a payload read must not initialize a vault"
+                );
+                std::fs::rename(saved, vault)?;
+                assert_eq!(read(&accepted)?.payload.as_str(), "private update");
                 unknown =
                     Some(store.authority_steer_mark_unknown(owner, &accepted, "receipt lost")?);
             }
+            prior_acceptances.push(accepted);
         }
         journal
             .append(1, JournalEntry::AuthoritySegmentStarted { segment })
@@ -13630,6 +13649,12 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
     let fact = |id| store.authority_steer_fact(owner, &session.id, id);
     assert_eq!(fact("uncertain")?, unknown.unwrap());
     assert_eq!(fact("confirmed")?.state, AuthoritySteerState::Applied);
+    for old in prior_acceptances {
+        assert!(matches!(
+            store.authority_steer_payload(owner, &old),
+            Err(Error::Conflict("AuthoritySteer payload receipt changed"))
+        ));
+    }
     finalize()?;
     let audit = rusqlite::Connection::open_with_flags(
         temp.0.join("sessions.sqlite3"),
