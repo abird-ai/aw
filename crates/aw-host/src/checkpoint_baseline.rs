@@ -133,11 +133,12 @@ impl EmptyCheckpointRestore {
                 "restore requires a live checkpoint with no captured sources",
             ));
         }
-        let pin = self.pin_empty_root()?;
         let mut binding = self.template.clone();
         binding.tool_root = self.root.clone();
         binding.working_directory = self.root.clone();
-        Ok((binding, pin))
+        self.store
+            .checkpoint_preflight_empty_baseline(&self.actor, request, &binding)?;
+        Ok((binding, self.pin_empty_root()?))
     }
 
     /// The original baseline constructor, optionally with one encrypted

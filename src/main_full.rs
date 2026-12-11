@@ -10499,6 +10499,16 @@ mod phase54_cli_tests {
                 ),
             };
             let restore = restore_port(restore_root.clone());
+            // View authorizes metadata, not a proposed audience. Report the
+            // Store denial before even probing this (nonexistent) host root.
+            let owner_ref = format!("/d:{}/i:{}", info.domain_handle, info.identity_handle);
+            assert!(matches!(
+                restore.restore(
+                    "denied-audience",
+                    json!({"id":created["id"],"access":[{"principal":owner_ref,"permissions":["view"]}]}),
+                ),
+                Err(Error::Denied("Agent owner access is implicit"))
+            ));
             assert!(restore
                 .restore("history-restore", restore_request.clone())
                 .is_err());

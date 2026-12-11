@@ -452,6 +452,7 @@ Current implementation: manifest-preserving private manual context transfer (thi
       contraction remains Phase 7 after cross-version drain/restart proof.
 - [~] **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
       for bounded SourceSet capture/restore, checkpoint constructors and driver recovery.
+      **2026-12-11, empty-baseline restore ordering:** the authenticated host now checks the original Store's history/audience, destination Project and logical baseline before inspecting its private root. Exact Applied replay still precedes preflight; publication rechecks current authority. The stdio fixture returned the Store audience denial even with a missing root. Stdio, Store restore-owner and explicit native empty-baseline task recovery/abandonment tests passed (one each); strict Store/Host/CLI all-target Clippy, touched-file rustfmt and diff checks passed. Workspace rustfmt still reports six unchanged files. No cross-Project admission, new grant or schema change here.
       **first SourceDriver leaf/prerequisite landed locally:** `aw-agent-core::source_driver` reuses the
       Phase-2 private staged-registry core; durable `DriverKey` is stable built-in/Extension namespace +
       local ID only, while `DriverSchemaPin` keeps binding/anchor/recovery schema adjacent and independent

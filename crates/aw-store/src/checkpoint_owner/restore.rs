@@ -1141,6 +1141,21 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// Check logical admission before the host inspects a private empty layout.
+    /// No candidate, task, receipt or physical authority. Publication rechecks.
+    pub fn checkpoint_preflight_empty_baseline(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        binding: &SessionBinding,
+    ) -> Result<()> {
+        require_baseline_owner(self)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        observe_baseline_in(self, &tx, actor, request, binding, &[])?;
+        db(tx.commit())
+    }
+
     /// Restore history into an independently authorized fresh baseline.
     /// Baseline bindings are already materialized, never operation-owned
     /// effects. An optional initial task uses ordinary encrypted custody.
