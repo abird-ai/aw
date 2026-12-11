@@ -1018,9 +1018,11 @@ fn rendezvous_exchange(
             Err(error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
-            Err(_) => return Err(Error::Transport("temporary rendezvous receive failed")),
+            Err(_) => break Err(Error::Transport("temporary rendezvous receive failed")),
         }
     };
     let _ = socket.set_read_timeout(previous);
