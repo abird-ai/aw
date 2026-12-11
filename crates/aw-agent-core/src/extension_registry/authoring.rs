@@ -3,6 +3,9 @@
 //! The surface owner (`native-ui`) supplies the existing presentation, settings,
 //! validation and resolution contracts; headless consumers do not link it.
 
+mod process_hook;
+pub use process_hook::{PreparedProcessInfo, ProcessHook, ProcessHookDecision};
+
 use super::{
     DefinitionSnapshot, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
 };
@@ -55,6 +58,7 @@ handle!(ActionHandle);
 handle!(ResourceHandle);
 handle!(ProviderHandle);
 handle!(CompactorHandle);
+handle!(ProcessHookHandle);
 
 #[derive(Clone)]
 pub struct ActionDescriptor {
@@ -71,6 +75,7 @@ pub(super) struct AuthoringDefinitions {
     resources: NamedDefinitions,
     providers: NamedDefinitions,
     compactors: NamedDefinitions,
+    process_hooks: NamedDefinitions,
     #[cfg(feature = "native-ui")]
     surface: Arc<aw_ui_extension::Registry>,
 }

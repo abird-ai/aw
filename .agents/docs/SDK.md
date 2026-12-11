@@ -585,6 +585,10 @@ let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
 
 The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant. `aw_agent_core::Extension` remains the compatibility name for `Hook`; existing `.extension(...)` calls still attach callbacks, not installed units.
 
+### Veto one prepared pipe launch
+
+Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. `Veto` returns no prepared launch; `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
+
 ## Pin a native Event, handler or View
 
 For checked harness preparation, pass a `ComponentVersion` in place of the

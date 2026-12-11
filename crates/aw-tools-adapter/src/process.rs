@@ -2,6 +2,10 @@
 //! A trusted caller authenticates grants and journals Process intent before
 //! spawn. Pipe lifetimes delegate to aw-process; PTY Terminal custody remains
 //! a distinct aw-terminal resource.
+use aw_agent_core::{
+    extension_registry::authoring::{PreparedProcessInfo, ProcessHook, ProcessHookHandle},
+    ExtensionRegistry,
+};
 pub use aw_process::{
     ContainmentRequirement, OutputPageError, OutputStream, ProcessOutputPage, ProcessSnapshot,
     StreamSnapshot, CAPTURE_HEAD, CAPTURE_TAIL, MAX_PROCESS_PAGE_BYTES,
@@ -833,6 +837,22 @@ impl<P> PreparedPipeLaunch<P> {
     pub fn requiring_containment(mut self, requirement: ContainmentRequirement) -> Self {
         self.containment = self.containment.intersect(requirement);
         self
+    }
+
+    /// Explicit one-launch preflight. A veto drops this preparation; continuing
+    /// does not change its command, custody, required containment or final fence.
+    pub fn check_process_hook<H: ProcessHook>(
+        self,
+        root: &ExtensionRegistry,
+        hook: &ProcessHookHandle<H>,
+    ) -> crate::Result<Self> {
+        root.check_process_launch(
+            hook,
+            PreparedProcessInfo {
+                stdin_open: self.stdin_open,
+            },
+        )?;
+        Ok(self)
     }
 
     /// Transfer additional live authority/capability custody with this launch.
@@ -2324,6 +2344,91 @@ mod tests {
                 "required closed descendant containment is unavailable"
             )))
         ));
+    }
+
+    #[tokio::test]
+    async fn native_process_hook_can_veto_but_cannot_authorize_spawn() -> crate::Result<()> {
+        use aw_agent_core::{extension_registry::authoring::ProcessHookDecision, ComponentVersion};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct NonInteractive(Arc<AtomicUsize>);
+        impl ProcessHook for NonInteractive {
+            fn before_launch(&self, info: PreparedProcessInfo) -> ProcessHookDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if info.stdin_open {
+                    ProcessHookDecision::Veto
+                } else {
+                    ProcessHookDecision::Continue
+                }
+            }
+        }
+        let cnt = Arc::new(AtomicUsize::new(0));
+        let mut root = ExtensionRegistry::new();
+        let install = |s: &mut aw_agent_core::ExtensionRegistration<'_>| {
+            s.process_hook(
+                "noninteractive",
+                ComponentVersion::new("v1", 1)?,
+                Arc::new(NonInteractive(cnt.clone())),
+            )
+        };
+        let key = root.register("fixture", Some(0), install)?;
+        let launch = |stdin_open| {
+            let mut p = spec("printf original");
+            p.stdin_open = stdin_open;
+            p.prepare()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ordinary =
+            PipeProcess::spawn_prepared_until(launch(true)?, deadline, || false, pending())
+                .await
+                .map_err(PipeLaunchFailure::into_error)?;
+        assert_eq!(
+            ordinary
+                .wait(pending(), Duration::from_secs(3))
+                .await
+                .outcome(),
+            Outcome::Exited(0)
+        );
+        assert_eq!(cnt.load(Ordering::SeqCst), 0);
+        assert_eq!(root.snapshot()?.process_hooks().len(), 1);
+        assert!(matches!(
+            launch(true)?.check_process_hook(&root, &key),
+            Err(crate::Error::Denied("native ProcessHook vetoed launch"))
+        ));
+        let stopped = PipeProcess::spawn_prepared_fenced_until(
+            launch(false)?.check_process_hook(&root, &key)?,
+            deadline,
+            || false,
+            pending(),
+            |_, _| {},
+        )
+        .await;
+        assert!(matches!(stopped, Err(PipeLaunchFailure::NotStarted(_))));
+        let process = PipeProcess::spawn_prepared_fenced_until(
+            launch(false)?
+                .with_custody(41u8)
+                .check_process_hook(&root, &key)?,
+            deadline,
+            || false,
+            pending(),
+            |spawn, (_, pin)| {
+                assert_eq!(*pin, 41);
+                spawn.spawn();
+            },
+        )
+        .await
+        .map_err(PipeLaunchFailure::into_error)?;
+        let receipt = process.wait(pending(), Duration::from_secs(3)).await;
+        assert_eq!(receipt.outcome(), Outcome::Exited(0));
+        assert_eq!(&receipt.output.stdout.head, b"original");
+        let other = ExtensionRegistry::new();
+        let foreign = other.register("fixture", None, install)?;
+        assert!(launch(false)?.check_process_hook(&root, &foreign).is_err());
+        root.remove_process_hook(&key, Some(1))?;
+        root.register("fixture", Some(2), install)?;
+        assert!(launch(false)?.check_process_hook(&root, &key).is_err());
+        assert_eq!(root.snapshot()?.process_hook_revision(), 3);
+        assert_eq!(cnt.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     #[tokio::test]
