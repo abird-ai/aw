@@ -294,6 +294,16 @@ struct Io {
     process: Process,
     reader: BufReader<ProtocolStdout>,
 }
+impl Io {
+    // The ABI adapter never requests a stop and keeps the original Process
+    // until retirement. This non-consuming check observes the selected leader,
+    // not pipe EOF or descendant-group emptiness.
+    fn accepts_request(&self) -> Result<bool> {
+        self.process
+            .termination_available()
+            .map_err(|_| Error::Unavailable("cannot observe the selected extension process"))
+    }
+}
 struct Client {
     io: Mutex<Option<Io>>,
     next_id: AtomicU64,
@@ -315,6 +325,20 @@ impl Drop for InFlight<'_> {
     }
 }
 impl Client {
+    fn available(&self) -> bool {
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.io.try_lock() {
+            Ok(io) => io
+                .as_ref()
+                .is_some_and(|io| io.accepts_request().unwrap_or(false)),
+            // A busy callback isn't a withdrawal. The next dispatch rechecks
+            // under this lock; projection is neither authority nor a lease.
+            Err(_) => !self.dead.load(Ordering::Acquire),
+        }
+    }
+
     async fn call<T>(
         &self,
         method: &str,
@@ -342,6 +366,15 @@ impl Client {
             let mut io = self.io.lock().await;
             if self.dead.load(Ordering::Acquire) {
                 return Err(Error::Denied("extension process unavailable"));
+            }
+            if !io
+                .as_ref()
+                .ok_or(Error::Denied("extension process unavailable"))?
+                .accepts_request()?
+            {
+                self.dead.store(true, Ordering::Release);
+                io.take();
+                return Err(Error::Denied("selected extension process exited"));
             }
             let id = self
                 .next_id
@@ -516,10 +549,10 @@ impl Tool for RemoteTool {
         self.spec.clone()
     }
     fn is_available(&self) -> bool {
-        !self.client.dead.load(Ordering::Acquire)
+        self.client.available()
     }
     fn validate(&self, args: &Value) -> Result<()> {
-        if self.client.dead.load(Ordering::Acquire) {
+        if !self.client.available() {
             return Err(Error::Denied("extension tool unavailable"));
         }
         if !args.is_object()
@@ -895,6 +928,47 @@ mod tests {
                 .unwrap();
             assert!(aw_platform::pid_identity::exited(original.get_ref().as_fd()).unwrap());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn final_reply_survives_leader_exit_but_next_call_is_not_dispatched() {
+        let script = r#"
+            IFS= read -r request || exit 1
+            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1"}}'
+            IFS= read -r request || exit 2
+            printf '%s\n' '{"v":2,"id":2,"ok":true,"result":{"content":"last result","is_error":false}}'
+        "#;
+        let (client, _) = connect(&Spec {
+            id: "probe".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        })
+        .await
+        .unwrap();
+        let pid = client.io.lock().await.as_ref().unwrap().process.pid();
+        let leader =
+            tokio::io::unix::AsyncFd::new(aw_platform::pid_identity::open(pid).unwrap()).unwrap();
+        assert!(client.available());
+        let last = client
+            .call("tool.execute", &json!({}), HANDSHAKE_TIMEOUT, decode_tool)
+            .await
+            .unwrap();
+        assert_eq!(last.content, "last result");
+        let _ready = tokio::time::timeout(HANDSHAKE_TIMEOUT, leader.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!client.available());
+        assert_eq!(client.next_id.load(Ordering::Acquire), 3);
+        assert!(matches!(
+            client
+                .call("probe", &json!({}), HANDSHAKE_TIMEOUT, Ok)
+                .await,
+            Err(Error::Denied("selected extension process exited"))
+        ));
+        assert_eq!(client.next_id.load(Ordering::Acquire), 3);
+        assert!(client.io.lock().await.is_none());
     }
 
     #[cfg(unix)]
