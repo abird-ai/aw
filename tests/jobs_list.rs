@@ -1374,11 +1374,55 @@ async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_g
     // Parent shorthand resolves the stored delegation even without a live child route.
     child
         .agent
-        .permit_registered_host_tool(actor, "jobs_get")
+        .permit_registered_host_tool(actor.clone(), "jobs_get")
         .unwrap();
     let status = child.job_snapshot("^").await;
     assert_eq!(status["kind"], "agent");
     assert_eq!(status["agent"]["agent_ref"], parent_ref);
+
+    // A history fork has its own Agent ref even in the delegated child's Session.
+    let fork = store
+        .fork(&actor, &session.id, "history-only", &session.root_node)
+        .unwrap();
+    let fork_ref = agent_ref(&store.agent_binding(&actor, &session.id, &fork.id).unwrap());
+    let resolve_parent = |viewer: &PrincipalId, current: &str| {
+        let current = aw_tools::execution_ref::ExecutionRef::parse(current)
+            .unwrap()
+            .resolve(None, None)
+            .unwrap();
+        agent_jobs::resolve_agent_reference(&store, viewer, current.agent_ref(), "^")
+            .map(|r| r.canonical())
+    };
+    assert!(matches!(
+        resolve_parent(&actor, &fork_ref),
+        Err(Error::Denied(_))
+    ));
+    let viewer = PrincipalId::new("view-child-only").unwrap();
+    let share = |binding: &AgentBindingInfo| {
+        let rev = store.agent_get(&actor, &agent_ref(binding)).unwrap().rev;
+        store
+            .set_agent_collaboration_access(
+                &actor,
+                &binding.session_id,
+                &binding.branch_id,
+                &viewer,
+                aw_store::SessionParticipationPermissions::VIEW_ONLY,
+                rev,
+            )
+            .unwrap();
+    };
+    share(&child.binding);
+    assert!(store
+        .agent_get(&viewer, &child_ref)
+        .unwrap()
+        .parent_agent_ref
+        .is_none());
+    assert!(matches!(
+        resolve_parent(&viewer, &child_ref),
+        Err(Error::Denied(_))
+    ));
+    share(&parent.binding);
+    assert_eq!(resolve_parent(&viewer, &child_ref).unwrap(), parent_ref);
 }
 
 #[tokio::test]

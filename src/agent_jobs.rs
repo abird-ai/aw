@@ -17,9 +17,9 @@ use aw_agent_core::{
     AgentExecutionBinding, Outcome, PrincipalId, ToolContext, ToolEffect, ToolOutput, ToolSource,
 };
 use aw_store::SessionStore;
-use aw_store_api::{AgentBindingInfo, SessionBackend, SessionView};
+use aw_store_api::{AgentBindingInfo, SessionView};
 use aw_tools::{
-    execution_ref::{AgentRef, ExecutionRef, ExecutionSegment},
+    execution_ref::{AgentRef, ExecutionRef, ExecutionSegment, ResolvedExecutionRef},
     job_event::JobEventDelivery,
 };
 use aw_tools_adapter::agent_jobs::{
@@ -47,6 +47,34 @@ fn private_finite_host(error: Error) -> Error {
         Error::Cancelled => error,
         _ => FINITE_UNAVAILABLE,
     }
+}
+
+/// Resolve navigation only; reading or acting on the result still needs its own authority.
+/// Only `^` consults the Store, using the same parent visibility as an Agent snapshot.
+pub fn resolve_agent_reference(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    current: &AgentRef,
+    reference: &str,
+) -> Result<ResolvedExecutionRef> {
+    let unavailable = || Error::Denied("Agent execution ref needs unavailable parent/context");
+    if reference == "^" {
+        let parent = store
+            .agent_get(actor, &current.canonical())?
+            .parent_agent_ref
+            .ok_or_else(unavailable)?;
+        let resolved = ExecutionRef::parse(&parent)
+            .and_then(|r| r.resolve(None, None))
+            .map_err(|_| Error::Storage("invalid stored parent Agent ref"))?;
+        if !resolved.suffix().is_empty() || resolved.canonical() != parent {
+            return Err(Error::Storage("invalid stored parent Agent ref"));
+        }
+        return Ok(resolved);
+    }
+    ExecutionRef::parse(reference)
+        .map_err(|_| Error::Denied("invalid Agent execution ref"))?
+        .resolve(Some(current), None)
+        .map_err(|_| unavailable())
 }
 
 pub trait LiveAgentWake: Send + Sync {
@@ -972,37 +1000,7 @@ impl Router {
             ));
         }
         let current = Self::current_agent(ctx)?;
-        let parent = ctx
-            .execution_owner
-            .as_ref()
-            .filter(|_| reference == "^")
-            .and_then(|owner| {
-                self.store
-                    .subagent_for_child_session(&self.actor, owner.session_id())
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|relation| {
-                self.store
-                    .agent_binding(
-                        &self.actor,
-                        &relation.parent_session_id,
-                        &relation.parent_branch_id,
-                    )
-                    .ok()
-            })
-            .and_then(|binding| {
-                ExecutionRef::parse(&Self::canonical(&binding))
-                    .ok()?
-                    .resolve(None, None)
-                    .ok()
-                    .map(|resolved| resolved.agent_ref().clone())
-            });
-        let parsed = ExecutionRef::parse(reference)
-            .map_err(|_| Error::Denied("invalid Agent execution ref"))?;
-        let resolved = parsed
-            .resolve(Some(&current), parent.as_ref())
-            .map_err(|_| Error::Denied("Agent execution ref needs unavailable parent/context"))?;
+        let resolved = resolve_agent_reference(&self.store, &ctx.actor, &current, reference)?;
 
         // Finite Job refs remain authoritative in JobHost/JobManager.
         if matches!(
@@ -3755,6 +3753,7 @@ mod tests {
         ToolEffect, ToolFuture, ToolSource, ToolSpec, Usage,
     };
     use aw_store::SessionBinding;
+    use aw_store_api::SessionBackend;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use serde_json::{json, Value};
     use std::{

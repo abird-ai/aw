@@ -2050,38 +2050,12 @@ impl Service {
                 "current execution owner is not an Agent root",
             ));
         }
-        let parent = self
-            .inner
-            .store
-            .subagent_for_child_session(&ctx.actor, owner.session_id())?
-            .and_then(|relation| {
-                self.inner
-                    .store
-                    .agent_binding(
-                        &ctx.actor,
-                        &relation.parent_session_id,
-                        &relation.parent_branch_id,
-                    )
-                    .ok()
-            })
-            .and_then(|binding| {
-                let canonical = format!(
-                    "/d:{}/i:{}/p:{}/a:{}",
-                    binding.domain_handle,
-                    binding.identity_handle,
-                    binding.project_handle,
-                    binding.agent_handle
-                );
-                ExecutionRef::parse(&canonical)
-                    .ok()?
-                    .resolve(None, None)
-                    .ok()
-                    .map(|resolved| resolved.agent_ref().clone())
-            });
-        let resolved = ExecutionRef::parse(reference)
-            .map_err(|_| Error::Denied("invalid agent history source ref"))?
-            .resolve(Some(current.agent_ref()), parent.as_ref())
-            .map_err(|_| Error::Denied("agent history source needs unavailable context"))?;
+        let resolved = aw::agent_jobs::resolve_agent_reference(
+            &self.inner.store,
+            &ctx.actor,
+            current.agent_ref(),
+            reference,
+        )?;
         if !matches!(resolved.suffix(), [] | [ExecutionSegment::Turn(_)]) {
             return Err(Error::Denied(
                 "agent from accepts only an Agent ref or settled Turn ref",

@@ -9,6 +9,10 @@ The same typed Clap Arg IDs, short flags, value parsers, environment names, stat
 This is a breaking source change; release/version decisions and unfinished qualification are tracked in [release readiness](../plans/release-readiness/TODO.md). Historical implementation is accepted at the [recorded Git checkpoint](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 
+## Native Agent references
+
+In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. Attached RPC clients use canonical refs instead.
+
 ## Native terminal custody
 
 - Linux Workspace palette `terminal-promote`: move the focused running shell

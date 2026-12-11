@@ -54,6 +54,8 @@ With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control ver
 
 On a Linux owner with `--server-control --server-control-agent`, attach to the saved Agent ref and check `client.supports_agent_observation()`. Call `client.jobs_get(origin.clone())`. In a `JobSnapshotValue::Agent`, `agent.active_turn_ref()?` yields the exact `TurnRef` when a readable Turn is running. Save it for subsequent Turn-scoped requests. A conditional read using the Agent snapshot’s `version` can wait for a change while the Agent is idle. MCP Inspect and Work select this read with `--mcp-observe-agent`. Inspect also serves the current snapshot at `aw://origin/job`. [Runnable example](../../examples/sdk-client/README.md#discover-the-active-turn)
 
+For native Jobs and model history-source navigation, `aw::agent_jobs::resolve_agent_reference` resolves `^` to the current Agent’s visible parent, never the parent of another branch in its Session. A history fork alone establishes no parent. Resolution does not authorize a subsequent read or operation; attached clients still use their canonical refs.
+
 ## Page the bound Agent's Turn history
 
 Start the Linux owner with `--server-control --server-control-turn-history`. Check `client.supports_turn_timeline()` and call `client.jobs_list_turns(ListTurnsRequest::new(origin.clone(), 16))`. Save the returned `next_cursor` to continue through the same set of Turns after reconnecting. On the next request assign it to `request.cursor`. A fresh request includes later admissions. If the owner restarts, start a new listing.
