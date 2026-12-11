@@ -2,27 +2,24 @@
 
 <!-- BEGIN common -->
 
-## Shared conventions
+## Common
 
-These are byte-identical across all abird repositories. Repo-specific rules
-follow the markers below.
+### Shared conventions
 
 - **Source of truth.** Live source, tests and executed results outrank dated
-  prose. Start at `.agents/plans/README.md` (overview + spec), then work from
-  `.agents/plans/TODO.md` (the queue).
+  prose. Follow the repository's planning entry point where it has one.
 - **XDG paths.** Where the project owns user config, data, cache or state,
   resolve it under `$XDG_*_HOME/abird/<project>` — an absolute XDG base, falling
   back to `HOME` when unset. No legacy or alternate root.
-- **Shared `.gitignore`.** The block at the top of `.gitignore` is identical
-  across repos; repo-specific entries follow it. Keep it mechanical.
+- **Shared `.gitignore`.** Keep shared blocks mechanical; place repo-specific
+  entries after them.
 - **Preserve other work.** Never revert or overwrite changes you did not make.
 - **Owned changes only.** Commit only the paths you changed for the request.
   Before committing, inspect `git diff --cached --stat`; if it lists files you
   did not touch, stop and ask — unless the user explicitly asked you to include
   them.
-- **Ownership.** A plan directory belongs to the `@owner` on the queue line, and
-  the coordinator alone reconciles `.agents/plans/TODO.md`; do not edit another
-  owner's plan or worktree unless the user explicitly asks.
+- **Ownership.** Do not edit another owner's plan or worktree unless the user
+  explicitly asks. Follow the repository's rules for reconciling shared plans.
 - **Clean pushes.** Do not push from a dirty worktree unless the user explicitly
   asked to include those changes; otherwise commit/stash your own change first,
   or push from a clean temporary worktree.
@@ -39,23 +36,69 @@ follow the markers below.
   or uncommitted work — without explicit user confirmation for each action. A
   request to "commit" or "apply" is not authorization to push.
 
-## Store hygiene (Nix)
+### Worktrees and scratch
 
-- Never pass a filesystem path to `builtins.getFlake` (`"/abs/repo"`,
-  `"path:/abs/repo"`, `(toString ./.)`): it uses the path fetcher, copying the
-  whole worktree (`.git/`, `target/`, ignored files) into the store per call.
-  Since content changes, every call re-hashes — no dedup, cache or reuse — and
-  copies persist until manual GC (measured 13-86 GiB/call, ~200 GiB/day in
-  per-host eval loops). Use `"git+file:///abs/repo"` (tracked only, stable hash)
-  or the flake's `self`; keep build output out of the tree (`CARGO_TARGET_DIR`).
-  CLI refs (`nix build .`, `/abs/repo`, `nix flake metadata <path>`) are safe:
-  they detect the git tree.
-- Never leave `target/<name> -> /nix/store/...` symlinks: indirect GC roots that
-  pin store paths forever; `du` and mtime cleanup never reclaim them.
+- Add a linked worktree only when isolation is needed and repository rules allow
+  it.
+- Scratch: gitignored `.cache/` in either checkout; a short real temp path only
+  when required. Budget 100 GB per repo across checkouts, check host headroom,
+  and measure by free-space delta (`du` overcounts shared extents).
+- Own your space: keep needed results, clear disposable scratch at closeout even
+  below budget, and when retiring a handed-off worktree with no unique work
+  delete its dedicated scratch/build tree under repo rules. Keep the primary
+  checkout's normal build outputs.
+- Any agent may delete a whole named `.cache/` tree idle >7 days after verifying
+  path and inactivity (mtime alone isn't proof); never prune single files or
+  `.cache/` itself, and leave active, retained or project-managed state. If
+  nothing is safe, stop adding scratch and report it.
+
+### Common language and tooling
+
+#### Store hygiene (Nix)
+
+- Refs: use `.#attr`, `/abs/repo#attr`, `git+file:///abs/repo` (pin `rev` for
+  exact snapshots) or the flake's `self`. Never pass a live checkout to
+  `builtins.getFlake` (`"/abs/repo"`, `"path:/abs/repo"`, `(toString ./.)`) or
+  use CLI `path:` on one: the path fetcher copies the entire tree, including
+  ignored files and generated output, even offline or in a dry run. Use `path:`
+  only for prepared inputs and `--no-link` when nothing is retained. No result
+  links inside build or cache directories: they pin store paths.
+
+#### Rust
+
+When working on a repo-owned Cargo project:
+
+- Primary checkout: plain `cargo` into its normal `target/`, kept warm. Never
+  set `CARGO_TARGET_DIR` or any build-dir override there.
+- Linked worktree only: an absolute
+  `CARGO_TARGET_DIR=<primary>/.cache/build/<worktree-id>/` — under the primary
+  checkout, never the worktree, so seeding reflinks against `<primary>/target`
+  (same filesystem) and the repo keeps one `.cache` to inspect and prune; a
+  relative value would resolve against the CWD. Use repo-specified tooling where
+  it exists; never share `CARGO_BUILD_BUILD_DIR`. Maximize reuse, don't skip:
+  seed the non-workspace (registry) `deps/`, `.fingerprint/` and `build/`
+  entries from the primary `target/` with `cp --reflink=always -a` and preserved
+  relative paths. Cargo matches per unit, so identical-input entries are Fresh
+  and the rest rebuild — a different toolchain, profile, target triple or
+  feature set only reduces reuse, so seed anyway; an rlib without its
+  fingerprint is never Fresh, and `build/` outputs are what kache cannot cover.
+  No reflink support → copy only within the 100 GB budget, or skip. Never seed
+  workspace-crate fingerprints or `incremental/`, and never hardlink or clone
+  the whole target. Verify reuse (`fresh:true` in
+  `cargo build --message-format=json`); keep kache where configured and don't
+  assume it is active in every shell or that a reflink hits.
+- Never prune the primary `target/` to retire a worktree.
+
+#### JavaScript package installs
+
+- Use the package manager and lockfile declared by the project. Let it manage
+  its own ignored `node_modules/`; do not share mutable installs across
+  checkouts.
 
 <!-- END common -->
 
 <!-- BEGIN repo-specific -->
+
 ## Repository
 
 Start with the plan index, then the selected plan's `TODO.md`.
@@ -77,11 +120,8 @@ tests, release or external gates in current plans.
   in consumer configuration. Component pins identify installed implementations.
   A built-in application role requires explicit project-owner authorization.
 - **XDG project:** `abird/aw`.
-- **Local Cargo builds:** use the primary checkout's `scripts/aw-cargo` from linked
-  worktrees and signed-source exports. Share the normal build cache, not raw
-  `CARGO_TARGET_DIR` or per-run target silos. See `.agents/docs/BUILD-STATUS.md`.
 
-## Plans and parallel work
+### Plans and parallel work
 
 Follow `.agents/plans/README.md` for the layout. The coordinator alone
 reconciles the shared plan: each agent hands back its exact owned paths, result
@@ -102,7 +142,7 @@ diagnostics, not mandatory handoff archives. Never substitute a source check for
 an unexecuted runtime test or call a partial run a full pass. Failed, blocked and
 unfinished items stay unchecked.
 
-## Ownership and Git
+### Ownership and Git
 
 Another owner reserves `.agents/plans/ux/`, including its staging. Never list,
 read, write, stage, reset, stash or commit that subtree or inspect its staged
@@ -115,7 +155,7 @@ Preserve signed history and historical tags. Do not commit credentials,
 runtime databases, transcripts, real grants, caches or build outputs. Review
 exact owned paths before an atomic, expected-parent commit.
 
-## Repository and history layout
+### Repository and history layout
 
 - Live product source is the workspace root (`Cargo.toml`, `crates/`, `src/`,
   `examples/`, `web/`, `tests/`, `nix/`, `scripts/`).
@@ -155,5 +195,14 @@ exact owned paths before an atomic, expected-parent commit.
   parked. Do not invent Phase69 or claim complete v1.5/agentc/security parity.
   Read the affected live protocol before changing storage, retry, networking,
   device, team or disclosure behavior.
+
+### Repository language and tooling
+
+- Build the Rust workspace with plain Cargo, also in `nix develop`. Use the
+  actual artifact path for probes rather than assuming the primary `target/`.
+- Use `scripts/bootstrap.sh` for the npm-locked `web/` dependencies. Frontend
+  builds and Node tests run from the checkout.
+- See [Build status](.agents/docs/BUILD-STATUS.md) for the local validation gate
+  and for the distinction between cross builds and native execution.
 
 <!-- END repo-specific -->
