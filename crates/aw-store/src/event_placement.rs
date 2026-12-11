@@ -459,19 +459,21 @@ mod tests {
         assert_eq!(subscription_run.skipped, 1);
         assert_eq!(subscription_run.ready_inputs.len(), 1);
 
-        for expected_scope in ["first-domain", "second-domain"] {
-            let handler_delivery = match store.events_handler_poll(&handler, &authority).unwrap() {
-                EventHandlerPoll::Delivery(delivery) => delivery,
-                other => panic!("unexpected universe Handler delivery: {other:?}"),
+        let delivery = |expected_scope: &str| {
+            let EventHandlerPoll::Delivery(delivery) =
+                store.events_handler_poll(&handler, &authority).unwrap()
+            else {
+                panic!("expected universe Handler delivery");
             };
             assert_eq!(
-                handler_delivery.event.data,
+                delivery.event.data,
                 Some(serde_json::json!({"scope":expected_scope}))
             );
-            store
-                .events_handler_ack(&handler, &authority, &handler_delivery.receipt)
-                .unwrap();
-        }
+            delivery
+        };
+        let ack = |receipt: &str| store.events_handler_ack(&handler, &authority, receipt);
+        assert!(ack(&delivery("first-domain").receipt).unwrap().advanced);
+        let second = delivery("second-domain");
 
         // A Domain outside this actor's authority may live elsewhere without
         // perturbing this actor's placement/completeness token.
@@ -510,10 +512,17 @@ mod tests {
                 .unwrap()
                 .lagged
         );
-        assert_eq!(
-            store.events_handler_poll(&handler, &authority).unwrap(),
-            EventHandlerPoll::Empty
-        );
+        assert_eq!(delivery("second-domain"), second);
+        assert!(ack(&second.receipt).unwrap().advanced);
+        store
+            .events_publish(
+                &actor,
+                &agent_ref,
+                "#ready",
+                Some(&serde_json::json!({"scope":"still-local"})),
+            )
+            .unwrap();
+        let outstanding = delivery("still-local");
 
         // Once one Domain actually authorized for this actor moves to another
         // Event authority store, every ordered consumer must reject the partial
@@ -529,6 +538,13 @@ mod tests {
                 .unwrap();
         }
 
+        // The pending Event itself is still local. ACK must recheck completeness
+        // of the admitted selector before it can advance even that receipt.
+        assert!(matches!(
+            ack(&outstanding.receipt),
+            Err(Error::Conflict("EventHandler became stale before ACK"))
+        ));
+        assert!(!ack(&second.receipt).unwrap().advanced);
         assert_eq!(
             store
                 .events_read_page(&actor, pattern, EventReadAfter::Checkpoint(read_cursor), 16,)
