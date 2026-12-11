@@ -194,12 +194,26 @@ class NativeWorkspace:
         self.contains("draft-LEFT-CHECKRIGHT")
         return group, tab, terminal, pid
 
+    def agent_unavailable(self, identities):
+        self.focus(identities[0])
+        self.action("!Remote")
+        self.action(">refresh")
+        self.contains("target unavailable")
+        self.redraw()
+        assert "Committed remote answer." not in self.plain()
+
+    def agent_recovered(self):
+        self.action(">refresh")
+        self.contains("Committed remote answer.")
+        self.action("!Agent")
+        self.contains("draft-LEFT-CHECKRIGHT")
+
     def agent_replacement(self, identities, exact):
         group, old, _, _ = identities
         self.focus(group)
         self.action("!Remote")
         self.action(">refresh")
-        self.contains("Read-only view unavailable")
+        self.contains("source changed")
         self.redraw()
         assert "Committed remote answer." not in self.plain()
         fresh_group, fresh = self.open_remote_agent(exact)
@@ -209,12 +223,29 @@ class NativeWorkspace:
         assert layout["tabs"][str(old["id"])] == old
         return fresh_group, fresh
 
-    def agent_revoked(self, root, identities, fresh):
+    def agent_before_expiry(self, fresh, expires_at):
+        group, pinned = fresh
+        self.action("!Agent")
+        self.wait(lambda: time.time_ns() // 1000 >= expires_at - 10_000_000, "near Agent deadline", 70)
+        self.focus(group)
+        tabs = self.save()["panes"][str(group)]["tabs"]
+        os.write(self.master, b"\x1b" + str(tabs.index(pinned["id"]) + 1).encode())
+        self.contains("snapshot stale")
+        self.redraw()
+        assert "Committed remote answer." not in self.plain()
+        self.action(">refresh")
+        self.contains("Committed remote answer.")
+
+    def agent_unadmitted(self, root, identities, fresh, reason):
         _, old, terminal, pid = identities
         group, new = fresh
         self.focus(group)
+        if reason == "grant expired":
+            self.redraw()
+            self.contains(reason)
+            assert "Committed remote answer." not in self.plain()
         self.action(">refresh")
-        self.contains("Read-only view unavailable")
+        self.contains(reason)
         self.redraw()
         assert "Committed remote answer." not in self.plain()
         self.action("!Agent")
@@ -231,7 +262,9 @@ class NativeWorkspace:
         self.wait(lambda: self.process.poll() is not None, "native exit")
         assert self.process.returncode == 0
 
-    def git_initial(self, root, exported, marker):
+    def pin_remote_change(self, expected):
+        before = self.save()
+        existing = {ctx for c in before["containers"].values() for ctx in c.get("git_contexts", {}).values()}
         self.action(">remote git")
         self.contains("Git repository opened")
         layout = self.save()
@@ -239,7 +272,7 @@ class NativeWorkspace:
             (int(pane), context, container["groups"][0])
             for container in layout["containers"].values()
             for pane, context in container.get("git_contexts", {}).items()
-            if context.startswith("remote_"))
+            if context.startswith("remote_") and context not in existing)
         self.focus(nav)
         self.action(">maximize")
         self.action(">filter remote.txt")
@@ -250,13 +283,17 @@ class NativeWorkspace:
         self.action(">maximize")
         self.focus(group)
         self.action(">maximize")
-        self.contains("+newer")
+        self.contains(expected)
         self.action(">pin")
         layout = self.save()
-        pinned, = [tab for tab in layout["tabs"].values()
-                   if tab["target"]["kind"] == "diff" and tab["pinned"]]
-        assert pinned["target"]["review"].startswith(context + "_")
+        pinned = layout["tabs"][str(layout["panes"][str(group)]["active"])]
+        assert pinned["pinned"] and pinned["target"]["review"].startswith(context + "_")
+        self.action(">maximize")
+        return nav, context, group, pinned
 
+    def git_initial(self, root, exported, marker, pause_peer):
+        nav, context, group, pinned = self.pin_remote_change("+newer")
+        self.action(">maximize")
         # No mutation, feedback injection or Local terminal from a remote Review.
         self.action(">stage")
         self.contains("Remote Review is read-only")
@@ -267,6 +304,23 @@ class NativeWorkspace:
 
         # Refresh uses the original exact Review ID, not today's file bytes.
         (exported / "remote.txt").write_text(marker + "\nMAIN_NATIVE_NEW\n")
+        with pause_peer():
+            self.action(">refresh")
+            self.contains("target unavailable")
+            self.redraw()
+            assert marker not in self.plain() and "+newer" not in self.plain()
+            self.action(">maximize")
+            self.focus(nav)
+            self.action(">maximize")
+            self.action(">refresh")
+            self.contains("target unavailable")
+            self.redraw()
+            assert "remote.txt" not in self.plain()
+        self.action(">refresh")
+        self.contains("remote.txt")
+        self.action(">maximize")
+        self.focus(group)
+        self.action(">maximize")
         self.action(">refresh")
         self.contains("Exact remote Review verified; snapshot unchanged")
         self.redraw()
@@ -329,6 +383,9 @@ class NativeWorkspace:
         index = tabs.index(pinned["id"]) + 1
         os.write(self.master, b"\x1b" + str(index).encode())
         self.drain()
+        self.contains("snapshot stale")
+        self.redraw()
+        assert "+newer" not in self.plain() and marker not in self.plain()
         self.action(">refresh")
         self.contains("Exact remote Review verified; snapshot unchanged")
         self.redraw()
@@ -337,19 +394,19 @@ class NativeWorkspace:
         print("Native: branch comparison, exact worktree selection and retained Review passed.", flush=True)
         return group, pinned["id"], side["id"]
 
-    def git_revoked(self, identities):
-        group, pinned, side = identities
+    def git_unavailable(self, identities, reason):
+        group, *reviews = identities
         self.focus(group)
         layout = self.save()
         tabs = layout["panes"][str(group)]["tabs"]
-        for tab in (pinned, side):
+        for tab in reviews:
             os.write(self.master, b"\x1b" + str(tabs.index(tab) + 1).encode())
             self.drain()
             self.action(">maximize")
             self.action(">refresh")
-            self.contains("Remote Review unavailable")
+            self.contains(reason)
             self.redraw()
-            assert "SIDE_NATIVE" not in self.plain() and "+newer" not in self.plain()
+            assert all(text not in self.plain() for text in ("SIDE_NATIVE", "+newer", "MAIN_NATIVE_NEW"))
             self.action(">maximize")
         print("Native: unavailable Reviews scrubbed with no Local fallback.", flush=True)
 

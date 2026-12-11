@@ -160,23 +160,47 @@ async function chooseRemoteAgent(expected) {
   assert.equal(await evaluate(s => document.querySelector(s).querySelectorAll("textarea, .agent-delegate-button").length, agentPanel), 0);
   return activeTab();
 }
-async function denyAgent(tabId, expected) {
-  await click("#" + CSSescape(tabId));
+const agentRefresh = agentPanel + ' button[title="Refresh read-only view"]';
+async function agentRead(tabId, expected, status, message) {
   const before = (await requests()).length;
-  await until(() => evaluate(s => {
-    const button = document.querySelector(s + ' button[title="Refresh read-only view"]');
-    if (!button || button.disabled) return false;
-    button.click(); return true;
-  }, agentPanel), "refresh Agent");
+  await click("#" + CSSescape(tabId));
+  await click(agentRefresh);
   const record = await until(async () => (await requests()).slice(before).find(r =>
-    r.body?.command?.request?.op === "agent" && r.body.command.source_id === expected.source_id && r.status), "Agent denial");
-  assert.equal(record.status, 403);
-  await until(() => visible(agentPanel, "access denied"), "Agent denial rendered");
-  assert(!(await visible(agentPanel, marker)));
-  assert.equal(await evaluate(s => document.querySelector(s + ' input[type="search"]').value, agentPanel), "");
+    r.body?.command?.request?.op === "agent" && r.status === status), "exact Agent response " + status);
+  assert.equal(record.body.target_id, target);
+  for (const key of ["source_id", "scope_id"]) assert.equal(record.body.command[key], expected[key]);
+  for (const key of ["store_id", "session_id", "branch_id"]) assert.equal(record.body.command.request[key], expected[key]);
+  await until(() => visible(agentPanel, message), "Agent status: " + message);
+  if (status !== 200) {
+    assert(!(await visible(agentPanel, marker)));
+    assert.equal(await evaluate(s => document.querySelector(s + ' input[type="search"]').value, agentPanel), "");
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, agentRefresh), status === 403);
+  }
+}
+
+async function checkAgentTerminal() {
+  assert.equal(await evaluate(s => document.querySelector(s).disabled, agentRefresh), true);
+  await click("#" + CSSescape(agentOldTab));
+  assert(await visible(agentPanel, "source changed"));
+  assert.equal(await evaluate(s => document.querySelector(s).disabled, agentRefresh), true);
+    assert(!(await evaluate(() => [...document.querySelectorAll(".pinned-agent-panel")].some(e => e.textContent.includes("Committed remote answer.")))));
+    assert(!(await requests()).some(r => r.path === "/api/workspace/action" && r.body?.request?.op === "agent"));
+    await checkTerminal("AWPTYAGENTDENIED");
+    await click(terminalPane + "button", "Stop");
+    await click(terminalPane + "button", "Confirm stop");
+    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "Agent fixture terminal stop");
+    assert.equal(stopped.body.terminal_id, terminalId);
+    assert.equal(stopped.status, 200);
 }
 
 const phases = {
+  async agent_unavailable() {
+    await agentRead(agentOldTab, agentOldScope, 503, "read unavailable");
+  },
+  async agent_recovered() {
+    await agentRead(agentOldTab, agentOldScope, 200, marker);
+    await checkTerminal("AWPTYAGENTBACK");
+  },
   async agent_initial(expected) {
     agentOldScope = expected;
     await tab("Review");
@@ -203,24 +227,30 @@ const phases = {
     await checkTerminal("AWPTYAGENTPIN");
   },
   async agent_replacement(expected) {
-    await denyAgent(agentOldTab, agentOldScope);
+    await agentRead(agentOldTab, agentOldScope, 403, "source changed");
     agentFreshTab = await chooseRemoteAgent(expected);
     assert.notEqual(agentFreshTab, agentOldTab);
     scope = expected;
     await checkTerminal("AWPTYAGENTNEW");
   },
-  async agent_revoked() {
-    await denyAgent(agentFreshTab, scope);
-    await denyAgent(agentOldTab, agentOldScope);
-    assert(!(await evaluate(() => [...document.querySelectorAll(".pinned-agent-panel")].some(e => e.textContent.includes("Committed remote answer.")))));
-    assert(!(await requests()).some(r => r.path === "/api/workspace/action" && r.body?.request?.op === "agent"));
-    await checkTerminal("AWPTYAGENTDENIED");
-    await click(terminalPane + "button", "Stop");
-    await click(terminalPane + "button", "Confirm stop");
-    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "Agent fixture terminal stop");
-    assert.equal(stopped.body.terminal_id, terminalId);
-    assert.equal(stopped.status, 200);
+  async agent_expiry(expiresAt) {
+    await until(() => Date.now() >= expiresAt / 1000 - 9000, "near Agent grant deadline", 75000);
+    await click("#" + CSSescape(agentFreshTab));
+    await until(() => visible(agentPanel, "snapshot is stale"), "dormant branch aged out");
+    assert(!(await visible(agentPanel, marker)));
+    await agentRead(agentFreshTab, scope, 200, marker);
+    await evaluate(() => { window.fixtureHoldAgent = true; });
+    await click(agentRefresh);
+    await until(() => evaluate(() => !!window.fixtureRelease), "held successful Agent reply");
+    await until(() => visible(agentPanel, "grant expired"), "known grant expiry");
+    await evaluate(() => window.fixtureRelease());
+    await checkAgentTerminal();
   },
+  async agent_revoked() {
+    await agentRead(agentFreshTab, scope, 403, "access denied");
+    await checkAgentTerminal();
+  },
+
   async initial(expected) {
     scope = expected;
     await until(() => evaluate(() => document.querySelector(".workspace-target-switch")?.value === "local"), "local target");
@@ -400,8 +430,9 @@ try {
         record.reviewId = (await response.clone().json()).result.id;
       }
       if ((url.pathname.endsWith("/target/capabilities") && window.fixtureHold)
-        || (body?.command?.request?.op === "file" && response.ok && window.fixtureHoldFile)) {
-        window.fixtureHold = window.fixtureHoldFile = false;
+        || (body?.command?.request?.op === "file" && response.ok && window.fixtureHoldFile)
+        || (body?.command?.request?.op === "agent" && response.ok && window.fixtureHoldAgent)) {
+        window.fixtureHold = window.fixtureHoldFile = window.fixtureHoldAgent = false;
         await new Promise(resolve => { window.fixtureRelease = resolve; });
         window.fixtureRelease = null;
       }

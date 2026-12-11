@@ -1124,7 +1124,64 @@ No concurrent target administration or reserved UX access.
   Files 12/12, real native fixture, strict `aw-cli --all-targets` Clippy and
   reduced `workspace,net,surfaces` / `workspace` checks passed. Reduced builds
   retain existing dead-code warnings. No schema or transport protocol change.
-- **Still open:** native Git/Review same-source transient recovery and bounded
-  snapshot freshness (non-expiry failures still retire the context); complete
-  Agent-specific offline/denial/expiry presentation in both clients. This is
-  not completion of §10.2.1, post-ACK partition, PTY transfer or broader gates.
+
+### Native Git and retained Review
+
+- Inventory and Review reads use the same 15 s freshness window from request
+  submission, capped by the grant deadline. A timed-out ticket cannot publish.
+  Stale or unavailable views lose rows, filters, patch text, Find and selection
+  data. Refresh uses the original private reader. An immutable Review rereads
+  its owner-issued ID and checks a digest of the displayed projection; it does
+  not rebuild the diff from the current worktree. Saved Git labels are generic.
+- A denial or changed scope retires that exact admission/scope; a changed
+  source also retires its sibling worktrees. Neither case admits another source
+  on refresh. Local Git remains independent; the timer performs no reads.
+- Real two-node native fixture (`--native` and `--native --native-expiry`):
+  pausing the serving peer hid the failed inventory and patch; resuming that
+  process and refreshing restored the inventory and the *old* patch despite a
+  changed worktree. A stale pin also recovered on its original ID. Replacing
+  the serving owner produced `source changed` on both old Reviews. An explicit
+  new selection showed the new diff; revoking its grant produced denial. In the
+  separate 130 s grant run, both retained Reviews reported expiry. The Local
+  File, Session/Turn, draft/caret and shell remained independent; no index write.
+- Locked/offline Workspace tests: 206 passed, one existing ignore. After the
+  final reconciliation change, Git tests 14/14, strict `aw-cli --all-targets`
+  Clippy and both reduced-feature checks passed. The Git regression holds a
+  successful reply across a deadline and a new ticket; it also checks a
+  same-ID/different-projection refusal and no implicit reread on layout change.
+
+### Remote Agent pins: outage, stale transcript and grant expiry
+
+- Native and browser pins refresh healthy visible branches at the existing 5 s
+  interval. Pending reads and cached transcripts have a 15 s window from
+  submission, capped by the admitted grant deadline. A failed read or stale
+  pin stops automatic retry. Explicit refresh rechecks the original target,
+  source, scope, Store, Session and branch; it never opens a Local reader.
+- Unavailable and stale views lose their transcript, title, Find and selection
+  data. A failed branch read clears its matching discovery listing. A typed
+  source/scope change retires affected remote pins; branch denial retires that
+  exact resource rather than every Agent in the Workspace. Known grant expiry
+  blocks the old pin without waiting for another read. Browser-session loss
+  remains distinct from a denied remote read.
+- `examples/sdk-client/test_remote_workspace.py --aw target/debug/aw --agents
+  --agent-chrome PATH --agent-native`: pausing the disposable serving process
+  hid the transcript; resuming the same process and explicitly refreshing
+  restored the exact branch. Replacing the owner required a new pin; revoking
+  the new grant denied it. The original Local Session/Turn, draft/caret and
+  shell PID survived; Chrome also checked the original input lease.
+- Same command with `--agent-expiry`: separate real 60 s grants. Both dormant
+  pins aged out before grant expiry and recovered on explicit refresh. At the
+  known deadline both clients hid the transcript. Releasing a successful
+  response held in Chrome did not restore it or re-enable refresh. One native
+  repeat using 12 s serving registrations got a read refusal before the grant
+  deadline. The expiry fixture now keeps the serving registration valid for
+  90 s across the intentional idle interval; the requester still times out in
+  4 s. No production timeout or authority check was relaxed.
+- Checks: locked/offline CLI build, Workspace 206 passed (one existing ignore),
+  native Agent views 12/12, browser Agent/Workspace/docking controllers 107/107,
+  strict all-targets `aw-cli` Clippy, both reduced-feature builds, embedded Vite
+  bundle. No schema, grant protocol, live provider or public service change.
+- **Next:** §10.2.2 post-ACK partition and PTY custody. This qualifies committed
+  Agent branch reads, not remote execution, a running transcript or a separate
+  remote member-withdrawal renderer. Workspace remains 232/240; DL-200 and
+  the paused live harness are unchanged.

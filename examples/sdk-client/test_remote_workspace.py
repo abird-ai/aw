@@ -23,6 +23,17 @@ from test_owner_copy import Provider, owner_env, stop_owner
 from test_web_steer import BrowserClient, BrowserOwner, until
 
 
+@contextmanager
+def pause_peer(check):
+    peer = check(True)
+    peer.send_signal(signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        peer.send_signal(signal.SIGCONT)
+        check(True)
+
+
 class Nodes:
     def __init__(self, root, aw, env):
         self.root, self.aw, self.env = root, aw, env
@@ -128,7 +139,7 @@ class AgentSeedProvider(Provider):
 
 
 def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
-             agent_chrome=None, agent_native=False, native_expiry=False):
+             agent_chrome=None, agent_native=False, native_expiry=False, agent_expiry=False):
     env = owner_env(root)
     env["AW_GIT"] = shutil.which("git")
     for n in ("a", "b"):
@@ -199,10 +210,10 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
     with nodes.serve(None, "net", "serve", "--net-role", "rendezvous",
                      "--net-listen", "127.0.0.1:0", "--net-lifetime", "240") as (first, _, check):
         address = until(first, "rendezvous address")["address"]
-        def route():
-            return ["--net-room", nodes.run(None, "net", "room")["room"],
+        def route(room=None, timeout=12):
+            return ["--net-room", room or nodes.run(None, "net", "room")["room"],
                     "--net-rendezvous", address, "--net-listen", "127.0.0.1:0",
-                    "--net-timeout", "12"]
+                    "--net-timeout", str(timeout)]
         nodes.exchange("a", "b",
                        ["net", "workspace-handoff-serve", b, workspace, "--domain-id", domain],
                        ["net", "workspace-handoff-sync", a, workspace, "--domain-id", domain],
@@ -326,12 +337,8 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                         browser("retained")
                         # Interrupt only this disposable peer, not the owner,
                         # grant, rendezvous config or host networking.
-                        peer = check_service(True)
-                        peer.send_signal(signal.SIGSTOP)
-                        try:
+                        with pause_peer(check_service):
                             browser("unavailable")
-                        finally:
-                            peer.send_signal(signal.SIGCONT)
                         try:
                             browser("recovered")
                         finally:
@@ -437,12 +444,16 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             # Independent Agent-only permission; no Files/Git root disclosure.
             agent_config = root / "a" / "agents.json"
             agent_config.touch(mode=0o600)
-            agent_config.write_text(json.dumps({**json.loads(config.read_text()), "permissions": ["agents"]}))
+            agent_config.write_text(json.dumps({**json.loads(config.read_text()), "permissions": ["agents"],
+                                                "view_ttl_secs": 60 if agent_expiry else 240}))
             agent_auth = ("net", "identity-auth-serve", a, domain,
                           "--net-remote-view-max-ttl", "240", "--net-remote-view-grant", "agents", *args)
+            # Test the view deadline, not rollover of a 12 s idle peer registration.
+            # The requesting client still times out in 4 s when the peer is paused.
             agent_service = ("net", "machine-service-serve", a,
                              "--net-remote-view-workspace", workspace, "--net-root", exported,
-                             "--net-grant", "identity-authenticate", "--net-grant", "agent-view-read", *args)
+                             "--net-grant", "identity-authenticate", "--net-grant", "agent-view-read",
+                             *route(room, 90 if agent_expiry else 12))
             agent_browser_args = ("--web-allow-terminals", "--provider-profile", "llama",
                                   "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
                                   "--model-id", "fixture") if agent_chrome else ()
@@ -498,6 +509,9 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                         agent_view(scope, status=403, op="file", path="remote.txt")
                         if browser:
                             browser("agent_initial", {**scope, **exact})
+                            with pause_peer(check_agents):
+                                browser("agent_unavailable")
+                            browser("agent_recovered")
                         check_agents(True)
                     # Source-generation replacement rejects old retained Agent bindings.
                     with nodes.serve("b", *agent_service) as (_, _, check_replacement):
@@ -509,21 +523,24 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                         assert agent_view(new_scope, op="agent", **exact) == snapshot
                         if browser:
                             browser("agent_replacement", {**new_scope, **exact})
+                            if agent_expiry:
+                                browser("agent_expiry", agent_grant["expires_at"])
                         check_replacement(True)
-                    nodes.run("b", "identity", "remote-view-revoke", agent_grant["grant_id"])
-                    with nodes.serve("b", *agent_service) as (_, _, check_revoked):
-                        for request in ({"op": "agents"}, {"op": "agent", **exact}):
-                            denied = agent_view(new_scope, status=403, **request)
-                            assert denied.get("code") == "read_denied", denied
-                            assert "Committed remote" not in json.dumps(denied)
-                        if browser:
-                            browser("agent_revoked")
-                        check_revoked(True)
+                    if not agent_expiry:
+                        nodes.run("b", "identity", "remote-view-revoke", agent_grant["grant_id"])
+                        with nodes.serve("b", *agent_service) as (_, _, check_revoked):
+                            for request in ({"op": "agents"}, {"op": "agent", **exact}):
+                                denied = agent_view(new_scope, status=403, **request)
+                                assert denied.get("code") == "read_denied", denied
+                                assert "Committed remote" not in json.dumps(denied)
+                            if browser:
+                                browser("agent_revoked")
+                            check_revoked(True)
                     after = owner.api("session")
                     for field in ("saved", "identity", "turns", "busy"):
                         assert after[field] == before[field], field
                     assert provider.calls == (3 if agent_chrome else 2)
-                    print("Real Agent-only grant, exact committed transcript after handoff, no private owner data, source replacement and live-requester revocation passed.", flush=True)
+                    print("Real Agent-only grant, exact committed transcript after handoff, no private owner data, source replacement and terminal read refusal passed.", flush=True)
             if agent_native:
                 from remote_workspace_native import native_workspace
                 original_sessions = nodes.run("a", "session", "list")
@@ -535,15 +552,23 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                                          if row["grant_id"] not in old_grants and row["state"] == "active"]
                         with nodes.serve("b", *agent_service) as (_, _, check_native):
                             identities = tui.agent_initial(root / "a", exact)
+                            with pause_peer(check_native):
+                                tui.agent_unavailable(identities)
+                            tui.agent_recovered()
                             check_native(True)
                         with nodes.serve("b", *agent_service) as (_, _, check_replacement):
                             fresh = tui.agent_replacement(identities, exact)
+                            if agent_expiry:
+                                tui.agent_before_expiry(fresh, native_grant["expires_at"])
+                                tui.wait(lambda: time.time_ns() // 1000 >= native_grant["expires_at"], "real Agent grant expiry", 70)
+                                tui.agent_unadmitted(root / "a", identities, fresh, "grant expired")
                             check_replacement(True)
-                        row = nodes.run("b", "identity", "remote-view-revoke", native_grant["grant_id"])
-                        assert row["state"] == "revoked"
-                        with nodes.serve("b", *agent_service) as (_, _, check_native):
-                            tui.agent_revoked(root / "a", identities, fresh)
-                            check_native(True)
+                        if not agent_expiry:
+                            row = nodes.run("b", "identity", "remote-view-revoke", native_grant["grant_id"])
+                            assert row["state"] == "revoked"
+                            with nodes.serve("b", *agent_service) as (_, _, check_native):
+                                tui.agent_unadmitted(root / "a", identities, fresh, "denied")
+                                check_native(True)
                 sessions = nodes.run("a", "session", "list")
                 original_ids = {row["id"] for row in original_sessions}
                 session, = [row for row in sessions if row["id"] not in original_ids]
@@ -551,7 +576,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                 assert len(stored["history"]["turns"]) == 1
                 assert stored["history"]["turns"][0]["prompt"] == "Create the original native Session."
                 assert provider.calls == (4 if agent_chrome else 3)
-                print("Actual native Agent document, stale source replacement, exact grant revoke, draft/caret and same local shell passed.", flush=True)
+                print("Actual native Agent document, stale source replacement, terminal refusal, draft/caret and same local shell passed.", flush=True)
         if native:
             from remote_workspace_native import native_workspace
             # Disposable target-side checkout. No changes to the author's repo.
@@ -568,7 +593,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             original_sessions = nodes.run("a", "session", "list")
             old_grants = {row["grant_id"] for row in nodes.run("b", "identity", "remote-view-grants", workspace)}
             if native_expiry:
-                config.write_text(json.dumps({**json.loads(config.read_text()), "view_ttl_secs": 100}))
+                config.write_text(json.dumps({**json.loads(config.read_text()), "view_ttl_secs": 130}))
             with nodes.serve("b", *auth_service) as (_, finish, _):
                 with native_workspace(root / "a", aw, env, config, provider) as tui:
                     finish()
@@ -580,22 +605,18 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                         tui.contains("snapshot stale")
                         tui.action(">refresh")
                         tui.contains(marker)
-                        peer = check_native(True)
-                        peer.send_signal(signal.SIGSTOP)
-                        try:
+                        with pause_peer(check_native):
                             tui.action(">refresh")
                             tui.contains("target unavailable")
                             tui.redraw()
                             assert marker not in tui.plain()
-                        finally:
-                            peer.send_signal(signal.SIGCONT)
                         tui.action(">refresh")
                         try:
                             tui.contains(marker)
                         finally:
                             check_native(True)
                         tui.action(">maximize")
-                        git_identities = tui.git_initial(root / "a", exported, marker)
+                        git_identities = tui.git_initial(root / "a", exported, marker, lambda: pause_peer(check_native))
                         check_native(True)
                         if native_expiry:
                             tui.focus(identities[0])
@@ -610,13 +631,17 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                             tui.contains("grant expired")
                             assert marker not in tui.plain()
                             tui.action(">maximize")
-                            tui.git_revoked(git_identities)
+                            tui.git_unavailable(git_identities, "grant expired")
                             tui.revoked(root / "a", identities)
                     if not native_expiry:
+                        with nodes.serve("b", *service) as (_, _, check_replaced):
+                            tui.git_unavailable(git_identities, "source changed")
+                            _, _, group, fresh = tui.pin_remote_change("MAIN_NATIVE_NEW")
+                            check_replaced(True)
                         row = nodes.run("b", "identity", "remote-view-revoke", native_grant["grant_id"])
                         assert row["state"] == "revoked"
                         with nodes.serve("b", *service) as (_, _, check_native):
-                            tui.git_revoked(git_identities)
+                            tui.git_unavailable((group, fresh["id"]), "denied")
                             tui.revoked(root / "a", identities)
                             check_native(True)
             assert index_state() == original_index
@@ -628,7 +653,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             assert len(stored["history"]["turns"]) == 1 and provider.calls == 1
             assert stored["history"]["turns"][0]["prompt"] == "Create the original native Session."
             assert local.read_text() == "different local source\n"
-            print("Real native same-peer Files recovery and independent Local Session/shell across " + ("expiry" if native_expiry else "revocation") + " passed.", flush=True)
+            print("Real native same-peer Files/Git/Review recovery and independent Local Session/shell across " + ("expiry" if native_expiry else "revocation") + " passed.", flush=True)
         check()
 
 
@@ -642,7 +667,10 @@ def main():
     p.add_argument("--agent-chrome", type=Path, help="with --agents, exercise the shipping remote Agent renderer")
     p.add_argument("--agent-native", action="store_true", help="with --agents, exercise native remote Agent documents")
     p.add_argument("--native-expiry", action="store_true", help="with --native, exercise a real grant deadline instead of explicit revoke")
+    p.add_argument("--agent-expiry", action="store_true", help="with an Agent renderer, qualify known grant expiry instead of revoke")
     args = p.parse_args()
+    if args.agent_expiry and not (args.agent_native or args.agent_chrome):
+        p.error("--agent-expiry requires an Agent renderer")
     if args.native_expiry and not args.native:
         p.error("--native-expiry requires --native")
     if (args.agent_chrome or args.agent_native) and not args.agents:
@@ -655,7 +683,7 @@ def main():
                 try:
                     exercise(Path(d).resolve(), args.aw.resolve(), args.chrome.resolve() if args.chrome else None,
                              provider, args.native, args.agents,
-                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native, args.native_expiry)
+                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native, args.native_expiry, args.agent_expiry)
                 finally:
                     provider.shutdown()
         else:
