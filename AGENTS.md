@@ -89,11 +89,11 @@ When working on a repo-owned Cargo project:
   assume it is active in every shell or that a reflink hits.
 - Never prune the primary `target/` to retire a worktree.
 
-#### JavaScript package installs
+### Plans and parallel work
 
-- Use the package manager and lockfile declared by the project. Let it manage
-  its own ignored `node_modules/`; do not share mutable installs across
-  checkouts.
+- Follow the [TODO spec](.agents/plans/README.md#todo-spec). Use
+  `.agents/plans/TODO.md` for the index and `<plan>/TODO.md` for live work and
+  verification. Only the coordinator reconciles shared plan state.
 
 <!-- END common -->
 
@@ -121,26 +121,11 @@ tests, release or external gates in current plans.
   A built-in application role requires explicit project-owner authorization.
 - **XDG project:** `abird/aw`.
 
-### Plans and parallel work
+### Planning and handoff
 
-Follow `.agents/plans/README.md` for the layout. The coordinator alone
-reconciles the shared plan: each agent hands back its exact owned paths, result
-and implementation commit; the coordinator merges by atomic replacement (temp
-sibling + rename), reviews the combined change, and marks the index line done
-only when nothing remains, using the expected-parent Git commit check. Agents
-must not append concurrently to the shared file.
-
-Run TODOs are ephemeral, non-authoritative scratch and are excluded from source
-validation/export; their results become authoritative only after coordinator
-reconciliation into the plan TODO. Plan TODOs remain validation inputs.
-Completed items record the relevant test commands/results and implementation
-commits (or the accepted checkpoint for older work); never create a commit
-merely to insert its own hash.
-
-Execute real tests and strict validation. Reports/logs are optional transient
-diagnostics, not mandatory handoff archives. Never substitute a source check for
-an unexecuted runtime test or call a partial run a full pass. Failed, blocked and
-unfinished items stay unchecked.
+Use a temp sibling and rename for plan reconciliation. Review the combined
+change and use the expected-parent Git commit check. Run TODOs are excluded
+from source validation/export; plan TODOs remain validation inputs.
 
 ### Ownership and Git
 
