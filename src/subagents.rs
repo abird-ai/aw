@@ -4762,6 +4762,7 @@ mod tests {
                     .iter()
                     .any(|message| message.content == "level2 graph child")
                 {
+                    assert!(!tools.iter().any(|tool| tool.name == "batch"));
                     self.grandchild_calls.fetch_add(1, Ordering::SeqCst);
                     sink("level2 graph answer")?;
                     return Ok(ModelReply {
@@ -4781,6 +4782,7 @@ mod tests {
                     .any(|message| message.content == "level1 graph child")
                 {
                     self.child_calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(!tools.iter().any(|tool| tool.name == "batch"));
                     assert!(
                         tools.iter().any(|tool| tool.name == "agent"),
                         "depth-1 child must inherit the same bounded Agent constructor"
@@ -4826,6 +4828,33 @@ mod tests {
                 }
 
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
+                if messages
+                    .iter()
+                    .any(|m| m.role == Role::User && m.content == "independent graph")
+                {
+                    if messages.last().is_some_and(|m| m.role == Role::Tool) {
+                        sink("independent answer")?;
+                        return Ok(ModelReply {
+                            meta: CompletionMeta {
+                                finish_reason: "stop".into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(ModelReply {
+                        meta: CompletionMeta {
+                            finish_reason: "tool_calls".into(),
+                            ..Default::default()
+                        },
+                        tool_calls: vec![ToolCall {
+                            id: "independent-read".into(),
+                            name: "batch".into(),
+                            arguments: json!({"ops":[["read",{"path":"marker","numbered":false}]]}),
+                        }],
+                        ..Default::default()
+                    });
+                }
                 let batch = tools
                     .iter()
                     .find(|tool| tool.name == "batch")
@@ -6438,6 +6467,26 @@ mod tests {
             "depth-1 tool-call/final plus depth-2 final share one causal budget"
         );
         assert_eq!(root.model_attempts_finished, 3);
+
+        // A new parent Turn after the original node settled, not a retry under
+        // the old node context. Neither child acquired the parent's batch grant.
+        std::fs::write(workspace.join("marker"), "independent read").unwrap();
+        let later = agent
+            .prompt("independent graph", std::future::pending(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(later.id, turn.id + 1);
+        assert_eq!(later.outcome, Outcome::Completed);
+        let [record] = later.tool_records.as_slice() else {
+            panic!("expected one independent batch")
+        };
+        assert_eq!(record.call.id, "independent-read");
+        let output = record.output.as_ref().unwrap();
+        assert!(
+            !output.is_error && output.content.contains("independent read"),
+            "{output:?}"
+        );
+        assert_eq!(store.visible_subagents(&actor).unwrap().len(), 2);
 
         // Both stable workers are intentionally still addressable. Dropping the
         // router at test end disconnects their wake handles; no second scheduler

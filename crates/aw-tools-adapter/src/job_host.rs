@@ -58,6 +58,17 @@ pub(crate) const SHELL_RESULT_BYTES: usize = 4 * 1024;
 pub(crate) const CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE: &str =
     "Job cancellation committed; snapshot unavailable; inspect before retry";
 
+/// A node's causal scope follows its work, not the number of outstanding leases.
+/// Only separately admitted work with no inherited scope may construct a Graph.
+pub(crate) fn require_graph_constructor(ctx: &ToolContext) -> Result<()> {
+    if ctx.execution_scope.is_some() {
+        return Err(Error::Denied(
+            "batch cannot start while this work is owned by an active Graph node",
+        ));
+    }
+    Ok(())
+}
+
 struct ShellNodeResult {
     content: String,
     terminal: Option<aw_tools::filesystem::runner::ProcessTerminal>,
@@ -1983,6 +1994,9 @@ impl JobHost {
         overrides: &BTreeMap<u32, aw_tools::filesystem::footprint::Footprint>,
         kind: FiniteJobKind,
     ) -> Result<PreparedJob> {
+        if kind == FiniteJobKind::Graph {
+            require_graph_constructor(ctx)?;
+        }
         let task = self.task_identity(ctx)?;
         let graph = self.compile_graph(graph_input, kind)?;
         let plans = self.plans_for_graph_with_overrides(ctx, &graph, overrides)?;
@@ -4282,7 +4296,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
-        owner_ref: Arc<std::sync::Mutex<Option<String>>>,
+        node_context: Arc<std::sync::Mutex<Option<ToolContext>>>,
     }
 
     impl AgentTool for LeaseHoldingAgentTool {
@@ -4317,13 +4331,16 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let entered = self.entered.clone();
             let release = self.release.clone();
-            let owner_ref = self.owner_ref.clone();
+            let node_context = self.node_context.clone();
             Box::pin(async move {
-                let scope = ctx.execution_scope.ok_or(aw_agent_core::Error::Protocol(
-                    "Graph Agent node lost execution ownership scope",
-                ))?;
-                *owner_ref.lock().unwrap() = Some(scope.owner_ref().to_owned());
+                let scope = ctx
+                    .execution_scope
+                    .as_ref()
+                    .ok_or(aw_agent_core::Error::Protocol(
+                        "Graph Agent node lost execution ownership scope",
+                    ))?;
                 let lease = scope.acquire()?;
+                *node_context.lock().unwrap() = Some(ctx);
                 tokio::spawn(async move {
                     release.notified().await;
                     drop(lease);
@@ -5249,12 +5266,12 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let owner_ref = Arc::new(std::sync::Mutex::new(None));
+        let node_context = Arc::new(std::sync::Mutex::new(None));
         let tool: Arc<dyn AgentTool> = Arc::new(LeaseHoldingAgentTool {
             calls: calls.clone(),
             entered: entered.clone(),
             release: release.clone(),
-            owner_ref: owner_ref.clone(),
+            node_context: node_context.clone(),
         });
         agent.register_host_tool(tool.clone()).unwrap();
         let graph_tools = Arc::new(crate::operation_router::GraphHostToolSlot::default());
@@ -5289,10 +5306,19 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let expected = host.execution_ref(&id, Some(1)).unwrap().canonical();
-        assert_eq!(
-            owner_ref.lock().unwrap().as_deref(),
-            Some(expected.as_str())
-        );
+        let descendant = node_context.lock().unwrap().take().unwrap();
+        let scope = descendant.execution_scope.as_ref().unwrap();
+        assert_eq!(scope.owner_ref(), expected);
+        let graph = serde_json::json!({"ops":[["agent",{"task":"child task"}]]});
+        let refused = || {
+            matches!(
+                host.prepare(&descendant, &graph),
+                Err(Error::Denied(
+                    "batch cannot start while this work is owned by an active Graph node"
+                ))
+            )
+        };
+        assert!(refused());
 
         release.notify_one();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), run)
@@ -5302,6 +5328,11 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.finished, 1);
         assert_eq!(snapshot.summary.unwrap().0, Primary::Ok);
+        assert_eq!(scope.active(), 0);
+        assert!(
+            refused(),
+            "settlement must not promote a retained node context"
+        );
     }
 
     #[tokio::test]

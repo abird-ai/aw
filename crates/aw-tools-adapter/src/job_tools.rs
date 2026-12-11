@@ -521,16 +521,16 @@ impl Tool for Batch {
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let runtime = self.runtime()?;
-            if ctx.execution_scope.is_some()
-                || (self.source_backed()
-                    && (ctx.effect != ToolEffect::Control
-                        || ctx.source != aw_agent_core::ToolSource::trusted_host()
-                        || ctx.scope.is_none()
-                        || ctx.execution_owner.is_none()
-                        || ctx.execution_site != "local"))
+            crate::job_host::require_graph_constructor(&ctx)?;
+            if self.source_backed()
+                && (ctx.effect != ToolEffect::Control
+                    || ctx.source != aw_agent_core::ToolSource::trusted_host()
+                    || ctx.scope.is_none()
+                    || ctx.execution_owner.is_none()
+                    || ctx.execution_site != "local")
             {
                 return Err(Error::Denied(
-                    "batch cannot start while this work is owned by an active Graph node",
+                    "source Graph requires original direct Agent constructor",
                 ));
             }
             self.validate(arguments)?;

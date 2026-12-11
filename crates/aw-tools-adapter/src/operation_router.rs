@@ -553,10 +553,8 @@ impl Tool for RoutedTool {
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            if self.operation == OperationId::Batch && ctx.execution_scope.is_some() {
-                return Err(Error::Denied(
-                    "batch cannot start while this work is owned by an active Graph node",
-                ));
+            if self.operation == OperationId::Batch {
+                crate::job_host::require_graph_constructor(&ctx)?;
             }
             match &self.router {
                 Route::Fixed(router) => {
