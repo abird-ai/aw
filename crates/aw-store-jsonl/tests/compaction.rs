@@ -272,7 +272,37 @@ async fn stale_plan_never_spends_or_mutates_a_different_head() {
         &policy,
     )
     .unwrap();
+    let other_cut = CompactionPlan::prepare(
+        &cursor.view().unwrap().history,
+        cursor.session_id(),
+        "other_cut",
+        &CompactionPolicy {
+            keep_recent: policy.keep_recent + 1,
+            ..policy
+        },
+    )
+    .unwrap();
+    let mut mixed = plan.clone();
+    mixed.input.evidence_json = other_cut.input.evidence_json;
+    assert!(
+        cursor.compaction_journal(mixed).is_err(),
+        "different prefix bytes"
+    );
+    let mut mixed = plan.clone();
+    mixed.input.sources[0].node_id = other_cut.input.sources[0].node_id.clone();
+    assert!(
+        cursor.compaction_journal(mixed).is_err(),
+        "different prefix reference"
+    );
+    let journal = cursor.compaction_journal(plan.clone()).unwrap();
+    let mut different_budget = plan.input.clone();
+    different_budget.max_output_bytes /= 2;
+    assert!(journal.authorize(&different_budget, &who).await.is_err());
+    assert!(journal.begin(&different_budget, &who).await.is_err());
+    journal.authorize(&plan.input, &who).await.unwrap();
     append_turn(&cursor, 27, &who);
+    assert!(journal.begin(&plan.input, &who).await.is_err());
+    drop(journal);
     assert!(cursor.compaction_journal(plan).is_err());
     assert_eq!(count.load(Ordering::SeqCst), 0);
     assert_eq!(cursor.view().unwrap().history.next_turn_id, 28);
@@ -342,21 +372,23 @@ async fn settled_summary_after_crash_can_apply_without_a_new_paid_invocation() {
     )
     .unwrap();
     let journal = cursor.compaction_journal(plan.clone()).unwrap();
-    let invocation = aw_agent_core::SummaryJournal::begin(journal.as_ref(), &plan.input, &who)
-        .await
-        .unwrap();
+    // Independently prepared budget; same request ID, history and message digest.
+    let mut other = plan.clone();
+    other.input.max_output_bytes /= 2;
+    let other_journal = cursor.compaction_journal(other.clone()).unwrap();
+    let invocation = journal.begin(&plan.input, &who).await.unwrap();
     assert_eq!(invocation.ordinal, 1);
-    aw_agent_core::SummaryJournal::finish(
-        journal.as_ref(),
-        &aw_agent_core::SummaryResult {
-            outcome: Outcome::Completed,
-            text: "Previously paid model summary, no repeat invocation".into(),
-            meta: None,
-            error: None,
-        },
-    )
-    .await
-    .unwrap();
+    let result = aw_agent_core::SummaryResult {
+        outcome: Outcome::Completed,
+        text: "Previously paid model summary, no repeat invocation".into(),
+        meta: None,
+        error: None,
+    };
+    assert!(other_journal.authorize(&other.input, &who).await.is_err());
+    assert!(other_journal.finish(&result).await.is_err());
+    assert_eq!(cursor.compaction_ready().unwrap(), None);
+    drop(other_journal);
+    journal.finish(&result).await.unwrap();
     assert_eq!(
         cursor.compaction_ready().unwrap(),
         Some(plan.request_id.clone())

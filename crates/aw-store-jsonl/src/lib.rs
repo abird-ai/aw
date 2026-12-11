@@ -7,8 +7,8 @@
 
 use aw_agent_core::{
     CompactionPlan, Error, HistoryState, InvocationContext, InvocationIdentity, InvocationPurpose,
-    InvocationScope, JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryJournal,
-    SummaryResult, ToolRecord, Turn, TurnJournal, TurnStart,
+    InvocationScope, JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryInput,
+    SummaryJournal, SummaryResult, ToolRecord, Turn, TurnJournal, TurnStart,
 };
 use aw_store_api::{
     AgentBindingInfo, BranchInfo, PortableSession, PortableSessionSource, SessionBackend,
@@ -134,6 +134,16 @@ struct JsonlCompactionJournal {
     cursor: JsonlCursor,
     plan: CompactionPlan,
 }
+impl JsonlCompactionJournal {
+    fn require_input(&self, input: &SummaryInput) -> Result<()> {
+        if input != &self.plan.input {
+            return Err(Error::Denied(
+                "summary input differs from prepared immutable plan",
+            ));
+        }
+        Ok(())
+    }
+}
 fn authorize_compaction(
     loaded: &Loaded,
     owner: &PrincipalId,
@@ -151,7 +161,7 @@ fn authorize_compaction(
         ));
     }
     if let Some((started, bound_identity)) = &loaded.compacting {
-        if started.request_id != plan.request_id || bound_identity != identity {
+        if started != plan || bound_identity != identity {
             return Err(Error::Conflict(
                 "another bounded summary attempt is in progress",
             ));
@@ -170,18 +180,11 @@ fn authorize_compaction(
 impl SummaryJournal for JsonlCompactionJournal {
     fn authorize<'a>(
         &'a self,
-        input: &'a aw_agent_core::SummaryInput,
+        input: &'a SummaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, ()> {
         Box::pin(async move {
-            if input.digest()? != self.plan.input.digest()?
-                || input.sources != self.plan.input.sources
-                || input.plan_id != self.plan.input.plan_id
-            {
-                return Err(Error::Denied(
-                    "summary input/digest differs from prepared immutable plan",
-                ));
-            }
+            self.require_input(input)?;
             let _gate = self.cursor.store.gate()?;
             let loaded = self.cursor.store.load(&self.cursor.session)?;
             authorize_compaction(&loaded, &self.cursor.owner, &self.plan, identity)
@@ -189,13 +192,12 @@ impl SummaryJournal for JsonlCompactionJournal {
     }
     fn begin<'a>(
         &'a self,
-        input: &'a aw_agent_core::SummaryInput,
+        input: &'a SummaryInput,
         identity: &'a InvocationIdentity,
     ) -> JournalFuture<'a, InvocationContext> {
         Box::pin(async move {
-            if input.digest()? != self.plan.input.digest()? {
-                return Err(Error::Denied("summary intent input differs from plan"));
-            }
+            self.require_input(input)?;
+            let input_sha256 = input.digest()?;
             let _gate = self.cursor.store.gate()?;
             let loaded = self.cursor.store.load(&self.cursor.session)?;
             authorize_compaction(&loaded, &self.cursor.owner, &self.plan, identity)?;
@@ -216,7 +218,7 @@ impl SummaryJournal for JsonlCompactionJournal {
             Ok(InvocationContext {
                 purpose: InvocationPurpose::Summary {
                     operation_id: self.plan.request_id.clone(),
-                    input_sha256: input.digest()?,
+                    input_sha256,
                     sources: input.sources.clone(),
                 },
                 scope: Some(InvocationScope {
@@ -236,7 +238,7 @@ impl SummaryJournal for JsonlCompactionJournal {
             let (plan, identity) = loaded.compacting.as_ref().ok_or(Error::Conflict(
                 "summary result not paired with durable paid intent",
             ))?;
-            if plan.request_id != self.plan.request_id || identity.actor != self.cursor.owner {
+            if plan != &self.plan || identity.actor != self.cursor.owner {
                 return Err(Error::Denied(
                     "summary result does not match its actual selected owner",
                 ));
@@ -1391,10 +1393,10 @@ impl SessionCursor for JsonlCursor {
                 "JSONL compact source is pending, settled or already attempted",
             ));
         }
-        plan.check_source(&loaded.history)?;
         if plan.session_id != self.session {
             return Err(Error::Denied("compaction plan for different Session"));
         }
+        plan.check_materialization(&loaded.history)?;
         Ok(Arc::new(JsonlCompactionJournal {
             cursor: self.clone(),
             plan,
