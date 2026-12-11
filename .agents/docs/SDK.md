@@ -599,6 +599,10 @@ Register a native `extension_registry::authoring::ProviderHook` with `stage.prov
 
 Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. `Veto` returns no prepared launch; `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
 
+### Suspend only the Handler activation you observed
+
+For delayed host work, call `store.events_handler_prepare_suspend(&definition, &authority, active.activation_generation)?` while the selected Handler is active. Later, `target.suspend(&authority)?` checks the service authority and the original open Store, restore generation, registration and baseline in the suspension transaction. It stops delivery without consuming an outstanding receipt. Use `events_handler_suspend` for an explicit administrative disable by name. Neither API detects Process exit. A restart that reuses the same durable registration and baseline is indistinguishable at this layer; the host must establish fresh executable identity on replacement.
+
 ## Pin a native Event, handler or View
 
 For checked harness preparation, pass a `ComponentVersion` in place of the

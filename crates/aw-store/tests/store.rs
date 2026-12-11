@@ -5803,9 +5803,20 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     else {
         panic!("expected first event")
     };
+    let capture = || {
+        store.events_handler_prepare_suspend(&definition, &authority, active.activation_generation)
+    };
+    let before_restore = capture()?;
+    let before_reopen = capture()?;
     let backup = temp.0.join("handler.sqlite3");
     store.backup(&backup)?;
     store.restore_backup(&backup)?;
+    assert!(matches!(
+        before_restore.suspend(&authority),
+        Err(Error::Conflict(
+            "EventHandler suspension StoreScope changed"
+        ))
+    ));
     assert_eq!(
         store.events_handler_poll(&definition, &authority)?,
         EventHandlerPoll::Lagged
@@ -5819,6 +5830,10 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     let reinstall =
         store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
     assert_eq!(reinstall, disabled);
+    assert!(matches!(
+        before_reopen.suspend(&authority),
+        Err(Error::Unavailable("original EventHandler Store closed"))
+    ));
     assert!(store
         .events_handler_ack(&definition, &authority, &first.receipt)
         .is_err());

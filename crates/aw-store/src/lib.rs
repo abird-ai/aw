@@ -172,7 +172,7 @@ pub use durability::{
 pub use event_cutover::LegacyEventInputWake;
 pub use event_handler::{
     EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerDelivery,
-    EventHandlerPoll, EventHandlerStart, EventHandlerState,
+    EventHandlerPoll, EventHandlerStart, EventHandlerState, EventHandlerSuspension,
 };
 pub use event_publish::{EventPublishOutcome, EventPublished};
 pub use event_read::{EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage};

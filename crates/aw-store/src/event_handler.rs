@@ -76,6 +76,52 @@ pub struct EventHandlerActivation {
     pub changed: bool,
 }
 
+/// One-use target for delayed suspension. Not a service grant, Process exit
+/// observation or receipt. Does not keep the Store open.
+pub struct EventHandlerSuspension {
+    owner: std::sync::Weak<crate::Inner>,
+    scope: StoreScope,
+    definition: EventHandlerDescriptor,
+    generation: u64,
+}
+
+impl EventHandlerSuspension {
+    /// Stop delivery only if this durable registration and baseline still match.
+    /// Polling or ACKing an Event does not change the selected activation.
+    pub fn suspend(self, authority: &EventHandlerAuthority) -> Result<EventHandlerActivation> {
+        let store = SessionStore {
+            inner: self
+                .owner
+                .upgrade()
+                .ok_or(Error::Unavailable("original EventHandler Store closed"))?,
+        };
+        store.suspend_handler_if(
+            &self.definition.extension,
+            &self.definition.id,
+            authority,
+            |tx, current| {
+                if StoreScope::load(tx)? != self.scope {
+                    return Err(Error::Conflict(
+                        "EventHandler suspension StoreScope changed",
+                    ));
+                }
+                self.check_target(current)
+            },
+        )
+    }
+
+    fn check_target(&self, current: &StoredHandler) -> Result<()> {
+        require_definition(current, &self.definition)?;
+        if current.store_id != self.scope.id().as_str()
+            || current.restore_generation != self.scope.restore_generation()
+            || current.activation_generation != self.generation
+        {
+            return Err(Error::Conflict("EventHandler suspension target changed"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventHandlerDelivery {
@@ -420,11 +466,49 @@ impl SessionStore {
         })
     }
 
+    /// Capture an already active durable Handler, not whichever same-named
+    /// Handler happens to be active when a later notification arrives.
+    pub fn events_handler_prepare_suspend(
+        &self,
+        definition: &EventHandlerDescriptor,
+        authority: &EventHandlerAuthority,
+        activation_generation: u64,
+    ) -> Result<EventHandlerSuspension> {
+        validate_definition(definition)?;
+        validate_authority(authority)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let current = handler_row(&tx, &definition.extension, &definition.id)?
+            .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
+        require_authority(&current, authority)?;
+        let target = EventHandlerSuspension {
+            owner: std::sync::Arc::downgrade(&self.inner),
+            scope: StoreScope::load(&tx)?,
+            definition: definition.clone(),
+            generation: activation_generation,
+        };
+        target.check_target(&current)?;
+        if current.state != EventHandlerState::Active {
+            return Err(Error::Conflict("EventHandler is not active"));
+        }
+        Ok(target)
+    }
+
     pub fn events_handler_suspend(
         &self,
         extension: &str,
         handler: &str,
         authority: &EventHandlerAuthority,
+    ) -> Result<EventHandlerActivation> {
+        self.suspend_handler_if(extension, handler, authority, |_, _| Ok(()))
+    }
+
+    fn suspend_handler_if(
+        &self,
+        extension: &str,
+        handler: &str,
+        authority: &EventHandlerAuthority,
+        check: impl FnOnce(&Connection, &StoredHandler) -> Result<()>,
     ) -> Result<EventHandlerActivation> {
         validate_authority(authority)?;
         let mut connection = self.connection()?;
@@ -432,6 +516,7 @@ impl SessionStore {
         let current = handler_row(&tx, extension, handler)?
             .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
         require_authority(&current, authority)?;
+        check(&tx, &current)?;
         // Lag already stops delivery. Disabling the handler cannot clear its
         // recovery requirement or turn a later reinstall into a fresh baseline.
         if current.state != EventHandlerState::Active {
@@ -1346,9 +1431,23 @@ mod tests {
         };
         assert_ne!(second.receipt, first.receipt);
 
-        let suspended = store
-            .events_handler_suspend("fixture", "indexer", &authority)
-            .unwrap();
+        let capture = || {
+            store
+                .events_handler_prepare_suspend(
+                    &definition,
+                    &authority,
+                    active.activation_generation,
+                )
+                .unwrap()
+        };
+        let late = capture();
+        let wrong_authority =
+            EventHandlerAuthority::new(actor.clone(), "svc:fixture:indexer", 2).unwrap();
+        assert!(matches!(
+            capture().suspend(&wrong_authority),
+            Err(Error::Denied(_))
+        ));
+        let suspended = capture().suspend(&authority).unwrap();
         assert_eq!(suspended.state, EventHandlerState::Suspended);
         assert_eq!(
             store.events_handler_poll(&definition, &authority).unwrap(),
@@ -1387,6 +1486,16 @@ mod tests {
             .unwrap();
         assert!(resumed.changed);
         assert_eq!(resumed.activation_generation, 1);
+        // Compatible reload preserves the baseline, not the retired executable.
+        assert!(matches!(
+            late.suspend(&authority),
+            Err(Error::Conflict(
+                "EventHandler definition changed; explicit activation is required"
+            ))
+        ));
+        let before_rebaseline = store
+            .events_handler_prepare_suspend(&definition, &authority, resumed.activation_generation)
+            .unwrap();
         assert!(matches!(
             store.events_handler_poll(&prior, &authority),
             Err(Error::Conflict(_))
@@ -1497,5 +1606,13 @@ mod tests {
         assert_eq!(rebaselined.state, EventHandlerState::Active);
         assert_eq!(rebaselined.activation_generation, 2);
         assert!(rebaselined.changed);
+        assert!(matches!(
+            before_rebaseline.suspend(&authority),
+            Err(Error::Conflict("EventHandler suspension target changed"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority).unwrap(),
+            EventHandlerPoll::Empty
+        );
     }
 }
