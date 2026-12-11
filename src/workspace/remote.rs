@@ -182,6 +182,9 @@ impl Reader {
     pub(super) fn label(&self) -> &str {
         &self.label
     }
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.target_id == other.target_id && self.source_id == other.source_id
+    }
     pub(super) fn scope_id(&self) -> &str {
         &self.scope_id
     }
@@ -242,7 +245,7 @@ impl Reader {
         Ok(envelope["result"].take())
     }
     /// Only a verified GitOpen worktree result can supply another scope.
-    pub(super) fn selected_worktree(&self, result: &Value) -> Result<Self, String> {
+    pub(super) fn selected_worktree(&self, result: &Value) -> Result<Self, ReadFailure> {
         let context = &result["context"];
         let scope = context["id"].as_str().filter(|s| identifier(s));
         let label = context["label"]

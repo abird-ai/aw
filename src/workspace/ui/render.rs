@@ -125,9 +125,16 @@ impl Ui {
         let Some(entry) = self.git.reviews.get(review_id) else {
             return Line::styled(
                 if git::remote_id(review_id) {
-                    "Remote Review unavailable. Open a new remote Git view explicitly."
+                    #[cfg(all(feature = "net", feature = "surfaces"))]
+                    {
+                        self.git.remote_review_status(review_id)
+                    }
+                    #[cfg(not(all(feature = "net", feature = "surfaces")))]
+                    {
+                        "Remote Review unavailable.".into()
+                    }
                 } else {
-                    "Review no longer cached. Reopen from Git; no stale patch is applied automatically."
+                    "Review no longer cached. Reopen from Git; no stale patch is applied automatically.".to_owned()
                 },
                 Style::default().fg(palette.muted),
             );

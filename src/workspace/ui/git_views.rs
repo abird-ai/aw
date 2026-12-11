@@ -63,8 +63,11 @@ impl Ui {
 
     pub(super) fn git_context_label(&self, context: &GitContextId) -> String {
         #[cfg(all(feature = "net", feature = "surfaces"))]
-        if let Some(label) = self.git.contexts.remote_label(context) {
+        if let Some(label) = self.git.fresh_remote_label(context) {
             return aw_workspace::editor::display(label);
+        }
+        if git::remote_id(&context.0) {
+            return "Remote Git".into();
         }
         self.git
             .contexts
@@ -177,26 +180,14 @@ impl Ui {
         self.diff_highlights
             .retain(|id, _| self.git.review_access(id).is_some());
         for context in retained {
-            if self.git.contexts.access(&context).is_none() {
-                if git::remote_id(&context.0)
-                    && self
-                        .layout
-                        .git_labels
-                        .get(&context)
-                        .is_some_and(|label| label != "Remote Git")
-                    && self
-                        .layout
-                        .apply(Action::SetGitLabel {
-                            context_id: context,
-                            label: "Remote Git".into(),
-                        })
-                        .is_ok()
-                {
-                    self.layout_generation = self.layout_generation.wrapping_add(1);
-                }
+            if !git::remote_id(&context.0) && self.git.contexts.access(&context).is_none() {
                 continue;
             }
-            let mut label = self.git_context_label(&context);
+            let mut label = if git::remote_id(&context.0) {
+                "Remote Git".into()
+            } else {
+                self.git_context_label(&context)
+            };
             if label.len() > aw_workspace::MAX_GIT_LABEL_BYTES {
                 let mut end = aw_workspace::MAX_GIT_LABEL_BYTES - '…'.len_utf8();
                 while !label.is_char_boundary(end) {
@@ -401,6 +392,9 @@ impl Ui {
     }
 
     pub(super) fn git_response(&mut self, reply: git::Reply) {
+        // A refresh may arrive after its previous cache aged out between UI ticks.
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        self.expire_remote_documents();
         let Some(event) = self.git.response(reply) else {
             // Lazy launch discovery updates inventory without opening a document.
             self.reconcile_git_views();
@@ -511,9 +505,7 @@ impl Ui {
                 if self.review_id().as_deref() == Some(&review) {
                     self.notice = match result {
                         Ok(()) => "Exact remote Review verified; snapshot unchanged.".into(),
-                        Err(error) => {
-                            format!("Remote Review unavailable: {error}; reopen explicitly.")
-                        }
+                        Err(error) => error,
                     };
                 }
             }

@@ -1,9 +1,11 @@
 //! Git projections carry owner-issued inventory/item/review IDs, never local paths.
-use super::{Data, Grant, Item, Mode, Nav, Row};
-use crate::workspace::remote::{identifier, Reader};
-use aw_surfaces::{GitMode, ViewRequest};
-use serde::Deserialize;
+use super::{Data, Grant, Item, Mode, Nav, Pending, Row};
+use crate::workspace::remote::{identifier, ReadFailure, Reader};
+use aw_surfaces::{GitMode, RemoteWorkspaceTargetErrorCode as Code, ViewRequest};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -19,7 +21,17 @@ pub(super) struct Inventory {
     items: Vec<aw_surfaces::Item>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+// Keep the original owner ID and a commitment to the exact displayed
+// projection, not its plaintext, while the tab is suspended.
+pub(super) struct Pin {
+    pub id: String,
+    pub digest: [u8; 32],
+    pub checked: Option<Instant>,
+    pub pending: Option<Pending>,
+    pub failure: Option<ReadFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Review {
     pub id: String,
     pub root: String,
@@ -42,13 +54,18 @@ fn mode_wire(mode: Mode) -> GitMode {
 }
 
 impl Inventory {
-    pub(super) fn read(reader: &Reader, mode: Mode) -> Result<Self, String> {
+    pub(super) fn read(reader: &Reader, mode: Mode) -> Result<Self, ReadFailure> {
         let mode = mode_wire(mode);
         let inventory: Self =
             serde_json::from_value(reader.execute(ViewRequest::GitList { mode })?)
                 .map_err(|_| "invalid remote Git inventory")?;
-        if inventory.context != reader.scope_id()
-            || inventory.mode != mode
+        if inventory.context != reader.scope_id() {
+            return Err(ReadFailure::Read(
+                Code::ScopeChanged,
+                "remote Git inventory changed scope",
+            ));
+        }
+        if inventory.mode != mode
             || !identifier(&inventory.inventory_id)
             || inventory.items.len() > 4096
         {
@@ -131,7 +148,7 @@ impl Inventory {
 }
 
 impl Review {
-    fn decode(value: serde_json::Value) -> Result<Self, String> {
+    fn decode(value: serde_json::Value) -> Result<(Self, [u8; 32]), ReadFailure> {
         if value["kind"] != "review" {
             return Err("invalid remote Git Review reply".into());
         }
@@ -143,20 +160,30 @@ impl Review {
         review.root = aw_workspace::editor::display(&review.root);
         review.path_label = aw_workspace::editor::display(&review.path_label);
         review.basis = aw_workspace::editor::display(&review.basis);
-        Ok(review)
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &review)
+            .map_err(|_| "invalid remote Review projection")?;
+        Ok((review, hash.finalize().into()))
     }
-    pub(super) fn refresh(&self, reader: &Reader) -> Result<(), String> {
-        let current = Self::decode(reader.execute(ViewRequest::Review {
-            review_id: self.id.clone(),
-        })?)?;
-        if current != *self {
-            return Err("remote immutable Review changed".into());
+    pub(super) fn reread(
+        reader: &Reader,
+        id: String,
+        expected: [u8; 32],
+    ) -> Result<Data, ReadFailure> {
+        let (review, digest) =
+            Self::decode(reader.execute(ViewRequest::Review { review_id: id })?)?;
+        if digest != expected {
+            return Err(changed_review());
         }
-        Ok(())
+        Ok(Data::RemoteReview(review, digest))
     }
 }
 
-pub(super) fn open(reader: &Reader, selection: &Selection) -> Result<Data, String> {
+pub(super) fn changed_review() -> ReadFailure {
+    ReadFailure::Read(Code::ScopeChanged, "remote immutable Review changed")
+}
+
+pub(super) fn open(reader: &Reader, selection: &Selection) -> Result<Data, ReadFailure> {
     let value = reader.execute(ViewRequest::GitOpen {
         inventory_id: selection.inventory_id.clone(),
         item_id: selection.item.id.clone(),
@@ -166,5 +193,271 @@ pub(super) fn open(reader: &Reader, selection: &Selection) -> Result<Data, Strin
             .selected_worktree(&value)
             .map(|reader| Data::Grant(Grant::Remote(reader)));
     }
-    Review::decode(value).map(Data::RemoteReview)
+    Review::decode(value).map(|(review, digest)| Data::RemoteReview(review, digest))
+}
+
+pub(super) fn stale(start: Instant) -> bool {
+    start.elapsed() >= crate::workspace::REMOTE_VIEW_FRESHNESS
+}
+
+pub(super) fn at_publication(
+    result: Result<Data, super::ReadError>,
+    pending: Pending,
+    reader: &Reader,
+) -> Result<Data, super::ReadError> {
+    if reader.expired() {
+        Err(super::ReadError::Remote(ReadFailure::GrantExpired))
+    } else if stale(pending.started) {
+        Err(super::ReadError::Remote(ReadFailure::Stale))
+    } else {
+        result
+    }
+}
+
+impl Pin {
+    fn suspend(&mut self, failure: ReadFailure) {
+        self.checked = None;
+        self.pending = None;
+        self.failure = Some(failure);
+    }
+}
+impl Nav {
+    pub(super) fn clear_remote_projection(&mut self) {
+        self.remote_inventory = None;
+        self.filter.clear();
+        self.remembered.clear();
+        self.collapsed.clear();
+        self.selected = 0;
+    }
+    pub(super) fn hide_inventory(&mut self, failure: ReadFailure) {
+        self.clear_remote_projection();
+        self.loaded = true;
+        self.notice = format!(
+            "Remote Git unavailable: {}. {}",
+            failure.message(),
+            recovery(failure)
+        );
+    }
+}
+fn recovery(failure: ReadFailure) -> &'static str {
+    if failure.retryable() {
+        "Refresh to revalidate."
+    } else {
+        "Select a newly admitted view."
+    }
+}
+impl super::Views {
+    pub(in crate::workspace) fn fresh_remote_label(
+        &self,
+        id: &aw_workspace::GitContextId,
+    ) -> Option<&str> {
+        if !super::remote_id(&id.0) {
+            return None;
+        }
+        let ready = self
+            .panes
+            .values()
+            .any(|n| n.context_id.as_ref() == Some(id) && n.remote_inventory.is_some());
+        ready.then(|| self.contexts.remote_label(id)).flatten()
+    }
+    pub(in crate::workspace) fn remote_review_status(&self, id: &str) -> String {
+        self.remote_pins
+            .get(id)
+            .and_then(|p| p.failure)
+            .map_or_else(
+                || "Remote Review unavailable. Open a new remote Git view explicitly.".into(),
+                |f| {
+                    format!(
+                        "Remote Review unavailable: {}. {}",
+                        f.message(),
+                        recovery(f)
+                    )
+                },
+            )
+    }
+    pub(in crate::workspace) fn refresh_review(&mut self, id: &str) -> Result<(), String> {
+        let pin = self
+            .remote_pins
+            .get(id)
+            .ok_or("Remote Review unavailable; reopen explicitly")?;
+        if pin.pending.is_some() {
+            return Err("Review read still pending".into());
+        }
+        let access = self
+            .review_access
+            .get(id)
+            .filter(|a| a.is_valid())
+            .ok_or_else(|| self.remote_review_status(id))?
+            .clone();
+        let reader = access.remote().ok_or("Not a remote Review")?.clone();
+        let raw = pin.id.clone();
+        let digest = pin.digest;
+        let origin = super::Origin {
+            container: None,
+            pane: 0,
+            lifetime: self.lifetime.unwrap_or_default(),
+        };
+        let kind = super::ReplyKind::RetainedReview {
+            id: id.to_owned(),
+            access: access.clone(),
+        };
+        let pending = Pending::new(self.next_ticket()?);
+        self.submit(pending.ticket, origin, kind, move || {
+            if !access.is_valid() || stale(pending.started) {
+                return Err(super::ReadError::Remote(ReadFailure::Stale));
+            }
+            Review::reread(&reader, raw, digest).map_err(super::ReadError::Remote)
+        })?;
+        self.remote_pins.get_mut(id).expect("pin checked").pending = Some(pending);
+        Ok(())
+    }
+    pub(super) fn accept_review(
+        &mut self,
+        ticket: u64,
+        origin: super::Origin,
+        id: &str,
+        access: &super::Access,
+        result: Result<Data, super::ReadError>,
+    ) -> Option<super::Event> {
+        let pin = self.remote_pins.get_mut(id)?;
+        let pending = pin.pending?;
+        if pending.ticket != ticket
+            || self.lifetime != Some(origin.lifetime)
+            || !self.review_access.get(id)?.same_binding(access)
+        {
+            return None;
+        }
+        pin.pending = None;
+        let result = at_publication(result, pending, access.remote()?)
+            .and_then(|data| match data {
+                Data::RemoteReview(review, digest)
+                    if digest == pin.digest && review.id == pin.id =>
+                {
+                    self.reviews
+                        .entry(id.to_owned())
+                        .or_insert_with(|| super::ReviewEntry::Remote(std::sync::Arc::new(review)));
+                    pin.checked = Some(pending.started);
+                    pin.failure = None;
+                    self.revision = self.revision.wrapping_add(1);
+                    Ok(())
+                }
+                _ => Err(super::ReadError::Remote(changed_review())),
+            })
+            .map_err(|error| {
+                let failure = match error {
+                    super::ReadError::Remote(f) => f,
+                    _ => "remote Review reader failed".into(),
+                };
+                if failure.retryable() {
+                    let pin = self.remote_pins.get_mut(id).expect("validated pin");
+                    self.reviews.remove(id);
+                    pin.suspend(failure);
+                    self.revision = self.revision.wrapping_add(1);
+                } else {
+                    self.retire_remote(access.context_id(), failure);
+                }
+                self.remote_review_status(id)
+            });
+        Some(super::Event::ReviewChecked {
+            review: id.into(),
+            result,
+        })
+    }
+    pub(super) fn retire_remote(
+        &mut self,
+        context: &aw_workspace::GitContextId,
+        failure: ReadFailure,
+    ) {
+        let Some(access) = self.contexts.access(context) else {
+            return;
+        };
+        let Some(source) = access.remote() else {
+            return;
+        };
+        // Same target + source; scope denial is narrower than source replacement.
+        let all_scopes = matches!(failure, ReadFailure::Read(Code::SourceChanged, _));
+        let affected: Vec<_> = self
+            .contexts
+            .bindings
+            .iter()
+            .filter(|(_, a)| {
+                a.remote().is_some_and(|r| {
+                    r.same_source(source) && (all_scopes || r.scope_id() == source.scope_id())
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in affected {
+            self.hide_context(&id, failure);
+        }
+    }
+    fn hide_context(&mut self, context: &aw_workspace::GitContextId, failure: ReadFailure) {
+        self.contexts.close(context);
+        for (id, pin) in &mut self.remote_pins {
+            if self
+                .review_access
+                .get(id)
+                .is_some_and(|a| a.context_id() == context)
+            {
+                self.reviews.remove(id);
+                pin.suspend(failure);
+            }
+        }
+        for nav in self
+            .panes
+            .values_mut()
+            .filter(|n| n.context_id.as_ref() == Some(context))
+        {
+            nav.access = self.contexts.access(context);
+            nav.pending = None;
+            nav.hide_inventory(failure);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub(in crate::workspace) fn expire_remote(&mut self) -> bool {
+        let before = self.revision;
+        let expired: Vec<_> = self
+            .contexts
+            .bindings
+            .iter()
+            .filter(|(_, a)| a.remote().is_some_and(Reader::expired))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.hide_context(&id, ReadFailure::GrantExpired);
+        }
+        for nav in self.panes.values_mut().filter(|nav| {
+            nav.access
+                .as_ref()
+                .and_then(super::Access::remote)
+                .is_some()
+        }) {
+            let timed_out = nav.pending.is_some_and(|p| stale(p.started));
+            if timed_out {
+                nav.pending = None;
+            }
+            if timed_out
+                || nav
+                    .remote_inventory
+                    .as_ref()
+                    .is_some_and(|(at, _)| stale(*at))
+            {
+                nav.hide_inventory(ReadFailure::Stale);
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+        for (id, pin) in &mut self.remote_pins {
+            let timed_out = pin.pending.is_some_and(|p| stale(p.started));
+            if timed_out {
+                pin.pending = None;
+            }
+            if timed_out || pin.checked.is_some_and(stale) {
+                self.reviews.remove(id);
+                pin.checked = None;
+                pin.failure = Some(ReadFailure::Stale);
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+        self.revision != before
+    }
 }
