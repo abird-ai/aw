@@ -500,8 +500,18 @@ impl ProviderSelection {
     pub(crate) fn pool(&self) -> ProviderAccounts {
         self.pool.clone()
     }
-    pub(crate) fn descriptor(&self) -> Result<AccountDescriptor> {
-        self.reader()?.descriptor()
+    /// Choose a model within this registration; never recreate an account or
+    /// substitute a replacement that happens to have the same name.
+    pub(crate) fn select_model(&self, model: &str) -> Result<Self> {
+        if model == self.identity.model {
+            self.revalidate()?;
+            return Ok(self.clone());
+        }
+        let selected = self
+            .pool
+            .select(&self.identity.actor, &self.identity.account_id, model)?;
+        selected.validate_model_change_from(self)?;
+        Ok(selected)
     }
     /// Register once for a task or streaming callback; repeated checks neither
     /// register handles nor mutate a shared snapshot Arc reference count.
@@ -612,10 +622,6 @@ impl SelectionReader {
     }
     pub fn revalidate(&mut self) -> Result<()> {
         self.inspect(|_| ())
-    }
-    fn descriptor(&mut self) -> Result<AccountDescriptor> {
-        let current = self.reader.snapshot().map_err(registry_error)?;
-        validate_selection(&current.value, &self.identity).map(|entry| entry.descriptor.clone())
     }
 }
 

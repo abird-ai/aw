@@ -139,12 +139,23 @@ mod tests {
         let actor = PrincipalId::new("local")?;
         let accounts = ProviderAccounts::new("local")?;
         let old = publish_fixture(&root, "v1")?;
-        root.bind_provider(&old, &accounts, fixture_account(&actor))?;
+        let mut account = fixture_account(&actor);
+        account.allowed_models.insert("review".into());
+        root.bind_provider(&old, &accounts, account.clone())?;
         let retained = accounts.select(&actor, "fixture", "echo")?;
+        let mut original =
+            Agent::builder_from_selection(retained.clone(), AgentOptions::new("fixture", "echo"))
+                .build()?;
+        original.set_model("review")?;
+        assert!(original
+            .default_selection()?
+            .same_account_registration(&retained));
+        assert!(original.set_model("unlisted").is_err());
+        assert_eq!(original.options().model, "review");
 
         let new = publish_fixture(&root, "v2")?;
-        retained.revalidate()?; // publication alone did not change the account
-        root.bind_provider(&new, &accounts, fixture_account(&actor))?;
+        retained.revalidate()?; // neither model choice nor publication changed the account
+        root.bind_provider(&new, &accounts, account)?;
         let current = accounts.select(&actor, "fixture", "echo")?;
         let identity = current.identity().clone();
         assert_eq!(
@@ -152,6 +163,13 @@ mod tests {
             new.name().version
         );
         assert!(retained.revalidate().is_err());
+        assert!(original.set_model("echo").is_err());
+        assert!(original
+            .prompt("stale selection", pending(), |_| Ok(()))
+            .await
+            .is_err());
+        assert!(original.turns().is_empty());
+        drop(original);
         assert!(matches!(
             root.remove_provider(&old, Some(2)),
             Err(aw_agent_core::Error::Conflict(

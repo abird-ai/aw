@@ -295,7 +295,7 @@ impl AgentBuilder {
                 &tools,
             )?;
         }
-        let (provider, pool, descriptor, actor) = if let Some((selected, resource_owner)) =
+        let (provider, pool, default_account, actor) = if let Some((selected, resource_owner)) =
             self.selected_parent
         {
             selected.revalidate()?;
@@ -306,15 +306,13 @@ impl AgentBuilder {
                     "child Agent options must match the exact selected parent account/model".into(),
                 ));
             }
+            let shorthand = resource_owner.is_none();
+            let actor = resource_owner.unwrap_or_else(|| selected.identity().actor.clone());
             (
                 selected.provider_arc(),
                 selected.pool(),
-                if resource_owner.is_none() {
-                    Some(selected.descriptor()?)
-                } else {
-                    None
-                },
-                resource_owner.unwrap_or_else(|| selected.identity().actor.clone()),
+                shorthand.then_some(DefaultAccount::Selected(selected)),
+                actor,
             )
         } else {
             let (descriptor, actor, executor) = match self.account {
@@ -340,7 +338,12 @@ impl AgentBuilder {
                 pool.register(descriptor.clone(), self.provider.clone())?;
             }
             pool.select(&actor, &descriptor.id, &self.options.model)?;
-            (self.provider.clone(), pool, Some(descriptor), actor)
+            (
+                self.provider.clone(),
+                pool,
+                Some(DefaultAccount::Configured(descriptor)),
+                actor,
+            )
         };
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
@@ -357,7 +360,7 @@ impl AgentBuilder {
             tool_policy_lifecycles: self.tool_policy_lifecycles,
             revision_policy: self.revision_policy,
             default_pool: pool,
-            default_account: descriptor,
+            default_account,
             default_actor: actor,
             events: None,
             needs_reconciliation: false,
@@ -551,6 +554,12 @@ impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
     }
 }
 
+#[derive(Clone)]
+enum DefaultAccount {
+    Configured(AccountDescriptor),
+    Selected(ProviderSelection),
+}
+
 pub struct Agent {
     conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
@@ -564,7 +573,7 @@ pub struct Agent {
     tool_policy_lifecycles: Vec<Arc<dyn crate::ToolPolicyLifecycle>>,
     revision_policy: Option<Arc<dyn crate::tool::ToolRevisionPolicy>>,
     default_pool: ProviderAccounts,
-    default_account: Option<AccountDescriptor>,
+    default_account: Option<DefaultAccount>,
     default_actor: PrincipalId,
     events: Option<broadcast::Sender<AgentEvent>>,
     needs_reconciliation: bool,
@@ -1461,8 +1470,13 @@ impl Agent {
             let account = self.default_account.as_ref().ok_or(Error::Denied(
                 "Agent requires an explicit provider selection",
             ))?;
-            self.default_pool
-                .select(&self.default_actor, &account.id, &self.options.model)
+            match account {
+                DefaultAccount::Configured(account) => {
+                    self.default_pool
+                        .select(&self.default_actor, &account.id, &self.options.model)
+                }
+                DefaultAccount::Selected(original) => original.select_model(&self.options.model),
+            }
         }
     }
 
@@ -1495,8 +1509,8 @@ impl Agent {
             ));
         }
         let mut next = self.fresh_execution_identity()?;
-        next.default_account = Some(current.descriptor()?);
         next.provider = current.provider_arc();
+        next.default_account = Some(DefaultAccount::Selected(current));
         next.options.profile.clone_from(&identity.account_id);
         next.options.model.clone_from(&identity.model);
         next.options.validate()?;
@@ -1800,15 +1814,20 @@ impl Agent {
             .default_account
             .as_mut()
             .ok_or(Error::Denied("Agent has no default account to reconfigure"))?;
-        if self.provider.delegated_binding().is_some() {
-            self.default_pool
-                .select(&self.default_actor, &account.id, &options.model)?;
-            self.options = options;
-            return Ok(());
+        match account {
+            DefaultAccount::Selected(original) => {
+                *original = original.select_model(&options.model)?
+            }
+            DefaultAccount::Configured(account) if self.provider.delegated_binding().is_some() => {
+                self.default_pool
+                    .select(&self.default_actor, &account.id, &options.model)?;
+            }
+            DefaultAccount::Configured(account) => {
+                account.allowed_models.insert(options.model.clone());
+                self.default_pool
+                    .register(account.clone(), self.provider.clone())?;
+            }
         }
-        account.allowed_models.insert(options.model.clone());
-        self.default_pool
-            .register(account.clone(), self.provider.clone())?;
         self.options = options;
         Ok(())
     }
