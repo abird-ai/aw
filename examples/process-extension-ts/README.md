@@ -30,9 +30,21 @@ aw extension --extension-abi 3 --extension-process "review=$node_bin" \
   --extension-pin review=demo.1 --output-json
 ```
 
+### Advertise several definitions together
+
+[`notes.mts`](notes.mts) calls `serveDefinitionOffer` with an Event and an agent-local State key both named `count`, plus an EventHandler named `indexer`. A local ID must be unique **within its role**. The State declaration names its namespace, schema version and semantics; it contains no stored value. The Handler requests `state_append`, but discovery starts no Handler and appends nothing.
+
+```sh
+aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
+  --extension-arg "notes=$PWD/examples/process-extension-ts/notes.mts" \
+  --extension-pin notes=demo.1 --output-json
+```
+
+`DefinitionOffer` accepts the wire protocol’s dynamic roles only. Supply `requested_ports` on callable roles (read-only ports for Views); omit it on Event, State, Setting and Resource declarations. An invalid declaration makes the whole offer fail. The host remains responsible for validating the manifest and compiling schemas.
+
 Check the typed authors and the plain-JS child regressions without fetching packages:
 
 ```sh
-deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review}.mts
+deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review,notes}.mts
 node --test examples/process-extension-ts/sdk.test.mjs
 ```

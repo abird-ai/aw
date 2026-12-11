@@ -4,7 +4,7 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { serveExtension } from "./sdk.mts";
-import { serveViewOffer } from "./discovery.mts";
+import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
 
 const fixture = fileURLToPath(import.meta.url);
 const example = fileURLToPath(new URL("hello.mts", import.meta.url));
@@ -43,6 +43,8 @@ if (process.argv[2] === "plain-child") {
       },
     },
   });
+} else if (process.argv[2] === "describe-definitions") {
+  await serveDefinitionOffer({ name: "notes", revision: "demo.1", definitions: JSON.parse(process.argv[3]) });
 } else if (process.argv[2] === "bad-view-port") {
   await serveViewOffer({
     name: "review",
@@ -91,6 +93,73 @@ if (process.argv[2] === "plain-child") {
       const refused = run(input, program);
       assert.notEqual(refused.status, 0);
       assert.deepEqual(refused.replies, []);
+    }
+  });
+
+  test("mixed ABI 3 offer keeps State schema and requested Handler ports separate", () => {
+    const describeNotes =
+      JSON.stringify({ v: 3, id: "h:1", method: "describe", params: { extension: "notes" } }) + "\n";
+    const child = [fileURLToPath(new URL("notes.mts", import.meta.url))];
+    const { status, replies } = run(describeNotes + describeNotes, child);
+    assert.equal(status, 0);
+    assert.equal(replies.length, 1);
+    const defs = replies[0].result.definitions;
+    assert.deepEqual(defs.map((d) => [d.definition.role, d.definition.id, d.requested_ports]), [
+      ["event", "count", []],
+      ["state", "count", []],
+      ["event_handler", "indexer", ["state_append"]],
+    ]);
+    assert.deepEqual(defs[1].state, { namespace: "notes", schema_version: 2, semantics: "total_notes" });
+    assert.equal(defs[1].definition.contract_version, 1);
+
+    const event = {
+      role: "event",
+      id: "count",
+      revision: "v1",
+      contract_version: 1,
+      input_schema: true,
+      result_schema: true,
+    };
+    const offer = (definitions) =>
+      run(describeNotes, [fixture, "describe-definitions", JSON.stringify(definitions)]);
+    const group = (n, role) =>
+      Array.from({ length: n }, (_, i) => ({ ...event, role, id: `d${i}`, requested_ports: [] }));
+    const callable = [
+      "tool",
+      "prompt_hook",
+      "tool_call_hook",
+      "tool_result_hook",
+      "action",
+      "view",
+      "event_handler",
+      "ui",
+    ];
+    const mixed = [event, { ...event, role: "state", state: defs[1].state }, { ...event, role: "resource" }, {
+      ...event,
+      role: "setting",
+    }, ...callable.map((role) => ({ ...event, role, requested_ports: ["events_read"] }))];
+    const all = offer(mixed);
+    assert.equal(all.status, 0);
+    assert.deepEqual(
+      all.replies[0].result.definitions.map((d) => d.definition.role),
+      mixed.map((d) => d.role),
+    );
+    for (
+      const rest of [
+        [event],
+        [{ ...event, role: "provider" }],
+        [{ ...event, role: "state" }],
+        [{ ...event, role: "state", state: { ...defs[1].state, schema_version: 0 } }],
+        [{ ...event, role: "setting", requested_ports: ["settings_get"] }],
+        [{ ...event, role: "action", requested_ports: ["tools_call", "tools_call"] }],
+        group(4, "prompt_hook"),
+        group(33, "tool"),
+        group(17, "view"),
+      ]
+    ) {
+      const refused = offer([event, ...rest]);
+      assert.notEqual(refused.status, 0);
+      assert.deepEqual(refused.replies, [], "an invalid declaration must not offer the earlier Event");
     }
   });
 
