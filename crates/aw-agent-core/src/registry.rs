@@ -480,6 +480,10 @@ where
         self.publish_stage(stage, false)
     }
 
+    pub(crate) fn reclaim_inactive(&mut self) -> Result<()> {
+        self.publisher.reclaim_inactive()
+    }
+
     /// Release the publisher's old definition custody after an exclusive withdrawal.
     pub(crate) fn withdraw<R>(&mut self, stage: RegistryStage<T, R>) -> Result<(u64, R)> {
         self.publish_stage(stage, true)

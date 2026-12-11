@@ -345,23 +345,32 @@ impl ExtensionRegistry {
 
     // Like the native leaves: no shared facade, snapshot or reader during
     // withdrawal. Compare the expected *root* revision at this root API.
+    fn change_authored_exclusive<R>(
+        &mut self,
+        expected: Option<u64>,
+        change: impl FnOnce(&mut AuthoringDefinitions) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        let owner = Arc::get_mut(&mut self.owner)
+            .ok_or(Error::Conflict("registry still has owners or readers"))?;
+        owner.reclaim_inactive()?;
+        let stage = owner.stage(
+            expected,
+            |current: &DefinitionSnapshot, _| {
+                let mut next = current.clone();
+                let result = change(&mut next.authoring)?;
+                Ok((next, result))
+            },
+            super::validate_snapshot,
+        )?;
+        owner.withdraw(stage)
+    }
+
     fn withdraw_authored(
         &mut self,
         expected: Option<u64>,
         change: impl FnOnce(&mut AuthoringDefinitions) -> Result<()>,
     ) -> Result<u64> {
-        let owner = Arc::get_mut(&mut self.owner)
-            .ok_or(Error::Conflict("registry still has owners or readers"))?;
-        let stage = owner.stage(
-            expected,
-            |current: &DefinitionSnapshot, _| {
-                let mut next = current.clone();
-                change(&mut next.authoring)?;
-                Ok((next, ()))
-            },
-            super::validate_snapshot,
-        )?;
-        Ok(owner.withdraw(stage)?.0)
+        Ok(self.change_authored_exclusive(expected, change)?.0)
     }
 
     pub fn remove_action<A: Action>(

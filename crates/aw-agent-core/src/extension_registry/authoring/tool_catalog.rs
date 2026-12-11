@@ -37,6 +37,14 @@ pub struct ExtensionToolKey<T> {
     implementation: PhantomData<fn() -> T>,
 }
 impl<T> ExtensionToolKey<T> {
+    fn from_entry(entry: Arc<RegisteredTool>) -> Self {
+        Self {
+            name: entry.spec.name.clone(),
+            registration: Arc::downgrade(&entry),
+            implementation: PhantomData,
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -66,11 +74,7 @@ impl ExtensionRegistration<'_> {
         let result = if prepared.definition.source.id == self.extension {
             Arc::make_mut(&mut self.snapshot.authoring.tools)
                 .insert_captured(prepared.definition)
-                .map(|entry| ExtensionToolKey {
-                    name: entry.spec.name.clone(),
-                    registration: Arc::downgrade(&entry),
-                    implementation: PhantomData,
-                })
+                .map(ExtensionToolKey::from_entry)
         } else {
             Err(Error::Denied("Tool source belongs to another extension"))
         };
@@ -96,6 +100,40 @@ impl ExtensionRegistrySnapshot {
     }
 }
 impl ExtensionRegistry {
+    /// Replace only an idle registration of the same Tool at a newer host
+    /// source epoch. Existing grants cannot match the replacement. Neither an
+    /// idle Agent binding nor a retained ToolSelection is quiescent custody.
+    pub fn replace_tool<T: Tool + 'static, U: Tool + 'static>(
+        &mut self,
+        key: &ExtensionToolKey<T>,
+        expected: u64,
+        replacement: PreparedExtensionTool<U>,
+    ) -> Result<ExtensionToolKey<U>> {
+        let (_, key) = self.change_authored_exclusive(Some(expected), |defs| {
+            let original = key.entry(&defs.tools)?;
+            let next = replacement.definition;
+            if next.spec.name != original.spec.name
+                || next.source.id != original.source.id
+                || next.source.epoch <= original.source.epoch
+            {
+                return Err(Error::Denied(
+                    "Tool replacement requires the same name/source and a newer epoch",
+                ));
+            }
+            // Excluding snapshots and the inactive slot leaves one catalog pin;
+            // any additional strong reference is live registration custody.
+            if Arc::strong_count(original) != 1 {
+                return Err(Error::Conflict("Tool registration still has live bindings"));
+            }
+            let catalog = Arc::make_mut(&mut defs.tools);
+            catalog.tools.remove(key.name());
+            catalog
+                .insert_captured(next)
+                .map(ExtensionToolKey::from_entry)
+        })?;
+        Ok(key)
+    }
+
     /// Pin this exact Tool in one Agent's binding view. No ToolPolicy changes.
     pub fn bind_tool<T: Tool + 'static>(
         &self,

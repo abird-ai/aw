@@ -133,6 +133,19 @@ impl Drop for PanicFence<'_> {
     }
 }
 impl<T> Publisher<T> {
+    /// Release the inactive slot before exclusive custody inspection. Both slots
+    /// then point at the current version; no state or generation is published.
+    pub(crate) fn reclaim_inactive(&mut self) -> Result<()> {
+        check(&self.available)?;
+        let writer = self
+            .writer
+            .get_mut()
+            .map_err(|_| Error::Storage("publication writer poisoned"))?;
+        let _panic = PanicFence(&self.available);
+        writer.handle.publish();
+        Ok(())
+    }
+
     /// Canonical owner lookup, for admission/mutation rather than display reads.
     pub fn current(&self) -> Result<Arc<Version<T>>> {
         check(&self.available)?;

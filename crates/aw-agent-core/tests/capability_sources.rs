@@ -271,6 +271,111 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
 }
 
 #[tokio::test]
+async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Result<()> {
+    use extension_registry::authoring::PreparedExtensionTool;
+    let mut root = ExtensionRegistry::new();
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let new_calls = Arc::new(AtomicUsize::new(0));
+    let prepare = |owner, epoch, count: &Arc<AtomicUsize>| {
+        PreparedExtensionTool::new(
+            owner,
+            epoch,
+            ComponentVersion::new("build", 1)?,
+            Arc::new(CountingTool {
+                effect: ToolEffect::Write,
+                spec_calls: Arc::default(),
+                executions: count.clone(),
+            }),
+        )
+    };
+    let old = root.register("files", Some(0), |s| {
+        s.tool(prepare("files", 7, &old_calls)?)
+    })?;
+    // Leave an earlier catalog containing the original entry in the inactive slot.
+    root.register("other", Some(1), |s| {
+        s.tool(PreparedExtensionTool::new(
+            "other",
+            1,
+            ComponentVersion::new("v1", 1)?,
+            Arc::new(RevocableTool(Arc::new(AtomicBool::new(true)))),
+        )?)
+    })?;
+    let actor = PrincipalId::new("local")?;
+    let src = |epoch| ToolSource::new(SourceKind::Extension, "files", epoch);
+    let mut policy = ToolPolicy::default();
+    policy.permit_source(actor.clone(), old.name(), &src(7)?, &ToolEffect::Write)?;
+    let make = || {
+        Agent::builder(
+            Arc::new(Proposed {
+                name: "shared_name",
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool_policy(policy.clone())
+        .build()
+    };
+    let mut agent = make()?;
+    root.bind_tool(&old, &mut agent)?;
+    assert_eq!(agent.tool_specs().len(), 1);
+    let selection = agent.tool_binding_authority().select_tools(&[old.name()])?;
+    assert!(matches!(
+        root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?),
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
+    drop(agent);
+    assert!(matches!(
+        root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?),
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
+    drop(selection);
+    let snapshot = root.snapshot()?;
+    assert!(root
+        .replace_tool(&old, 2, prepare("files", 8, &new_calls)?)
+        .is_err());
+    drop(snapshot);
+    assert!(root
+        .replace_tool(&old, 1, prepare("files", 8, &new_calls)?)
+        .is_err());
+    assert!(root
+        .replace_tool(&old, 2, prepare("other", 8, &new_calls)?)
+        .is_err());
+    assert!(root
+        .replace_tool(&old, 2, prepare("files", 7, &new_calls)?)
+        .is_err());
+    assert_eq!((root.revision()?, root.snapshot()?.tool_revision()), (2, 2));
+    let next = root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?)?;
+    let now = root.snapshot()?;
+    assert_eq!(
+        (
+            now.revision(),
+            now.tool_revision(),
+            now.registered_tools().len()
+        ),
+        (3, 3, 2)
+    );
+    let mut agent = make()?;
+    assert!(root.bind_tool(&old, &mut agent).is_err());
+    root.bind_tool(&next, &mut agent)?;
+    assert!(agent.tool_specs().is_empty()); // same name, version and Write; old epoch is not a grant
+    agent.permit_registered_source_tool(actor, next.name(), &src(8)?)?;
+    assert_eq!(
+        agent
+            .prompt("permitted", pending(), |_| Ok(()))
+            .await?
+            .outcome,
+        Outcome::Completed
+    );
+    assert_eq!(
+        (
+            old_calls.load(Ordering::SeqCst),
+            new_calls.load(Ordering::SeqCst)
+        ),
+        (0, 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn extension_origin_requires_exact_host_epoch_and_revocation_fences_tool() {
     let (mut agent, executions, _, origin) = setup_kind(SourceKind::Extension);
     let actor = PrincipalId::new("local").unwrap();
