@@ -3178,12 +3178,12 @@ async fn sealed_turn_timeline_releases_destination_fact_without_source_attributi
     let owner = PrincipalId::new("local").unwrap();
     let viewer = PrincipalId::new("timeline-viewer").unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), owner.clone(), 8).unwrap());
-    let source = JournalAgent::start(
+    let mut source = JournalAgent::start(
         &root,
         &store,
         &owner,
         router.clone(),
-        Script::new(0, "payload.txt"),
+        Script::new(1, "payload.txt"),
     )
     .await;
     let group = store
@@ -3248,6 +3248,24 @@ async fn sealed_turn_timeline_releases_destination_fact_without_source_attributi
         .unwrap();
     assert_eq!(inherited.history_fact_id, original.history_fact_id);
     assert!(inherited.provenance.is_none());
+    // An actual two-node Graph ran on the source. The sealed Turn fact does
+    // not transplant those runtime edges or make its source cursor portable.
+    let live = source.tree("t:1", None).await;
+    let (row, source_cursor) = continued(&live);
+    source.listed_job(row, 0);
+    let source_node = source.tree("t:1", Some(source_cursor)).await;
+    source.assert_node(continued(&source_node).0, &source.flat_job(0), 0, 1);
+    let sealed = format!("{canonical}/t:1");
+    assert_eq!(caller.children(&sealed, None).await, ToolOutput::text(""));
+    assert_eq!(caller.tree(&sealed, None).await, ToolOutput::text(""));
+    assert!(caller.tree(&sealed, Some(source_cursor)).await.is_error);
+    assert!(
+        caller
+            .tree(&format!("{source_ref}/t:1"), None)
+            .await
+            .is_error
+    );
+    assert_no_output_credit(&source.host, &source.jobs[0]);
     assert!(store
         .committed_turn_fact(&viewer, &caller_ref, &format!("{canonical}/t:2"))
         .is_err());
