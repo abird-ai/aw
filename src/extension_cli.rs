@@ -42,6 +42,42 @@ pub(crate) fn inspect(
                 println!("{}", terminal::safe_text(&data));
             }
         }
+        None if options.abi == Some(aw_extensions::DEFINITION_ABI) => {
+            let offers = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        aw_extensions::inspect_definitions(&options),
+                    )
+                    .await
+                })
+                .map_err(|_| Error::Timeout)??;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&offers)
+                        .map_err(|_| Error::Protocol("cannot serialize extension manifests"))?
+                );
+            } else {
+                for offer in offers {
+                    println!(
+                        "{}\t{}\tdefinitions:{}",
+                        offer.name.as_str(),
+                        offer.revision.as_str(),
+                        offer.definitions.len()
+                    );
+                    for row in offer.definitions {
+                        let def = row.definition;
+                        println!(
+                            "  {:?}\t{}\t{}",
+                            def.role,
+                            def.id.as_str(),
+                            def.revision.as_str()
+                        );
+                    }
+                }
+            }
+        }
         None => {
             let rows = rt
                 .block_on(async {

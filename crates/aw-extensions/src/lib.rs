@@ -34,9 +34,12 @@ use tokio::{
     sync::Mutex,
 };
 
+mod discovery;
+pub use discovery::{inspect_definitions, DEFINITION_ABI};
+
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;
-const MAX_FRAME: usize = 256 * 1024;
+const MAX_FRAME: usize = aw_control::process_extension::MAX_FRAME_BYTES;
 const MAX_MANIFEST: usize = 128 * 1024;
 const MAX_TOOLS: usize = 32;
 const MAX_TOOL_NAME: usize = 40;
@@ -68,7 +71,7 @@ pub enum Action {
 #[derive(Clone, Debug, clap::Args, Default)]
 #[group(skip)]
 pub struct Options {
-    /// Required wire ABI for the selected processes (default: 2). No probing or fallback.
+    /// Required wire ABI (default: 2). ABI 3 supports discovery only; no probing or fallback.
     #[arg(long = "extension-abi", value_name = "VERSION")]
     pub abi: Option<u32>,
     /// Opt into one absolute external program: ID=/ABS/PROGRAM (no shell/PATH lookup).
@@ -137,9 +140,13 @@ impl Options {
     /// All host selections are checked before any child is spawned, provider
     /// call attempted, or durable Session opened.
     pub fn parsed(&self) -> Result<(Vec<Spec>, Selection, Selection)> {
-        if self.abi.is_some_and(|version| version != ABI) {
+        self.parsed_for(ABI)
+    }
+
+    fn parsed_for(&self, abi: u32) -> Result<(Vec<Spec>, Selection, Selection)> {
+        if self.abi.unwrap_or(ABI) != abi {
             return Err(Error::Unavailable(
-                "selected Process Extension ABI is not implemented",
+                "selected Process Extension ABI is unavailable for this operation",
             ));
         }
         if self.processes.len() > MAX_SERVERS
@@ -178,7 +185,12 @@ impl Options {
             let spec = specs
                 .get_mut(id)
                 .ok_or(Error::Denied("unknown extension for manifest pin"))?;
-            if !label(revision, 64) || spec.required_revision.is_some() {
+            let valid_revision = if abi == DEFINITION_ABI {
+                aw_control::process_extension::Token::new(revision).is_ok()
+            } else {
+                label(revision, 64)
+            };
+            if !valid_revision || spec.required_revision.is_some() {
                 return Err(Error::Denied("invalid/duplicate extension manifest pin"));
             }
             spec.required_revision = Some(revision.into());
@@ -327,6 +339,46 @@ struct Io {
     reader: BufReader<ProtocolStdout>,
 }
 impl Io {
+    async fn spawn(spec: &Spec, deadline: tokio::time::Instant) -> Result<Self> {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).env_clear();
+        let (process, stdout) = tokio::time::timeout_at(
+            deadline,
+            Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Transport("cannot start selected extension"))?;
+        Ok(Self {
+            process,
+            reader: BufReader::new(stdout),
+        })
+    }
+
+    // The caller owns the overall deadline and either owns or fences this connection.
+    async fn exchange(&mut self, bytes: &[u8], deadline: tokio::time::Instant) -> Result<Vec<u8>> {
+        for chunk in bytes.chunks(MAX_STDIN_WRITE) {
+            self.process
+                .write_until(chunk, deadline)
+                .await
+                .map_err(|error| match error {
+                    aw_process::Error::Timeout => Error::Timeout,
+                    _ => Error::Transport("extension request write incomplete"),
+                })?;
+        }
+        let mut frame = Vec::new();
+        (&mut self.reader)
+            .take(MAX_FRAME as u64)
+            .read_until(b'\n', &mut frame)
+            .await?;
+        if frame.pop() != Some(b'\n') {
+            return Err(Error::Transport(
+                "missing or oversized extension response frame",
+            ));
+        }
+        Ok(frame)
+    }
+
     // The ABI adapter never requests a stop and keeps the original Process
     // until retirement. This non-consuming check observes the selected leader,
     // not pipe EOF or descendant-group emptiness.
@@ -443,26 +495,7 @@ impl Client {
                 .io
                 .as_mut()
                 .ok_or(Error::Denied("extension process unavailable"))?;
-            // One locked frame even when more than one Process write is needed.
-            for chunk in bytes.chunks(MAX_STDIN_WRITE) {
-                io.process
-                    .write_until(chunk, deadline)
-                    .await
-                    .map_err(|error| match error {
-                        aw_process::Error::Timeout => Error::Timeout,
-                        _ => Error::Transport("extension request write incomplete"),
-                    })?;
-            }
-            let mut frame = Vec::new();
-            (&mut io.reader)
-                .take(MAX_FRAME as u64)
-                .read_until(b'\n', &mut frame)
-                .await?;
-            if frame.last() != Some(&b'\n') {
-                return Err(Error::Transport(
-                    "missing or oversized extension response frame",
-                ));
-            }
+            let frame = io.exchange(&bytes, deadline).await?;
             let response: Response<'_> = serde_json::from_slice(&frame)
                 .map_err(|_| Error::Protocol("malformed extension response"))?;
             if response.v != ABI || response.id != id || !response.ok || response.result.is_none() {
@@ -481,22 +514,9 @@ impl Client {
     }
 }
 async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args).env_clear();
-    // ABI 2 is explicitly selected OS-user-trusted code, not a Sandbox.
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let (process, stdout) = tokio::time::timeout_at(
-        deadline,
-        Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(|_| Error::Transport("cannot start selected extension"))?;
     let conn = Arc::new(Client {
-        io: Mutex::new(Some(Io {
-            process,
-            reader: BufReader::new(stdout),
-        })),
+        io: Mutex::new(Some(Io::spawn(spec, deadline).await?)),
         next_id: AtomicU64::new(1),
         dead: AtomicBool::new(false),
     });
@@ -571,7 +591,13 @@ fn schema(tool: &ToolDescriptor) -> Result<jsonschema::Validator> {
             _ => (),
         }
     }
-    jsonschema::draft202012::new(&tool.input_schema)
+    compile_schema(&tool.input_schema)
+}
+
+fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    jsonschema::draft202012::options()
+        .offline()
+        .build(schema)
         .map_err(|_| Error::Denied("extension JSON Schema invalid/unresolvable"))
 }
 fn epoch() -> Result<u64> {
