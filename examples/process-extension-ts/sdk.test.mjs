@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { writeSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { serveExtension } from "./sdk.mts";
+
+const fixture = fileURLToPath(import.meta.url);
+const example = fileURLToPath(new URL("hello.mts", import.meta.url));
+const frame = (id, method, params = {}) => JSON.stringify({ v: 2, id, method, params }) + "\n";
+const describe = frame(1, "describe");
+const execute = (id, args) => frame(id, "tool.execute", { name: "echo", turn: 1, arguments: args });
+function run(input, child = [example]) {
+  const result = spawnSync(process.execPath, child, {
+    input,
+    encoding: "utf8",
+    timeout: 5000,
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
+    env: {},
+  });
+  assert.ifError(result.error);
+  return {
+    status: result.status,
+    replies: result.stdout.trim().split("\n").filter(Boolean).map((s) => JSON.parse(s)),
+    effects: result.output[3],
+  };
+}
+
+if (process.argv[2] === "plain-child") {
+  // A separate pipe observes handler entry, independent of reply delivery.
+  await serveExtension({
+    name: "plain",
+    revision: "1",
+    tools: {
+      echo: {
+        description: "test",
+        input_schema: { type: "object" },
+        execute({ invalid }) {
+          writeSync(3, "entered\n");
+          return { content: "ok", is_error: invalid ? "not a boolean" : false };
+        },
+      },
+    },
+  });
+} else {
+  test("typed author: exact-limit describe, veto, tool and inert render on one connection", () => {
+    const padded = describe.trimEnd().padEnd(256 * 1024 - 1) + "\n";
+    const { status, replies } = run(
+      padded + frame(2, "prompt", { turn: 1, prompt: "deny" }) +
+        execute(4, { message: "α" }) +
+        frame(5, "prompt.render", { name: "hello", arguments: { name: "Ada" } }),
+    );
+    assert.equal(status, 0);
+    assert.deepEqual(replies.map((r) => [r.v, r.id, r.ok]), [1, 2, 4, 5].map((id) => [2, id, true]));
+    assert.equal(replies[0].result.tools[0].name, "echo");
+    assert.deepEqual(replies.slice(1).map((r) => r.result), [{ allow: false }, {
+      content: "Echo: α",
+      is_error: false,
+    }, { text: "Hello, Ada!" }]);
+  });
+
+  test("typed tool rejects invalid domain input before returning content", () => {
+    const { status, replies } = run(
+      describe + execute(2, { message: 42 }) + execute(3, { message: "later" }),
+    );
+    assert.equal(status, 0);
+    assert.deepEqual(replies.slice(1), [{ v: 2, id: 2, ok: false, result: null }]);
+  });
+
+  test("plain JS: bad result stops the connection; no queued callback or retry", () => {
+    const { status, replies, effects } = run(describe + execute(2, { invalid: true }) + execute(3, {}), [
+      fixture,
+      "plain-child",
+    ]);
+    assert.equal(status, 0);
+    assert.deepEqual(replies.slice(1), [{ v: 2, id: 2, ok: false, result: null }]);
+    assert.equal(effects, "entered\n");
+  });
+
+  test("repeated ID cannot enter an effectful callback twice", () => {
+    const { status, replies, effects } = run(describe + execute(2, {}) + execute(2, {}), [
+      fixture,
+      "plain-child",
+    ]);
+    assert.notEqual(status, 0);
+    assert.deepEqual(replies.map((r) => r.id), [1, 2]);
+    assert.equal(effects, "entered\n");
+  });
+
+  test("oversize, unterminated, malformed UTF-8 and imprecise ID fail before dispatch", () => {
+    const valid = execute(2, { message: "ok" });
+    for (
+      const bad of [
+        valid.trimEnd().padEnd(256 * 1024) + "\n",
+        valid.trimEnd(),
+        Buffer.concat([Buffer.from('{"bad":"'), Buffer.from([0xff]), Buffer.from('"}\n')]),
+        valid.replace('"id":2', '"id":9007199254740993'),
+      ]
+    ) {
+      const { status, replies, effects } = run(Buffer.concat([Buffer.from(describe), Buffer.from(bad)]), [
+        fixture,
+        "plain-child",
+      ]);
+      assert.notEqual(status, 0);
+      assert.deepEqual(replies.map((r) => r.id), [1]);
+      assert.equal(effects, "");
+    }
+  });
+}
