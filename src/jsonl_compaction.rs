@@ -40,11 +40,14 @@ pub async fn compact(
         .as_nanos();
     let request_id = format!("r10_{}_{}", view.history.next_turn_id, at);
     let plan = CompactionPlan::prepare(&view.history, cursor.session_id(), &request_id, policy)?;
-    let selected = agent.provider_accounts().select(
-        agent.actor(),
-        &agent.options().profile,
-        &agent.options().model,
-    )?;
+    let selected = agent.default_selection()?;
+    if selected.identity().actor != view.session.owner
+        || selected.identity().account_id != view.session.binding.profile_hint
+    {
+        return Err(Error::Denied(
+            "selected summary payer differs from JSONL Session",
+        ));
+    }
     let journal = cursor.compaction_journal(plan.clone())?;
     let result = agent
         .summary_executor()?
@@ -65,3 +68,6 @@ pub async fn compact(
     agent.load_history(projected, Some(cursor.journal()))?;
     Ok(through)
 }
+
+#[cfg(test)]
+mod tests;
