@@ -400,12 +400,21 @@ pub fn provider_secret_ref(store_id: &str, account_id: &str, version: u64) -> Re
 }
 
 impl SessionStore {
-    pub fn local_secret_store(&self) -> Result<LocalSecretStore> {
-        let directory = self.directory().ok_or(Error::Denied(
+    fn vault_directory(&self) -> Result<&Path> {
+        self.directory().ok_or(Error::Denied(
             "persistent state directory required for local SecretStore",
-        ))?;
+        ))
+    }
+
+    /// Existing custody only: no key creation or SQLite connection reentry.
+    pub(crate) fn existing_local_secret_store(&self) -> Result<LocalSecretStore> {
+        LocalSecretStore::open_existing(self.vault_directory()?)
+    }
+
+    pub fn local_secret_store(&self) -> Result<LocalSecretStore> {
+        let directory = self.vault_directory()?;
         if directory.join("secrets/master.key").exists() {
-            return LocalSecretStore::open(directory);
+            return LocalSecretStore::open_existing(directory);
         }
         let connection = self.connection()?;
         self.local_secret_store_in(&connection)
@@ -417,20 +426,18 @@ impl SessionStore {
         &self,
         c: &rusqlite::Connection,
     ) -> Result<LocalSecretStore> {
-        let directory = self.directory().ok_or(Error::Denied(
-            "persistent state directory required for local SecretStore",
-        ))?;
-        // AW-P6-10L: SQLite VACUUM snapshots DO NOT contain the separate
-        // owner-only encrypted SecretStore master key or write-once blobs.
-        // If a restored SQLite v33 archive has EVER recorded local encrypted
-        // custody, do not silently initialize a NEW, unrelated master key
-        // when none was restored. This bounded SQL check is needed only on
-        // the missing-master recovery path; normal vault access is unchanged.
-        if !directory.join("secrets/master.key").exists() {
-            let referenced: bool = db(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM audit
-                               WHERE action IN ('actor.queue','extension.secret','extension.secret.custody')
+        let directory = self.vault_directory()?;
+        if directory.join("secrets/master.key").exists() {
+            return LocalSecretStore::open_existing(directory);
+        }
+        // SQLite snapshots exclude the vault. A recorded custody reference
+        // rules out first use even when both the key and items are absent.
+        let referenced: bool = db(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit
+                               WHERE action IN ('actor.queue','actor.notice','actor.authority_steer',
+                                                'extension.secret','extension.secret.custody')
                                LIMIT 1)
+                     OR EXISTS(SELECT 1 FROM agent_input_plan_items LIMIT 1)
                      OR EXISTS(SELECT 1 FROM audit WHERE action='construction.preparation'
                                AND json_extract(data_json,'$.state')='prepared'
                                AND json_type(data_json,'$.task')='object'
@@ -441,14 +448,13 @@ impl SessionStore {
                      OR EXISTS(SELECT 1 FROM oidc_provider_secret_versions LIMIT 1)
                      OR EXISTS(SELECT 1 FROM oauth_connector_client_secret_versions LIMIT 1)
                      OR EXISTS(SELECT 1 FROM oauth_connector_token_versions LIMIT 1)",
-                [],
-                |row| row.get(0),
-            ))?;
-            if referenced {
-                return Err(Error::Denied(
-                    "SQLite snapshot references separate encrypted SecretStore custody; restore matching original master key and items before opening vault",
-                ));
-            }
+            [],
+            |row| row.get(0),
+        ))?;
+        if referenced {
+            return Err(Error::Denied(
+                "SQLite snapshot references separate encrypted SecretStore custody; restore matching original master key and items before opening vault",
+            ));
         }
         LocalSecretStore::open(directory)
     }

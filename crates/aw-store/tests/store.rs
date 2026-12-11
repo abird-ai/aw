@@ -11325,6 +11325,70 @@ fn aw_p6_9b2_queue_private_blob_tamper_stale_edit_and_audit_view_are_safe() {
 }
 
 #[cfg(unix)]
+fn without_vault_material(temp: &Temp, check: impl FnOnce()) {
+    let vault = temp.0.join("secrets");
+    // Leave the original maintenance fence in place.
+    for name in ["items", "master.key"] {
+        std::fs::rename(vault.join(name), temp.0.join(name)).unwrap();
+    }
+    check();
+    for name in ["master.key", "items"] {
+        assert!(!vault.join(name).exists(), "must not replace {name}");
+        std::fs::rename(temp.0.join(name), vault.join(name)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_staged_draft_requires_original_vault_before_new_encryption() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let owner = PrincipalId::new("local")?;
+    let store = SessionStore::open(&temp.0)?;
+    let (session, branch) = store.create(&owner, "restore draft", binding())?;
+    let agent = turn_children_owner(&store.agent_binding(&owner, &session.id, &branch.id)?)
+        .canonical_ref()
+        .to_owned();
+    let add = |text: &str, rev| {
+        store.agent_inputs_add(
+            &owner,
+            &agent,
+            &[AgentInputAdd {
+                text: text.into(),
+                intent: AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            }],
+            Some(rev),
+        )
+    };
+    let key = temp.0.join("secrets/master.key");
+    assert!(store.agent_inputs_list(&owner, &agent)?.items.is_empty());
+    assert!(!key.exists(), "listing no drafts needs no vault key");
+    let saved = add("original draft", 1)?;
+    assert!(key.exists());
+    let plan = store.host_inputs_list(&owner, &agent, &agent)?;
+    let backup = temp.0.join("draft-cut.sqlite3");
+    store.backup(&backup)?;
+    let later = add("after the cut", saved.inputs_rev)?;
+    assert_eq!(later.items.len(), 2);
+    without_vault_material(&temp, || {
+        store.restore_backup(&backup).unwrap();
+        assert_eq!(
+            store.host_inputs_list(&owner, &agent, &agent).unwrap(),
+            plan
+        );
+        assert!(matches!(
+            add("must not be encrypted with a new key", saved.inputs_rev),
+            Err(Error::Denied(reason)) if reason.contains("restore matching original master key")
+        ));
+        assert!(store.agent_inputs_list(&owner, &agent).is_err());
+    });
+    assert_eq!(store.agent_inputs_list(&owner, &agent)?, saved);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() {
     let temp = Temp::new();
@@ -11725,7 +11789,13 @@ fn aw_p6_9b2b_notice_private_observation_survives_restart_without_replay() {
         (session.id, branch.id, epoch, accepted, ambiguous)
     };
     let store = SessionStore::open(&tmp.0).unwrap();
-    assert_eq!(store.actor_notice_list(&owner, &session).unwrap().len(), 2);
+    without_vault_material(&tmp, || {
+        assert_eq!(store.actor_notice_list(&owner, &session).unwrap().len(), 2);
+        assert!(matches!(store.local_secret_store(), Err(Error::Denied(_))));
+        assert!(store
+            .actor_notice_read(&owner, &session, "notice_1", epoch)
+            .is_err());
+    });
     assert_eq!(
         store
             .actor_notice_fact(&owner, &session, "notice_1")
@@ -13603,21 +13673,16 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
             let accepted = store.authority_steer_accept(owner, &prepared, &segment)?;
             if id == "uncertain" {
                 let read = |fact| store.authority_steer_payload(owner, fact);
-                let vault = temp.0.join("secrets");
-                let saved = temp.0.join("fixture-vault");
-                std::fs::rename(&vault, &saved)?;
                 let mut changed = accepted.clone();
                 changed.revision += 1;
-                assert!(matches!(
-                    read(&changed),
-                    Err(Error::Conflict("AuthoritySteer payload receipt changed"))
-                ));
-                assert!(read(&accepted).is_err());
-                assert!(
-                    !vault.exists(),
-                    "a payload read must not initialize a vault"
-                );
-                std::fs::rename(saved, vault)?;
+                without_vault_material(&temp, || {
+                    assert!(matches!(store.local_secret_store(), Err(Error::Denied(_))));
+                    assert!(matches!(
+                        read(&changed),
+                        Err(Error::Conflict("AuthoritySteer payload receipt changed"))
+                    ));
+                    assert!(read(&accepted).is_err());
+                });
                 assert_eq!(read(&accepted)?.payload.as_str(), "private update");
                 unknown =
                     Some(store.authority_steer_mark_unknown(owner, &accepted, "receipt lost")?);

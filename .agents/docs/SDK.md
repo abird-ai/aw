@@ -415,6 +415,8 @@ If the send receipt is already `pending`, the owner has accepted the Input. Its 
 
 At the Store boundary, holding admission stops future Turns but still allows authorized edits to a pending Queue item. Once the recipient Agent starts closing, `actor_queue_update` and the legacy model update cannot replace its payload. The existing receipt remains inspectable; an owner can still explicitly delete an unclaimed item.
 
+A SQLite backup retains draft IDs and revisions, not their encrypted text. With the vault unavailable, `host_inputs_list` can still identify the saved drafts; reading the text or adding another draft requires the original master key and items. Listing an empty plan does not initialize a vault.
+
 For same-Turn steer or interrupt, `AuthoritySteerRequest::canonical_target` must name the running Turn on the requested Session and branch. The Store checks it at preparation and again at acceptance. If the Turn has settled, inspect the original receipt; a `Prepared` receipt neither proves delivery nor authorizes sending the text to the next Turn. `authority_steer_finalize_turn` records `Applied` once, and only for a currently `Accepted` receipt with a matching journal segment. It does not reconcile `Unknown`. The host-only `authority_steer_payload` read needs the exact current `Accepted` receipt, its active writer and the original encrypted vault. A saved copy cannot read the text after `Applied` or `Unknown`.
 
 Reopening a read-only browser Agent view finds the child’s committed history in the original Store.

@@ -1075,8 +1075,15 @@ impl SessionStore {
                 domain,
             )
         };
-        let vault = self.local_secret_store()?;
-        let mut out = Vec::with_capacity(items.len());
+        let mut snapshot = AgentInputPlanSnapshot {
+            agent_ref: canonical_ref.to_owned(),
+            inputs_rev: rev,
+            items: Vec::with_capacity(items.len()),
+        };
+        if items.is_empty() {
+            return Ok(snapshot);
+        }
+        let vault = self.existing_local_secret_store()?;
         for item in items {
             let bytes = vault.get(&item.payload_ref)?;
             let text = String::from_utf8(bytes.to_vec())
@@ -1086,7 +1093,7 @@ impl SessionStore {
                     "staged Agent input payload digest no longer matches",
                 ));
             }
-            out.push(AgentInputPlanItem {
+            snapshot.items.push(AgentInputPlanItem {
                 id: item.id,
                 text,
                 intent: item.intent,
@@ -1097,11 +1104,7 @@ impl SessionStore {
                 updated_at: item.updated_at,
             });
         }
-        Ok(AgentInputPlanSnapshot {
-            agent_ref: canonical_ref.to_owned(),
-            inputs_rev: rev,
-            items: out,
-        })
+        Ok(snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2085,7 +2088,7 @@ impl SessionStore {
             (session, branch, selected, control_index)
         };
 
-        let vault = self.local_secret_store()?;
+        let vault = self.existing_local_secret_store()?;
         let mut control = None;
         for (index, item) in prepared.2.iter().enumerate() {
             let bytes = vault.get(&item.payload_ref)?;

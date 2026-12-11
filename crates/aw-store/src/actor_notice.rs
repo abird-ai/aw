@@ -340,7 +340,8 @@ impl SessionStore {
         append(&tx, owner, &fact)?;
         db(tx.commit())?;
         if next == ActorNoticeState::Rejected {
-            self.local_secret_store()?.delete(&fact.payload_ref)?;
+            self.existing_local_secret_store()?
+                .delete(&fact.payload_ref)?;
         }
         Ok(fact)
     }
@@ -388,7 +389,7 @@ impl SessionStore {
                 "Notify body not accepted or already acknowledged",
             ));
         }
-        let bytes = self.local_secret_store()?.get(&fact.payload_ref)?;
+        let bytes = self.existing_local_secret_store()?.get(&fact.payload_ref)?;
         if payload_digest(bytes.as_slice()) != fact.payload_sha256 {
             return Err(Error::Denied("Notify private body digest mismatch"));
         }
@@ -425,7 +426,8 @@ impl SessionStore {
         };
         append(&tx, owner, &fact)?;
         db(tx.commit())?;
-        self.local_secret_store()?.delete(&fact.payload_ref)?;
+        self.existing_local_secret_store()?
+            .delete(&fact.payload_ref)?;
         Ok(fact)
     }
     /// Explicit disposition of ambiguous Prepared / Unknown; never turns it
@@ -463,7 +465,8 @@ impl SessionStore {
         };
         append(&tx, owner, &fact)?;
         db(tx.commit())?;
-        self.local_secret_store()?.delete(&fact.payload_ref)?;
+        self.existing_local_secret_store()?
+            .delete(&fact.payload_ref)?;
         Ok(fact)
     }
 }

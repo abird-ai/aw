@@ -441,7 +441,9 @@ impl SessionStore {
         next.note = Some(note.to_owned());
         audit_fact(&tx, owner, &next)?;
         db(tx.commit())?;
-        let _ = self.local_secret_store()?.delete(&prepared.payload_ref);
+        let _ = self
+            .existing_local_secret_store()?
+            .delete(&prepared.payload_ref);
         Ok(next)
     }
 
@@ -590,10 +592,7 @@ impl SessionStore {
         if latest(&all, &fact.request.request_id) != Some(fact) {
             return Err(Error::Conflict("AuthoritySteer payload receipt changed"));
         }
-        let directory = self.directory().ok_or(Error::Denied(
-            "AuthoritySteer payload needs the original SecretStore",
-        ))?;
-        let bytes = crate::LocalSecretStore::open_existing(directory)?.get(&fact.payload_ref)?;
+        let bytes = self.existing_local_secret_store()?.get(&fact.payload_ref)?;
         if hash_payload(&bytes) != fact.payload_sha256 {
             return Err(Error::Denied(
                 "AuthoritySteer encrypted payload hash changed",

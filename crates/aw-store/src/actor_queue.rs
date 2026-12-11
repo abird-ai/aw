@@ -954,14 +954,14 @@ impl SessionStore {
         &self,
         prepared: &PreparedQueueCustody,
     ) -> Result<()> {
-        prepared.verify(&self.local_secret_store()?)
+        prepared.verify(&self.existing_local_secret_store()?)
     }
 
     pub(crate) fn discard_prepared_queue_custody(
         &self,
         prepared: &PreparedQueueCustody,
     ) -> Result<()> {
-        prepared.discard(&self.local_secret_store()?)
+        prepared.discard(&self.existing_local_secret_store()?)
     }
 
     /// Persist encrypted custody BEFORE an immutable Pending fact. Only an

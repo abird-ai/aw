@@ -157,10 +157,7 @@ impl SessionStore {
 
         // Existing drafts require existing encrypted custody. A read must not
         // initialize a replacement master key after incomplete restoration.
-        let directory = self.directory().ok_or(Error::Denied(
-            "persistent state directory required for staged input text",
-        ))?;
-        let vault = crate::secret_store::LocalSecretStore::open_existing(directory)?;
+        let vault = self.existing_local_secret_store()?;
         let bytes = vault.get(&payload_ref)?;
         if bytes.is_empty() || bytes.len() > 64 * 1024 {
             return Err(Error::Storage(

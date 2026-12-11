@@ -17,6 +17,8 @@ An admission hold pauses future Turns; it does not freeze pending queue text. Cl
 
 A host steer or interrupt targets one exact running Turn. If that Turn ends before acceptance, the update does not carry over to the next Turn. An `Unknown` receipt still needs inspection after the Turn ends; do not resend the update.
 
+A SQLite-only restore can show a staged Input without its text. Restore the matching SecretStore key and encrypted items before adding or sending Inputs; resubmitting the draft does not recover it.
+
 ## Native terminal custody
 
 - Linux Workspace palette `terminal-promote`: move the focused running shell
