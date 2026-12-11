@@ -1833,6 +1833,72 @@ fn checkpoint_revision_is_compared() {
     assert_eq!(store.tree(a.actor(), &s.id).unwrap().len(), 1);
 }
 #[tokio::test]
+async fn retained_journal_rechecks_agent_admission_before_starting_a_turn() {
+    use aw_store_api::SessionBackend as _;
+    let (store, session, branch, mut a, calls) = setup();
+    let actor = a.actor().clone();
+    let binding = turn_children_owner(
+        &store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap(),
+    );
+    let reference = binding.canonical_ref();
+    let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    let start = TurnStart {
+        turn_id: 1,
+        prompt: "already selected".into(),
+        identity: a.default_identity().unwrap(),
+    };
+    handle
+        .validate_harness(&start.identity, &start.prompt, None)
+        .await
+        .unwrap();
+    let rev = store.agent_get(&actor, reference).unwrap().rev;
+    let held = store
+        .host_agent_admission(
+            &actor,
+            reference,
+            reference,
+            AgentAdmission::Held,
+            Some(rev),
+        )
+        .unwrap();
+    assert!(matches!(
+        handle.begin(start).await,
+        Err(Error::Denied("Agent admission is held"))
+    ));
+    assert_eq!(store.agent_get(&actor, reference).unwrap(), held);
+    assert_eq!(store.session(&actor, &session.id).unwrap().next_turn, 1);
+
+    store
+        .host_agent_admission(
+            &actor,
+            reference,
+            reference,
+            AgentAdmission::Open,
+            Some(held.rev),
+        )
+        .unwrap();
+    let turn = a
+        .prompt("fresh after reopen", pending(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!((turn.id, turn.outcome), (1, Outcome::Completed));
+    let rev = store.agent_get(&actor, reference).unwrap().rev;
+    store
+        .agent_request_close(&actor, reference, Some(rev))
+        .unwrap();
+    let closed = store.agent_finish_close(&actor, reference).unwrap();
+    assert!(matches!(
+        a.prompt("after close", pending(), |_| Ok(())).await,
+        Err(Error::Denied("Agent is closing or closed"))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.agent_get(&actor, reference).unwrap(), closed);
+    assert_eq!(store.session(&actor, &session.id).unwrap().next_turn, 2);
+}
+
+#[tokio::test]
 async fn stale_handle_conflicts_before_second_provider_call() {
     let (store, s, b, mut a, _) = setup();
     let (v, h) = store.activate(a.actor(), &s.id, &b.id).unwrap();

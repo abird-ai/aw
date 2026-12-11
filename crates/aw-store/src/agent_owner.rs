@@ -525,20 +525,19 @@ pub(crate) fn changed(connection: &Connection, agent: AgentKey<'_>) -> Result<()
     Ok(())
 }
 
-pub(crate) fn require_future_admission(connection: &Connection, agent: AgentKey<'_>) -> Result<()> {
-    validate(agent)?;
-    let (lifecycle, admission): (String, String) = db(connection.query_row(
-        "SELECT lifecycle,admission FROM agent_state_current
-         WHERE session_id=?1 AND branch_id=?2",
-        params![agent.session, agent.branch],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ))?;
+pub(crate) fn require_open_admission(connection: &Connection, agent: AgentKey<'_>) -> Result<()> {
+    let (lifecycle, admission) = lifecycle(connection, agent)?;
     if lifecycle != "open" {
         return Err(Error::Denied("Agent is closing or closed"));
     }
     if admission != "open" {
         return Err(Error::Denied("Agent admission is held"));
     }
+    Ok(())
+}
+
+pub(crate) fn require_future_admission(connection: &Connection, agent: AgentKey<'_>) -> Result<()> {
+    require_open_admission(connection, agent)?;
     crate::sandbox_owner::require_execution_in(connection, agent.session)
 }
 

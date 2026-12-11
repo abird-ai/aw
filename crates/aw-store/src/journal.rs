@@ -1207,12 +1207,6 @@ impl SessionHandle {
             &harness_constraint,
             harness.as_ref(),
         )?;
-        if matches!(
-            harness_constraint,
-            crate::harness_binding::HarnessConstraint::Exact(_)
-        ) {
-            crate::harness_binding::require_open_admission_in(&tx, &self.session, &b.id)?;
-        }
         if start.identity.actor != self.actor && receipt.is_none() {
             crate::actor_admission::participant_dispatch_in(
                 &tx,
@@ -1227,6 +1221,11 @@ impl SessionHandle {
             )?;
         }
         context::authorize_node(&tx, &self.session, &b.head, &start.identity.actor)?;
+        // A retained journal handle does not reserve admission for a future Turn.
+        crate::agent_owner::require_open_admission(
+            &tx,
+            crate::agent_owner::AgentKey::new(&self.session, &b.id),
+        )?;
         #[cfg(feature = "routing")]
         if let Some(operation) = routing_operation.as_deref() {
             crate::routing::consume_working_route_in(
