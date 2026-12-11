@@ -315,23 +315,24 @@ impl Drop for InFlight<'_> {
     }
 }
 impl Client {
-    fn poison(&self) {
-        self.dead.store(true, Ordering::Release);
-        if let Ok(mut io) = self.io.try_lock() {
-            io.take();
-        }
-    }
-    async fn call(&self, method: &str, params: &Value, budget: Duration) -> Result<Value> {
-        self.call_until(method, params, tokio::time::Instant::now() + budget)
+    async fn call<T>(
+        &self,
+        method: &str,
+        params: &Value,
+        budget: Duration,
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<T> {
+        self.call_until(method, params, tokio::time::Instant::now() + budget, decode)
             .await
     }
 
-    async fn call_until(
+    async fn call_until<T>(
         &self,
         method: &str,
         params: &Value,
         deadline: tokio::time::Instant,
-    ) -> Result<Value> {
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<T> {
         if self.dead.load(Ordering::Acquire) {
             return Err(Error::Denied(
                 "extension process is unavailable; restart/regrant required",
@@ -398,8 +399,11 @@ impl Client {
                     "extension response denied/mismatched request",
                 ));
             }
+            // A well-formed envelope can still contain a malformed callback
+            // result. Fence it before any queued caller can touch the Process.
+            let result = decode(response.result.expect("validated result presence"))?;
             sent.finished = true;
-            Ok(response.result.expect("validated result presence"))
+            Ok(result)
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -425,7 +429,13 @@ async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
         next_id: AtomicU64::new(1),
         dead: AtomicBool::new(false),
     });
-    let value = conn.call_until("describe", &json!({}), deadline).await?;
+    let manifest = conn
+        .call_until("describe", &json!({}), deadline, decode_manifest)
+        .await?;
+    Ok((conn, manifest))
+}
+
+fn decode_manifest(value: Value) -> Result<CheckedManifest> {
     if serde_json::to_vec(&value)
         .map_err(|_| Error::Protocol("extension manifest serialization"))?
         .len()
@@ -435,7 +445,7 @@ async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     }
     let manifest: Manifest = serde_json::from_value(value)
         .map_err(|_| Error::Denied("extension manifest has unknown/invalid fields"))?;
-    Ok((conn, manifest.validate()?))
+    manifest.validate()
 }
 
 fn schema(tool: &ToolDescriptor) -> Result<jsonschema::Validator> {
@@ -529,31 +539,31 @@ impl Tool for RemoteTool {
         Box::pin(async move {
             self.validate(args)?;
             let request = json!({"name":self.name,"arguments":args,"turn":ctx.turn_id});
-            let response = tokio::select! {
-                _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-                result = self.client.call("tool.execute", &request, REQUEST_TIMEOUT) => result?,
-            };
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Output {
-                content: String,
-                is_error: bool,
+            tokio::select! {
+                _ = ctx.cancellation.cancelled() => Err(Error::Cancelled),
+                result = self.client.call("tool.execute", &request, REQUEST_TIMEOUT, decode_tool) => result,
             }
-            let output: Output = serde_json::from_value(response).map_err(|_| {
-                self.client.poison();
-                Error::Protocol("invalid extension tool result")
-            })?;
-            if output.content.len() > MAX_TOOL_RESULT_BYTES {
-                self.client.poison();
-                return Err(Error::Limit("extension output exceeds 128 KiB"));
-            }
-            Ok(ToolOutput {
-                content: output.content,
-                is_error: output.is_error,
-                truncated: false,
-            })
         })
     }
+}
+
+fn decode_tool(response: Value) -> Result<ToolOutput> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Output {
+        content: String,
+        is_error: bool,
+    }
+    let output: Output = serde_json::from_value(response)
+        .map_err(|_| Error::Protocol("invalid extension tool result"))?;
+    if output.content.len() > MAX_TOOL_RESULT_BYTES {
+        return Err(Error::Limit("extension output exceeds 128 KiB"));
+    }
+    Ok(ToolOutput {
+        content: output.content,
+        is_error: output.is_error,
+        truncated: false,
+    })
 }
 
 struct ProcessHook {
@@ -566,16 +576,18 @@ impl ProcessHook {
         if !self.allowed.contains(phase) {
             return Ok(());
         }
-        let response = self.client.call(phase, &params, REQUEST_TIMEOUT).await?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Decision {
             allow: bool,
         }
-        let decision: Decision = serde_json::from_value(response).map_err(|_| {
-            self.client.poison();
-            Error::Protocol("invalid extension hook decision")
-        })?;
+        let decision: Decision = self
+            .client
+            .call(phase, &params, REQUEST_TIMEOUT, |value| {
+                serde_json::from_value(value)
+                    .map_err(|_| Error::Protocol("invalid extension hook decision"))
+            })
+            .await?;
         if !decision.allow {
             return Err(Error::Denied("external extension hook veto"));
         }
@@ -698,13 +710,17 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
             "extension prompt variables must match advertised template",
         ));
     }
-    let result = client
+    client
         .call(
             "prompt.render",
             &json!({"name":prompt,"arguments":map}),
             REQUEST_TIMEOUT,
+            decode_text,
         )
-        .await?;
+        .await
+}
+
+fn decode_text(result: Value) -> Result<String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Text {
@@ -851,14 +867,16 @@ mod tests {
             tokio::io::unix::AsyncFd::new(aw_platform::pid_identity::open(pid).unwrap()).unwrap()
         };
         assert!(matches!(
-            client.call("never-written", &params, Duration::ZERO).await,
+            client
+                .call("never-written", &params, Duration::ZERO, Ok)
+                .await,
             Err(Error::Timeout)
         ));
         drop(occupied);
         // Span multiple stdin writes and stdout buffers in both directions.
         let payload = json!({"echo": "x".repeat(MAX_STDIN_WRITE * 2)});
         let reply = client
-            .call("probe", &payload, HANDSHAKE_TIMEOUT)
+            .call("probe", &payload, HANDSHAKE_TIMEOUT, Ok)
             .await
             .unwrap();
         assert_eq!(
@@ -866,7 +884,7 @@ mod tests {
             json!({"v": ABI, "id": 2, "method": "probe", "params": payload})
         );
         {
-            let call = client.call("no-reply", &params, HANDSHAKE_TIMEOUT);
+            let call = client.call("no-reply", &params, HANDSHAKE_TIMEOUT, Ok);
             tokio::pin!(call);
             tokio::select! { biased;
                 result = &mut call => panic!("unexpected reply: {result:?}"),
@@ -875,7 +893,9 @@ mod tests {
             assert!(client.io.try_lock().is_err());
         }
         assert!(matches!(
-            client.call("no-reply", &params, HANDSHAKE_TIMEOUT).await,
+            client
+                .call("no-reply", &params, HANDSHAKE_TIMEOUT, Ok)
+                .await,
             Err(Error::Denied(_))
         ));
         assert!(
@@ -891,6 +911,55 @@ mod tests {
                 .unwrap();
             assert!(aw_platform::pid_identity::exited(original.get_ref().as_fd()).unwrap());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn veto_keeps_connection_but_malformed_result_fences_next_caller() {
+        let script = r#"
+            IFS= read -r line || exit 1
+            printf '%s\n' '{"v":2,"id":1,"ok":true,"result":{"protocol":2,"name":"probe","revision":"1","hooks":["prompt"]}}'
+            IFS= read -r line || exit 2
+            printf '%s\n' '{"v":2,"id":2,"ok":true,"result":{"allow":false}}'
+            IFS= read -r line || exit 3
+            printf '%s\n' '{"v":2,"id":3,"ok":true,"result":{"content":"missing is_error"}}'
+            IFS= read -r more && printf '%s\n' '{"v":2,"id":4,"ok":true,"result":"unexpected"}'
+        "#;
+        let (client, _) = connect(&Spec {
+            id: "probe".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        })
+        .await
+        .unwrap();
+        let hook = ProcessHook {
+            name: "probe".into(),
+            allowed: BTreeSet::from(["prompt".into()]),
+            client: client.clone(),
+        };
+        assert!(matches!(
+            hook.gate("prompt", json!({})).await,
+            Err(Error::Denied("external extension hook veto"))
+        ));
+        let params = json!({});
+        let (bad, next) = tokio::join!(biased;
+            client.call("tool.execute", &params, HANDSHAKE_TIMEOUT, |value| {
+                assert!(client.io.try_lock().is_err(), "decode must own the connection");
+                decode_tool(value)
+            }),
+            client.call("probe", &params, HANDSHAKE_TIMEOUT, Ok),
+        );
+        assert!(matches!(
+            bad,
+            Err(Error::Protocol("invalid extension tool result"))
+        ));
+        assert!(matches!(next, Err(Error::Denied(_))));
+        assert_eq!(
+            client.next_id.load(Ordering::Acquire),
+            4,
+            "no next dispatch"
+        );
+        assert!(client.io.lock().await.is_none());
     }
 
     #[test]
