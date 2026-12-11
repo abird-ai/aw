@@ -130,6 +130,23 @@ struct StoredReceipt {
     event_position: u64,
 }
 
+impl StoredHandler {
+    fn scan_window(&self, receipt: Option<&StoredReceipt>) -> Result<(StorePos, usize)> {
+        let Some(receipt) = receipt else {
+            return Ok((StorePos::new(self.scan_position), MAX_EVENT_SCAN_ROWS));
+        };
+        if receipt.activation_generation != self.activation_generation {
+            return Err(Error::Denied("EventHandler receipt activation is stale"));
+        }
+        if receipt.event_position <= self.scan_position {
+            return Err(Error::Storage("EventHandler receipt is behind its cursor"));
+        }
+        // The issuing scan already proved every skip before this Event. Recheck
+        // this row's authority, not today's first match from the old cursor.
+        Ok((StorePos::new(receipt.event_position - 1), 1))
+    }
+}
+
 impl SessionStore {
     pub fn events_handler_activate(
         &self,
@@ -497,7 +514,7 @@ impl SessionStore {
         let result = scan_handler_once(
             &tx,
             &fence,
-            &current,
+            current.scan_window(receipt.as_ref())?,
             authority,
             &pattern,
             &placement,
@@ -507,8 +524,7 @@ impl SessionStore {
             match result {
                 EventScanResult::Candidate { candidate, .. }
                     if candidate.event.event_id == receipt.event_id
-                        && candidate.event.position.get() == receipt.event_position
-                        && receipt.activation_generation == current.activation_generation =>
+                        && candidate.event.position.get() == receipt.event_position =>
                 {
                     EventHandlerPoll::Delivery(Box::new(EventHandlerDelivery {
                         receipt: receipt.receipt_id,
@@ -615,9 +631,7 @@ impl SessionStore {
         let receipt = receipt_row(&tx, &current.extension, &current.handler)?
             .filter(|receipt| receipt.receipt_id == receipt_id)
             .ok_or(Error::Denied("EventHandler receipt is unavailable"))?;
-        if receipt.activation_generation != current.activation_generation {
-            return Err(Error::Denied("EventHandler receipt activation is stale"));
-        }
+        let window = current.scan_window(Some(&receipt))?;
 
         let placement = match validate_current_placement(&tx, &current, authority) {
             Ok(placement) => placement,
@@ -650,7 +664,7 @@ impl SessionStore {
         match scan_handler_once(
             &tx,
             &fence,
-            &current,
+            window,
             authority,
             &pattern,
             &placement,
@@ -870,7 +884,7 @@ fn handler_placement_check(
 fn scan_handler_once(
     connection: &Connection,
     fence: &EventScanFence,
-    current: &StoredHandler,
+    (after, limit): (StorePos, usize),
     authority: &EventHandlerAuthority,
     pattern: &EventPattern,
     placement: &EventSelectorPlacement,
@@ -881,9 +895,9 @@ fn scan_handler_once(
     event_scan::scan_events(
         connection,
         fence,
-        StorePos::new(current.scan_position),
+        after,
         pattern,
-        MAX_EVENT_SCAN_ROWS,
+        limit,
         || {
             event_placement::state(
                 connection,
@@ -1132,6 +1146,76 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn pending_receipt_rechecks_its_event_not_a_previously_hidden_source() -> Result<()> {
+        let store = SessionStore::in_memory()?;
+        let owner = PrincipalId::new("internal:fixture:publisher")?;
+        let reader = PrincipalId::new("internal:fixture:reader")?;
+        let create = |principal: &PrincipalId, title| -> Result<String> {
+            let (session, branch) = store.create(principal, title, binding())?;
+            let c = store.connection()?;
+            agent_owner::canonical_ref(&c, agent_owner::AgentKey::new(&session.id, &branch.id))
+        };
+        let earlier = create(&owner, "earlier")?;
+        let pending = create(&owner, "pending")?;
+        create(&reader, "reader")?;
+        let user = {
+            let c = store.connection()?;
+            crate::user_for_principal(&c, &reader)?.unwrap()
+        };
+        let principal_ref = format!("/d:{}/i:{user}", store.default_domain(&owner)?.id);
+        let view = |agent: &str, allow: bool| {
+            store.agent_access_set_ref(
+                &owner,
+                agent,
+                &principal_ref,
+                allow.then_some(crate::AgentPermissions::VIEW_ONLY),
+                store.agent_get(&owner, agent)?.rev,
+            )
+        };
+        view(&pending, true)?;
+        let pattern = "d:*.i:*.p:*.a:*.e:#ready";
+        let registry = ExtensionRegistry::new();
+        let key = registry
+            .event_handlers()
+            .register("fixture", "receipts", pattern, 1, ())?;
+        let definition = key.descriptor();
+        let authority = EventHandlerAuthority::new(reader.clone(), "svc:fixture:reader", 1)?;
+        store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
+        for (agent, n) in [(&earlier, 1), (&pending, 2)] {
+            store.events_publish(&owner, agent, "#ready", Some(&serde_json::json!({"n":n})))?;
+        }
+        let poll = || store.events_handler_poll(&definition, &authority);
+        let EventHandlerPoll::Delivery(original) = poll()? else {
+            panic!("expected the visible Event")
+        };
+        assert_eq!(original.event.data, Some(serde_json::json!({"n":2})));
+        let ack = || store.events_handler_ack(&definition, &authority, &original.receipt);
+        view(&earlier, true)?;
+        let read = |after| -> Result<_> {
+            let crate::EventReadOutcome::Page(page) =
+                store.events_read_page(&reader, pattern, after, 16)?
+            else {
+                panic!("expected a new authorized scan")
+            };
+            Ok(page)
+        };
+        let start = read(crate::EventReadAfter::Earliest)?;
+        let page = read(crate::EventReadAfter::Checkpoint(start.next))?;
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].data, Some(serde_json::json!({"n":1})));
+        assert_eq!(poll()?, EventHandlerPoll::Delivery(original.clone()));
+        view(&pending, false)?;
+        assert_eq!(poll()?, EventHandlerPoll::Blocked);
+        assert!(matches!(ack(), Err(Error::Conflict(_))));
+        view(&pending, true)?;
+        assert_eq!(poll()?, EventHandlerPoll::Delivery(original.clone()));
+        assert!(ack()?.advanced);
+        assert!(!ack()?.advanced);
+        assert_eq!(poll()?, EventHandlerPoll::Empty);
+        Ok(())
     }
 
     #[test]
