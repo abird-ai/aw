@@ -1262,13 +1262,7 @@ impl Agent {
     /// Attach a trusted-host selected hook to the existing Agent. The same
     /// ordered, bounded hook gates apply to CLI full and JSONL minimal.
     pub fn register_host_extension(&mut self, extension: Arc<dyn Extension>) -> Result<()> {
-        self.require_unfrozen_harness()?;
-        let mut next = self.extensions.clone();
-        next.push(extension);
-        crate::extension::validate_extensions(&next)?;
-        crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
-        self.extensions = next;
-        Ok(())
+        self.install_source_batch(vec![extension], Vec::new(), Vec::new())
     }
 
     /// Trusted embedding-host registration of one additional tool for this
@@ -1302,15 +1296,53 @@ impl Agent {
         tool: Arc<dyn Tool>,
         source: crate::tool::ToolSource,
     ) -> Result<()> {
-        self.require_unfrozen_harness()?;
-        if source.kind == aw_agent_kernel::capability::SourceKind::Host {
-            return Err(Error::Denied(
-                "external registrations cannot impersonate a Host tool source",
-            ));
+        self.install_source_batch(Vec::new(), vec![(tool, source)], Vec::new())
+    }
+
+    /// Install host-selected hooks and external tools on this Agent. Registrations
+    /// are inert unless independently granted by exact Actor, name and source.
+    /// Publish once, after every hook, registration and grant has validated.
+    pub fn install_source_batch(
+        &mut self,
+        hooks: Vec<Arc<dyn Extension>>,
+        registrations: Vec<(Arc<dyn Tool>, ToolSource)>,
+        grants: Vec<(PrincipalId, String, ToolSource)>,
+    ) -> Result<()> {
+        if hooks.is_empty() && registrations.is_empty() && grants.is_empty() {
+            return Ok(());
         }
-        self.tools.register_from(tool, source)?;
-        self.binding_authority
-            .publish(&self.tools, &self.tool_policy)
+        self.require_unfrozen_harness()?;
+        let hooks = if hooks.is_empty() {
+            None
+        } else {
+            let mut next = self.extensions.clone();
+            next.extend(hooks);
+            crate::extension::validate_extensions(&next)?;
+            crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
+            Some(next)
+        };
+        if !registrations.is_empty() || !grants.is_empty() {
+            let mut tools = self.tools.clone();
+            let mut policy = self.tool_policy.clone();
+            for (tool, source) in registrations {
+                if source.kind == aw_agent_kernel::capability::SourceKind::Host {
+                    return Err(Error::Denied(
+                        "external registrations cannot impersonate a Host tool source",
+                    ));
+                }
+                tools.register_from(tool, source)?;
+            }
+            for (actor, name, source) in grants {
+                policy.permit_registered_source(&tools, actor, &name, &source)?;
+            }
+            self.binding_authority.publish(&tools, &policy)?;
+            self.tools = tools;
+            self.tool_policy = policy;
+        }
+        if let Some(hooks) = hooks {
+            self.extensions = hooks;
+        }
+        Ok(())
     }
 
     /// Grant the exact currently registered external tool source/effect.
@@ -1321,24 +1353,11 @@ impl Agent {
         name: &str,
         expected_source: &crate::tool::ToolSource,
     ) -> Result<()> {
-        let source = self
-            .tools
-            .source_of(name)
-            .ok_or(Error::Denied("tool not registered"))?;
-        if source != expected_source || source.kind == aw_agent_kernel::capability::SourceKind::Host
-        {
-            return Err(Error::Denied(
-                "registered tool origin/epoch does not match grant",
-            ));
-        }
-        let effect = self
-            .tools
-            .effect_of(name)
-            .ok_or(Error::Denied("tool effect missing"))?;
-        self.tool_policy
-            .permit_source(actor, name, source, effect)?;
-        self.binding_authority
-            .publish(&self.tools, &self.tool_policy)
+        let mut policy = self.tool_policy.clone();
+        policy.permit_registered_source(&self.tools, actor, name, expected_source)?;
+        self.binding_authority.publish(&self.tools, &policy)?;
+        self.tool_policy = policy;
+        Ok(())
     }
 
     /// Trusted-host counterpart to external-source regrant. This does not

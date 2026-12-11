@@ -739,7 +739,9 @@ fn decode_text(result: Value) -> Result<String> {
 /// into a name advertised by that exact process.
 pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
     let (specs, tool_grants, hook_grants) = options.parsed()?;
-    let mut prepared = Vec::new();
+    let mut registrations: Vec<(Arc<dyn Tool>, ToolSource)> = Vec::new();
+    let mut grants = Vec::new();
+    let mut hooks: Vec<Arc<dyn Extension>> = Vec::new();
     let mut names = BTreeSet::new();
     let mut offered = BTreeSet::new();
     for spec in specs {
@@ -751,7 +753,6 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
             },
         ) = connect(&spec).await?;
         let source = ToolSource::new(SourceKind::Extension, &spec.id, epoch()?)?;
-        let mut tools = Vec::new();
         for (tool, validator) in manifest.tools.into_iter().zip(validators) {
             let local = format!("ext__{}__{}", spec.id, tool.name);
             if !label(&local, 64) || !names.insert(local.clone()) {
@@ -759,17 +760,24 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
                     "extension tool collision/invalid scoped identifier",
                 ));
             }
-            offered.insert((spec.id.clone(), tool.name.clone()));
-            if tool_grants.contains(&(spec.id.clone(), tool.name.clone())) {
-                tools.push((
-                    tool.name,
-                    ToolSpec {
-                        name: local,
-                        description: tool.description,
-                        parameters: tool.input_schema,
-                        effect: ToolEffect::Unknown,
-                    },
-                    validator,
+            let remote = (spec.id.clone(), tool.name.clone());
+            let selected = tool_grants.contains(&remote);
+            offered.insert(remote);
+            if selected {
+                grants.push((agent.actor().clone(), local.clone(), source.clone()));
+                registrations.push((
+                    Arc::new(RemoteTool {
+                        name: tool.name,
+                        spec: ToolSpec {
+                            name: local,
+                            description: tool.description,
+                            parameters: tool.input_schema,
+                            effect: ToolEffect::Unknown,
+                        },
+                        validator,
+                        client: client.clone(),
+                    }),
+                    source.clone(),
                 ));
             }
         }
@@ -781,57 +789,33 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
         if allowed.iter().any(|hook| !manifest.hooks.contains(hook)) {
             return Err(Error::Denied("extension hook grant not advertised"));
         }
-        prepared.push((spec.id, client, source, tools, allowed));
+        if !allowed.is_empty() {
+            hooks.push(Arc::new(ProcessHook {
+                name: format!("ext_{}", spec.id),
+                allowed,
+                client,
+            }));
+        }
     }
     if tool_grants.iter().any(|grant| !offered.contains(grant)) {
         return Err(Error::Denied("extension tool grant not advertised"));
     }
     let registered: BTreeSet<_> = agent.registered_tool_names().into_iter().collect();
-    let count = prepared
-        .iter()
-        .map(|(_, _, _, tools, _)| tools.len())
-        .sum::<usize>();
+    let count = registrations.len();
     if count + registered.len() > MAX_TOOLS || names.iter().any(|name| registered.contains(name)) {
         return Err(Error::Denied(
             "extension tool name collision or registry capacity exceeded",
         ));
     }
     let existing_hooks: BTreeSet<_> = agent.registered_extension_names().into_iter().collect();
-    let new_hooks = prepared
-        .iter()
-        .filter(|(_, _, _, _, allowed)| !allowed.is_empty())
-        .count();
-    if existing_hooks.len() + new_hooks > aw_agent_core::limits::MAX_EXTENSIONS
-        || prepared
+    if existing_hooks.len() + hooks.len() > aw_agent_core::limits::MAX_EXTENSIONS
+        || hooks
             .iter()
-            .filter(|(_, _, _, _, allowed)| !allowed.is_empty())
-            .any(|(id, _, _, _, _)| existing_hooks.contains(&format!("ext_{id}")))
+            .any(|hook| existing_hooks.contains(hook.name()))
     {
         return Err(Error::Denied("extension hook registry collision/capacity"));
     }
-    let actor = agent.actor().clone();
-    for (id, client, source, tools, hooks) in prepared {
-        if !hooks.is_empty() {
-            agent.register_host_extension(Arc::new(ProcessHook {
-                name: format!("ext_{id}"),
-                allowed: hooks,
-                client: client.clone(),
-            }))?;
-        }
-        for (remote, spec, validator) in tools {
-            let local = spec.name.clone();
-            agent.register_source_tool(
-                Arc::new(RemoteTool {
-                    spec,
-                    name: remote,
-                    validator,
-                    client: client.clone(),
-                }),
-                source.clone(),
-            )?;
-            agent.permit_registered_source_tool(actor.clone(), &local, &source)?;
-        }
-    }
+    agent.install_source_batch(hooks, registrations, grants)?;
     Ok(count)
 }
 

@@ -314,6 +314,68 @@ fn exact_source_grant_rejects_site_actor_and_effect_mismatch() {
 }
 
 #[test]
+fn source_batch_failure_keeps_original_hooks_registrations_and_exact_grants() {
+    struct Gate(&'static str);
+    impl Extension for Gate {
+        fn name(&self) -> &str {
+            self.0
+        }
+    }
+    let (mut agent, _, _, original) = setup();
+    let actor = agent.actor().clone();
+    let other = PrincipalId::new("other").unwrap();
+    agent
+        .register_host_extension(Arc::new(Gate("original")))
+        .unwrap();
+    agent
+        .permit_registered_source_tool(actor.clone(), "shared_name", &original)
+        .unwrap();
+    let authority = agent.tool_binding_authority();
+    let prior = authority.permitted_binding(&actor, "shared_name").unwrap();
+    let name = "ext__source__echo";
+    let source = ToolSource::new(SourceKind::Extension, "source", 123).unwrap();
+    let registrations = || {
+        vec![(
+            Arc::new(RevocableTool(Arc::new(AtomicBool::new(true)))) as Arc<dyn Tool>,
+            source.clone(),
+        )]
+    };
+    let grant = (actor.clone(), name.to_owned(), source.clone());
+    let wrong = ToolSource::new(SourceKind::Extension, "source", 124).unwrap();
+    assert!(matches!(
+        agent.install_source_batch(
+            vec![Arc::new(Gate("added"))],
+            registrations(),
+            vec![
+                (other.clone(), name.into(), source.clone()),
+                (actor.clone(), name.into(), wrong),
+            ],
+        ),
+        Err(Error::Denied(
+            "registered tool origin/epoch does not match grant"
+        ))
+    ));
+    assert_eq!(agent.registered_extension_names(), ["original"]);
+    assert_eq!(agent.registered_tool_names(), ["shared_name"]);
+    assert!(authority.permitted_binding(&actor, name).is_err());
+    authority.revalidate(&actor, &prior).unwrap();
+
+    agent
+        .install_source_batch(vec![Arc::new(Gate("added"))], registrations(), vec![grant])
+        .unwrap();
+    assert_eq!(agent.registered_extension_names(), ["original", "added"]);
+    let installed = authority.permitted_binding(&actor, name).unwrap();
+    assert_eq!(installed.source, source);
+    assert_eq!(installed.effect, ToolEffect::Unknown);
+    assert_eq!(installed.execution_site, agent.tool_execution_site());
+    assert!(
+        authority.permitted_binding(&other, name).is_err(),
+        "no latent grant from the rejected batch"
+    );
+    authority.revalidate(&actor, &prior).unwrap();
+}
+
+#[test]
 fn registration_name_collision_fails_for_two_origins_without_replacement() {
     let (mut agent, n, _, original) = setup();
     let next = ToolSource::new(SourceKind::Extension, "other", 12).unwrap();

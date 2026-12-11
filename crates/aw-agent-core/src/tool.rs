@@ -1053,6 +1053,24 @@ impl ToolPolicy {
             });
         Ok(())
     }
+    pub(crate) fn permit_registered_source(
+        &mut self,
+        registry: &ToolRegistry,
+        actor: PrincipalId,
+        name: &str,
+        expected: &ToolSource,
+    ) -> Result<()> {
+        let registered = registry
+            .tools
+            .get(name)
+            .ok_or(Error::Denied("tool not registered"))?;
+        if &registered.source != expected || expected.kind == SourceKind::Host {
+            return Err(Error::Denied(
+                "registered tool origin/epoch does not match grant",
+            ));
+        }
+        self.permit_source(actor, name, &registered.source, &registered.spec.effect)
+    }
     pub fn revoke_source(&mut self, actor: &PrincipalId, name: &str, source: &ToolSource) {
         if let Some(grants) = self.source_grants.get_mut(actor) {
             grants.retain(|grant| grant.name != name || grant.source != *source);
@@ -2111,15 +2129,15 @@ impl ToolBindingAuthority {
             };
             generations.insert(key, generation);
         }
+        let revision = view
+            .publication_revision
+            .checked_add(1)
+            .ok_or(Error::Limit("tool authority publications exhausted"))?;
         view.registry = registry.clone();
         view.policy = policy.clone();
         view.generations = generations;
         view.next_generation = next_generation;
-        view.publication_revision = view
-            .publication_revision
-            .checked_add(1)
-            .ok_or(Error::Limit("tool authority publications exhausted"))?;
-        let revision = view.publication_revision;
+        view.publication_revision = revision;
         drop(view);
         self.inner.changes.send_replace(revision);
         Ok(())
@@ -2857,6 +2875,14 @@ mod binding_authority_tests {
         assert!(authority.revalidate(&actor, &original).is_err());
         authority.publish(&registry, &policy).unwrap();
         assert!(authority.revalidate(&actor, &original).is_err());
+
+        let two = authority.permitted_binding(&actor, "two").unwrap();
+        authority.inner.view.write().unwrap().publication_revision = u64::MAX;
+        assert!(matches!(
+            authority.publish(&replacement, &policy),
+            Err(Error::Limit("tool authority publications exhausted"))
+        ));
+        authority.revalidate(&actor, &two).unwrap();
     }
 
     #[tokio::test]
