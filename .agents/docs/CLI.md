@@ -15,7 +15,7 @@ In a durable Session, native Jobs and model history-source requests accept `^` f
 
 An admission hold pauses future Turns; it does not freeze pending queue text. Closing the recipient Agent does: even a pending item at its current revision cannot receive replacement text after close begins.
 
-A host steer or interrupt targets one exact running Turn. If that Turn ends before acceptance, the update does not carry over to the next Turn.
+A host steer or interrupt targets one exact running Turn. If that Turn ends before acceptance, the update does not carry over to the next Turn. An `Unknown` receipt still needs inspection after the Turn ends; do not resend the update.
 
 ## Native terminal custody
 

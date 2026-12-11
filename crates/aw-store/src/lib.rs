@@ -915,6 +915,15 @@ pub(crate) fn ensure_user_for_principal(
     Ok(user)
 }
 
+/// Latest immutable fact per request without copying old receipts.
+fn current_facts<'a, T>(
+    facts: &'a [T],
+    id: impl Fn(&'a T) -> &'a str + 'a,
+) -> impl Iterator<Item = &'a T> {
+    let mut seen = BTreeSet::new();
+    facts.iter().rev().filter(move |fact| seen.insert(id(fact)))
+}
+
 pub(crate) fn audit(
     conn: &Connection,
     session: &str,

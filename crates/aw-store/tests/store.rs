@@ -13554,6 +13554,98 @@ async fn aw_p6_9d2b_model_disposition_is_same_tx_once_per_turn_and_owner_restart
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (agent, _, _) = agent();
+    let owner = agent.actor();
+    let (session, branch) = store.create(owner, "settle control", binding())?;
+    let binding = turn_children_owner(&store.agent_binding(owner, &session.id, &branch.id)?);
+    let epoch = store
+        .workspace_writer(owner, None, &session.workspace_id)?
+        .writer_epoch;
+    let (_, journal) = store.activate(owner, &session.id, &branch.id)?;
+    let identity = agent.default_identity()?;
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "settle control".into(),
+            identity: identity.clone(),
+        })
+        .await?;
+    let finalize = || store.authority_steer_finalize_turn(owner, &session.id, &branch.id, epoch, 1);
+    let mut unknown = None;
+    for (ordinal, id, boundary) in [
+        (1, "input", AuthorityBoundaryKind::Input),
+        (2, "uncertain", AuthorityBoundaryKind::Steer),
+        (3, "confirmed", AuthorityBoundaryKind::Interrupt),
+    ] {
+        let segment = AuthoritySegment {
+            ordinal,
+            boundary,
+            boundary_id: id.into(),
+            fingerprint: [ordinal as u8; 32],
+            evidence: None,
+        };
+        if ordinal > 1 {
+            let request = AuthoritySteerRequest {
+                request_id: id.into(),
+                session_id: session.id.clone(),
+                branch_id: branch.id.clone(),
+                writer_epoch: epoch,
+                turn_id: 1,
+                canonical_target: format!("{}/t:1", binding.canonical_ref()),
+                participant: None,
+            };
+            let prepared = store.authority_steer_prepare(owner, request, "private update")?;
+            let accepted = store.authority_steer_accept(owner, &prepared, &segment)?;
+            if id == "uncertain" {
+                unknown =
+                    Some(store.authority_steer_mark_unknown(owner, &accepted, "receipt lost")?);
+            }
+        }
+        journal
+            .append(1, JournalEntry::AuthoritySegmentStarted { segment })
+            .await?;
+    }
+    journal
+        .finish(Turn {
+            id: 1,
+            prompt: "settle control".into(),
+            answer: String::new(),
+            model: identity.model,
+            profile: identity.account_id,
+            outcome: Outcome::Cancelled,
+            meta: None,
+            error: None,
+            actor: Some(identity.actor),
+            tool_records: vec![],
+            invocations: vec![],
+            context_messages: vec![],
+            needs_reconciliation: false,
+        })
+        .await?;
+    finalize()?;
+    let fact = |id| store.authority_steer_fact(owner, &session.id, id);
+    assert_eq!(fact("uncertain")?, unknown.unwrap());
+    assert_eq!(fact("confirmed")?.state, AuthoritySteerState::Applied);
+    finalize()?;
+    let audit = rusqlite::Connection::open_with_flags(
+        temp.0.join("sessions.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let applied: u32 = audit.query_row("SELECT count(*) FROM audit WHERE session_id=?1 AND action='actor.authority_steer' AND json_extract(data_json,'$.state')='applied'", [&session.id], |row| row.get(0)).unwrap();
+    assert_eq!(
+        applied, 1,
+        "repeat finalization must not append another Applied receipt"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn prepared_steer_cannot_be_accepted_for_a_later_turn() -> Result<()> {
     use aw_store_api::SessionBackend as _;
     let temp = Temp::new();

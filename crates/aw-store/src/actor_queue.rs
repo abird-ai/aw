@@ -6,8 +6,8 @@
 //! current owner. A crash after its claim is an inspection obligation, never
 //! authorization to repeat a possibly paid or effectful Turn.
 use crate::{
-    actor_admission, actor_control, audit, branch_in, db, principal_is_session_owner, session_in,
-    workspace_writer, SecretStore, SessionStore,
+    actor_admission, actor_control, audit, branch_in, current_facts, db,
+    principal_is_session_owner, session_in, workspace_writer, SecretStore, SessionStore,
 };
 use aw_agent_core::{
     Error, InvocationIdentity, JournalEntry, PrincipalId, Result, Role, ToolCall, ToolEffect,
@@ -17,10 +17,7 @@ use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::ControlFlow,
-};
+use std::{collections::BTreeMap, ops::ControlFlow};
 use zeroize::Zeroizing;
 
 pub(super) const ACTION: &str = "actor.queue";
@@ -712,15 +709,6 @@ fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u6
         return Err(Error::Conflict("queue receiver has an active Turn"));
     }
     Ok(current.next_turn)
-}
-
-/// Latest immutable fact per request without copying old receipts.
-fn current_facts<'a, T>(
-    facts: &'a [T],
-    id: impl Fn(&'a T) -> &'a str + 'a,
-) -> impl Iterator<Item = &'a T> {
-    let mut seen = BTreeSet::new();
-    facts.iter().rev().filter(move |fact| seen.insert(id(fact)))
 }
 
 /// A single unsettled Input may own the current Run. Hazards and Controls

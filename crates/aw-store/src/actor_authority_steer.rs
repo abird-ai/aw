@@ -502,14 +502,12 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
         let all = events(&tx, session)?;
-        let accepted = all
-            .iter()
+        let accepted = crate::current_facts(&all, |fact| &fact.request.request_id)
             .filter(|fact| {
                 fact.request.branch_id == branch
                     && fact.request.turn_id == turn_id
                     && fact.state == AuthoritySteerState::Accepted
             })
-            .cloned()
             .collect::<Vec<_>>();
         if accepted.is_empty() {
             db(tx.commit())?;
@@ -542,7 +540,8 @@ impl SessionStore {
             .into_iter()
             .map(|value| crate::decode::<aw_agent_core::JournalEntry>(&value))
             .collect::<Result<Vec<_>>>()?;
-        for fact in accepted {
+        // Keep the original chronological order of Applied audit entries.
+        for fact in accepted.into_iter().rev() {
             let applied = journal.iter().any(|entry| {
                 matches!(
                     entry,
