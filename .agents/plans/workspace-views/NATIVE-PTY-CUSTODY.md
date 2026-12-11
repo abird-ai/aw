@@ -98,6 +98,13 @@ Current continuation of [migration prerequisites](LIVE-PTY-MIGRATION.md) and
   Workspace Bash PID survives source exit/SIGKILL, alternate screen, Unicode,
   attributes/partial CSI, one new DSR response, exclusive input, foreground
   Ctrl+C, native detach/termios restoration and exact explicit stop.
+- [x] `tests/native_live_migration.py partition`: after signed activation and
+  `Ready`, a silent client saw its connection close. The broker rotated the
+  invitation and rejected the spent ticket while the source Workspace was
+  still alive. A new attachment verified the broker PID/UID via `SO_PEERCRED`
+  and continued the original terminal ID, Bash PID and parser. The original
+  source did not regain input; the test ended with an explicit broker stop.
+  Only the attachment expired, not the signed custody transaction.
 - [x] `tests/native_migration_protocol.py`: 26 real-process scenarios covering
   wrong version/root/Actor/site/terminal/epoch/hash/master/pidfd/proof/peer,
   bounded/incomplete frames, absent/forged/stale release, lost/duplicate ACK,

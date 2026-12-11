@@ -29,13 +29,16 @@ export function TerminalTile(props) {
   const active = () => Boolean(valueOf(props.active));
   const [screen, setScreen] = createSignal(null);
   const [lease, setLease] = createSignal(null);
-  const [nextSequence, setNextSequence] = createSignal(1);
+  const [controlNotice, setControlNotice] = createSignal("");
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [stopArmed, setStopArmed] = createSignal(false);
   const clientId = "webterm_" + crypto.randomUUID().replaceAll("-", "");
   let polling;
   let inputQueue = Promise.resolve();
+  let reading = false, disposed = false;
+  const unknownInput = "Input outcome unknown. No input retried. Inspect the terminal before taking input.";
+  const current = (id, control) => !disposed && terminalId() === id && lease() === control;
 
   const controlled = () => Boolean(lease());
   const maximized = () => Boolean(valueOf(props.maximized));
@@ -52,84 +55,77 @@ export function TerminalTile(props) {
   }
 
   async function release() {
-    const id = terminalId(), token = lease();
+    const id = terminalId(), control = lease();
     setLease(null);
-    await releaseExact(id, token);
+    await releaseExact(id, control?.token);
   }
 
   async function refreshScreen() {
     const id = terminalId();
     if (!id || (!active() && !controlled())) return;
+    if (reading || disposed) return;
     const control = lease();
+    reading = true;
     try {
       const value = await request({
-        op: "terminal_screen",
-        terminal_id: id,
-        scrollback: 0,
-        ...(control ? { client_id: clientId, lease: control } : {}),
+        op: "terminal_screen", terminal_id: id, scrollback: 0,
+        ...(control ? { client_id: clientId, lease: control.token } : {}),
       });
-      if (id === terminalId()) {
-        setScreen(value);
-        setError("");
-      }
+      if (current(id, control)) { setScreen(value); setError(""); }
     } catch (cause) {
-      if (id !== terminalId()) return;
+      if (!current(id, control)) return;
+      setScreen(null);
       if (control) {
         setLease(null);
-        setError("Terminal control expired; the PTY remains available read-only.");
-        try {
-          const value = await request({ op: "terminal_screen", terminal_id: id, scrollback: 0 });
-          if (id === terminalId()) setScreen(value);
-        } catch {}
-      } else {
-        setError(cause.message || "Terminal screen unavailable.");
-      }
-    }
+        setControlNotice(control.sending ? unknownInput : cause.status === 409 ? "Input lease no longer current. Inspect the terminal before taking input."
+          : "Input control unconfirmed. Inspect the terminal before taking input.");
+      } else { setError(cause.message || "Terminal screen unavailable."); }
+    } finally { reading = false; }
   }
 
   async function claim() {
     const id = terminalId();
-    if (!id || busy()) return;
+    if (!id || busy() || controlled()) return;
     setBusy(true);
     try {
       const result = await request({ op: "terminal_claim", terminal_id: id, client_id: clientId });
-      if (id !== terminalId()) {
+      if (!current(id, null)) {
         await releaseExact(id, result.lease);
         return;
       }
-      setLease(result.lease);
-      setNextSequence(result.next_sequence);
+      // A fresh user claim can reconcile the same server token. Its queued
+      // work still belongs to a new local lifetime and authoritative sequence.
+      setLease({ token: result.lease, next: result.next_sequence, sending: false });
+      setControlNotice("");
       setError("");
       await refreshScreen();
     } catch (cause) {
-      setError(cause.message || "Terminal input is owned elsewhere.");
+      if (current(id, null)) setError(cause.message || "Input claim unconfirmed; inspect before retrying.");
     } finally {
       setBusy(false);
     }
   }
 
   function queueInput(input) {
-    const id = terminalId(), token = lease();
-    if (!id || !token) return;
+    const id = terminalId(), control = lease();
+    if (!id || !control) return;
     inputQueue = inputQueue.then(async () => {
-      const sequence = nextSequence();
-      const result = await request({
-        op: "terminal_input",
-        terminal_id: id,
-        client_id: clientId,
-        lease: token,
-        sequence,
-        input,
-      });
-      if (id === terminalId() && lease() === token && result.accepted_sequence === sequence) {
-        setNextSequence(sequence + 1);
-        await refreshScreen();
-      }
-    }).catch(cause => {
-      if (id === terminalId()) {
+      if (!current(id, control)) return;
+      const sequence = control.next;
+      control.sending = true;
+      try {
+        const result = await request({ op: "terminal_input", terminal_id: id, client_id: clientId,
+          lease: control.token, sequence, input });
+        if (!current(id, control)) return;
+        if (result.accepted_sequence !== sequence || result.replayed !== false) throw new Error("Unexpected input acknowledgment");
+        control.next++;
+      } catch {
+        if (!current(id, control)) return;
         setLease(null);
-        setError(cause?.message || "Terminal input became uncertain; claim control again before typing.");
-      }
+        setControlNotice(unknownInput);
+        return;
+      } finally { control.sending = false; }
+      await refreshScreen();
     });
   }
 
@@ -182,11 +178,12 @@ export function TerminalTile(props) {
 
   createEffect(on(terminalId, (id, previous) => {
     if (previous && previous !== id) {
-      const token = lease();
+      const control = lease();
       setLease(null);
-      void releaseExact(previous, token);
+      void releaseExact(previous, control?.token);
     }
     setScreen(null);
+    setControlNotice("");
     setError("");
     setStopArmed(false);
     if (id && active()) queueMicrotask(() => void refreshScreen());
@@ -204,6 +201,7 @@ export function TerminalTile(props) {
     }, 750);
   });
   onCleanup(() => {
+    disposed = true;
     clearInterval(polling);
     void release();
   });
@@ -236,6 +234,7 @@ export function TerminalTile(props) {
           <span class="terminal-owner-state">{controlled() ? "input owner · browser" : "viewer"}</span>
         </Show>
       </div>
+      <Show when={controlNotice()}><div class="terminal-notice" role="status">{controlNotice()}</div></Show>
       <Show when={error()}><div class="terminal-notice">{error()}</div></Show>
       <div class={"terminal-screen " + (controlled() ? "controlled" : "viewer")}
         tabIndex={terminalId() ? 0 : -1}

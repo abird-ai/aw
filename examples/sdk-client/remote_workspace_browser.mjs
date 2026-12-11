@@ -1,6 +1,6 @@
 // Optional real renderer qualification, driven by test_remote_workspace.py.
 // No mocked Workspace responses or renderer internals. Only DOM controls and
-// a delay of one real capability reply to exercise stale selection ordering.
+// controlled delays/loss of real replies to exercise lifetime boundaries.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -81,6 +81,15 @@ const terminalPane = ".review-terminal-pane ";
 const draft = "original local draft, never submitted";
 let fileTab, diffTab, freshTab, terminalId, pid, scope, reviewId, originalLease;
 
+async function setDraft() {
+  await evaluate(value => {
+    const e = document.querySelector(".review-composer textarea");
+    window.fixtureDraft = e;
+    e.focus(); e.value = value;
+    e.dispatchEvent(new Event("input", { bubbles: true }));
+    e.setSelectionRange(2, 11, "backward");
+  }, draft);
+}
 async function checkDraft() {
   await tab("Review");
   assert.deepEqual(await evaluate(() => {
@@ -193,7 +202,92 @@ async function checkAgentTerminal() {
     assert.equal(stopped.status, 200);
 }
 
+// The original HTTP owner retains the PTY. A File handoff ACK is only a
+// presentation receipt; neither this page nor the ticket adopts a process.
+async function receiverDock(action, ticket) {
+  return evaluate(async (action, ticket) => {
+    const post = async (op, body) => {
+      const r = await fetch("/api/dock/" + op, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!r.ok) throw new Error(op + ": " + r.status);
+      return r.json();
+    };
+    if (action === "inspect") {
+      const { window_id, window_proof } = await post("register", {});
+      window.fixtureReceiver = { window_id, window_proof, ticket };
+    }
+    return post(action, window.fixtureReceiver);
+  }, action, ticket || null);
+}
+async function network(offline) {
+  await call("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+}
+let disconnectedAt;
 const phases = {
+  async terminal_prepare({ ticket, source_id, scope_id }) {
+    const description = await receiverDock("inspect", ticket);
+    assert.equal(description.source_id, source_id); assert.equal(description.scope_id, scope_id);
+    assert.equal(description.path, "remote.txt");
+    await openFile(marker);
+    assert.equal((await receiverDock("accept")).state, "accepted");
+    await tab("Review");
+    await click(terminalPane + "button", "Start terminal");
+    await click(terminalPane + "button", "Take input");
+    pid = await shell("PARTITIONBEFORE");
+    terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
+    originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
+    await setDraft();
+    await call("Network.enable");
+  },
+  async terminal_disconnect() {
+    // Accept one genuine input at the owner, then withhold its reply while
+    // more input is queued locally. No fabricated successful response.
+    await evaluate(() => {
+      const screen = document.querySelector(".review-terminal-pane .terminal-screen.controlled");
+      const paste = text => {
+        const data = new DataTransfer(); data.setData("text/plain", text);
+        screen.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      };
+      const enter = () => screen.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      window.fixtureHoldEnter = true;
+      paste(`printf '%s\\n' "$$" >> pty-once`); enter();
+      paste("touch pty-queued"); enter();
+    });
+    await until(() => evaluate(() => !!window.fixtureDropAck), "owner queued input");
+    assert.equal((await receiverDock("heartbeat")).state, "accepted");
+    await network(true);
+    disconnectedAt = Date.now();
+    await evaluate(() => window.fixtureDropAck());
+    await until(() => visible(terminalPane + ".terminal-notice", "Input outcome unknown"), "lost input receipt");
+    assert(!(await requests()).some(r => r.body?.input?.text === "touch pty-queued"));
+  },
+  async terminal_reconnect() {
+    // No heartbeats from the disconnected page. Expiry is not a claim.
+    await until(() => Date.now() >= disconnectedAt + 16500, "past original lease TTL", 20000);
+    await network(false);
+    await until(() => visible(terminalPane + ".terminal-screen.viewer", "PARTITIONBEFORE:"), "read-only reconnection");
+    assert.equal((await receiverDock("heartbeat")).state, "released");
+    await checkDraft();
+    const trace = await requests();
+    const { client_id } = trace.find(r => r.body?.op === "terminal_claim").body;
+    const status = await evaluate(async body => (await fetch("/api/workspace/action", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    })).status, { op: "terminal_screen", terminal_id: terminalId, client_id, lease: originalLease, scrollback: 0 });
+    assert.equal(status, 409, "server fenced the old input lease");
+    assert.equal(trace.filter(r => r.body?.op === "terminal_start").length, 1);
+    assert.equal(trace.filter(r => r.body?.op === "terminal_claim").length, 1);
+    assert(!trace.some(r => r.body?.input?.text === "touch pty-queued"));
+    await click(terminalPane + "button", "Take input");
+    assert.equal(await shell("PARTITIONAFTER"), pid);
+    assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
+    const fresh = (await requests()).findLast(r => r.body?.op === "terminal_input" && r.status === 200).body;
+    assert.notEqual(fresh.lease, originalLease);
+    await checkDraft();
+    await click(terminalPane + "button", "Stop");
+    await click(terminalPane + "button", "Confirm stop");
+    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "explicit stop");
+    assert.equal(stopped.body.terminal_id, terminalId);
+    assert.equal(stopped.status, 200);
+  },
   async agent_unavailable() {
     await agentRead(agentOldTab, agentOldScope, 503, "read unavailable");
   },
@@ -210,13 +304,7 @@ const phases = {
     pid = await shell("AWPTYAGENTFIRST");
     terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
     originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
-    await evaluate(value => {
-      const e = document.querySelector(".review-composer textarea");
-      window.fixtureDraft = e;
-      e.focus(); e.value = value;
-      e.dispatchEvent(new Event("input", { bubbles: true }));
-      e.setSelectionRange(2, 11, "backward");
-    }, draft);
+    await setDraft();
     agentOldTab = await chooseRemoteAgent(expected);
     await evaluate(s => {
       const e = document.querySelector(s + ' input[type="search"]');
@@ -268,14 +356,7 @@ const phases = {
     assert.equal(claim.body.terminal_id, terminalId);
     originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
     assert(originalLease);
-    await evaluate(value => {
-      const e = document.querySelector(".review-composer textarea");
-      window.fixtureDraft = e;
-      e.focus();
-      e.value = value;
-      e.dispatchEvent(new Event("input", { bubbles: true }));
-      e.setSelectionRange(2, 11, "backward");
-    }, draft);
+    await setDraft();
     await selectTarget(target);
     await until(async () => (await requests()).some(r =>
       r.path.endsWith("/target/capabilities") && r.status === 200), "remote capability");
@@ -426,6 +507,12 @@ try {
       window.fixtureRequests.push(record);
       const response = await fetchReal(path, options);
       record.status = response.status;
+      if (window.fixtureHoldEnter && body?.op === "terminal_input" && body.input.key === "Enter" && response.ok) {
+        window.fixtureHoldEnter = false;
+        await new Promise(resolve => { window.fixtureDropAck = resolve; });
+        window.fixtureDropAck = null;
+        throw new TypeError("fixture: input response lost");
+      }
       if (body?.command?.request?.op === "git_open" && response.ok) {
         record.reviewId = (await response.clone().json()).result.id;
       }

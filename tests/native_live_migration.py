@@ -4,6 +4,7 @@ Private fixtures only. No provider request, tool grant, or existing user State.
 """
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -21,8 +22,8 @@ import time
 
 assert os.uname().sysname == 'Linux'
 mode = sys.argv[1] if len(sys.argv) > 1 else 'parser'
-assert mode in ('parser', 'vim', 'less', 'source-crash')
-parser_mode = mode in ('parser', 'source-crash')
+assert mode in ('parser', 'vim', 'less', 'source-crash', 'partition')
+parser_mode = mode in ('parser', 'source-crash', 'partition')
 root = pathlib.Path(tempfile.mkdtemp(prefix='awm-'))
 work = root / 'work'; work.mkdir()
 tmp = root / 'tmp'; tmp.mkdir(mode=0o700)
@@ -68,7 +69,7 @@ finally:
 processes = []
 masters = []
 endpoint = None
-broker_pid = None
+broker_fd = None
 passed = False
 
 def start(args):
@@ -121,10 +122,15 @@ def detach(view):
 
 def invitation(): return json.loads((endpoint / 'invite').read_text())
 
+def encode_hello(code):
+    return json.dumps({'op': 'hello', 'version': 1, 'ticket': code['ticket']}).encode() + b'\n'
+
 def connect():
     code = invitation(); stream = socket.socket(socket.AF_UNIX)
     stream.settimeout(5); stream.connect(code['socket'])
-    stream.sendall(json.dumps({'op': 'hello', 'version': 1, 'ticket': code['ticket']}).encode() + b'\n')
+    peer, uid, _ = struct.unpack('3i', stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+    assert (peer, uid) == (broker_pid, os.getuid()), 'wrong live broker'
+    stream.sendall(encode_hello(code))
     reader = stream.makefile('rb')
     ready = json.loads(reader.readline()); assert ready['op'] == 'ready', ready
     return stream, reader, code
@@ -154,6 +160,7 @@ try:
     until(activated, source)
     transaction = json.loads((endpoint / 'transaction').read_text())
     broker_pid = transaction['broker_pid']
+    broker_fd = os.pidfd_open(broker_pid)
     assert transaction['source_pid'] == source[0].pid
     assert transaction['identity']['child_pid'] == shell_pid
     assert transaction['root'] == str(work)
@@ -162,6 +169,24 @@ try:
     broker_env = (pathlib.Path('/proc') / str(broker_pid) / 'environ').read_bytes()
     assert b'AW_FAKE_PROVIDER_SECRET=' not in broker_env
     assert b'AW_TEST_FAKE_KEY=' not in broker_env
+    if mode == 'partition':
+        # Controller saw Ready and a frame. Leave its socket open but send no
+        # more heartbeats: server settlement, not a guessed timeout, is evidence.
+        stream, reader, code = connect()
+        try:
+            assert json.loads(reader.readline())['snapshot']['id'] == transaction['terminal']
+            until(lambda: invitation()['ticket'] != code['ticket'], seconds=9)
+            while reader.readline(): pass  # observed end of that client lifetime
+        finally:
+            reader.close(); stream.close()
+        record = json.loads((endpoint / 'active').read_bytes())['record']
+        assert record['transaction'] == list(hashlib.sha256((endpoint / 'transaction').read_bytes()).digest())
+        assert (record['terminal'], record['epoch']) == (code['terminal'], transaction['epoch'])
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.settimeout(4); stale.connect(code['socket'])
+            stale.sendall(encode_hello(code))
+            with stale.makefile('rb') as r: assert json.loads(r.readline())['op'] == 'error'
+        assert source[0].poll() is None, 'source must still be present and fenced'
     os.write(source[1], b'touch SOURCE_MUST_NOT_EXECUTE\r'); drain(source, .2)
     palette(source, 'terminal-forget')
     until(lambda: b'Forgot' in source[3], source)
@@ -227,9 +252,10 @@ finally:
     for process in processes:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=4)
-    if broker_pid:
-        try: os.kill(broker_pid, signal.SIGKILL)
+    if broker_fd is not None:
+        try: signal.pidfd_send_signal(broker_fd, signal.SIGKILL)
         except ProcessLookupError: pass
+        finally: os.close(broker_fd)
     for master in masters: os.close(master)
     if passed: shutil.rmtree(root)
     else: print('FAILED_FIXTURE', root, flush=True)

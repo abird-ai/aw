@@ -83,7 +83,7 @@ test('Build is an explicit local-terminal saved layout, independent of the activ
 });
 
 test('ActiveTarget retargets only follower Workspace reads while breakout becomes an exact-source pin', () => {
-  assert.match(main,/api\("\/api\/workspace\/target\/capabilities",\s*\{\s*target_id:\s*target\.id\s*\}\)/);
+  assert.match(main,/api\("\/api\/workspace\/target\/capabilities",\s*\{\s*target_id:\s*target\.id\s*\}/);
   assert.match(main,/api\("\/api\/workspace\/target\/action",\s*\{\s*target_id:\s*targetId,\s*command:\s*body\s*\}/);
   assert.match(main,/function installWorkspaceSource\([\s\S]*?followerSnapshot\(\)/);
   assert.match(main,/workspaceViews\.pinDocument\([\s\S]*?workspace-pin:/);
