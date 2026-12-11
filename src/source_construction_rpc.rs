@@ -75,6 +75,13 @@ pub(crate) struct Approvals {
         conflicts_with = "rpc_checkpoint_restore_root"
     )]
     pub checkpoint_restore_approval: Option<PathBuf>,
+    /// Restrict the empty restore root to one checkpoint. Permits private,
+    /// taskless history import into the explicit current Project in its Domain.
+    #[arg(
+        long = "checkpoint-restore-history",
+        requires = "rpc_checkpoint_restore_root"
+    )]
+    pub checkpoint_restore_history: Option<String>,
 }
 
 impl Approvals {
@@ -86,6 +93,7 @@ impl Approvals {
         !self.sandbox_enabled()
             && self.checkpoint_capture_root.is_none()
             && self.checkpoint_restore_approval.is_none()
+            && self.checkpoint_restore_history.is_none()
     }
 
     pub(super) fn create_sandbox(

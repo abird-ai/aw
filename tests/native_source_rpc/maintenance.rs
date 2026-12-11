@@ -175,7 +175,7 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         .checkpoint_restore_baseline(
             &actor,
             &CheckpointRestoreRequest {
-                checkpoint: history.id,
+                checkpoint: history.id.clone(),
                 project: None,
                 title: None,
                 access: AgentHistoryForkAccess::Private,
@@ -1129,6 +1129,120 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         destination_binding.domain_handle
     );
     drop(store);
+    // Separate empty-baseline approval; neither a Git approval nor choosing
+    // a destination in RPC grants permission to import a checkpoint.
+    let empty_root = root.join("history-import");
+    aw_platform::ensure_private_dir(&empty_root).unwrap();
+    let empty_rpc = |session: &str,
+                     branch: &str,
+                     cwd: &Path,
+                     root: &Path,
+                     approved: Option<&str>,
+                     requests: &[Value]| {
+        let mut c = rpc_command(session, branch, "off");
+        c.current_dir(cwd)
+            .arg("--agent-checkpoint-restore-root")
+            .arg(root);
+        if let Some(id) = approved {
+            c.arg("--agent-checkpoint-restore-history").arg(id);
+        }
+        frames(&run_frames(c, requests))
+    };
+    let empty = |root: &Path, approved: Option<&str>, requests: &[Value]| {
+        empty_rpc(
+            &destination_session.id,
+            &destination_branch.id,
+            &destination_controller_root,
+            root,
+            approved,
+            requests,
+        )
+    };
+    let import = frame(
+        "history-import",
+        "checkpoint_restore",
+        json!({"id":history.id,"project":destination_project}),
+    );
+    let request = std::slice::from_ref(&import);
+    reply(
+        &empty(&empty_root, None, request),
+        "history-import",
+        "error",
+    );
+    reply(
+        &empty(&empty_root, Some(checkpoint), request),
+        "history-import",
+        "error",
+    );
+    let rejected = [
+        ("implicit", json!({"id":history.id})),
+        ("wrong-project", json!({"id":history.id,"project":project})),
+        (
+            "shared",
+            json!({"id":history.id,"project":destination_project,"access":"inherit"}),
+        ),
+        (
+            "task",
+            json!({"id":history.id,"project":destination_project,"task":"not imported"}),
+        ),
+    ];
+    let requests: Vec<_> = rejected
+        .iter()
+        .map(|(id, params)| frame(id, "checkpoint_restore", params.clone()))
+        .collect();
+    let denied = empty(&empty_root, Some(&history.id), &requests);
+    for (id, _) in rejected {
+        reply(&denied, id, "error");
+    }
+    let denied = empty_rpc(
+        &other_session.id,
+        &other_branch.id,
+        &other_root,
+        &empty_root,
+        Some(&history.id),
+        &[frame(
+            "cross-domain",
+            "checkpoint_restore",
+            json!({"id":history.id,"project":other_project}),
+        )],
+    );
+    reply(&denied, "cross-domain", "error");
+    // Even exact host selection cannot turn captured sources into history only.
+    reply(
+        &empty(
+            &empty_root,
+            Some(checkpoint),
+            std::slice::from_ref(&cross_request),
+        ),
+        "cross-restore",
+        "error",
+    );
+    let result = empty(&empty_root, Some(&history.id), request);
+    let imported = reply(&result, "history-import", "response");
+    assert_eq!(imported["source_coverage"], "none");
+    assert_eq!(imported["agent"]["project"], destination_project);
+    let store = open();
+    let sandbox = store
+        .sandbox_get(&actor, imported["sandbox"].as_str().unwrap())
+        .unwrap();
+    assert!(sandbox.sources.is_empty());
+    assert_eq!(sandbox.tool_root, empty_root);
+    let agent = store
+        .agent_execution_binding(&actor, imported["agent"]["ref"].as_str().unwrap())
+        .unwrap();
+    assert!(store
+        .actor_queue_list(&actor, agent.session_id())
+        .unwrap()
+        .is_empty());
+    drop(store);
+    assert_eq!(
+        reply(
+            &empty(&absent, Some(&history.id), request),
+            "history-import",
+            "response"
+        ),
+        imported
+    );
     cross_approval["destination_project"] = json!(other_project);
     fs::write(&cross_path, serde_json::to_vec(&cross_approval).unwrap()).unwrap();
     let denied = offline(

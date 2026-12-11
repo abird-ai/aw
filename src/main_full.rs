@@ -8105,16 +8105,20 @@ impl aw::headless::Driver for Host {
                 .agent_execution_binding(&state.caller, &state.current_agent_ref)
                 .and_then(|execution| state.store.session(&state.caller, execution.session_id()))
                 .is_ok_and(|session| session.binding == creator.binding);
-        Some(std::sync::Arc::new(StdioCheckpointRestorePort {
-            baseline: aw_host::checkpoint_baseline::EmptyCheckpointRestore::from_trusted_host(
-                state.store.clone(),
-                state.caller.clone(),
-                state.current_project_ref.clone(),
-                creator.binding.clone(),
-                root.clone(),
-            )
-            .with_initial_task_allowed(recoverable_template),
-        }))
+        let baseline = aw_host::checkpoint_baseline::EmptyCheckpointRestore::from_trusted_host(
+            state.store.clone(),
+            state.caller.clone(),
+            state.current_project_ref.clone(),
+            creator.binding.clone(),
+            root.clone(),
+        )
+        .with_initial_task_allowed(recoverable_template);
+        #[cfg(feature = "workspace")]
+        let baseline = match &self.source_construction.checkpoint_restore_history {
+            Some(id) => baseline.for_history_import(id.clone()),
+            None => baseline,
+        };
+        Some(std::sync::Arc::new(StdioCheckpointRestorePort { baseline }))
     }
     fn checkpoint_delete_port(
         &self,

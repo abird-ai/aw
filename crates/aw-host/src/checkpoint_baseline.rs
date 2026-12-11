@@ -20,6 +20,7 @@ pub struct EmptyCheckpointRestore {
     template: SessionBinding,
     root: PathBuf,
     initial_task_allowed: bool,
+    import_checkpoint: Option<String>,
 }
 
 impl EmptyCheckpointRestore {
@@ -40,6 +41,7 @@ impl EmptyCheckpointRestore {
             template,
             root,
             initial_task_allowed: true,
+            import_checkpoint: None,
         }
     }
 
@@ -49,6 +51,28 @@ impl EmptyCheckpointRestore {
     pub fn with_initial_task_allowed(mut self, allowed: bool) -> Self {
         self.initial_task_allowed = allowed;
         self
+    }
+
+    /// Independently selected checkpoint, not an RPC argument. Narrows this
+    /// port to private taskless import into its explicitly named Project.
+    pub fn for_history_import(mut self, checkpoint: String) -> Self {
+        self.import_checkpoint = Some(checkpoint);
+        self
+    }
+
+    fn require_selection(&self, request: &CheckpointRestoreRequest) -> Result<()> {
+        if let Some(checkpoint) = &self.import_checkpoint {
+            if checkpoint != &request.checkpoint
+                || request.project.as_deref() != Some(self.project.as_str())
+                || request.access != AgentHistoryForkAccess::Private
+                || request.task.is_some()
+            {
+                return Err(Error::Denied(
+                    "restore differs from approved history import",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn require_project(&self, project: &str) -> Result<()> {
@@ -104,6 +128,7 @@ impl EmptyCheckpointRestore {
     }
 
     fn require_task_request(&self, request: &CheckpointRestoreRequest) -> Result<()> {
+        self.require_selection(request)?;
         if request.task.is_none() || request.access != AgentHistoryForkAccess::Private {
             return Err(Error::Denied(
                 "empty-baseline task restore requires private access and the original task",
@@ -126,8 +151,19 @@ impl EmptyCheckpointRestore {
             .source_agent_ref
             .rsplit_once("/a:")
             .ok_or(Error::Storage("checkpoint source Agent identity invalid"))?;
-        self.require_project(source_project)?;
         self.require_project(request.project.as_deref().unwrap_or(source_project))?;
+        if source_project != self.project {
+            let (domain, _) = source_project
+                .split_once("/i:")
+                .ok_or(Error::Storage("checkpoint source Domain missing"))?;
+            if self.import_checkpoint.is_none()
+                || self.project.split_once("/i:").map(|(d, _)| d) != Some(domain)
+            {
+                return Err(Error::Denied(
+                    "checkpoint source outside approved Project or Domain",
+                ));
+            }
+        }
         if checkpoint.lifecycle != CheckpointLifecycle::Live || !checkpoint.sources.is_empty() {
             return Err(Error::Conflict(
                 "restore requires a live checkpoint with no captured sources",
@@ -149,6 +185,7 @@ impl EmptyCheckpointRestore {
         request: &CheckpointRestoreRequest,
         request_id: &str,
     ) -> Result<CheckpointRestoreResult> {
+        self.require_selection(request)?;
         if let Some(result) =
             self.store
                 .checkpoint_replay_restore(&self.actor, request, request_id)?
