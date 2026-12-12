@@ -129,6 +129,105 @@ async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the
 }
 
 #[tokio::test]
+async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+    let trace = std::env::temp_dir().join(format!(
+        "aw-action-reload-{:016x}",
+        getrandom::u64().unwrap()
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&trace)
+        .unwrap();
+    let counts = || fs::read_to_string(&trace).unwrap();
+    let mut opts = options("action");
+    opts.child_args.push(format!("demo={}", trace.display()));
+    let mut registry = ExtensionRegistry::new();
+    let old = install_process_actions(&registry, 0, &opts).await.unwrap();
+    let running = registry.snapshot().unwrap().action(&old[0]).unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        running
+            .run(ctx(&cancel, None), input("exit-without-reply"))
+            .await,
+        Err(Error::Transport(_))
+    ));
+    assert!(!running.is_available());
+    assert!(!registry
+        .snapshot()
+        .unwrap()
+        .action(&old[1])
+        .unwrap()
+        .is_available());
+    assert!(matches!(
+        running.run(ctx(&cancel, None), input("read")).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        registry.remove_action(&old[0], Some(1)),
+        Err(Error::Conflict("native definition still has live users"))
+    ));
+    assert_eq!(counts(), "DI");
+    drop(running);
+    assert_eq!(registry.remove_action(&old[0], Some(1)).unwrap(), 2);
+    assert!(matches!(
+        install_process_actions(&registry, 1, &opts).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(counts(), "DI", "stale selection must not start a process");
+    // A conflict staging the *second* Action must not leak the first.
+    assert!(matches!(
+        install_process_actions(&registry, 2, &opts).await,
+        Err(Error::Conflict("native revision already registered"))
+    ));
+    assert_eq!(registry.revision().unwrap(), 2);
+    assert_eq!(registry.snapshot().unwrap().actions().count(), 1);
+    assert_eq!(registry.remove_action(&old[1], Some(2)).unwrap(), 3);
+    opts.pins[0] = "demo=v2".into();
+    assert!(matches!(
+        install_process_actions(&registry, 3, &opts).await,
+        Err(Error::Denied(
+            "extension manifest does not match selected ID/revision"
+        ))
+    ));
+    assert_eq!(registry.revision().unwrap(), 3);
+    assert_eq!(registry.snapshot().unwrap().actions().count(), 0);
+    opts.pins[0] = "demo=v1".into();
+    let fresh = install_process_actions(&registry, 3, &opts).await.unwrap();
+    assert_eq!((registry.revision().unwrap(), fresh.len()), (4, 2));
+    let snapshot = registry.snapshot().unwrap();
+    for handle in &old {
+        assert!(matches!(
+            snapshot.action(handle),
+            Err(Error::Unavailable(_))
+        ));
+    }
+    let current = snapshot.action(&fresh[0]).unwrap();
+    assert_eq!(
+        counts(),
+        "DIDDD",
+        "every candidate described; none replayed the unacknowledged invocation"
+    );
+    assert!(matches!(
+        current.run(ctx(&cancel, None), input("read")).await,
+        Ok(Err(Fault::PermissionDenied))
+    ));
+    assert_eq!(
+        current
+            .run(ctx(&cancel, Some(&tone())), input("read"))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "brief"
+    );
+    assert_eq!(counts(), "DIDDDII");
+    fs::remove_file(trace).unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn typescript_action_uses_only_the_setting_released_by_the_native_host() {
     let registry = ExtensionRegistry::new();

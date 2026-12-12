@@ -1,13 +1,17 @@
 # Fixed-shape disposable peer for actions.rs; not a general JSON parser.
 IFS= read -r hello || exit 1
+record() { if [ -n "${2:-}" ]; then printf '%s' "$1" >> "$2" || exit 1; fi; }
+record D "${2:-}"
 printf '{"v":3,"id":"h:1","ok":true,"result":%s}\n' "$1"
 previous=absent
 while IFS= read -r root; do
+    record I "${2:-}"
     scope=${root#*'"invocation":"'}; scope=${scope%%\"*}
     host=${root#*'"id":"'}; host=${host%%\"*}
     key=tone
     reqid=c:1
     case $root in
+        *'"input":"exit-without-reply"'*) exit 0;;
         *'"input":"wait"'*) IFS= read -r ignored; exit 1;;
         *'"input":"stale"'*) scope=$previous;;
         *'"input":"other"'*) key=private;;
