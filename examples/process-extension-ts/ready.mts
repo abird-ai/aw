@@ -32,6 +32,20 @@ const handler: EventHandler<number> = {
 const args = argv.slice(2);
 if (!args.length) {
   await serveEventHandler({ name: "ready", revision: "demo.1", handler });
+} else if (args.length === 1 && args[0] === "--with-models") {
+  await serveEventHandler({
+    name: "ready",
+    revision: "demo.4",
+    handler: {
+      ...handler,
+      revision: "v2",
+      requested_ports: ["models_read"],
+      async run(count, ctx) {
+        const { models, selected } = await ctx.models.read();
+        return JSON.stringify({ count, models, selected });
+      },
+    },
+  });
 } else if (args.length === 1 && args[0] === "--two-handlers") {
   await serveHandlerSet({
     name: "ready",

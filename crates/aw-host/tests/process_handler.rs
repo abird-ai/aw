@@ -223,13 +223,25 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
-    run_ready(false).await;
+    run_ready(Ready::Count).await;
 }
 
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn typescript_mixed_peer_routes_named_twins_without_sharing_setting_or_ack() {
-    run_ready(true).await;
+    run_ready(Ready::Mixed).await;
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_handler_model_reads_require_a_live_release_and_do_not_ack() {
+    run_ready(Ready::Models).await;
+}
+
+enum Ready {
+    Count,
+    Mixed,
+    Models,
 }
 
 fn ready_options(revision: &str, argument: Option<&str>) -> Options {
@@ -251,26 +263,26 @@ fn ready_options(revision: &str, argument: Option<&str>) -> Options {
     options
 }
 
-async fn run_ready(mixed: bool) {
+async fn run_ready(offer: Ready) {
     use aw_agent_core::extension_registry::authoring::Action;
     use aw_extensions::{install_process_callbacks, ReleasedSetting, SelectedProcessHandler};
     let (store, actor, agent) = event_source();
     let registry = ExtensionRegistry::new();
-    let options = if mixed {
-        ready_options("demo.2", Some("--with-action"))
-    } else {
-        ready_options("demo.1", None)
+    let (options, revision) = match offer {
+        Ready::Count => (ready_options("demo.1", None), "v1"),
+        Ready::Mixed => (ready_options("demo.2", Some("--with-action")), "v1"),
+        Ready::Models => (ready_options("demo.4", Some("--with-models")), "v2"),
     };
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
     let pin = |role| {
         serde_json::from_value(
-            json!({"owner":"ready","role":role,"id":"report","revision":"v1","contract_version":1}),
+            json!({"owner":"ready","role":role,"id":"report","revision":revision,"contract_version":1}),
         )
         .unwrap()
     };
     let handler = pin("event_handler");
     let schema = std::num::NonZeroU32::new(1).unwrap();
-    let (key, action) = if mixed {
+    let (key, action) = if matches!(offer, Ready::Mixed) {
         let installed = install_process_callbacks(
             &registry,
             0,
@@ -334,14 +346,18 @@ async fn run_ready(mixed: bool) {
             .await,
         Err(Error::Denied("callback input fails selected schema"))
     ));
-    let released = json!({"count":data["count"]}).try_into().unwrap();
-    let report = binding
-        .handler()
-        .invoke(ctx(), released)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.get(), "Ready: 3");
+    let released = json!({"count":data["count"]});
+    if matches!(offer, Ready::Models) {
+        check_handler_model_release(binding.handler(), &actor, &released).await;
+    } else {
+        let report = binding
+            .handler()
+            .invoke(ctx(), released.try_into().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.get(), "Ready: 3");
+    }
     if let Some(action) = action {
         let note = || json!("review").try_into().unwrap();
         let no_release = ProcessInvocation {
@@ -378,6 +394,68 @@ async fn run_ready(mixed: bool) {
             .advanced
     );
     assert_eq!(poll(), EventHandlerPoll::Empty);
+}
+
+async fn check_handler_model_release(
+    handler: &aw_extensions::ProcessHandler,
+    actor: &PrincipalId,
+    data: &serde_json::Value,
+) {
+    use aw_agent_core::{
+        AccountDescriptor, CompletionFuture, DeltaSink, Message, Provider, ProviderAccounts,
+    };
+    struct NoInference;
+    impl Provider for NoInference {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            panic!("Handler model inspection must not run inference")
+        }
+    }
+    let cancel = CancellationToken::new();
+    let ctx = || ProcessInvocation {
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancellation: &cancel,
+        nested_calls: 1,
+        setting: None,
+    };
+    let input = || data.clone().try_into().unwrap();
+    let accounts = ProviderAccounts::new("fixture-site").unwrap();
+    let descriptor = AccountDescriptor::personal(
+        "fixture-account",
+        actor.clone(),
+        "fixture-site",
+        ["draft", "private"].map(String::from),
+    );
+    let install = || {
+        accounts
+            .register(descriptor.clone(), std::sync::Arc::new(NoInference))
+            .unwrap()
+    };
+    let select = || accounts.select(actor, "fixture-account", "draft").unwrap();
+    install();
+    let old = select();
+    let stale = ctx().with_models(actor, &old, &[]).unwrap();
+    accounts.revoke("fixture-account").unwrap();
+    install();
+    let denied = handler.invoke(stale, input()).await.unwrap().unwrap_err();
+    assert_eq!(serde_json::to_value(denied).unwrap(), "permission_denied");
+    let current = select();
+    let output = handler
+        .invoke(ctx().with_models(actor, &current, &[]).unwrap(), input())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(output.get().as_str().unwrap()).unwrap(),
+        json!({"count":3,"models":["draft"],"selected":"draft"})
+    );
+    // The same active Handler and pending delivery do not inherit the last call's model release.
+    let denied = handler.invoke(ctx(), input()).await.unwrap().unwrap_err();
+    assert_eq!(serde_json::to_value(denied).unwrap(), "permission_denied");
 }
 
 #[tokio::test]
