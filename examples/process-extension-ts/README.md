@@ -42,9 +42,20 @@ aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
 
 `DefinitionOffer` accepts the wire protocol’s dynamic roles only. Supply `requested_ports` on callable roles (read-only ports for Views); omit it on Event, State, Setting and Resource declarations. An invalid declaration makes the whole offer fail. The host remains responsible for validating the manifest and compiling schemas.
 
+## Run a text Action under a selected host (ABI 3)
+
+[`greet.mts`](greet.mts) uses [`serveTextActions`](actions.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
+
+Run the Rust-to-Node example test offline:
+
+```sh
+AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --test actions \
+  typescript_action_uses_only_the_setting_released_by_the_native_host -- --exact --ignored
+```
+
 Check the typed authors and the plain-JS child regressions without fetching packages:
 
 ```sh
-deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review,notes}.mts
+deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review,notes,greet}.mts
 node --test examples/process-extension-ts/sdk.test.mjs
 ```

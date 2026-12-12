@@ -615,6 +615,14 @@ Publish a native `extension_registry::authoring::ProcessHook` with `stage.proces
 
 For a mixed ABI 3 manifest, use `serveDefinitionOffer` from the [TypeScript discovery SDK](../../examples/process-extension-ts/discovery.mts). The [notes example](../../examples/process-extension-ts/notes.mts) declares an Event, a versioned State key and an EventHandler in one reply. Handler port requests do not activate delivery or authorize a write. `serveViewOffer` remains available for View-only authors.
 
+### Invoke a pinned ABI 3 Action
+
+For a trusted host, `aw_extensions::install_process_actions(&registry, expected_revision, &options).await?` selects **one** pinned ABI 3 process and installs its entire Action-only offer in one registry publication. An empty or mixed offer installs nothing. Discovery remains separate. Resolve a returned handle with `registry.snapshot()?.action(&handle)?`; invoking it is a host decision, not an Agent Tool grant.
+
+Call the native `Action::run` with a bounded wire `Body` and `ActionInvocation { deadline, cancellation, nested_calls, setting }`. Authorize the input, audience and any effects first. To release one ordinary setting, supply `Some(&ReleasedSetting { key, value })` from already authorized configuration. A requested port does not read the configuration registry. The child must request `settings_get`, echo this invocation’s scope and ask for that exact key; all other ports are denied. A released null means “unset”; `setting: None` releases nothing.
+
+All Actions in the offer share one Process. A busy callback returns conflict rather than queuing a second callback. Cancellation after dispatch, invalid replies and exhausted nested-call credit retire the connection. A correlated `permission_denied` is a returned fault; `unknown_outcome` is returned for inspection and retires the connection. Do not retry an uncertain effect. This path has no nested cross-Action dispatch, durable Handler activation, automatic restart, or OS sandbox. See the [text Action peer](../../examples/process-extension-ts/greet.mts).
+
 ### Suspend only the Handler activation you observed
 
 For delayed host work, call `store.events_handler_prepare_suspend(&definition, &authority, active.activation_generation)?` while the selected Handler is active. Later, `target.suspend(&authority)?` checks the service authority and the original open Store, restore generation, registration and baseline in the suspension transaction. It stops delivery without consuming an outstanding receipt. Use `events_handler_suspend` for an explicit administrative disable by name. Neither API detects Process exit. A restart that reuses the same durable registration and baseline is indistinguishable at this layer; the host must establish fresh executable identity on replacement.

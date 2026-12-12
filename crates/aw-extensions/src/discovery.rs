@@ -11,20 +11,36 @@ pub const DEFINITION_ABI: u32 = wire::ABI as u32;
 /// Inspect every explicitly selected ABI 3 child. Returns only checked offers;
 /// discovery never installs a definition or authorizes a requested port.
 pub async fn inspect_definitions(options: &Options) -> Result<Vec<Manifest>> {
+    let specs = definition_specs(options)?;
+    let mut offers = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (_, manifest) = describe(&spec, |_, _| ()).await?;
+        offers.push(manifest);
+    }
+    Ok(offers)
+}
+
+pub(super) fn definition_specs(options: &Options) -> Result<Vec<Spec>> {
     let (specs, tools, hooks) = options.parsed_for(DEFINITION_ABI)?;
     if !tools.is_empty() || !hooks.is_empty() {
         return Err(Error::Denied(
             "extension discovery cannot grant tools or hooks",
         ));
     }
-    let mut offers = Vec::with_capacity(specs.len());
-    for spec in specs {
-        offers.push(describe(&spec).await?);
-    }
-    Ok(offers)
+    Ok(specs)
 }
 
-async fn describe(spec: &Spec) -> Result<Manifest> {
+pub(super) fn frame<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut bytes = aw_agent_core::limits::bounded_json(value, MAX_FRAME - 1)
+        .map_err(|_| Error::Limit("cannot encode bounded extension frame"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(super) async fn describe(
+    spec: &Spec,
+    mut checked: impl FnMut(jsonschema::Validator, jsonschema::Validator),
+) -> Result<(Io, Manifest)> {
     let request = Request {
         v: wire::ABI,
         id: Token::new("h:1").expect("constant host request ID"),
@@ -33,16 +49,12 @@ async fn describe(spec: &Spec) -> Result<Manifest> {
                 .map_err(|_| Error::Denied("invalid selected extension ID"))?,
         }),
     };
-    let mut bytes = aw_agent_core::limits::bounded_json(&request, MAX_FRAME - 1)
-        .map_err(|_| Error::Protocol("cannot encode extension describe"))?;
-    bytes.push(b'\n');
+    let bytes = frame(&request)?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let frame = timeout_at(deadline, async {
-        let mut io = Io::spawn(spec, deadline).await?;
-        io.exchange(&bytes, deadline).await
-    })
-    .await
-    .map_err(|_| Error::Timeout)??;
+    let mut io = Io::spawn(spec, deadline).await?;
+    let frame = timeout_at(deadline, io.exchange(&bytes, deadline))
+        .await
+        .map_err(|_| Error::Timeout)??;
     let Answer::Manifest(manifest) = Reply::decode_for(&request, &frame)
         .map_err(|_| Error::Protocol("invalid ABI 3 describe reply"))?
     else {
@@ -60,13 +72,15 @@ async fn describe(spec: &Spec) -> Result<Manifest> {
         ));
     }
     for declaration in &manifest.definitions {
-        compile_schema(declaration.input_schema.get())?;
-        compile_schema(declaration.result_schema.get())?;
+        checked(
+            compile_schema(declaration.input_schema.get())?,
+            compile_schema(declaration.result_schema.get())?,
+        );
     }
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    Ok(manifest)
+    Ok((io, manifest))
 }
 
 #[cfg(all(test, unix))]

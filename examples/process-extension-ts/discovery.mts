@@ -37,7 +37,7 @@ export type Definition =
   | (Base & { role: "state"; state: { namespace: string; schema_version: number; semantics: string } });
 export type DefinitionOffer = Identity & { definitions: readonly Definition[] };
 
-function token(value: unknown): string {
+export function token(value: unknown): string {
   check(typeof value === "string" && value.length > 0 && value.length <= 128 && !/[^\w.:-]/u.test(value));
   return value;
 }
@@ -59,7 +59,7 @@ function requested(values: readonly Port[], allowed: readonly Port[]): Port[] {
   return copy;
 }
 const baseFields = ["id", "revision", "contract_version", "input_schema", "result_schema"] as const;
-function prepare(offer: DefinitionOffer) {
+export function prepareOffer(offer: DefinitionOffer) {
   fields(offer, "name", "revision", "definitions");
   const name = token(offer.name), revision = token(offer.revision);
   check(Array.isArray(offer.definitions) && offer.definitions.length <= 64);
@@ -125,22 +125,31 @@ function prepare(offer: DefinitionOffer) {
   return manifest;
 }
 
+export function hostId(id: unknown): bigint {
+  check(typeof id === "string" && /^h:[1-9][0-9]{0,19}$/u.test(id));
+  const n = BigInt(id.slice(2));
+  check(n <= 0xffff_ffff_ffff_ffffn);
+  return n;
+}
+
+export async function answerDescribe(value: unknown, manifest: ReturnType<typeof prepareOffer>) {
+  const req = fields(value, "v", "id", "method", "params");
+  const n = hostId(req.id);
+  check(req.v === 3 && req.method === "describe");
+  const selected = token(fields(req.params, "extension").extension) === manifest.name;
+  await writeFrame(
+    selected
+      ? { v: 3, id: req.id, ok: true, result: manifest }
+      : { v: 3, id: req.id, ok: false, error: "permission_denied" },
+  );
+  return selected ? n : undefined;
+}
+
 /** Answer one host describe. A queued invoke is never serviced, even after a successful offer. */
 export async function serveDefinitionOffer(offer: DefinitionOffer): Promise<void> {
-  const manifest = prepare(offer);
+  const manifest = prepareOffer(offer);
   for await (const frame of frames({ allowCR: false })) {
-    const req = fields(frame, "v", "id", "method", "params");
-    const id = req.id;
-    check(
-      req.v === 3 && req.method === "describe" && typeof id === "string" &&
-        /^h:[1-9][0-9]{0,19}$/u.test(id) && BigInt(id.slice(2)) <= 0xffff_ffff_ffff_ffffn,
-    );
-    const selected = token(fields(req.params, "extension").extension);
-    await writeFrame(
-      selected === manifest.name
-        ? { v: 3, id, ok: true, result: manifest }
-        : { v: 3, id, ok: false, error: "permission_denied" },
-    );
+    await answerDescribe(frame, manifest);
     return;
   }
 }

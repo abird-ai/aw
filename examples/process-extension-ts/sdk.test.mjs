@@ -96,6 +96,39 @@ if (process.argv[2] === "plain-child") {
     }
   });
 
+  test("ABI 3 text Action checks the exact pin and scope and stops on an invalid nested reply", () => {
+    const child = [fileURLToPath(new URL("greet.mts", import.meta.url))];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "greeter" });
+    const definition = { owner: "greeter", role: "action", id: "hello", revision: "r1", contract_version: 1 };
+    const invoke = (id, revision = "r1") =>
+      req(id, "invoke", {
+        definition: { ...definition, revision },
+        invocation: "scope-1",
+        budget: { remaining_ms: 2000, depth: 0, nested_calls: 1 },
+        input: "Ada",
+      });
+    const reply = (invocation) =>
+      JSON.stringify({
+        v: 3,
+        id: "c:1",
+        ok: true,
+        result: { invocation, key: "greeting", value: "Welcome" },
+      }) + "\n";
+    const read = run(hello + invoke("h:2") + reply("scope-1"), child);
+    assert.equal(read.status, 0);
+    assert.deepEqual(read.replies.slice(1), [
+      { v: 3, id: "c:1", method: "ctx.settings.get", params: { invocation: "scope-1", key: "greeting" } },
+      { v: 3, id: "h:2", ok: true, result: "Welcome, Ada!" },
+    ]);
+    const broken = run(hello + invoke("h:2") + reply("wrong-scope") + invoke("h:3"), child);
+    assert.equal(broken.replies.length, 3);
+    assert.deepEqual(broken.replies[2], { v: 3, id: "h:2", ok: false, error: "unknown_outcome" });
+    const wrong = run(hello + invoke("h:2", "old"), child);
+    assert.notEqual(wrong.status, 0);
+    assert.equal(wrong.replies.length, 1);
+  });
+
   test("mixed ABI 3 offer keeps State schema and requested Handler ports separate", () => {
     const describeNotes =
       JSON.stringify({ v: 3, id: "h:1", method: "describe", params: { extension: "notes" } }) + "\n";

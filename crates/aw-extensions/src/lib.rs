@@ -34,7 +34,9 @@ use tokio::{
     sync::Mutex,
 };
 
+mod action;
 mod discovery;
+pub use action::{install_process_actions, ActionInvocation, ProcessAction, ReleasedSetting};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
 
 const ABI: u32 = 2;
@@ -409,6 +411,52 @@ impl Drop for InFlight<'_> {
     }
 }
 impl Client {
+    fn new(io: Io, next: u64) -> Self {
+        Self {
+            io: Mutex::new(Some(io)),
+            next_id: AtomicU64::new(next),
+            dead: AtomicBool::new(false),
+        }
+    }
+
+    fn check_live(&self, io: &mut Option<Io>) -> Result<()> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err(Error::Denied("extension process unavailable"));
+        }
+        if !io
+            .as_ref()
+            .ok_or(Error::Denied("extension process unavailable"))?
+            .accepts_request()?
+        {
+            self.dead.store(true, Ordering::Release);
+            io.take();
+            return Err(Error::Denied("selected extension process exited"));
+        }
+        Ok(())
+    }
+
+    /// Under the I/O lock; no ID or Process retirement for unsent preparation errors.
+    fn dispatch<'a>(
+        &'a self,
+        io: &'a mut Option<Io>,
+        id: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<InFlight<'a>> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        self.next_id.store(
+            id.checked_add(1)
+                .ok_or(Error::Limit("extension request ID exhausted"))?,
+            Ordering::Release,
+        );
+        Ok(InFlight {
+            dead: &self.dead,
+            io,
+            finished: false,
+        })
+    }
+
     fn available(&self) -> bool {
         if self.dead.load(Ordering::Acquire) {
             return false;
@@ -448,24 +496,10 @@ impl Client {
         }
         tokio::time::timeout_at(deadline, async {
             let mut io = self.io.lock().await;
-            if self.dead.load(Ordering::Acquire) {
-                return Err(Error::Denied("extension process unavailable"));
-            }
-            if !io
-                .as_ref()
-                .ok_or(Error::Denied("extension process unavailable"))?
-                .accepts_request()?
-            {
-                self.dead.store(true, Ordering::Release);
-                io.take();
-                return Err(Error::Denied("selected extension process exited"));
-            }
+            self.check_live(&mut io)?;
             // The I/O lock serializes allocation. Preview the ID for encoding;
             // an oversized or expired unsent frame does not consume it.
             let id = self.next_id.load(Ordering::Relaxed);
-            let next = id
-                .checked_add(1)
-                .ok_or(Error::Limit("extension request ID exhausted"))?;
             let mut bytes = aw_agent_core::limits::bounded_json(
                 &Request {
                     v: ABI,
@@ -482,15 +516,7 @@ impl Client {
                 _ => Error::Protocol("cannot serialize extension request"),
             })?;
             bytes.push(b'\n');
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            self.next_id.store(next, Ordering::Release);
-            let mut sent = InFlight {
-                dead: &self.dead,
-                io: &mut io,
-                finished: false,
-            };
+            let mut sent = self.dispatch(&mut io, id, deadline)?;
             let io = sent
                 .io
                 .as_mut()
@@ -515,11 +541,7 @@ impl Client {
 }
 async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let conn = Arc::new(Client {
-        io: Mutex::new(Some(Io::spawn(spec, deadline).await?)),
-        next_id: AtomicU64::new(1),
-        dead: AtomicBool::new(false),
-    });
+    let conn = Arc::new(Client::new(Io::spawn(spec, deadline).await?, 1));
     let manifest = conn
         .call_until("describe", &json!({}), deadline, |v| {
             decode_manifest(v, spec)

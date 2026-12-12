@@ -1,7 +1,7 @@
 //! Data contracts for explicitly selected Process Extension ABI 3. No process,
 //! provider, registry, scope table or grants are created by decoding a frame.
-//! ABI 2 remains separate. The host uses these contracts for explicit ABI 3
-//! discovery only, not callback or nested-port dispatch.
+//! ABI 2 remains separate. Decoding is not installation or dispatch; the
+//! selected host adapter owns connection lifetime, invocation scope and grants.
 
 use crate::{bounded_json::encoded_size, ValidationError};
 use serde::{Deserialize, Deserializer, Serialize};

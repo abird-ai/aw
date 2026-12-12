@@ -214,6 +214,19 @@ pub enum PublicSetting {
     ),
     Text(#[cfg_attr(feature = "schema", schemars(length(max = MAX_SETTING_TEXT)))] String),
 }
+impl PublicSetting {
+    /// Validate a host-released scalar before sizing or serializing its reply.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        require(
+            match self {
+                Self::Text(s) => s.len() <= MAX_SETTING_TEXT && !s.chars().any(char::is_control),
+                Self::Integer(n) => (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n),
+                Self::Boolean(_) => true,
+            },
+            "invalid public setting value",
+        )
+    }
+}
 reply!(SettingsGetReply {
     key: Token,
     // Explicit null means unset; a missing result member is not success.
@@ -398,15 +411,9 @@ impl PortCall {
             Self::SettingsGet { key, .. } => {
                 let r: SettingsGetReply = decode(result)?;
                 r.key.as_str() == key.as_str()
-                    && match r.value {
-                        Some(PublicSetting::Text(s)) => {
-                            s.len() <= MAX_SETTING_TEXT && !s.chars().any(char::is_control)
-                        }
-                        Some(PublicSetting::Integer(n)) => {
-                            (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n)
-                        }
-                        Some(PublicSetting::Boolean(_)) | None => true,
-                    }
+                    && r.value
+                        .as_ref()
+                        .is_none_or(|value| value.validate().is_ok())
             }
             Self::ModelsRead { .. } => {
                 let r: ModelsReadReply = decode(result)?;

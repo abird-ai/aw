@@ -1,0 +1,196 @@
+#![cfg(unix)]
+use aw_agent_core::{
+    extension_registry::{authoring::Action, ExtensionRegistry},
+    CancellationToken, Error,
+};
+use aw_control::process_extension::{Body, Fault, PublicSetting, Token};
+use aw_extensions::{
+    install_process_actions, ActionInvocation, Options, ProcessAction, ReleasedSetting,
+};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+fn options(other: &str) -> Options {
+    let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get"]), decl(other,"plain",&[])]});
+    Options {
+        abi: Some(3),
+        processes: vec!["demo=/bin/sh".into()],
+        pins: vec!["demo=v1".into()],
+        child_args: vec![
+            concat!("demo=", env!("CARGO_MANIFEST_DIR"), "/tests/action_peer.sh").into(),
+            format!("demo={manifest}"),
+        ],
+        ..Default::default()
+    }
+}
+async fn actions() -> Vec<Arc<ProcessAction>> {
+    let registry = ExtensionRegistry::new();
+    let handles = install_process_actions(&registry, 0, &options("action"))
+        .await
+        .unwrap();
+    assert_eq!((registry.revision().unwrap(), handles.len()), (1, 2));
+    let snap = registry.snapshot().unwrap();
+    handles.iter().map(|h| snap.action(h).unwrap()).collect()
+}
+fn ctx<'a>(
+    cancel: &'a CancellationToken,
+    setting: Option<&'a ReleasedSetting>,
+) -> ActionInvocation<'a> {
+    ActionInvocation {
+        cancellation: cancel,
+        setting,
+        nested_calls: 1,
+        deadline: Instant::now() + Duration::from_secs(3),
+    }
+}
+fn input(value: impl Into<Value>) -> Body {
+    Body::new(value.into()).unwrap()
+}
+fn tone() -> ReleasedSetting {
+    ReleasedSetting {
+        key: Token::new("tone").unwrap(),
+        value: Some(PublicSetting::Text("brief".into())),
+    }
+}
+
+#[tokio::test]
+async fn installation_is_atomic_and_settings_are_released_for_one_selected_action_call() {
+    let registry = ExtensionRegistry::new();
+    let mut mixed = options("view");
+    assert!(install_process_actions(&registry, 0, &mixed).await.is_err());
+    mixed.pins.clear();
+    assert!(install_process_actions(&registry, 0, &mixed).await.is_err());
+    assert_eq!(registry.revision().unwrap(), 0);
+    let actions = actions().await;
+    let cancel = CancellationToken::new();
+    let tone = tone();
+    assert!(matches!(
+        actions[0].run(ctx(&cancel, None), input(2)).await,
+        Err(Error::Denied("Action input fails selected schema"))
+    ));
+    assert_eq!(
+        actions[0]
+            .run(ctx(&cancel, Some(&tone)), input("read"))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "brief"
+    );
+    for (action, release, key) in [
+        (0, None, "read"),
+        (0, Some(&tone), "other"),
+        (1, Some(&tone), "read"),
+    ] {
+        assert!(matches!(
+            actions[action].run(ctx(&cancel, release), input(key)).await,
+            Ok(Err(Fault::PermissionDenied))
+        ));
+    }
+    assert!(actions[0].is_available());
+    assert!(matches!(
+        actions[0]
+            .run(ctx(&cancel, Some(&tone)), input("stale"))
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(!actions[1].is_available());
+}
+
+#[tokio::test]
+async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the_original_process()
+{
+    let uncertain = actions().await;
+    assert!(matches!(
+        uncertain[0]
+            .run(ctx(&CancellationToken::new(), None), input("unknown"))
+            .await,
+        Ok(Err(Fault::UnknownOutcome))
+    ));
+    assert!(!uncertain[1].is_available());
+    for (mode, limit) in [
+        ("duplicate", false),
+        ("over-budget", true),
+        ("bad-result", false),
+    ] {
+        let actions = actions().await;
+        let cancel = CancellationToken::new();
+        let tone = tone();
+        let outcome = actions[0].run(ctx(&cancel, Some(&tone)), input(mode)).await;
+        assert!(if limit {
+            matches!(outcome, Err(Error::Limit(_)))
+        } else {
+            matches!(outcome, Err(Error::Protocol(_)))
+        });
+        assert!(!actions[1].is_available());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_action_uses_only_the_setting_released_by_the_native_host() {
+    let registry = ExtensionRegistry::new();
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("greeter={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["greeter=demo.1".into()],
+        child_args: vec![concat!(
+            "greeter=",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/process-extension-ts/greet.mts"
+        )
+        .into()],
+        ..Default::default()
+    };
+    let handles = install_process_actions(&registry, 0, &opts).await.unwrap();
+    let action = registry.snapshot().unwrap().action(&handles[0]).unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        action.run(ctx(&cancel, None), input("Ada")).await,
+        Ok(Err(Fault::PermissionDenied))
+    ));
+    let setting = ReleasedSetting {
+        key: Token::new("greeting").unwrap(),
+        value: Some(PublicSetting::Text("Welcome".into())),
+    };
+    assert_eq!(
+        action
+            .run(ctx(&cancel, Some(&setting)), input("Ada"))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "Welcome, Ada!"
+    );
+}
+
+#[tokio::test]
+async fn busy_process_refuses_reentry_and_inflight_cancellation_retires_all_its_actions() {
+    let actions = actions().await;
+    let cancel = CancellationToken::new();
+    let before = CancellationToken::new();
+    before.cancel();
+    assert!(matches!(
+        actions[0].run(ctx(&before, None), input("wait")).await,
+        Err(Error::Cancelled)
+    ));
+    let mut expired = ctx(&cancel, None);
+    expired.deadline = Instant::now();
+    assert!(matches!(
+        actions[0].run(expired, input("wait")).await,
+        Err(Error::Timeout)
+    ));
+    assert!(actions[1].is_available());
+    let running = actions[0].run(ctx(&cancel, None), input("wait"));
+    tokio::pin!(running);
+    tokio::select! { biased; _ = &mut running => panic!("peer should withhold the reply"), () = std::future::ready(()) => () }
+    assert!(matches!(
+        actions[1].run(ctx(&cancel, None), input("read")).await,
+        Err(Error::Conflict("Action process is busy"))
+    ));
+    cancel.cancel();
+    assert!(matches!(running.await, Err(Error::Cancelled)));
+    assert!(!actions[1].is_available());
+}

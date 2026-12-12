@@ -1,0 +1,31 @@
+# Fixed-shape disposable peer for actions.rs; not a general JSON parser.
+IFS= read -r hello || exit 1
+printf '{"v":3,"id":"h:1","ok":true,"result":%s}\n' "$1"
+previous=absent
+while IFS= read -r root; do
+    scope=${root#*'"invocation":"'}; scope=${scope%%\"*}
+    host=${root#*'"id":"'}; host=${host%%\"*}
+    key=tone
+    reqid=c:1
+    case $root in
+        *'"input":"wait"'*) IFS= read -r ignored; exit 1;;
+        *'"input":"stale"'*) scope=$previous;;
+        *'"input":"other"'*) key=private;;
+        *'"input":"unknown"'*) printf '{"v":3,"id":"%s","ok":false,"error":"unknown_outcome"}\n' "$host"; continue;;
+        *'"input":"bad-result"'*) printf '{"v":3,"id":"%s","ok":true,"result":99}\n' "$host"; continue;;
+    esac
+    previous=$scope
+    ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
+    ask; IFS= read -r reply || exit 1
+    case $root in
+        *'"input":"duplicate"'*) ask; IFS= read -r ignored; exit 1;;
+        *'"input":"over-budget"'*) reqid=c:2; ask; IFS= read -r ignored; exit 1;;
+    esac
+    case $reply in
+        *'"id":"c:1","ok":true'*'"invocation":"'"$scope"'","key":"tone","value":"brief"'*)
+            printf '{"v":3,"id":"%s","ok":true,"result":"brief"}\n' "$host";;
+        *'"id":"c:1","ok":false,"error":"permission_denied"'*)
+            printf '{"v":3,"id":"%s","ok":false,"error":"permission_denied"}\n' "$host";;
+        *) exit 1;;
+    esac
+done
