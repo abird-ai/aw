@@ -421,6 +421,8 @@ The sweep checks the Session owner, current writer and queue/notice ledger befor
 
 A private Notice read is not an ACK. If `actor_notice_ack_read` returns an I/O error, inspect `actor_notice_fact` before retrying. `Read` at the next revision means the ACK committed, not that its encrypted file was removed. Restore the original vault and use `actor_reclaim_retired_custody` for cleanup. An `Unknown` Notice retains its own file pending inspection; neither recovery step redelivers it.
 
+Direct Queue enqueue checks the current writer, recipient, requested revision and queue admission before writing new ciphertext. `actor_queue_update` checks the exact pending revision before opening the existing vault. With the key offline, a stale edit still conflicts; an otherwise valid edit cannot replace the payload until the original vault is available.
+
 A Queue claim opens the existing vault only for a selected Input. An empty mailbox needs no key. If another driver holds the execution root, the Input stays pending; releasing that root does not grant access to its ciphertext. If the key is missing at claim time, the claim and root reservation do not commit. Restore the original material before trying to claim that pending Input again. This is not permission to replay an already claimed Input.
 
 `SessionStore::reconcile_native_turn` and `reconcile_source_turn` can commit an original Input and Queue disposition before returning an error from ciphertext cleanup. Inspect the original facts first. After restoring the original vault, exact reconciliation can finish the missed unlink without repeating the Turn. A changed Agent revision wakes local status readers on commit, independently of cleanup.

@@ -11554,21 +11554,36 @@ fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() -> 
             had_key,
             "a denied or idle claim must not initialize custody"
         );
-        let pending = store.actor_queue_enqueue(
-            &owner,
-            ActorQueueRequest {
-                request_id: name.into(),
-                session_id: session.id.clone(),
-                branch_id: branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: "r9g1a1g1".into(),
-                message_id: 1,
-                writer_epoch: epoch,
-                target: QueueTarget::Auto,
-                priority: 0,
-            },
-            "confidential queue ciphertext",
-        )?;
+        let request = ActorQueueRequest {
+            request_id: name.into(),
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            recipient_site: "local".into(),
+            sender: "r9g1a1g1".into(),
+            message_id: 1,
+            writer_epoch: epoch,
+            target: QueueTarget::Auto,
+            priority: 0,
+        };
+        assert!(matches!(
+            store.actor_queue_enqueue_minted_at_revision(
+                &owner,
+                ActorQueueRequest {
+                    message_id: 0,
+                    ..request.clone()
+                },
+                "not accepted",
+                Some(0),
+            ),
+            Err(Error::Conflict("stale Agent revision"))
+        ));
+        assert_eq!(
+            master.try_exists()?,
+            had_key,
+            "stale Send initialized custody"
+        );
+        let pending =
+            store.actor_queue_enqueue(&owner, request, "confidential queue ciphertext")?;
         Ok((
             InvocationScope {
                 session_id: session.id,
@@ -11585,6 +11600,32 @@ fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() -> 
     };
     std::fs::rename(&master, &held)?;
     let store = SessionStore::open(&temp.0)?;
+    assert!(matches!(
+        store.actor_queue_enqueue(&owner, pending.request.clone(), "duplicate"),
+        Err(Error::Conflict("Actor request ID already used"))
+    ));
+    let edit = |rev| {
+        store.actor_queue_update(
+            &owner,
+            &scope.session_id,
+            &pending.request.request_id,
+            pending.request.writer_epoch,
+            rev,
+            "replacement",
+            0,
+        )
+    };
+    assert!(matches!(
+        edit(pending.revision + 1),
+        Err(Error::Conflict(
+            "queue edit requires exact pending revision"
+        ))
+    ));
+    assert!(matches!(edit(pending.revision), Err(Error::Io(_))));
+    assert_eq!(
+        store.actor_queue_fact(&owner, &scope.session_id, &pending.request.request_id)?,
+        pending
+    );
     assert!(matches!(
         store.actor_queue_claim_next(
             &owner,

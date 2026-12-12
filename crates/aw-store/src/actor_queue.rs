@@ -408,6 +408,22 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     hash.update(entropy);
     Ok(format!("sec_{:x}", hash.finalize()))
 }
+// Caller has admitted this unique reference under the SQLite writer. Only a
+// failed publication can discard the new blob; old custody is untouched.
+fn publish_payload(
+    vault: &impl SecretStore,
+    reference: &str,
+    payload: &str,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    vault.put(reference, payload.as_bytes())?;
+    if let Err(error) = publish() {
+        let _ = vault.delete(reference);
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(crate) fn hash_payload(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
 }
@@ -1098,126 +1114,115 @@ impl SessionStore {
                 "Actor queued text must contain 1..65536 safe bytes",
             ));
         }
-        self.actor_input_writer_fence(owner, &request.session_id, request.writer_epoch)?;
-        let vault = self.local_secret_store()?;
-        let blob_ref = random_secret_ref(&request.session_id, &request.request_id)?;
-        vault.put(&blob_ref, payload.as_bytes())?;
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let generation = conn.process.as_ref().map(|p| p.store_generation);
-            let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if let Some((send, next_turn)) = direct_send {
-                let host = &send.operation;
-                host.authorize_in(&tx, crate::AgentPermission::View)?;
-                if host.queue_replay_in(&tx)?.is_some() {
-                    // Return the original fact to the common caller. The newly
-                    // prepared private blob is discarded after this read-only
-                    // transaction; the original custody is untouched.
-                    let existing = events(&tx, &request.session_id)?
-                        .into_iter()
-                        .rev()
-                        .find(|fact| fact.request.request_id == request.request_id)
-                        .ok_or(Error::Storage("host send lost original queue fact"))?;
-                    db(tx.commit())?;
-                    return Ok((existing, false));
-                }
-                if let Some(next_turn) = next_turn {
-                    send.require_bound_owner(
-                        self,
-                        &tx,
-                        owner,
-                        &request.session_id,
-                        &request.branch_id,
-                        generation
-                            .ok_or(Error::Denied("bound send requires a live Store owner"))?,
-                    )?;
-                    if safe_to_claim(&tx, &request.session_id, &request.branch_id)? != next_turn {
-                        return Err(Error::Conflict(
-                            "foreground Agent has a different next Turn",
-                        ));
-                    }
-                } else {
-                    host.authorize_in(&tx, crate::AgentPermission::Submit)?;
-                }
+        let mut conn = self.connection()?;
+        let generation = conn.process.as_ref().map(|p| p.store_generation);
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
+        if let Some((send, next_turn)) = direct_send {
+            let host = &send.operation;
+            host.authorize_in(&tx, crate::AgentPermission::View)?;
+            if host.queue_replay_in(&tx)?.is_some() {
+                // Return the original fact without opening the vault.
+                let existing = events(&tx, &request.session_id)?
+                    .into_iter()
+                    .rev()
+                    .find(|fact| fact.request.request_id == request.request_id)
+                    .ok_or(Error::Storage("host send lost original queue fact"))?;
+                db(tx.commit())?;
+                return Ok((existing, false));
             }
-            writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-            let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
-            if branch.id != request.branch_id {
-                return Err(Error::Denied(
-                    "queued Input requires its exact Agent branch",
-                ));
-            }
-            request.require_open_for_payload(&tx)?;
-            if let Some(expected) = expected_rev {
-                if crate::agent_owner::revision(&tx, request.recipient())? != expected {
-                    return Err(Error::Conflict("stale Agent revision"));
-                }
-            }
-            let all = events(&tx, &request.session_id)?;
-            if all
-                .iter()
-                .any(|item| item.request.request_id == request.request_id)
-                || collision(&tx, &request.session_id, &request.request_id)?
-            {
-                return Err(Error::Conflict("Actor request ID already used"));
-            }
-            if current_facts(&all, |f| f.request.request_id.as_str())
-                .filter(|f| {
-                    same_recipient(f, &request.branch_id, &request.recipient_site)
-                        && matches!(f.state, QueueState::Pending | QueueState::Claimed)
-                })
-                .count()
-                >= MAX_PENDING_PER_RECIPIENT
-            {
-                return Err(Error::Limit("Actor pending queue capacity reached"));
-            }
-            reserve_audit(&all, 1, future_facts(&all) + 3)?;
-            let last_sequence = max_sequence(&tx, &request.session_id, &request.sender, &all)?;
-            if mint_sequence {
-                request.message_id = last_sequence
-                    .checked_add(1)
-                    .ok_or(Error::Limit("Actor model queued sender sequence exhausted"))?;
-            } else if request.message_id <= last_sequence {
-                return Err(Error::Denied(
-                    "Actor queued source sequence is stale or duplicated",
-                ));
-            }
-            let fact = ActorQueueFact {
-                request,
-                state: QueueState::Pending,
-                revision: 1,
-                payload_sha256: hash_payload(payload.as_bytes()),
-                payload_ref: blob_ref.clone(),
-                claim: None,
-                note: None,
-            };
-            if let Some((_, Some(turn))) = direct_send {
-                let head = next_pending(
-                    all.iter().chain([&fact]),
-                    &fact.request.branch_id,
-                    &fact.request.recipient_site,
-                    turn,
+            if let Some(next_turn) = next_turn {
+                send.require_bound_owner(
+                    self,
+                    &tx,
+                    owner,
+                    &request.session_id,
+                    &request.branch_id,
+                    generation.ok_or(Error::Denied("bound send requires a live Store owner"))?,
                 )?;
-                if head.is_none_or(|head| head.request.request_id != fact.request.request_id) {
+                if safe_to_claim(&tx, &request.session_id, &request.branch_id)? != next_turn {
                     return Err(Error::Conflict(
-                        "another Input is next for this foreground Agent",
+                        "foreground Agent has a different next Turn",
                     ));
                 }
+            } else {
+                host.authorize_in(&tx, crate::AgentPermission::Submit)?;
             }
+        }
+        let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
+        if branch.id != request.branch_id {
+            return Err(Error::Denied(
+                "queued Input requires its exact Agent branch",
+            ));
+        }
+        request.require_open_for_payload(&tx)?;
+        if let Some(expected) = expected_rev {
+            if crate::agent_owner::revision(&tx, request.recipient())? != expected {
+                return Err(Error::Conflict("stale Agent revision"));
+            }
+        }
+        let all = events(&tx, &request.session_id)?;
+        if all
+            .iter()
+            .any(|item| item.request.request_id == request.request_id)
+            || collision(&tx, &request.session_id, &request.request_id)?
+        {
+            return Err(Error::Conflict("Actor request ID already used"));
+        }
+        if current_facts(&all, |f| f.request.request_id.as_str())
+            .filter(|f| {
+                same_recipient(f, &request.branch_id, &request.recipient_site)
+                    && matches!(f.state, QueueState::Pending | QueueState::Claimed)
+            })
+            .count()
+            >= MAX_PENDING_PER_RECIPIENT
+        {
+            return Err(Error::Limit("Actor pending queue capacity reached"));
+        }
+        reserve_audit(&all, 1, future_facts(&all) + 3)?;
+        let last_sequence = max_sequence(&tx, &request.session_id, &request.sender, &all)?;
+        if mint_sequence {
+            request.message_id = last_sequence
+                .checked_add(1)
+                .ok_or(Error::Limit("Actor model queued sender sequence exhausted"))?;
+        } else if request.message_id <= last_sequence {
+            return Err(Error::Denied(
+                "Actor queued source sequence is stale or duplicated",
+            ));
+        }
+        let blob_ref = random_secret_ref(&request.session_id, &request.request_id)?;
+        let fact = ActorQueueFact {
+            request,
+            state: QueueState::Pending,
+            revision: 1,
+            payload_sha256: hash_payload(payload.as_bytes()),
+            payload_ref: blob_ref,
+            claim: None,
+            note: None,
+        };
+        if let Some((_, Some(turn))) = direct_send {
+            let head = next_pending(
+                all.iter().chain([&fact]),
+                &fact.request.branch_id,
+                &fact.request.recipient_site,
+                turn,
+            )?;
+            if head.is_none_or(|head| head.request.request_id != fact.request.request_id) {
+                return Err(Error::Conflict(
+                    "another Input is next for this foreground Agent",
+                ));
+            }
+        }
+        let vault = self.local_secret_store_in(&tx)?;
+        publish_payload(&vault, &fact.payload_ref, payload, || {
             audit_fact(&tx, owner, &fact)?;
             if let Some((send, _)) = direct_send {
                 send.operation.record_in(&tx)?;
             }
             crate::agent_owner::changed(&tx, fact.request.recipient())?;
-            self.commit_and_wake(tx)?;
-            Ok((fact, true))
-        })();
-        if !matches!(&result, Ok((fact, _)) if fact.payload_ref == blob_ref) {
-            // Unique random custody ref, never delete an older accepted blob.
-            // A concurrent host replay returns the original receipt instead.
-            let _ = vault.delete(&blob_ref);
-        }
-        result
+            self.commit_and_wake(tx)
+        })?;
+        Ok((fact, true))
     }
 
     /// Pending edit is a NEW encrypted write-once blob and an immutable
@@ -1244,44 +1249,34 @@ impl SessionStore {
                 "Actor queued edit must be bounded, safe text and priority",
             ));
         }
-        self.actor_input_writer_fence(owner, session, expected_epoch)?;
-        let vault = self.local_secret_store()?;
-        let new_ref = random_secret_ref(session, request_id)?;
-        vault.put(&new_ref, payload.as_bytes())?;
-        let result = (|| {
-            let mut conn = self.connection()?;
-            let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            writer(&tx, owner, session, expected_epoch)?;
-            let all = events(&tx, session)?;
-            let old = latest(&all)
-                .remove(request_id)
-                .ok_or(Error::Denied("queue item does not exist"))?;
-            if old.state != QueueState::Pending || old.revision != expected_revision {
-                return Err(Error::Conflict(
-                    "queue edit requires exact pending revision",
-                ));
-            }
-            old.request.require_open_for_payload(&tx)?;
-            reserve_audit(&all, 1, future_facts(&all))?;
-            let mut next = old.clone();
-            next.revision += 1;
-            next.payload_ref = new_ref.clone();
-            next.payload_sha256 = hash_payload(payload.as_bytes());
-            next.request.priority = priority;
-            audit_fact(&tx, owner, &next)?;
-            db(tx.commit())?;
-            Ok((next, old.payload_ref))
-        })();
-        match result {
-            Ok((updated, old_ref)) => {
-                vault.delete(&old_ref)?;
-                Ok(updated)
-            }
-            Err(error) => {
-                let _ = vault.delete(&new_ref);
-                Err(error)
-            }
+        let mut conn = self.connection()?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(&tx, owner, session, expected_epoch)?;
+        let all = events(&tx, session)?;
+        let old = latest(&all)
+            .remove(request_id)
+            .ok_or(Error::Denied("queue item does not exist"))?;
+        if old.state != QueueState::Pending || old.revision != expected_revision {
+            return Err(Error::Conflict(
+                "queue edit requires exact pending revision",
+            ));
         }
+        old.request.require_open_for_payload(&tx)?;
+        reserve_audit(&all, 1, future_facts(&all))?;
+        let vault = self.existing_local_secret_store()?;
+        let new_ref = random_secret_ref(session, request_id)?;
+        let mut next = old;
+        let retired = std::mem::replace(&mut next.payload_ref, new_ref);
+        next.revision += 1;
+        next.payload_sha256 = hash_payload(payload.as_bytes());
+        next.request.priority = priority;
+        publish_payload(&vault, &next.payload_ref, payload, || {
+            audit_fact(&tx, owner, &next)?;
+            db(tx.commit())
+        })?;
+        drop(conn);
+        vault.delete(&retired)?;
+        Ok(next)
     }
 
     /// AW-P6-10D: a matching `mq_` hash plus a Settled Input is NOT proof
