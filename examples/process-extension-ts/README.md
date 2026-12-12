@@ -55,6 +55,8 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
 
 [`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
 
+[`event-counts.mts`](event-counts.mts) (`counts=demo.1`) accepts a starting checkpoint as text. Its `read` Action calls `ctx.events.read(eventPin, after, 1)` and returns `{cursor, events: [{id, data}]}`. The Rust host needs `aw-extensions/store-events` and a `ReleasedEventPage` for that exact pin, Actor, Agent and checkpoint. A returned cursor is not a grant for another page. This is a read of the authorized typed stream, not a Handler delivery or ACK.
+
 ## Process one released Event (ABI 3)
 
 [`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.

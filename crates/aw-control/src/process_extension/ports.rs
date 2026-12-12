@@ -9,7 +9,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 const MAX_TOOLS: usize = 32;
-const MAX_EVENTS: usize = 256;
+/// Maximum typed Event rows in one ABI 3 read.
+pub const MAX_EVENTS: usize = 256;
 /// Maximum choices in a scoped model projection or UI selection.
 pub const MAX_CHOICES: usize = 32;
 const MAX_UI_TEXT: usize = 4096;

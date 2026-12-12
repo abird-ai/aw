@@ -1,17 +1,20 @@
 // ABI 3 callbacks with bounded text results. Not an Event reader, receipt store or ACK port.
 import { Buffer } from "node:buffer";
 import { answerDescribe, type DefinitionOffer, hostId, prepareOffer, token } from "./discovery.mts";
-import { check, fields, frames, object, writeFrame } from "./stdio.mts";
+import { check, checkValue, fields, frames, object, writeFrame } from "./stdio.mts";
+
+import { type EventPage, type EventPin, eventRead } from "./event-read.mts";
 
 type Scalar = boolean | number | string | null;
-export type CallbackReadPort = "settings_get" | "models_read";
+export type CallbackReadPort = "settings_get" | "models_read" | "events_read";
 export function supportedReadPort(port: unknown): port is CallbackReadPort {
-  return port === "settings_get" || port === "models_read";
+  return port === "settings_get" || port === "models_read" || port === "events_read";
 }
 export type ModelChoices = { models: readonly string[]; selected: string | null };
 export type CallbackContext = {
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
+  events: { read(event: EventPin, after: string, limit: number): Promise<EventPage> };
 };
 function text(value: unknown, max: number): string {
   check(
@@ -30,16 +33,6 @@ function scalar(value: unknown): Scalar {
       (typeof value === "number" && Number.isSafeInteger(value)),
   );
   return value;
-}
-
-function checkInput(value: unknown) {
-  let nodes = 0;
-  function visit(v: unknown, depth: number) {
-    check(depth <= 32 && ++nodes <= 4096);
-    if (v && typeof v === "object") { for (const child of Object.values(v)) visit(child, depth + 1); }
-  }
-  visit(value, 0);
-  check(Buffer.byteLength(JSON.stringify(value)) <= 64 * 1024);
 }
 
 type Run = (ctx: CallbackContext) => string | Promise<string>;
@@ -95,7 +88,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     const end = performance.now() + time, credit = calls;
     let run: Run;
     try {
-      checkInput(p.input);
+      checkValue(p.input, 64 * 1024, 32);
       const parse = decl.definition.role === "event_handler" && prepareHandler ? prepareHandler : prepare;
       run = parse(decl.definition.id, p.input);
     } catch {
@@ -126,7 +119,10 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
         check(r.v === 3 && r.id === id);
         if (r.ok === false) {
           fields(r, "v", "id", "ok", "error");
-          check(r.error === "permission_denied" || r.error === "unavailable");
+          check(
+            r.error === "permission_denied" || r.error === "unavailable" ||
+              (port === "events_read" && r.error === "limit_exceeded"),
+          );
           throw new PortRefusal(r.error);
         }
         fields(r, "v", "id", "ok", "result");
@@ -140,6 +136,12 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
       }
     };
     const ctx: CallbackContext = {
+      events: {
+        read(pin, after, limit) {
+          const page = eventRead(pin, after, limit);
+          return request("events_read", "ctx.events.read", page.params, page.decode);
+        },
+      },
       settings: {
         get(name) {
           const key = token(name);
@@ -185,8 +187,8 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
   }
 }
 class PortRefusal extends Error {
-  readonly code: "permission_denied" | "unavailable";
-  constructor(code: "permission_denied" | "unavailable") {
+  readonly code: "permission_denied" | "unavailable" | "limit_exceeded";
+  constructor(code: "permission_denied" | "unavailable" | "limit_exceeded") {
     super(code);
     this.code = code;
   }

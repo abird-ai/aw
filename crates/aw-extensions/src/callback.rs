@@ -1,7 +1,5 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
-use super::{
-    discovery, model_read::ModelRead, Client, Error, Io, Options, Result, ScopedProcessInvocation,
-};
+use super::{discovery, model_read::ModelRead, Client, Error, Io, Options, Result};
 use aw_agent_core::{CancellationToken, ExtensionRegistry};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
@@ -25,6 +23,24 @@ pub struct ProcessInvocation<'a> {
     pub cancellation: &'a CancellationToken,
     pub nested_calls: u16,
     pub setting: Option<&'a ReleasedSetting>,
+}
+
+/// Host-selected read releases for this invocation only. Plain invocations carry none.
+pub struct ScopedProcessInvocation<'a> {
+    pub(super) base: ProcessInvocation<'a>,
+    pub(super) models: Option<ModelRead<'a>>,
+    #[cfg(feature = "store-events")]
+    pub(super) event_page: Option<Box<super::ReleasedEventPage>>,
+}
+impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
+    fn from(base: ProcessInvocation<'a>) -> Self {
+        Self {
+            base,
+            models: None,
+            #[cfg(feature = "store-events")]
+            event_page: None,
+        }
+    }
 }
 
 pub(super) fn fault_frame(id: Token, error: Fault) -> Result<Vec<u8>> {
@@ -106,7 +122,7 @@ impl Callback {
         call: ScopedProcessInvocation<'_>,
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
-        let ScopedProcessInvocation { base: ctx, models } = call;
+        let ctx = &call.base;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -166,14 +182,16 @@ impl Callback {
             .io
             .as_mut()
             .ok_or(Error::Unavailable("callback process unavailable"))?;
+        let deadline = ctx.deadline;
+        let cancel = ctx.cancellation;
         let answer = tokio::select! { biased;
-            _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            answer = timeout_at(ctx.deadline, self.drive(io, &ctx, models.as_ref(), &request, bytes)) => answer.map_err(|_| Error::Timeout)??,
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            answer = timeout_at(deadline, self.drive(io, call, &request, bytes)) => answer.map_err(|_| Error::Timeout)??,
         };
-        if ctx.cancellation.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if Instant::now() >= ctx.deadline {
+        if Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
         // Preserve a correlated unknown outcome for inspection, but do not
@@ -184,11 +202,16 @@ impl Callback {
     async fn drive(
         &self,
         io: &mut Io,
-        ctx: &ProcessInvocation<'_>,
-        models: Option<&ModelRead<'_>>,
+        call: ScopedProcessInvocation<'_>,
         root: &Request,
         mut frame: Vec<u8>,
     ) -> Result<std::result::Result<Body, Fault>> {
+        let ScopedProcessInvocation {
+            base: ctx,
+            models,
+            #[cfg(feature = "store-events")]
+            mut event_page,
+        } = call;
         let Call::Host(HostCall::Invoke(invoke)) = &root.call else {
             unreachable!()
         };
@@ -232,12 +255,30 @@ impl Callback {
                 return Err(Error::Limit("nested callback calls exhausted"));
             }
             frame = match &call {
+                #[cfg(feature = "store-events")]
+                PortCall::EventsRead {
+                    invocation,
+                    event,
+                    after,
+                    limit,
+                } if invoke
+                    .check_port(&call, &self.declaration, &[Port::EventsRead])
+                    .is_ok() =>
+                {
+                    match event_page.take_if(|page| page.permits(event, after, *limit)) {
+                        Some(page) => {
+                            page.reply(request.id, invocation.clone(), *limit, &ctx)
+                                .await?
+                        }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
                 PortCall::ModelsRead { invocation }
                     if invoke
                         .check_port(&call, &self.declaration, &[Port::ModelsRead])
                         .is_ok() =>
                 {
-                    match models {
+                    match &models {
                         Some(models) => models.reply(request.id, invocation)?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }

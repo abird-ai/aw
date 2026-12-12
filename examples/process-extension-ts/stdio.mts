@@ -18,6 +18,16 @@ export function fields(value: unknown, ...keys: string[]): ObjectValue {
   return obj;
 }
 
+export function checkValue(value: unknown, bytes: number, maxDepth: number) {
+  let nodes = 0;
+  function visit(v: unknown, depth: number) {
+    check(depth <= maxDepth && ++nodes <= 4096);
+    if (v && typeof v === "object") { for (const child of Object.values(v)) visit(child, depth + 1); }
+  }
+  visit(value, 0);
+  check(Buffer.byteLength(JSON.stringify(value)) <= bytes);
+}
+
 // One bounded buffer even for arbitrary byte splits and unterminated lines.
 export async function* frames({ allowCR = true } = {}) {
   const line = Buffer.allocUnsafe(FRAME);

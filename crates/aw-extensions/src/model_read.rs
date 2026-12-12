@@ -1,19 +1,7 @@
 //! Per-invocation model names, never a provider catalog, route or selection grant.
-use super::{discovery, Error, ProcessInvocation, Result};
+use super::{discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation};
 use aw_agent_core::{PrincipalId, ProviderSelection};
 use aw_control::process_extension::{self as wire, Fault, ModelsReadReply, Reply, Token};
-
-/// A host-selected callback with additional caller-authorized read ports.
-/// Plain `ProcessInvocation`s release no model metadata.
-pub struct ScopedProcessInvocation<'a> {
-    pub(super) base: ProcessInvocation<'a>,
-    pub(super) models: Option<ModelRead<'a>>,
-}
-impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
-    fn from(base: ProcessInvocation<'a>) -> Self {
-        Self { base, models: None }
-    }
-}
 
 impl<'a> ProcessInvocation<'a> {
     /// Release only these model names to this callback. All selections must be
@@ -46,8 +34,8 @@ impl<'a> ProcessInvocation<'a> {
             names.push(name);
         }
         Ok(ScopedProcessInvocation {
-            base: self,
             models: Some(ModelRead { current, names }),
+            ..self.into()
         })
     }
 }

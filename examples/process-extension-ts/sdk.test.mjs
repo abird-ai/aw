@@ -4,6 +4,8 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { serveExtension } from "./sdk.mts";
+import { serveTextActions } from "./actions.mts";
+import { eventRead } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
 import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
 
@@ -43,6 +45,24 @@ if (process.argv[2] === "plain-child") {
         },
       },
     },
+  });
+} else if (process.argv[2] === "twice-page") {
+  const pin = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
+  await serveTextActions({
+    name: "probe",
+    revision: "v1",
+    actions: [{
+      id: "read",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: ["events_read"],
+      async run(after, ctx) {
+        const first = await ctx.events.read(pin, after, 1).catch(() => null);
+        if (first?.events[0]?.data.n !== 7) return "missing first page";
+        await ctx.events.read(pin, after, 1);
+        return "two pages";
+      },
+    }],
   });
 } else if (process.argv[2] === "plain-handler") {
   await serveEventHandler({
@@ -115,6 +135,24 @@ if (process.argv[2] === "plain-child") {
       const refused = run(input, program);
       assert.notEqual(refused.status, 0);
       assert.deepEqual(refused.replies, []);
+    }
+  });
+
+  test("Event replies match the requested pin and position and contain only bounded typed rows", () => {
+    const event = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
+    const { decode } = eventRead(event, "start", 2);
+    const item = { id: "id1", data: { n: 7 } };
+    const reply = { invocation: "scope", event, after: "start", cursor: "next", events: [item] };
+    assert.deepEqual(decode(reply), { cursor: "next", events: [item] });
+    for (
+      const change of [
+        { event: { ...event, revision: "v2" } },
+        { after: "other" },
+        { events: [item, item] },
+        { events: [{ ...item, data: { text: "x".repeat(4096) } }] },
+      ]
+    ) {
+      assert.throws(() => decode({ ...reply, ...change }));
     }
   });
 
