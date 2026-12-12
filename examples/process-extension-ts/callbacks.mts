@@ -10,7 +10,16 @@ import {
   readPin,
   token,
 } from "./discovery.mts";
-import { check, checkValue, fields, frames, object, type ObjectValue, writeFrame } from "./stdio.mts";
+import {
+  check,
+  checkValue,
+  fields,
+  frames,
+  object,
+  type ObjectValue,
+  parsedSync,
+  writeFrame,
+} from "./stdio.mts";
 
 import { type EventPage, type EventPin, eventRead } from "./event-read.mts";
 
@@ -77,13 +86,7 @@ export function defineCallback<R extends "action" | "event_handler", T>(role: R,
     result_schema: { type: "string" },
   };
   const prepare: Prepare = (_id, released) => {
-    const value = parse(released);
-    // A pending parse is not validated input. Do not enter run with a Promise.
-    if (value instanceof Promise) {
-      void value.catch(() => {});
-      throw new Error("asynchronous input parser");
-    }
-    check(typeof (value as { then?: unknown } | null)?.then !== "function");
+    const value = parsedSync(parse(released));
     return (ctx) => run(value, ctx);
   };
   return { definition, prepare };

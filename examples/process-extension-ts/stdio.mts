@@ -1,4 +1,4 @@
-// Shared framing only. Each ABI owns its envelope and method checks.
+// Shared framing and input checks. Each ABI owns its envelope and methods.
 import { Buffer } from "node:buffer";
 import { stdin, stdout } from "node:process";
 
@@ -8,6 +8,16 @@ export type ObjectValue = Record<string, unknown>;
 export function check(condition: unknown): asserts condition {
   if (!condition) throw new Error("invalid extension data");
 }
+/** A pending parse is not validated input. Never await an author-supplied thenable. */
+export function parsedSync<T>(value: T): T {
+  if (value instanceof Promise) {
+    void value.catch(() => {});
+    throw new Error("asynchronous input parser");
+  }
+  check(typeof (value as { then?: unknown } | null)?.then !== "function");
+  return value;
+}
+
 export function object(value: unknown): ObjectValue {
   check(typeof value === "object" && value !== null && !Array.isArray(value));
   return value as ObjectValue;

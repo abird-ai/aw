@@ -1,6 +1,16 @@
 // Trusted ABI 2 child SDK. The host validates schemas and owns every grant.
 import { Buffer } from "node:buffer";
-import { check, fields, FRAME, frames, MANIFEST, object, type ObjectValue, writeFrame } from "./stdio.mts";
+import {
+  check,
+  fields,
+  FRAME,
+  frames,
+  MANIFEST,
+  object,
+  type ObjectValue,
+  parsedSync,
+  writeFrame,
+} from "./stdio.mts";
 
 const ARGUMENTS = 64 * 1024;
 type Awaitable<T> = T | Promise<T>;
@@ -20,7 +30,7 @@ export function defineTool<T>(tool: {
 }): Tool {
   const { description, input_schema, parse, run } = tool;
   check(typeof parse === "function" && typeof run === "function");
-  return { description, input_schema, execute: (args, turn) => run(parse(args), turn) };
+  return { description, input_schema, execute: (args, turn) => run(parsedSync(parse(args)), turn) };
 }
 
 const effects = ["read", "write", "process", "control", "unknown"] as const;

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { serveExtension } from "./sdk.mts";
+import { defineTool, serveExtension } from "./sdk.mts";
 import { defineAction, serveActions, serveTextActions } from "./actions.mts";
 import { eventRead } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
@@ -36,14 +36,25 @@ if (process.argv[2] === "plain-child") {
     name: "plain",
     revision: "1",
     tools: {
-      echo: {
+      echo: defineTool({
         description: "test",
         input_schema: { type: "object" },
-        execute({ invalid }) {
-          writeSync(3, "entered\n");
-          return { content: "ok", is_error: invalid ? "not a boolean" : false };
+        parse(args) {
+          if (args.parser === "rejected") return Promise.reject(Error("private parse diagnostic"));
+          if (args.parser === "thenable") {
+            return {
+              then() {
+                writeSync(3, "awaited\n");
+              },
+            };
+          }
+          return args;
         },
-      },
+        run({ invalid }) {
+          writeSync(3, "entered\n");
+          return Promise.resolve({ content: "ok", is_error: invalid ? "not a boolean" : false });
+        },
+      }),
     },
   });
 } else if (process.argv[2] === "twice-page") {
@@ -400,6 +411,24 @@ if (process.argv[2] === "plain-child") {
     );
     assert.equal(status, 0);
     assert.deepEqual(replies.slice(1), [{ v: 2, id: 2, ok: false, result: null }]);
+  });
+
+  test("ABI 2 Tool accepts async run but never enters it with a pending parse", () => {
+    for (const parser of ["rejected", "thenable"]) {
+      const { status, replies, effects } = run(
+        describe + execute(2, {}) + execute(3, { parser }) + execute(4, {}),
+        [
+          fixture,
+          "plain-child",
+        ],
+      );
+      assert.equal(effects, "entered\n", "only the first valid Tool call may reach run");
+      assert.equal(status, 0);
+      assert.deepEqual(replies.slice(1), [
+        { v: 2, id: 2, ok: true, result: { content: "ok", is_error: false } },
+        { v: 2, id: 3, ok: false, result: null },
+      ]);
+    }
   });
 
   test("plain JS: bad result stops the connection; no queued callback or retry", () => {

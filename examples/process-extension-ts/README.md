@@ -15,7 +15,7 @@ aw extension --extension-process "box=$node_bin" --extension-arg "box=$example" 
 
 ## Author a callback
 
-- Pass tool, prompt and hook definitions to `serveExtension`. `defineTool` pairs the tool's JSON Schema with an argument parser and a typed `run` callback. The host validates the entire offer and checks the schema before invocation. The parser narrows the wire object to the author's domain type; it is not a second JSON Schema compiler.
+- Pass tool, prompt and hook definitions to `serveExtension`. `defineTool` pairs the tool's JSON Schema with an argument parser and a typed `run` callback. The host validates the entire offer and checks the schema before invocation. `parse` must return the domain value synchronously; a Promise or thenable stops the connection before `run` and before the next queued call. `run` itself may be async. The parser is not a second JSON Schema compiler.
 - Return `{content, is_error}` from tools, a string from prompt renderers, or a boolean from hooks. `false` vetoes the action without disconnecting. Use `is_error: true` for an expected tool error. A thrown callback or malformed result ends this connection; the SDK does not expose exception text, dispatch a queued successor, or retry.
 - Reserve stdout for the SDK. Requests are serialized, newline-terminated UTF-8 JSON (256 KiB including newline; 128 KiB manifest). The SDK requires increasing positive, safe-integer request IDs and rejects unsafe integers in arguments rather than dispatching on a rounded identity. Use strings for larger domain identifiers.
 - The ABI 2 SDK has no child-to-host capabilities, automatic reload, or durable Event handlers. There is no package installer or second Agent runtime.

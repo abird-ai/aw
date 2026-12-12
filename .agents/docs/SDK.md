@@ -609,6 +609,10 @@ Register a native `extension_registry::authoring::ProviderHook` with `stage.prov
 
 Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. `Veto` returns no prepared launch; `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
 
+### Parse ABI 2 Tool input
+
+For TypeScript `defineTool`, return a validated domain value synchronously from `parse`; put asynchronous work in `run`. A parser that throws or returns a Promise or thenable gets the ABI 2 failure reply. The SDK does not call `run` or dispatch the next queued request. See the [Process author guide](../../examples/process-extension-ts/README.md#author-a-callback).
+
 ### Inspect a Process definition offer
 
 `aw_extensions::inspect_definitions(&options).await?` requires `options.abi = Some(aw_extensions::DEFINITION_ABI)` and explicit process selection. It returns bounded `aw_control::process_extension::Manifest` values after `describe`, identity/pin checks and local compilation of every declaration’s input and result schemas. It neither constructs an Agent nor publishes or activates the declarations. For ABI 2 metadata use `aw_extensions::inspect` as before. The dependency-free [TypeScript View example](../../examples/process-extension-ts/review.mts) serves an ABI 3 offer for one selected name. Its `requested_ports` describe what the View would need, not what the child may call.
