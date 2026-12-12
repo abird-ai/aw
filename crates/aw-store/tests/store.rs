@@ -12204,20 +12204,39 @@ fn aw_p6_9b2b_notice_capacity_and_cross_class_sequence_are_fenced() {
         .workspace_writer(&owner, None, &session.workspace_id)
         .unwrap()
         .writer_epoch;
-    let first = store
-        .actor_notice_prepare(
+    let prepare = |branch: &str, id: &str, sequence| {
+        store.actor_notice_prepare(
             &owner,
-            notice_req(&session.id, &branch.id, epoch, "notice_0", 10),
-            "once",
+            notice_req(&session.id, branch, epoch, id, sequence),
+            "bounded observation",
         )
-        .unwrap();
-    assert!(store
-        .actor_notice_prepare(
-            &owner,
-            notice_req(&session.id, &branch.id, epoch, "notice_seq", 10),
-            "duplicate sequence"
-        )
-        .is_err());
+    };
+    assert!(matches!(
+        prepare("missing_branch", "notice_0", 10),
+        Err(Error::Denied("branch unavailable or not permitted"))
+    ));
+    for name in ["master.key", "items"] {
+        assert!(!tmp.0.join("secrets").join(name).try_exists().unwrap());
+    }
+    let first = prepare(&branch.id, "notice_0", 10).unwrap();
+    without_vault_material(&tmp, || {
+        assert!(matches!(
+            prepare(&branch.id, "notice_0", 11),
+            Err(Error::Conflict("Actor request ID already used"))
+        ));
+        assert!(matches!(
+            prepare(&branch.id, "notice_seq", 10),
+            Err(Error::Denied("Notify sender sequence was reused or stale"))
+        ));
+        // This request is admissible, but the first Notice established vault custody.
+        assert!(
+            matches!(prepare(&branch.id, "notice_1", 11), Err(Error::Denied(message)) if message.contains("restore matching original master key and items"))
+        );
+        assert_eq!(
+            store.actor_notice_list(&owner, &session.id).unwrap(),
+            vec![first.clone()]
+        );
+    });
     assert!(store
         .actor_queue_enqueue(
             &owner,
@@ -12253,27 +12272,14 @@ fn aw_p6_9b2b_notice_capacity_and_cross_class_sequence_are_fenced() {
         )
         .is_err());
     for i in 1..32 {
-        store
-            .actor_notice_prepare(
-                &owner,
-                notice_req(
-                    &session.id,
-                    &branch.id,
-                    epoch,
-                    &format!("notice_{i}"),
-                    i + 10,
-                ),
-                "bounded observation",
-            )
-            .unwrap();
+        prepare(&branch.id, &format!("notice_{i}"), i + 10).unwrap();
     }
-    assert!(store
-        .actor_notice_prepare(
-            &owner,
-            notice_req(&session.id, &branch.id, epoch, "notice_32", 43),
-            "no eviction"
-        )
-        .is_err());
+    without_vault_material(&tmp, || {
+        assert!(matches!(
+            prepare(&branch.id, "notice_32", 43),
+            Err(Error::Limit("unacknowledged Notify capacity reached"))
+        ));
+    });
     assert_eq!(
         store.actor_notice_list(&owner, &session.id).unwrap().len(),
         32
@@ -12292,14 +12298,7 @@ fn aw_p6_9b2b_notice_capacity_and_cross_class_sequence_are_fenced() {
         ActorNoticeState::Inspected
     );
     assert_eq!(
-        store
-            .actor_notice_prepare(
-                &owner,
-                notice_req(&session.id, &branch.id, epoch, "notice_33", 44),
-                "free capacity"
-            )
-            .unwrap()
-            .state,
+        prepare(&branch.id, "notice_33", 44).unwrap().state,
         ActorNoticeState::Prepared
     );
     assert!(store

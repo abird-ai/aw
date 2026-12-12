@@ -421,6 +421,8 @@ For the legacy model Queue disposition, the Store requires the original successf
 
 The sweep checks the Session owner, current writer and queue/notice ledger before opening the vault. With nothing left to reclaim it returns zero counts without needing a key. If a retired reference still needs inspection and the vault material is missing, restore it and retry the sweep; missing custody is not evidence that the file was already removed.
 
+`actor_notice_prepare` checks the writer, branch, request ID, sender sequence and capacity before it opens the vault. A successful `Prepared` receipt records custody only; `Accepted` requires a separate Runtime mailbox receipt. Restoring a missing vault does not deliver a Notice.
+
 A private Notice read is not an ACK. If `actor_notice_ack_read` returns an I/O error, inspect `actor_notice_fact` before retrying. `Read` at the next revision means the ACK committed, not that its encrypted file was removed. Restore the original vault and use `actor_reclaim_retired_custody` for cleanup. An `Unknown` Notice retains its own file pending inspection; neither recovery step redelivers it.
 
 Direct Queue enqueue checks the current writer, recipient, requested revision and queue admission before writing new ciphertext. `actor_queue_update` checks the exact pending revision before opening the existing vault. With the key offline, a stale edit still conflicts; an otherwise valid edit cannot replace the payload until the original vault is available.

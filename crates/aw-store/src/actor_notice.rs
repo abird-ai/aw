@@ -220,75 +220,69 @@ impl SessionStore {
         if body.is_empty() || body.len() > MAX_BODY || body.contains('\0') {
             return Err(Error::Limit("Notify body must contain 1..65536 safe bytes"));
         }
-        self.actor_input_writer_fence(owner, &request.session_id, request.writer_epoch)?;
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
         let process = self.process_identity()?.ok_or(Error::Denied(
             "durable Notify requires a real owner process",
         ))?;
-        let vault = self.local_secret_store()?;
-        let blob = new_blob_ref(&request.session_id, &request.request_id)?;
-        vault.put(&blob, body.as_bytes())?;
-        let result = (|| {
-            let mut c = self.connection()?;
-            let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-            branch_in(&tx, &request.session_id, &request.branch_id)?;
-            let all = events(&tx, &request.session_id)?;
-            if all
+        branch_in(&tx, &request.session_id, &request.branch_id)?;
+        let all = events(&tx, &request.session_id)?;
+        if all
+            .iter()
+            .any(|f| f.request.request_id == request.request_id)
+            || actor_admission::events(&tx, &request.session_id)?
+                .iter()
+                .any(|f| f.admission.request_id == request.request_id)
+            || actor_control::events(&tx, &request.session_id)?
+                .iter()
+                .any(|f| f.admission.request_id == request.request_id)
+            || actor_queue::events(&tx, &request.session_id)?
                 .iter()
                 .any(|f| f.request.request_id == request.request_id)
-                || actor_admission::events(&tx, &request.session_id)?
-                    .iter()
-                    .any(|f| f.admission.request_id == request.request_id)
-                || actor_control::events(&tx, &request.session_id)?
-                    .iter()
-                    .any(|f| f.admission.request_id == request.request_id)
-                || actor_queue::events(&tx, &request.session_id)?
-                    .iter()
-                    .any(|f| f.request.request_id == request.request_id)
-            {
-                return Err(Error::Conflict("Actor request ID already used"));
-            }
-            if all.len() + future_facts(&all) + 3 > MAX_EVENTS {
-                return Err(Error::Limit("Notify audit reserves closure facts"));
-            }
-            if latest(&all)
-                .values()
-                .filter(|f| {
-                    f.request.branch_id == request.branch_id
-                        && f.request.recipient_site == request.recipient_site
-                        && matches!(
-                            f.state,
-                            ActorNoticeState::Prepared
-                                | ActorNoticeState::Accepted
-                                | ActorNoticeState::Unknown
-                        )
-                })
-                .count()
-                >= MAX_LIVE
-            {
-                return Err(Error::Limit("unacknowledged Notify capacity reached"));
-            }
-            if request.message_id <= source_sequence(&tx, &request.session_id, &request.sender)? {
-                return Err(Error::Denied("Notify sender sequence was reused or stale"));
-            }
-            let fact = ActorNoticeFact {
-                request,
-                state: ActorNoticeState::Prepared,
-                revision: 1,
-                payload_sha256: payload_digest(body.as_bytes()),
-                payload_ref: blob.clone(),
-                owner_process_id: process.process_id,
-                owner_store_generation: process.store_generation,
-                note: None,
-            };
-            append(&tx, owner, &fact)?;
-            db(tx.commit())?;
-            Ok(fact)
-        })();
-        if result.is_err() {
-            let _ = vault.delete(&blob);
+        {
+            return Err(Error::Conflict("Actor request ID already used"));
         }
-        result
+        if all.len() + future_facts(&all) + 3 > MAX_EVENTS {
+            return Err(Error::Limit("Notify audit reserves closure facts"));
+        }
+        if latest(&all)
+            .values()
+            .filter(|f| {
+                f.request.branch_id == request.branch_id
+                    && f.request.recipient_site == request.recipient_site
+                    && matches!(
+                        f.state,
+                        ActorNoticeState::Prepared
+                            | ActorNoticeState::Accepted
+                            | ActorNoticeState::Unknown
+                    )
+            })
+            .count()
+            >= MAX_LIVE
+        {
+            return Err(Error::Limit("unacknowledged Notify capacity reached"));
+        }
+        if request.message_id <= source_sequence(&tx, &request.session_id, &request.sender)? {
+            return Err(Error::Denied("Notify sender sequence was reused or stale"));
+        }
+        let blob = new_blob_ref(&request.session_id, &request.request_id)?;
+        let vault = self.local_secret_store_in(&tx)?;
+        let fact = ActorNoticeFact {
+            request,
+            state: ActorNoticeState::Prepared,
+            revision: 1,
+            payload_sha256: payload_digest(body.as_bytes()),
+            payload_ref: blob,
+            owner_process_id: process.process_id,
+            owner_store_generation: process.store_generation,
+            note: None,
+        };
+        vault.put_then_publish(&fact.payload_ref, body.as_bytes(), || {
+            append(&tx, owner, &fact)?;
+            db(tx.commit())
+        })?;
+        Ok(fact)
     }
 
     /// Same-process receipt of the actual Runtime outcome, not an effect
