@@ -11,7 +11,7 @@ use aw_control::{
     event_subject::EventPattern,
     process_extension::{Body, DefinitionRef, Fault, Role, MAX_DEFINITIONS},
 };
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 pub struct ProcessHandler(Callback);
 
@@ -37,6 +37,7 @@ pub async fn install_process_handler(
     )
 }
 
+#[derive(Clone, Copy)]
 pub struct SelectedProcessHandler<'a> {
     pub definition: &'a DefinitionRef,
     pub selector: &'a EventPattern,
@@ -58,52 +59,101 @@ pub async fn install_process_callbacks(
     actions: &[DefinitionRef],
     handler: SelectedProcessHandler<'_>,
 ) -> Result<InstalledProcessCallbacks> {
-    let selected = handler.definition;
-    if selected.role != Role::EventHandler {
-        return Err(Error::Denied("select an EventHandler definition"));
-    }
-    if actions.len() >= MAX_DEFINITIONS {
+    let mut installed =
+        install_process_callback_set(registry, expected_revision, options, actions, &[handler])
+            .await?;
+    Ok(InstalledProcessCallbacks {
+        actions: installed.actions,
+        handler: installed
+            .handlers
+            .pop()
+            .expect("one exact Handler selected"),
+    })
+}
+
+pub struct InstalledProcessCallbackSet {
+    /// Each list is in manifest order. Publication does not activate a cursor.
+    pub actions: Vec<ActionHandle<ProcessAction>>,
+    pub handlers: Vec<EventHandlerKey<ProcessHandler>>,
+}
+
+/// Publish the complete selected offer in the original registry. Each Handler
+/// keeps its own exact pin, selector and delivery schema but shares the Process.
+pub async fn install_process_callback_set(
+    registry: &ExtensionRegistry,
+    expected_revision: u64,
+    options: &Options,
+    actions: &[DefinitionRef],
+    handlers: &[SelectedProcessHandler<'_>],
+) -> Result<InstalledProcessCallbackSet> {
+    let first = handlers
+        .first()
+        .ok_or(Error::Denied("select at least one EventHandler definition"))?;
+    if actions.len().saturating_add(handlers.len()) > MAX_DEFINITIONS {
         return Err(Error::Limit("too many selected callbacks"));
     }
-    let mut required = std::collections::BTreeMap::new();
+    let owner = &first.definition.owner;
+    let mut wanted_actions = BTreeMap::new();
     for pin in actions {
-        if pin.owner != selected.owner
+        if &pin.owner != owner
             || pin.role != Role::Action
-            || required.insert(&pin.id, pin).is_some()
+            || wanted_actions.insert(&pin.id, pin).is_some()
         {
             return Err(Error::Denied("invalid or duplicate selected Action"));
         }
     }
-    let (owner, mut callbacks) =
-        prepare_callbacks(registry, expected_revision, options, Some(&selected.owner)).await?;
-    let mismatch = || Error::Denied("offer differs from selected Handler and Actions");
-    if callbacks.len() != actions.len() + 1 {
-        return Err(mismatch());
-    }
-    let index = callbacks
-        .iter()
-        .position(|c| c.definition() == selected)
-        .ok_or_else(mismatch)?;
-    let executable = callbacks.remove(index);
-    for callback in &callbacks {
-        let def = callback.definition();
-        if required.remove(&def.id) != Some(def) {
-            return Err(mismatch());
+    let mut wanted_handlers = BTreeMap::new();
+    for h in handlers {
+        let pin = h.definition;
+        if &pin.owner != owner
+            || pin.role != Role::EventHandler
+            || wanted_handlers.insert(&pin.id, h).is_some()
+        {
+            return Err(Error::Denied("invalid or duplicate selected Handler"));
         }
     }
-    registry.register(&owner, Some(expected_revision), |stage| {
-        let actions = callbacks
+    let (extension, callbacks) =
+        prepare_callbacks(registry, expected_revision, options, Some(owner)).await?;
+    let mismatch = || Error::Denied("offer differs from selected callbacks");
+    if callbacks.len() != actions.len() + handlers.len() {
+        return Err(mismatch());
+    }
+    let mut selected_actions = Vec::with_capacity(actions.len());
+    let mut selected_handlers = Vec::with_capacity(handlers.len());
+    for callback in callbacks {
+        let def = callback.definition();
+        match def.role {
+            Role::Action if wanted_actions.remove(&def.id) == Some(def) => {
+                selected_actions.push(callback)
+            }
+            Role::EventHandler => {
+                let h = wanted_handlers
+                    .remove(&def.id)
+                    .filter(|h| h.definition == def)
+                    .ok_or_else(mismatch)?;
+                selected_handlers.push((callback, h));
+            }
+            _ => return Err(mismatch()),
+        }
+    }
+    registry.register(&extension, Some(expected_revision), |stage| {
+        let actions = selected_actions
             .into_iter()
             .map(|c| stage_action(stage, c))
             .collect::<Result<_>>()?;
-        executable.require_available()?;
-        let handler = stage.event_handler(
-            selected.id.as_str(),
-            handler.selector.as_str(),
-            handler.delivery_schema.get(),
-            ProcessHandler(executable),
-        )?;
-        Ok(InstalledProcessCallbacks { actions, handler })
+        let handlers = selected_handlers
+            .into_iter()
+            .map(|(c, h)| {
+                c.require_available()?;
+                stage.event_handler(
+                    h.definition.id.as_str(),
+                    h.selector.as_str(),
+                    h.delivery_schema.get(),
+                    ProcessHandler(c),
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(InstalledProcessCallbackSet { actions, handlers })
     })
 }
 

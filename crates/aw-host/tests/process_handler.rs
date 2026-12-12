@@ -513,3 +513,177 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
     );
     assert_eq!(delivery(&unrelated), separate);
 }
+
+#[tokio::test]
+async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume() {
+    use aw_extensions::{install_process_callback_set, SelectedProcessHandler};
+    let (store, actor, agent) = event_source();
+    let registry = ExtensionRegistry::new();
+    let names = ["first", "second"];
+    let pins = names.map(|name| serde_json::from_value(json!({"owner":"review","role":"event_handler","id":name,"revision":"r1","contract_version":1})).unwrap());
+    let selectors = ["#red", "#blue"]
+        .map(|name| EventPattern::from(EventSubject::from_resource_ref(&agent, name).unwrap()));
+    let authorities = names.map(|name| {
+        EventHandlerAuthority::new(actor.clone(), format!("svc:fixture:{name}"), 1).unwrap()
+    });
+    let selected = [0, 1].map(|i| SelectedProcessHandler {
+        definition: &pins[i],
+        selector: &selectors[i],
+        delivery_schema: std::num::NonZeroU32::new(7 + i as u32).unwrap(),
+    });
+    let opts = review_options(
+        &json!({"name":"review","revision":"v1","definitions":pins.each_ref().map(|pin| json!({"definition":pin,"input_schema":{"type":"object"},"result_schema":{"type":"string"},"requested_ports":[]}))}),
+        "pair",
+    );
+    let install = |rev| install_process_callback_set(&registry, rev, &opts, &[], &selected);
+    assert!(
+        install_process_callback_set(&registry, 0, &opts, &[], &[selected[0], selected[0]])
+            .await
+            .is_err()
+    );
+    assert!(install_process_handler(
+        &registry,
+        0,
+        &opts,
+        &pins[0],
+        &selectors[0],
+        selected[0].delivery_schema
+    )
+    .await
+    .is_err());
+    let taken = registry
+        .register("review", Some(0), |s| {
+            s.event_handler("second", selectors[1].as_str(), 8, ())
+        })
+        .unwrap();
+    assert!(matches!(install(1).await, Err(Error::Conflict(_))));
+    assert_eq!(registry.revision().unwrap(), 1);
+    let leaf = registry.event_handlers();
+    // This same install can now succeed: no staged first Handler leaked.
+    leaf.remove(&taken, Some(taken.registration_revision()))
+        .unwrap();
+    let rev = registry.revision().unwrap();
+    let installed =
+        install_process_callback_set(&registry, rev, &opts, &[], &[selected[1], selected[0]])
+            .await
+            .unwrap();
+    assert_eq!(registry.revision().unwrap(), rev + 1);
+    let keys = installed.handlers;
+    let defs = [0, 1].map(|i| keys[i].descriptor());
+    let start = EventHandlerStart::Now;
+    for i in 0..2 {
+        assert_eq!(
+            (&*defs[i].id, defs[i].schema_version, &*defs[i].pattern),
+            (names[i], 7 + i as u32, selectors[i].as_str())
+        );
+        assert!(store
+            .events_handler_poll(&defs[i], &authorities[i])
+            .is_err());
+    }
+    let mut bindings = [0, 1].map(|i| {
+        ProcessHandlerBinding::attach(&store, &registry, &keys[i], &authorities[i], start)
+            .unwrap()
+            .1
+    });
+    for name in ["#red", "#blue"] {
+        store.events_publish(&actor, &agent, name, None).unwrap();
+    }
+    let delivered =
+        |def: &aw_agent_core::EventHandlerDescriptor, auth: &EventHandlerAuthority| match store
+            .events_handler_poll(def, auth)
+            .unwrap()
+        {
+            EventHandlerPoll::Delivery(d) => d,
+            other => panic!("missing receipt: {other:?}"),
+        };
+    let pending = [0, 1].map(|i| delivered(&defs[i], &authorities[i]));
+    assert_ne!(pending[0].event.id, pending[1].event.id);
+    assert_ne!(pending[0].receipt, pending[1].receipt);
+    let cancel = CancellationToken::new();
+    let ctx = || ProcessInvocation {
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancellation: &cancel,
+        nested_calls: 0,
+        setting: None,
+    };
+    let input = |i: usize| json!({"receipt":pending[i].receipt}).try_into().unwrap();
+    assert_eq!(
+        bindings[0]
+            .handler()
+            .invoke(ctx(), input(0))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "received"
+    );
+    let fault = bindings[1]
+        .handler()
+        .invoke(ctx(), input(1))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(fault).unwrap(),
+        json!("unknown_outcome")
+    );
+    assert!(bindings[0].handler().retired().unwrap());
+    assert_eq!(
+        bindings[0]
+            .suspend_if_retired(&authorities[0])
+            .unwrap()
+            .unwrap()
+            .state,
+        EventHandlerState::Suspended
+    );
+    assert_eq!(delivered(&defs[1], &authorities[1]), pending[1]);
+    assert!(bindings[1]
+        .suspend_if_retired(&authorities[1])
+        .unwrap()
+        .is_some());
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(
+            store
+                .events_handler_poll(&defs[i], &authorities[i])
+                .unwrap(),
+            EventHandlerPoll::Suspended
+        );
+        leaf.remove(key, Some(leaf.revision().unwrap())).unwrap();
+    }
+    let fresh = install(registry.revision().unwrap()).await.unwrap();
+    for i in 0..2 {
+        if i == 1 {
+            assert_eq!(
+                store
+                    .events_handler_poll(&defs[i], &authorities[i])
+                    .unwrap(),
+                EventHandlerPoll::Suspended
+            );
+        }
+        let (active, _binding) = ProcessHandlerBinding::attach(
+            &store,
+            &registry,
+            &fresh.handlers[i],
+            &authorities[i],
+            start,
+        )
+        .unwrap();
+        assert_eq!(active.activation_generation, 1);
+        let def = fresh.handlers[i].descriptor();
+        assert_eq!(delivered(&def, &authorities[i]), pending[i]);
+        assert!(store
+            .events_handler_ack(&def, &authorities[i], &pending[1 - i].receipt)
+            .is_err());
+        // The second result is uncertain. Do not run it again or ACK it.
+        if i == 0 {
+            assert!(
+                store
+                    .events_handler_ack(&def, &authorities[i], &pending[i].receipt)
+                    .unwrap()
+                    .advanced
+            );
+        } else {
+            assert_eq!(delivered(&def, &authorities[i]), pending[i]);
+        }
+    }
+}

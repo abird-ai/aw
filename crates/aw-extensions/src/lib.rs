@@ -43,8 +43,8 @@ pub use action::{install_process_actions, ActionInvocation, ProcessAction};
 pub use callback::{ProcessInvocation, ReleasedSetting};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
 pub use handler::{
-    install_process_callbacks, install_process_handler, InstalledProcessCallbacks, ProcessHandler,
-    SelectedProcessHandler,
+    install_process_callback_set, install_process_callbacks, install_process_handler,
+    InstalledProcessCallbackSet, InstalledProcessCallbacks, ProcessHandler, SelectedProcessHandler,
 };
 pub use model_read::ScopedProcessInvocation;
 
