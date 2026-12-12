@@ -118,6 +118,59 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
 }
 
 #[test]
+fn typed_event_data_counts_escaped_bytes_before_committing() {
+    use aw_agent_core::EventTypeRegistry;
+    use serde_json::{json, Value};
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let agent =
+        aw_control::AgentRef::new(create_agent(&store, &actor, &std::env::temp_dir())).unwrap();
+    let registry = EventTypeRegistry::new();
+    let key = registry.register::<Value>("example", "note", 1).unwrap();
+    let reader = registry.reader().unwrap();
+    let publish =
+        |data: &Value| store.events_publish_typed(&reader, &key, &actor, agent.as_str(), data);
+    let tail = || StorePos::tail(&store.connection().unwrap()).unwrap();
+    let before = tail();
+    let quotes = "\"".repeat(2044); // {"v":""} + 4088 escaped bytes
+    assert!(matches!(
+        publish(&json!({"v": format!("{quotes}x")})),
+        Err(Error::Limit("Event data exceeds 4096 bytes"))
+    ));
+    let nested = (0..8).fold(Value::Null, |v, _| json!({"v":v}));
+    assert!(matches!(
+        publish(&json!({"v": nested})),
+        Err(Error::Limit("Event data nesting exceeds 8 levels"))
+    ));
+    assert!(matches!(publish(&Value::Null), Err(Error::Denied(_))));
+    assert_eq!(tail(), before);
+    let exact = json!({"v": quotes});
+    publish(&exact).unwrap();
+    publish(&nested).unwrap();
+    let baseline = page(
+        store
+            .events_read_typed_page(&reader, &key, &actor, &agent, EventReadAfter::Earliest, 2)
+            .unwrap(),
+    );
+    let rows = page(
+        store
+            .events_read_typed_page(
+                &reader,
+                &key,
+                &actor,
+                &agent,
+                EventReadAfter::Checkpoint(baseline.next),
+                2,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        rows.events.into_iter().map(|e| e.data).collect::<Vec<_>>(),
+        [exact, nested]
+    );
+}
+
+#[test]
 fn typed_pages_replay_only_the_selected_schema_under_current_agent_access() {
     use aw_agent_core::EventTypeRegistry;
     #[derive(Debug, PartialEq, Serialize, Deserialize)]

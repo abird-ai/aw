@@ -15,9 +15,6 @@ use aw_agent_core::EventSchemaRef;
 use rusqlite::Connection;
 use std::collections::HashMap;
 
-const MAX_EVENT_DATA_BYTES: usize = 4096;
-const MAX_EVENT_DATA_DEPTH: usize = 8;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EventSourceEvidence {
     pub(crate) agent_ref: String,
@@ -231,31 +228,10 @@ pub(crate) fn candidate_authority(
 }
 
 pub(crate) fn validate_data(data: &serde_json::Value) -> Result<()> {
-    if !data.is_object() {
-        return Err(Error::Denied("Event data must be a JSON object"));
-    }
-    if json_depth(data, 0)? > MAX_EVENT_DATA_DEPTH {
-        return Err(Error::Limit("Event data nesting exceeds 8 levels"));
-    }
-    let encoded =
-        serde_json::to_vec(data).map_err(|_| Error::Storage("cannot encode Event data"))?;
-    if encoded.len() > MAX_EVENT_DATA_BYTES {
-        return Err(Error::Limit("Event data exceeds 4096 bytes"));
-    }
-    Ok(())
-}
-
-fn json_depth(value: &serde_json::Value, depth: usize) -> Result<usize> {
-    if depth > MAX_EVENT_DATA_DEPTH {
-        return Ok(depth);
-    }
-    match value {
-        serde_json::Value::Array(values) => values.iter().try_fold(depth, |max, value| {
-            Ok(max.max(json_depth(value, depth + 1)?))
-        }),
-        serde_json::Value::Object(values) => values.values().try_fold(depth, |max, value| {
-            Ok(max.max(json_depth(value, depth + 1)?))
-        }),
-        _ => Ok(depth),
-    }
+    use aw_control::events::{validate_custom_event_data, CustomEventDataError};
+    validate_custom_event_data(data).map_err(|e| match e {
+        CustomEventDataError::NotObject => Error::Denied("Event data must be a JSON object"),
+        CustomEventDataError::TooDeep => Error::Limit("Event data nesting exceeds 8 levels"),
+        CustomEventDataError::TooLarge => Error::Limit("Event data exceeds 4096 bytes"),
+    })
 }

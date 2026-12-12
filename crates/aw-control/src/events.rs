@@ -10,6 +10,40 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const MAX_EVENT_WAIT_MS: u32 = 30_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomEventDataError {
+    NotObject,
+    TooDeep,
+    TooLarge,
+}
+
+/// Check a custom Event's application payload, not a source Job's EventData or a grant.
+/// Count compact JSON bytes without allocating an encoded copy.
+pub fn validate_custom_event_data(value: &serde_json::Value) -> Result<(), CustomEventDataError> {
+    use serde_json::Value;
+    const MAX_BYTES: usize = 4096;
+    fn visit(value: &Value, depth: u8, left: &mut usize) -> Result<(), CustomEventDataError> {
+        if depth > 8 {
+            return Err(CustomEventDataError::TooDeep);
+        }
+        // Every JSON node occupies at least one byte. Bound shape work on wide inputs too.
+        *left = left.checked_sub(1).ok_or(CustomEventDataError::TooLarge)?;
+        match value {
+            Value::Array(a) => a.iter().try_for_each(|v| visit(v, depth + 1, left)),
+            Value::Object(o) => o.values().try_for_each(|v| visit(v, depth + 1, left)),
+            _ => Ok(()),
+        }
+    }
+    if !value.is_object() {
+        return Err(CustomEventDataError::NotObject);
+    }
+    let mut left = MAX_BYTES;
+    visit(value, 0, &mut left)?;
+    crate::bounded_json::encoded_size(value, MAX_BYTES)
+        .map(|_| ())
+        .map_err(|_| CustomEventDataError::TooLarge)
+}
+
 const fn default_read_limit() -> u16 {
     32
 }

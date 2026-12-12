@@ -286,17 +286,7 @@ fn ui_text(s: &str) -> bool {
 }
 
 fn event_data(data: &Body) -> bool {
-    // R6 custom Event data is a JSON object, canonical encoding <= 4096 bytes, depth <= 8.
-    fn shallow(v: &Value, depth: u8) -> bool {
-        depth <= 8
-            && match v {
-                Value::Object(map) => map.values().all(|v| shallow(v, depth + 1)),
-                Value::Array(a) => a.iter().all(|v| shallow(v, depth + 1)),
-                _ => true,
-            }
-    }
-    let v = data.get();
-    v.is_object() && shallow(v, 0) && crate::bounded_json::encoded_size(v, 4096).is_ok()
+    crate::events::validate_custom_event_data(data.get()).is_ok()
 }
 
 impl PortCall {
