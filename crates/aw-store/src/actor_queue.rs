@@ -1487,144 +1487,119 @@ impl SessionStore {
                 ))
             }
         }
-        self.actor_input_writer_fence(owner, &request.session_id, request.writer_epoch)?;
-        // The original SecretStore encrypts before SQLite acceptance, as in
-        // the existing queue UPDATE. Failed precommit attempts best-effort
-        // unlink only their unique newly created blob.
-        let vault = self.local_secret_store()?;
-        let new_ref = if replacement.is_some() {
-            let reference = random_secret_ref(&request.session_id, &request.intent_id)?;
-            vault.put(&reference, replacement.unwrap_or_default().as_bytes())?;
-            Some(reference)
-        } else {
-            None
-        };
-        let outcome = (|| -> Result<(ActorQueueView, String)> {
-            let mut conn = self.connection()?;
-            let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-            branch_in(&tx, &request.session_id, &request.branch_id)?;
-            // No caller-supplied ToolContext can substitute for the latest
-            // ORIGINAL immutable Input Dispatching fact during this CAS.
-            let origin = actor_admission::events(&tx, &request.session_id)?
-                .into_iter()
-                .rev()
-                .find(|fact| fact.admission.request_id == request.originating_input_request_id)
-                .ok_or(Error::Denied(
-                    "model disposition has no original Input admission",
-                ))?;
-            if origin.state != actor_admission::InputAdmissionState::Dispatching
-                || origin.admission.session_id != request.session_id
-                || origin.admission.branch_id != request.branch_id
-                || origin.admission.writer_epoch != request.writer_epoch
-                || origin.admission.turn_id != request.originating_turn_id
-                || origin.admission.sender != request.sender
-                || origin.admission.target != request.sender
-            {
-                return Err(Error::Denied(
-                    "model disposition must match original running Input",
-                ));
-            }
-            // A string beginning `mq_` is NOT provenance. The target must
-            // literally be the D2A deterministic receipt of an EARLIER,
-            // factually settled original owning Agent Turn in this Session,
-            // branch and exact same Actor generation. A forged queued item
-            // with a model-looking ID cannot be modified as model-owned.
-            let mut historical = BTreeMap::new();
-            for fact in actor_admission::events(&tx, &request.session_id)? {
-                historical.insert(fact.admission.request_id.clone(), fact);
-            }
-            let original_origin = historical
-                .values()
-                .find(|fact| {
-                    fact.state == actor_admission::InputAdmissionState::Settled
-                        && fact.admission.turn_id < request.originating_turn_id
-                        && fact.admission.session_id == request.session_id
-                        && fact.admission.branch_id == request.branch_id
-                        && fact.admission.sender == request.sender
-                        && fact.admission.target == request.sender
-                        && model_queue_request_id(
-                            &request.session_id,
-                            &request.branch_id,
-                            fact.admission.turn_id,
-                        ) == request.target_request_id
-                })
-                .ok_or(Error::Denied(
-                    "model queue target lacks settled original model-enqueue Turn provenance",
-                ))?;
-            let dispositions = model_disposition_events(&tx, &request.session_id)?;
-            if dispositions.len() >= MAX_MODEL_DISPOSITIONS
-                || dispositions.iter().any(|fact| {
-                    fact.request.intent_id == request.intent_id
-                        || (fact.request.branch_id == request.branch_id
-                            && fact.request.originating_turn_id == request.originating_turn_id)
-                })
-            {
-                return Err(Error::Conflict(
-                    "original Turn already committed one model queue disposition",
-                ));
-            }
-            let all = events(&tx, &request.session_id)?;
-            let old = latest(&all)
-                .remove(&request.target_request_id)
-                .ok_or(Error::Denied("model queue target does not exist"))?;
-            if old.request.branch_id != request.branch_id
-                || old.request.recipient_site != request.recipient_site
-                || old.request.sender != request.sender
-                || old.state != QueueState::Pending
-                || old.revision != request.expected_revision
-            {
-                return Err(Error::Conflict(
-                    "model queue target must be same owner, site, and exact Pending revision",
-                ));
-            }
-            // The FIRST immutable queue fact is the Tool's original encrypted
-            // Pending payload, even if a later owner edited its ciphertext.
-            // Verify actual original journal evidence atomically with the new
-            // model disposition; the old mq_ name alone proves nothing.
-            let initial = all
-                .iter()
-                .find(|fact| fact.request.request_id == old.request.request_id)
-                .ok_or(Error::Denied("original model queue creation fact missing"))?;
-            if initial.state != QueueState::Pending
-                || initial.revision != 1
-                || initial.request.target != QueueTarget::Auto
-                || initial.request.priority != 0
-                || initial.request.branch_id != old.request.branch_id
-                || initial.request.recipient_site != old.request.recipient_site
-                || initial.request.sender != old.request.sender
-                || initial.request.message_id != old.request.message_id
-                || !Self::original_model_enqueue_receipt(&tx, owner, original_origin, initial)?
-            {
-                return Err(Error::Denied(
-                    "model queue disposition lacks original successful queue_enqueue Tool receipt",
-                ));
-            }
-            let revision = old
-                .revision
-                .checked_add(1)
-                .ok_or(Error::Limit("model queue target revision exhausted"))?;
-            // Queue service still reserves all claims/acceptance/closure facts.
-            // One separately immutable disposition audit must also fit.
-            reserve_audit(&all, 1, future_facts(&all))?;
-            let mut next = old.clone();
-            next.revision = revision;
-            match request.kind {
-                ModelQueueDispositionKind::Update => {
-                    old.request.require_open_for_payload(&tx)?;
-                    let body = replacement.ok_or(Error::Denied("missing model update text"))?;
-                    next.payload_ref = new_ref
-                        .as_ref()
-                        .ok_or(Error::Storage("missing new encrypted disposition ref"))?
-                        .clone();
-                    next.payload_sha256 = hash_payload(body.as_bytes());
-                    // No model-supplied priority/recipient/Target/sequence.
-                }
-                ModelQueueDispositionKind::Delete => next.state = QueueState::Deleted,
-            }
-            audit_fact(&tx, owner, &next)?;
+        let mut conn = self.connection()?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
+        branch_in(&tx, &request.session_id, &request.branch_id)?;
+        // No caller-supplied ToolContext can substitute for the latest
+        // ORIGINAL immutable Input Dispatching fact during this CAS.
+        let origin = actor_admission::events(&tx, &request.session_id)?
+            .into_iter()
+            .rev()
+            .find(|fact| fact.admission.request_id == request.originating_input_request_id)
+            .ok_or(Error::Denied(
+                "model disposition has no original Input admission",
+            ))?;
+        if origin.state != actor_admission::InputAdmissionState::Dispatching
+            || origin.admission.session_id != request.session_id
+            || origin.admission.branch_id != request.branch_id
+            || origin.admission.writer_epoch != request.writer_epoch
+            || origin.admission.turn_id != request.originating_turn_id
+            || origin.admission.sender != request.sender
+            || origin.admission.target != request.sender
+        {
+            return Err(Error::Denied(
+                "model disposition must match original running Input",
+            ));
+        }
+        // A string beginning `mq_` is NOT provenance. The target must
+        // literally be the D2A deterministic receipt of an EARLIER,
+        // factually settled original owning Agent Turn in this Session,
+        // branch and exact same Actor generation. A forged queued item
+        // with a model-looking ID cannot be modified as model-owned.
+        let mut historical = BTreeMap::new();
+        for fact in actor_admission::events(&tx, &request.session_id)? {
+            historical.insert(fact.admission.request_id.clone(), fact);
+        }
+        let original_origin = historical
+            .values()
+            .find(|fact| {
+                fact.state == actor_admission::InputAdmissionState::Settled
+                    && fact.admission.turn_id < request.originating_turn_id
+                    && fact.admission.session_id == request.session_id
+                    && fact.admission.branch_id == request.branch_id
+                    && fact.admission.sender == request.sender
+                    && fact.admission.target == request.sender
+                    && model_queue_request_id(
+                        &request.session_id,
+                        &request.branch_id,
+                        fact.admission.turn_id,
+                    ) == request.target_request_id
+            })
+            .ok_or(Error::Denied(
+                "model queue target lacks settled original model-enqueue Turn provenance",
+            ))?;
+        let dispositions = model_disposition_events(&tx, &request.session_id)?;
+        if dispositions.len() >= MAX_MODEL_DISPOSITIONS
+            || dispositions.iter().any(|fact| {
+                fact.request.intent_id == request.intent_id
+                    || (fact.request.branch_id == request.branch_id
+                        && fact.request.originating_turn_id == request.originating_turn_id)
+            })
+        {
+            return Err(Error::Conflict(
+                "original Turn already committed one model queue disposition",
+            ));
+        }
+        let all = events(&tx, &request.session_id)?;
+        let old = latest(&all)
+            .remove(&request.target_request_id)
+            .ok_or(Error::Denied("model queue target does not exist"))?;
+        if old.request.branch_id != request.branch_id
+            || old.request.recipient_site != request.recipient_site
+            || old.request.sender != request.sender
+            || old.state != QueueState::Pending
+            || old.revision != request.expected_revision
+        {
+            return Err(Error::Conflict(
+                "model queue target must be same owner, site, and exact Pending revision",
+            ));
+        }
+        // The FIRST immutable queue fact is the Tool's original encrypted
+        // Pending payload, even if a later owner edited its ciphertext.
+        // Verify actual original journal evidence atomically with the new
+        // model disposition; the old mq_ name alone proves nothing.
+        let initial = all
+            .iter()
+            .find(|fact| fact.request.request_id == old.request.request_id)
+            .ok_or(Error::Denied("original model queue creation fact missing"))?;
+        if initial.state != QueueState::Pending
+            || initial.revision != 1
+            || initial.request.target != QueueTarget::Auto
+            || initial.request.priority != 0
+            || initial.request.branch_id != old.request.branch_id
+            || initial.request.recipient_site != old.request.recipient_site
+            || initial.request.sender != old.request.sender
+            || initial.request.message_id != old.request.message_id
+            || !Self::original_model_enqueue_receipt(&tx, owner, original_origin, initial)?
+        {
+            return Err(Error::Denied(
+                "model queue disposition lacks original successful queue_enqueue Tool receipt",
+            ));
+        }
+        let revision = old
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Limit("model queue target revision exhausted"))?;
+        // Queue service still reserves all claims/acceptance/closure facts.
+        // One separately immutable disposition audit must also fit.
+        reserve_audit(&all, 1, future_facts(&all))?;
+        let mut next = old;
+        next.revision = revision;
+        let record = |tx: &rusqlite::Connection, next: &ActorQueueFact| {
+            audit_fact(tx, owner, next)?;
             audit(
-                &tx,
+                tx,
                 &request.session_id,
                 owner,
                 MODEL_DISPOSITION_ACTION,
@@ -1636,28 +1611,26 @@ impl SessionStore {
                 .map_err(|_| {
                     Error::Storage("cannot serialize bounded model disposition receipt")
                 })?,
-            )?;
-            db(tx.commit())?;
-            Ok((ActorQueueView::from(&next), old.payload_ref))
-        })();
-        match outcome {
-            Ok((view, retired)) => {
-                if request.kind == ModelQueueDispositionKind::Delete {
-                    self.signal_event_wake();
-                }
-                // Postcommit unlink errors represent UNCERTAINTY, not a
-                // failed no-effect disposition. The original Tool journal
-                // must require inspection and MUST NOT repeat the request.
-                vault.delete(&retired)?;
-                Ok(view)
-            }
-            Err(error) => {
-                if let Some(reference) = new_ref {
-                    let _ = vault.delete(&reference);
-                }
-                Err(error)
-            }
+            )
+        };
+        if let Some(body) = replacement {
+            next.request.require_open_for_payload(&tx)?;
+            let vault = self.existing_local_secret_store()?;
+            let new_ref = random_secret_ref(&request.session_id, &request.intent_id)?;
+            let retired = std::mem::replace(&mut next.payload_ref, new_ref);
+            next.payload_sha256 = hash_payload(body.as_bytes());
+            publish_payload(&vault, &next.payload_ref, body, || {
+                record(&tx, &next)?;
+                db(tx.commit())
+            })?;
+            drop(conn);
+            vault.delete(&retired)?;
+        } else {
+            next.state = QueueState::Deleted;
+            record(&tx, &next)?;
+            self.commit_queue_retirement(tx, &next)?;
         }
+        Ok(ActorQueueView::from(&next))
     }
 
     /// An owner-only metadata snapshot never returns plaintext. Even the

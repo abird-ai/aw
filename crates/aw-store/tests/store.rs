@@ -14421,37 +14421,64 @@ async fn aw_p6_9d2b_model_delete_rejects_user_and_retains_unrelated_private_cust
     assert!(store
         .actor_queue_model_disposition(&owner, disposition.clone(), Some("smuggled"))
         .is_err());
+    without_vault_material(&temp, || {
+        let update = |rev| {
+            store.actor_queue_model_disposition(
+                &owner,
+                ModelQueueDispositionRequest {
+                    kind: ModelQueueDispositionKind::Update,
+                    expected_revision: rev,
+                    ..disposition.clone()
+                },
+                Some("replacement"),
+            )
+        };
+        assert!(matches!(
+            update(2),
+            Err(Error::Conflict(
+                "model queue target must be same owner, site, and exact Pending revision"
+            ))
+        ));
+        assert!(matches!(update(1), Err(Error::Io(_))));
+        assert_eq!(
+            store
+                .actor_queue_fact(&owner, &session.id, &actual.request.request_id)
+                .unwrap(),
+            actual
+        );
+        assert!(matches!(
+            store.actor_queue_model_disposition(&owner, disposition.clone(), None),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            update(1),
+            Err(Error::Conflict(
+                "original Turn already committed one model queue disposition"
+            ))
+        ));
+    });
+    drop(store);
+    let store = SessionStore::open(&temp.0).unwrap();
     let deleted = store
-        .actor_queue_model_disposition(&owner, disposition.clone(), None)
+        .actor_queue_fact(&owner, &session.id, &actual.request.request_id)
         .unwrap();
-    assert_eq!(deleted.state, QueueState::Deleted);
-    assert_eq!(deleted.revision, 2);
-    assert!(!store
-        .local_secret_store()
-        .unwrap()
-        .exists(&actual.payload_ref)
-        .unwrap());
-    assert!(store
-        .local_secret_store()
-        .unwrap()
-        .exists(&user.payload_ref)
-        .unwrap());
-    assert!(store
-        .actor_queue_model_disposition(&owner, disposition, None)
-        .is_err());
+    assert_eq!((deleted.state, deleted.revision), (QueueState::Deleted, 2));
+    let vault = store.local_secret_store().unwrap();
+    assert!(vault.exists(&actual.payload_ref).unwrap());
+    let sweep = store
+        .actor_reclaim_retired_custody(&owner, &session.id, epoch, 8)
+        .unwrap();
     assert_eq!(
-        store
-            .actor_queue_fact(&owner, &session.id, &actual.request.request_id)
-            .unwrap()
-            .state,
-        QueueState::Deleted
+        (sweep.examined, sweep.unlinked, sweep.already_absent),
+        (1, 1, 0)
     );
+    assert!(!vault.exists(&actual.payload_ref).unwrap());
+    assert!(vault.exists(&user.payload_ref).unwrap());
     assert_eq!(
         store
             .actor_queue_fact(&owner, &session.id, &user.request.request_id)
-            .unwrap()
-            .state,
-        QueueState::Pending
+            .unwrap(),
+        user
     );
 }
 
