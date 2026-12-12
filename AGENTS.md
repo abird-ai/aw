@@ -235,7 +235,7 @@ databases, transcripts, real grants, caches or build outputs.
 - Build the Rust workspace with plain Cargo, also in `nix develop`. Use the
   actual artifact path for probes rather than assuming the primary `target/`.
 - Use `scripts/bootstrap.sh` for the npm-locked `web/` dependencies. Frontend
-  builds and Node tests run from the checkout.
+  builds and Node tests run from the checkout, not from the Nix Cargo fileset.
 - See [Build status](.agents/docs/BUILD-STATUS.md) for the local validation gate
   and for the distinction between cross builds and native execution.
 

@@ -13,7 +13,6 @@ let
     hasCargoLock
     requireLock
     source
-    helperSource
     ;
 
   common = {
@@ -62,7 +61,6 @@ in
     craneLib
     rustToolchain
     source
-    helperSource
     hasCargoLock
     requireLock
     common

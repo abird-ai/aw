@@ -15,6 +15,20 @@ Current work and verified completion belong in the [plan TODO hierarchy](../plan
 
 The architecture and security contracts remain in the live [State](STATE.md), [Database architecture](DATABASE-ARCHITECTURE.md), [SDK](SDK.md), [CLI](CLI.md) and [retry/recovery](LLM-RETRY-RECOVERY.md) documents. Historical phase names do not authorize a new phase, schema change, tag move or parity claim.
 
+## Nix source boundaries
+
+Native and cross packages share the Cargo fileset in
+[`nix/source.nix`](../../nix/source.nix): workspace sources, tests, fixtures and
+migrations; committed `web/dist`; legacy assets still embedded by Rust; and the
+JSX, CSS and `package.json` read by Rust tests. The fileset prunes caches even
+when imported directly from a local tree. Cargo gets `.cargo/config.toml`, not
+the rest of `.cargo/`.
+
+Frontend rebuilds and Node tests run from the checkout with the npm lockfile,
+not from the Cargo fileset. The release assembly helper also runs from the
+checkout: `scripts/build-release-artifacts.sh` consumes `.#release-all` and
+adds `install.sh` and `install.ps1` to the bundle.
+
 ## Local worktree build cache
 
 Use plain Cargo, including in `nix develop`. Leave the primary checkout's warm
