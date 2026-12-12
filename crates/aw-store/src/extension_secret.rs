@@ -236,63 +236,46 @@ impl SessionStore {
                 "extension secret violates registered 1..2048 byte maximum",
             ));
         }
-        self.actor_input_writer_fence(owner, &scope.session_id, scope.writer_epoch)?;
-        let vault = self.local_secret_store()?;
-        let new_ref = random_ref(&scope)?;
-        vault.put(&new_ref, secret)?;
-        let mutation = (|| -> Result<(SecretSettingView, Option<String>)> {
-            let mut conn = self.connection()?;
-            let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            scope_current(&tx, owner, &scope)?;
-            let facts = events(&tx, &scope.session_id)?;
-            let old = latest(&facts);
-            let previous = old.get(&key(&scope));
-            let revision = check_revision(previous, expected_revision)?;
-            let active = old
-                .values()
-                .filter(|f| f.state == SecretSettingState::Active)
-                .count();
-            if previous.is_none_or(|f| f.state != SecretSettingState::Active)
-                && active >= MAX_ACTIVE
-            {
-                return Err(Error::Limit("extension secret active limit reached"));
-            }
-            if facts.len().saturating_add(1 + RESERVED_CLOSURES) > MAX_AUDIT {
-                return Err(Error::Limit(
-                    "extension secret facts have no remaining closure budget",
-                ));
-            }
-            let fact = SecretSettingFact {
-                scope,
-                state: SecretSettingState::Active,
-                revision,
-                blob_ref: Some(new_ref.clone()),
-            };
-            audit_fact(&tx, owner, &fact)?;
-            db(tx.commit())?;
-            Ok((
-                SecretSettingView::from(&fact),
-                previous.and_then(|f| f.blob_ref.clone()),
-            ))
-        })();
-        match mutation {
-            Ok((view, previous)) => {
-                // It was committed before any old ciphertext is touched. If
-                // unlink/sync fails caller gets uncertainty; owner-only sweep
-                // can later remove *ledger-proven retired* refs.
-                if let Some(old) = previous {
-                    vault.delete(&old)?;
-                }
-                Ok(view)
-            }
-            Err(error) => {
-                // Failed before a fact was written; best effort cleanup.
-                // Power loss may still orphan this unreferenced item; NEVER
-                // sweep arbitrary files from the global credentials vault.
-                let _ = vault.delete(&new_ref);
-                Err(error)
-            }
+        let mut conn = self.connection()?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        scope_current(&tx, owner, &scope)?;
+        let facts = events(&tx, &scope.session_id)?;
+        let old = latest(&facts);
+        let previous = old.get(&key(&scope));
+        let revision = check_revision(previous, expected_revision)?;
+        let active = old
+            .values()
+            .filter(|f| f.state == SecretSettingState::Active)
+            .count();
+        if previous.is_none_or(|f| f.state != SecretSettingState::Active) && active >= MAX_ACTIVE {
+            return Err(Error::Limit("extension secret active limit reached"));
         }
+        if facts.len().saturating_add(1 + RESERVED_CLOSURES) > MAX_AUDIT {
+            return Err(Error::Limit(
+                "extension secret facts have no remaining closure budget",
+            ));
+        }
+        let vault = if previous.is_some() {
+            self.existing_local_secret_store()?
+        } else {
+            self.local_secret_store_in(&tx)?
+        };
+        let new_ref = random_ref(&scope)?;
+        let fact = SecretSettingFact {
+            scope,
+            state: SecretSettingState::Active,
+            revision,
+            blob_ref: Some(new_ref.clone()),
+        };
+        vault.put_then_publish(&new_ref, secret, || {
+            audit_fact(&tx, owner, &fact)?;
+            db(tx.commit())
+        })?;
+        drop(conn);
+        if let Some(retired) = previous.and_then(|f| f.blob_ref.as_deref()) {
+            vault.delete(retired)?;
+        }
+        Ok(SecretSettingView::from(&fact))
     }
     /// Exact revision-fenced RESET. Facts remain append-only; previous
     /// ciphertext becomes retired only after the new Removed fact commits.

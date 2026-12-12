@@ -11021,6 +11021,17 @@ mod tests {
         .unwrap();
         assert_eq!(placed.revision, 1);
         assert!(placed.configured);
+        let other_store = SessionStore::in_memory().unwrap();
+        assert!(matches!(
+            crate::extension_secrets::read(
+                &other_store,
+                &fixture.owner,
+                &registry,
+                "trusted.vault",
+                "credential"
+            ),
+            Err(Error::Denied("live Agent Service belongs to another Store"))
+        ));
         assert_eq!(
             crate::extension_secrets::read(
                 &fixture.store,

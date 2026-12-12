@@ -7,7 +7,15 @@ use aw_store::{SecretSettingScope, SecretSettingView, SessionStore};
 use aw_ui_extension::settings::{SettingKind, SettingsRegistry};
 use zeroize::Zeroizing;
 
-fn scope(owner: &Service, extension: &str, name: &str) -> Result<SecretSettingScope> {
+fn scope(
+    store: &SessionStore,
+    owner: &Service,
+    extension: &str,
+    name: &str,
+) -> Result<SecretSettingScope> {
+    if !owner.shares_store(store) {
+        return Err(Error::Denied("live Agent Service belongs to another Store"));
+    }
     owner.verify_rpc_state()?;
     let (_, session, branch, site, writer_epoch) = owner.bound_peer_scope();
     Ok(SecretSettingScope {
@@ -42,7 +50,7 @@ pub fn set(
     secret: &[u8],
 ) -> Result<SecretSettingView> {
     let max = maximum(registry, extension, name)?;
-    let bound = scope(owner, extension, name)?;
+    let bound = scope(store, owner, extension, name)?;
     let (principal, ..) = owner.bound_peer_scope();
     store.extension_secret_set(principal, bound, expected_revision, max, secret)
 }
@@ -56,7 +64,7 @@ pub fn read(
     name: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
     maximum(registry, extension, name)?;
-    let bound = scope(owner, extension, name)?;
+    let bound = scope(store, owner, extension, name)?;
     let (principal, ..) = owner.bound_peer_scope();
     store.extension_secret_read(principal, &bound)
 }
@@ -69,7 +77,7 @@ pub fn reset(
     expected_revision: u64,
 ) -> Result<SecretSettingView> {
     maximum(registry, extension, name)?;
-    let bound = scope(owner, extension, name)?;
+    let bound = scope(store, owner, extension, name)?;
     let (principal, ..) = owner.bound_peer_scope();
     store.extension_secret_reset(principal, bound, expected_revision)
 }
@@ -81,7 +89,7 @@ pub fn view(
     name: &str,
 ) -> Result<Option<SecretSettingView>> {
     maximum(registry, extension, name)?;
-    let bound = scope(owner, extension, name)?;
+    let bound = scope(store, owner, extension, name)?;
     let (principal, ..) = owner.bound_peer_scope();
     store.extension_secret_view(principal, &bound)
 }
@@ -92,7 +100,7 @@ pub fn list(
     owner: &Service,
     registry: &SettingsRegistry,
 ) -> Result<Vec<SecretSettingView>> {
-    let bound = scope(owner, "secret_scope", "list")?;
+    let bound = scope(store, owner, "secret_scope", "list")?;
     let (principal, ..) = owner.bound_peer_scope();
     Ok(store
         .extension_secret_list(principal, &bound)?
@@ -101,7 +109,7 @@ pub fn list(
         .collect())
 }
 pub fn reclaim_retired(store: &SessionStore, owner: &Service, limit: usize) -> Result<usize> {
-    let bound = scope(owner, "secret_scope", "reclaim")?;
+    let bound = scope(store, owner, "secret_scope", "reclaim")?;
     let (principal, ..) = owner.bound_peer_scope();
     store.extension_secret_reclaim_retired(principal, &bound, limit)
 }

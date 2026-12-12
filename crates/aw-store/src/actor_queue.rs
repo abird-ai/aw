@@ -408,21 +408,6 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     hash.update(entropy);
     Ok(format!("sec_{:x}", hash.finalize()))
 }
-// Caller has admitted this unique reference under the SQLite writer. Only a
-// failed publication can discard the new blob; old custody is untouched.
-fn publish_payload(
-    vault: &impl SecretStore,
-    reference: &str,
-    payload: &str,
-    publish: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    vault.put(reference, payload.as_bytes())?;
-    if let Err(error) = publish() {
-        let _ = vault.delete(reference);
-        return Err(error);
-    }
-    Ok(())
-}
 
 pub(crate) fn hash_payload(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
@@ -1214,7 +1199,7 @@ impl SessionStore {
             }
         }
         let vault = self.local_secret_store_in(&tx)?;
-        publish_payload(&vault, &fact.payload_ref, payload, || {
+        vault.put_then_publish(&fact.payload_ref, payload.as_bytes(), || {
             audit_fact(&tx, owner, &fact)?;
             if let Some((send, _)) = direct_send {
                 send.operation.record_in(&tx)?;
@@ -1270,7 +1255,7 @@ impl SessionStore {
         next.revision += 1;
         next.payload_sha256 = hash_payload(payload.as_bytes());
         next.request.priority = priority;
-        publish_payload(&vault, &next.payload_ref, payload, || {
+        vault.put_then_publish(&next.payload_ref, payload.as_bytes(), || {
             audit_fact(&tx, owner, &next)?;
             db(tx.commit())
         })?;
@@ -1619,7 +1604,7 @@ impl SessionStore {
             let new_ref = random_secret_ref(&request.session_id, &request.intent_id)?;
             let retired = std::mem::replace(&mut next.payload_ref, new_ref);
             next.payload_sha256 = hash_payload(body.as_bytes());
-            publish_payload(&vault, &next.payload_ref, body, || {
+            vault.put_then_publish(&next.payload_ref, body.as_bytes(), || {
                 record(&tx, &next)?;
                 db(tx.commit())
             })?;

@@ -131,6 +131,22 @@ pub struct LocalSecretStore {
 }
 
 impl LocalSecretStore {
+    /// For a fresh, writer-admitted reference only. On publication failure,
+    /// discard this write best-effort; never touch prior custody.
+    pub(crate) fn put_then_publish(
+        &self,
+        reference: &str,
+        bytes: &[u8],
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.put(reference, bytes)?;
+        if let Err(error) = publish() {
+            let _ = self.delete(reference);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn open(state_dir: &Path) -> Result<Self> {
         if !aw_platform::secure_private_files_supported() {
             return Err(Error::Denied(

@@ -12743,6 +12743,9 @@ fn extension_secret_reset_with_vault_offline_retires_only_the_original_setting()
         extension: "fixture".into(),
         name: "retiring".into(),
     };
+    let set = |rev| store.extension_secret_set(&owner, scope.clone(), rev, 64, b"replacement");
+    assert!(matches!(set(Some(1)), Err(Error::Conflict(_))));
+    assert_eq!(store.extension_secret_view(&owner, &scope)?, None);
     assert_eq!(
         store.extension_secret_reclaim_retired(&owner, &scope, 1)?,
         0
@@ -12757,6 +12760,8 @@ fn extension_secret_reset_with_vault_offline_retires_only_the_original_setting()
     let active = store.extension_secret_set(&owner, scope.clone(), None, 64, b"first")?;
     store.extension_secret_set(&owner, peer.clone(), None, 64, b"second")?;
     without_vault_material(&temp, || {
+        assert!(matches!(set(None), Err(Error::Conflict(_))));
+        assert!(matches!(set(Some(active.revision)), Err(Error::Io(_))));
         assert_eq!(
             store.extension_secret_view(&owner, &scope).unwrap(),
             Some(active.clone())
