@@ -1,4 +1,5 @@
 import { argv } from "node:process";
+import { type ActionContext, defineAction } from "./actions.mts";
 import {
   defineEventHandler,
   type EventHandler,
@@ -70,20 +71,40 @@ if (!args.length) {
     ],
   });
 } else {
-  check(args.length === 1 && args[0] === "--with-action");
+  const typed = args[0] === "--typed-action";
+  check(args.length === 1 && (typed || args[0] === "--with-action"));
+  const action = {
+    id: "report",
+    revision: "v1",
+    contract_version: 1,
+    requested_ports: ["settings_get"] as const,
+    async run(note: string, ctx: ActionContext) {
+      const prefix = await ctx.settings.get("prefix");
+      return `${typeof prefix === "string" ? prefix : "Note"}: ${note}`;
+    },
+  };
   await serveActionHandler({
     name: "ready",
-    revision: "demo.2",
+    revision: typed ? "demo.5" : "demo.2",
     handler,
-    actions: [{
-      id: "report",
-      revision: "v1",
-      contract_version: 1,
-      requested_ports: ["settings_get"],
-      async run(note, ctx) {
-        const prefix = await ctx.settings.get("prefix");
-        return `${typeof prefix === "string" ? prefix : "Note"}: ${note}`;
-      },
-    }],
+    actions: [
+      typed
+        ? defineAction({
+          ...action,
+          revision: "v2",
+          input_schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["title"],
+            properties: { title: { type: "string", minLength: 1, maxLength: 80 } },
+          },
+          parse(input) {
+            const { title } = fields(input, "title");
+            check(typeof title === "string" && title.length > 0 && title.length <= 80);
+            return title;
+          },
+        })
+        : action,
+    ],
   });
 }

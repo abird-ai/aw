@@ -1,9 +1,10 @@
 // Typed ABI 3 EventHandlers. The selecting host owns the selector, receipt and ACK.
 import { collectCallbacks, defineCallback, serveCallbacks, type TypedCallback } from "./callbacks.mts";
-import { prepareTextActions, type TextActions } from "./actions.mts";
+import { type ActionMember, defineTextAction } from "./actions.mts";
 import { check, fields } from "./stdio.mts";
 
 export type EventHandler<T> = TypedCallback<T>;
+type MixedOffer = { name: string; revision: string; actions: readonly ActionMember[] };
 
 /** Parse the released input before entering run. Neither callback result nor return is a durable ACK. */
 export async function serveEventHandler<T>(
@@ -19,7 +20,7 @@ export async function serveEventHandler<T>(
 }
 
 /** One atomic offer. An Action and the Handler may have the same extension-local ID. */
-export async function serveActionHandler<T>(offer: TextActions & { handler: EventHandler<T> }) {
+export async function serveActionHandler<T>(offer: MixedOffer & { handler: EventHandler<T> }) {
   fields(offer, "name", "revision", "actions", "handler");
   check(Array.isArray(offer.actions) && offer.actions.length > 0);
   return await serveHandlerSet({
@@ -32,7 +33,7 @@ export async function serveActionHandler<T>(offer: TextActions & { handler: Even
 
 /** Each prepared Handler keeps its typed parse/run pair, independent of its siblings' input types. */
 export async function serveHandlerSet(
-  offer: TextActions & { handlers: readonly ReturnType<typeof defineEventHandler>[] },
+  offer: MixedOffer & { handlers: readonly ReturnType<typeof defineEventHandler>[] },
 ) {
   fields(offer, "name", "revision", "actions", "handlers");
   check(
@@ -42,7 +43,13 @@ export async function serveHandlerSet(
   const { definitions: handlers, prepare: dispatch } = collectCallbacks("event_handler", offer.handlers);
   const identity = { name: offer.name, revision: offer.revision };
   if (!offer.actions.length) return await serveCallbacks({ ...identity, definitions: handlers }, dispatch);
-  const actions = prepareTextActions(offer.actions);
+  const actions = collectCallbacks(
+    "action",
+    Array.from(
+      offer.actions,
+      (member: ActionMember) => "definition" in member ? member : defineTextAction(member),
+    ),
+  );
   await serveCallbacks(
     { ...identity, definitions: [...actions.definitions, ...handlers] },
     actions.prepare,

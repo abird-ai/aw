@@ -348,6 +348,33 @@ if (process.argv[2] === "plain-child") {
     assert.deepEqual(outcome.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "invalid_argument" }]);
   });
 
+  test("same-named typed Action and Handler refuse each other's input before requesting ports", () => {
+    const child = [fileURLToPath(new URL("ready.mts", import.meta.url)), "--typed-action"];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "ready" });
+    const invoke = (id, role, input) =>
+      req(id, "invoke", {
+        definition: {
+          owner: "ready",
+          id: "report",
+          role,
+          revision: role === "action" ? "v2" : "v1",
+          contract_version: 1,
+        },
+        invocation: `scope-${id}`,
+        budget: { remaining_ms: 2000, nested_calls: 1, depth: 0 },
+        input,
+      });
+    for (const [role, wrong] of [["action", { count: 3 }], ["event_handler", { title: "review" }]]) {
+      const outcome = run(
+        hello + invoke("h:2", role, wrong) + invoke("h:3", "event_handler", { count: 3 }),
+        child,
+      );
+      assert.equal(outcome.status, 0);
+      assert.deepEqual(outcome.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "invalid_argument" }]);
+    }
+  });
+
   test("mixed ABI 3 offer keeps State schema and requested Handler ports separate", () => {
     const describeNotes =
       JSON.stringify({ v: 3, id: "h:1", method: "describe", params: { extension: "notes" } }) + "\n";

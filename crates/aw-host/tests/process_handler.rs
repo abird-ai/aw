@@ -244,9 +244,16 @@ async fn typescript_handler_model_reads_require_a_live_release_and_do_not_ack() 
     run_ready(Ready::Models).await;
 }
 
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_typed_action_and_handler_keep_their_input_and_grants() {
+    run_ready(Ready::TypedMixed).await;
+}
+
 enum Ready {
     Count,
     Mixed,
+    TypedMixed,
     Models,
 }
 
@@ -279,23 +286,25 @@ async fn run_ready(offer: Ready) {
     let (options, revision) = match offer {
         Ready::Count => (ready_options("demo.1", None), "v1"),
         Ready::Mixed => (ready_options("demo.2", Some("--with-action")), "v1"),
+        Ready::TypedMixed => (ready_options("demo.5", Some("--typed-action")), "v1"),
         Ready::Models => (ready_options("demo.4", Some("--with-models")), "v2"),
     };
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
-    let pin = |role| {
+    let pin = |role, revision| {
         serde_json::from_value(
             json!({"owner":"ready","role":role,"id":"report","revision":revision,"contract_version":1}),
         )
         .unwrap()
     };
-    let handler = pin("event_handler");
+    let handler = pin("event_handler", revision);
     let schema = std::num::NonZeroU32::new(1).unwrap();
-    let (key, action) = if matches!(offer, Ready::Mixed) {
+    let typed_action = matches!(offer, Ready::TypedMixed);
+    let (key, action) = if matches!(offer, Ready::Mixed | Ready::TypedMixed) {
         let installed = install_process_callbacks(
             &registry,
             0,
             &options,
-            &[pin("action")],
+            &[pin("action", if typed_action { "v2" } else { "v1" })],
             SelectedProcessHandler {
                 definition: &handler,
                 selector: &selector,
@@ -381,7 +390,23 @@ async fn run_ready(offer: Ready) {
         ));
 
         // The same Process still serves the separately released sibling Action.
-        let note = || json!("review").try_into().unwrap();
+        if typed_action {
+            assert!(matches!(
+                action
+                    .run(ctx(), json!({"count":3}).try_into().unwrap())
+                    .await,
+                Err(Error::Denied("callback input fails selected schema"))
+            ));
+        }
+        let note = || {
+            (if typed_action {
+                json!({"title":"review"})
+            } else {
+                json!("review")
+            })
+            .try_into()
+            .unwrap()
+        };
         let no_release = ProcessInvocation {
             nested_calls: 1,
             ..ctx()

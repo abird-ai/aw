@@ -92,6 +92,8 @@ aw extension --extension-abi 3 --extension-process "ready=$node_bin" \
   --extension-arg 'ready=--with-action' --extension-pin ready=demo.2 --output-json
 ```
 
+`serveActionHandler` and `serveHandlerSet` also accept `defineAction(...)` entries alongside text Actions. In `ready.mts --typed-action` (`ready=demo.5`), Action `report@v2` parses `{title: "review"}` and Handler `report@v1` parses `{count: 3}`. Each rejects the other’s input. Only the Action requests `prefix`; returning `Operator: review` does not ACK the Handler’s Event.
+
 Check the typed authors and the plain-JS child regressions without fetching packages:
 
 ```sh

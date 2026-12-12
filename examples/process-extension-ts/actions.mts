@@ -18,6 +18,7 @@ type TextAction = {
   run: (input: string, ctx: ActionContext) => string | Promise<string>;
 };
 export type TextActions = { name: string; revision: string; actions: readonly TextAction[] };
+export type ActionMember = TextAction | ReturnType<typeof defineAction>;
 
 export function defineAction<T>(action: TypedCallback<T>) {
   return defineCallback("action", action);
@@ -39,20 +40,19 @@ export async function serveTextActions(offer: TextActions) {
   await serveCallbacks({ name: offer.name, revision: offer.revision, definitions }, prepare);
 }
 
+export function defineTextAction(action: TextAction) {
+  fields(action, "id", "revision", "contract_version", "requested_ports", "run");
+  return defineAction({
+    ...action,
+    input_schema: { type: "string" },
+    parse(value) {
+      check(typeof value === "string");
+      return value;
+    },
+  });
+}
+
 export function prepareTextActions(actions: readonly TextAction[]) {
   check(Array.isArray(actions) && actions.length > 0 && actions.length <= 64);
-  return collectCallbacks(
-    "action",
-    Array.from(actions, (a: TextAction) => {
-      fields(a, "id", "revision", "contract_version", "requested_ports", "run");
-      return defineAction({
-        ...a,
-        input_schema: { type: "string" },
-        parse(value) {
-          check(typeof value === "string");
-          return value;
-        },
-      });
-    }),
-  );
+  return collectCallbacks("action", Array.from(actions, defineTextAction));
 }
