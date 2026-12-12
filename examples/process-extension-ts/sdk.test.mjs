@@ -181,6 +181,25 @@ if (process.argv[2] === "plain-child") {
     assert.equal(wrong.replies.length, 1);
   });
 
+  test("typed Handler set refuses another Handler's input before running the next callback", () => {
+    const child = [fileURLToPath(new URL("ready.mts", import.meta.url)), "--two-handlers"];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const describe = req("h:1", "describe", { extension: "ready" });
+    const invoke = (id, name, input) =>
+      req(id, "invoke", {
+        definition: { owner: "ready", role: "event_handler", id: name, revision: "v1", contract_version: 1 },
+        invocation: `scope-${id}`,
+        budget: { remaining_ms: 2000, nested_calls: 0, depth: 0 },
+        input,
+      });
+    const outcome = run(
+      describe + invoke("h:2", "title", { count: 3 }) + invoke("h:3", "report", { count: 3 }),
+      child,
+    );
+    assert.equal(outcome.status, 0);
+    assert.deepEqual(outcome.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "invalid_argument" }]);
+  });
+
   test("mixed ABI 3 offer keeps State schema and requested Handler ports separate", () => {
     const describeNotes =
       JSON.stringify({ v: 3, id: "h:1", method: "describe", params: { extension: "notes" } }) + "\n";

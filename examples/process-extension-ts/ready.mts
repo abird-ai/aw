@@ -1,5 +1,11 @@
 import { argv } from "node:process";
-import { type EventHandler, serveActionHandler, serveEventHandler } from "./handlers.mts";
+import {
+  defineEventHandler,
+  type EventHandler,
+  serveActionHandler,
+  serveEventHandler,
+  serveHandlerSet,
+} from "./handlers.mts";
 import { check, fields } from "./stdio.mts";
 
 // The host releases only count. No Event subject, receipt, settings or ACK capability.
@@ -26,6 +32,29 @@ const handler: EventHandler<number> = {
 const args = argv.slice(2);
 if (!args.length) {
   await serveEventHandler({ name: "ready", revision: "demo.1", handler });
+} else if (args.length === 1 && args[0] === "--two-handlers") {
+  await serveHandlerSet({
+    name: "ready",
+    revision: "demo.3",
+    actions: [],
+    handlers: [
+      defineEventHandler(handler),
+      defineEventHandler({
+        id: "title",
+        revision: "v1",
+        contract_version: 1,
+        input_schema: { type: "string", minLength: 1, maxLength: 80 },
+        requested_ports: [],
+        parse(released) {
+          check(typeof released === "string" && released.length > 0 && released.length <= 80);
+          return released;
+        },
+        run(title) {
+          return `Title: ${title}`;
+        },
+      }),
+    ],
+  });
 } else {
   check(args.length === 1 && args[0] === "--with-action");
   await serveActionHandler({

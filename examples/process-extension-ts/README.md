@@ -66,6 +66,8 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-host --features
   --test process_handler typescript_handler_receives_only_released_count_and_does_not_ack -- --exact --ignored
 ```
 
+For more than one Handler, wrap each definition in `defineEventHandler({ …, parse, run })`. `run` receives the type returned by its own `parse`, even if sibling Handlers take different types. Pass the resulting Handlers to `serveHandlerSet({ name, revision, actions: [], handlers })`. The `ready` example's `--two-handlers` mode (`ready=demo.3`) accepts `{count}` for `report` and a string for `title`; neither reads or ACKs an Event.
+
 For a mixed offer, pass `--with-action` to the same peer and pin `ready=demo.2`. [`serveActionHandler`](handlers.mts) advertises both roles on one connection. Here **both** are named `report`: the Handler parses an object and receives no ports; the text Action requests `settings_get` for a separately released prefix. The host uses `install_process_callbacks` with both pins; discovery alone runs neither callback.
 
 ```sh

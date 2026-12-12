@@ -232,14 +232,10 @@ async fn typescript_mixed_peer_routes_named_twins_without_sharing_setting_or_ack
     run_ready(true).await;
 }
 
-async fn run_ready(mixed: bool) {
-    use aw_agent_core::extension_registry::authoring::Action;
-    use aw_extensions::{install_process_callbacks, ReleasedSetting, SelectedProcessHandler};
-    let (store, actor, agent) = event_source();
-    let registry = ExtensionRegistry::new();
+fn ready_options(revision: &str, argument: Option<&str>) -> Options {
     let mut options = Options {
         abi: Some(3),
-        pins: vec!["ready=demo.1".into()],
+        pins: vec![format!("ready={revision}")],
         processes: vec![format!("ready={}", std::env::var("AW_NODE").unwrap())],
         child_args: vec![concat!(
             "ready=",
@@ -248,6 +244,22 @@ async fn run_ready(mixed: bool) {
         )
         .into()],
         ..Default::default()
+    };
+    options
+        .child_args
+        .extend(argument.map(|arg| format!("ready={arg}")));
+    options
+}
+
+async fn run_ready(mixed: bool) {
+    use aw_agent_core::extension_registry::authoring::Action;
+    use aw_extensions::{install_process_callbacks, ReleasedSetting, SelectedProcessHandler};
+    let (store, actor, agent) = event_source();
+    let registry = ExtensionRegistry::new();
+    let options = if mixed {
+        ready_options("demo.2", Some("--with-action"))
+    } else {
+        ready_options("demo.1", None)
     };
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
     let pin = |role| {
@@ -259,8 +271,6 @@ async fn run_ready(mixed: bool) {
     let handler = pin("event_handler");
     let schema = std::num::NonZeroU32::new(1).unwrap();
     let (key, action) = if mixed {
-        options.pins[0] = "ready=demo.2".into();
-        options.child_args.push("ready=--with-action".into());
         let installed = install_process_callbacks(
             &registry,
             0,
@@ -686,4 +696,76 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
             assert_eq!(delivered(&def, &authorities[i]), pending[i]);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_handler_set_keeps_two_parsers_and_returns_separate() {
+    use aw_extensions::{install_process_callback_set, SelectedProcessHandler};
+    let (store, actor, agent) = event_source();
+    let registry = ExtensionRegistry::new();
+    let opts = ready_options("demo.3", Some("--two-handlers"));
+    let pins=["report","title"].map(|id|serde_json::from_value(json!({"owner":"ready","role":"event_handler","id":id,"revision":"v1","contract_version":1})).unwrap());
+    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
+    let selected = pins.each_ref().map(|definition| SelectedProcessHandler {
+        definition,
+        selector: &selector,
+        delivery_schema: std::num::NonZeroU32::new(1).unwrap(),
+    });
+    let installed = install_process_callback_set(&registry, 0, &opts, &[], &selected)
+        .await
+        .unwrap();
+    let auth = EventHandlerAuthority::new(actor.clone(), "svc:fixture:ready", 1).unwrap();
+    let bindings: Vec<_> = installed
+        .handlers
+        .iter()
+        .map(|key| {
+            ProcessHandlerBinding::attach(&store, &registry, key, &auth, EventHandlerStart::Now)
+                .unwrap()
+                .1
+        })
+        .collect();
+    store
+        .events_publish(
+            &actor,
+            &agent,
+            "#ready",
+            Some(&json!({"count":4,"title":"Draft","private":"not released"})),
+        )
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut receipts = Vec::new();
+    for (i, (binding, key)) in bindings.iter().zip(&installed.handlers).enumerate() {
+        let def = key.descriptor();
+        let poll = || store.events_handler_poll(&def, &auth).unwrap();
+        let EventHandlerPoll::Delivery(delivery) = poll() else {
+            panic!("missing delivery")
+        };
+        let data = delivery.event.data.as_ref().unwrap();
+        let (released, expected) = if i == 0 {
+            (json!({"count":data["count"]}), "Ready: 4")
+        } else {
+            (data["title"].clone(), "Title: Draft")
+        };
+        let ctx = ProcessInvocation {
+            deadline: Instant::now() + Duration::from_secs(3),
+            cancellation: &cancel,
+            nested_calls: 0,
+            setting: None,
+        };
+        assert_eq!(
+            binding
+                .handler()
+                .invoke(ctx, released.try_into().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .get(),
+            expected
+        );
+        receipts.push(delivery.receipt.clone());
+        assert_eq!(poll(), EventHandlerPoll::Delivery(delivery));
+    }
+    assert_eq!(receipts.len(), 2);
+    assert_ne!(receipts[0], receipts[1]);
 }

@@ -45,7 +45,7 @@ function checkInput(value: unknown) {
 type Run = (ctx: CallbackContext) => string | Promise<string>;
 export type Prepare = (id: string, input: unknown) => Run;
 
-// With two preparers, the first owns Actions, the second the single Handler.
+// Mixed offers use separate Action and Handler dispatchers, even for same-named definitions.
 export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, prepareHandler?: Prepare) {
   const manifest = prepareOffer(offer);
   const handlers = manifest.definitions.filter((d) => d.definition.role === "event_handler").length;
@@ -58,8 +58,8 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
   );
   check(
     prepareHandler
-      ? handlers === 1 && manifest.definitions.length > 1
-      : handlers === 0 || manifest.definitions.length === 1,
+      ? handlers > 0 && handlers < manifest.definitions.length
+      : handlers === 0 || handlers === manifest.definitions.length,
   );
   const reader = frames({ allowCR: false });
   const first = await reader.next();

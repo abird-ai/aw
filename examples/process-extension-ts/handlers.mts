@@ -1,4 +1,4 @@
-// One ABI 3 EventHandler. The selecting host owns the selector, receipt and ACK.
+// Typed ABI 3 EventHandlers. The selecting host owns the selector, receipt and ACK.
 import { type CallbackContext, type CallbackReadPort, type Prepare, serveCallbacks } from "./callbacks.mts";
 import { prepareTextActions, type TextActions } from "./actions.mts";
 import { check, fields, type ObjectValue } from "./stdio.mts";
@@ -18,22 +18,54 @@ export async function serveEventHandler<T>(
   offer: { name: string; revision: string; handler: EventHandler<T> },
 ) {
   fields(offer, "name", "revision", "handler");
-  const { definition, prepare } = prepareEventHandler(offer.handler);
-  await serveCallbacks({ name: offer.name, revision: offer.revision, definitions: [definition] }, prepare);
+  return await serveHandlerSet({
+    name: offer.name,
+    revision: offer.revision,
+    actions: [],
+    handlers: [defineEventHandler(offer.handler)],
+  });
 }
 
 /** One atomic offer. An Action and the Handler may have the same extension-local ID. */
 export async function serveActionHandler<T>(offer: TextActions & { handler: EventHandler<T> }) {
   fields(offer, "name", "revision", "actions", "handler");
-  const actions = prepareTextActions(offer.actions), handler = prepareEventHandler(offer.handler);
+  check(Array.isArray(offer.actions) && offer.actions.length > 0);
+  return await serveHandlerSet({
+    name: offer.name,
+    revision: offer.revision,
+    actions: offer.actions,
+    handlers: [defineEventHandler(offer.handler)],
+  });
+}
+
+/** Each prepared Handler keeps its typed parse/run pair, independent of its siblings' input types. */
+export async function serveHandlerSet(
+  offer: TextActions & { handlers: readonly ReturnType<typeof defineEventHandler>[] },
+) {
+  fields(offer, "name", "revision", "actions", "handlers");
+  check(
+    Array.isArray(offer.actions) && Array.isArray(offer.handlers) && offer.handlers.length > 0 &&
+      offer.actions.length + offer.handlers.length <= 64,
+  );
+  const byId = new Map<string, Prepare>();
+  const handlers = Array.from(offer.handlers, (h) => {
+    fields(h, "definition", "prepare");
+    check(h.definition.role === "event_handler" && typeof h.prepare === "function");
+    byId.set(h.definition.id, h.prepare);
+    return h.definition;
+  });
+  const dispatch: Prepare = (id, input) => byId.get(id)!(id, input);
+  const identity = { name: offer.name, revision: offer.revision };
+  if (!offer.actions.length) return await serveCallbacks({ ...identity, definitions: handlers }, dispatch);
+  const actions = prepareTextActions(offer.actions);
   await serveCallbacks(
-    { name: offer.name, revision: offer.revision, definitions: [...actions.definitions, handler.definition] },
+    { ...identity, definitions: [...actions.definitions, ...handlers] },
     actions.prepare,
-    handler.prepare,
+    dispatch,
   );
 }
 
-function prepareEventHandler<T>(handler: EventHandler<T>) {
+export function defineEventHandler<T>(handler: EventHandler<T>) {
   const h = fields(
     handler,
     "id",
