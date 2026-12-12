@@ -159,6 +159,36 @@ if (process.argv[2] === "plain-child") {
     }
   });
 
+  test("registered Tool inspection rejects a different view or duplicate identity before returning pins", () => {
+    const child = [fileURLToPath(new URL("registered-tools.mts", import.meta.url))];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "inventory" });
+    const invoke = (id) =>
+      req(id, "invoke", {
+        definition: { owner: "inventory", role: "action", id: "list", revision: "v1", contract_version: 1 },
+        invocation: "scope",
+        budget: { remaining_ms: 2000, depth: 0, nested_calls: 1 },
+        input: "",
+      });
+    const tool = { owner: "metrics", role: "tool", id: "count", revision: "r1", contract_version: 1 };
+    for (
+      const [view, tools] of [["visible", [tool]], ["registered", [tool, { ...tool, revision: "r2" }]], [
+        "registered",
+        [{ ...tool, role: "action" }],
+      ]]
+    ) {
+      const reply =
+        JSON.stringify({ v: 3, id: "c:1", ok: true, result: { invocation: "scope", view, tools } }) + "\n";
+      const failed = run(hello + invoke("h:2") + reply + invoke("h:3"), child);
+      assert.deepEqual(failed.replies.slice(1), [{
+        v: 3,
+        id: "c:1",
+        method: "ctx.tools.registered",
+        params: { invocation: "scope" },
+      }, { v: 3, id: "h:2", ok: false, error: "unknown_outcome" }]);
+    }
+  });
+
   test("Event replies match the requested pin and position and contain only bounded typed rows", () => {
     const event = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
     const { decode } = eventRead(event, "start", 2);

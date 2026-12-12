@@ -1,0 +1,78 @@
+//! Explicit registration metadata only: no Tool schema, availability probe, call or grant.
+use super::{
+    callback::fault_frame, discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation,
+};
+use aw_agent_core::{Agent, PrincipalId, ToolSelection};
+use aw_agent_kernel::capability::SourceKind;
+use aw_control::process_extension::{
+    self as wire, DefinitionRef, Fault, Reply, Role, Token, ToolListReply, ToolView,
+};
+
+impl<'a> ProcessInvocation<'a> {
+    /// Release exactly these registered, version-pinned Extension Tools from the caller's Agent.
+    /// The host authorizes disclosure; registration does not imply callable or model-visible.
+    pub fn with_registered_tools(
+        self,
+        caller: &PrincipalId,
+        agent: &Agent,
+        names: &[&str],
+    ) -> Result<ScopedProcessInvocation<'a>> {
+        if caller != agent.actor() {
+            return Err(Error::Denied("Tool inspection belongs to another caller"));
+        }
+        let selection = agent.tool_binding_authority().select_tools(names)?;
+        let label =
+            |s: &str| Token::new(s).map_err(|_| Error::Denied("Tool pin is not an ABI 3 label"));
+        let mut tools = Vec::with_capacity(names.len());
+        for name in names {
+            let (source, version) = selection
+                .pinned_tool(name)
+                .filter(|(s, _)| s.kind == SourceKind::Extension)
+                .ok_or(Error::Denied(
+                    "Tool inspection requires a version-pinned Extension Tool",
+                ))?;
+            tools.push(DefinitionRef {
+                owner: label(&source.id)?,
+                role: Role::Tool,
+                id: label(name)?,
+                revision: label(version.implementation_revision())?,
+                contract_version: version
+                    .contract_version()
+                    .try_into()
+                    .expect("nonzero component contract"),
+            });
+        }
+        Ok(ScopedProcessInvocation {
+            registered_tools: Some(RegisteredRead { selection, tools }),
+            ..self.into()
+        })
+    }
+}
+
+pub(super) struct RegisteredRead {
+    selection: ToolSelection,
+    tools: Vec<DefinitionRef>,
+}
+
+impl RegisteredRead {
+    pub(super) fn reply(&self, id: Token, invocation: &Token) -> Result<Vec<u8>> {
+        // Never substitute same-named registrations or consult ToolPolicy for this projection.
+        if let Err(e) = self.selection.revalidate() {
+            return match e {
+                Error::Denied(_) => fault_frame(id, Fault::PermissionDenied),
+                _ => fault_frame(id, Fault::Unavailable),
+            };
+        }
+        discovery::frame(&Reply {
+            v: wire::ABI,
+            id,
+            ok: true,
+            result: Some(ToolListReply {
+                invocation: invocation.clone(),
+                view: ToolView::Registered,
+                tools: self.tools.clone(),
+            }),
+            error: None,
+        })
+    }
+}

@@ -1,30 +1,12 @@
 // The Event pin and checkpoint select a released page, not a grant to the underlying Agent.
-import { token } from "./discovery.mts";
+import { type DefinitionPin, readPin, token } from "./discovery.mts";
 import { check, checkValue, fields, object, type ObjectValue } from "./stdio.mts";
 
-export type EventPin = {
-  owner: string;
-  role: "event";
-  id: string;
-  revision: string;
-  contract_version: number;
-};
+export type EventPin = DefinitionPin<"event">;
 export type EventPage = { cursor: string; events: { id: string; data: ObjectValue }[] };
 
 export function eventRead(event: EventPin, position: string, limit: number) {
-  const pin = fields(event, "owner", "role", "id", "revision", "contract_version");
-  const version = pin.contract_version;
-  check(
-    pin.role === "event" && typeof version === "number" && Number.isInteger(version) && version >= 1 &&
-      version <= 0xffff_ffff,
-  );
-  const selected = {
-    owner: token(pin.owner),
-    role: "event",
-    id: token(pin.id),
-    revision: token(pin.revision),
-    contract_version: version,
-  };
+  const selected = readPin(event, "event");
   const after = token(position);
   check(Number.isInteger(limit) && limit > 0 && limit <= 256);
   return {

@@ -21,6 +21,8 @@ while IFS= read -r root; do
     previous=$scope
     ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
     case $root in
+        *'"input":"registered"'*|*'"input":"callable"'*|*'"input":"visible"'*) method=${root#*'"input":"'}; method=${method%%\"*}; printf '{"v":3,"id":"c:1","method":"ctx.tools.%s","params":{"invocation":"%s"}}\n' "$method" "$scope";;
+        *'"input":"set-visible"'*) printf '{"v":3,"id":"c:1","method":"ctx.tools.set_visible","params":{"invocation":"%s","tools":[]}}\n' "$scope";;
         *'"input":"models-read"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.read","params":{"invocation":"%s"}}\n' "$scope";;
         *'"input":"models-select"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.select","params":{"invocation":"%s","model":"review"}}\n' "$scope";;
         *) ask;;

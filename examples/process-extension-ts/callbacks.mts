@@ -4,8 +4,10 @@ import {
   answerDescribe,
   type Definition,
   type DefinitionOffer,
+  type DefinitionPin,
   hostId,
   prepareOffer,
+  readPin,
   token,
 } from "./discovery.mts";
 import { check, checkValue, fields, frames, object, type ObjectValue, writeFrame } from "./stdio.mts";
@@ -13,12 +15,14 @@ import { check, checkValue, fields, frames, object, type ObjectValue, writeFrame
 import { type EventPage, type EventPin, eventRead } from "./event-read.mts";
 
 type Scalar = boolean | number | string | null;
-export type CallbackReadPort = "settings_get" | "models_read" | "events_read";
+export type CallbackReadPort = "settings_get" | "models_read" | "events_read" | "tools_inspect";
 export function supportedReadPort(port: unknown): port is CallbackReadPort {
-  return port === "settings_get" || port === "models_read" || port === "events_read";
+  return port === "settings_get" || port === "models_read" || port === "events_read" ||
+    port === "tools_inspect";
 }
 export type ModelChoices = { models: readonly string[]; selected: string | null };
 export type CallbackContext = {
+  tools: { registered(): Promise<readonly DefinitionPin<"tool">[]> };
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
   events: { read(event: EventPin, after: string, limit: number): Promise<EventPage> };
@@ -201,6 +205,17 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
       }
     };
     const ctx: CallbackContext = {
+      tools: {
+        registered() {
+          return request("tools_inspect", "ctx.tools.registered", {}, (value) => {
+            const r = fields(value, "invocation", "view", "tools");
+            check(r.view === "registered" && Array.isArray(r.tools) && r.tools.length <= 32);
+            const pins = r.tools.map((p) => readPin(p, "tool"));
+            check(new Set(pins.map((p) => `${p.owner}/${p.id}`)).size === pins.length);
+            return pins;
+          });
+        },
+      },
       events: {
         read(pin, after, limit) {
           const page = eventRead(pin, after, limit);

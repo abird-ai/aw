@@ -41,6 +41,7 @@ mod discovery;
 mod event_page;
 mod handler;
 mod model_read;
+mod tool_inspect;
 pub use action::{install_process_actions, ActionInvocation, ProcessAction};
 pub use callback::{ProcessInvocation, ReleasedSetting, ScopedProcessInvocation};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};

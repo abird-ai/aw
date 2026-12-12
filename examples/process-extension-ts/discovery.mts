@@ -41,10 +41,30 @@ export function token(value: unknown): string {
   check(typeof value === "string" && value.length > 0 && value.length <= 128 && !/[^\w.:-]/u.test(value));
   return value;
 }
-function positiveVersion(value: number): number {
-  check(Number.isInteger(value) && value >= 1 && value <= 0xffff_ffff);
+function positiveVersion(value: unknown): number {
+  check(typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 0xffff_ffff);
   return value;
 }
+export type DefinitionPin<R extends Definition["role"]> = {
+  owner: string;
+  role: R;
+  id: string;
+  revision: string;
+  contract_version: number;
+};
+
+export function readPin<R extends Definition["role"]>(value: unknown, role: R): DefinitionPin<R> {
+  const p = fields(value, "owner", "role", "id", "revision", "contract_version");
+  check(p.role === role);
+  return {
+    owner: token(p.owner),
+    role,
+    id: token(p.id),
+    revision: token(p.revision),
+    contract_version: positiveVersion(p.contract_version),
+  };
+}
+
 function schema(value: Schema): Schema {
   // Capture the JSON value once. The host still compiles it offline before accepting the offer.
   const encoded = JSON.stringify(value);

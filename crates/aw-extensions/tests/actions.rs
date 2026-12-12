@@ -11,9 +11,24 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
+#[path = "actions/registered.rs"]
+mod registered;
+
+struct NoInference;
+impl aw_agent_core::Provider for NoInference {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [aw_agent_core::Message],
+        _: &'a str,
+        _: &'a mut aw_agent_core::DeltaSink<'_>,
+    ) -> aw_agent_core::CompletionFuture<'a> {
+        panic!("metadata disclosure cannot run inference")
+    }
+}
+
 fn options(other: &str) -> Options {
     let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
-    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select"]), decl(other,"plain",&[])]});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "tools_inspect", "tools_set_visible"]), decl(other,"plain",&[])]});
     Options {
         abi: Some(3),
         processes: vec!["demo=/bin/sh".into()],
@@ -268,21 +283,7 @@ async fn typescript_action_uses_only_the_setting_released_by_the_native_host() {
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn models_read_releases_only_named_choices_under_the_original_live_grant() {
-    use aw_agent_core::{
-        AccountDescriptor, CompletionFuture, DeltaSink, Message, PrincipalId, Provider,
-        ProviderAccounts,
-    };
-    struct NoInference;
-    impl Provider for NoInference {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            panic!("model disclosure cannot run inference")
-        }
-    }
+    use aw_agent_core::{AccountDescriptor, PrincipalId, ProviderAccounts};
     let alice = PrincipalId::new("alice").unwrap();
     let descriptor = AccountDescriptor::personal(
         "private-account",

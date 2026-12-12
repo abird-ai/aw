@@ -29,6 +29,7 @@ pub struct ProcessInvocation<'a> {
 pub struct ScopedProcessInvocation<'a> {
     pub(super) base: ProcessInvocation<'a>,
     pub(super) models: Option<ModelRead<'a>>,
+    pub(super) registered_tools: Option<super::tool_inspect::RegisteredRead>,
     #[cfg(feature = "store-events")]
     pub(super) event_page: Option<Box<super::ReleasedEventPage>>,
 }
@@ -37,6 +38,7 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
         Self {
             base,
             models: None,
+            registered_tools: None,
             #[cfg(feature = "store-events")]
             event_page: None,
         }
@@ -209,6 +211,7 @@ impl Callback {
         let ScopedProcessInvocation {
             base: ctx,
             models,
+            registered_tools,
             #[cfg(feature = "store-events")]
             mut event_page,
         } = call;
@@ -270,6 +273,16 @@ impl Callback {
                             page.reply(request.id, invocation.clone(), *limit, &ctx)
                                 .await?
                         }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
+                PortCall::ToolsRegistered { invocation }
+                    if invoke
+                        .check_port(&call, &self.declaration, &[Port::ToolsInspect])
+                        .is_ok() =>
+                {
+                    match &registered_tools {
+                        Some(release) => release.reply(request.id, invocation)?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }
