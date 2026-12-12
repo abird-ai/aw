@@ -12606,6 +12606,81 @@ fn aw_p6_9c2_peer_grants_are_revocable_writer_fenced_and_not_machine_lease_autho
 
 #[cfg(unix)]
 #[test]
+fn extension_secret_reset_with_vault_offline_retires_only_the_original_setting() -> Result<()> {
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let owner = PrincipalId::new("local")?;
+    let (session, branch) = store.create(&owner, "offline settings", binding())?;
+    let scope = SecretSettingScope {
+        writer_epoch: store
+            .workspace_writer(&owner, None, &session.workspace_id)?
+            .writer_epoch,
+        session_id: session.id,
+        branch_id: branch.id,
+        site: "local".into(),
+        extension: "fixture".into(),
+        name: "retiring".into(),
+    };
+    assert_eq!(
+        store.extension_secret_reclaim_retired(&owner, &scope, 1)?,
+        0
+    );
+    for name in ["master.key", "items"] {
+        assert!(!temp.0.join("secrets").join(name).try_exists()?);
+    }
+    let peer = SecretSettingScope {
+        name: "retained".into(),
+        ..scope.clone()
+    };
+    let active = store.extension_secret_set(&owner, scope.clone(), None, 64, b"first")?;
+    store.extension_secret_set(&owner, peer.clone(), None, 64, b"second")?;
+    without_vault_material(&temp, || {
+        assert_eq!(
+            store.extension_secret_view(&owner, &scope).unwrap(),
+            Some(active.clone())
+        );
+        assert!(matches!(
+            store.extension_secret_read(&owner, &scope),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            store.extension_secret_reset(&owner, scope.clone(), active.revision),
+            Err(Error::Io(_))
+        ));
+        let removed = store
+            .extension_secret_view(&owner, &scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (removed.state, removed.revision),
+            (SecretSettingState::Removed, active.revision + 1)
+        );
+        assert!(matches!(
+            store.extension_secret_read(&owner, &scope),
+            Err(Error::Denied("extension secret was removed"))
+        ));
+        assert!(matches!(
+            store.extension_secret_reclaim_retired(&owner, &scope, 1),
+            Err(Error::Io(_))
+        ));
+    });
+    assert_eq!(
+        store.extension_secret_reclaim_retired(&owner, &scope, 1)?,
+        1
+    );
+    assert_eq!(
+        store.extension_secret_reclaim_retired(&owner, &scope, 1)?,
+        0
+    );
+    assert_eq!(
+        store.extension_secret_read(&owner, &peer)?.as_slice(),
+        b"second"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn aw_p6_8b_secret_custody_real_private_disk_cas_restart_and_scope() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = Temp::new();

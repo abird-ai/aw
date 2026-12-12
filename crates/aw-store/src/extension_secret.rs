@@ -328,7 +328,7 @@ impl SessionStore {
         audit_fact(&tx, owner, &fact)?;
         db(tx.commit())?;
         if let Some(old) = retired {
-            self.local_secret_store()?.delete(&old)?;
+            self.existing_local_secret_store()?.delete(&old)?;
         }
         Ok(SecretSettingView::from(&fact))
     }
@@ -388,7 +388,7 @@ impl SessionStore {
         // Hold current verified SQLite owner guard while resolving the file.
         // Cross-process changes must not expose a superseded secret via stale
         // read; owner lock and writer fence protect same-host ownership.
-        self.local_secret_store()?.get(reference)
+        self.existing_local_secret_store()?.get(reference)
     }
     /// Bounded crash-recovery unlink of *only* immutable-ledger-proven retired
     /// blobs in this exact Session/branch/site. Unknown unreferenced orphan
@@ -419,7 +419,10 @@ impl SessionStore {
             .filter_map(|f| f.blob_ref.clone())
             .filter(|reference| !protected.contains(reference))
             .collect::<BTreeSet<_>>();
-        let vault = self.local_secret_store()?;
+        if retired.is_empty() {
+            return Ok(0);
+        }
+        let vault = self.existing_local_secret_store()?;
         let mut removed = 0usize;
         for reference in retired.into_iter().take(limit) {
             // Session owner writer is still fenced under current connection.
