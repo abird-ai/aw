@@ -12,7 +12,7 @@ use crate::{
     event_scan::{self, EventAuthorization, EventScanFence, EventScanResult, MAX_EVENT_SCAN_ROWS},
     now,
     store_scope::{StorePos, StoreScope},
-    Error, PrincipalId, Result, SessionStore,
+    Error, PrincipalId, Result, SessionStore, WeakSessionStore,
 };
 use aw_agent_core::EventHandlerDescriptor;
 use aw_tools::event_subject::EventPattern;
@@ -79,7 +79,7 @@ pub struct EventHandlerActivation {
 /// One-use target for delayed suspension. Not a service grant, Process exit
 /// observation or receipt. Does not keep the Store open.
 pub struct EventHandlerSuspension {
-    owner: std::sync::Weak<crate::Inner>,
+    owner: WeakSessionStore,
     scope: StoreScope,
     definition: EventHandlerDescriptor,
     generation: u64,
@@ -89,12 +89,10 @@ impl EventHandlerSuspension {
     /// Stop delivery only if this durable registration and baseline still match.
     /// Polling or ACKing an Event does not change the selected activation.
     pub fn suspend(self, authority: &EventHandlerAuthority) -> Result<EventHandlerActivation> {
-        let store = SessionStore {
-            inner: self
-                .owner
-                .upgrade()
-                .ok_or(Error::Unavailable("original EventHandler Store closed"))?,
-        };
+        let store = self
+            .owner
+            .upgrade()
+            .ok_or(Error::Unavailable("original EventHandler Store closed"))?;
         store.suspend_handler_if(
             &self.definition.extension,
             &self.definition.id,
@@ -217,7 +215,7 @@ impl SessionStore {
             return Err(Error::Conflict("EventHandler requires explicit recovery"));
         }
         let target = EventHandlerSuspension {
-            owner: std::sync::Arc::downgrade(&self.inner),
+            owner: self.downgrade(),
             scope,
             definition: definition.clone(),
             generation: active.activation_generation,
@@ -536,7 +534,7 @@ impl SessionStore {
             .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
         require_authority(&current, authority)?;
         let target = EventHandlerSuspension {
-            owner: std::sync::Arc::downgrade(&self.inner),
+            owner: self.downgrade(),
             scope: StoreScope::load(&tx)?,
             definition: definition.clone(),
             generation: activation_generation,

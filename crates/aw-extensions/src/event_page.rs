@@ -12,14 +12,15 @@ use aw_control::{
     AgentRef,
 };
 use aw_store::{
-    AgentAccessEvidence, EventReadAfter, EventReadOutcome, SessionParticipationAction, SessionStore,
+    AgentAccessEvidence, EventReadAfter, EventReadOutcome, SessionParticipationAction,
+    SessionStore, WeakSessionStore,
 };
 use serde_json::Value;
 
 /// One original Store, Actor grant, Agent, pinned Event registration and starting position.
 /// A peer may ask for fewer rows. A returned cursor needs a fresh host release.
 pub struct ReleasedEventPage {
-    store: SessionStore,
+    store: WeakSessionStore,
     reader: EventTypeRegistryReader,
     key: EventKey<Value>,
     actor: PrincipalId,
@@ -66,7 +67,7 @@ impl ReleasedEventPage {
             SessionParticipationAction::View,
         )?;
         Ok(Self {
-            store: store.clone(),
+            store: store.downgrade(),
             reader,
             key: key.clone(),
             actor: actor.clone(),
@@ -121,16 +122,20 @@ impl ReleasedEventPage {
     }
 
     fn read(&self, invocation: Token, limit: u16) -> Result<Body> {
-        self.require_access()?;
-        let result = self.read_body(invocation, limit);
+        let store = self
+            .store
+            .upgrade()
+            .ok_or(Error::Unavailable("original Event page Store closed"))?;
+        self.require_access(&store)?;
+        let result = self.read_body(&store, invocation, limit);
         // In particular, do not release a row-count/size refusal under a later regrant.
-        self.require_access()?;
+        self.require_access(&store)?;
         self.reader.revalidate(&self.key)?;
         result
     }
 
-    fn read_body(&self, invocation: Token, limit: u16) -> Result<Body> {
-        let page = self.store.events_read_typed_page(
+    fn read_body(&self, store: &SessionStore, invocation: Token, limit: u16) -> Result<Body> {
+        let page = store.events_read_typed_page(
             &self.reader,
             &self.key,
             &self.actor,
@@ -166,8 +171,8 @@ impl ReleasedEventPage {
         Body::new(value).map_err(|_| Error::Limit("Event page exceeds Process result bound"))
     }
 
-    fn require_access(&self) -> Result<()> {
-        let current = self.store.authorize_agent_access_ref(
+    fn require_access(&self, store: &SessionStore) -> Result<()> {
+        let current = store.authorize_agent_access_ref(
             &self.actor,
             self.agent.as_str(),
             SessionParticipationAction::View,

@@ -464,6 +464,16 @@ pub struct SessionStore {
     pub(crate) inner: Arc<Inner>,
 }
 
+/// Non-owning reference to this open Store. Cannot reopen it or select a successor.
+#[derive(Clone)]
+pub struct WeakSessionStore(std::sync::Weak<Inner>);
+
+impl WeakSessionStore {
+    pub fn upgrade(&self) -> Option<SessionStore> {
+        self.0.upgrade().map(|inner| SessionStore { inner })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchNavigationInfo {
     pub id: String,
@@ -1174,6 +1184,12 @@ fn start_direct_heartbeat(
 }
 
 impl SessionStore {
+    /// Retain the owner's identity without retaining its connection or lock.
+    /// A live reference is not operation authority or evidence of an unchanged restore generation.
+    pub fn downgrade(&self) -> WeakSessionStore {
+        WeakSessionStore(Arc::downgrade(&self.inner))
+    }
+
     /// Private directory must be owned by the current Unix user and inaccessible
     /// to other users. An advisory lock excludes a second aw owner. Not a defense
     /// against malicious same-UID code, network filesystems or a hostile OS.

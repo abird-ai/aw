@@ -38,8 +38,7 @@ struct Readers {
     principal: String,
 }
 
-fn readers() -> Readers {
-    let store = SessionStore::in_memory().unwrap();
+fn readers(store: SessionStore) -> Readers {
     let owner = PrincipalId::new("internal:fixture:event-source").unwrap();
     let actor = PrincipalId::new("internal:fixture:event-reader").unwrap();
     let create = |p: &PrincipalId| {
@@ -79,13 +78,24 @@ fn readers() -> Readers {
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn process_reads_one_released_event_page_under_the_original_grant() {
+    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let path =
+        std::env::temp_dir().join(format!("aw-event-page-{:016x}", getrandom::u64().unwrap()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let dir = Temp(path);
     let Readers {
         store,
         owner,
         actor,
         agent,
         principal,
-    } = readers();
+    } = readers(SessionStore::open(&dir.0).unwrap());
     let view = |on: bool| {
         store
             .agent_access_set_ref(
@@ -230,6 +240,22 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
     );
     let second = decode(run(release(&replaced, next), next).await.unwrap().unwrap());
     assert_eq!(second["events"][0]["data"], json!({"n":8}));
+    let closed = release(&replaced, next);
+    drop(store);
+    let reopened = SessionStore::open(&dir.0).expect("an idle page must not retain owner.lock");
+    assert_eq!(run(closed, next).await.unwrap(), Err(Fault::Unavailable));
+    let fresh = ReleasedEventPage::new(
+        &reopened,
+        &events,
+        &replaced,
+        &actor,
+        &agent,
+        next.to_owned().try_into().unwrap(),
+        1,
+    )
+    .unwrap();
+    let replay = decode(run(fresh, next).await.unwrap().unwrap());
+    assert_eq!(replay["events"], second["events"]);
     assert!(list.is_available());
 }
 
@@ -241,7 +267,7 @@ async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_pag
         owner,
         agent,
         ..
-    } = readers();
+    } = readers(SessionStore::in_memory().unwrap());
     let registry = ExtensionRegistry::new();
     let events = registry.event_types();
     let key = events
