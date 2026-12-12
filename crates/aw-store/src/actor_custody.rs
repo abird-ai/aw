@@ -60,7 +60,6 @@ impl SessionStore {
         if limit == 0 || limit > MAX_PER_SWEEP {
             return Err(Error::Limit("custody sweep bound must be 1..128"));
         }
-        let vault = self.local_secret_store()?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if !principal_is_session_owner(&tx, session, owner)? {
@@ -114,6 +113,12 @@ impl SessionStore {
             return Err(Error::Limit("custody sweep requires audit review"));
         }
         let mut result = CustodySweep::default();
+        if candidates.is_empty() {
+            db(tx.commit())?;
+            return Ok(result);
+        }
+        // Maintenance can reclaim existing custody, never initialize a vault.
+        let vault = self.existing_local_secret_store()?;
         for (reference, source) in candidates {
             // `exists` validates file type, private perms, bounds, symlinks
             // and the opaque ref BEFORE any unlink. Never follow a symlink.

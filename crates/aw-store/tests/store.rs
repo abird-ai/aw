@@ -12126,6 +12126,28 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
         .workspace_writer(&owner, None, &session.workspace_id)
         .unwrap()
         .writer_epoch;
+    let untouched = || {
+        for name in ["secrets/master.key", "secrets/items"] {
+            assert!(
+                !tmp.0.join(name).try_exists().unwrap(),
+                "sweep created {name}"
+            );
+        }
+    };
+    untouched();
+    let other_owner = PrincipalId::new("other").unwrap();
+    assert!(matches!(
+        store.actor_reclaim_retired_custody(&other_owner, &session.id, epoch, 16),
+        Err(Error::Denied("custody sweep requires Session owner"))
+    ));
+    untouched();
+    assert_eq!(
+        store
+            .actor_reclaim_retired_custody(&owner, &session.id, epoch, 16)
+            .unwrap(),
+        CustodySweep::default()
+    );
+    untouched();
     let live_queue = store
         .actor_queue_enqueue(
             &owner,
@@ -12183,6 +12205,14 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
             .recv_timeout(Duration::from_secs(3))
             .expect("post-commit cleanup must not reacquire its own Store lock");
         assert!(matches!(result, Err(Error::Io(_))));
+        assert!(matches!(
+            store.actor_reclaim_retired_custody(&other_owner, &session.id, epoch, 16),
+            Err(Error::Denied("custody sweep requires Session owner"))
+        ));
+        assert!(matches!(
+            store.actor_reclaim_retired_custody(&owner, &session.id, epoch, 16),
+            Err(Error::Io(_))
+        ));
     });
     let terminal = store
         .actor_queue_fact(&owner, &session.id, "queue_retired")
@@ -12233,9 +12263,6 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
         .actor_reclaim_retired_custody(&owner, &session.id, epoch, 129)
         .is_err());
     assert!(store
-        .actor_reclaim_retired_custody(&PrincipalId::new("forged").unwrap(), &session.id, epoch, 16)
-        .is_err());
-    assert!(store
         .actor_reclaim_retired_custody(&owner, &session.id, epoch + 1, 16)
         .is_err());
     let one = store
@@ -12258,13 +12285,14 @@ fn aw_p6_9b2b_reclaims_only_ledgers_proven_retired_blobs() {
     assert!(!vault.exists(&old.payload_ref).unwrap());
     assert!(!vault.exists(&changed.payload_ref).unwrap());
     assert!(!vault.exists(&other.payload_ref).unwrap());
-    assert_eq!(
-        store
-            .actor_reclaim_retired_custody(&owner, &session.id, epoch, 16)
-            .unwrap()
-            .examined,
-        0
-    );
+    without_vault_material(&tmp, || {
+        assert_eq!(
+            store
+                .actor_reclaim_retired_custody(&owner, &session.id, epoch, 16)
+                .unwrap(),
+            CustodySweep::default()
+        );
+    });
     drop(store);
     let reopened = SessionStore::open(&tmp.0).unwrap();
     assert_eq!(
