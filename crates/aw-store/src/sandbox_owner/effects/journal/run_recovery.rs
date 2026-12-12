@@ -555,13 +555,17 @@ impl SessionStore {
                 queue: queue.as_ref().map(|fact| fact.state),
                 changed,
             };
-            db(tx.commit())?;
+            if changed {
+                self.commit_and_wake(tx)?;
+            } else {
+                db(tx.commit())?;
+            }
             (result, queue.map(|fact| fact.payload_ref))
         };
         // The original immutable terminal queue fact precedes private
         // payload retirement. Exact replay can finish a missed unlink.
         if let Some(payload) = payload {
-            self.local_secret_store()?.delete(&payload)?;
+            self.existing_local_secret_store()?.delete(&payload)?;
         }
         Ok(result)
     }

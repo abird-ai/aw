@@ -2261,18 +2261,52 @@ mod tests {
                     |_| panic!("unclaimed intent has no physical recovery custody"),
                 )
                 .is_err());
-            let result = store
-                .reconcile_native_turn(&manager, &reference, turn_id)
-                .unwrap();
-            assert_eq!(result.source_effects, 0);
-            assert_eq!(result.unclaimed_no_start, 1);
-            assert_eq!(result.hazard_cleared, tool == "write");
-            assert_eq!(result.input, aw_store::InputAdmissionState::Inspected);
-            assert_eq!(result.queue, Some(aw_store::QueueState::Inspected));
-            assert!(result.changed);
-            let replay = store
-                .reconcile_native_turn(&manager, &reference, turn_id)
-                .unwrap();
+            let reconcile = || store.reconcile_native_turn(&manager, &reference, turn_id);
+            let queue = || {
+                store
+                    .actor_queue_fact(&owner, &session, &request_id)
+                    .unwrap()
+            };
+            let item = state
+                .join("secrets/items")
+                .join(format!("{}.bin", queue().payload_ref));
+            if tool == "read" {
+                use aw_store::{ObservationOutcome, ObservationValue, SnapshotContent::Status};
+                let ObservationOutcome::Snapshot {
+                    cursor,
+                    value: ObservationValue::Agent { agent: before, .. },
+                } = store
+                    .observation_read(Status, &owner, &reference, &reference, None)
+                    .unwrap()
+                else {
+                    panic!("expected original Agent snapshot")
+                };
+                let key = state.join("secrets/master.key");
+                let saved = temp.0.join("offline-master.key");
+                fs::rename(&key, &saved).unwrap();
+                let (wake, cleanup) = tokio::join!(biased;
+                    tokio::time::timeout(Duration::from_secs(3), store.observation_watch(Status, &owner,
+                        &reference, &reference, &cursor, aw_store::MAX_OBSERVATION_WAIT_MS)),
+                    async { reconcile() },
+                );
+                assert!(matches!(cleanup, Err(Error::Io(_))));
+                assert!(
+                    matches!(wake.expect("committed source recovery must wake the reader").unwrap(),
+                    ObservationOutcome::Snapshot { value: ObservationValue::Agent { agent, .. }, .. } if agent.rev == before.rev + 1)
+                );
+                assert_eq!(queue().state, aw_store::QueueState::Inspected);
+                assert!(!key.exists() && item.exists());
+                fs::rename(saved, key).unwrap();
+            } else {
+                let result = reconcile().unwrap();
+                assert!(result.changed && result.hazard_cleared);
+            }
+            // Exact replay can finish the missed unlink; never repeat the Run or its effects.
+            let replay = reconcile().unwrap();
+            assert!(!item.exists());
+            assert_eq!(replay.source_effects, 0);
+            assert_eq!(replay.input, aw_store::InputAdmissionState::Inspected);
+            assert_eq!(replay.queue, Some(aw_store::QueueState::Inspected));
             assert_eq!(replay.unclaimed_no_start, 1);
             assert!(!replay.changed);
             assert!(!replay.hazard_cleared);
