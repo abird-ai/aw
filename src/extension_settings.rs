@@ -9,7 +9,8 @@
 //! use separately reviewed encrypted current-owner SecretStore custody.
 use crate::{config, project_resources::Catalog, Error, Result};
 use aw_ui_extension::settings::{
-    ResolvedSetting, SettingError, SettingKind, SettingValue, SettingsRegistry,
+    OrdinarySetting, ResolvedSetting, SettingDefinition, SettingError, SettingKey, SettingKind,
+    SettingSource, SettingValue, SettingsRegistry,
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -88,20 +89,45 @@ pub fn resolve(
     project: Option<(&Path, &Path)>,
 ) -> Result<ResolvedSetting> {
     let definition = registry.definition(extension, name).map_err(issue)?;
+    let (project, user) = configured_layers(path, definition, project)?;
+    registry
+        .resolve(extension, name, cli, project.as_ref(), user.as_ref())
+        .map_err(issue)
+}
+
+/// Resolve an exact ordinary registration through the same config and Project trust checks.
+/// The result is host data; resolving it does not release it to any callback.
+pub fn resolve_key<T: OrdinarySetting>(
+    registry: &SettingsRegistry,
+    path: Option<&Path>,
+    key: &SettingKey<T>,
+    cli: Option<&SettingValue>,
+    project: Option<(&Path, &Path)>,
+) -> Result<(Option<T>, SettingSource)> {
+    let definition = registry.retain_definition(key).map_err(issue)?;
+    let (project, user) = configured_layers(path, &definition, project)?;
+    registry
+        .resolve_key(key, cli, project.as_ref(), user.as_ref())
+        .map_err(issue)
+}
+
+fn configured_layers(
+    path: Option<&Path>,
+    definition: &SettingDefinition,
+    project: Option<(&Path, &Path)>,
+) -> Result<(Option<SettingValue>, Option<SettingValue>)> {
     if matches!(definition.kind, SettingKind::Secret { .. }) {
         return Err(Error::Denied(
             "secret settings require a separately authorized encrypted vault",
         ));
     }
     let cfg = config::load(path)?;
-    let user = saved_value(&cfg, extension, name)?;
+    let user = saved_value(&cfg, &definition.extension, &definition.name)?;
     let project = project
-        .map(|(root, cwd)| project_value(&cfg, extension, name, root, cwd))
+        .map(|(root, cwd)| project_value(&cfg, &definition.extension, &definition.name, root, cwd))
         .transpose()?
         .flatten();
-    registry
-        .resolve(extension, name, cli, project.as_ref(), user.as_ref())
-        .map_err(issue)
+    Ok((project, user))
 }
 
 /// Compare-and-swap this exact user setting under config::mutate's existing
@@ -211,7 +237,6 @@ pub fn list(registry: &SettingsRegistry, path: Option<&Path>) -> Result<Vec<Reso
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aw_ui_extension::settings::{SettingDefinition, SettingKind, SettingSource};
     use std::{fs, path::PathBuf};
     struct Temp(PathBuf);
     impl Temp {
@@ -428,6 +453,113 @@ mod tests {
         )
         .is_err());
     }
+    #[tokio::test]
+    #[cfg(unix)]
+    #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+    async fn only_explicitly_released_verified_setting_reaches_process_action() {
+        use aw_agent_core::{CancellationToken, ExtensionRegistry};
+        use aw_control::process_extension::{Body, Fault, PublicSetting, Token};
+        use aw_extensions::{install_process_actions, Options, ProcessInvocation, ReleasedSetting};
+        use tokio::time::{Duration, Instant};
+
+        let tmp = Temp::new();
+        let path = tmp.0.join("config.toml");
+        let root = tmp.0.join("project");
+        let dir = root.join(".agents/settings");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("greeter.greeting.json");
+        fs::write(&file, r#"{"type":"text","value":"Welcome"}"#).unwrap();
+        let def = SettingDefinition {
+            extension: "greeter".into(),
+            name: "greeting".into(),
+            kind: SettingKind::Text { max_bytes: 64 },
+            default: Some(SettingValue::Text("Default".into())),
+            description: String::new(),
+        };
+        let settings = SettingsRegistry::new([def.clone()]).unwrap();
+        let key = settings.key::<String>("greeter", "greeting").unwrap();
+        let foreign = SettingsRegistry::new([def]).unwrap();
+        assert!(matches!(
+            resolve_key(&foreign, Some(&root), &key, None, None),
+            Err(Error::Denied(
+                "unregistered or private extension setting requires separate owner authority"
+            ))
+        ));
+        set(
+            &settings,
+            Some(&path),
+            "greeter",
+            "greeting",
+            None,
+            SettingValue::Text("User".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_key(&settings, Some(&path), &key, None, None).unwrap(),
+            (Some("User".into()), SettingSource::User)
+        );
+        let resolve = |cli| resolve_key(&settings, Some(&path), &key, cli, Some((&root, &root)));
+        assert!(matches!(
+            resolve(None),
+            Err(Error::Denied(
+                "project resource files are not trusted; explicitly approve exact source hashes"
+            ))
+        ));
+        Catalog::scan(&root, &root)
+            .unwrap()
+            .trust(Some(&path))
+            .unwrap();
+        let (value, source) = resolve(None).unwrap();
+        assert_eq!(source, SettingSource::TrustedProject);
+        let released = ReleasedSetting {
+            key: Token::new(&key.definition().name).unwrap(),
+            value: value.map(PublicSetting::Text),
+        };
+
+        let registry = ExtensionRegistry::new();
+        let options = Options {
+            abi: Some(3),
+            processes: vec![format!("greeter={}", std::env::var("AW_NODE").unwrap())],
+            pins: vec!["greeter=demo.1".into()],
+            child_args: vec![concat!(
+                "greeter=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/examples/process-extension-ts/greet.mts"
+            )
+            .into()],
+            ..Default::default()
+        };
+        let handles = install_process_actions(&registry, 0, &options)
+            .await
+            .unwrap();
+        let action = registry.snapshot().unwrap().action(&handles[0]).unwrap();
+        let cancel = CancellationToken::new();
+        let run = |setting| {
+            action.invoke(
+                ProcessInvocation {
+                    deadline: Instant::now() + Duration::from_secs(3),
+                    cancellation: &cancel,
+                    nested_calls: 1,
+                    setting,
+                },
+                Body::new(serde_json::json!("Ada")).unwrap(),
+            )
+        };
+        assert_eq!(run(None).await.unwrap(), Err(Fault::PermissionDenied));
+        assert_eq!(
+            run(Some(&released)).await.unwrap().unwrap().get(),
+            "Welcome, Ada!"
+        );
+        fs::write(file, r#"{"type":"text","value":"Changed"}"#).unwrap();
+        assert!(matches!(
+            resolve(Some(&SettingValue::Text("Override".into()))),
+            Err(Error::Denied(
+                "project resource files changed; explicitly re-trust this exact source snapshot"
+            ))
+        ));
+        assert_eq!(run(None).await.unwrap(), Err(Fault::PermissionDenied));
+    }
+
     #[test]
     fn aw_p6_8a_secret_and_unregistered_data_never_become_active_grants() {
         let tmp = Temp::new();
