@@ -12,8 +12,7 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::time::Instant;
 
-#[tokio::test]
-async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_delivery() {
+fn event_source() -> (SessionStore, PrincipalId, String) {
     let store = SessionStore::in_memory().unwrap();
     let actor = PrincipalId::new("internal:fixture:process-handler").unwrap();
     let (session, branch) = store
@@ -37,6 +36,12 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
         "/d:{}/i:{}/p:{}/a:{}",
         b.domain_handle, b.identity_handle, b.project_handle, b.agent_handle
     );
+    (store, actor, agent)
+}
+
+#[tokio::test]
+async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_delivery() {
+    let (store, actor, agent) = event_source();
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:process:review", 1).unwrap();
     let def = json!({"owner":"review","role":"event_handler","id":"indexer","revision":"r1","contract_version":2});
@@ -209,4 +214,86 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
         store.events_handler_poll(&definition, &authority).unwrap(),
         EventHandlerPoll::Suspended
     );
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
+    let (store, actor, agent) = event_source();
+    let registry = ExtensionRegistry::new();
+    let options = Options {
+        abi: Some(3),
+        pins: vec!["ready=demo.1".into()],
+        processes: vec![format!("ready={}", std::env::var("AW_NODE").unwrap())],
+        child_args: vec![concat!(
+            "ready=",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/process-extension-ts/ready.mts"
+        )
+        .into()],
+        ..Default::default()
+    };
+    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
+    let pin=serde_json::from_value(json!({"owner":"ready","role":"event_handler","id":"report","revision":"v1","contract_version":1})).unwrap();
+    let key = install_process_handler(
+        &registry,
+        0,
+        &options,
+        &pin,
+        &selector,
+        std::num::NonZeroU32::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:ready", 1).unwrap();
+    let (_active, binding) =
+        ProcessHandlerBinding::attach(&store, &registry, &key, &authority, EventHandlerStart::Now)
+            .unwrap();
+    store
+        .events_publish(
+            &actor,
+            &agent,
+            "#ready",
+            Some(&json!({"count":3,"note":"not released to peer"})),
+        )
+        .unwrap();
+    let definition = key.descriptor();
+    let poll = || store.events_handler_poll(&definition, &authority).unwrap();
+    let EventHandlerPoll::Delivery(first) = poll() else {
+        panic!("expected an Event")
+    };
+    let data = first.event.data.as_ref().unwrap();
+    let cancel = CancellationToken::new();
+    let ctx = || ProcessInvocation {
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancellation: &cancel,
+        nested_calls: 0,
+        setting: None,
+    };
+    assert!(matches!(
+        binding
+            .handler()
+            .invoke(ctx(), data.clone().try_into().unwrap())
+            .await,
+        Err(Error::Denied("callback input fails selected schema"))
+    ));
+    let released = json!({"count":data["count"]}).try_into().unwrap();
+    let report = binding
+        .handler()
+        .invoke(ctx(), released)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.get(), "Ready: 3");
+    let EventHandlerPoll::Delivery(pending) = poll() else {
+        panic!("callback must not ACK")
+    };
+    assert_eq!(pending, first);
+    assert!(
+        store
+            .events_handler_ack(&definition, &authority, &first.receipt)
+            .unwrap()
+            .advanced
+    );
+    assert_eq!(poll(), EventHandlerPoll::Empty);
 }

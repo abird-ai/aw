@@ -18,7 +18,7 @@ aw extension --extension-process "box=$node_bin" --extension-arg "box=$example" 
 - Pass tool, prompt and hook definitions to `serveExtension`. `defineTool` pairs the tool's JSON Schema with an argument parser and a typed `run` callback. The host validates the entire offer and checks the schema before invocation. The parser narrows the wire object to the author's domain type; it is not a second JSON Schema compiler.
 - Return `{content, is_error}` from tools, a string from prompt renderers, or a boolean from hooks. `false` vetoes the action without disconnecting. Use `is_error: true` for an expected tool error. A thrown callback or malformed result ends this connection; the SDK does not expose exception text, dispatch a queued successor, or retry.
 - Reserve stdout for the SDK. Requests are serialized, newline-terminated UTF-8 JSON (256 KiB including newline; 128 KiB manifest). The SDK requires increasing positive, safe-integer request IDs and rejects unsafe integers in arguments rather than dispatching on a rounded identity. Use strings for larger domain identifiers.
-- This SDK has no child-to-host capabilities, automatic reload, or durable Event handlers. There is no package installer or second Agent runtime.
+- The ABI 2 SDK has no child-to-host capabilities, automatic reload, or durable Event handlers. There is no package installer or second Agent runtime.
 
 ## Advertise a View (ABI 3, discovery only)
 
@@ -53,9 +53,20 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
   typescript_action_uses_only_the_setting_released_by_the_native_host -- --exact --ignored
 ```
 
+## Process one released Event (ABI 3)
+
+[`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.
+
+The host test installs the offer, attaches a durable subscription and releases only the count. `Ready: 3` leaves the original receipt pending until the host explicitly ACKs it. Run it offline:
+
+```sh
+AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-host --features process-handlers \
+  --test process_handler typescript_handler_receives_only_released_count_and_does_not_ack -- --exact --ignored
+```
+
 Check the typed authors and the plain-JS child regressions without fetching packages:
 
 ```sh
-deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review,notes,greet}.mts
+deno check --no-config --no-lock --no-remote --no-npm examples/process-extension-ts/{hello,review,notes,greet,ready}.mts
 node --test examples/process-extension-ts/sdk.test.mjs
 ```

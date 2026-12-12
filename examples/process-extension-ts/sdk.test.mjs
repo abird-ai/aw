@@ -4,6 +4,7 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { serveExtension } from "./sdk.mts";
+import { serveEventHandler } from "./handlers.mts";
 import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
 
 const fixture = fileURLToPath(import.meta.url);
@@ -40,6 +41,27 @@ if (process.argv[2] === "plain-child") {
           writeSync(3, "entered\n");
           return { content: "ok", is_error: invalid ? "not a boolean" : false };
         },
+      },
+    },
+  });
+} else if (process.argv[2] === "plain-handler") {
+  await serveEventHandler({
+    name: "ready",
+    revision: "demo.1",
+    handler: {
+      id: "report",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: [],
+      input_schema: { type: "string" },
+      parse(v) {
+        if (typeof v !== "string") throw Error("private parse diagnostic");
+        return v;
+      },
+      run(v) {
+        writeSync(3, "entered\n");
+        if (v === "uncertain") throw Error("private callback diagnostic");
+        return v;
       },
     },
   });
@@ -126,6 +148,36 @@ if (process.argv[2] === "plain-child") {
     assert.deepEqual(broken.replies[2], { v: 3, id: "h:2", ok: false, error: "unknown_outcome" });
     const wrong = run(hello + invoke("h:2", "old"), child);
     assert.notEqual(wrong.status, 0);
+    assert.equal(wrong.replies.length, 1);
+  });
+
+  test("ABI 3 Handler validates released input and never runs a queued delivery after an uncertain callback", () => {
+    const child = [fixture, "plain-handler"];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const describe = req("h:1", "describe", { extension: "ready" });
+    const invoke = (id, input, role = "event_handler") =>
+      req(id, "invoke", {
+        definition: { owner: "ready", role, id: "report", revision: "v1", contract_version: 1 },
+        invocation: `scope-${id}`,
+        budget: { remaining_ms: 5000, nested_calls: 0, depth: 0 },
+        input,
+      });
+    const next = invoke("h:3", "next");
+    for (
+      const [input, error, effects] of [[2, "invalid_argument", ""], [
+        "uncertain",
+        "unknown_outcome",
+        "entered\n",
+      ]]
+    ) {
+      const outcome = run(describe + invoke("h:2", input) + next, child);
+      assert.equal(outcome.status, 0);
+      assert.deepEqual(outcome.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error }]);
+      assert.equal(outcome.effects, effects);
+    }
+    const wrong = run(describe + invoke("h:2", "same name", "action"), child);
+    assert.notEqual(wrong.status, 0);
+    assert.equal(wrong.effects, "");
     assert.equal(wrong.replies.length, 1);
   });
 
