@@ -419,6 +419,8 @@ At the Store boundary, holding admission stops future Turns but still allows aut
 
 The sweep checks the Session owner, current writer and queue/notice ledger before opening the vault. With nothing left to reclaim it returns zero counts without needing a key. If a retired reference still needs inspection and the vault material is missing, restore it and retry the sweep; missing custody is not evidence that the file was already removed.
 
+A private Notice read is not an ACK. If `actor_notice_ack_read` returns an I/O error, inspect `actor_notice_fact` before retrying. `Read` at the next revision means the ACK committed, not that its encrypted file was removed. Restore the original vault and use `actor_reclaim_retired_custody` for cleanup. An `Unknown` Notice retains its own file pending inspection; neither recovery step redelivers it.
+
 A Queue claim opens the existing vault only for a selected Input. An empty mailbox needs no key. If another driver holds the execution root, the Input stays pending; releasing that root does not grant access to its ciphertext. If the key is missing at claim time, the claim and root reservation do not commit. Restore the original material before trying to claim that pending Input again. This is not permission to replay an already claimed Input.
 
 A SQLite backup retains draft IDs and revisions, not their encrypted text. With the vault unavailable, `host_inputs_list` can still identify the saved drafts; reading the text or adding another draft requires the original master key and items. Listing an empty plan does not initialize a vault.

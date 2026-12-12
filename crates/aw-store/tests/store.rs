@@ -12073,6 +12073,87 @@ fn aw_p6_9b2b_notice_private_observation_survives_restart_without_replay() {
 
 #[cfg(unix)]
 #[test]
+fn offline_notice_ack_survives_reopen_and_retires_only_read_custody() -> Result<()> {
+    let temp = Temp::new();
+    let owner = PrincipalId::new("local")?;
+    let store = SessionStore::open(&temp.0)?;
+    let (session, branch) = store.create(&owner, "offline Notice ACK", binding())?;
+    let epoch = store
+        .workspace_writer(&owner, None, &session.workspace_id)?
+        .writer_epoch;
+    let prepare = |id, sequence, body| {
+        store.actor_notice_prepare(
+            &owner,
+            notice_req(&session.id, &branch.id, epoch, id, sequence),
+            body,
+        )
+    };
+    let accepted = store.actor_notice_transition(
+        &owner,
+        &prepare("read", 1, "seen")?,
+        ActorNoticeState::Accepted,
+    )?;
+    let uncertain = store.actor_notice_transition(
+        &owner,
+        &prepare("unknown", 2, "unconfirmed")?,
+        ActorNoticeState::Unknown,
+    )?;
+    assert_eq!(
+        store
+            .actor_notice_read(&owner, &session.id, "read", epoch)?
+            .as_str(),
+        "seen"
+    );
+    let ack = |rev| store.actor_notice_ack_read(&owner, &session.id, "read", epoch, rev);
+    without_vault_material(&temp, || {
+        assert!(matches!(
+            ack(accepted.revision - 1),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store
+                .actor_notice_fact(&owner, &session.id, "read")
+                .unwrap(),
+            accepted
+        );
+        assert!(matches!(ack(accepted.revision), Err(Error::Io(_))));
+        assert!(matches!(ack(accepted.revision), Err(Error::Conflict(_))));
+        assert!(matches!(
+            store.actor_reclaim_retired_custody(&owner, &session.id, epoch, 8),
+            Err(Error::Io(_))
+        ));
+    });
+    drop(store);
+    let store = SessionStore::open(&temp.0)?;
+    let read = store.actor_notice_fact(&owner, &session.id, "read")?;
+    assert_eq!(
+        read,
+        ActorNoticeFact {
+            state: ActorNoticeState::Read,
+            revision: accepted.revision + 1,
+            ..accepted
+        }
+    );
+    assert_eq!(
+        store.actor_notice_fact(&owner, &session.id, "unknown")?,
+        uncertain
+    );
+    let vault = store.local_secret_store()?;
+    assert!(vault.exists(&read.payload_ref)?);
+    let sweep = || store.actor_reclaim_retired_custody(&owner, &session.id, epoch, 8);
+    let retired = sweep()?;
+    assert_eq!(
+        (retired.examined, retired.unlinked, retired.already_absent),
+        (1, 1, 0)
+    );
+    assert_eq!(sweep()?.examined, 0);
+    assert!(!vault.exists(&read.payload_ref)?);
+    assert!(vault.exists(&uncertain.payload_ref)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn aw_p6_9b2b_notice_capacity_and_cross_class_sequence_are_fenced() {
     let tmp = Temp::new();
     let store = SessionStore::open(&tmp.0).unwrap();
