@@ -77,8 +77,9 @@ pub struct InstalledProcessCallbackSet {
     pub handlers: Vec<EventHandlerKey<ProcessHandler>>,
 }
 
-/// Publish the complete selected offer in the original registry. Each Handler
-/// keeps its own exact pin, selector and delivery schema but shares the Process.
+/// Publish one nonempty, exactly selected Action/Handler offer in the original
+/// registry. An Action-only offer needs no Handler. Each selected Handler keeps
+/// its own selector and delivery schema; all callbacks share the Process.
 pub async fn install_process_callback_set(
     registry: &ExtensionRegistry,
     expected_revision: u64,
@@ -86,13 +87,14 @@ pub async fn install_process_callback_set(
     actions: &[DefinitionRef],
     handlers: &[SelectedProcessHandler<'_>],
 ) -> Result<InstalledProcessCallbackSet> {
-    let first = handlers
-        .first()
-        .ok_or(Error::Denied("select at least one EventHandler definition"))?;
     if actions.len().saturating_add(handlers.len()) > MAX_DEFINITIONS {
         return Err(Error::Limit("too many selected callbacks"));
     }
-    let owner = &first.definition.owner;
+    let first = actions
+        .first()
+        .or_else(|| handlers.first().map(|h| h.definition))
+        .ok_or(Error::Denied("select at least one callback definition"))?;
+    let owner = &first.owner;
     let mut wanted_actions = BTreeMap::new();
     for pin in actions {
         if &pin.owner != owner

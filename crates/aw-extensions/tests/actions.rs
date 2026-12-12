@@ -115,6 +115,71 @@ async fn installation_is_atomic_and_settings_are_released_for_one_selected_actio
 }
 
 #[tokio::test]
+async fn exact_action_only_selection_compares_every_member_before_publication() {
+    use aw_control::process_extension::{DefinitionRef, Role};
+    use aw_extensions::install_process_callback_set;
+    let registry = ExtensionRegistry::new();
+    let opts = options("action");
+    let pin = |id| DefinitionRef {
+        owner: Token::new("demo").unwrap(),
+        role: Role::Action,
+        id: Token::new(id).unwrap(),
+        revision: Token::new("r1").unwrap(),
+        contract_version: 1.try_into().unwrap(),
+    };
+    let pins = [pin("plain"), pin("read")]; // reverse of the peer's offer
+    let install = |pins| install_process_callback_set(&registry, 0, &opts, pins, &[]);
+    assert!(matches!(install(&[]).await, Err(Error::Denied(_))));
+    assert!(matches!(
+        install(&pins[..1]).await,
+        Err(Error::Denied("offer differs from selected callbacks"))
+    ));
+    // Same package revision and member names, different member contract.
+    let changed = [
+        DefinitionRef {
+            contract_version: 2.try_into().unwrap(),
+            ..pins[0].clone()
+        },
+        pins[1].clone(),
+    ];
+    assert!(matches!(
+        install(&changed).await,
+        Err(Error::Denied("offer differs from selected callbacks"))
+    ));
+    assert_eq!(registry.revision().unwrap(), 0);
+    assert_eq!(registry.snapshot().unwrap().actions().count(), 0);
+
+    let installed = install(&pins).await.unwrap();
+    assert!(installed.handlers.is_empty());
+    assert_eq!(registry.revision().unwrap(), 1);
+    let names: Vec<_> = installed
+        .actions
+        .iter()
+        .map(|a| a.name().id.as_str())
+        .collect();
+    assert_eq!(names, ["read", "plain"]);
+    let action = registry
+        .snapshot()
+        .unwrap()
+        .action(&installed.actions[0])
+        .unwrap();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        action.run(ctx(&cancel, None), input("read")).await,
+        Ok(Err(Fault::PermissionDenied))
+    ));
+    assert_eq!(
+        action
+            .run(ctx(&cancel, Some(&tone())), input("read"))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "brief"
+    );
+}
+
+#[tokio::test]
 async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the_original_process()
 {
     let uncertain = actions().await;
