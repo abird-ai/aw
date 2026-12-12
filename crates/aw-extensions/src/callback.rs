@@ -1,6 +1,6 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
 use super::{discovery, model_read::ModelRead, Client, Error, Io, Options, Result};
-use aw_agent_core::{CancellationToken, ExtensionRegistry};
+use aw_agent_core::{CancellationToken, ExtensionRegistry, PrincipalId};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
     PublicSetting, Reply, Request, SettingsGetReply, Token,
@@ -28,6 +28,7 @@ pub struct ProcessInvocation<'a> {
 /// Host-selected read releases for this invocation only. Plain invocations carry none.
 pub struct ScopedProcessInvocation<'a> {
     pub(super) base: ProcessInvocation<'a>,
+    pub(super) caller: Option<PrincipalId>,
     pub(super) models: Option<ModelRead<'a>>,
     pub(super) registered_tools: Option<super::tool_inspect::RegisteredRead>,
     #[cfg(feature = "store-events")]
@@ -37,10 +38,26 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
     fn from(base: ProcessInvocation<'a>) -> Self {
         Self {
             base,
+            caller: None,
             models: None,
             registered_tools: None,
             #[cfg(feature = "store-events")]
             event_page: None,
+        }
+    }
+}
+
+impl ScopedProcessInvocation<'_> {
+    pub(super) fn bind_caller(&mut self, actor: &PrincipalId) -> Result<()> {
+        match &self.caller {
+            Some(original) if original != actor => Err(Error::Denied(
+                "callback releases belong to different callers",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                self.caller = Some(actor.clone());
+                Ok(())
+            }
         }
     }
 }
@@ -214,6 +231,7 @@ impl Callback {
             registered_tools,
             #[cfg(feature = "store-events")]
             mut event_page,
+            ..
         } = call;
         let Call::Host(HostCall::Invoke(invoke)) = &root.call else {
             unreachable!()

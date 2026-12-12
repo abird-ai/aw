@@ -12,6 +12,21 @@ impl<'a> ProcessInvocation<'a> {
         current: &'a ProviderSelection,
         alternatives: &[ProviderSelection],
     ) -> Result<ScopedProcessInvocation<'a>> {
+        ScopedProcessInvocation::from(self).with_models(actor, current, alternatives)
+    }
+}
+
+impl<'a> ScopedProcessInvocation<'a> {
+    pub fn with_models(
+        mut self,
+        actor: &PrincipalId,
+        current: &'a ProviderSelection,
+        alternatives: &[ProviderSelection],
+    ) -> Result<Self> {
+        if self.models.is_some() {
+            return Err(Error::Conflict("callback already has a model release"));
+        }
+        self.bind_caller(actor)?;
         if &current.identity().actor != actor {
             return Err(Error::Denied("model release belongs to another caller"));
         }
@@ -33,10 +48,8 @@ impl<'a> ProcessInvocation<'a> {
             }
             names.push(name);
         }
-        Ok(ScopedProcessInvocation {
-            models: Some(ModelRead { current, names }),
-            ..self.into()
-        })
+        self.models = Some(ModelRead { current, names });
+        Ok(self)
     }
 }
 

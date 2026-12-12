@@ -25,14 +25,15 @@ impl Tool for Inert {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
-async fn registered_inspection_releases_only_exact_pins_from_the_original_agent() {
-    let registry = ExtensionRegistry::new();
-    let opts = Options {
+async fn inventory(
+    registry: &ExtensionRegistry,
+    revision: &str,
+    arg: Option<&str>,
+) -> Arc<ProcessAction> {
+    let mut opts = Options {
         abi: Some(3),
         processes: vec![format!("inventory={}", std::env::var("AW_NODE").unwrap())],
-        pins: vec!["inventory=demo.1".into()],
+        pins: vec![format!("inventory={revision}")],
         child_args: vec![concat!(
             "inventory=",
             env!("CARGO_MANIFEST_DIR"),
@@ -41,13 +42,25 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
         .into()],
         ..Default::default()
     };
-    let handles = install_process_actions(&registry, 0, &opts).await.unwrap();
-    let action = registry.snapshot().unwrap().action(&handles[0]).unwrap();
-    let make = || {
-        Agent::builder(Arc::new(NoInference), AgentOptions::new("fixture", "model"))
-            .build()
-            .unwrap()
-    };
+    opts.child_args
+        .extend(arg.map(|s| format!("inventory={s}")));
+    let handles = install_process_actions(registry, registry.revision().unwrap(), &opts)
+        .await
+        .unwrap();
+    registry.snapshot().unwrap().action(&handles[0]).unwrap()
+}
+
+fn make() -> Agent {
+    Agent::builder(Arc::new(NoInference), AgentOptions::new("fixture", "model"))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn registered_inspection_releases_only_exact_pins_from_the_original_agent() {
+    let registry = ExtensionRegistry::new();
+    let action = inventory(&registry, "demo.1", None).await;
     let mut agent = make();
     let actor = agent.actor().clone();
     let prepare = |name| {
@@ -132,4 +145,93 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
         .with_registered_tools(&actor, &successor, &["count"])
         .unwrap();
     assert_eq!(get(fresh).await.unwrap().unwrap(), selected);
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn tool_and_model_disclosure_share_a_budget_but_not_authority() {
+    use aw_agent_core::{AccountDescriptor, ProviderAccounts};
+    let registry = ExtensionRegistry::new();
+    let list = inventory(&registry, "demo.2", Some("--with-models")).await;
+    let mut agent = make();
+    let pin = PreparedExtensionTool::new(
+        "metrics",
+        4,
+        ComponentVersion::new("r2", 1).unwrap(),
+        Arc::new(Inert("count")),
+    )
+    .unwrap();
+    let key = registry
+        .register("metrics", Some(registry.revision().unwrap()), |stage| {
+            stage.tool(pin)
+        })
+        .unwrap();
+    registry.bind_tool(&key, &mut agent).unwrap();
+    let actor = agent.actor();
+    let model = agent.default_selection().unwrap();
+    let cancel = CancellationToken::new();
+    let call = |nested_calls| ActionInvocation {
+        nested_calls,
+        ..ctx(&cancel, None)
+    };
+    let tools = || {
+        call(2)
+            .with_registered_tools(actor, &agent, &["count"])
+            .unwrap()
+    };
+    let models = || call(2).with_models(actor, &model, &[]).unwrap();
+    let bob = PrincipalId::new("bob").unwrap();
+    let accounts = ProviderAccounts::new("fixture").unwrap();
+    accounts
+        .register(
+            AccountDescriptor::personal("bob-account", bob.clone(), "fixture", ["review".into()]),
+            Arc::new(NoInference),
+        )
+        .unwrap();
+    let foreign = accounts.select(&bob, "bob-account", "review").unwrap();
+    assert!(matches!(
+        tools().with_models(&bob, &foreign, &[]),
+        Err(Error::Denied(
+            "callback releases belong to different callers"
+        ))
+    ));
+    assert!(matches!(
+        models().with_models(actor, &model, &[]),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        tools().with_registered_tools(actor, &agent, &[]),
+        Err(Error::Conflict(_))
+    ));
+    for one in [tools(), models()] {
+        assert_eq!(
+            list.invoke(one, input("")).await.unwrap(),
+            Err(Fault::PermissionDenied)
+        );
+    }
+    for both in [
+        models()
+            .with_registered_tools(actor, &agent, &["count"])
+            .unwrap(),
+        tools().with_models(actor, &model, &[]).unwrap(),
+    ] {
+        let body = list.invoke(both, input("")).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body.get().as_str().unwrap()).unwrap(),
+            json!({"tools":[{"owner":"metrics","role":"tool","id":"count","revision":"r2","contract_version":1}], "models":{"models":["model"],"selected":"model"}})
+        );
+    }
+    // This peer deliberately sends the second request even after the first consumes its last credit.
+    let probes = actions().await;
+    let one_credit = call(1)
+        .with_models(actor, &model, &[])
+        .unwrap()
+        .with_registered_tools(actor, &agent, &["count"])
+        .unwrap();
+    assert!(matches!(
+        probes[0].invoke(one_credit, input("mixed-budget")).await,
+        Err(Error::Limit("nested callback calls exhausted"))
+    ));
+    assert!(!probes[1].is_available());
+    assert!(list.is_available());
 }

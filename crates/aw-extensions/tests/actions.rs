@@ -28,7 +28,7 @@ impl aw_agent_core::Provider for NoInference {
 
 fn options(other: &str) -> Options {
     let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
-    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "tools_inspect", "tools_set_visible"]), decl(other,"plain",&[])]});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "models_read", "tools_inspect", "tools_set_visible"]), decl(other,"plain",&[])]});
     Options {
         abi: Some(3),
         processes: vec!["demo=/bin/sh".into()],

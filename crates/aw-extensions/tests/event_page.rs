@@ -161,6 +161,12 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         setting: None,
     };
     let input = |after: &str| Body::new(json!(after)).unwrap();
+    assert!(matches!(
+        ctx()
+            .with_event_page(release(&key, &baseline))
+            .with_event_page(release(&key, &baseline)),
+        Err(aw_agent_core::Error::Conflict(_))
+    ));
     assert_eq!(
         list.invoke(ctx(), input(&baseline)).await.unwrap(),
         Err(Fault::PermissionDenied)
@@ -174,7 +180,14 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         .unwrap(),
         Err(Fault::PermissionDenied)
     );
-    let run = |page, after: &str| list.invoke(ctx().with_event_page(page), input(after));
+    let run = |page, after: &str| {
+        list.invoke(
+            aw_extensions::ScopedProcessInvocation::from(ctx())
+                .with_event_page(page)
+                .unwrap(),
+            input(after),
+        )
+    };
     let decode = |body: Body| serde_json::from_str::<Value>(body.get().as_str().unwrap()).unwrap();
     let result = decode(run(first, &baseline).await.unwrap().unwrap());
     assert_eq!(

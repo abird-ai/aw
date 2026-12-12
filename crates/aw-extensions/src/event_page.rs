@@ -187,8 +187,22 @@ impl ReleasedEventPage {
 impl<'a> ProcessInvocation<'a> {
     pub fn with_event_page(self, page: ReleasedEventPage) -> ScopedProcessInvocation<'a> {
         ScopedProcessInvocation {
+            caller: Some(page.actor.clone()),
             event_page: Some(Box::new(page)),
             ..self.into()
         }
+    }
+}
+
+impl ScopedProcessInvocation<'_> {
+    pub fn with_event_page(mut self, page: ReleasedEventPage) -> Result<Self> {
+        if self.event_page.is_some() {
+            return Err(Error::Conflict(
+                "callback already has an Event page release",
+            ));
+        }
+        self.bind_caller(&page.actor)?;
+        self.event_page = Some(Box::new(page));
+        Ok(self)
     }
 }

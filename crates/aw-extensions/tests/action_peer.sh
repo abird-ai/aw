@@ -23,12 +23,16 @@ while IFS= read -r root; do
     case $root in
         *'"input":"registered"'*|*'"input":"callable"'*|*'"input":"visible"'*) method=${root#*'"input":"'}; method=${method%%\"*}; printf '{"v":3,"id":"c:1","method":"ctx.tools.%s","params":{"invocation":"%s"}}\n' "$method" "$scope";;
         *'"input":"set-visible"'*) printf '{"v":3,"id":"c:1","method":"ctx.tools.set_visible","params":{"invocation":"%s","tools":[]}}\n' "$scope";;
-        *'"input":"models-read"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.read","params":{"invocation":"%s"}}\n' "$scope";;
+        *'"input":"models-read"'*|*'"input":"mixed-budget"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.read","params":{"invocation":"%s"}}\n' "$scope";;
         *'"input":"models-select"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.select","params":{"invocation":"%s","model":"review"}}\n' "$scope";;
         *) ask;;
     esac
     IFS= read -r reply || exit 1
     case $root in
+        *'"input":"mixed-budget"'*)
+            case $reply in *'"id":"c:1","ok":true'*'"invocation":"'"$scope"'","models":["model"],"selected":"model"'*) :;; *) exit 1;; esac
+            printf '{"v":3,"id":"c:2","method":"ctx.tools.registered","params":{"invocation":"%s"}}\n' "$scope"
+            IFS= read -r ignored; exit 1;;
         *'"input":"duplicate"'*) ask; IFS= read -r ignored; exit 1;;
         *'"input":"over-budget"'*) reqid=c:2; ask; IFS= read -r ignored; exit 1;;
     esac

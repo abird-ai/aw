@@ -17,6 +17,23 @@ impl<'a> ProcessInvocation<'a> {
         agent: &Agent,
         names: &[&str],
     ) -> Result<ScopedProcessInvocation<'a>> {
+        ScopedProcessInvocation::from(self).with_registered_tools(caller, agent, names)
+    }
+}
+
+impl ScopedProcessInvocation<'_> {
+    pub fn with_registered_tools(
+        mut self,
+        caller: &PrincipalId,
+        agent: &Agent,
+        names: &[&str],
+    ) -> Result<Self> {
+        if self.registered_tools.is_some() {
+            return Err(Error::Conflict(
+                "callback already has a Tool inspection release",
+            ));
+        }
+        self.bind_caller(caller)?;
         if caller != agent.actor() {
             return Err(Error::Denied("Tool inspection belongs to another caller"));
         }
@@ -42,10 +59,8 @@ impl<'a> ProcessInvocation<'a> {
                     .expect("nonzero component contract"),
             });
         }
-        Ok(ScopedProcessInvocation {
-            registered_tools: Some(RegisteredRead { selection, tools }),
-            ..self.into()
-        })
+        self.registered_tools = Some(RegisteredRead { selection, tools });
+        Ok(self)
     }
 }
 
