@@ -1,10 +1,11 @@
-// Text Action authoring; the shared callback dispatcher owns stdio and invocation scopes.
+// Typed Action authoring; the shared callback dispatcher owns stdio and invocation scopes.
 import {
   type CallbackContext,
   type CallbackReadPort,
-  type Prepare,
+  collectCallbacks,
+  defineCallback,
   serveCallbacks,
-  supportedReadPort,
+  type TypedCallback,
 } from "./callbacks.mts";
 import { check, fields } from "./stdio.mts";
 export type ActionContext = CallbackContext;
@@ -18,6 +19,19 @@ type TextAction = {
 };
 export type TextActions = { name: string; revision: string; actions: readonly TextAction[] };
 
+export function defineAction<T>(action: TypedCallback<T>) {
+  return defineCallback("action", action);
+}
+
+/** Each Action keeps its typed parser. All results are bounded text. */
+export async function serveActions(
+  offer: { name: string; revision: string; actions: readonly ReturnType<typeof defineAction>[] },
+) {
+  fields(offer, "name", "revision", "actions");
+  const { definitions, prepare } = collectCallbacks("action", offer.actions);
+  await serveCallbacks({ name: offer.name, revision: offer.revision, definitions }, prepare);
+}
+
 /** No ambient ports. The host must independently authorize each invocation’s disclosures. */
 export async function serveTextActions(offer: TextActions) {
   fields(offer, "name", "revision", "actions");
@@ -27,28 +41,18 @@ export async function serveTextActions(offer: TextActions) {
 
 export function prepareTextActions(actions: readonly TextAction[]) {
   check(Array.isArray(actions) && actions.length > 0 && actions.length <= 64);
-  const run = new Map<string, TextAction["run"]>();
-  const definitions = Array.from(actions, (a: TextAction) => {
-    fields(a, "id", "revision", "contract_version", "requested_ports", "run");
-    check(
-      typeof a.run === "function" && Array.isArray(a.requested_ports) &&
-        a.requested_ports.every(supportedReadPort),
-    );
-    run.set(a.id, a.run);
-    return {
-      role: "action" as const,
-      id: a.id,
-      revision: a.revision,
-      contract_version: a.contract_version,
-      requested_ports: a.requested_ports,
-      input_schema: { type: "string" },
-      result_schema: { type: "string" },
-    };
-  });
-  const prepare: Prepare = (id, input) => {
-    check(typeof input === "string");
-    const callback = run.get(id)!;
-    return (ctx) => callback(input, ctx);
-  };
-  return { definitions, prepare };
+  return collectCallbacks(
+    "action",
+    Array.from(actions, (a: TextAction) => {
+      fields(a, "id", "revision", "contract_version", "requested_ports", "run");
+      return defineAction({
+        ...a,
+        input_schema: { type: "string" },
+        parse(value) {
+          check(typeof value === "string");
+          return value;
+        },
+      });
+    }),
+  );
 }

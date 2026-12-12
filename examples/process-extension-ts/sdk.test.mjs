@@ -4,7 +4,7 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { serveExtension } from "./sdk.mts";
-import { serveTextActions } from "./actions.mts";
+import { defineAction, serveActions, serveTextActions } from "./actions.mts";
 import { eventRead } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
 import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
@@ -63,6 +63,27 @@ if (process.argv[2] === "plain-child") {
         return "two pages";
       },
     }],
+  });
+} else if (process.argv[2] === "plain-action") {
+  await serveActions({
+    name: "plain",
+    revision: "v1",
+    actions: [defineAction({
+      id: "count",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: [],
+      input_schema: true,
+      parse(v) {
+        if (v === "pending") return Promise.reject(Error("private asynchronous diagnostic"));
+        if (!Number.isSafeInteger(v?.count)) throw Error("private parse diagnostic");
+        return v.count;
+      },
+      run(count) {
+        writeSync(3, "entered\n");
+        return String(count);
+      },
+    })],
   });
 } else if (process.argv[2] === "plain-handler") {
   await serveEventHandler({
@@ -187,6 +208,28 @@ if (process.argv[2] === "plain-child") {
     const wrong = run(hello + invoke("h:2", "old"), child);
     assert.notEqual(wrong.status, 0);
     assert.equal(wrong.replies.length, 1);
+  });
+
+  test("typed Action refuses invalid or pending parses before run", () => {
+    const child = [fixture, "plain-action"];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "plain" });
+    const invoke = (id, input) =>
+      req(id, "invoke", {
+        definition: { owner: "plain", role: "action", id: "count", revision: "v1", contract_version: 1 },
+        invocation: "scope",
+        budget: { remaining_ms: 2000, nested_calls: 0, depth: 0 },
+        input,
+      });
+    for (const input of [{ count: "7" }, "pending"]) {
+      const refused = run(hello + invoke("h:2", input) + invoke("h:3", { count: 7 }), child);
+      assert.equal(refused.status, 0);
+      assert.deepEqual(refused.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "invalid_argument" }]);
+      assert.equal(refused.effects, "");
+    }
+    const good = run(hello + invoke("h:2", { count: 7 }), child);
+    assert.equal(good.effects, "entered\n");
+    assert.deepEqual(good.replies.slice(1), [{ v: 3, id: "h:2", ok: true, result: "7" }]);
   });
 
   test("ABI 3 Handler validates released input and never runs a queued delivery after an uncertain callback", () => {

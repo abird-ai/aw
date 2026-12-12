@@ -1,17 +1,9 @@
 // Typed ABI 3 EventHandlers. The selecting host owns the selector, receipt and ACK.
-import { type CallbackContext, type CallbackReadPort, type Prepare, serveCallbacks } from "./callbacks.mts";
+import { collectCallbacks, defineCallback, serveCallbacks, type TypedCallback } from "./callbacks.mts";
 import { prepareTextActions, type TextActions } from "./actions.mts";
-import { check, fields, type ObjectValue } from "./stdio.mts";
+import { check, fields } from "./stdio.mts";
 
-export type EventHandler<T> = {
-  id: string;
-  revision: string;
-  contract_version: number;
-  requested_ports: readonly CallbackReadPort[];
-  input_schema: ObjectValue | boolean;
-  parse: (released: unknown) => T;
-  run: (input: T, ctx: CallbackContext) => string | Promise<string>;
-};
+export type EventHandler<T> = TypedCallback<T>;
 
 /** Parse the released input before entering run. Neither callback result nor return is a durable ACK. */
 export async function serveEventHandler<T>(
@@ -47,14 +39,7 @@ export async function serveHandlerSet(
     Array.isArray(offer.actions) && Array.isArray(offer.handlers) && offer.handlers.length > 0 &&
       offer.actions.length + offer.handlers.length <= 64,
   );
-  const byId = new Map<string, Prepare>();
-  const handlers = Array.from(offer.handlers, (h) => {
-    fields(h, "definition", "prepare");
-    check(h.definition.role === "event_handler" && typeof h.prepare === "function");
-    byId.set(h.definition.id, h.prepare);
-    return h.definition;
-  });
-  const dispatch: Prepare = (id, input) => byId.get(id)!(id, input);
+  const { definitions: handlers, prepare: dispatch } = collectCallbacks("event_handler", offer.handlers);
   const identity = { name: offer.name, revision: offer.revision };
   if (!offer.actions.length) return await serveCallbacks({ ...identity, definitions: handlers }, dispatch);
   const actions = prepareTextActions(offer.actions);
@@ -66,30 +51,5 @@ export async function serveHandlerSet(
 }
 
 export function defineEventHandler<T>(handler: EventHandler<T>) {
-  const h = fields(
-    handler,
-    "id",
-    "revision",
-    "contract_version",
-    "requested_ports",
-    "input_schema",
-    "parse",
-    "run",
-  );
-  check(typeof h.parse === "function" && typeof h.run === "function");
-  const { id, revision, contract_version, requested_ports, input_schema, parse, run } = handler;
-  const definition = {
-    role: "event_handler" as const,
-    id,
-    revision,
-    contract_version,
-    requested_ports,
-    input_schema,
-    result_schema: { type: "string" },
-  };
-  const prepare: Prepare = (_id, released) => {
-    const input = parse(released);
-    return (ctx) => run(input, ctx);
-  };
-  return { definition, prepare };
+  return defineCallback("event_handler", handler);
 }

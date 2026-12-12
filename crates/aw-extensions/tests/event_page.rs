@@ -30,9 +30,15 @@ fn node_offer(name: &str, revision: &str, program: &str, arg: Option<&str>) -> O
     }
 }
 
-#[tokio::test]
-#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
-async fn process_reads_one_released_event_page_under_the_original_grant() {
+struct Readers {
+    store: SessionStore,
+    owner: PrincipalId,
+    actor: PrincipalId,
+    agent: AgentRef,
+    principal: String,
+}
+
+fn readers() -> Readers {
     let store = SessionStore::in_memory().unwrap();
     let owner = PrincipalId::new("internal:fixture:event-source").unwrap();
     let actor = PrincipalId::new("internal:fixture:event-reader").unwrap();
@@ -61,6 +67,25 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
     ))
     .unwrap();
     let principal = format!("/d:{}/i:{}", source.domain_handle, viewer.identity_handle);
+    Readers {
+        store,
+        owner,
+        actor,
+        agent,
+        principal,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn process_reads_one_released_event_page_under_the_original_grant() {
+    let Readers {
+        store,
+        owner,
+        actor,
+        agent,
+        principal,
+    } = readers();
     let view = |on: bool| {
         store
             .agent_access_set_ref(
@@ -206,4 +231,111 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
     let second = decode(run(release(&replaced, next), next).await.unwrap().unwrap());
     assert_eq!(second["events"][0]["data"], json!({"n":8}));
     assert!(list.is_available());
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_page() {
+    let Readers {
+        store,
+        owner,
+        agent,
+        ..
+    } = readers();
+    let registry = ExtensionRegistry::new();
+    let events = registry.event_types();
+    let key = events
+        .register::<Value>(
+            "meter",
+            "count",
+            ComponentVersion::new("native.1", 1).unwrap(),
+        )
+        .unwrap();
+    let reader = events.reader().unwrap();
+    let read = |after, limit| {
+        let EventReadOutcome::Page(page) = store
+            .events_read_typed_page(&reader, &key, &owner, &agent, after, limit)
+            .unwrap()
+        else {
+            panic!("expected authorized page")
+        };
+        page
+    };
+    let start = read(EventReadAfter::Now, 1).next;
+    let padding = "x".repeat(4000);
+    for n in 0..34 {
+        store
+            .events_publish_typed(
+                &reader,
+                &key,
+                &owner,
+                agent.as_str(),
+                &json!({"n":n, "text":padding}),
+            )
+            .unwrap();
+    }
+    let options = node_offer("counts", "demo.2", "event-counts.mts", Some("--page-size"));
+    let keys = install_process_actions(&registry, registry.revision().unwrap(), &options)
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    let snap = registry.snapshot().unwrap();
+    let single = snap.action(&keys[0]).unwrap();
+    let page = snap.action(&keys[1]).unwrap();
+    let cancel = CancellationToken::new();
+    let ctx = |limit| {
+        ProcessInvocation {
+            deadline: Instant::now() + Duration::from_secs(4),
+            cancellation: &cancel,
+            nested_calls: 1,
+            setting: None,
+        }
+        .with_event_page(
+            ReleasedEventPage::new(
+                &store,
+                &events,
+                &key,
+                &owner,
+                &agent,
+                start.clone().try_into().unwrap(),
+                limit,
+            )
+            .unwrap(),
+        )
+    };
+    let query = |limit| Body::new(json!({"after": start, "limit": limit})).unwrap();
+    assert!(matches!(
+        single.invoke(ctx(2), query(2)).await,
+        Err(aw_agent_core::Error::Denied(
+            "callback input fails selected schema"
+        ))
+    ));
+    assert!(matches!(
+        page.invoke(ctx(2), Body::new(json!(start)).unwrap()).await,
+        Err(aw_agent_core::Error::Denied(
+            "callback input fails selected schema"
+        ))
+    ));
+    assert_eq!(
+        page.invoke(ctx(1), query(2)).await.unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    assert_eq!(
+        page.invoke(ctx(34), query(34)).await.unwrap(),
+        Err(Fault::LimitExceeded)
+    );
+    // A fresh, narrower read from the original checkpoint returns the first two original IDs.
+    let body = page.invoke(ctx(2), query(2)).await.unwrap().unwrap();
+    let result = serde_json::from_str::<Value>(body.get().as_str().unwrap()).unwrap();
+    let rows = result["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let expected = read(EventReadAfter::Checkpoint(start), 2);
+    for (row, e) in rows.iter().zip(expected.events) {
+        assert_eq!(row, &json!({"id":e.id, "data":e.data}));
+    }
+    let cursor = result["cursor"].as_str().unwrap();
+    assert_eq!(
+        read(EventReadAfter::Checkpoint(cursor.into()), 1).events[0].data["n"],
+        2
+    );
 }

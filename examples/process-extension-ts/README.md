@@ -57,6 +57,10 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
 
 [`event-counts.mts`](event-counts.mts) (`counts=demo.1`) accepts a starting checkpoint as text. Its `read` Action calls `ctx.events.read(eventPin, after, 1)` and returns `{cursor, events: [{id, data}]}`. The Rust host needs `aw-extensions/store-events` and a `ReleasedEventPage` for that exact pin, Actor, Agent and checkpoint. A returned cursor is not a grant for another page. This is a read of the authorized typed stream, not a Handler delivery or ACK.
 
+For typed Action input, use `defineAction({ id, revision, contract_version, requested_ports, input_schema, parse, run })` and pass the definitions to `serveActions`. Each `run` receives its own parser’s result. The host checks the advertised schema before dispatch; the SDK requires the author’s parser to finish synchronously before `run`. Results are still text.
+
+`event-counts.mts --page-size` (`counts=demo.2`) serves both `read(checkpoint)` and `page({after, limit})`. The latter requests at most 256 rows, but the host’s release may allow fewer. A request above that release gets `permission_denied`; a page too large for the wire gets `limit_exceeded`, not a partial page. To read fewer rows after a refusal, the host must explicitly release the starting checkpoint again.
+
 ## Process one released Event (ABI 3)
 
 [`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.

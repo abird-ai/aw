@@ -1,7 +1,14 @@
 // ABI 3 callbacks with bounded text results. Not an Event reader, receipt store or ACK port.
 import { Buffer } from "node:buffer";
-import { answerDescribe, type DefinitionOffer, hostId, prepareOffer, token } from "./discovery.mts";
-import { check, checkValue, fields, frames, object, writeFrame } from "./stdio.mts";
+import {
+  answerDescribe,
+  type Definition,
+  type DefinitionOffer,
+  hostId,
+  prepareOffer,
+  token,
+} from "./discovery.mts";
+import { check, checkValue, fields, frames, object, type ObjectValue, writeFrame } from "./stdio.mts";
 
 import { type EventPage, type EventPin, eventRead } from "./event-read.mts";
 
@@ -37,6 +44,64 @@ function scalar(value: unknown): Scalar {
 
 type Run = (ctx: CallbackContext) => string | Promise<string>;
 export type Prepare = (id: string, input: unknown) => Run;
+
+/** A pure synchronous parser checks the released input before run can use any ports. */
+export type TypedCallback<T> = {
+  id: string;
+  revision: string;
+  contract_version: number;
+  requested_ports: readonly CallbackReadPort[];
+  input_schema: ObjectValue | boolean;
+  parse: (released: unknown) => T;
+  run: (input: T, ctx: CallbackContext) => string | Promise<string>;
+};
+
+export function defineCallback<R extends "action" | "event_handler", T>(role: R, callback: TypedCallback<T>) {
+  fields(callback, "id", "revision", "contract_version", "requested_ports", "input_schema", "parse", "run");
+  const { id, revision, contract_version, requested_ports, input_schema, parse, run } = callback;
+  check(
+    typeof parse === "function" && typeof run === "function" && Array.isArray(requested_ports) &&
+      requested_ports.every(supportedReadPort),
+  );
+  const definition = {
+    role,
+    id,
+    revision,
+    contract_version,
+    requested_ports,
+    input_schema,
+    result_schema: { type: "string" },
+  };
+  const prepare: Prepare = (_id, released) => {
+    const value = parse(released);
+    // A pending parse is not validated input. Do not enter run with a Promise.
+    if (value instanceof Promise) {
+      void value.catch(() => {});
+      throw new Error("asynchronous input parser");
+    }
+    check(typeof (value as { then?: unknown } | null)?.then !== "function");
+    return (ctx) => run(value, ctx);
+  };
+  return { definition, prepare };
+}
+
+export function collectCallbacks<D extends Definition>(
+  role: D["role"],
+  entries: readonly { definition: D; prepare: Prepare }[],
+) {
+  check(Array.isArray(entries) && entries.length > 0 && entries.length <= 64);
+  const byId = new Map<string, Prepare>();
+  const definitions = Array.from(entries, (entry) => {
+    fields(entry, "definition", "prepare");
+    check(
+      entry.definition.role === role && typeof entry.prepare === "function" && !byId.has(entry.definition.id),
+    );
+    byId.set(entry.definition.id, entry.prepare);
+    return entry.definition;
+  });
+  const prepare: Prepare = (id, input) => byId.get(id)!(id, input);
+  return { definitions, prepare };
+}
 
 // Mixed offers use separate Action and Handler dispatchers, even for same-named definitions.
 export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, prepareHandler?: Prepare) {
