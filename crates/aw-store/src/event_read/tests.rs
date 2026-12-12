@@ -54,7 +54,13 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     }
     let read = |store: &SessionStore, after| {
         store
-            .events_page_scoped(&actor, ReadScope::Host(&origin), subject.as_str(), after, 1)
+            .events_page_scoped(
+                &actor,
+                ReadScope::Host(&origin),
+                subject.as_str(),
+                after,
+                &mut PageBudget::new(1),
+            )
             .unwrap()
     };
     let history = page(read(&store, EventReadAfter::Earliest));
@@ -93,7 +99,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
                 ReadScope::Host(&origin),
                 other.as_str(),
                 start.clone(),
-                1
+                &mut PageBudget::new(1)
             )
             .unwrap(),
         EventReadOutcome::CheckpointStale
@@ -168,6 +174,133 @@ fn typed_event_data_counts_escaped_bytes_before_committing() {
         rows.events.into_iter().map(|e| e.data).collect::<Vec<_>>(),
         [exact, nested]
     );
+}
+
+async fn assert_parked<F: std::future::Future + Send>(wait: std::pin::Pin<&mut F>) {
+    tokio::select! { biased;
+        _ = wait => panic!("Event read did not park"),
+        () = std::future::ready(()) => (),
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_wait_spends_one_scan_budget_across_wakes() {
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("reader").unwrap();
+    let agent = create_agent(&store, &actor, &std::env::temp_dir());
+    let subject =
+        aw_tools::event_subject::EventSubject::from_resource_ref(&agent, "#ready").unwrap();
+    let read = |after| store.events_read_page(&actor, subject.as_str(), after, 1);
+    let checkpoint = EventReadAfter::Checkpoint;
+    let start = checkpoint(page(read(EventReadAfter::Now).unwrap()).next);
+    let budget = PageBudget {
+        limit: 1,
+        scan_left: 2,
+    };
+    let mut wait = std::pin::pin!(store.wait_for_page(start, 30_000, budget, |after, budget| {
+        store.events_page_scoped(&actor, ReadScope::Native, subject.as_str(), after, budget)
+    }));
+    assert_parked(wait.as_mut()).await;
+    store
+        .events_publish(&actor, &agent, "#other", None)
+        .unwrap();
+    assert_parked(wait.as_mut()).await; // End after one nonmatch
+    store
+        .events_publish(&actor, &agent, "#other", None)
+        .unwrap();
+    store
+        .events_publish(&actor, &agent, "#ready", None)
+        .unwrap();
+    let cut = tokio::select! { biased;
+        out = wait => page(out.unwrap()),
+        () = std::future::ready(()) => panic!("scan limit must return without another wake"),
+    };
+    assert!(cut.events.is_empty());
+    let next = page(read(checkpoint(cut.next)).unwrap());
+    assert_eq!(next.events.len(), 1);
+    assert_eq!(next.events[0].subject, subject.as_str());
+}
+
+#[tokio::test]
+async fn typed_wait_ignores_manual_wakes_and_rechecks_the_key_at_timeout() {
+    use aw_agent_core::EventTypeRegistry;
+    use serde_json::{json, Value};
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("reader").unwrap();
+    let agent =
+        aw_control::AgentRef::new(create_agent(&store, &actor, &std::env::temp_dir())).unwrap();
+    let registry = EventTypeRegistry::new();
+    let key = registry.register::<Value>("meter", "count", 1).unwrap();
+    let writer = registry.reader().unwrap();
+    let mut reader = registry.reader().unwrap();
+    let start = EventReadAfter::Checkpoint(
+        page(
+            store
+                .events_read_typed(
+                    &mut reader,
+                    &key,
+                    &actor,
+                    &agent,
+                    EventReadAfter::Now,
+                    1,
+                    30_000,
+                )
+                .await
+                .unwrap(),
+        )
+        .next,
+    );
+    let found = {
+        let mut wait = std::pin::pin!(store.events_read_typed(
+            &mut reader,
+            &key,
+            &actor,
+            &agent,
+            start.clone(),
+            1,
+            30_000,
+        ));
+        assert_parked(wait.as_mut()).await;
+        store
+            .events_publish(&actor, agent.as_str(), key.event(), Some(&json!({"n":99})))
+            .unwrap();
+        assert_parked(wait.as_mut()).await;
+        store
+            .events_publish_typed(&writer, &key, &actor, agent.as_str(), &json!({"n":7}))
+            .unwrap();
+        tokio::select! { biased;
+            out = wait => page(out.unwrap()),
+            () = std::future::ready(()) => panic!("typed publication did not wake the read"),
+        }
+    };
+    assert_eq!(found.events.len(), 1);
+    assert_eq!(found.events[0].data, json!({"n":7}));
+    let fresh = {
+        let mut wait = std::pin::pin!(store.events_read_typed(
+            &mut reader,
+            &key,
+            &actor,
+            &agent,
+            EventReadAfter::Checkpoint(found.next),
+            1,
+            200,
+        ));
+        assert_parked(wait.as_mut()).await;
+        registry.remove(&key, None).unwrap();
+        let fresh = registry.register::<Value>("meter", "count", 1).unwrap();
+        // Registry replacement does not signal the Store watch.
+        assert!(matches!(
+            wait.await,
+            Err(Error::Denied("EventType handle is stale"))
+        ));
+        fresh
+    };
+    let replay = page(
+        store
+            .events_read_typed_page(&reader, &fresh, &actor, &agent, start, 1)
+            .unwrap(),
+    );
+    assert_eq!(replay.events, found.events);
 }
 
 #[test]

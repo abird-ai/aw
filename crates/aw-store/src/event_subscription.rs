@@ -949,7 +949,7 @@ impl SessionStore {
                     run.lagged = true;
                     break;
                 }
-                EventScanResult::End { through } => {
+                EventScanResult::End { through, .. } => {
                     position = through;
                     break;
                 }

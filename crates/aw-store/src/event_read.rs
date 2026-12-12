@@ -83,6 +83,20 @@ enum ReadScope<'a> {
     Typed(&'a EventSchemaRef),
 }
 
+struct PageBudget {
+    limit: usize,
+    scan_left: usize,
+}
+
+impl PageBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            scan_left: MAX_EVENT_SCAN_ROWS,
+        }
+    }
+}
+
 impl SessionStore {
     /// Wait for one authorized Event page without polling.
     ///
@@ -97,8 +111,10 @@ impl SessionStore {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
-        self.events_read_scoped(actor, ReadScope::Native, subject, after, limit, wait_ms)
-            .await
+        self.wait_for_page(after, wait_ms, PageBudget::new(limit), |after, budget| {
+            self.events_page_scoped(actor, ReadScope::Native, subject, after, budget)
+        })
+        .await
     }
 
     /// Read through a bound Control origin. Reauthorize that origin in each
@@ -113,52 +129,67 @@ impl SessionStore {
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
         crate::host_operation::canonical_target(origin, false)?;
-        self.events_read_scoped(
-            actor,
-            ReadScope::Host(origin),
-            subject,
+        self.wait_for_page(after, wait_ms, PageBudget::new(limit), |after, budget| {
+            self.events_page_scoped(actor, ReadScope::Host(origin), subject, after, budget)
+        })
+        .await
+    }
+
+    /// Native typed checkpoint wait. Recheck the original registration and Store
+    /// authority on every read, including at timeout. Baselines return immediately.
+    /// Borrow one reader per waiting task; a parked wait holds no registry snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn events_read_typed<T: EventPayload>(
+        &self,
+        registry: &mut EventTypeRegistryReader,
+        key: &EventKey<T>,
+        actor: &PrincipalId,
+        agent: &aw_control::AgentRef,
+        after: EventReadAfter,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        self.wait_for_page(
             after,
-            limit,
             wait_ms,
+            PageBudget::new(limit),
+            move |after, budget| self.typed_page(registry, key, actor, agent, after, budget),
         )
         .await
     }
 
-    async fn events_read_scoped(
+    async fn wait_for_page<E>(
         &self,
-        actor: &PrincipalId,
-        scope: ReadScope<'_>,
-        subject: &str,
-        after: EventReadAfter,
-        limit: usize,
+        mut after: EventReadAfter,
         wait_ms: u64,
-    ) -> Result<EventReadOutcome> {
+        mut budget: PageBudget,
+        mut read: impl FnMut(EventReadAfter, &mut PageBudget) -> Result<EventReadOutcome<E>>,
+    ) -> Result<EventReadOutcome<E>> {
         if wait_ms > u64::from(aw_control::events::MAX_EVENT_WAIT_MS) {
             return Err(Error::Limit("Event read wait_ms must be 0..30000"));
         }
         if wait_ms == 0 || !matches!(after, EventReadAfter::Checkpoint(_)) {
-            return self.events_page_scoped(actor, scope, subject, after, limit);
+            return read(after, &mut budget);
         }
 
         let mut wake = self.event_wake_receiver();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-        let mut after = after;
         loop {
-            let outcome = self.events_page_scoped(actor, scope, subject, after.clone(), limit)?;
+            let outcome = read(after, &mut budget)?;
             let EventReadOutcome::Page(page) = outcome else {
                 return Ok(outcome);
             };
-            if !page.events.is_empty() {
+            if !page.events.is_empty() || budget.scan_left == 0 {
                 return Ok(EventReadOutcome::Page(page));
             }
             after = EventReadAfter::Checkpoint(page.next);
 
             match tokio::time::timeout_at(deadline, wake.changed()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(_)) | Err(_) => {
+                Ok(Ok(())) if tokio::time::Instant::now() < deadline => continue,
+                _ => {
                     // Final durable recheck covers timeout races and Event commits
                     // made through another trusted-local process.
-                    return self.events_page_scoped(actor, scope, subject, after, limit);
+                    return read(after, &mut budget);
                 }
             }
         }
@@ -176,7 +207,13 @@ impl SessionStore {
         after: EventReadAfter,
         limit: usize,
     ) -> Result<EventReadOutcome> {
-        self.events_page_scoped(actor, ReadScope::Native, subject, after, limit)
+        self.events_page_scoped(
+            actor,
+            ReadScope::Native,
+            subject,
+            after,
+            &mut PageBudget::new(limit),
+        )
     }
 
     /// Read a bounded page of one registered schema on one exact Agent. Checkpoints
@@ -191,6 +228,25 @@ impl SessionStore {
         after: EventReadAfter,
         limit: usize,
     ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        self.typed_page(
+            registry,
+            key,
+            actor,
+            agent,
+            after,
+            &mut PageBudget::new(limit),
+        )
+    }
+
+    fn typed_page<T: EventPayload>(
+        &self,
+        registry: &EventTypeRegistryReader,
+        key: &EventKey<T>,
+        actor: &PrincipalId,
+        agent: &aw_control::AgentRef,
+        after: EventReadAfter,
+        budget: &mut PageBudget,
+    ) -> Result<EventReadOutcome<TypedEvent<T>>> {
         registry.revalidate(key)?;
         let schema = key.schema();
         let subject =
@@ -201,7 +257,7 @@ impl SessionStore {
             ReadScope::Typed(&schema),
             subject.as_str(),
             after,
-            limit,
+            budget,
         )?;
         // Native decoding may run application code; no Store or registry writer lock here.
         Ok(match outcome {
@@ -236,9 +292,9 @@ impl SessionStore {
         scope: ReadScope<'_>,
         subject: &str,
         after: EventReadAfter,
-        limit: usize,
+        budget: &mut PageBudget,
     ) -> Result<EventReadOutcome> {
-        if limit == 0 || limit > MAX_VISIBLE_EVENTS {
+        if !(1..=MAX_VISIBLE_EVENTS).contains(&budget.limit) {
             return Err(Error::Limit("Event read limit must be 1..256"));
         }
         let mut connection = self.connection()?;
@@ -263,7 +319,7 @@ impl SessionStore {
                 position
             }
         };
-        read_page(&tx, actor, &window, position, limit)
+        read_page(&tx, actor, &window, position, budget)
     }
 }
 
@@ -327,7 +383,7 @@ fn read_page(
     actor: &PrincipalId,
     window: &ReadWindow<'_>,
     mut position: StorePos,
-    limit: usize,
+    budget: &mut PageBudget,
 ) -> Result<EventReadOutcome> {
     let placement = &window.placement;
     let Some(placement_snapshot) = event_placement::snapshot(tx, actor, placement)? else {
@@ -337,20 +393,18 @@ fn read_page(
         return Ok(EventReadOutcome::CheckpointExpired);
     }
     let fence = EventScanFence::capture(tx)?;
-    let mut examined = 0usize;
-    let mut events = Vec::with_capacity(limit);
+    let mut events = Vec::with_capacity(budget.limit);
     let mut authority_cache =
         HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
     let mut visible_evidence = HashMap::<String, agent_owner::AgentAccessEvidence>::new();
 
-    while events.len() < limit && examined < MAX_EVENT_SCAN_ROWS {
-        let remaining = MAX_EVENT_SCAN_ROWS - examined;
+    while events.len() < budget.limit && budget.scan_left > 0 {
         let result = event_scan::scan_events(
             tx,
             &fence,
             position,
             &window.pattern,
-            remaining,
+            budget.scan_left,
             || event_placement::state(tx, actor, placement, &placement_snapshot),
             |source| {
                 event_authority::source_visibility(
@@ -370,7 +424,7 @@ fn read_page(
                 candidate,
                 examined: scanned,
             } => {
-                examined = examined.saturating_add(scanned);
+                budget.scan_left -= scanned;
                 let event_scan::EventScanCandidate {
                     event,
                     source_evidence,
@@ -389,10 +443,11 @@ fn read_page(
                 through,
                 examined: scanned,
             } => {
-                examined = examined.saturating_add(scanned);
+                budget.scan_left -= scanned;
                 position = through;
             }
-            EventScanResult::End { through } => {
+            EventScanResult::End { through, examined } => {
+                budget.scan_left -= examined;
                 position = through;
                 break;
             }

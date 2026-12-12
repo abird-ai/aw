@@ -709,7 +709,8 @@ impl SessionStore {
                         ),
                     }))
                 }
-                EventScanResult::ProvenSkip { through, .. } | EventScanResult::End { through } => {
+                EventScanResult::ProvenSkip { through, .. }
+                | EventScanResult::End { through, .. } => {
                     advance_handler_scan(&tx, &current, through)?;
                     EventHandlerPoll::Empty
                 }

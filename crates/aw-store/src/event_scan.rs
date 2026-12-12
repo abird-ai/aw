@@ -133,6 +133,7 @@ pub(crate) enum EventScanResult<SourceEvidence, CandidateEvidence> {
     Stale,
     End {
         through: StorePos,
+        examined: usize,
     },
 }
 
@@ -312,6 +313,7 @@ where
         }),
         FenceState::Current(_) => Ok(EventScanResult::End {
             through: projection.indexed_through,
+            examined,
         }),
     }
 }
@@ -630,7 +632,7 @@ mod tests {
             },
         )
         .unwrap();
-        let EventScanResult::End { through: end } = no_match_end else {
+        let EventScanResult::End { through: end, .. } = no_match_end else {
             panic!("fully scanned nonmatches must end at the safe projection watermark");
         };
         assert_eq!(
