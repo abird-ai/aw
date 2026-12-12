@@ -65,6 +65,8 @@ For typed Action input, use `defineAction({ id, revision, contract_version, requ
 
 `event-counts.mts --page-size` (`counts=demo.2`) serves both `read(checkpoint)` and `page({after, limit})`. The latter requests at most 256 rows, but the host’s release may allow fewer. A request above that release gets `permission_denied`; a page too large for the wire gets `limit_exceeded`, not a partial page. To read fewer rows after a refusal, the host must explicitly release the starting checkpoint again.
 
+For typed row data, `defineEventReader(eventPin, parse)` pairs an exact Event pin with a synchronous parser. Call the returned function with `ctx.events`, a released checkpoint and a row limit. You get the original IDs and cursor with parsed values, or no page if any row fails. The parser runs **after the child receives the full authorized payloads**; it is not a field filter or a grant. [`event-counts.mts --total`](event-counts.mts) (`counts=demo.4`) sums up to two integer counts without fetching a second page.
+
 `event-counts.mts --handler` (`counts=demo.3`) offers `read` as a Handler instead of an Action. Its input is just the checkpoint string the host releases from a delivery. To let it read one page, pass a separate `ReleasedEventPage` for the intended Actor and Agent. The Handler returns the page, not an ACK for that delivery.
 
 ## Process one released Event (ABI 3)

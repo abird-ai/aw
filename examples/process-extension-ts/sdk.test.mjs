@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { defineTool, serveExtension } from "./sdk.mts";
 import { defineAction, serveActions, serveTextActions } from "./actions.mts";
-import { eventRead } from "./event-read.mts";
+import { defineEventReader, eventRead } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
 import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
 
@@ -216,6 +216,32 @@ if (process.argv[2] === "plain-child") {
     ) {
       assert.throws(() => decode({ ...reply, ...change }));
     }
+  });
+
+  test("typed Event reader captures the pin and refuses a partial or pending page", async () => {
+    const pin = { owner: "meter", role: "event", id: "count", revision: "r1", contract_version: 1 };
+    const reader = defineEventReader(pin, ({ n }) => {
+      if (n === "pending") return Promise.reject(Error("pending parse"));
+      if (!Number.isSafeInteger(n)) throw Error("not a count");
+      return n;
+    });
+    pin.revision = "r2";
+    let calls = 0;
+    const port = (n) => ({
+      read(selected, after, limit) {
+        ++calls;
+        assert.deepEqual(selected, { ...pin, revision: "r1" });
+        assert.equal(after, "start");
+        assert.equal(limit, 2);
+        return Promise.resolve({
+          cursor: "next",
+          events: [{ id: "a", data: { n: 1 } }, { id: "b", data: { n } }],
+        });
+      },
+    });
+    await assert.rejects(reader(port(null), "start", 2), /not a count/);
+    await assert.rejects(reader(port("pending"), "start", 2), /asynchronous input parser/);
+    assert.equal(calls, 2, "one request per page, no retry");
   });
 
   test("ABI 3 text Action checks the exact pin and scope and stops on an invalid nested reply", () => {

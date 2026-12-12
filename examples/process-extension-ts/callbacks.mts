@@ -21,7 +21,7 @@ import {
   writeFrame,
 } from "./stdio.mts";
 
-import { type EventPage, type EventPin, eventRead } from "./event-read.mts";
+import { eventRead, type EventReadPort } from "./event-read.mts";
 
 type Scalar = boolean | number | string | null;
 export type CallbackReadPort = "settings_get" | "models_read" | "events_read" | "tools_inspect";
@@ -34,7 +34,7 @@ export type CallbackContext = {
   tools: { registered(): Promise<readonly DefinitionPin<"tool">[]> };
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
-  events: { read(event: EventPin, after: string, limit: number): Promise<EventPage> };
+  events: EventReadPort;
 };
 function text(value: unknown, max: number): string {
   check(

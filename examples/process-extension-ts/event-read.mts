@@ -1,9 +1,23 @@
 // The Event pin and checkpoint select a released page, not a grant to the underlying Agent.
 import { type DefinitionPin, readPin, token } from "./discovery.mts";
-import { check, checkValue, fields, object, type ObjectValue } from "./stdio.mts";
+import { check, checkValue, fields, object, type ObjectValue, parsedSync } from "./stdio.mts";
 
 export type EventPin = DefinitionPin<"event">;
-export type EventPage = { cursor: string; events: { id: string; data: ObjectValue }[] };
+export type EventPage<T = ObjectValue> = { cursor: string; events: { id: string; data: T }[] };
+export type EventReadPort = { read(pin: EventPin, after: string, limit: number): Promise<EventPage> };
+
+/** Parse one complete released page locally. No cursor persistence or follow-up read. */
+export function defineEventReader<T>(pin: EventPin, parse: (data: ObjectValue) => T) {
+  const selected = Object.freeze(readPin(pin, "event"));
+  check(typeof parse === "function");
+  return async (port: EventReadPort, after: string, limit: number): Promise<EventPage<T>> => {
+    const page = await port.read(selected, after, limit);
+    return {
+      cursor: page.cursor,
+      events: page.events.map(({ id, data }) => ({ id, data: parsedSync(parse(data)) })),
+    };
+  };
+}
 
 export function eventRead(event: EventPin, position: string, limit: number) {
   const selected = readPin(event, "event");

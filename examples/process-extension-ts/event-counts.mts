@@ -2,15 +2,19 @@
 import { argv } from "node:process";
 import { type ActionContext, defineAction, serveActions, serveTextActions } from "./actions.mts";
 import { token } from "./discovery.mts";
+import { defineEventReader, type EventPin } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
 import { check, fields } from "./stdio.mts";
 
+const meter: EventPin = {
+  owner: "meter",
+  role: "event",
+  id: "count",
+  revision: "native.1",
+  contract_version: 1,
+};
 async function readPage(after: string, limit: number, ctx: ActionContext) {
-  const page = await ctx.events.read(
-    { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 },
-    after,
-    limit,
-  );
+  const page = await ctx.events.read(meter, after, limit);
   return JSON.stringify(page);
 }
 const single = {
@@ -31,6 +35,25 @@ const checkpoint = {
 const args = argv.slice(2);
 if (!args.length) {
   await serveTextActions({ name: "counts", revision: "demo.1", actions: [single] });
+} else if (args.length === 1 && args[0] === "--total") {
+  const counts = defineEventReader(meter, ({ n }) => {
+    check(typeof n === "number" && Number.isSafeInteger(n));
+    return n;
+  });
+  await serveTextActions({
+    name: "counts",
+    revision: "demo.4",
+    actions: [{
+      ...single,
+      id: "total",
+      async run(after, ctx) {
+        const { cursor, events } = await counts(ctx.events, after, 2);
+        const total = events.reduce((sum, row) => sum + row.data, 0);
+        check(Number.isSafeInteger(total));
+        return JSON.stringify({ cursor, ids: events.map((e) => e.id), total });
+      },
+    }],
+  });
 } else if (args.length === 1 && args[0] === "--handler") {
   // The checkpoint is released delivery input; reading the page needs its own grant.
   await serveEventHandler({ name: "counts", revision: "demo.3", handler: checkpoint });

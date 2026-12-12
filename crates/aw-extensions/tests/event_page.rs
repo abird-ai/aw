@@ -368,13 +368,39 @@ async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_pag
     let result = serde_json::from_str::<Value>(body.get().as_str().unwrap()).unwrap();
     let rows = result["events"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    let expected = read(EventReadAfter::Checkpoint(start), 2);
+    let expected = read(EventReadAfter::Checkpoint(start.clone()), 2);
     for (row, e) in rows.iter().zip(expected.events) {
         assert_eq!(row, &json!({"id":e.id, "data":e.data}));
     }
     let cursor = result["cursor"].as_str().unwrap();
     assert_eq!(
         read(EventReadAfter::Checkpoint(cursor.into()), 1).events[0].data["n"],
+        2
+    );
+
+    // A typed peer reduces those same two released payloads. Neither the parser
+    // nor its projection authorizes a read; the host still releases the full rows.
+    let options = node_offer("counts", "demo.4", "event-counts.mts", Some("--total"));
+    let keys = install_process_actions(&registry, registry.revision().unwrap(), &options)
+        .await
+        .unwrap();
+    let total = registry.snapshot().unwrap().action(&keys[0]).unwrap();
+    let after = || Body::new(json!(start)).unwrap();
+    assert_eq!(
+        total.invoke(ctx(1), after()).await.unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let body = total.invoke(ctx(2), after()).await.unwrap().unwrap();
+    let report: Value = serde_json::from_str(body.get().as_str().unwrap()).unwrap();
+    assert_eq!(report["ids"], json!([rows[0]["id"], rows[1]["id"]]));
+    assert_eq!(report["total"], 1);
+    assert_eq!(
+        read(
+            EventReadAfter::Checkpoint(report["cursor"].as_str().unwrap().into()),
+            1
+        )
+        .events[0]
+            .data["n"],
         2
     );
 }
