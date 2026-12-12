@@ -2,7 +2,7 @@
 use super::{
     action::stage_action,
     callback::{prepare_callbacks, Callback},
-    Error, Options, ProcessAction, ProcessInvocation, Result,
+    Error, Options, ProcessAction, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
     extension_registry::authoring::ActionHandle, EventHandlerKey, ExtensionRegistry,
@@ -116,11 +116,11 @@ impl ProcessHandler {
 
     /// Invoke once with data released by the receipt owner. Does not poll,
     /// ACK, restart or reconcile an unknown external effect.
-    pub async fn invoke(
+    pub async fn invoke<'a>(
         &self,
-        ctx: ProcessInvocation<'_>,
+        ctx: impl Into<ScopedProcessInvocation<'a>>,
         released: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
-        self.0.invoke(ctx, released).await
+        self.0.invoke(ctx.into(), released).await
     }
 }

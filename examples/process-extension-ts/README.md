@@ -53,6 +53,8 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
   typescript_action_uses_only_the_setting_released_by_the_native_host -- --exact --ignored
 ```
 
+[`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
+
 ## Process one released Event (ABI 3)
 
 [`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.

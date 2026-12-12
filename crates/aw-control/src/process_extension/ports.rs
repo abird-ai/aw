@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 
 const MAX_TOOLS: usize = 32;
 const MAX_EVENTS: usize = 256;
-const MAX_CHOICES: usize = 32;
+/// Maximum choices in a scoped model projection or UI selection.
+pub const MAX_CHOICES: usize = 32;
 const MAX_UI_TEXT: usize = 4096;
 const MAX_SETTING_TEXT: usize = 2048;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;

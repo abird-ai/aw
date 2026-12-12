@@ -1,5 +1,11 @@
 // Text Action authoring; the shared callback dispatcher owns stdio and invocation scopes.
-import { type CallbackContext, type Prepare, serveCallbacks } from "./callbacks.mts";
+import {
+  type CallbackContext,
+  type CallbackReadPort,
+  type Prepare,
+  serveCallbacks,
+  supportedReadPort,
+} from "./callbacks.mts";
 import { check, fields } from "./stdio.mts";
 export type ActionContext = CallbackContext;
 
@@ -7,12 +13,12 @@ type TextAction = {
   id: string;
   revision: string;
   contract_version: number;
-  requested_ports: readonly "settings_get"[];
+  requested_ports: readonly CallbackReadPort[];
   run: (input: string, ctx: ActionContext) => string | Promise<string>;
 };
 export type TextActions = { name: string; revision: string; actions: readonly TextAction[] };
 
-/** No ambient ports. The host must independently release the requested key on each invocation. */
+/** No ambient ports. The host must independently authorize each invocation’s disclosures. */
 export async function serveTextActions(offer: TextActions) {
   fields(offer, "name", "revision", "actions");
   const { definitions, prepare } = prepareTextActions(offer.actions);
@@ -26,7 +32,7 @@ export function prepareTextActions(actions: readonly TextAction[]) {
     fields(a, "id", "revision", "contract_version", "requested_ports", "run");
     check(
       typeof a.run === "function" && Array.isArray(a.requested_ports) &&
-        a.requested_ports.every((p) => p === "settings_get"),
+        a.requested_ports.every(supportedReadPort),
     );
     run.set(a.id, a.run);
     return {

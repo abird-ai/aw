@@ -1,5 +1,5 @@
 // One ABI 3 EventHandler. The selecting host owns the selector, receipt and ACK.
-import { type CallbackContext, type Prepare, serveCallbacks } from "./callbacks.mts";
+import { type CallbackContext, type CallbackReadPort, type Prepare, serveCallbacks } from "./callbacks.mts";
 import { prepareTextActions, type TextActions } from "./actions.mts";
 import { check, fields, type ObjectValue } from "./stdio.mts";
 
@@ -7,7 +7,7 @@ export type EventHandler<T> = {
   id: string;
   revision: string;
   contract_version: number;
-  requested_ports: readonly "settings_get"[];
+  requested_ports: readonly CallbackReadPort[];
   input_schema: ObjectValue | boolean;
   parse: (released: unknown) => T;
   run: (input: T, ctx: CallbackContext) => string | Promise<string>;

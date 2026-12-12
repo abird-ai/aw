@@ -38,6 +38,7 @@ mod action;
 mod callback;
 mod discovery;
 mod handler;
+mod model_read;
 pub use action::{install_process_actions, ActionInvocation, ProcessAction};
 pub use callback::{ProcessInvocation, ReleasedSetting};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
@@ -45,6 +46,7 @@ pub use handler::{
     install_process_callbacks, install_process_handler, InstalledProcessCallbacks, ProcessHandler,
     SelectedProcessHandler,
 };
+pub use model_read::ScopedProcessInvocation;
 
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;

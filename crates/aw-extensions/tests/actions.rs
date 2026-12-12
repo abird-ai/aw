@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 fn options(other: &str) -> Options {
     let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
-    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get"]), decl(other,"plain",&[])]});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select"]), decl(other,"plain",&[])]});
     Options {
         abi: Some(3),
         processes: vec!["demo=/bin/sh".into()],
@@ -262,6 +262,119 @@ async fn typescript_action_uses_only_the_setting_released_by_the_native_host() {
             .unwrap()
             .get(),
         "Welcome, Ada!"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn models_read_releases_only_named_choices_under_the_original_live_grant() {
+    use aw_agent_core::{
+        AccountDescriptor, CompletionFuture, DeltaSink, Message, PrincipalId, Provider,
+        ProviderAccounts,
+    };
+    struct NoInference;
+    impl Provider for NoInference {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            panic!("model disclosure cannot run inference")
+        }
+    }
+    let alice = PrincipalId::new("alice").unwrap();
+    let descriptor = AccountDescriptor::personal(
+        "private-account",
+        alice.clone(),
+        "private-site",
+        ["work", "review", "hidden"].map(String::from),
+    );
+    let accounts = ProviderAccounts::new("private-site").unwrap();
+    accounts
+        .register(descriptor.clone(), Arc::new(NoInference))
+        .unwrap();
+    let current = accounts.select(&alice, "private-account", "work").unwrap();
+    let review = accounts
+        .select(&alice, "private-account", "review")
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let call = || ctx(&cancel, None);
+    let release = || {
+        call()
+            .with_models(&alice, &current, std::slice::from_ref(&review))
+            .unwrap()
+    };
+    assert!(matches!(
+        call().with_models(&PrincipalId::new("bob").unwrap(), &current, &[]),
+        Err(Error::Denied(_))
+    ));
+    let peer = ProviderAccounts::new("private-site").unwrap();
+    peer.register(descriptor.clone(), Arc::new(NoInference))
+        .unwrap();
+    let foreign = peer.select(&alice, "private-account", "review").unwrap();
+    assert!(matches!(
+        call().with_models(&alice, &current, &[foreign]),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        call().with_models(&alice, &current, std::slice::from_ref(&current)),
+        Err(Error::Denied(_))
+    ));
+    // The shell peer asks even without a declaration, and can also request a
+    // declared write port. A model read release authorizes neither.
+    let peers = actions().await;
+    for (i, op) in [(1, "models-read"), (0, "models-select")] {
+        assert_eq!(
+            peers[i].invoke(release(), input(op)).await.unwrap(),
+            Err(Fault::PermissionDenied)
+        );
+    }
+    let registry = ExtensionRegistry::new();
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("choices={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["choices=demo.1".into()],
+        child_args: vec![concat!(
+            "choices=",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/process-extension-ts/model-choices.mts"
+        )
+        .into()],
+        ..Default::default()
+    };
+    let handles = install_process_actions(&registry, 0, &opts).await.unwrap();
+    let list = registry.snapshot().unwrap().action(&handles[0]).unwrap();
+    assert_eq!(
+        list.run(call(), input("")).await.unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let output = list.invoke(release(), input("")).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(output.get().as_str().unwrap()).unwrap(),
+        json!({"models":["work","review"],"selected":"work"})
+    );
+    let stale = release();
+    accounts.revoke("private-account").unwrap();
+    accounts
+        .register(descriptor, Arc::new(NoInference))
+        .unwrap();
+    assert_eq!(
+        list.invoke(stale, input("")).await.unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    assert!(list.is_available());
+    let fresh = accounts
+        .select(&alice, "private-account", "review")
+        .unwrap();
+    let output = list
+        .invoke(call().with_models(&alice, &fresh, &[]).unwrap(), input(""))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(output.get().as_str().unwrap()).unwrap(),
+        json!({"models":["review"],"selected":"review"})
     );
 }
 

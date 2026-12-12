@@ -1,5 +1,7 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
-use super::{discovery, Client, Error, Io, Options, Result};
+use super::{
+    discovery, model_read::ModelRead, Client, Error, Io, Options, Result, ScopedProcessInvocation,
+};
 use aw_agent_core::{CancellationToken, ExtensionRegistry};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
@@ -23,6 +25,16 @@ pub struct ProcessInvocation<'a> {
     pub cancellation: &'a CancellationToken,
     pub nested_calls: u16,
     pub setting: Option<&'a ReleasedSetting>,
+}
+
+pub(super) fn fault_frame(id: Token, error: Fault) -> Result<Vec<u8>> {
+    discovery::frame(&Reply::<()> {
+        v: wire::ABI,
+        id,
+        ok: false,
+        result: None,
+        error: Some(error),
+    })
 }
 
 pub(super) struct Callback {
@@ -91,9 +103,10 @@ impl Callback {
     }
     pub(super) async fn invoke(
         &self,
-        ctx: ProcessInvocation<'_>,
+        call: ScopedProcessInvocation<'_>,
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
+        let ScopedProcessInvocation { base: ctx, models } = call;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -155,7 +168,7 @@ impl Callback {
             .ok_or(Error::Unavailable("callback process unavailable"))?;
         let answer = tokio::select! { biased;
             _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-            answer = timeout_at(ctx.deadline, self.drive(io, &ctx, &request, bytes)) => answer.map_err(|_| Error::Timeout)??,
+            answer = timeout_at(ctx.deadline, self.drive(io, &ctx, models.as_ref(), &request, bytes)) => answer.map_err(|_| Error::Timeout)??,
         };
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -172,6 +185,7 @@ impl Callback {
         &self,
         io: &mut Io,
         ctx: &ProcessInvocation<'_>,
+        models: Option<&ModelRead<'_>>,
         root: &Request,
         mut frame: Vec<u8>,
     ) -> Result<std::result::Result<Body, Fault>> {
@@ -217,29 +231,39 @@ impl Callback {
             if seen.len() > usize::from(ctx.nested_calls) {
                 return Err(Error::Limit("nested callback calls exhausted"));
             }
-            let result = match (&call, ctx.setting) {
-                (PortCall::SettingsGet { key, .. }, Some(setting))
-                    if key == &setting.key
-                        && invoke
-                            .check_port(&call, &self.declaration, &[Port::SettingsGet])
-                            .is_ok() =>
+            frame = match &call {
+                PortCall::ModelsRead { invocation }
+                    if invoke
+                        .check_port(&call, &self.declaration, &[Port::ModelsRead])
+                        .is_ok() =>
                 {
-                    Some(SettingsGetReply {
-                        invocation: invoke.invocation.clone(),
-                        key: key.clone(),
-                        value: setting.value.clone(),
-                    })
+                    match models {
+                        Some(models) => models.reply(request.id, invocation)?,
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
                 }
-                _ => None,
+                PortCall::SettingsGet { key, invocation }
+                    if invoke
+                        .check_port(&call, &self.declaration, &[Port::SettingsGet])
+                        .is_ok() =>
+                {
+                    match ctx.setting.filter(|s| s.key == *key) {
+                        Some(setting) => discovery::frame(&Reply {
+                            v: wire::ABI,
+                            id: request.id,
+                            ok: true,
+                            result: Some(SettingsGetReply {
+                                invocation: invocation.clone(),
+                                key: key.clone(),
+                                value: setting.value.clone(),
+                            }),
+                            error: None,
+                        })?,
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
+                _ => fault_frame(request.id, Fault::PermissionDenied)?,
             };
-            let error = result.is_none().then_some(Fault::PermissionDenied);
-            frame = discovery::frame(&Reply {
-                v: wire::ABI,
-                id: request.id,
-                ok: result.is_some(),
-                result,
-                error,
-            })?;
         }
     }
 }

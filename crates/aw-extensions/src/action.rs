@@ -1,7 +1,7 @@
 //! Explicit installation of an Action-only offer in the original native registry.
 use super::{
     callback::{prepare_callbacks, Callback},
-    Error, Options, ProcessInvocation, Result,
+    Error, Options, ProcessInvocation, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
@@ -59,11 +59,20 @@ impl Action for ProcessAction {
     type Output = std::result::Result<Body, Fault>;
     type Context<'a> = ActionInvocation<'a>;
     async fn run<'a>(&'a self, ctx: Self::Context<'a>, input: Body) -> Result<Self::Output> {
-        self.0.invoke(ctx, input).await
+        self.invoke(ctx, input).await
     }
 }
 
 impl ProcessAction {
+    /// Invoke with the host's scoped releases; plain `Action::run` remains supported.
+    pub async fn invoke<'a>(
+        &self,
+        ctx: impl Into<ScopedProcessInvocation<'a>>,
+        input: Body,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        self.0.invoke(ctx.into(), input).await
+    }
+
     /// Observation only, not authority or proof of descendant exit.
     pub fn is_available(&self) -> bool {
         self.0.available()

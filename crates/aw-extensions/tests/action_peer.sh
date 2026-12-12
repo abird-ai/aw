@@ -20,7 +20,12 @@ while IFS= read -r root; do
     esac
     previous=$scope
     ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
-    ask; IFS= read -r reply || exit 1
+    case $root in
+        *'"input":"models-read"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.read","params":{"invocation":"%s"}}\n' "$scope";;
+        *'"input":"models-select"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.select","params":{"invocation":"%s","model":"review"}}\n' "$scope";;
+        *) ask;;
+    esac
+    IFS= read -r reply || exit 1
     case $root in
         *'"input":"duplicate"'*) ask; IFS= read -r ignored; exit 1;;
         *'"input":"over-budget"'*) reqid=c:2; ask; IFS= read -r ignored; exit 1;;

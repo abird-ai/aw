@@ -4,7 +4,15 @@ import { answerDescribe, type DefinitionOffer, hostId, prepareOffer, token } fro
 import { check, fields, frames, object, writeFrame } from "./stdio.mts";
 
 type Scalar = boolean | number | string | null;
-export type CallbackContext = { settings: { get(key: string): Promise<Scalar> } };
+export type CallbackReadPort = "settings_get" | "models_read";
+export function supportedReadPort(port: unknown): port is CallbackReadPort {
+  return port === "settings_get" || port === "models_read";
+}
+export type ModelChoices = { models: readonly string[]; selected: string | null };
+export type CallbackContext = {
+  settings: { get(key: string): Promise<Scalar> };
+  models: { read(): Promise<ModelChoices> };
+};
 function text(value: unknown, max: number): string {
   check(
     typeof value === "string" && Buffer.byteLength(value) <= max &&
@@ -45,7 +53,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     manifest.definitions.length > 0 &&
       manifest.definitions.every((d) =>
         (d.definition.role === "action" || d.definition.role === "event_handler") &&
-        d.requested_ports.every((p) => p === "settings_get")
+        d.requested_ports.every(supportedReadPort)
       ),
   );
   check(
@@ -75,6 +83,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
         pin.revision === decl.definition.revision &&
         pin.contract_version === decl.definition.contract_version,
     );
+    const ports = decl.requested_ports;
     const invocation = token(p.invocation),
       budget = fields(p.budget, "remaining_ms", "nested_calls", "depth");
     const calls = budget.nested_calls, time = budget.remaining_ms;
@@ -83,7 +92,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
         typeof time === "number" && Number.isInteger(time) && time > 0 && time <= 600_000 &&
         budget.depth === 0,
     );
-    const end = performance.now() + time;
+    const end = performance.now() + time, credit = calls;
     let run: Run;
     try {
       checkInput(p.input);
@@ -98,57 +107,87 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
       return;
     }
     let live = true, pending = false, broken = false, used = 0;
-    const settings: CallbackContext["settings"] = {
-      async get(name) {
-        const key = token(name);
-        check(
-          live && !pending && !broken && used < calls && performance.now() < end &&
-            decl.requested_ports.includes("settings_get"),
-        );
-        const id = `c:${++used}`;
-        pending = true;
-        try {
-          await writeFrame({ v: 3, id, method: "ctx.settings.get", params: { invocation, key } });
-          const next = await reader.next();
-          check(!next.done && live && performance.now() < end);
-          const r = object(next.value);
-          check(r.v === 3 && r.id === id);
-          if (r.ok === false) {
-            fields(r, "v", "id", "ok", "error");
-            check(r.error === "permission_denied");
-            throw new PermissionDenied();
-          }
-          fields(r, "v", "id", "ok", "result");
-          check(r.ok === true);
-          const result = fields(r.result, "invocation", "key", "value");
-          check(result.invocation === invocation && result.key === key);
-          return scalar(result.value);
-        } catch (error) {
-          if (!(error instanceof PermissionDenied)) broken = true;
-          throw error;
-        } finally {
-          pending = false;
+    const request = async <T,>(
+      port: CallbackReadPort,
+      method: string,
+      params: Record<string, unknown>,
+      decode: (value: unknown) => T,
+    ): Promise<T> => {
+      check(
+        live && !pending && !broken && used < credit && performance.now() < end && ports.includes(port),
+      );
+      const id = `c:${++used}`;
+      pending = true;
+      try {
+        await writeFrame({ v: 3, id, method, params: { invocation, ...params } });
+        const next = await reader.next();
+        check(!next.done && live && performance.now() < end);
+        const r = object(next.value);
+        check(r.v === 3 && r.id === id);
+        if (r.ok === false) {
+          fields(r, "v", "id", "ok", "error");
+          check(r.error === "permission_denied" || r.error === "unavailable");
+          throw new PortRefusal(r.error);
         }
+        fields(r, "v", "id", "ok", "result");
+        check(r.ok === true && object(r.result).invocation === invocation);
+        return decode(r.result);
+      } catch (error) {
+        if (!(error instanceof PortRefusal)) broken = true;
+        throw error;
+      } finally {
+        pending = false;
+      }
+    };
+    const ctx: CallbackContext = {
+      settings: {
+        get(name) {
+          const key = token(name);
+          return request("settings_get", "ctx.settings.get", { key }, (v) => {
+            const result = fields(v, "invocation", "key", "value");
+            check(result.key === key);
+            return scalar(result.value);
+          });
+        },
+      },
+      models: {
+        read() {
+          return request("models_read", "ctx.models.read", {}, (v) => {
+            const result = fields(v, "invocation", "models", "selected");
+            check(Array.isArray(result.models) && result.models.length <= 32);
+            const models = result.models.map(token);
+            check(new Set(models).size === models.length);
+            const selected = result.selected === null ? null : token(result.selected);
+            check(selected === null || models.includes(selected));
+            return { models, selected };
+          });
+        },
       },
     };
     let output: string;
     try {
-      output = text(await run({ settings }), 128 * 1024);
+      output = text(await run(ctx), 128 * 1024);
       check(!pending && !broken && performance.now() < end);
     } catch (error) {
       live = false;
-      const denied = !pending && !broken && error instanceof PermissionDenied;
+      const fault = !pending && !broken && error instanceof PortRefusal ? error.code : "unknown_outcome";
       await writeFrame({
         v: 3,
         id: req.id,
         ok: false,
-        error: denied ? "permission_denied" : "unknown_outcome",
+        error: fault,
       });
-      if (!denied) return;
+      if (fault === "unknown_outcome") return;
       continue;
     }
     live = false;
     await writeFrame({ v: 3, id: req.id, ok: true, result: output });
   }
 }
-class PermissionDenied extends Error {}
+class PortRefusal extends Error {
+  readonly code: "permission_denied" | "unavailable";
+  constructor(code: "permission_denied" | "unavailable") {
+    super(code);
+    this.code = code;
+  }
+}
