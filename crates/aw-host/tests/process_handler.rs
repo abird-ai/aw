@@ -39,15 +39,8 @@ fn event_source() -> (SessionStore, PrincipalId, String) {
     (store, actor, agent)
 }
 
-#[tokio::test]
-async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_delivery() {
-    let (store, actor, agent) = event_source();
-    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
-    let authority = EventHandlerAuthority::new(actor.clone(), "svc:process:review", 1).unwrap();
-    let def = json!({"owner":"review","role":"event_handler","id":"indexer","revision":"r1","contract_version":2});
-    let manifest = json!({"name":"review","revision":"v1","definitions":[{"definition":def,"input_schema":{"type":"object","required":["n","receipt"]},"result_schema":{"type":"string"},"requested_ports":[]}]});
-    // One callback then exit or wait: neither peer has any independent Event read or ACK port.
-    let options = |mode| Options {
+fn review_options(manifest: &serde_json::Value, mode: &str) -> Options {
+    Options {
         abi: Some(3),
         processes: vec!["review=/bin/sh".into()],
         pins: vec!["review=v1".into()],
@@ -62,7 +55,18 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
             format!("review={mode}"),
         ],
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test]
+async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_delivery() {
+    let (store, actor, agent) = event_source();
+    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
+    let authority = EventHandlerAuthority::new(actor.clone(), "svc:process:review", 1).unwrap();
+    let def = json!({"owner":"review","role":"event_handler","id":"indexer","revision":"r1","contract_version":2});
+    let manifest = json!({"name":"review","revision":"v1","definitions":[{"definition":def,"input_schema":{"type":"object","required":["n","receipt"]},"result_schema":{"type":"string"},"requested_ports":[]}]});
+    // One callback then exit or wait: neither peer has any independent Event read or ACK port.
+    let options = |mode| review_options(&manifest, mode);
     let pin = serde_json::from_value(def).unwrap();
     let registry = ExtensionRegistry::new();
     let schema = std::num::NonZeroU32::new(7).unwrap();
@@ -296,4 +300,148 @@ async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
             .advanced
     );
     assert_eq!(poll(), EventHandlerPoll::Empty);
+}
+
+#[tokio::test]
+async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_its_handler() {
+    use aw_agent_core::extension_registry::authoring::Action;
+    use aw_extensions::{install_process_callbacks, SelectedProcessHandler};
+    let (store, actor, agent) = event_source();
+    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
+    let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:review", 1).unwrap();
+    let pin = |role| json!({"owner":"review","role":role,"id":"indexer","revision":"r1","contract_version":1});
+    let decl = |role| json!({"definition":pin(role),"input_schema":{},"result_schema":{"type":"string"},"requested_ports":[]});
+    let manifest = json!({"name":"review","revision":"v1","definitions":[decl("event_handler"),decl("action")]});
+    let opts = review_options(&manifest, "mixed");
+    let action = serde_json::from_value(pin("action")).unwrap();
+    let definition = serde_json::from_value(pin("event_handler")).unwrap();
+    let selected = || SelectedProcessHandler {
+        definition: &definition,
+        selector: &selector,
+        delivery_schema: std::num::NonZeroU32::new(7).unwrap(),
+    };
+    let registry = ExtensionRegistry::new();
+    let (taken, other) = registry
+        .register("review", Some(0), |s| {
+            Ok((
+                s.event_handler("indexer", selector.as_str(), 7, ())?,
+                s.event_handler("unrelated", selector.as_str(), 7, ())?,
+            ))
+        })
+        .unwrap();
+    let choose = || std::slice::from_ref(&action);
+    // Second leaf conflicts after the Action has been staged; nothing leaks.
+    assert!(matches!(
+        install_process_callbacks(&registry, 1, &opts, choose(), selected()).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        (
+            registry.revision().unwrap(),
+            registry.snapshot().unwrap().actions().count()
+        ),
+        (1, 0)
+    );
+    registry
+        .event_handlers()
+        .remove(&taken, Some(other.registration_revision()))
+        .unwrap();
+    let rev = registry.revision().unwrap();
+    assert!(matches!(
+        install_process_callbacks(&registry, rev, &opts, &[], selected()).await,
+        Err(Error::Denied(_))
+    ));
+    let mut wrong = pin("action");
+    wrong["revision"] = json!("other");
+    assert!(matches!(
+        install_process_callbacks(
+            &registry,
+            rev,
+            &opts,
+            &[serde_json::from_value(wrong).unwrap()],
+            selected()
+        )
+        .await,
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(registry.revision().unwrap(), rev);
+    let installed = install_process_callbacks(&registry, rev, &opts, choose(), selected())
+        .await
+        .unwrap();
+    assert_eq!(
+        (registry.revision().unwrap(), installed.actions.len()),
+        (rev + 1, 1)
+    );
+    let def = installed.handler.descriptor();
+    assert!(
+        store.events_handler_poll(&def, &authority).is_err(),
+        "publication is not activation"
+    );
+    let (_, mut binding) = ProcessHandlerBinding::attach(
+        &store,
+        &registry,
+        &installed.handler,
+        &authority,
+        EventHandlerStart::Now,
+    )
+    .unwrap();
+    let unrelated = other.descriptor();
+    store
+        .events_handler_activate(&unrelated, &authority, EventHandlerStart::Now)
+        .unwrap();
+    store
+        .events_publish(&actor, &agent, "#ready", Some(&json!({"count":1})))
+        .unwrap();
+    let delivery = |def| match store.events_handler_poll(def, &authority).unwrap() {
+        EventHandlerPoll::Delivery(d) => d,
+        other => panic!("missing delivery: {other:?}"),
+    };
+    let pending = delivery(&def);
+    let separate = delivery(&unrelated);
+    let cancel = CancellationToken::new();
+    let ctx = || ProcessInvocation {
+        cancellation: &cancel,
+        setting: None,
+        deadline: Instant::now() + Duration::from_secs(3),
+        nested_calls: 0,
+    };
+    let received = binding
+        .handler()
+        .invoke(
+            ctx(),
+            json!({"receipt":pending.receipt}).try_into().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.get(), "received");
+    let action = registry
+        .snapshot()
+        .unwrap()
+        .action(&installed.actions[0])
+        .unwrap();
+    let fault = action
+        .run(ctx(), json!("next").try_into().unwrap())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(fault).unwrap(),
+        json!("unknown_outcome")
+    );
+    assert!(!action.is_available());
+    assert!(binding.handler().retired().unwrap());
+    assert_eq!(
+        binding
+            .suspend_if_retired(&authority)
+            .unwrap()
+            .unwrap()
+            .state,
+        EventHandlerState::Suspended
+    );
+    assert_eq!(
+        store.events_handler_poll(&def, &authority).unwrap(),
+        EventHandlerPoll::Suspended
+    );
+    assert_eq!(delivery(&unrelated), separate);
 }

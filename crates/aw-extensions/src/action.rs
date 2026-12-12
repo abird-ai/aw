@@ -5,7 +5,7 @@ use super::{
 };
 use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
-    ComponentVersion, ExtensionRegistry,
+    ComponentVersion, ExtensionRegistration, ExtensionRegistry,
 };
 use aw_control::process_extension::{Body, Fault, Role};
 use std::sync::Arc;
@@ -33,20 +33,25 @@ pub async fn install_process_actions(
     registry.register(&owner, Some(expected_revision), |stage| {
         callbacks
             .into_iter()
-            .map(|c| {
-                c.require_available()?;
-                let action = Arc::new(ProcessAction(c));
-                let def = action.0.definition();
-                stage.action(
-                    def.id.as_str(),
-                    ComponentVersion::new(def.revision.as_str(), def.contract_version.get())?,
-                    def.id.as_str(),
-                    "",
-                    action.clone(),
-                )
-            })
+            .map(|callback| stage_action(stage, callback))
             .collect()
     })
+}
+
+pub(super) fn stage_action(
+    stage: &mut ExtensionRegistration<'_>,
+    callback: Callback,
+) -> Result<ActionHandle<ProcessAction>> {
+    callback.require_available()?;
+    let action = Arc::new(ProcessAction(callback));
+    let def = action.0.definition();
+    stage.action(
+        def.id.as_str(),
+        ComponentVersion::new(def.revision.as_str(), def.contract_version.get())?,
+        def.id.as_str(),
+        "",
+        action.clone(),
+    )
 }
 
 impl Action for ProcessAction {
