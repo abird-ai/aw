@@ -111,8 +111,12 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
     let registry = ExtensionRegistry::new();
     let events = registry.event_types();
     let version = || ComponentVersion::new("native.1", 1).unwrap();
-    let key = events
-        .register::<Value>("meter", "count", version())
+    let prior = events
+        .register::<Value>(
+            "meter",
+            "count",
+            ComponentVersion::new("native.0", 1).unwrap(),
+        )
         .unwrap();
     let reader = events.reader().unwrap();
     let read = |key: &EventKey<Value>, after| {
@@ -124,7 +128,7 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         };
         page
     };
-    let baseline = read(&key, EventReadAfter::Now).next;
+    let baseline = read(&prior, EventReadAfter::Now).next;
     let release = |key: &EventKey<Value>, after: &str| {
         ReleasedEventPage::new(
             &store,
@@ -137,17 +141,19 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         )
         .unwrap()
     };
-    // A release is not a cached result. Facts committed afterwards can appear on the page.
-    let first = release(&key, &baseline);
+    let prior_release = release(&prior, &baseline);
     store
-        .events_publish(&owner, agent.as_str(), key.event(), Some(&json!({"n":99})))
+        .events_publish(
+            &owner,
+            agent.as_str(),
+            prior.event(),
+            Some(&json!({"n":99})),
+        )
         .unwrap();
-    for n in [7, 8] {
-        store
-            .events_publish_typed(&reader, &key, &owner, agent.as_str(), &json!({"n":n}))
-            .unwrap();
-    }
-    let native = read(&key, EventReadAfter::Checkpoint(baseline.clone()));
+    store
+        .events_publish_typed(&reader, &prior, &owner, agent.as_str(), &json!({"n":7}))
+        .unwrap();
+    let native = read(&prior, EventReadAfter::Checkpoint(baseline.clone()));
     let options = node_offer("counts", "demo.1", "event-counts.mts", None);
     let keys = install_process_actions(&registry, registry.revision().unwrap(), &options)
         .await
@@ -161,6 +167,40 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         setting: None,
     };
     let input = |after: &str| Body::new(json!(after)).unwrap();
+    // The peer selects native.1. Even a live native.0 release cannot satisfy that request.
+    assert_eq!(
+        list.invoke(ctx().with_event_page(prior_release), input(&baseline))
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    events.remove(&prior, None).unwrap();
+    let incompatible = events
+        .register::<Value>(
+            "meter",
+            "count",
+            ComponentVersion::new("native.1", 2).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .events_read_typed_page(
+                &reader,
+                &incompatible,
+                &actor,
+                &agent,
+                EventReadAfter::Checkpoint(baseline.clone()),
+                1
+            )
+            .unwrap(),
+        EventReadOutcome::CheckpointStale
+    );
+    events.remove(&incompatible, None).unwrap();
+    let key = events
+        .register::<Value>("meter", "count", version())
+        .unwrap();
+    assert_eq!(key.schema(), prior.schema());
+    let first = release(&key, &baseline);
     assert!(matches!(
         ctx()
             .with_event_page(release(&key, &baseline))
@@ -195,6 +235,13 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         json!([{"id":native.events[0].id,"data":{"n":7}}])
     );
     let next = result["cursor"].as_str().unwrap();
+    // A released cursor is not a cached result. Read a later commit without republishing n:7.
+    let later = release(&key, next);
+    store
+        .events_publish_typed(&reader, &key, &owner, agent.as_str(), &json!({"n":8}))
+        .unwrap();
+    let later = decode(run(later, next).await.unwrap().unwrap());
+    assert_eq!(later["events"][0]["data"], json!({"n":8}));
     assert_eq!(
         run(release(&key, &baseline), next).await.unwrap(),
         Err(Fault::PermissionDenied)
@@ -252,7 +299,7 @@ async fn process_reads_one_released_event_page_under_the_original_grant() {
         Err(Fault::PermissionDenied)
     );
     let second = decode(run(release(&replaced, next), next).await.unwrap().unwrap());
-    assert_eq!(second["events"][0]["data"], json!({"n":8}));
+    assert_eq!(second["events"], later["events"]);
     let closed = release(&replaced, next);
     drop(store);
     let reopened = SessionStore::open(&dir.0).expect("an idle page must not retain owner.lock");
