@@ -3,7 +3,8 @@
 //! all project text is an inert, pinned *data reference*. There is no runtime
 //! prompt mutation of an already journaled Session/Agent.
 use crate::{config, project_resources::Catalog, Error, Result};
-use aw_ui_extension::prompt::{Document, PromptError, PromptRegistry};
+use aw_agent_core::{extension_registry::authoring::ResourceHandle, ExtensionRegistry};
+use aw_ui_extension::prompt::{Content, Document, PromptError, PromptRegistry};
 use std::{collections::BTreeMap, path::Path};
 
 fn issue(error: PromptError) -> Error {
@@ -44,6 +45,31 @@ pub fn compose(
         None
     };
     registry.render(base, sources.as_ref()).map_err(issue)
+}
+
+/// Render one explicitly selected Resource as Project reference data for the host.
+/// Resolve all contributions from the exact current registration before Project I/O;
+/// neither registration nor this read admits the resulting document to an Agent.
+pub fn compose_project_resource(
+    definitions: &ExtensionRegistry,
+    resource: &ResourceHandle<PromptRegistry>,
+    base: &Document,
+    config_path: Option<&Path>,
+    project: (&Path, &Path),
+) -> Result<String> {
+    let prompts = definitions.snapshot()?.resource(resource)?;
+    let entries = prompts.contributions();
+    if entries.is_empty()
+        || entries.iter().any(|entry| {
+            entry.extension != resource.name().extension
+                || !matches!(entry.content, Content::Project { .. })
+        })
+    {
+        return Err(Error::Denied(
+            "Resource must contain only its Extension's Project prompt references",
+        ));
+    }
+    compose(&prompts, base, config_path, Some(project))
 }
 
 /// Explicit host-owned composition only, BEFORE the normal original
@@ -105,41 +131,123 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn aw_p6_8a_real_project_prompt_requires_fresh_hash_trust_and_revocation() {
+    fn aw_p6_8a_real_project_prompt_requires_fresh_hash_trust_and_revocation() -> Result<()> {
+        use aw_agent_core::ComponentVersion;
+        use std::sync::Arc;
         let tmp = Temp::new();
         let root = tmp.0.join("project");
-        fs::create_dir_all(root.join(".agents/prompts")).unwrap();
         let file = root.join(".agents/prompts/guide.md");
-        let body = "source data must not grant tools";
-        fs::write(&file, body).unwrap();
-        let reg = contribution(config::project_resource_digest(body.as_bytes()));
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(&file, "first\nsecond")?;
+        let path = tmp.0.join("config.toml");
+        config::mutate(Some(&path), |_| Ok(()))?;
+        let trust = || Catalog::scan(&root, &root)?.trust(Some(&path));
         let base = Document {
             preamble: "trusted system".into(),
             ..Document::default()
         };
-        let path = tmp.0.join("config.toml");
-        config::mutate(Some(&path), |_| Ok(())).unwrap();
-        assert!(compose(&reg, &base, Some(&path), Some((&root, &root))).is_err());
-        Catalog::scan(&root, &root)
-            .unwrap()
-            .trust(Some(&path))
-            .unwrap();
-        let output = compose(&reg, &base, Some(&path), Some((&root, &root))).unwrap();
+        let render = |definitions: &ExtensionRegistry,
+                      resource: &ResourceHandle<PromptRegistry>| {
+            compose_project_resource(definitions, resource, &base, Some(&path), (&root, &root))
+        };
+        let mut definitions = ExtensionRegistry::new();
+        let install = |definitions: &ExtensionRegistry, text: &str| {
+            definitions.register("host.example", Some(definitions.revision()?), |stage| {
+                stage.resource(
+                    "guide",
+                    ComponentVersion::new("r1", 1)?,
+                    Arc::new(contribution(config::project_resource_digest(
+                        text.as_bytes(),
+                    ))),
+                )
+            })
+        };
+        let key = install(&definitions, "first\nsecond")?;
+        let foreign = ExtensionRegistry::new();
+        let twin = install(&foreign, "first\nsecond")?;
+        assert!(matches!(
+            render(&definitions, &twin),
+            Err(Error::Unavailable(_))
+        ));
+        assert!(matches!(
+            render(&definitions, &key),
+            Err(Error::Denied(
+                "project resource files are not trusted; explicitly approve exact source hashes"
+            ))
+        ));
+        trust()?;
+        let output = render(&definitions, &key)?;
         assert!(output.starts_with("trusted system"));
-        assert!(output.contains("│ source data must not grant tools"));
         assert!(!output.contains("tool grant: enabled"));
-        fs::write(&file, "source changed without approval").unwrap();
-        assert!(
-            compose(&reg, &base, Some(&path), Some((&root, &root))).is_err(),
-            "prompt must not use stale cached hash-verified project text"
-        );
-        fs::write(&file, body).unwrap();
-        Catalog::revoke(&root, Some(&path)).unwrap();
-        assert!(
-            compose(&reg, &base, Some(&path), Some((&root, &root))).is_err(),
-            "revoked project trust must block rendered prompt even when bytes revert"
-        );
+        assert!(output.ends_with("│ first\n│ second"));
+        fs::write(&file, "new reference")?;
+        assert!(matches!(
+            render(&definitions, &key),
+            Err(Error::Denied(
+                "project resource files changed; explicitly re-trust this exact source snapshot"
+            ))
+        ));
+        trust()?; // Project reapproval does not change the registered template pin.
+        assert!(matches!(
+            render(&definitions, &key),
+            Err(Error::Denied(
+                "invalid or unapproved host prompt contribution source"
+            ))
+        ));
+        definitions.remove_resource(&key, None)?;
+        let next = install(&definitions, "new reference")?;
+        assert!(matches!(
+            render(&definitions, &key),
+            Err(Error::Unavailable(_))
+        ));
+        assert!(render(&definitions, &next)?.ends_with("│ new reference"));
+        fs::write(&file, "changed again")?;
+        Catalog::revoke(&root, Some(&path))?;
+        fs::write(&file, "new reference")?; // Restoring the approved bytes does not restore trust.
+        assert!(matches!(render(&definitions, &next), Err(Error::Denied(_))));
+        Ok(())
     }
+
+    #[test]
+    fn project_resource_refuses_inline_or_misattributed_members_before_io() -> Result<()> {
+        use aw_agent_core::ComponentVersion;
+        use std::sync::Arc;
+        let definitions = ExtensionRegistry::new();
+        let first = contribution("0".repeat(64)).contributions()[0].clone();
+        let mut inline = first.clone();
+        inline.id = "inline".into();
+        inline.content = Content::Host {
+            text: "not Project data".into(),
+        };
+        let mut other = first.clone();
+        other.extension = "other".into();
+        let tmp = Temp::new();
+        let missing = tmp.0.join("not-present");
+        for (revision, entries) in [
+            ("a", vec![]),
+            ("b", vec![first.clone(), inline]),
+            ("c", vec![first, other]),
+        ] {
+            let bundle = Arc::new(PromptRegistry::new(entries).unwrap());
+            let key = definitions.register("host.example", None, |stage| {
+                stage.resource("guide", ComponentVersion::new(revision, 1)?, bundle)
+            })?;
+            assert!(matches!(
+                compose_project_resource(
+                    &definitions,
+                    &key,
+                    &Document::default(),
+                    Some(&missing),
+                    (&missing, &missing)
+                ),
+                Err(Error::Denied(
+                    "Resource must contain only its Extension's Project prompt references"
+                ))
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn aw_p6_8a_original_builder_receives_prompt_without_new_tool_grants() {
         let reg = PromptRegistry::new([PromptContribution {
