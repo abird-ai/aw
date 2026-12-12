@@ -12,12 +12,21 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::time::Instant;
 
+#[cfg(feature = "process-handler-events")]
+#[path = "process_handler/event_page.rs"]
+mod event_page;
+
 fn event_source() -> (SessionStore, PrincipalId, String) {
     let store = SessionStore::in_memory().unwrap();
     let actor = PrincipalId::new("internal:fixture:process-handler").unwrap();
+    let agent = create_agent(&store, &actor);
+    (store, actor, agent)
+}
+
+fn create_agent(store: &SessionStore, actor: &PrincipalId) -> String {
     let (session, branch) = store
         .create(
-            &actor,
+            actor,
             "events",
             SessionBinding {
                 working_directory: "/tmp".into(),
@@ -29,14 +38,11 @@ fn event_source() -> (SessionStore, PrincipalId, String) {
             },
         )
         .unwrap();
-    let b = store
-        .agent_binding(&actor, &session.id, &branch.id)
-        .unwrap();
-    let agent = format!(
+    let b = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+    format!(
         "/d:{}/i:{}/p:{}/a:{}",
         b.domain_handle, b.identity_handle, b.project_handle, b.agent_handle
-    );
-    (store, actor, agent)
+    )
 }
 
 fn review_options(manifest: &serde_json::Value, mode: &str) -> Options {
@@ -245,21 +251,23 @@ enum Ready {
 }
 
 fn ready_options(revision: &str, argument: Option<&str>) -> Options {
+    node_options("ready", "ready.mts", revision, argument)
+}
+
+fn node_options(name: &str, script: &str, revision: &str, argument: Option<&str>) -> Options {
     let mut options = Options {
         abi: Some(3),
-        pins: vec![format!("ready={revision}")],
-        processes: vec![format!("ready={}", std::env::var("AW_NODE").unwrap())],
-        child_args: vec![concat!(
-            "ready=",
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/process-extension-ts/ready.mts"
-        )
-        .into()],
+        pins: vec![format!("{name}={revision}")],
+        processes: vec![format!("{name}={}", std::env::var("AW_NODE").unwrap())],
+        child_args: vec![format!(
+            "{name}={}/../../examples/process-extension-ts/{script}",
+            env!("CARGO_MANIFEST_DIR")
+        )],
         ..Default::default()
     };
     options
         .child_args
-        .extend(argument.map(|arg| format!("ready={arg}")));
+        .extend(argument.map(|arg| format!("{name}={arg}")));
     options
 }
 

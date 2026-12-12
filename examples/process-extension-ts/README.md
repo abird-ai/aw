@@ -61,6 +61,8 @@ For typed Action input, use `defineAction({ id, revision, contract_version, requ
 
 `event-counts.mts --page-size` (`counts=demo.2`) serves both `read(checkpoint)` and `page({after, limit})`. The latter requests at most 256 rows, but the host’s release may allow fewer. A request above that release gets `permission_denied`; a page too large for the wire gets `limit_exceeded`, not a partial page. To read fewer rows after a refusal, the host must explicitly release the starting checkpoint again.
 
+`event-counts.mts --handler` (`counts=demo.3`) offers `read` as a Handler instead of an Action. Its input is just the checkpoint string the host releases from a delivery. To let it read one page, pass a separate `ReleasedEventPage` for the intended Actor and Agent. The Handler returns the page, not an ACK for that delivery.
+
 ## Process one released Event (ABI 3)
 
 [`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.
