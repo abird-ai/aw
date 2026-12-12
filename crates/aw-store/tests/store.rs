@@ -11522,59 +11522,133 @@ fn restored_staged_draft_requires_original_vault_before_new_encryption() -> Resu
 
 #[cfg(unix)]
 #[test]
-fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() {
+fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() -> Result<()> {
     let temp = Temp::new();
-    let principal = PrincipalId::new("local").unwrap();
-    let (session, branch, epoch) = {
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(&principal, "Lost queue custody", binding())
-            .unwrap();
+    let master = temp.0.join("secrets/master.key");
+    let held = temp.0.join("held-master");
+    let (mut receiver, calls, _) = agent();
+    let owner = receiver.actor().clone();
+    let recipient = "r9g3a1g1";
+    let enqueue = |store: &SessionStore, name: &str| -> Result<_> {
+        let (session, branch) = store.create(&owner, name, binding())?;
         let epoch = store
-            .workspace_writer(&principal, None, &session.workspace_id)
-            .unwrap()
+            .workspace_writer(&owner, None, &session.workspace_id)?
             .writer_epoch;
-        store
-            .actor_queue_enqueue(
-                &principal,
-                ActorQueueRequest {
-                    request_id: "confidential".into(),
-                    session_id: session.id.clone(),
-                    branch_id: branch.id.clone(),
-                    recipient_site: "local".into(),
-                    sender: "r9g1a1g1".into(),
-                    message_id: 1,
-                    writer_epoch: epoch,
-                    target: QueueTarget::Auto,
-                    priority: 0,
-                },
-                "confidential queue ciphertext",
-            )
-            .unwrap();
-        (session.id, branch.id, epoch)
+        let had_key = master.try_exists()?;
+        assert!(matches!(
+            store.actor_queue_claim_next(
+                &PrincipalId::new("other")?,
+                &session.id,
+                &branch.id,
+                "local",
+                recipient,
+                epoch
+            ),
+            Err(Error::Denied("queue requires the durable Session owner"))
+        ));
+        assert!(store
+            .actor_queue_claim_next(&owner, &session.id, &branch.id, "local", recipient, epoch)?
+            .is_none());
+        assert_eq!(
+            master.try_exists()?,
+            had_key,
+            "a denied or idle claim must not initialize custody"
+        );
+        let pending = store.actor_queue_enqueue(
+            &owner,
+            ActorQueueRequest {
+                request_id: name.into(),
+                session_id: session.id.clone(),
+                branch_id: branch.id.clone(),
+                recipient_site: "local".into(),
+                sender: "r9g1a1g1".into(),
+                message_id: 1,
+                writer_epoch: epoch,
+                target: QueueTarget::Auto,
+                priority: 0,
+            },
+            "confidential queue ciphertext",
+        )?;
+        Ok((
+            InvocationScope {
+                session_id: session.id,
+                branch_id: branch.id,
+            },
+            pending,
+        ))
     };
-    let key = temp.0.join("secrets/master.key");
-    assert!(key.exists());
-    std::fs::remove_file(&key).unwrap();
-    let store = SessionStore::open(&temp.0).unwrap();
+    let (scope, pending, other, blocker) = {
+        let store = SessionStore::open(&temp.0)?;
+        let (scope, pending) = enqueue(&store, "confidential")?;
+        let (other, blocker) = enqueue(&store, "other")?;
+        (scope, pending, other, blocker)
+    };
+    std::fs::rename(&master, &held)?;
+    let store = SessionStore::open(&temp.0)?;
+    assert!(matches!(
+        store.actor_queue_claim_next(
+            &owner,
+            &scope.session_id,
+            &scope.branch_id,
+            "local",
+            recipient,
+            pending.request.writer_epoch
+        ),
+        Err(Error::Io(_))
+    ));
+    assert!(!master.try_exists()?);
+    std::fs::rename(&held, &master)?;
+    let activate = |receiver: &mut Agent, scope: &InvocationScope| -> Result<()> {
+        let (saved, journal) = store.activate(&owner, &scope.session_id, &scope.branch_id)?;
+        receiver.load_history(saved.history, Some(Arc::new(journal)))
+    };
+    activate(&mut receiver, &scope)?;
+    let (mut competitor, _, _) = agent();
+    activate(&mut competitor, &other)?;
+    let claim = |receiver: &Agent, scope, site, epoch| {
+        store.actor_queue_claim_next_for_driver(
+            receiver,
+            scope,
+            site,
+            recipient,
+            epoch,
+            None,
+            &receiver.default_identity()?,
+        )
+    };
+    let QueueAdmission::Claimed((_, permit)) =
+        claim(&competitor, &other, "local", blocker.request.writer_epoch)?
+    else {
+        panic!("expected a competing root reservation")
+    };
+    std::fs::rename(&master, &held)?;
+    let next = |site| claim(&receiver, &scope, site, pending.request.writer_epoch);
+    assert!(matches!(next("other-site")?, QueueAdmission::Idle));
+    let QueueAdmission::Deferred(wait) = next("local")? else {
+        panic!("busy root must defer the untouched Input")
+    };
+    assert!(wait.blocked()?);
+    drop(permit);
+    assert!(!wait.blocked()?);
+    assert!(matches!(next("local"), Err(Error::Io(_))));
     assert!(
-        store
-            .actor_queue_claim_next(&principal, &session, &branch, "local", "r9g3a1g1", epoch)
-            .is_err(),
-        "missing key must fail closed before any claim"
-    );
-    assert!(
-        !key.exists(),
-        "never rotate a lost master key while encrypted queue items exist"
+        !wait.blocked()?,
+        "missing ciphertext custody must roll back the reservation"
     );
     assert_eq!(
-        store
-            .actor_queue_fact(&principal, &session, "confidential")
-            .unwrap()
-            .state,
-        QueueState::Pending,
-        "facts persist even if custody cannot be decrypted"
+        store.actor_queue_fact(&owner, &scope.session_id, "confidential")?,
+        pending
     );
+    assert!(!master.try_exists()?);
+    std::fs::rename(held, master)?;
+    let QueueAdmission::Claimed((claim, _permit)) = next("local")? else {
+        panic!("expected original pending Input")
+    };
+    assert_eq!(claim.fact.request, pending.request);
+    assert_eq!(claim.fact.payload_ref, pending.payload_ref);
+    assert_eq!(claim.payload.as_str(), "confidential queue ciphertext");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[cfg(unix)]

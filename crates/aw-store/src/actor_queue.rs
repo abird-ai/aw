@@ -2029,11 +2029,10 @@ impl SessionStore {
         let prepared = receiver.and_then(aw_agent_core::Agent::harness_execution_pin);
         let incarnation = receiver.and_then(aw_agent_core::Agent::journal_owner_incarnation);
         let access = (|| {
-            let vault = self.local_secret_store()?;
             let guard = crate::sandbox_owner::execution::read(source, self)?;
-            Ok((vault, guard, self.connection()?))
+            Ok((guard, self.connection()?))
         })();
-        let (vault, guard, mut conn) = match access {
+        let (guard, mut conn) = match access {
             Ok(access) => access,
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
@@ -2143,7 +2142,9 @@ impl SessionStore {
             Ok(ControlFlow::Break(wait)) => return Ok(QueueAdmission::Deferred(wait)),
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
-        let bytes = vault.get(&selected.payload_ref)?;
+        let bytes = self
+            .existing_local_secret_store()?
+            .get(&selected.payload_ref)?;
         if hash_payload(bytes.as_slice()) != selected.payload_sha256 {
             return Err(Error::Denied("queued private payload digest mismatch"));
         }
