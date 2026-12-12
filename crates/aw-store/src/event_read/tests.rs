@@ -9,11 +9,33 @@ impl Drop for Fixture {
     }
 }
 
-fn page(outcome: EventReadOutcome) -> EventReadPage {
+fn page<E: std::fmt::Debug>(outcome: EventReadOutcome<E>) -> EventReadPage<E> {
     let EventReadOutcome::Page(page) = outcome else {
         panic!("expected a page, got {outcome:?}")
     };
     page
+}
+
+fn create_agent(store: &SessionStore, actor: &PrincipalId, cwd: &std::path::Path) -> String {
+    let (session, branch) = store
+        .create(
+            actor,
+            "index source",
+            SessionBinding {
+                working_directory: cwd.to_owned(),
+                tool_root: cwd.to_owned(),
+                system_prompt: String::new(),
+                profile_hint: "fixture".into(),
+                model_hint: "model".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+        )
+        .unwrap();
+    agent_owner::canonical_ref(
+        &store.connection().unwrap(),
+        agent_owner::AgentKey::new(&session.id, &branch.id),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -22,25 +44,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     aw_platform::ensure_private_dir(&dir.0).unwrap();
     let actor = PrincipalId::new("local").unwrap();
     let store = SessionStore::open(&dir.0).unwrap();
-    let (session, branch) = store
-        .create(
-            &actor,
-            "index source",
-            SessionBinding {
-                working_directory: dir.0.clone(),
-                tool_root: dir.0.clone(),
-                system_prompt: String::new(),
-                profile_hint: "fixture".into(),
-                model_hint: "model".into(),
-                destination_fingerprint: "0".repeat(64),
-            },
-        )
-        .unwrap();
-    let origin = agent_owner::canonical_ref(
-        &store.connection().unwrap(),
-        agent_owner::AgentKey::new(&session.id, &branch.id),
-    )
-    .unwrap();
+    let origin = create_agent(&store, &actor, &dir.0);
     let subject =
         aw_tools::event_subject::EventSubject::from_resource_ref(&origin, "#ready").unwrap();
     for _ in 0..2 {
@@ -50,7 +54,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     }
     let read = |store: &SessionStore, after| {
         store
-            .events_page_scoped(&actor, Some(&origin), subject.as_str(), after, 1)
+            .events_page_scoped(&actor, ReadScope::Host(&origin), subject.as_str(), after, 1)
             .unwrap()
     };
     let history = page(read(&store, EventReadAfter::Earliest));
@@ -84,7 +88,13 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
         aw_tools::event_subject::EventSubject::from_resource_ref(&origin, "#other").unwrap();
     assert_eq!(
         reopened
-            .events_page_scoped(&actor, Some(&origin), other.as_str(), start.clone(), 1)
+            .events_page_scoped(
+                &actor,
+                ReadScope::Host(&origin),
+                other.as_str(),
+                start.clone(),
+                1
+            )
             .unwrap(),
         EventReadOutcome::CheckpointStale
     );
@@ -105,4 +115,90 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     drop(reopened);
     let restored = SessionStore::open(&dir.0).unwrap();
     assert_eq!(read(&restored, start), EventReadOutcome::CheckpointStale);
+}
+
+#[test]
+fn typed_pages_replay_only_the_selected_schema_under_current_agent_access() {
+    use aw_agent_core::EventTypeRegistry;
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Count {
+        n: u32,
+    }
+
+    let dir = Fixture(std::env::temp_dir().join(crate::id("aw-typed-event-page").unwrap()));
+    aw_platform::ensure_private_dir(&dir.0).unwrap();
+    let store = SessionStore::open(&dir.0).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let agent = aw_control::AgentRef::new(create_agent(&store, &actor, &dir.0)).unwrap();
+    let registry = EventTypeRegistry::new();
+    let reader = registry.reader().unwrap();
+    let key = registry.register::<Count>("example", "count", 1).unwrap();
+    let read = |store: &SessionStore, key: &EventKey<Count>, after| {
+        store.events_read_typed_page(&reader, key, &actor, &agent, after, 1)
+    };
+    let checkpoint = EventReadAfter::Checkpoint;
+    let start = checkpoint(page(read(&store, &key, EventReadAfter::Now).unwrap()).next);
+    store
+        .events_publish(
+            &actor,
+            agent.as_str(),
+            key.event(),
+            Some(&serde_json::json!({"n":99})),
+        )
+        .unwrap();
+    store
+        .events_publish_typed(&reader, &key, &actor, agent.as_str(), &Count { n: 7 })
+        .unwrap();
+    // A manual row with a plausible payload neither decodes nor spends the result slot.
+    let first = page(read(&store, &key, start.clone()).unwrap());
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].data.n, 7);
+    let subject =
+        aw_tools::event_subject::EventSubject::from_resource_ref(agent.as_str(), key.event())
+            .unwrap();
+    let ordinary = |after| {
+        store
+            .events_read_page(&actor, subject.as_str(), after, 2)
+            .unwrap()
+    };
+    assert_eq!(ordinary(start.clone()), EventReadOutcome::CheckpointStale);
+    let raw_start = checkpoint(page(ordinary(EventReadAfter::Earliest)).next);
+    assert_eq!(
+        read(&store, &key, raw_start.clone()).unwrap(),
+        EventReadOutcome::CheckpointStale
+    );
+    let raw = page(ordinary(raw_start));
+    assert_eq!(raw.events.len(), 2);
+    assert_eq!(first.events[0].id, raw.events[1].id);
+    let other = PrincipalId::new("other").unwrap();
+    assert!(matches!(
+        store.events_read_typed_page(&reader, &key, &other, &agent, EventReadAfter::Now, 1),
+        Err(Error::Denied(_))
+    ));
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    registry.remove(&key, None).unwrap();
+    let compatible = registry.register::<Count>("example", "count", 1).unwrap();
+    assert!(matches!(
+        read(&store, &key, start.clone()),
+        Err(Error::Denied("EventType handle is stale"))
+    ));
+    assert_eq!(
+        page(read(&store, &compatible, start.clone()).unwrap()).events,
+        first.events
+    );
+    registry.remove(&compatible, None).unwrap();
+    let wrong_type = registry.register::<String>("example", "count", 1).unwrap();
+    assert!(matches!(
+        store.events_read_typed_page(&reader, &wrong_type, &actor, &agent, start.clone(), 1),
+        Err(Error::Denied(
+            "Event payload does not match registered Rust type"
+        ))
+    ));
+    registry.remove(&wrong_type, None).unwrap();
+    let next = registry.register::<Count>("example", "count", 2).unwrap();
+    assert_eq!(
+        read(&store, &next, start).unwrap(),
+        EventReadOutcome::CheckpointStale
+    );
 }

@@ -40,7 +40,7 @@ impl Codec {
         c: &Connection,
         store: &StoreScope,
         actor: &PrincipalId,
-        origin: Option<&str>,
+        read_scope: super::ReadScope<'_>,
         pattern: &str,
         placement: &EventSelectorPlacement,
     ) -> Result<Self> {
@@ -51,13 +51,25 @@ impl Codec {
         ))?;
         let mut hash = Sha256::new();
         hash.update(DOMAIN);
-        for coordinate in [actor.as_str(), origin.unwrap_or("")] {
+        let origin = match read_scope {
+            super::ReadScope::Host(origin) => origin,
+            _ => "",
+        };
+        for coordinate in [actor.as_str(), origin] {
             hash.update((coordinate.len() as u64).to_be_bytes());
             hash.update(coordinate.as_bytes());
         }
         hash.update(event_scan::selector_hash(pattern));
         hash.update(placement.token(store));
         hash.update(store.restore_generation().to_be_bytes());
+        if let super::ReadScope::Typed(schema) = read_scope {
+            hash.update(b"typed-event-v1");
+            for label in [&schema.extension, &schema.id] {
+                hash.update((label.len() as u64).to_be_bytes());
+                hash.update(label.as_bytes());
+            }
+            hash.update(schema.version.to_be_bytes());
+        }
         Ok(Self {
             secret: Zeroizing::new(secret),
             scope: hash.finalize().into(),

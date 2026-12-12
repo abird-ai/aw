@@ -19,7 +19,7 @@ use crate::{
     store_scope::StorePos,
     Error, PrincipalId, Result, SessionStore,
 };
-use aw_agent_core::EventSchemaRef;
+use aw_agent_core::{EventKey, EventPayload, EventSchemaRef, EventTypeRegistryReader};
 use aw_tools::event_subject::EventPattern;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -55,18 +55,32 @@ pub struct EventReadEvent {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EventReadPage {
+pub struct EventReadPage<E = EventReadEvent> {
     pub next: String,
-    pub events: Vec<EventReadEvent>,
+    pub events: Vec<E>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status", content = "result")]
-pub enum EventReadOutcome {
-    Page(EventReadPage),
+pub enum EventReadOutcome<E = EventReadEvent> {
+    Page(EventReadPage<E>),
     AuthorizationUnavailable,
     CheckpointStale,
     CheckpointExpired,
+}
+
+/// An authorized fact in one registered stream. The ID is the original Store Event ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedEvent<T> {
+    pub id: String,
+    pub data: T,
+}
+
+#[derive(Clone, Copy)]
+enum ReadScope<'a> {
+    Native,
+    Host(&'a str),
+    Typed(&'a EventSchemaRef),
 }
 
 impl SessionStore {
@@ -83,7 +97,7 @@ impl SessionStore {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
-        self.events_read_scoped(actor, None, subject, after, limit, wait_ms)
+        self.events_read_scoped(actor, ReadScope::Native, subject, after, limit, wait_ms)
             .await
     }
 
@@ -99,14 +113,21 @@ impl SessionStore {
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
         crate::host_operation::canonical_target(origin, false)?;
-        self.events_read_scoped(actor, Some(origin), subject, after, limit, wait_ms)
-            .await
+        self.events_read_scoped(
+            actor,
+            ReadScope::Host(origin),
+            subject,
+            after,
+            limit,
+            wait_ms,
+        )
+        .await
     }
 
     async fn events_read_scoped(
         &self,
         actor: &PrincipalId,
-        origin: Option<&str>,
+        scope: ReadScope<'_>,
         subject: &str,
         after: EventReadAfter,
         limit: usize,
@@ -116,14 +137,14 @@ impl SessionStore {
             return Err(Error::Limit("Event read wait_ms must be 0..30000"));
         }
         if wait_ms == 0 || !matches!(after, EventReadAfter::Checkpoint(_)) {
-            return self.events_page_scoped(actor, origin, subject, after, limit);
+            return self.events_page_scoped(actor, scope, subject, after, limit);
         }
 
         let mut wake = self.event_wake_receiver();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let mut after = after;
         loop {
-            let outcome = self.events_page_scoped(actor, origin, subject, after.clone(), limit)?;
+            let outcome = self.events_page_scoped(actor, scope, subject, after.clone(), limit)?;
             let EventReadOutcome::Page(page) = outcome else {
                 return Ok(outcome);
             };
@@ -137,7 +158,7 @@ impl SessionStore {
                 Ok(Err(_)) | Err(_) => {
                     // Final durable recheck covers timeout races and Event commits
                     // made through another trusted-local process.
-                    return self.events_page_scoped(actor, origin, subject, after, limit);
+                    return self.events_page_scoped(actor, scope, subject, after, limit);
                 }
             }
         }
@@ -155,13 +176,64 @@ impl SessionStore {
         after: EventReadAfter,
         limit: usize,
     ) -> Result<EventReadOutcome> {
-        self.events_page_scoped(actor, None, subject, after, limit)
+        self.events_page_scoped(actor, ReadScope::Native, subject, after, limit)
+    }
+
+    /// Read a bounded page of one registered schema on one exact Agent. Checkpoints
+    /// are scoped to that durable schema, not an installation or the manual stream.
+    /// Manual and other-schema rows count toward the scan bound, not the result limit.
+    pub fn events_read_typed_page<T: EventPayload>(
+        &self,
+        registry: &EventTypeRegistryReader,
+        key: &EventKey<T>,
+        actor: &PrincipalId,
+        agent: &aw_control::AgentRef,
+        after: EventReadAfter,
+        limit: usize,
+    ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        registry.revalidate(key)?;
+        let schema = key.schema();
+        let subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(agent.as_str(), key.event())
+                .map_err(|_| Error::Denied("invalid typed Event subject"))?;
+        let outcome = self.events_page_scoped(
+            actor,
+            ReadScope::Typed(&schema),
+            subject.as_str(),
+            after,
+            limit,
+        )?;
+        // Native decoding may run application code; no Store or registry writer lock here.
+        Ok(match outcome {
+            EventReadOutcome::Page(page) => {
+                let events = page
+                    .events
+                    .into_iter()
+                    .map(|e| {
+                        Ok(TypedEvent {
+                            data: registry.decode(key, e.schema.as_ref(), e.data.as_ref())?,
+                            id: e.id,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                registry.revalidate(key)?;
+                EventReadOutcome::Page(EventReadPage {
+                    next: page.next,
+                    events,
+                })
+            }
+            EventReadOutcome::AuthorizationUnavailable => {
+                EventReadOutcome::AuthorizationUnavailable
+            }
+            EventReadOutcome::CheckpointStale => EventReadOutcome::CheckpointStale,
+            EventReadOutcome::CheckpointExpired => EventReadOutcome::CheckpointExpired,
+        })
     }
 
     fn events_page_scoped(
         &self,
         actor: &PrincipalId,
-        origin: Option<&str>,
+        scope: ReadScope<'_>,
         subject: &str,
         after: EventReadAfter,
         limit: usize,
@@ -171,45 +243,48 @@ impl SessionStore {
         }
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        let (pattern, placement, projection, codec) = read_scope(&tx, actor, origin, subject)?;
+        let window = read_scope(&tx, actor, scope, subject)?;
         let position = match after {
             EventReadAfter::Now | EventReadAfter::Earliest => {
-                event_placement::admit(&tx, actor, &placement)?;
+                event_placement::admit(&tx, actor, &window.placement)?;
                 let start = match after {
                     EventReadAfter::Earliest => event_retention::earliest_available_after(&tx)?,
-                    _ => projection.indexed_through,
+                    _ => window.tail,
                 };
                 return Ok(EventReadOutcome::Page(EventReadPage {
-                    next: codec.seal(start)?,
+                    next: window.codec.seal(start)?,
                     events: Vec::new(),
                 }));
             }
             EventReadAfter::Checkpoint(checkpoint) => {
-                let Some(position) = codec.open(&checkpoint)? else {
+                let Some(position) = window.codec.open(&checkpoint)? else {
                     return Ok(EventReadOutcome::CheckpointStale);
                 };
                 position
             }
         };
-        read_page(&tx, actor, &pattern, &placement, &codec, position, limit)
+        read_page(&tx, actor, &window, position, limit)
     }
 }
 
-fn read_scope(
+struct ReadWindow<'a> {
+    scope: ReadScope<'a>,
+    pattern: EventPattern,
+    placement: EventSelectorPlacement,
+    tail: StorePos,
+    codec: checkpoint::Codec,
+}
+
+fn read_scope<'a>(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
-    origin: Option<&str>,
+    scope: ReadScope<'a>,
     subject: &str,
-) -> Result<(
-    EventPattern,
-    EventSelectorPlacement,
-    event_projection::EventProjectionSnapshot,
-    checkpoint::Codec,
-)> {
+) -> Result<ReadWindow<'a>> {
     let pattern = EventPattern::parse_absolute(subject)
         .map_err(|_| Error::Denied("invalid Event subject pattern"))?;
     let placement = EventSelectorPlacement::from_pattern(&pattern)?;
-    if let Some(origin) = origin {
+    if let ReadScope::Host(origin) = scope {
         crate::host_operation::authorized_origin_in(tx, actor, origin)?;
     }
     let projection = event_projection::snapshot(tx)?;
@@ -222,11 +297,17 @@ fn read_scope(
         tx,
         &projection.scope,
         actor,
-        origin,
+        scope,
         pattern.as_str(),
         &placement,
     )?;
-    Ok((pattern, placement, projection, codec))
+    Ok(ReadWindow {
+        scope,
+        pattern,
+        placement,
+        tail: projection.indexed_through,
+        codec,
+    })
 }
 
 /// Mint a reader-bound baseline inside the producer's registration transaction.
@@ -236,20 +317,19 @@ pub(crate) fn starting_checkpoint(
     origin: &str,
     subject: &str,
 ) -> Result<String> {
-    let (_, placement, projection, codec) = read_scope(tx, actor, Some(origin), subject)?;
-    event_placement::admit(tx, actor, &placement)?;
-    codec.seal(projection.indexed_through)
+    let window = read_scope(tx, actor, ReadScope::Host(origin), subject)?;
+    event_placement::admit(tx, actor, &window.placement)?;
+    window.codec.seal(window.tail)
 }
 
 fn read_page(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
-    pattern: &EventPattern,
-    placement: &EventSelectorPlacement,
-    codec: &checkpoint::Codec,
+    window: &ReadWindow<'_>,
     mut position: StorePos,
     limit: usize,
 ) -> Result<EventReadOutcome> {
+    let placement = &window.placement;
     let Some(placement_snapshot) = event_placement::snapshot(tx, actor, placement)? else {
         return Ok(EventReadOutcome::CheckpointStale);
     };
@@ -269,7 +349,7 @@ fn read_page(
             tx,
             &fence,
             position,
-            pattern,
+            &window.pattern,
             remaining,
             || event_placement::state(tx, actor, placement, &placement_snapshot),
             |source| {
@@ -299,7 +379,10 @@ fn read_page(
                 visible_evidence
                     .entry(source_evidence.agent_ref)
                     .or_insert(source_evidence.access);
-                events.push(project_event(&event, candidate_evidence));
+                if !matches!(window.scope, ReadScope::Typed(schema) if candidate_evidence.schema.as_ref() != Some(schema))
+                {
+                    events.push(project_event(&event, candidate_evidence));
+                }
                 position = event.position;
             }
             EventScanResult::ProvenSkip {
@@ -337,7 +420,7 @@ fn read_page(
     }
 
     Ok(EventReadOutcome::Page(EventReadPage {
-        next: codec.seal(position)?,
+        next: window.codec.seal(position)?,
         events,
     }))
 }

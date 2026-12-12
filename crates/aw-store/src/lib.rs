@@ -175,7 +175,7 @@ pub use event_handler::{
     EventHandlerPoll, EventHandlerStart, EventHandlerState, EventHandlerSuspension,
 };
 pub use event_publish::{EventPublishOutcome, EventPublished};
-pub use event_read::{EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage};
+pub use event_read::{EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage, TypedEvent};
 pub use event_subscription::{
     EventReadyInput, EventSubscriptionDeliveryRun, EventSubscriptionState, EventSubscriptionUpdate,
     EventSubscriptionView,
