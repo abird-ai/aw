@@ -1298,14 +1298,14 @@ impl SessionStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::SessionBinding;
     use std::path::PathBuf;
     fn owner() -> PrincipalId {
         PrincipalId::new("local").unwrap()
     }
-    fn store() -> (SessionStore, ActorInputAdmission) {
+    pub(crate) fn store() -> (SessionStore, ActorInputAdmission) {
         let store = SessionStore::in_memory().unwrap();
         let user = owner();
         let (session, branch) = store

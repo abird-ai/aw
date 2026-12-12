@@ -421,6 +421,8 @@ For same-Turn steer or interrupt, `AuthoritySteerRequest::canonical_target` must
 
 New steer requests share a 4,096-record audit limit per Session. Preparation can return `Error::Limit` before the audit is full: each `Prepared` request still needs room for up to two more records, and each `Accepted` request needs one. Rejecting a prepared request can release unused capacity; it does not erase its records.
 
+Actor Control has a separate 8,192-record limit per Session. A new Control needs three available records: `Prepared`, the outcome, and an explicit inspection if the outcome is `Unknown`. While a Control needs inspection, another Control cannot take its place. Inspection records what the owner observed; it does not resend the Control or prove its effect.
+
 Reopening a read-only browser Agent view finds the child’s committed history in the original Store.
 
 A host can submit work to several Control-created children at once. Within one Store, the native bound workers serialize ordinary Turns that share the same tool root. Execution order across sibling queues is unspecified. While one child holds that root, a sibling’s original Input stays `pending` with no Turn assigned. Keep the send key and the creation key (only the creation key for an initial task). Read `operations.get` while the Input waits. Once the journal admits the Input, a child Turn attachment can use `jobs.get` during execution. For a follow-up, use `Client::into_control_for_child(&parent, &creation_key, Some(&send_key))`. The same keys and Turn ref continue to work after settlement.

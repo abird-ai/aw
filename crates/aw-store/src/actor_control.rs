@@ -211,7 +211,7 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorControlAdmission,
     ) -> Result<ActorControlFact> {
-        match self.actor_control_prepare_inner(actor, admission, None)? {
+        match self.actor_control_prepare_inner(actor, admission, None, MAX_EVENTS)? {
             crate::HostControlStart::Prepared(fact) => Ok(fact),
             crate::HostControlStart::Replay(_) => Err(Error::Storage(
                 "ordinary Actor control unexpectedly returned host replay",
@@ -240,7 +240,7 @@ impl SessionStore {
                 "host cancellation differs from its prepared target",
             ));
         }
-        self.actor_control_prepare_inner(actor, admission, Some(prepared))
+        self.actor_control_prepare_inner(actor, admission, Some(prepared), MAX_EVENTS)
     }
 
     fn actor_control_prepare_inner(
@@ -248,6 +248,7 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorControlAdmission,
         host: Option<&crate::PreparedAgentCancel>,
+        audit_limit: usize,
     ) -> Result<crate::HostControlStart> {
         admission.validate()?;
         let owner_process = self.process_identity()?;
@@ -353,7 +354,8 @@ impl SessionStore {
                 "Actor Control source sequence was reused/out of order",
             ));
         }
-        if prior.len() >= MAX_EVENTS {
+        // Earlier Controls are terminal. Leave room for Prepared → Unknown → Inspected.
+        if prior.len() + 3 > audit_limit {
             return Err(Error::Limit("Actor Control audit capacity exhausted"));
         }
         let fact = ActorControlFact {
@@ -482,5 +484,96 @@ impl SessionStore {
         append(&tx, actor, &fact)?;
         self.commit_and_wake(tx)?;
         Ok(fact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        actor_admission::InputAdmissionState as Input, harness_binding::tests::turn_start,
+        HostControlStart,
+    };
+    use aw_agent_core::TurnJournal;
+
+    #[tokio::test]
+    async fn control_capacity_keeps_room_for_unknown_and_inspection() -> Result<()> {
+        let (store, input) = actor_admission::tests::store();
+        let owner = PrincipalId::new("local")?;
+        store.actor_input_prepare(&owner, input.clone())?;
+        store.actor_input_transition(&owner, &input, Input::Prepared, Input::Accepted)?;
+        store.actor_input_transition(&owner, &input, Input::Accepted, Input::Dispatching)?;
+        let (_, journal) = store.activate(&owner, &input.session_id, &input.branch_id)?;
+        journal.begin(turn_start(&owner)).await?;
+        let prepare = |seq, limit| {
+            store.actor_control_prepare_inner(
+                &owner,
+                ActorControlAdmission {
+                    request_id: format!("cancel-{seq}"),
+                    input_request_id: input.request_id.clone(),
+                    session_id: input.session_id.clone(),
+                    branch_id: input.branch_id.clone(),
+                    writer_epoch: input.writer_epoch,
+                    turn_id: input.turn_id,
+                    sender: input.sender.clone(),
+                    target: input.target.clone(),
+                    message_id: seq,
+                    action: ActorControlAction::CancelTurn,
+                },
+                None,
+                limit,
+            )
+        };
+        let uncertain = |fact: &ActorControlFact| {
+            store.actor_control_transition(
+                &owner,
+                &fact.admission,
+                ActorControlState::Prepared,
+                ActorControlState::Unknown,
+            )
+        };
+        let inspect = |id| {
+            store.actor_control_inspect(
+                &owner,
+                &input.session_id,
+                id,
+                input.writer_epoch,
+                "outcome unconfirmed; do not resend",
+            )
+        };
+        let HostControlStart::Prepared(first) = prepare(2, 5)? else {
+            panic!("expected original intent")
+        };
+        uncertain(&first)?;
+        assert!(matches!(
+            prepare(3, 5),
+            Err(Error::Conflict(
+                "unsettled Control fact requires inspection"
+            ))
+        ));
+        let inspected = inspect("cancel-2")?;
+        assert_eq!(inspected.state, ActorControlState::Inspected);
+        // Three records used. Two slots cannot close the next uncertain Control; three can.
+        assert!(matches!(
+            prepare(3, 5),
+            Err(Error::Limit("Actor Control audit capacity exhausted"))
+        ));
+        assert_eq!(
+            store.actor_control_list(&owner, &input.session_id)?,
+            [inspected]
+        );
+        let HostControlStart::Prepared(next) = prepare(3, 6)? else {
+            panic!("expected exact-fit intent")
+        };
+        uncertain(&next)?;
+        let closed = inspect("cancel-3")?;
+        assert_eq!(closed.state, ActorControlState::Inspected);
+        assert_eq!(
+            store.actor_control_fact(&owner, &input.session_id, "cancel-3")?,
+            closed
+        );
+        let conn = store.connection()?;
+        assert_eq!(events(&conn, &input.session_id)?.len(), 6);
+        Ok(())
     }
 }
