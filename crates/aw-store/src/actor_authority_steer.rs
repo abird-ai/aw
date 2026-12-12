@@ -63,6 +63,10 @@ impl AuthoritySteerRequest {
             ));
         }
         let key = crate::agent_owner::AgentKey::new(&self.session_id, &self.branch_id);
+        // A hold permits same-Turn input; closing forbids new custody and acceptance.
+        if crate::agent_owner::lifecycle(c, key)?.0 != "open" {
+            return Err(Error::Denied("Agent is closing or closed"));
+        }
         if self.canonical_target
             != format!("{}/t:{turn}", crate::agent_owner::canonical_ref(c, key)?)
         {
@@ -308,79 +312,69 @@ impl SessionStore {
                 "AuthoritySteer text must contain 1..65536 safe bytes",
             ));
         }
-        self.actor_input_writer_fence(owner, &request.session_id, request.writer_epoch)?;
-        let vault = self.local_secret_store()?;
-        let payload_ref = random_secret_ref(&request.session_id, &request.request_id)?;
-        vault.put(&payload_ref, payload.as_bytes())?;
-        let result = (|| {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-            let branch = request.active_target_in(&tx)?;
-            if let Some(participant) = &request.participant {
-                if participant.actor == *owner {
-                    return Err(Error::Denied(
-                        "Session owner Control uses the owner authority path",
-                    ));
-                }
-                let key =
-                    crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
-                participant.require_current_in(&tx, key, SessionParticipationAction::Control)?;
-                context::authorize_node(
-                    &tx,
-                    &request.session_id,
-                    &branch.head,
-                    &participant.actor,
-                )?;
-                context::authorize_model_context_with_source(
-                    &tx,
-                    &request.session_id,
-                    &branch,
-                    &participant.identity,
-                    SessionParticipationAction::Control,
-                    None,
-                    context::ModelContextScope::Admitted,
-                )?;
-            }
-            let all = events(&tx, &request.session_id)?;
-            // Count history once; reserve the longest remaining path for each live receipt.
-            let mut needed = all.len() + 3; // new Prepared, Accepted, then Applied or Unknown
-            for current in crate::current_facts(&all, |f| &f.request.request_id) {
-                if current.request.request_id == request.request_id {
-                    return Err(Error::Conflict("AuthoritySteer request ID already used"));
-                }
-                needed += match current.state {
-                    AuthoritySteerState::Prepared => 2,
-                    AuthoritySteerState::Accepted => 1,
-                    AuthoritySteerState::Applied
-                    | AuthoritySteerState::Rejected
-                    | AuthoritySteerState::Unknown
-                    | AuthoritySteerState::Inspected => 0,
-                };
-            }
-            if needed > audit_limit {
-                return Err(Error::Limit(
-                    "AuthoritySteer audit reserves closure capacity",
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
+        let branch = request.active_target_in(&tx)?;
+        if let Some(participant) = &request.participant {
+            if participant.actor == *owner {
+                return Err(Error::Denied(
+                    "Session owner Control uses the owner authority path",
                 ));
             }
-            let fact = AuthoritySteerFact {
-                request,
-                state: AuthoritySteerState::Prepared,
-                revision: 1,
-                payload_sha256: hash_payload(payload.as_bytes()),
-                payload_ref: payload_ref.clone(),
-                segment_ordinal: None,
-                segment_fingerprint: None,
-                note: None,
-            };
-            audit_fact(&tx, owner, &fact)?;
-            db(tx.commit())?;
-            Ok(fact)
-        })();
-        if result.is_err() {
-            let _ = vault.delete(&payload_ref);
+            let key = crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
+            participant.require_current_in(&tx, key, SessionParticipationAction::Control)?;
+            context::authorize_node(&tx, &request.session_id, &branch.head, &participant.actor)?;
+            context::authorize_model_context_with_source(
+                &tx,
+                &request.session_id,
+                &branch,
+                &participant.identity,
+                SessionParticipationAction::Control,
+                None,
+                context::ModelContextScope::Admitted,
+            )?;
         }
-        result
+        let all = events(&tx, &request.session_id)?;
+        // Count history once; reserve the longest remaining path for each live receipt.
+        let mut needed = all.len() + 3; // new Prepared, Accepted, then Applied or Unknown
+        for current in crate::current_facts(&all, |f| &f.request.request_id) {
+            if current.request.request_id == request.request_id {
+                return Err(Error::Conflict("AuthoritySteer request ID already used"));
+            }
+            needed += match current.state {
+                AuthoritySteerState::Prepared => 2,
+                AuthoritySteerState::Accepted => 1,
+                AuthoritySteerState::Applied
+                | AuthoritySteerState::Rejected
+                | AuthoritySteerState::Unknown
+                | AuthoritySteerState::Inspected => 0,
+            };
+        }
+        if needed > audit_limit {
+            return Err(Error::Limit(
+                "AuthoritySteer audit reserves closure capacity",
+            ));
+        }
+        // Open/write only after authorization and audit capacity checks, under the same writer.
+        let vault = self.local_secret_store_in(&tx)?;
+        let payload_ref = random_secret_ref(&request.session_id, &request.request_id)?;
+        vault.put(&payload_ref, payload.as_bytes())?;
+        let fact = AuthoritySteerFact {
+            request,
+            state: AuthoritySteerState::Prepared,
+            revision: 1,
+            payload_sha256: hash_payload(payload.as_bytes()),
+            payload_ref,
+            segment_ordinal: None,
+            segment_fingerprint: None,
+            note: None,
+        };
+        if let Err(error) = audit_fact(&tx, owner, &fact).and_then(|()| db(tx.commit())) {
+            let _ = vault.delete(&fact.payload_ref);
+            return Err(error);
+        }
+        Ok(fact)
     }
 
     pub fn authority_steer_fact(
@@ -635,6 +629,86 @@ mod tests {
     use super::*;
     use crate::harness_binding::tests::{create, turn_start, PrivateTemp};
     use aw_agent_core::{AuthorityBoundaryKind, AuthoritySegment, TurnJournal};
+
+    #[tokio::test]
+    async fn closing_blocks_new_steer_custody_and_acceptance_not_settlement() -> Result<()> {
+        let dir = PrivateTemp::new();
+        let store = SessionStore::open(&dir.0)?;
+        let actor = PrincipalId::new("local")?;
+        let (session, branch, agent) = create(&store, &actor, &dir.0);
+        let epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)?
+            .writer_epoch;
+        let prepare = |id: &str| {
+            store.authority_steer_prepare(
+                &actor,
+                AuthoritySteerRequest {
+                    request_id: id.into(),
+                    session_id: session.id.clone(),
+                    branch_id: branch.id.clone(),
+                    writer_epoch: epoch,
+                    turn_id: 1,
+                    canonical_target: format!("{agent}/t:1"),
+                    participant: None,
+                },
+                "private update",
+            )
+        };
+        assert!(matches!(
+            prepare("idle"),
+            Err(Error::Conflict(
+                "AuthoritySteer requires an active durable Turn"
+            ))
+        ));
+        assert!(!dir.0.join("secrets/master.key").exists());
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        journal.begin(turn_start(&actor)).await?;
+        store.host_agent_admission(&actor, &agent, &agent, crate::AgentAdmission::Held, None)?;
+        let pending = prepare("pending")?;
+        let accept = |fact: &AuthoritySteerFact| {
+            store.authority_steer_accept(
+                &actor,
+                fact,
+                &AuthoritySegment {
+                    ordinal: 2,
+                    boundary: AuthorityBoundaryKind::Steer,
+                    boundary_id: fact.request.request_id.clone(),
+                    fingerprint: [2; 32],
+                    evidence: None,
+                },
+            )
+        };
+        let accepted = accept(&prepare("accepted")?)?;
+        assert_eq!(
+            store.agent_request_close(&actor, &agent, None)?.lifecycle,
+            crate::AgentLifecycle::Closing
+        );
+        assert!(matches!(
+            prepare("late"),
+            Err(Error::Denied("Agent is closing or closed"))
+        ));
+        assert!(matches!(
+            accept(&pending),
+            Err(Error::Denied("Agent is closing or closed"))
+        ));
+        assert!(matches!(
+            store.authority_steer_fact(&actor, &session.id, "late"),
+            Err(Error::Denied("AuthoritySteer fact unavailable"))
+        ));
+        assert_eq!(
+            store
+                .authority_steer_reject_prepared(&actor, &pending, "not delivered")?
+                .state,
+            AuthoritySteerState::Rejected
+        );
+        assert_eq!(
+            store
+                .authority_steer_mark_unknown(&actor, &accepted, "delivery unconfirmed")?
+                .state,
+            AuthoritySteerState::Unknown
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn overlapping_steers_keep_room_for_their_original_receipts() -> Result<()> {
