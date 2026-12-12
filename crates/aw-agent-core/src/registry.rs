@@ -430,8 +430,15 @@ pub(crate) fn validate_local_id(value: &str) -> Result<()> {
 }
 
 pub(crate) struct StagedRegistry<T> {
-    publisher: publication::Publisher<T>,
+    publisher: Arc<publication::Publisher<T>>,
     readers: publication::ReaderFactory<T>,
+}
+
+impl<T> Drop for StagedRegistry<T> {
+    fn drop(&mut self) {
+        // A brief upgraded commit fence must not keep the logical owner open.
+        self.publisher.close();
+    }
 }
 
 pub(crate) struct RegistryStage<T, R> {
@@ -446,7 +453,15 @@ where
 {
     pub(crate) fn new(initial: T) -> Self {
         let (publisher, readers) = publication::channel(initial);
-        Self { publisher, readers }
+        Self {
+            publisher: Arc::new(publisher),
+            readers,
+        }
+    }
+
+    /// Borrow the live commit fence without pinning this registry for exclusive maintenance.
+    pub(crate) fn commit_fence(&self) -> std::sync::Weak<publication::Publisher<T>> {
+        Arc::downgrade(&self.publisher)
     }
 
     pub(crate) fn current(&self) -> Result<Arc<publication::Version<T>>> {

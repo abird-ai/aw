@@ -188,6 +188,7 @@ pub struct EventTypeRegistry {
 
 pub struct EventTypeRegistryReader {
     reader: crate::publication::Reader<DefinitionSnapshot>,
+    fence: std::sync::Weak<crate::publication::Publisher<DefinitionSnapshot>>,
 }
 
 impl Default for EventTypeRegistry {
@@ -277,6 +278,7 @@ impl EventTypeRegistry {
     pub fn reader(&self) -> Result<EventTypeRegistryReader> {
         Ok(EventTypeRegistryReader {
             reader: self.owner.reader_factory().reader()?,
+            fence: self.owner.commit_fence(),
         })
     }
 
@@ -363,6 +365,22 @@ impl EventTypeRegistryReader {
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
         let snapshot = self.reader.snapshot()?;
         revalidate_snapshot(&snapshot.value.event_types, key)
+    }
+
+    /// Commit an already prepared Store publication while this exact registration is live.
+    /// No wait for a competing publisher. Never encode a payload or reenter the registry here.
+    pub fn try_while_registered<T: EventPayload, R>(
+        &self,
+        key: &EventKey<T>,
+        commit: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.fence
+            .upgrade()
+            .ok_or(Error::Storage("EventType publisher closed"))?
+            .try_with_latest(|current| {
+                revalidate_snapshot(&current.value.event_types, key)?;
+                commit()
+            })
     }
 
     pub fn decode<T: EventPayload>(
@@ -471,5 +489,13 @@ mod tests {
         assert!(replacement.registration_revision() > other.registration_revision());
         assert!(registry.revalidate(&other).is_err());
         registry.revalidate(&replacement).unwrap();
+        let reader = registry.reader().unwrap();
+        drop(registry);
+        assert!(matches!(
+            reader.try_while_registered(&replacement, || -> Result<()> {
+                panic!("closed publisher")
+            }),
+            Err(Error::Storage("EventType publisher closed"))
+        ));
     }
 }

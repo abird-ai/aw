@@ -38,6 +38,11 @@ pub enum EventPublishOutcome {
     CausalExhausted { event_rev: u64, causal_root: String },
 }
 
+enum Origin<'a> {
+    Host(&'a PrincipalId, &'a str),
+    Turn(agent_owner::AgentKey<'a>, u64),
+}
+
 impl SessionStore {
     pub fn events_publish(
         &self,
@@ -46,7 +51,9 @@ impl SessionStore {
         event: &str,
         data: Option<&serde_json::Value>,
     ) -> Result<EventPublishOutcome> {
-        self.events_publish_host_inner(actor, agent_ref, event, data, None)
+        self.publish_event(Origin::Host(actor, agent_ref), event, data, None, |tx| {
+            db(tx.commit())
+        })
     }
 
     pub fn events_publish_typed<T: EventPayload>(
@@ -57,27 +64,48 @@ impl SessionStore {
         agent_ref: &str,
         value: &T,
     ) -> Result<EventPublishOutcome> {
-        let descriptor = registry.revalidate(key)?;
+        self.publish_typed(Origin::Host(actor, agent_ref), registry, key, value)
+    }
+
+    fn publish_typed<T: EventPayload>(
+        &self,
+        origin: Origin<'_>,
+        registry: &EventTypeRegistryReader,
+        key: &EventKey<T>,
+        value: &T,
+    ) -> Result<EventPublishOutcome> {
+        registry.revalidate(key)?;
         let data = serde_json::to_value(value)
             .map_err(|_| Error::Denied("typed Event payload cannot be encoded"))?;
         event_authority::validate_data(&data)?;
-        let schema = key.schema();
-        debug_assert_eq!(descriptor.event, key.event());
-        self.events_publish_host_inner(actor, agent_ref, key.event(), Some(&data), Some(&schema))
+        self.publish_event(
+            origin,
+            key.event(),
+            Some(&data),
+            Some(&key.schema()),
+            |tx| registry.try_while_registered(key, || db(tx.commit())),
+        )
     }
 
-    fn events_publish_host_inner(
+    fn publish_event(
         &self,
-        actor: &PrincipalId,
-        agent_ref: &str,
+        origin: Origin<'_>,
         event: &str,
         data: Option<&serde_json::Value>,
         schema: Option<&EventSchemaRef>,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<()>,
     ) -> Result<EventPublishOutcome> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (result, _) = Self::publish_host_event_in(&tx, actor, agent_ref, event, data, schema)?;
-        db(tx.commit())?;
+        let (result, _) = match origin {
+            Origin::Host(actor, agent_ref) => {
+                Self::publish_host_event_in(&tx, actor, agent_ref, event, data, schema)?
+            }
+            Origin::Turn(agent, turn) => {
+                Self::publish_turn_event_in(&tx, agent, None, turn, event, data, schema)?
+            }
+        };
+        commit(tx)?;
         if matches!(result, EventPublishOutcome::Published(_)) {
             self.signal_event_wake();
         }
@@ -133,35 +161,13 @@ impl SessionStore {
         event: &str,
         data: Option<&serde_json::Value>,
     ) -> Result<EventPublishOutcome> {
-        self.events_publish_turn_inner(session, branch, turn, event, data, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn events_publish_turn_inner(
-        &self,
-        session: &str,
-        branch: &str,
-        turn: u64,
-        event: &str,
-        data: Option<&serde_json::Value>,
-        schema: Option<&EventSchemaRef>,
-    ) -> Result<EventPublishOutcome> {
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (result, _) = Self::publish_turn_event_in(
-            &tx,
-            agent_owner::AgentKey::new(session, branch),
-            None,
-            turn,
+        self.publish_event(
+            Origin::Turn(agent_owner::AgentKey::new(session, branch), turn),
             event,
             data,
-            schema,
-        )?;
-        db(tx.commit())?;
-        if matches!(result, EventPublishOutcome::Published(_)) {
-            self.signal_event_wake();
-        }
-        Ok(result)
+            None,
+            |tx| db(tx.commit()),
+        )
     }
 
     pub(crate) fn publish_turn_event_in(
@@ -298,20 +304,15 @@ impl SessionHandle {
         key: &EventKey<T>,
         value: &T,
     ) -> Result<EventPublishOutcome> {
-        let descriptor = registry.revalidate(key)?;
-        let data = serde_json::to_value(value)
-            .map_err(|_| Error::Denied("typed Event payload cannot be encoded"))?;
-        event_authority::validate_data(&data)?;
-        let schema = key.schema();
-        debug_assert_eq!(descriptor.event, key.event());
         let branch = self.branch()?;
-        self.store().events_publish_turn_inner(
-            self.session_id(),
-            &branch.id,
-            turn,
-            key.event(),
-            Some(&data),
-            Some(&schema),
+        self.store().publish_typed(
+            Origin::Turn(
+                agent_owner::AgentKey::new(self.session_id(), &branch.id),
+                turn,
+            ),
+            registry,
+            key,
+            value,
         )
     }
 }

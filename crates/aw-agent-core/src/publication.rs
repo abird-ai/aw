@@ -133,14 +133,16 @@ impl Drop for PanicFence<'_> {
     }
 }
 impl<T> Publisher<T> {
+    /// Stop new reads and commit admissions when the logical publisher closes.
+    pub(crate) fn close(&self) {
+        self.available.store(false, Ordering::Release);
+    }
+
     /// Release the inactive slot before exclusive custody inspection. Both slots
     /// then point at the current version; no state or generation is published.
-    pub(crate) fn reclaim_inactive(&mut self) -> Result<()> {
+    pub(crate) fn reclaim_inactive(&self) -> Result<()> {
         check(&self.available)?;
-        let writer = self
-            .writer
-            .get_mut()
-            .map_err(|_| Error::Storage("publication writer poisoned"))?;
+        let mut writer = self.try_writer()?;
         let _panic = PanicFence(&self.available);
         writer.handle.publish();
         Ok(())
@@ -177,13 +179,17 @@ impl<T> Publisher<T> {
         &self,
         inspect: impl FnOnce(&Version<T>) -> Result<R>,
     ) -> Result<R> {
-        let writer = self.writer.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => Error::Conflict("publication is busy"),
-            std::sync::TryLockError::Poisoned(_) => Error::Storage("publication writer poisoned"),
-        })?;
+        let writer = self.try_writer()?;
         check(&self.available)?;
         let _panic = PanicFence(&self.available);
         inspect(&writer.current)
+    }
+
+    fn try_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer<T>>> {
+        self.writer.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => Error::Conflict("publication is busy"),
+            std::sync::TryLockError::Poisoned(_) => Error::Storage("publication writer poisoned"),
+        })
     }
 
     /// Build a complete successor exactly once. An ordinary error leaves the
@@ -244,7 +250,7 @@ impl<T> Publisher<T> {
 impl<T> Drop for Publisher<T> {
     fn drop(&mut self) {
         // Mark closed before left-right waits for any remaining internal guard.
-        self.available.store(false, Ordering::Release);
+        self.close();
     }
 }
 impl<T> ReaderFactory<T> {

@@ -343,7 +343,9 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         .replace_tool(&old, 2, prepare("files", 7, &new_calls)?)
         .is_err());
     assert_eq!((root.revision()?, root.snapshot()?.tool_revision()), (2, 2));
+    let events = root.event_types().reader()?;
     let next = root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?)?;
+    assert_eq!(events.revision()?, 0); // idle Event reader does not pin Tool maintenance
     let now = root.snapshot()?;
     assert_eq!(
         (

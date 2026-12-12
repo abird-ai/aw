@@ -5855,6 +5855,97 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
     finish(prepare(), back).unwrap();
 }
 
+#[tokio::test]
+async fn host_and_turn_typed_events_commit_only_the_original_live_registration() -> Result<()> {
+    use aw_store_api::SessionBackend as _;
+    // An application-owned encoder can overlap registry publication. Do not
+    // hold either the registry or the Store across native serialization.
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        #[serde(skip)]
+        during_encode: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+    impl serde::Serialize for Payload {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            if let Some(update) = &self.during_encode {
+                update();
+            }
+            serde_json::json!({"value":3}).serialize(s)
+        }
+    }
+    let (store, session, branch, agent, _) = setup();
+    let actor = agent.actor();
+    let b = store.agent_binding(actor, &session.id, &branch.id)?;
+    let reference = format!(
+        "/d:{}/i:{}/p:{}/a:{}",
+        b.domain_handle, b.identity_handle, b.project_handle, b.agent_handle
+    );
+    let (_, journal) = store.activate(actor, &session.id, &branch.id)?;
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "typed Events".into(),
+            identity: agent.default_identity()?,
+        })
+        .await?;
+    for from_turn in [false, true] {
+        let registry = EventTypeRegistry::new();
+        let original = registry.register::<Payload>("fixture", "changing", 1)?;
+        let stable = registry.register::<Payload>("fixture", "stable", 1)?;
+        let reader = registry.reader()?;
+        let publish = |key: &EventKey<Payload>, value: Payload| {
+            if from_turn {
+                journal.publish_typed_event(1, &reader, key, &value)
+            } else {
+                store.events_publish_typed(&reader, key, actor, &reference, &value)
+            }
+        };
+        // The semantic-sync list redacts Event markers; compare the scanned Store tail.
+        let tail = || {
+            store
+                .commit_event_page_after(actor, 0, 512)
+                .unwrap()
+                .through_seq
+        };
+        let before = tail();
+        let owner = registry.clone();
+        let old = original.clone();
+        assert!(matches!(
+            publish(
+                &original,
+                Payload {
+                    during_encode: Some(Box::new(move || {
+                        owner.remove(&old, None).unwrap();
+                        owner.register::<Payload>("fixture", "changing", 1).unwrap();
+                    }))
+                }
+            ),
+            Err(Error::Denied("EventType handle is stale"))
+        ));
+        assert_eq!(tail(), before, "the staged Event must roll back");
+        let current = publish(
+            &stable,
+            Payload {
+                during_encode: Some(Box::new(move || {
+                    registry
+                        .register::<Payload>("fixture", "unrelated", 1)
+                        .unwrap();
+                })),
+            },
+        )?;
+        let EventPublishOutcome::Published(fact) = current else {
+            panic!("expected a factual Event")
+        };
+        assert!(
+            tail() > before,
+            "a successful publication must advance the Store tail"
+        );
+        assert_eq!(fact.schema, Some(stable.schema()));
+        assert_eq!(fact.turn, from_turn.then_some(1));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() -> Result<()> {

@@ -660,6 +660,8 @@ applies to `event_handler`, `view` and `wire_view`. Bare schema numbers still
 work for ordinary registration and lookup, not for checked harness pins.
 Neither the pin nor a matching schema grants access to an Event or View.
 
+`SessionStore::events_publish_typed` and `SessionHandle::publish_typed_event` check the exact Event key before encoding and again at Store commit. A same-name reinstall cannot finish a publication prepared with the old key. Unrelated registry changes do not invalidate it. Registry contention can return a conflict without committing the Event; manual Events need no registry fence.
+
 ## Native driver registration
 
 `aw_agent_core::ExtensionRegistry::register` can publish Source, Sandbox and Vault
