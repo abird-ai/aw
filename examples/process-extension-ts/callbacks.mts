@@ -35,14 +35,23 @@ function checkInput(value: unknown) {
 }
 
 type Run = (ctx: CallbackContext) => string | Promise<string>;
+export type Prepare = (id: string, input: unknown) => Run;
 
-// The role-specific author APIs capture pure parsers and callbacks before describe.
-export async function serveCallbacks(offer: DefinitionOffer, prepare: (id: string, input: unknown) => Run) {
+// With two preparers, the first owns Actions, the second the single Handler.
+export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, prepareHandler?: Prepare) {
   const manifest = prepareOffer(offer);
+  const handlers = manifest.definitions.filter((d) => d.definition.role === "event_handler").length;
   check(
-    manifest.definitions.length > 0 && (manifest.definitions.every((d) => d.definition.role === "action") ||
-      (manifest.definitions.length === 1 && manifest.definitions[0].definition.role === "event_handler")) &&
-      manifest.definitions.every((d) => d.requested_ports.every((p) => p === "settings_get")),
+    manifest.definitions.length > 0 &&
+      manifest.definitions.every((d) =>
+        (d.definition.role === "action" || d.definition.role === "event_handler") &&
+        d.requested_ports.every((p) => p === "settings_get")
+      ),
+  );
+  check(
+    prepareHandler
+      ? handlers === 1 && manifest.definitions.length > 1
+      : handlers === 0 || manifest.definitions.length === 1,
   );
   const reader = frames({ allowCR: false });
   const first = await reader.next();
@@ -58,9 +67,11 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: (id: strin
     last = n;
     const p = fields(req.params, "definition", "invocation", "budget", "input");
     const pin = fields(p.definition, "owner", "role", "id", "revision", "contract_version");
-    const decl = manifest.definitions.find((d) => d.definition.id === pin.id);
+    const decl = manifest.definitions.find((d) =>
+      d.definition.role === pin.role && d.definition.id === pin.id
+    );
     check(
-      decl && pin.role === decl.definition.role && pin.owner === manifest.name &&
+      decl && pin.owner === manifest.name &&
         pin.revision === decl.definition.revision &&
         pin.contract_version === decl.definition.contract_version,
     );
@@ -76,7 +87,8 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: (id: strin
     let run: Run;
     try {
       checkInput(p.input);
-      run = prepare(decl.definition.id, p.input);
+      const parse = decl.definition.role === "event_handler" && prepareHandler ? prepareHandler : prepare;
+      run = parse(decl.definition.id, p.input);
     } catch {
       await writeFrame({ v: 3, id: req.id, ok: false, error: "invalid_argument" });
       return;

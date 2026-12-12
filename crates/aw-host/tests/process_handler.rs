@@ -223,9 +223,21 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
+    run_ready(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typescript_mixed_peer_routes_named_twins_without_sharing_setting_or_ack() {
+    run_ready(true).await;
+}
+
+async fn run_ready(mixed: bool) {
+    use aw_agent_core::extension_registry::authoring::Action;
+    use aw_extensions::{install_process_callbacks, ReleasedSetting, SelectedProcessHandler};
     let (store, actor, agent) = event_source();
     let registry = ExtensionRegistry::new();
-    let options = Options {
+    let mut options = Options {
         abi: Some(3),
         pins: vec!["ready=demo.1".into()],
         processes: vec![format!("ready={}", std::env::var("AW_NODE").unwrap())],
@@ -238,17 +250,48 @@ async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
         ..Default::default()
     };
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
-    let pin=serde_json::from_value(json!({"owner":"ready","role":"event_handler","id":"report","revision":"v1","contract_version":1})).unwrap();
-    let key = install_process_handler(
-        &registry,
-        0,
-        &options,
-        &pin,
-        &selector,
-        std::num::NonZeroU32::new(1).unwrap(),
-    )
-    .await
-    .unwrap();
+    let pin = |role| {
+        serde_json::from_value(
+            json!({"owner":"ready","role":role,"id":"report","revision":"v1","contract_version":1}),
+        )
+        .unwrap()
+    };
+    let handler = pin("event_handler");
+    let schema = std::num::NonZeroU32::new(1).unwrap();
+    let (key, action) = if mixed {
+        options.pins[0] = "ready=demo.2".into();
+        options.child_args.push("ready=--with-action".into());
+        let installed = install_process_callbacks(
+            &registry,
+            0,
+            &options,
+            &[pin("action")],
+            SelectedProcessHandler {
+                definition: &handler,
+                selector: &selector,
+                delivery_schema: schema,
+            },
+        )
+        .await
+        .unwrap();
+        (
+            installed.handler,
+            Some(
+                registry
+                    .snapshot()
+                    .unwrap()
+                    .action(&installed.actions[0])
+                    .unwrap(),
+            ),
+        )
+    } else {
+        (
+            install_process_handler(&registry, 0, &options, &handler, &selector, schema)
+                .await
+                .unwrap(),
+            None,
+        )
+    };
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:ready", 1).unwrap();
     let (_active, binding) =
         ProcessHandlerBinding::attach(&store, &registry, &key, &authority, EventHandlerStart::Now)
@@ -289,6 +332,31 @@ async fn typescript_handler_receives_only_released_count_and_does_not_ack() {
         .unwrap()
         .unwrap();
     assert_eq!(report.get(), "Ready: 3");
+    if let Some(action) = action {
+        let note = || json!("review").try_into().unwrap();
+        let no_release = ProcessInvocation {
+            nested_calls: 1,
+            ..ctx()
+        };
+        let fault = action.run(no_release, note()).await.unwrap().unwrap_err();
+        assert_eq!(
+            serde_json::to_value(fault).unwrap(),
+            json!("permission_denied")
+        );
+        let prefix = ReleasedSetting {
+            key: serde_json::from_value(json!("prefix")).unwrap(),
+            value: Some(serde_json::from_value(json!("Operator")).unwrap()),
+        };
+        let released = ProcessInvocation {
+            setting: Some(&prefix),
+            nested_calls: 1,
+            ..ctx()
+        };
+        assert_eq!(
+            action.run(released, note()).await.unwrap().unwrap().get(),
+            "Operator: review"
+        );
+    }
     let EventHandlerPoll::Delivery(pending) = poll() else {
         panic!("callback must not ACK")
     };

@@ -64,6 +64,14 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-host --features
   --test process_handler typescript_handler_receives_only_released_count_and_does_not_ack -- --exact --ignored
 ```
 
+For a mixed offer, pass `--with-action` to the same peer and pin `ready=demo.2`. [`serveActionHandler`](handlers.mts) advertises both roles on one connection. Here **both** are named `report`: the Handler parses an object and receives no ports; the text Action requests `settings_get` for a separately released prefix. The host uses `install_process_callbacks` with both pins; discovery alone runs neither callback.
+
+```sh
+aw extension --extension-abi 3 --extension-process "ready=$node_bin" \
+  --extension-arg "ready=$PWD/examples/process-extension-ts/ready.mts" \
+  --extension-arg 'ready=--with-action' --extension-pin ready=demo.2 --output-json
+```
+
 Check the typed authors and the plain-JS child regressions without fetching packages:
 
 ```sh
