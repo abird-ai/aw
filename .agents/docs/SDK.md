@@ -686,6 +686,8 @@ Neither the pin nor a matching schema grants access to an Event or View.
 
 `SessionStore::events_read_typed_page(&reader, &key, &actor, &agent_ref, after, limit)` reads one registered schema from one canonical Agent. Start at `Now` or `Earliest`, then pass the returned `next` checkpoint. Each `TypedEvent<T>` carries the original Event ID and decoded data. A manual Event with the same subject does not occupy a result slot. The normal scan bound, current access, disclosure and retention checks still apply. A compatible reinstall can resume with a fresh key; a different schema or an untyped read cannot reuse that checkpoint. Reading neither advances a Handler nor ACKs a receipt.
 
+For a native Handler, call `reader.decode(&key, delivery.event.schema.as_ref(), delivery.event.data.as_ref())?` on an authorized delivery. If application deserialization withdraws the selected Event type, decoding returns an error rather than the typed value. An unrelated registration does not invalidate the key. This check neither undoes effects inside trusted Rust code nor advances the pending receipt.
+
 ## Native driver registration
 
 `aw_agent_core::ExtensionRegistry::register` can publish Source, Sandbox and Vault

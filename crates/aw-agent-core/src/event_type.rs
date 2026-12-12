@@ -348,7 +348,7 @@ impl EventTypeRegistry {
 
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
         let current = self.owner.current()?;
-        revalidate_snapshot(&current.value.event_types, key)
+        revalidate_snapshot(&current.value.event_types, key).cloned()
     }
 
     pub fn list(&self) -> Result<Vec<EventTypeDescriptor>> {
@@ -364,7 +364,7 @@ impl EventTypeRegistryReader {
 
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
         let snapshot = self.reader.snapshot()?;
-        revalidate_snapshot(&snapshot.value.event_types, key)
+        revalidate_snapshot(&snapshot.value.event_types, key).cloned()
     }
 
     /// Commit an already prepared Store publication while this exact registration is live.
@@ -383,15 +383,18 @@ impl EventTypeRegistryReader {
             })
     }
 
+    /// Decode already disclosed data. Check the exact key before and after native
+    /// deserialization, without holding a registry snapshot across application code.
     pub fn decode<T: EventPayload>(
         &self,
         key: &EventKey<T>,
         schema: Option<&EventSchemaRef>,
         data: Option<&serde_json::Value>,
     ) -> Result<T> {
-        let snapshot = self.reader.snapshot()?;
-        revalidate_snapshot(&snapshot.value.event_types, key)?;
-        key.decode(schema, data)
+        revalidate_snapshot(&self.reader.snapshot()?.value.event_types, key)?;
+        let decoded = key.decode(schema, data)?;
+        revalidate_snapshot(&self.reader.snapshot()?.value.event_types, key)?;
+        Ok(decoded)
     }
 
     pub fn list(&self) -> Result<Vec<EventTypeDescriptor>> {
@@ -408,10 +411,10 @@ fn list_in(snapshot: &EventTypeSnapshot) -> Vec<EventTypeDescriptor> {
         .collect()
 }
 
-pub(crate) fn revalidate_snapshot<T: EventPayload>(
-    snapshot: &EventTypeSnapshot,
+pub(crate) fn revalidate_snapshot<'a, T: EventPayload>(
+    snapshot: &'a EventTypeSnapshot,
     key: &EventKey<T>,
-) -> Result<EventTypeDescriptor> {
+) -> Result<&'a EventTypeDescriptor> {
     let entry = snapshot
         .entries
         .get(&(key.extension.clone(), key.id.clone()))
@@ -424,7 +427,7 @@ pub(crate) fn revalidate_snapshot<T: EventPayload>(
     {
         return Err(Error::Denied("EventType handle is stale"));
     }
-    Ok(entry.descriptor.clone())
+    Ok(&entry.descriptor)
 }
 
 #[cfg(test)]

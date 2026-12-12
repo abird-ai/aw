@@ -1357,8 +1357,21 @@ mod tests {
 
     #[test]
     fn handler_receipt_replays_until_ack_and_suspend_preserves_backlog() {
+        thread_local! {
+            static ON_DECODE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        }
+        fn read_count<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> std::result::Result<u64, D::Error> {
+            let n = u64::deserialize(d)?;
+            if let Some(update) = ON_DECODE.take() {
+                update();
+            }
+            Ok(n)
+        }
         #[derive(Serialize, Deserialize)]
         struct Ready {
+            #[serde(deserialize_with = "read_count")]
             n: u64,
         }
         #[derive(Default)]
@@ -1451,6 +1464,10 @@ mod tests {
         // Delivery/replay remains with the original Store. The native handler
         // runs once under the host's existing receipt/ACK discipline.
         let indexer = reader.get(&key).unwrap();
+        let types = registry.event_types();
+        ON_DECODE.set(Some(Box::new(move || {
+            types.register::<Ready>("fixture", "other", 1).unwrap();
+        })));
         indexer.apply(
             event_reader
                 .decode(
@@ -1569,15 +1586,31 @@ mod tests {
         );
         let replacement = reader.get(&next).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&replacement, &indexer));
-        replacement.apply(
-            event_reader
-                .decode(
-                    &event,
-                    replay_after_resume.event.schema.as_ref(),
-                    replay_after_resume.event.data.as_ref(),
-                )
-                .unwrap(),
+        let decode = |key| {
+            event_reader.decode(
+                key,
+                second.event.schema.as_ref(),
+                second.event.data.as_ref(),
+            )
+        };
+        let types = registry.event_types();
+        let old = event.clone();
+        ON_DECODE.set(Some(Box::new(move || {
+            types.remove(&old, None).unwrap();
+        })));
+        assert!(matches!(
+            decode(&event),
+            Err(Error::Denied("EventType handle is stale"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority).unwrap(),
+            EventHandlerPoll::Delivery(second.clone())
         );
+        let event = registry
+            .event_types()
+            .register::<Ready>("fixture", "ready", 1)
+            .unwrap();
+        replacement.apply(decode(&event).unwrap());
         let projection = indexer.0.lock().unwrap().clone();
         assert_eq!(
             view_reader

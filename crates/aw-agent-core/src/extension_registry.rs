@@ -450,7 +450,7 @@ impl ExtensionRegistrySnapshot {
     }
 
     pub fn event_type<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
-        event_type::revalidate_snapshot(&self.version.value.event_types, key)
+        event_type::revalidate_snapshot(&self.version.value.event_types, key).cloned()
     }
 
     pub fn event_handler<H: Send + Sync + 'static>(
