@@ -7,6 +7,8 @@
 pub mod authoring;
 pub mod evaluation;
 
+pub use crate::registry::{validate_extension_id, validate_local_id};
+
 use crate::{
     context_registry::{self, ContextProgramSnapshot},
     event_handler::{self, EventHandlerSnapshot},

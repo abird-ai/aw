@@ -225,6 +225,57 @@ async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
     let mut opts = options("action");
     opts.child_args.push(format!("demo={}", trace.display()));
     let mut registry = ExtensionRegistry::new();
+    // Valid wire labels need not be representable as native registry names.
+    let mut uppercase = opts.clone();
+    for arg in uppercase
+        .processes
+        .iter_mut()
+        .chain(&mut uppercase.child_args)
+        .chain(&mut uppercase.pins)
+    {
+        arg.replace_range(.."demo".len(), "Demo");
+    }
+    assert!(matches!(
+        install_process_actions(&registry, 0, &uppercase).await,
+        Err(Error::Config(_))
+    ));
+    let mut pin: aw_control::process_extension::DefinitionRef = serde_json::from_value(json!({
+        "owner":"demo", "role":"action", "id":"local.part", "revision":"r1", "contract_version":1
+    }))
+    .unwrap();
+    assert!(matches!(
+        aw_extensions::install_process_callback_set(
+            &registry,
+            0,
+            &opts,
+            std::slice::from_ref(&pin),
+            &[]
+        )
+        .await,
+        Err(Error::Config(_))
+    ));
+    pin.role = aw_control::process_extension::Role::EventHandler;
+    let selector =
+        aw_control::event_subject::EventPattern::parse_absolute("d:acme.i:alice.p:core.a:*.e:*")
+            .unwrap();
+    assert!(matches!(
+        aw_extensions::install_process_handler(
+            &registry,
+            0,
+            &opts,
+            &pin,
+            &selector,
+            1.try_into().unwrap()
+        )
+        .await,
+        Err(Error::Config(_))
+    ));
+    assert_eq!(
+        counts(),
+        "",
+        "impossible namespace or member must not start the peer"
+    );
+    assert_eq!(registry.revision().unwrap(), 0);
     let old = install_process_actions(&registry, 0, &opts).await.unwrap();
     let running = registry.snapshot().unwrap().action(&old[0]).unwrap();
     let cancel = CancellationToken::new();
@@ -249,14 +300,14 @@ async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
         registry.remove_action(&old[0], Some(1)),
         Err(Error::Conflict("native definition still has live users"))
     ));
-    assert_eq!(counts(), "DI");
+    assert_eq!(counts(), "SDI");
     drop(running);
     assert_eq!(registry.remove_action(&old[0], Some(1)).unwrap(), 2);
     assert!(matches!(
         install_process_actions(&registry, 1, &opts).await,
         Err(Error::Conflict(_))
     ));
-    assert_eq!(counts(), "DI", "stale selection must not start a process");
+    assert_eq!(counts(), "SDI", "stale selection must not start a process");
     // A conflict staging the *second* Action must not leak the first.
     assert!(matches!(
         install_process_actions(&registry, 2, &opts).await,
@@ -287,7 +338,7 @@ async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
     let current = snapshot.action(&fresh[0]).unwrap();
     assert_eq!(
         counts(),
-        "DIDDD",
+        "SDISDSDSD",
         "every candidate described; none replayed the unacknowledged invocation"
     );
     assert!(matches!(
@@ -303,7 +354,7 @@ async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
             .get(),
         "brief"
     );
-    assert_eq!(counts(), "DIDDDII");
+    assert_eq!(counts(), "SDISDSDSDII");
     fs::remove_file(trace).unwrap();
 }
 

@@ -95,6 +95,7 @@ pub(super) async fn prepare_callbacks(
             "callback definition belongs to a different selected extension",
         ));
     }
+    aw_agent_core::extension_registry::validate_extension_id(&spec.id)?;
     if spec.required_revision.is_none() {
         return Err(Error::Denied("select one pinned callback process"));
     }

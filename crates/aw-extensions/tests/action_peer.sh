@@ -1,6 +1,7 @@
 # Fixed-shape disposable peer for actions.rs; not a general JSON parser.
-IFS= read -r hello || exit 1
 record() { if [ -n "${2:-}" ]; then printf '%s' "$1" >> "$2" || exit 1; fi; }
+record S "${2:-}"
+IFS= read -r hello || exit 1
 record D "${2:-}"
 printf '{"v":3,"id":"h:1","ok":true,"result":%s}\n' "$1"
 previous=absent

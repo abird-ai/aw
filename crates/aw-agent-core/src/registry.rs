@@ -391,7 +391,8 @@ pub(crate) fn validate_implementation_revision(value: &str) -> Result<()> {
 
 pub(crate) const MAX_REGISTRATION_COMPONENT_BYTES: usize = 48;
 
-pub(crate) fn validate_extension_id(value: &str) -> Result<()> {
+/// Check a native registration namespace without staging any definitions.
+pub fn validate_extension_id(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > MAX_REGISTRATION_COMPONENT_BYTES
         || !value.is_ascii()
@@ -410,7 +411,8 @@ pub(crate) fn validate_extension_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_local_id(value: &str) -> Result<()> {
+/// Check an extension-local registration ID, not a qualified protocol name.
+pub fn validate_local_id(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > MAX_REGISTRATION_COMPONENT_BYTES
         || !value.is_ascii()

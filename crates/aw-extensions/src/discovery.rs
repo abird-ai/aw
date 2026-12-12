@@ -104,11 +104,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let def = json!({"owner":"review","role":"view","id":"brief","revision":"v1","contract_version":1});
+        // Discovery accepts wire labels, including IDs that cannot be native member names.
+        let def = json!({"owner":"review","role":"view","id":"brief.v1","revision":"v1","contract_version":1});
         let mut frame = json!({"v":3,"id":"h:1","ok":true,"result":{"name":"review","revision":"demo.1","definitions":[{"definition":def,"input_schema":{},"result_schema":{"type":"string"},"requested_ports":["state_read"]}]}});
         let selected = options(&frame);
         let offers = inspect_definitions(&selected).await.unwrap();
-        assert_eq!(offers[0].definitions[0].definition.id.as_str(), "brief");
+        assert_eq!(offers[0].definitions[0].definition.id.as_str(), "brief.v1");
         assert!(
             selected.parsed().is_err(),
             "not eligible for ABI 2 attachment"

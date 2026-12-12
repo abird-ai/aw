@@ -32,7 +32,7 @@ aw extension --extension-abi 3 --extension-process "review=$node_bin" \
 
 ### Advertise several definitions together
 
-[`notes.mts`](notes.mts) calls `serveDefinitionOffer` with an Event and an agent-local State key both named `count`, plus an EventHandler named `indexer`. A local ID must be unique **within its role**. The State declaration names its namespace, schema version and semantics; it contains no stored value. The Handler requests `state_append`, but discovery starts no Handler and appends nothing.
+[`notes.mts`](notes.mts) calls `serveDefinitionOffer` with an Event and an agent-local State key both named `count`, plus an EventHandler named `indexer`. A local ID must be unique **within its role**. Discovery accepts wire labels, but a Rust host installing callbacks requires a native member ID: start with a lowercase ASCII letter, then use lowercase letters, digits, `_` or `-`, up to 48 bytes total. An explicitly selected member such as `report.v1` is rejected before startup; put the revision in `revision` instead. The State declaration names its namespace, schema version and semantics; it contains no stored value. The Handler requests `state_append`, but discovery starts no Handler and appends nothing.
 
 ```sh
 aw extension --extension-abi 3 --extension-process "notes=$node_bin" \

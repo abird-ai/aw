@@ -5,8 +5,8 @@ use super::{
     Error, Options, ProcessAction, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
-    extension_registry::authoring::ActionHandle, ComponentVersion, EventHandlerKey,
-    ExtensionRegistry,
+    extension_registry::{authoring::ActionHandle, validate_local_id},
+    ComponentVersion, EventHandlerKey, ExtensionRegistry,
 };
 use aw_control::{
     event_subject::EventPattern,
@@ -98,6 +98,7 @@ pub async fn install_process_callback_set(
     let owner = &first.owner;
     let mut wanted_actions = BTreeMap::new();
     for pin in actions {
+        validate_local_id(pin.id.as_str())?;
         if &pin.owner != owner
             || pin.role != Role::Action
             || wanted_actions.insert(&pin.id, pin).is_some()
@@ -108,6 +109,7 @@ pub async fn install_process_callback_set(
     let mut wanted_handlers = BTreeMap::new();
     for h in handlers {
         let pin = h.definition;
+        validate_local_id(pin.id.as_str())?;
         if &pin.owner != owner
             || pin.role != Role::EventHandler
             || wanted_handlers.insert(&pin.id, h).is_some()
