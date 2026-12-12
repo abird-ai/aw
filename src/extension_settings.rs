@@ -111,6 +111,48 @@ pub fn resolve_key<T: OrdinarySetting>(
         .map_err(issue)
 }
 
+/// Prepare one ABI 3 scalar from a currently registered native setting. Does not
+/// select a recipient or invoke a callback. No registry snapshot spans file I/O.
+#[cfg(feature = "native-ui")]
+pub fn prepare_process_setting<T: OrdinarySetting>(
+    registry: &aw_agent_core::ExtensionRegistry,
+    path: Option<&Path>,
+    setting: &aw_agent_core::extension_registry::authoring::PinnedSetting<T>,
+    cli: Option<&SettingValue>,
+    project: Option<(&Path, &Path)>,
+) -> Result<(aw_extensions::ReleasedSetting, SettingSource)> {
+    use aw_control::process_extension::{PublicSetting, Token};
+    let key = setting.key();
+    let definition = registry
+        .snapshot()?
+        .settings()
+        .retain_definition(key)
+        .map_err(issue)?;
+    let (project, user) = configured_layers(path, &definition, project)?;
+    let resolved = registry
+        .snapshot()?
+        .settings()
+        .resolve_key_value(key, cli, project.as_ref(), user.as_ref())
+        .map_err(issue)?;
+    let value = resolved.value.map(|v| match v {
+        SettingValue::Boolean(b) => PublicSetting::Boolean(b),
+        SettingValue::Integer(n) => PublicSetting::Integer(n),
+        SettingValue::Text(s) => PublicSetting::Text(s),
+    });
+    if let Some(v) = &value {
+        v.validate()
+            .map_err(|_| Error::Denied("setting value is not representable on ABI 3"))?;
+    }
+    Ok((
+        aw_extensions::ReleasedSetting {
+            key: Token::new(resolved.name)
+                .map_err(|_| Error::Denied("setting key is not an ABI 3 label"))?,
+            value,
+        },
+        resolved.source,
+    ))
+}
+
 fn configured_layers(
     path: Option<&Path>,
     definition: &SettingDefinition,
@@ -453,6 +495,62 @@ mod tests {
         )
         .is_err());
     }
+    #[cfg(feature = "native-ui")]
+    #[test]
+    fn process_setting_checks_current_key_and_wire_integer_range() -> Result<()> {
+        use aw_agent_core::{ComponentVersion, ExtensionRegistration, ExtensionRegistry};
+        use aw_control::process_extension::PublicSetting;
+        let tmp = Temp::new();
+        let path = tmp.0.join("config.toml");
+        config::save(Some(&path), &config::FileConfig::default())?;
+        let mut registry = ExtensionRegistry::new();
+        let declare = |stage: &mut ExtensionRegistration<'_>| {
+            stage.setting::<i64>(
+                ComponentVersion::new("r1", 1)?,
+                SettingDefinition {
+                    extension: "meter".into(),
+                    name: "limit".into(),
+                    kind: SettingKind::Integer {
+                        min: 0,
+                        max: i64::MAX,
+                    },
+                    default: None,
+                    description: String::new(),
+                },
+            )
+        };
+        let old = registry.register("meter", None, declare)?;
+        let (unset, source) = prepare_process_setting(&registry, Some(&path), &old, None, None)?;
+        assert_eq!(source, SettingSource::Unset);
+        assert!(unset.value.is_none());
+        registry.remove_setting(old.key(), None)?;
+        let current = registry.register("meter", None, declare)?;
+        assert!(matches!(
+            prepare_process_setting(&registry, Some(&tmp.0), &old, None, None),
+            Err(Error::Denied(
+                "unregistered or private extension setting requires separate owner authority"
+            ))
+        ));
+        let limit = |n| {
+            prepare_process_setting(
+                &registry,
+                Some(&path),
+                &current,
+                Some(&SettingValue::Integer(n)),
+                None,
+            )
+        };
+        let max = (1_i64 << 53) - 1;
+        let (allowed, source) = limit(max)?;
+        assert_eq!(source, SettingSource::Cli);
+        assert!(matches!(allowed.value, Some(PublicSetting::Integer(n)) if n == max));
+        assert!(matches!(
+            limit(max + 1),
+            Err(Error::Denied("setting value is not representable on ABI 3"))
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
@@ -550,7 +648,41 @@ mod tests {
             run(Some(&released)).await.unwrap().unwrap().get(),
             "Welcome, Ada!"
         );
+        #[cfg(feature = "native-ui")]
+        let (native, prepared) = {
+            let pin = registry
+                .register("greeter", None, |stage| {
+                    stage.setting::<String>(
+                        aw_agent_core::ComponentVersion::new("config-v1", 1)?,
+                        key.definition().clone(),
+                    )
+                })
+                .unwrap();
+            let (setting, source) =
+                prepare_process_setting(&registry, Some(&path), &pin, None, Some((&root, &root)))
+                    .unwrap();
+            assert_eq!(source, SettingSource::TrustedProject);
+            (pin, setting)
+        };
+        #[cfg(feature = "native-ui")]
+        assert_eq!(
+            run(Some(&prepared)).await.unwrap().unwrap().get(),
+            "Welcome, Ada!"
+        );
         fs::write(file, r#"{"type":"text","value":"Changed"}"#).unwrap();
+        #[cfg(feature = "native-ui")]
+        assert!(matches!(
+            prepare_process_setting(
+                &registry,
+                Some(&path),
+                &native,
+                Some(&SettingValue::Text("Override".into())),
+                Some((&root, &root))
+            ),
+            Err(Error::Denied(
+                "project resource files changed; explicitly re-trust this exact source snapshot"
+            ))
+        ));
         assert!(matches!(
             resolve(Some(&SettingValue::Text("Override".into()))),
             Err(Error::Denied(

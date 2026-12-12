@@ -46,6 +46,8 @@ aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
 
 [`greet.mts`](greet.mts) uses [`serveTextActions`](actions.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
 
+A Rust host with `aw-cli/native-ui` can use `aw::extension_settings::prepare_process_setting` on its native registration to prepare `greeting`. The Process receives neither the registry nor the setting source. The host must still supply the released scalar to the chosen invocation.
+
 Run the Rust-to-Node example test offline:
 
 ```sh

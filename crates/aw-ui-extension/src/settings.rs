@@ -307,10 +307,21 @@ impl SettingsRegistry {
         project: Option<&SettingValue>,
         user: Option<&SettingValue>,
     ) -> Result<(Option<T>, SettingSource), SettingError> {
+        let result = self.resolve_key_value(key, cli, project, user)?;
+        Ok((result.value.map(T::decode).transpose()?, result.source))
+    }
+
+    /// Same exact ordinary key; keep its scalar representation for host adapters.
+    pub fn resolve_key_value<T: OrdinarySetting>(
+        &self,
+        key: &SettingKey<T>,
+        cli: Option<&SettingValue>,
+        project: Option<&SettingValue>,
+        user: Option<&SettingValue>,
+    ) -> Result<ResolvedSetting, SettingError> {
         self.check_key(key)?;
         let d = key.definition();
-        let result = self.resolve(&d.extension, &d.name, cli, project, user)?;
-        Ok((result.value.map(T::decode).transpose()?, result.source))
+        self.resolve(&d.extension, &d.name, cli, project, user)
     }
 
     pub(super) fn remove<T>(&mut self, key: &SettingKey<T>) -> Result<(), SettingError> {

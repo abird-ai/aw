@@ -47,6 +47,8 @@ default = ["full"]
 # remain excluded. The JSONL journal is the durable effect boundary.
 minimal = ["jsonl"]
 
+# Host SDK access to the original native presentation/setting registrations.
+native-ui = ["aw-agent-core/native-ui"]
 structured-output = ["aw-agent-core/structured-output", "aw-store?/structured-output", "serde_json/raw_value"]
 
 # Full durable control-plane backend. Today this selects SQLite because Domain,
