@@ -323,7 +323,7 @@ async fn run_ready(offer: Ready) {
         )
     };
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:ready", 1).unwrap();
-    let (_active, binding) =
+    let (active, binding) =
         ProcessHandlerBinding::attach(&store, &registry, &key, &authority, EventHandlerStart::Now)
             .unwrap();
     store
@@ -366,7 +366,21 @@ async fn run_ready(offer: Ready) {
             .unwrap();
         assert_eq!(report.get(), "Ready: 3");
     }
-    if let Some(action) = action {
+    let (definition, _binding) = if let Some(action) = action {
+        assert!(!binding.handler().retired().unwrap());
+        let suspended = binding.suspend(&authority).unwrap().unwrap();
+        assert_eq!(suspended.state, EventHandlerState::Suspended);
+        assert_eq!(
+            suspended.activation_generation,
+            active.activation_generation
+        );
+        assert_eq!(poll(), EventHandlerPoll::Suspended);
+        assert!(matches!(
+            store.events_handler_ack(&definition, &authority, &first.receipt),
+            Err(Error::Denied("EventHandler is not active"))
+        ));
+
+        // The same Process still serves the separately released sibling Action.
         let note = || json!("review").try_into().unwrap();
         let no_release = ProcessInvocation {
             nested_calls: 1,
@@ -390,7 +404,34 @@ async fn run_ready(offer: Ready) {
             action.run(released, note()).await.unwrap().unwrap().get(),
             "Operator: review"
         );
-    }
+        registry
+            .event_handlers()
+            .remove(&key, Some(key.registration_revision()))
+            .unwrap();
+        let fresh = install_process_handler(
+            &registry,
+            registry.revision().unwrap(),
+            &ready_options("demo.1", None),
+            &handler,
+            &selector,
+            schema,
+        )
+        .await
+        .unwrap();
+        let (resumed, replacement) = ProcessHandlerBinding::attach(
+            &store,
+            &registry,
+            &fresh,
+            &authority,
+            EventHandlerStart::Now,
+        )
+        .unwrap();
+        assert_eq!(resumed.activation_generation, active.activation_generation);
+        (fresh.descriptor(), replacement)
+    } else {
+        (definition, binding)
+    };
+    let poll = || store.events_handler_poll(&definition, &authority).unwrap();
     let EventHandlerPoll::Delivery(pending) = poll() else {
         panic!("callback must not ACK")
     };

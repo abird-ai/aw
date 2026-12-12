@@ -1,4 +1,4 @@
-//! Host-driven loss handling for one explicitly selected durable Handler executor.
+//! Host-driven suspension for one explicitly selected durable Handler executor.
 use aw_agent_core::{Error, EventHandlerKey, ExtensionRegistry, Result};
 use aw_extensions::ProcessHandler;
 use aw_store::{
@@ -42,6 +42,16 @@ impl ProcessHandlerBinding {
         &self.handler
     }
 
+    /// Explicitly stop durable delivery to this attachment, even if its Process is live.
+    /// Does not ACK, cancel in-flight work or disable sibling definitions. `None` means
+    /// this binding's one suspension attempt was already consumed.
+    pub fn suspend(
+        mut self,
+        authority: &EventHandlerAuthority,
+    ) -> Result<Option<EventHandlerActivation>> {
+        self.suspend_target(authority)
+    }
+
     /// Drive after an invocation or on the host's liveness check. Busy and live
     /// do nothing. On confirmed retirement attempt exactly one fenced suspension;
     /// inspect the Store on failure rather than disabling a same-named successor.
@@ -52,6 +62,13 @@ impl ProcessHandlerBinding {
         if !self.handler.retired()? {
             return Ok(None);
         }
+        self.suspend_target(authority)
+    }
+
+    fn suspend_target(
+        &mut self,
+        authority: &EventHandlerAuthority,
+    ) -> Result<Option<EventHandlerActivation>> {
         self.target
             .take()
             .map(|target| target.suspend(authority))
