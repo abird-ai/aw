@@ -2,7 +2,7 @@
 
 Companion to the [current comprehensive takeover](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md). This is a navigation and exact provenance record, not a second plan or an acceptance report.
 
-Cut: signed L5 implementation/fixture checkpoint `5627f2a9853c473ae1b2c1149b8de4f673658cc6` (after prior published `abf9d718a22fec7b7cbc8429593da6c46ec64990`). Complete first-parent chain through the latest source/fixture checkpoint: **923 commits** from `5618a81c56c2c214af624d313ea119e30156e26f`. All four latest source/fixture signatures verified. The documentation reconciliation follows; see main §8 and verify actual HEAD/upstream. This ledger is commit metadata, not a new signature audit of historical commits. All 143 original archived Markdown paths retained; no reserved UX subtree enumerated or read.
+Cut: independently verified published main `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Complete first-parent history: **924 commits** from `5618a81c56c2c214af624d313ea119e30156e26f`. All five latest signatures verified at publication. The ledger is exact commit metadata, not a fresh signature audit of the entire history. All 143 retained original design records verified present. Original off-repo pre-rewrite archive location remains unverified. Reserved UX and staging not inspected. This refresh is local documentation only.
 
 ## 1. Read the original detailed design and chronology
 
@@ -763,7 +763,7 @@ See the current handoff §5 for exact implementation and qualification of each s
 | 917 | `4fbdbe7a4de31dc0622be9adb6c4c27cdb530c28` | 2026-12-10 | feat(examples): qualify isolated task recovery and reviewed draft publication |
 | 918 | `d8a4cde4f1c203e5f8cb848cca65b34716682784` | 2026-12-10 | feat(owner): resume proven unstarted private text Inputs |
 
-## 6. Complete first-parent commit ledger (positions 1–923)
+## 6. Complete first-parent commit ledger (positions 1–924)
 
 Exact Git commit metadata as of the signed HEAD above. Each row contains first-parent position, full object ID, author date and subject. The same object can be inspected with Git in the existing main checkout, excluding reserved paths from any diff. An old subject is not current authority or evidence that the behavior still ships.
 
@@ -1691,9 +1691,10 @@ Exact Git commit metadata as of the signed HEAD above. Each row contains first-p
 0921 9f51752a055bc31f48084266bbd73117d80fa919 2026-12-10 feat(workspace): bind native remote Files, Git and Agent documents
 0922 56db9cfa473a8fdaa5b86fa94bb26cc20a3be901 2026-12-10 feat(web): retain remote Workspace and Agent views by exact source
 0923 5627f2a9853c473ae1b2c1149b8de4f673658cc6 2026-12-10 test(workspace): qualify real remote clients through writer handoff and revocation
+0924 47f2c24b5dbf484d6715f78578a0baaf87542f2d 2026-12-10 docs(handoff): close qualified Workspace checkpoint and reconcile priorities
 ```
 
-Reproduce the full ledger: `git log --first-parent --reverse --format='%H %as %s' 5627f2a9853c473ae1b2c1149b8de4f673658cc6`. Do not run a broad tree/path or staged-entry inspection that touches the reserved UX plan. See the live plan and tests for actual later changes.
+Reproduce the full ledger: `git log --first-parent --reverse --format='%H %as %s' 47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Do not run a broad tree/path or staged-entry inspection that touches the reserved UX plan. See the live plan and tests for actual later changes.
 
 
 ## 7. Published handoff and owner-priority refresh — 10 December 2026
@@ -1717,9 +1718,7 @@ steps](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-imple
 The 49 live harness open entries in §3 remain unchanged; that work is paused
 except shared prerequisites in the original owners. The source-plan line
 ranges in §2 remain valid. The current prompt and handoff have been updated,
-and the older coding continuation is retained under §10.4. These later
-documentation updates are unstaged on L5 at this cut; no new publication
-or root coordinator queue reconciliation performed.
+and the older coding continuation is retained under §10.4. The historical priority refresh and all qualified Workspace source/fixture changes were subsequently signed and published at `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Root coordinator queue was not reconciled. The current handoff refresh is documentation-only.
 
 ## 8. Current Workspace views and DL-200 reading map — latest 10 December cut
 
@@ -1746,53 +1745,53 @@ part of the current handoff and supplement the original harness map in §2.
 | 473–863 | Cross-window docking contract — File and immutable Review baseline delivered |
 | 864–874 | References |
 
-### [workspace-views/TODO.md](../plans/workspace-views/TODO.md) — 404 lines
+### [workspace-views/TODO.md](../plans/workspace-views/TODO.md) — 429 lines
 
 | Lines | Section |
 |---|---|
 | 1–9 | TODO — Read-only Agent views and composable Files/Git |
-| 10–31 | Owner-priority checkpoint — 2026-12-10 |
-| 32–33 | Committed |
-| 34–38 | `47ee8a03abecbb3aee84a49c0a590096d76ed1a7` — accepted design checkpoint |
-| 39–52 | `1c2ec6eff437f506fd2ea404ed6dcc3cf66c22a3` — native read-only Agent views |
-| 53–57 | `2809fa58902df4dd9a23fb5a9a8fbd5e57d43189` — asynchronous Find completion |
-| 58–63 | `3b0dbb502005570cca30e2cd52cba60c052f3587` — Find intent and request lifetimes |
-| 64–68 | `6b96f010995ffa49414486ae63234a90ec9102e6` — retained Windows directory bindings |
-| 69–79 | `3851dbffd808491916e07a3642422bd0f7b465b0` — native scoped Files containers |
-| 80–84 | `491f3665b4de7f9fce3cfb4b4a14066d80e205d2` — retained repository identities |
-| 85–96 | `b33a4183f6032a024d1b73409d2c9134ea0aab24` — native scoped Git containers |
-| 97–106 | `a0ffa3ec9e3fb3d3c713d8cea1a8c694543d002e` — browser read-only Agent tabs |
-| 107–113 | `68629d8ddcdba4bb502ef21ea04d5bae006f5fdd` — explicit browser draft targets |
-| 114–123 | `94697a7899ae52eb11167519c9abc05ee3517756` — reachable draft consent and final browser acceptance |
-| 124–133 | `57a6059a1d401186ffdf1ecbd4080645290a3063` — scoped browser Files/Git views |
-| 134–144 | `0159f0b119779f74b22d93d2ecd552306bbd7584` — bounded merged editors and final browser acceptance |
-| 145–153 | `2c0742506bb9e2620c4152585021262c3c7345b5` — measured real HTTP publication and shared-draft presence correctness |
-| 154–162 | `e06ffa7007997310bac2c5e5c14938fde92dc320` — same-window browser reparenting substrate |
-| 163–171 | `7de865852df747d0c3280c96180ef5dacbc6c8f2` — owner-mediated File-only cross-window docking |
-| 172–179 | `00559eb070cc07bd96956f8d6b23fe9394202ca5` — immutable Git Review cross-window docking |
-| 180–188 | `41e66c4ae115c48b450166fc5feec7c57c1fcec1` — bounded read-only presentation continuity across windows |
-| 189–197 | `e5589196e88ada25250b97d5fca3d693f23c2415` — receiver-confirmed browser docking lifecycle |
-| 198–205 | `0efea351cfb6f95d839ceb051e638f53a56cd28a` — explicit same-owner independent browser-profile pairing |
-| 206–214 | `c98987a4158ba7f71e58e5a83cab378f36a7e9be` — same-owner Unix native second-terminal docking |
-| 215–222 | `bd87e5dbb1c8fc745397b9a7066ef05906c07366` — opt-in owner-independent Unix PTY broker |
-| 223–230 | `635e1ec6e6763caf438999b1551932b5e37bfa81` — reversible original PTY reader gate (Linux) |
-| 231–236 | `a1100a9d344c5835eb73dedc673e55570ad17219` — atomic PTY-master plus pidfd escrow (kernel-only) |
-| 237–244 | `2feaa78bb4927ed0a3e9d0658fd7eff2cdeb505a` — Linux live PTY migration prerequisites (not yet product migration) |
-| 245–252 | `207c55215ec15407946e25c34e0f3aefdbaff345` — bounded paused-PTY checkpoint and staged owner FD escrow |
-| 253–259 | `62f3735aedf07e364a98bc2453e1d7f33c83a3c3` — exact pidfd exit facts, custody still pending |
-| 260–267 | `7ced795768d1cdf07f42f5ca9af8a42aefc9695d` — guarded local source release and passive parent custody |
-| 268–272 | `2b8d76985100ec784f96ae0284a232612cb19413` — reproducible independent native PTY fixtures |
-| 273–277 | `9f1cc28f0b16b7d831d1387fb3e392806dfe91d7` — inert adopted PTY reactor |
-| 278–282 | `11999aaa9d0055aa5c8f89f76b1d465e6931ed53` — retire readers when descendants hold the slave |
-| 283–286 | `a0c64c9efc26d926c32d6fa54cad98746b9c22c0`, `c51c681f653622da3eb49c8cf6bf6d151fcc8e57` — strict native lint coverage |
-| 287–294 | `9d82f1a742e35ab2c0c36385c8ef31a03a73b056` — Linux original-shell custody transaction |
-| 295–300 | `65f04caa5305e37671b818e3e9995089b7acc1d6` — real different-UID admission refusal |
-| 301–312 | `c9aaf0e0d311ba905f55875147392a071f64b037` — delegated browser authority and Surface lifecycle |
-| 313–325 | Uncommitted |
-| 326–401 | Tests and verification |
-| 402–404 | Deferred |
+| 10–56 | Owner-priority checkpoint — 2026-12-10 |
+| 57–58 | Committed |
+| 59–63 | `47ee8a03abecbb3aee84a49c0a590096d76ed1a7` — accepted design checkpoint |
+| 64–77 | `1c2ec6eff437f506fd2ea404ed6dcc3cf66c22a3` — native read-only Agent views |
+| 78–82 | `2809fa58902df4dd9a23fb5a9a8fbd5e57d43189` — asynchronous Find completion |
+| 83–88 | `3b0dbb502005570cca30e2cd52cba60c052f3587` — Find intent and request lifetimes |
+| 89–93 | `6b96f010995ffa49414486ae63234a90ec9102e6` — retained Windows directory bindings |
+| 94–104 | `3851dbffd808491916e07a3642422bd0f7b465b0` — native scoped Files containers |
+| 105–109 | `491f3665b4de7f9fce3cfb4b4a14066d80e205d2` — retained repository identities |
+| 110–121 | `b33a4183f6032a024d1b73409d2c9134ea0aab24` — native scoped Git containers |
+| 122–131 | `a0ffa3ec9e3fb3d3c713d8cea1a8c694543d002e` — browser read-only Agent tabs |
+| 132–138 | `68629d8ddcdba4bb502ef21ea04d5bae006f5fdd` — explicit browser draft targets |
+| 139–148 | `94697a7899ae52eb11167519c9abc05ee3517756` — reachable draft consent and final browser acceptance |
+| 149–158 | `57a6059a1d401186ffdf1ecbd4080645290a3063` — scoped browser Files/Git views |
+| 159–169 | `0159f0b119779f74b22d93d2ecd552306bbd7584` — bounded merged editors and final browser acceptance |
+| 170–178 | `2c0742506bb9e2620c4152585021262c3c7345b5` — measured real HTTP publication and shared-draft presence correctness |
+| 179–187 | `e06ffa7007997310bac2c5e5c14938fde92dc320` — same-window browser reparenting substrate |
+| 188–196 | `7de865852df747d0c3280c96180ef5dacbc6c8f2` — owner-mediated File-only cross-window docking |
+| 197–204 | `00559eb070cc07bd96956f8d6b23fe9394202ca5` — immutable Git Review cross-window docking |
+| 205–213 | `41e66c4ae115c48b450166fc5feec7c57c1fcec1` — bounded read-only presentation continuity across windows |
+| 214–222 | `e5589196e88ada25250b97d5fca3d693f23c2415` — receiver-confirmed browser docking lifecycle |
+| 223–230 | `0efea351cfb6f95d839ceb051e638f53a56cd28a` — explicit same-owner independent browser-profile pairing |
+| 231–239 | `c98987a4158ba7f71e58e5a83cab378f36a7e9be` — same-owner Unix native second-terminal docking |
+| 240–247 | `bd87e5dbb1c8fc745397b9a7066ef05906c07366` — opt-in owner-independent Unix PTY broker |
+| 248–255 | `635e1ec6e6763caf438999b1551932b5e37bfa81` — reversible original PTY reader gate (Linux) |
+| 256–261 | `a1100a9d344c5835eb73dedc673e55570ad17219` — atomic PTY-master plus pidfd escrow (kernel-only) |
+| 262–269 | `2feaa78bb4927ed0a3e9d0658fd7eff2cdeb505a` — Linux live PTY migration prerequisites (not yet product migration) |
+| 270–277 | `207c55215ec15407946e25c34e0f3aefdbaff345` — bounded paused-PTY checkpoint and staged owner FD escrow |
+| 278–284 | `62f3735aedf07e364a98bc2453e1d7f33c83a3c3` — exact pidfd exit facts, custody still pending |
+| 285–292 | `7ced795768d1cdf07f42f5ca9af8a42aefc9695d` — guarded local source release and passive parent custody |
+| 293–297 | `2b8d76985100ec784f96ae0284a232612cb19413` — reproducible independent native PTY fixtures |
+| 298–302 | `9f1cc28f0b16b7d831d1387fb3e392806dfe91d7` — inert adopted PTY reactor |
+| 303–307 | `11999aaa9d0055aa5c8f89f76b1d465e6931ed53` — retire readers when descendants hold the slave |
+| 308–311 | `a0c64c9efc26d926c32d6fa54cad98746b9c22c0`, `c51c681f653622da3eb49c8cf6bf6d151fcc8e57` — strict native lint coverage |
+| 312–319 | `9d82f1a742e35ab2c0c36385c8ef31a03a73b056` — Linux original-shell custody transaction |
+| 320–325 | `65f04caa5305e37671b818e3e9995089b7acc1d6` — real different-UID admission refusal |
+| 326–337 | `c9aaf0e0d311ba905f55875147392a071f64b037` — delegated browser authority and Surface lifecycle |
+| 338–350 | Uncommitted |
+| 351–426 | Tests and verification |
+| 427–429 | Deferred |
 
-### [workspace-views/REMOTE-DEVICE-TRUST.md](../plans/workspace-views/REMOTE-DEVICE-TRUST.md) — 675 lines
+### [workspace-views/REMOTE-DEVICE-TRUST.md](../plans/workspace-views/REMOTE-DEVICE-TRUST.md) — 1086 lines
 
 | Lines | Section |
 |---|---|
@@ -1814,7 +1813,12 @@ part of the current handoff and supplement the original harness map in §2.
 | 429–441 | 11.4 Not yet accepted |
 | 442–514 | 12. Protected-read framing and real two-node qualification — 2026-12-10 |
 | 515–605 | 13. Immediate rematch and resident denial — 2026-12-10 |
-| 606–675 | 14. Exact persisted grant management — 2026-12-10 |
+| 606–676 | 14. Exact persisted grant management — 2026-12-10 |
+| 677–752 | 15. Shipping renderer target selection — 2026-12-10 |
+| 753–831 | 16. Native remote Files selection — 2026-12-10 |
+| 832–929 | 17. Native remote Git and immutable Review — 2026-12-10 |
+| 930–1016 | 18. Protected remote Agent/member reader — 2026-12-10 |
+| 1017–1086 | 19. Native/browser pinned remote Agent documents — 2026-12-10 |
 
 ### [workspace-views/DELEGATED-BROWSER-AUTHORITY.md](../plans/workspace-views/DELEGATED-BROWSER-AUTHORITY.md) — 668 lines
 
@@ -1878,21 +1882,22 @@ part of the current handoff and supplement the original harness map in §2.
 | 82–116 | Production custody transaction — integrated on Linux |
 | 117–167 | Tests and verification |
 
-### [workspace-views/NEXT-AGENT.md](../plans/workspace-views/NEXT-AGENT.md) — 217 lines
+### [workspace-views/NEXT-AGENT.md](../plans/workspace-views/NEXT-AGENT.md) — 201 lines
 
 | Lines | Section |
 |---|---|
-| 1–27 | Next agent — real two-AwNode remote Workspace acceptance |
-| 28–44 | Read first |
-| 45–62 | Revalidate before editing |
-| 63–74 | Mission |
-| 75–127 | Current executed checkpoint |
-| 128–138 | Server grant policy |
-| 139–152 | Server read service |
-| 153–177 | Required proof |
-| 178–191 | Preservation assertions |
-| 192–201 | Browser forwarding contract |
-| 202–217 | Do not do |
+| 1–8 | Next agent — Workspace offline/stale/expiry (published checkpoint) |
+| 9–12 | Historical predecessor workflow (superseded — not current instructions) |
+| 13–28 | Read first |
+| 29–46 | Revalidate before editing |
+| 47–58 | Mission |
+| 59–111 | Current executed checkpoint |
+| 112–122 | Server grant policy |
+| 123–136 | Server read service |
+| 137–161 | Required proof |
+| 162–175 | Preservation assertions |
+| 176–185 | Browser forwarding contract |
+| 186–201 | Do not do |
 
 ### [docs/BROWSER-WORKSPACE.md](BROWSER-WORKSPACE.md) — 375 lines
 
@@ -2235,55 +2240,206 @@ part of the current handoff and supplement the original harness map in §2.
 | 317–324 | Remaining external / deferred |
 | 325–377 | Scoped shared/Linux closeout — 2026-12-10 |
 
-## 9. Exact pending-work navigation across reprioritized plans
+## 9. Exact pending-work navigation across reprioritized and retained portfolio plans
 
-The complete historical text of each outstanding item remains in its owning
-TODO at the exact source line below. Long entries include landed sub-slices
-and old diagnoses; the latest handoff and Workspace §§12–14 supersede
-obsolete next instructions. Preserve them as history rather than copying
-kilobytes of already-resolved text into another checklist.
+All current unchecked/active/blocked rows in the twelve non-reserved portfolio TODOs named in the master. Counts independently recalculated at this cut. Each link and source line locates the full original row and continuation; summaries below are navigation, not replacements. Long historical rows may describe landed sub-slices and obsolete diagnoses: use latest §§12–19, master §10 and owning TODO. No plan promoted, no gate checked, no new owner or duplicate checklist. Historical closed/other-owner plans remain in the original catalog and root coordinator queue; reserved UX excluded. Do not sum overlapping gates.
 
 ### [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) — 36/36
 
-No open rows. Scoped closeout recorded in owning TODO; coordinator closure remains.
+No open rows; formal coordinator reconciliation remains.
 
 ### [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) — 128/135
 
-- [Source line 64](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L64): **Deferred by owner 2026-12-10:** run the authored Windows native Job Object live/empty-membership test on a
-- [Source line 215](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L215): **DO NOT IMPLEMENT in this active plan.**
-- [Source line 216](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L216): Pull/promote sibling sandbox plan only after explicit user instruction.
-- [Source line 226](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L226): **Deferred Windows portion (2026-12-10):** P2 native process-stop evidence gate — Unix `aw-platform-unix` **13/13** plus integration files **4/4** (1 cross-UID fixture intentionally ignored); current `aw-tools-adapter --all-features --lib` **255/255**; `aw-...
-- [Source line 233](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L233): **Deferred Windows portion (2026-12-10):** full AW shared-first convergence gate — all published 0.17 host-available AW technical gates are green and the final implementation pin is published; native Windows Job Object/exit-signal tests remain authored but ...
-- [Source line 319](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L319): **Deferred by owner 2026-12-10:** native Windows process/Job Object and macOS runtime/deployment qualification
-- [Source line 322](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L322): Sandbox/config-v13 remains frozen pending explicit user promotion.
+- [open; line 64](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L64): Deferred by owner 2026-12-10: run the authored Windows native Job Object live/empty-membership test on a
+- [open; line 215](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L215): DO NOT IMPLEMENT in this active plan.
+- [open; line 216](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L216): Pull/promote sibling sandbox plan only after explicit user instruction.
+- [open; line 226](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L226): Deferred Windows portion (2026-12-10): P2 native process-stop evidence gate — Unix aw-platform-unix 13/13 plus integration files 4/4 (1 cross-UID fixture intentionally ignored); current aw-tools-adapter --all-features…
+- [open; line 233](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L233): Deferred Windows portion (2026-12-10): full AW shared-first convergence gate — all published 0.17 host-available AW technical gates are green and the final implementation pin is published; native Windows Job Object/ex…
+- [open; line 319](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L319): Deferred by owner 2026-12-10: native Windows process/Job Object and macOS runtime/deployment qualification
+- [open; line 322](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md#L322): Sandbox/config-v13 remains frozen pending explicit user promotion.
 
 ### [Workspace views](../plans/workspace-views/TODO.md) — 232/240
 
-- [Source line 316](../plans/workspace-views/TODO.md#L316): **Remote-device trust backend + protected AwNet Files/Git carriage + remote Workspace projection parity implemented; shipping target admission/UI remains open.** SQLite v35 `remote_view_grants` pins exact portable device/stable user, active Domain membershi...
-- [Source line 317](../plans/workspace-views/TODO.md#L317): **Real production two-durable-AwNode protected read/reconnect now passes (2026-12-10).** The historical first-read failure described below is resolved; see [§12 executed workflow](REMOTE-DEVICE-TRUST.md#12-protected-read-framing-and-real-two-node-qualificat...
-- [Source line 318](../plans/workspace-views/TODO.md#L318): Post-ACK arbitrary browser crash/network-partition semantics remain separate; recent ACK/heartbeat is liveness evidence only and never perpetual authority.
-- [Source line 319](../plans/workspace-views/TODO.md#L319): Remote/distinct-Actor PTY custody, macOS/Windows custody and broker-SIGKILL/reboot execution restoration remain separate unimplemented acceptance; same-UID Linux migration is complete within its documented limits.
-- [Source line 320](../plans/workspace-views/TODO.md#L320): Actual Windows retained-directory/DirectoryIdentity runtime acceptance remains open; compilation is not native execution.
-- [Source line 385](../plans/workspace-views/TODO.md#L385): Further native narrow/maximize, modal-focus and child-PTY acceptance, plus docking-specific checks when implemented — **native/current-HEAD portion now green, visual/browser portion remains separate**. Historical `a20a4bd` gallery/PTY evidence remains valid...
-- [Source line 393](../plans/workspace-views/TODO.md#L393): Windows scoped-directory and DirectoryIdentity filesystem tests — execute on an actual Windows host; reparse-point case requires symlink privilege or Developer Mode. Compilation does not supply this runtime result.
-- [Source line 404](../plans/workspace-views/TODO.md#L404): Remote views — durable device/user/Domain/Machine/Workspace revision+expiry/revoke/reconnect authority and protected Files/Git AwNet carriage now exist in the current uncommitted tree. Product target/lens integration, exact remote root/worktree binding, pro...
+- [active; line 341](../plans/workspace-views/TODO.md#L341): Remote-device trust, exact grant lifecycle and actual native/browser Files/Git/committed Agent documents qualified in §§12–19; offline/stale/expiry and broader acceptance remain open. Historical initial implementation…
+- [active; line 342](../plans/workspace-views/TODO.md#L342): Real production two-durable-AwNode protected read/reconnect now passes (2026-12-10). The historical first-read failure described below is resolved; see §12 executed workflow. Immediate rematch and typed resident denia…
+- [open; line 343](../plans/workspace-views/TODO.md#L343): Post-ACK arbitrary browser crash/network-partition semantics remain separate; recent ACK/heartbeat is liveness evidence only and never perpetual authority.
+- [open; line 344](../plans/workspace-views/TODO.md#L344): Remote/distinct-Actor PTY custody, macOS/Windows custody and broker-SIGKILL/reboot execution restoration remain separate unimplemented acceptance; same-UID Linux migration is complete within its documented limits.
+- [open; line 345](../plans/workspace-views/TODO.md#L345): Actual Windows retained-directory/DirectoryIdentity runtime acceptance remains open; compilation is not native execution.
+- [active; line 410](../plans/workspace-views/TODO.md#L410): Further native narrow/maximize, modal-focus and child-PTY acceptance, plus docking-specific checks when implemented — native/current-HEAD portion now green, visual/browser portion remains separate. Historical a20a4bd…
+- [open; line 418](../plans/workspace-views/TODO.md#L418): Windows scoped-directory and DirectoryIdentity filesystem tests — execute on an actual Windows host; reparse-point case requires symlink privilege or Developer Mode. Compilation does not supply this runtime result.
+- [active; line 429](../plans/workspace-views/TODO.md#L429): Remote views — published §§12–19 qualify durable grants, protected Files/Git/Agent reads, exact scope/worktree/branch binding, real two-AwNode continuity and actual native/browser pinned documents. Broader offline/sta…
 
 ### [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) — 37/43
 
-- [Source line 453](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L453): **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
-- [Source line 2194](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2194): **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
-- [Source line 2196](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2196): **Phases 5–6** — compose final typed leaf registries through one staging core;
-- [Source line 2199](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2199): **Phase 7** — remove old Event/Session/Job compatibility code and duplicated
-- [Source line 2294](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2294): Phase 1/4: StoreScope/StorePos foundation live; remaining work is exclusive Agent-state
-- [Source line 2299](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2299): Phase 3: durable DriverKey + artifact-schema/recovery vocabulary, staged SourceDriver leaf, v55 named binding persistence/startup compatibility, Git clean/dirty capture/private retention/inspection/gitlinks and isolated Prepared restore, v56 immutable check...
+- [active; line 453](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L453): Phase 3 UNDERWAY — one durable DriverKey and shared Prepared/ExternalEvidence contracts
+- [open; line 2194](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2194): Phase 4 — Jobs consume the store-local position/cursor/projection helpers with
+- [open; line 2196](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2196): Phases 5–6 — compose final typed leaf registries through one staging core;
+- [open; line 2199](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2199): Phase 7 — remove old Event/Session/Job compatibility code and duplicated
+- [active; line 2294](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2294): Phase 1/4: StoreScope/StorePos foundation live; remaining work is exclusive Agent-state
+- [active; line 2299](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#L2299): Phase 3: durable DriverKey + artifact-schema/recovery vocabulary, staged SourceDriver leaf, v55 named binding persistence/startup compatibility, Git clean/dirty capture/private retention/inspection/gitlinks and isolat…
 
 ### [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) — 578/627
 
-All 49 exact open entries already indexed in §3; unchanged and paused.
+All 49 exact open entries reproduced in §3 above; unchanged and paused.
 
-Other active/parked/historical plan ratios and dispositions are in the
-[current main handoff portfolio table](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#portfolio-status-beyond-the-five-prioritized-plans).
-Do not sum overlapping gates into one completion percentage.
+### [Native tool output/grep](../plans/ai-native-tool-output-grep-2026-11-15/TODO.md) — 31/31
+
+No open rows; formal coordinator reconciliation remains.
+
+### [Dotlink tool port](../plans/dotlink-tool-port/TODO.md) — 219/269
+
+- [blocked; line 60](../plans/dotlink-tool-port/TODO.md#L60): Fresh Windows cross verification is environment-blocked before AW source
+- [active; line 63](../plans/dotlink-tool-port/TODO.md#L63): Provider-native Agent media delivery and separately authorized sandbox
+- [open; line 87](../plans/dotlink-tool-port/TODO.md#L87): Native Windows compile/tests including DACL preservation/recovery (no
+- [active; line 89](../plans/dotlink-tool-port/TODO.md#L89): Typed media bread transport is complete through bounded aw-mcp
+- [blocked; line 108](../plans/dotlink-tool-port/TODO.md#L108): Whole-workspace strict Clippy: blocked by unchanged
+- [open; line 111](../plans/dotlink-tool-port/TODO.md#L111): Full cargo test --workspace completion across remaining packages;
+- [open; line 113](../plans/dotlink-tool-port/TODO.md#L113): Native Windows compile, file ACL/atomic-write/symlink tests: no Windows
+- [active; line 128](../plans/dotlink-tool-port/TODO.md#L128): Typed bread MCP ContentBlock wire/result preservation is implemented
+- [open; line 131](../plans/dotlink-tool-port/TODO.md#L131): Host-selected sandbox execution separate from trusted Process:
+- [open; line 133](../plans/dotlink-tool-port/TODO.md#L133): Windows/macOS native compile/runtime, ACL/recovery, process/mutex and
+- [open; line 160](../plans/dotlink-tool-port/TODO.md#L160): Provider-native/model-visible media content, durable media receipts and
+- [open; line 177](../plans/dotlink-tool-port/TODO.md#L177): Remaining complete workspace package groups (one monolithic runner
+- [open; line 179](../plans/dotlink-tool-port/TODO.md#L179): Native Windows/macOS runners and typed media integration checks
+- [open; line 217](../plans/dotlink-tool-port/TODO.md#L217): Windows native Job Object, ACL, reparse-point, DACL-initial-create,
+- [open; line 219](../plans/dotlink-tool-port/TODO.md#L219): Full Windows CLI target build (requires MinGW C compiler for SQLite)
+- [open; line 220](../plans/dotlink-tool-port/TODO.md#L220): macOS native ACL/xattr and filesystem publication tests
+- [open; line 221](../plans/dotlink-tool-port/TODO.md#L221): Typed MCP media and sandboxed Process (separate authorized design)
+- [open; line 253](../plans/dotlink-tool-port/TODO.md#L253): Integrate actual spool writer leases/terminal-seal cleanup and
+- [open; line 257](../plans/dotlink-tool-port/TODO.md#L257): True MCP typed native media, live dotlink as shared-crate consumer and
+- [open; line 259](../plans/dotlink-tool-port/TODO.md#L259): Native Windows/macOS runtime and complete original-lockfile AW
+- [open; line 274](../plans/dotlink-tool-port/TODO.md#L274): Full AW original Cargo.lock offline/online check on l5: rmcp 3.5.0 and
+- [open; line 290](../plans/dotlink-tool-port/TODO.md#L290): Provider-native typed media, persistent host-owned job_* endpoints,
+- [open; line 292](../plans/dotlink-tool-port/TODO.md#L292): Original-lockfile full AW workspace Cargo test once l5 cache/TLS fixed
+- [open; line 314](../plans/dotlink-tool-port/TODO.md#L314): Monolithic workspace test run with terminal result; provider-native
+- [open; line 334](../plans/dotlink-tool-port/TODO.md#L334): Native Windows cross-process race/interoperability tests
+- [open; line 350](../plans/dotlink-tool-port/TODO.md#L350): Native Windows/macOS runtime and successful bwrap namespace launch
+- [open; line 351](../plans/dotlink-tool-port/TODO.md#L351): Monolithic workspace suite with authoritative terminal result
+- [open; line 371](../plans/dotlink-tool-port/TODO.md#L371): Persistent model-facing job RPCs, storage restart/retention binding,
+- [open; line 376](../plans/dotlink-tool-port/TODO.md#L376): Monolithic full-workspace test terminal result
+- [open; line 395](../plans/dotlink-tool-port/TODO.md#L395): Monolithic workspace test run and native Windows/macOS/Bubblewrap
+- [open; line 419](../plans/dotlink-tool-port/TODO.md#L419): Durable per-node journal replay and model-visible batch
+- [open; line 420](../plans/dotlink-tool-port/TODO.md#L420): Host integration of shell writes scheduling, durable job_start
+- [open; line 422](../plans/dotlink-tool-port/TODO.md#L422): Native Windows/macOS ACL/race and Bubblewrap runtime checks
+- [open; line 423](../plans/dotlink-tool-port/TODO.md#L423): Monolithic workspace test terminal result; full aw-store suite
+- [open; line 425](../plans/dotlink-tool-port/TODO.md#L425): Native platform backend extraction into shared core and
+- [open; line 434](../plans/dotlink-tool-port/TODO.md#L434): One host-owned durable job substrate for shell and batch, with
+- [open; line 436](../plans/dotlink-tool-port/TODO.md#L436): Explicit replay-protected job_restart only after terminal source,
+- [open; line 438](../plans/dotlink-tool-port/TODO.md#L438): Durable graph node claimed-before-effect / terminal-before-unlock
+- [open; line 440](../plans/dotlink-tool-port/TODO.md#L440): Job output paging, ACK, cancel, retention and Task projection
+- [open; line 476](../plans/dotlink-tool-port/TODO.md#L476): Native Windows/macOS/Bubblewrap, provider typed blocks, recovery
+- [open; line 507](../plans/dotlink-tool-port/TODO.md#L507): P1 adversarial grep context-coalescing/page-boundary correctness,
+- [open; line 509](../plans/dotlink-tool-port/TODO.md#L509): Native Windows/macOS security/runtime, Bubblewrap, crash-fault
+- [open; line 520](../plans/dotlink-tool-port/TODO.md#L520): A0 record/finalize cross-repo plan; after dotlink's small pre-implementation spec clarifications land, refresh the exact canonical reference snapshot here.
+- [open; line 538](../plans/dotlink-tool-port/TODO.md#L538): A8 land dotlink integration without importing dotlink transport/policy types into aw-tools. Implemented and fully validated in the current dotlink review tree, but not yet committable: dotlink now has a test-only fixt…
+- [blocked; line 699](../plans/dotlink-tool-port/TODO.md#L699): The shared code pin is committed locally but not yet remotely reachable. Dotlink's current ../aw Cargo dependencies are review-only and must never be committed; after 55d93db is pushed, all three shared dependencies m…
+- [blocked; line 700](../plans/dotlink-tool-port/TODO.md#L700): Fresh Windows cross verification is environment-blocked because both the cached wrapper and current Nix Rust sysroots lack x86_64-pc-windows-gnu std. Prior Windows compile evidence remains historical; native Windows/m…
+- [blocked; line 708](../plans/dotlink-tool-port/TODO.md#L708): The Windows cross rerun could not compile dependencies because the cached x86_64-pc-windows-gnu sysroot is now a dangling Nix-store symlink (its Rust 1.98.1 target store path was garbage-collected). No AW source was r…
+- [open; line 712](../plans/dotlink-tool-port/TODO.md#L712): Pre/post mechanical-rename behavior/test matrix identical.
+- [open; line 713](../plans/dotlink-tool-port/TODO.md#L713): Final symlink lexical/resolved authorization matrix on native supported platforms.
+- [open; line 722](../plans/dotlink-tool-port/TODO.md#L722): Native Windows/macOS runtime gates. The latest Windows GNU
+
+### [Pre-0.17 convergence](../plans/pre-017-shared-convergence-2026-11-18/TODO.md) — 39/65
+
+- [open; line 44](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L44): Product/MCP tests for raw/structured/media payload identity and exact
+- [open; line 114](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L114): Publish AW only with separate explicit authorization.
+- [open; line 115](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L115): Repin dotlink aw-tools, aw-tools-fs-unix, aw-tools-fs-win and all lock
+- [open; line 121](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L121): Build one shared Toolset with timestamp scope Process | Batch | Jobs.
+- [open; line 122](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L122): Set checkpoint_minutes = Some(30).
+- [open; line 123](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L123): Append shared model instructions exactly once to MCP server instructions.
+- [open; line 124](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L124): Attach selected timestamp to CallToolResult._meta under a namespaced
+- [open; line 126](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L126): Ensure model visibility with a separate receipt content block when the
+- [open; line 129](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L129): jobs_read pages receive the same selected response timestamp.
+- [open; line 130](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L130): Dotlink JobProfile read default =
+- [open; line 133](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L133): Restore omitted synchronous shell max_output_bytes default to
+- [open; line 136](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L136): Schema/descriptions derive the same default/max values as runtime.
+- [open; line 137](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L137): Preserve current hosted response-window, Task/replay, D1-D4 output-owner,
+- [open; line 142](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L142): Configuration v11/v12 migration and strict decode.
+- [open; line 143](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L143): CLI/environment precedence including DOTLINK_VERBOSITY,
+- [open; line 145](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L145): NixOS single-settings/staged config/ambiguity failures.
+- [open; line 146](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L146): Explicit-file grep + context 0..128 and current shared Graph parity.
+- [open; line 147](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L147): Authenticated response-window wait narrowing and generic MCP progress.
+- [open; line 148](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L148): Native Task replay/result identity.
+- [open; line 149](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L149): Current shared Jobs get/read/ACK behavior proves the old tail/page intent
+- [open; line 151](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L151): Dotlink all-target/all-feature check, strict Clippy, full binary +
+- [open; line 154](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L154): Record any release behavior that is intentionally superseded rather than
+- [open; line 159](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L159): v0.17.0 release commit and later v0.17.x work.
+- [open; line 160](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L160): v0.17.2 generic shell mounts/config v13.
+- [open; line 161](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L161): post-v0.17.3 Process signal identity / stop provenance / lifecycle log.
+- [open; line 162](../plans/pre-017-shared-convergence-2026-11-18/TODO.md#L162): Any v0.17.x version/tag/release work.
+
+### [Release readiness](../plans/release-readiness/TODO.md) — 55/65
+
+- [open; line 87](../plans/release-readiness/TODO.md#L87): Complete remaining release-asset native-host execution: Linux ARM64, macOS ARM64 and Windows x86_64/ARM64, locally or with hosted jobs when available. Current five-target compilation/assembly, Linux x86_64 fixtures an…
+- [open; line 88](../plans/release-readiness/TODO.md#L88): Agree the version/release decision after the completed compatibility review, including source SDK revision pinning, one-way native layout upgrade and mixed-version capabilities policy; obtain explicit release authoriz…
+- [open; line 89](../plans/release-readiness/TODO.md#L89): Decide/configure Developer ID/Authenticode signing and notarization requirements; ad-hoc signatures and checksums do not supply those identities.
+- [open; line 90](../plans/release-readiness/TODO.md#L90): Run live-provider/billing compatibility checks only when separately authorized and configured.
+- [open; line 91](../plans/release-readiness/TODO.md#L91): Obtain an independent security review; product tests do not supply independent certification.
+- [open; line 118](../plans/release-readiness/TODO.md#L118): Release-asset native execution — exact assets and remaining hosts; unfinished external gate.
+- [open; line 119](../plans/release-readiness/TODO.md#L119): Version/release approval — explicit owner decision; unfinished external gate.
+- [open; line 120](../plans/release-readiness/TODO.md#L120): Identity signing/notarization — actual configured identities and execution; unfinished external gate.
+- [open; line 121](../plans/release-readiness/TODO.md#L121): Live-provider/billing checks — separately authorized real execution; unfinished external gate.
+- [open; line 122](../plans/release-readiness/TODO.md#L122): Independent security review — unfinished external gate.
+
+### [Generic Sandbox mounts/config-v13 (frozen)](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md) — 0/33
+
+- [open; line 15](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L15): Finalize MountAccess, MountRequirement, SandboxMountSpec.
+- [open; line 16](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L16): Define host-selected sandbox layout and reserved target/env policy.
+- [open; line 17](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L17): Preserve non-UTF-8/platform path correctness.
+- [open; line 21](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L21): Target-keyed deterministic whole-record replacement.
+- [open; line 22](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L22): Required/optional source classification.
+- [open; line 23](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L23): Nested/overlapping target rejection.
+- [open; line 24](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L24): Reserved/conflicting environment validation.
+- [open; line 25](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L25): Host-integration target/environment collision checks.
+- [open; line 29](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L29): Pin exact source identities once.
+- [open; line 30](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L30): Carry exact authority into runtime binding/fingerprint.
+- [open; line 31](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L31): No path re-resolution after preparation.
+- [open; line 32](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L32): Required source failure vs optional source skip semantics.
+- [open; line 36](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L36): Extend BwrapPlan with RO/RW descriptor-backed generic mounts.
+- [open; line 37](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L37): Deterministic target-parent creation.
+- [open; line 38](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L38): Preserve executable/workspace/proc/dev/tmp protections.
+- [open; line 39](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L39): Inject only validated environment.
+- [open; line 43](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L43): Add profile mounts.
+- [open; line 44](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L44): Add v12 -> v13 migration.
+- [open; line 45](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L45): Add DOTLINK_MOUNTS.
+- [open; line 46](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L46): Add repeatable --mount.
+- [open; line 47](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L47): Map developer caches to optional shared mount specs.
+- [open; line 48](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L48): Preserve precedence builtin < profile < env < CLI.
+- [open; line 49](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L49): Keep NixOS use of DOTLINK_MOUNTS.
+- [open; line 53](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L53): Mirror final ae4d623 + d855672 + 0983d39 semantics.
+- [open; line 54](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L54): Update configuration/security/Nix docs.
+- [open; line 55](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L55): Full Bubblewrap smoke and host-independent tests.
+- [open; line 59](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L59): shared mount merge/validation unit tests.
+- [open; line 60](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L60): required vs optional source tests.
+- [open; line 61](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L61): pinned capability/path-retarget tests.
+- [open; line 62](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L62): Linux Bubblewrap RO/RW/env tests.
+- [open; line 63](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L63): dotlink config migration/parser/precedence tests.
+- [open; line 64](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L64): DOTLINK_TEST_BWRAP=1 full affected smoke.
+- [open; line 65](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md#L65): strict Clippy/fmt/diff and Nix checks.
+
+### [Embedded platforms](../plans/embedded-platforms/TODO.md) — 2/7
+
+- [open; line 14](../plans/embedded-platforms/TODO.md#L14): E6 firmware: choose actual board/target, allocator/memory/stack budgets, clock/interrupt/transport capability boundaries and a minimal witness before implementation; prove real hardware boot/execution/recovery rather…
+- [open; line 15](../plans/embedded-platforms/TODO.md#L15): RISC-V or additional E4/E5 OS/architecture variants remain optional; specify linker/ABI/import/export and execution witnesses per target before claiming portability.
+- [open; line 16](../plans/embedded-platforms/TODO.md#L16): Optional R2b: consider external rg/fd acceleration only after measured need and explicit safe executable/root policy; Windows trusted-shell selection/Job Object cancellation remains unimplemented and separately gated…
+- [open; line 17](../plans/embedded-platforms/TODO.md#L17): Preserve one Agent/TurnMachine/ToolPolicy/journal and four Runtime primitives/two Hook verbs; no new execution authority, autonomous replay, implicit listener or hidden indexer from an embedded adapter.
+- [open; line 18](../plans/embedded-platforms/TODO.md#L18): Independent hostile-network/security or live-account billing certification, if required, needs a separately approved scope, real evidence and privacy/custody controls; fake providers and local paired transports cannot…
+
+### [Restored-state authority](../plans/restored-state-authority/TODO.md) — 2/13
+
+- [open; line 14](../plans/restored-state-authority/TODO.md#L14): Verify every unknown provider attempt against provider-owned usage/invoice or an independently verified human accounting disposition for its original payer/account/credential. Missing evidence stays possibly charged/u…
+- [open; line 15](../plans/restored-state-authority/TODO.md#L15): Reconcile original Tool/OS effects from exact host/Process/site/intent/result records. Failed/interrupted signals do not prove the process stopped; unverifiable effects remain unresolved/abandoned for a fresh proposal…
+- [open; line 16](../plans/restored-state-authority/TODO.md#L16): Reconcile Pending/Claimed/Accepted Queue and Actor Input/Control admissions individually against original Session/branch/writer facts. No old grants/admissions automatically survive and no historical Queue item auto-d…
+- [open; line 17](../plans/restored-state-authority/TODO.md#L17): Establish independent live-human presence and revocation: trusted-origin, single-use short-lived challenge bound to source Store/archive/effect digest, target Host/site, restored generation, fresh scopes and coordinat…
+- [open; line 18](../plans/restored-state-authority/TODO.md#L18): Provide an independent durable, linearizable single-winner coordinator CAS for original Store/archive across clones and old owner; monotonic terms survive crashes/restart/lease expiry/replay. Partition/unreachable coo…
+- [open; line 19](../plans/restored-state-authority/TODO.md#L19): Only after independent proofs and fresh authorization, design crash-safe transfer: inert target plus durable coordinator pending record, fresh owner/writer/Actor/Process generations and original CAS/fsync boundaries.…
+- [open; line 20](../plans/restored-state-authority/TODO.md#L20): Prove first-open zero old provider/tool/OS effects, zero historical Queue claims/unsolicited Actor admissions and no duplicate charge at every crash/reconnect boundary; all new effects need fresh human proposals, uniq…
+- [open; line 21](../plans/restored-state-authority/TODO.md#L21): Require real competing-host/partition/quorum/rollback/revocation and authenticator lifecycle tests, plus copies of old consent/dry-run/review receipts rejected as bearer grants. Native Linux/Mac/Windows evidence is se…
+- [open; line 22](../plans/restored-state-authority/TODO.md#L22): Keep user-visible progression factual: Quarantined → effects need inspection → review requested → independent evidence missing → eligible for new proposal review. No Ready/Resume/Activate control before its conditions…
+- [open; line 23](../plans/restored-state-authority/TODO.md#L23): If the threat model requires it, separately analyze fd-bound filesystem/SQL snapshots against privileged mounts/root; current inode anchoring is not that certification.
+- [open; line 24](../plans/restored-state-authority/TODO.md#L24): Keep sensitive v1 composite/SQLite Tool outputs/prompts, ciphertext and master-key custody private. Generic ToolOutput encryption/erasure/rotation, credential-neutral publication and cloud/retention-law certification…
+
+The original complete TODO text is authoritative. The 49 live harness entries are indexed in §3. The other portfolio entries are retained for navigation, not current execution priority. No reserved UX path was accessed.
 
 ## 10. Latest signed implementation chronology
 
@@ -2297,7 +2453,10 @@ Do not sum overlapping gates into one completion percentage.
 | Native and browser Files/Git custody | [Workspace §§15–17](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10) | Actual native/browser views, exact pins, original Local draft and PTY, source replacement and revocation. |
 | Protected Agent reader and pinned documents | [Workspace §§18–19](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10) | Separate Agent grant/ACL, exact history after handoff, actual native/browser Agent-only views and same Local shell. |
 
-Four signed implementation/fixture commits at positions 920–923,
-documentation follows. Current next step is offline/stale/expiry,
+Four signed implementation/fixture commits at positions 920–923 and signed documentation commit 924 were pushed together, verified at `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Current next step is offline/stale/expiry,
 not redoing protected reads or shipping document selection. Exact
 executed commands and limitations in the linked records, main §§8–10.
+
+## 11. Post-publication verification and continuation
+
+At this handoff, local main, origin/main and live GitHub main independently match `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. The authorized worktree/index were clean at entry. This handoff-only refresh preserves signed source history; no new code, migration, test rerun, commit or push. Master §6.9–6.13 captures the actual implementation decisions and limitations; §10.2.1 defines the proposed next offline/stale/expiry slice. The older archived plans remain intact and all 143 original catalog links resolve. Current section maps above include appended Workspace trust §§15–19. All 924 ledger entries match Git first-parent metadata exactly. Prior external/off-repo archive and excluded other-owner/UX material remain outside verification.

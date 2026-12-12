@@ -99,7 +99,7 @@ The repeatable qualification uses a loopback fixture for inference and a separat
 
 ```sh
 export AW_BASH="$(command -v bash)" AW_GIT="$(command -v git)"
-scripts/aw-cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
+cargo build --locked --offline -p aw-cli --bin aw -p aw-owner-client-example --example observe_turn
 python3 -B examples/sdk-client/test_owner_harness.py --aw target/debug/aw --observer target/debug/examples/observe_turn
 python3 -B examples/sdk-client/test_owner_resume_run.py --aw target/debug/aw --observer target/debug/examples/observe_turn
 python3 -B examples/sdk-client/test_owner_delegation.py --aw target/debug/aw --observer target/debug/examples/observe_turn
@@ -187,5 +187,5 @@ Read AGENTS.md, then .agents/plans/README.md, then only the active DL-200 row in
 
 Continue at “Where to continue” unless I set a different priority. First check the current SDK and stock consumers for an application-owned two-child workflow that recovers between a settled first result and the next keyed submission. If coverage is missing, exercise that boundary through ordinary Agents and existing operations. Keep prompts, skills, tool selections, joins and review policy in the application. Reuse the existing Rust and MCP workflows and qualify the smallest real gap.
 
-Use scripts/aw-cargo for local Cargo work. Prefer simple, reusable Rust primitives and one meaningful end-to-end check. Pause at a coherent checkpoint within about 30 minutes and report what changed, what actually ran, and what remains open.
+Use cargo for local Cargo work. Prefer simple, reusable Rust primitives and one meaningful end-to-end check. Pause at a coherent checkpoint within about 30 minutes and report what changed, what actually ran, and what remains open.
 ```

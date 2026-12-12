@@ -80,17 +80,17 @@ The December 3 [original-plan catalog](../archive/2026-q4/notes/AW-LIVE-HARNESS-
 
 ## Verification on L5
 
-**Scope.** Linux x86_64, persistent SQLite, stock full CLI, attached Rust and MCP stdio, isolated temporary Sessions and synthetic loopback providers. Toolchain for this turn was Rust/Cargo 1.95.0. Use `scripts/aw-cargo` on the primary checkout and trusted absolute `AW_BASH` and `AW_GIT` for fixtures that spawn those programs. Product version is 0.15.0. The implemented SQLite migration sequence ends at 76. The older v33 prose records an earlier baseline. This implementation adds no migration. [Build conventions](BUILD-STATUS.md) · [Store migrations](../../crates/aw-store/src/lib.rs)
+**Scope.** Linux x86_64, persistent SQLite, stock full CLI, attached Rust and MCP stdio, isolated temporary Sessions and synthetic loopback providers. Toolchain for this turn was Rust/Cargo 1.95.0. Use plain `cargo` on the primary checkout and trusted absolute `AW_BASH` and `AW_GIT` for fixtures that spawn those programs. Product version is 0.15.0. The implemented SQLite migration sequence ends at 76. The older v33 prose records an earlier baseline. This implementation adds no migration. [Build conventions](BUILD-STATUS.md) · [Store migrations](../../crates/aw-store/src/lib.rs)
 
 | Executed in this recovery | Result and what the check exercised |
 |---|---|
 | Full CLI and Rust observer build, then `python3 -B examples/sdk-client/test_owner_resume_run.py --aw target/debug/aw --observer target/debug/examples/observe_turn` | Passed. Six original provider calls across standalone/direct, web, Rust, MCP Work, socket-reply loss and the negotiated Task. Same ID and creation time on reconnect. A guarded cancel recorded the exact Turn. Queue settled and Turn cancelled. Reset retired the old binding. A read-only cold owner recovered prior Inputs. A Tasks-capable cold owner recovered the original Task and same-key replay added zero model calls. |
 | Tasks relay lifecycle | Reproduced the old hang with client stdin still open after owner exit. The rebuilt Linux relay exited with the request pipe open. In the opposite order it returned the complete final discovery reply after client EOF. The stock recovery workflow covers owner-first closure of a normal MCP request pipe. Non-pipe stdin or an inaccessible procfs pipe takes the ordinary Tokio stdin path, where an outstanding read can delay CLI exit. |
 | `python3 -B examples/sdk-client/test_owner_turn.py` and `test_owner_copy.py` with their documented binary arguments | Both passed. Active/missed Turns, fixed-cut page resume and exact foreground cancellation passed. The finite workflow copied 32,771 bytes, exercised interactive Process/Graph stdin, cancellation and lost replies. |
-| `scripts/aw-cargo test --locked --offline -p aw-store --test store guarded_cancel_requires_exact_input_intent_and_store_scope -- --exact` | One passed. Covers substituted proof/Turn, different original Input, incompatible cancellation replay, authority and stale Store scope. |
+| `cargo test --locked --offline -p aw-store --test store guarded_cancel_requires_exact_input_intent_and_store_scope -- --exact` | One passed. Covers substituted proof/Turn, different original Input, incompatible cancellation replay, authority and stale Store scope. |
 | `aw-mcp --features server --lib` and `--test control_result_schema`, plus `aw-cli --test host_control` via locked/offline Cargo test | 27 MCP library, seven public schema and 12 host Control tests passed. Includes standalone reconnected Task cancellation and original submission recovery, pending deletion/inspection, exhausted lookup after acceptance and the existing child first-selection scenario. |
 | Strict Clippy, rustfmt and Git whitespace | Passed for the selected CLI binary/libraries and affected packages. Clippy used `--no-deps -- -D warnings` on `aw-cli`, `aw-client`, `aw-control`, `aw-host`, `aw-mcp` and `aw-store` with MCP server enabled. Scoped rustfmt covered all changed Rust files. |
-| `scripts/aw-cargo check --locked --offline -p aw-cli --no-default-features --features web,client`, followed by `scripts/aw-cargo test --locked --offline -p aw-client -p aw-control --all-features` | The web/client build without MCP server passed. The client and Control targets passed 120 tests, including three doc tests. |
+| `cargo check --locked --offline -p aw-cli --no-default-features --features web,client`, followed by `cargo test --locked --offline -p aw-client -p aw-control --all-features` | The web/client build without MCP server passed. The client and Control targets passed 120 tests, including three doc tests. |
 | Standalone external Rust Tasks client, `examples/sdk-mcp-tasks/test_stdio.py`, once dropping the reply and once with `--deliver` | Both passed against the stock CLI. Each run verified the original receipt and opaque handle with one submission and one fixture inference. |
 
 The earlier checks for watch registration, index replay and alarm expiry/cancellation are recorded with their own implementation groups in the [live verification register](../plans/live-programmable-harness-2026-11-28/TODO.md#tests-and-verification). This recovery does not qualify a paid provider, remote authentication, release artifact, non-Linux execution, full workspace suite or the repository-pinned Rust 1.98.1 toolchain.
@@ -173,7 +173,7 @@ Store, creation key and worker. Qualify lost-reply recovery across attached Rust
 and MCP Work: one child, the same receipt, zero provider calls. Keep child Turn
 observation and paid delegation under their existing, separate authority.
 
-Use scripts/aw-cargo and the existing consumer workflow. Favor simple, reusable
+Use cargo and the existing consumer workflow. Favor simple, reusable
 Rust and a coherent signed checkpoint in about 30 minutes. Follow the repository's
 push authorization rule.
 ```

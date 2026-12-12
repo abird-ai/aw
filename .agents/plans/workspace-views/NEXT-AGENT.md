@@ -1,46 +1,14 @@
-# Next agent — real two-AwNode remote Workspace acceptance
+# Next agent — Workspace offline/stale/expiry (published checkpoint)
 
-**Superseding checkpoint (10 December 2026):** read the current
-[main takeover](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#102-next-implementation--workspace-views)
-and [executed §14](REMOTE-DEVICE-TRUST.md#14-exact-persisted-grant-management--2026-12-10).
-Protected reads, immediate rematch, resident denial and exact persisted
-grant lifecycle are qualified. Target CLI maintenance preserves
-exclusive Store custody; original requester stays live across revoke/
-restart, new explicit grant works. [§15 rendered qualification](REMOTE-DEVICE-TRUST.md#15-shipping-renderer-target-selection--2026-12-10)
-now passes actual shipping browser selection, pins, stale reply,
-replacement/revocation and local Session/draft/selection/PTy custody.
-Preserve the committed route guard, Solid source batching,
-embedded bundle and optional Chrome fixture.
-[§16 native Files](REMOTE-DEVICE-TRUST.md#16-native-remote-files-selection--2026-12-10)
-also passes real two-node native palette/Files selection, independent
-Local scope, original Agent/draft/caret/live PTY and exact-grant
-revocation. [§17 native Git and immutable Review](REMOTE-DEVICE-TRUST.md#17-native-remote-git-and-immutable-review--2026-12-10)
-also passes real native Changes/Worktrees/Branches, pinned immutable
-Review refresh, read-only refusals, retained Local scope and exact
-remote revocation. Preserve the shared aw-surfaces router, native
-Workspace catalog, Files/Git adapters, CLI and fixture. [§18 protected Agent/member reader](REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10)
-qualifies separate Agents capability, current branch ACL/member withdrawal,
-exact handed-off committed transcript and revocation through actual HTTP.
-[§19 native/browser Agent documents](REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10)
-passes actual native/browser exact document selection and pin custody,
-source replacement, scoped denial and preserved Local draft/PTY.
-Next offline/stale/expiry presentation, then remaining partition/PTY gates. Do not add implicit
-target administration. Older instructions below are historical. AGENTS.md
-prohibits even reading/listing reserved UX or its staging; do not use
-broad status/diff or commit/push without fresh authorization.
+**Current continuation, 10 December 2026.** Verified upstream main `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Start at [master §10.2.1](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#1021-active-next-slice--offline-stale-source-expiry-and-read-revalidation), [history companion](../../docs/AW-HISTORY-THROUGH-2026-12-10.md), [starting prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md), this plan's README/TODO and [trust record §§1–19](REMOTE-DEVICE-TRUST.md). L5 only, existing main, root queue coordinator-owned, reserved UX and staging opaque; no new commit/push without authorization.
 
-Use `dotlink---l5` only.
+Published qualified slices: framing, immediate rematch, resident denial, exact persisted grant lifecycle, actual HTTP/native/browser Files/Git/immutable Review and committed Agent documents. Preserve exact independent target/source/scope/Store/Session/branch, permission family, Local draft/caret and shell. Member ACL withdrawal Store-qualified; actual transport original author after handoff, not separate distinct-member renderer or running transcript. Original checklist 232/240. No schema migration.
 
-Canonical repo:
+**Next:** execute master §10.2.1, reusing shared typed reader/error/lifetime contracts. Distinguish transient unavailable, known expiry, actual denial and changed source/scope. Scrub protected content/derived state; keep unrelated Local and independent pins, retain only inert binding needed for exact explicit recovery. No Local fallback, implicit execution or auto-rebind. Extend existing real two-AwNode fixture minimally. Follow with post-ACK partition and remaining PTY custody; native Windows/macOS and other-owner visual gates separate. Then DL-200 §10.3. Read relevant custody specs first.
 
-`/home/pvl/spaces/abird/src/aw`
+## Historical predecessor workflow (superseded — not current instructions)
 
-Do not use A1. Do not create another worktree. Preserve all unrelated dirty or
-staged work. Do not commit, push, tag, release or deploy unless explicitly
-authorized.
-
-Keep each model/user implementation turn near **30 minutes**. Aim for the next
-coherent checkpoint, update durable state, then pause.
+The remainder records the earlier first-protected-read/renderer qualification plan and original invariants. Its historical hashes and actions do not override the current published checkpoint or AGENTS.md.
 
 ## Read first
 
@@ -56,18 +24,17 @@ coherent checkpoint, update durable state, then pause.
 10. `.agents/plans/workspace-views/LIVE-PTY-MIGRATION.md`
 11. live source/tests for the exact owners you touch.
 
-For any UI/UX change, read `.agents/plans/ux/**` as **read-only authority**.
-V1.5 is current. Never modify that subtree.
+Historical UX reading instruction superseded by AGENTS.md: never list/read/write/stage or inspect reserved UX/staging.
 
 ## Revalidate before editing
 
 - `git rev-parse HEAD`
 - `git rev-parse origin/main`
-- `git status --short --branch`
-- `git diff --cached --name-status`
+- `git status --short --branch -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'`
+- `git diff --cached --name-status -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'`
 - `git worktree list --porcelain`
-- `git diff -- .agents/plans/ux`
-- `git diff --check`
+- Never inspect reserved UX diff (old command retired).
+- `git diff --check -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'`
 
 Expected pushed HEAD:
 

@@ -187,7 +187,7 @@ dotlink `85ceccc1088e201c98c994a46a68834440eeab32` consuming exact AW
   `checkpoint_minutes: None` avoids duplicate guidance. Do not reinstate the
   older 30-minute/disabled settings from dated prose.
 - Executed L5 checks on unchanged AW source:
-  `scripts/aw-cargo test --locked --offline -j 4 -p aw-tools --all-features --lib`
+  `cargo test --locked --offline -j 4 -p aw-tools --all-features --lib`
   (358 passed), `-p aw-mcp-protocol --lib` (12 passed),
   `-p aw-tools-adapter --all-features --lib` (363 passed);
   strict affected all-feature library Clippy with `-D warnings` and

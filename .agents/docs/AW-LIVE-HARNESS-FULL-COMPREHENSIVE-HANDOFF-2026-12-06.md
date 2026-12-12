@@ -59,7 +59,7 @@ aw mcp serve --stdio --mcp-profile work \
 
 ## Verification at this checkpoint
 
-All commands below ran on L5 Linux using Rust/Cargo 1.95.0, the existing `main` checkout and `scripts/aw-cargo`. The Jobs/CLI fixtures used installed absolute `AW_BASH` and `AW_GIT` paths. Counts describe the named targets.
+All commands below ran on L5 Linux using Rust/Cargo 1.95.0, the existing `main` checkout and plain `cargo`. The Jobs/CLI fixtures used installed absolute `AW_BASH` and `AW_GIT` paths. Counts describe the named targets.
 
 | Executed check | Result |
 |---|---|
@@ -112,7 +112,7 @@ Take the proposed HP-4 slice: make a listed finite Process or Graph cancellable
 through jobs.cancel across attached Rust and MCP, if original grant, writer and
 keyed receipt custody can support it. Start at the code and tests named in the
 handoff. Preserve exact replay and distinguish acknowledgement from settlement.
-Use simple, composable Rust and scripts/aw-cargo. Verify the actual consumer path.
+Use simple, composable Rust and plain `cargo`. Verify the actual consumer path.
 Aim for a coherent signed checkpoint in about 30 minutes. Follow the repository's
 push authorization rule for any new checkpoint.
 ```

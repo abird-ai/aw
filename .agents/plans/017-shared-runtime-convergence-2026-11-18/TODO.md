@@ -339,7 +339,7 @@ pin `20a63a4d4547cc20b2a154787823125b82f5e385`. Do not confuse the current
 main consumer with the historical v0.17.5 release pin. No new repin or
 source change was required.
 
-- Current shared/Linux checks: `scripts/aw-cargo test --locked --offline -j 4
+- Current shared/Linux checks: `cargo test --locked --offline -j 4
   -p aw-platform-unix -p aw-terminal -p aw-process --lib`: 14/20/15
   passed respectively (49 total). Strict affected library Clippy passed.
   The [Toolset closeout](../ai-native-toolset-builder-2026-11-15/TODO.md#scoped-implementation-closeout--2026-12-10)
