@@ -625,6 +625,14 @@ All Actions in the offer share one Process. A busy callback returns conflict rat
 
 To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 
+### Bind a Process Handler to a durable subscription
+
+`aw_extensions::install_process_handler` accepts a single Handler-only ABI 3 offer. Select both the pinned Process and the exact Handler definition; supply the host-approved Event selector and delivery schema version separately. Installation neither activates a cursor nor discloses an Event.
+
+With `aw-host/process-handlers`, call `ProcessHandlerBinding::attach(&store, &registry, &key, &authority, start)`. First attachment establishes a baseline. Replacement requires a **suspended**, compatible cursor and a strictly newer Handler registration revision. The original service authority, placement, Store generation, baseline and outstanding receipt stay in force. An active cursor, a same-numbered registration from a restarted registry, or a changed schema is not a restart grant. Inspect a refused attachment; do not clear the receipt or silently rebaseline.
+
+Poll the original Store as the service principal. After authorizing disclosure and effects, pass only the released fields to `binding.handler().invoke(ctx, body)`; a success is not an ACK. Drive `binding.suspend_if_retired(&authority)` after the callback and on host liveness checks. Busy means no suspension; an observation error does not prove exit. Confirmed leader exit or a poisoned connection targets only the captured activation. There is no background watcher, implicit restart or permission to rerun the outstanding receipt. The [real-child example](../../crates/aw-host/tests/process_handler.rs) checks the old result before ACKing after explicit reload.
+
 ### Suspend only the Handler activation you observed
 
 For delayed host work, call `store.events_handler_prepare_suspend(&definition, &authority, active.activation_generation)?` while the selected Handler is active. Later, `target.suspend(&authority)?` checks the service authority and the original open Store, restore generation, registration and baseline in the suspension transaction. It stops delivery without consuming an outstanding receipt. Use `events_handler_suspend` for an explicit administrative disable by name. Neither API detects Process exit. A restart that reuses the same durable registration and baseline is indistinguishable at this layer; the host must establish fresh executable identity on replacement.

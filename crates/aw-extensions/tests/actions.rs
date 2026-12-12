@@ -68,7 +68,7 @@ async fn installation_is_atomic_and_settings_are_released_for_one_selected_actio
     let tone = tone();
     assert!(matches!(
         actions[0].run(ctx(&cancel, None), input(2)).await,
-        Err(Error::Denied("Action input fails selected schema"))
+        Err(Error::Denied("callback input fails selected schema"))
     ));
     assert_eq!(
         actions[0]
@@ -287,7 +287,7 @@ async fn busy_process_refuses_reentry_and_inflight_cancellation_retires_all_its_
     tokio::select! { biased; _ = &mut running => panic!("peer should withhold the reply"), () = std::future::ready(()) => () }
     assert!(matches!(
         actions[1].run(ctx(&cancel, None), input("read")).await,
-        Err(Error::Conflict("Action process is busy"))
+        Err(Error::Conflict("callback process is busy"))
     ));
     cancel.cancel();
     assert!(matches!(running.await, Err(Error::Cancelled)));

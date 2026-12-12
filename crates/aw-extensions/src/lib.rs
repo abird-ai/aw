@@ -35,9 +35,13 @@ use tokio::{
 };
 
 mod action;
+mod callback;
 mod discovery;
-pub use action::{install_process_actions, ActionInvocation, ProcessAction, ReleasedSetting};
+mod handler;
+pub use action::{install_process_actions, ActionInvocation, ProcessAction};
+pub use callback::{ProcessInvocation, ReleasedSetting};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
+pub use handler::{install_process_handler, ProcessHandler};
 
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;
@@ -455,6 +459,22 @@ impl Client {
             io,
             finished: false,
         })
+    }
+
+    // Unlike a negative availability projection, loss must be established:
+    // busy is not retired and an observation error conveys no exit evidence.
+    fn retired(&self) -> Result<bool> {
+        if self.dead.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let Ok(mut slot) = self.io.try_lock() else {
+            return Ok(self.dead.load(Ordering::Acquire));
+        };
+        match self.check_live(&mut slot) {
+            Ok(()) => Ok(false),
+            Err(_) if self.dead.load(Ordering::Acquire) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     fn available(&self) -> bool {

@@ -14,11 +14,13 @@ pipeline-strategy = ["harness", "dep:aw-store", "aw-store/pipelines"]
 harness = ["dep:aw-control"]
 model-tools = ["service", "aw-control/schema", "dep:serde_json"]
 service = ["dep:aw-store", "dep:aw-control", "dep:tokio"]
+process-handlers = ["dep:aw-extensions", "dep:aw-store"]
 sessions = ["dep:aw-session"]
 source-effects = ["dep:aw-store", "dep:aw-platform", "dep:tokio", "dep:serde_json"]
 git-source-effects = ["source-effects", "dep:aw-git", "dep:getrandom", "dep:serde"]
 
 [dependencies]
+aw-extensions = { path = "../aw-extensions", version = "=0.15.0", optional = true }
 aw-control = { path = "../aw-control", version = "=0.15.0", features = ["wire"], optional = true }
 aw-agent-core = { path = "../aw-agent-core", version = "=0.15.0" }
 aw-tools-adapter = { path = "../aw-tools-adapter", version = "=0.15.0" }

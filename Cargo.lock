@@ -422,6 +422,7 @@ version = "0.15.0"
 dependencies = [
  "aw-agent-core",
  "aw-control",
+ "aw-extensions",
  "aw-git",
  "aw-platform",
  "aw-policy",

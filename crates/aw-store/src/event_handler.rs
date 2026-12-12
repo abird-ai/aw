@@ -200,6 +200,38 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<EventHandlerActivation> {
+        self.activate_handler(definition, authority, start, false)
+            .map(|(activation, _)| activation)
+    }
+
+    /// Admit a newly selected executor; do not take over an active cursor or rebaseline
+    /// an incompatible one. Capture the loss target at the activation commit's StoreScope.
+    pub fn events_handler_attach_executor(
+        &self,
+        definition: &EventHandlerDescriptor,
+        authority: &EventHandlerAuthority,
+        start: EventHandlerStart,
+    ) -> Result<(EventHandlerActivation, EventHandlerSuspension)> {
+        let (active, scope) = self.activate_handler(definition, authority, start, true)?;
+        if active.state != EventHandlerState::Active {
+            return Err(Error::Conflict("EventHandler requires explicit recovery"));
+        }
+        let target = EventHandlerSuspension {
+            owner: std::sync::Arc::downgrade(&self.inner),
+            scope,
+            definition: definition.clone(),
+            generation: active.activation_generation,
+        };
+        Ok((active, target))
+    }
+
+    fn activate_handler(
+        &self,
+        definition: &EventHandlerDescriptor,
+        authority: &EventHandlerAuthority,
+        start: EventHandlerStart,
+        fresh: bool,
+    ) -> Result<(EventHandlerActivation, StoreScope)> {
         let (pattern, placement) = validate_definition(definition)?;
         validate_authority(authority)?;
 
@@ -217,31 +249,7 @@ impl SessionStore {
         let current = handler_row(&tx, &definition.extension, &definition.id)?;
 
         if let Some(current) = current.as_ref() {
-            if same_logical_activation(current, definition, authority, &placement, &selector_sha256)
-            {
-                if current.state == EventHandlerState::Lagged {
-                    return Ok(handler_activation(current, false));
-                }
-                if current.store_id != projection.scope.id().as_str()
-                    || current.restore_generation != projection.scope.restore_generation()
-                    || current.placement_token != placement_token
-                {
-                    lag_handler(&tx, current, "store_scope_stale")?;
-                    db(tx.commit())?;
-                    return Ok(EventHandlerActivation {
-                        extension: current.extension.clone(),
-                        handler: current.handler.clone(),
-                        activation_generation: current.activation_generation,
-                        state: EventHandlerState::Lagged,
-                        changed: true,
-                    });
-                }
-            } else if current.state == EventHandlerState::Lagged {
-                return Err(Error::Conflict(
-                    "lagged EventHandler requires explicit rebaseline",
-                ));
-            }
-            if same_compatible_activation(
+            let compatible = same_compatible_activation(
                 current,
                 definition,
                 authority,
@@ -249,17 +257,57 @@ impl SessionStore {
                 &projection.scope,
                 &selector_sha256,
                 &placement_token,
-            ) {
+            );
+            if fresh {
+                require_authority(current, authority)?;
+                if !compatible
+                    || current.state != EventHandlerState::Suspended
+                    || definition.registration_revision <= current.registration_revision
+                {
+                    return Err(Error::Conflict("executor attachment needs a suspended compatible Handler and a newer registration"));
+                }
+            }
+            if same_logical_activation(current, definition, authority, &placement, &selector_sha256)
+            {
+                if current.state == EventHandlerState::Lagged {
+                    return Ok((handler_activation(current, false), projection.scope));
+                }
+                if current.store_id != projection.scope.id().as_str()
+                    || current.restore_generation != projection.scope.restore_generation()
+                    || current.placement_token != placement_token
+                {
+                    lag_handler(&tx, current, "store_scope_stale")?;
+                    db(tx.commit())?;
+                    return Ok((
+                        EventHandlerActivation {
+                            extension: current.extension.clone(),
+                            handler: current.handler.clone(),
+                            activation_generation: current.activation_generation,
+                            state: EventHandlerState::Lagged,
+                            changed: true,
+                        },
+                        projection.scope,
+                    ));
+                }
+            } else if current.state == EventHandlerState::Lagged {
+                return Err(Error::Conflict(
+                    "lagged EventHandler requires explicit rebaseline",
+                ));
+            }
+            if compatible {
                 if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
                     lag_handler(&tx, current, "retention_overtook_scan")?;
                     db(tx.commit())?;
-                    return Ok(EventHandlerActivation {
-                        extension: current.extension.clone(),
-                        handler: current.handler.clone(),
-                        activation_generation: current.activation_generation,
-                        state: EventHandlerState::Lagged,
-                        changed: true,
-                    });
+                    return Ok((
+                        EventHandlerActivation {
+                            extension: current.extension.clone(),
+                            handler: current.handler.clone(),
+                            activation_generation: current.activation_generation,
+                            state: EventHandlerState::Lagged,
+                            changed: true,
+                        },
+                        projection.scope,
+                    ));
                 }
                 let changed = current.state != EventHandlerState::Active
                     || current.registration_revision != definition.registration_revision;
@@ -284,13 +332,16 @@ impl SessionStore {
                     }
                 }
                 db(tx.commit())?;
-                return Ok(EventHandlerActivation {
-                    extension: definition.extension.clone(),
-                    handler: definition.id.clone(),
-                    activation_generation: current.activation_generation,
-                    state: EventHandlerState::Active,
-                    changed,
-                });
+                return Ok((
+                    EventHandlerActivation {
+                        extension: definition.extension.clone(),
+                        handler: definition.id.clone(),
+                        activation_generation: current.activation_generation,
+                        state: EventHandlerState::Active,
+                        changed,
+                    },
+                    projection.scope,
+                ));
             }
         }
 
@@ -379,13 +430,16 @@ impl SessionStore {
             ))?;
         }
         db(tx.commit())?;
-        Ok(EventHandlerActivation {
-            extension: definition.extension.clone(),
-            handler: definition.id.clone(),
-            activation_generation: generation,
-            state: EventHandlerState::Active,
-            changed: true,
-        })
+        Ok((
+            EventHandlerActivation {
+                extension: definition.extension.clone(),
+                handler: definition.id.clone(),
+                activation_generation: generation,
+                state: EventHandlerState::Active,
+                changed: true,
+            },
+            projection.scope,
+        ))
     }
 
     pub fn events_handler_rebaseline(

@@ -49,6 +49,9 @@ pub use harness::{
     PreparedHarness, SnapshotResolver,
 };
 
+#[cfg(feature = "process-handlers")]
+pub mod process_handler;
+
 #[cfg(feature = "service")]
 pub mod service;
 #[cfg(feature = "service")]
