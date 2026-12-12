@@ -292,6 +292,16 @@ impl SessionStore {
         request: AuthoritySteerRequest,
         payload: &str,
     ) -> Result<AuthoritySteerFact> {
+        self.prepare_steer_bounded(owner, request, payload, MAX_EVENTS)
+    }
+
+    fn prepare_steer_bounded(
+        &self,
+        owner: &PrincipalId,
+        request: AuthoritySteerRequest,
+        payload: &str,
+        audit_limit: usize,
+    ) -> Result<AuthoritySteerFact> {
         request.validate()?;
         if payload.is_empty() || payload.len() > MAX_BODY || payload.contains('\0') {
             return Err(Error::Limit(
@@ -333,10 +343,22 @@ impl SessionStore {
                 )?;
             }
             let all = events(&tx, &request.session_id)?;
-            if latest(&all, &request.request_id).is_some() {
-                return Err(Error::Conflict("AuthoritySteer request ID already used"));
+            // Count history once; reserve the longest remaining path for each live receipt.
+            let mut needed = all.len() + 3; // new Prepared, Accepted, then Applied or Unknown
+            for current in crate::current_facts(&all, |f| &f.request.request_id) {
+                if current.request.request_id == request.request_id {
+                    return Err(Error::Conflict("AuthoritySteer request ID already used"));
+                }
+                needed += match current.state {
+                    AuthoritySteerState::Prepared => 2,
+                    AuthoritySteerState::Accepted => 1,
+                    AuthoritySteerState::Applied
+                    | AuthoritySteerState::Rejected
+                    | AuthoritySteerState::Unknown
+                    | AuthoritySteerState::Inspected => 0,
+                };
             }
-            if all.len() >= MAX_EVENTS.saturating_sub(2) {
+            if needed > audit_limit {
                 return Err(Error::Limit(
                     "AuthoritySteer audit reserves closure capacity",
                 ));
@@ -605,5 +627,95 @@ impl SessionStore {
             fact: fact.clone(),
             payload: Zeroizing::new(text),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness_binding::tests::{create, turn_start, PrivateTemp};
+    use aw_agent_core::{AuthorityBoundaryKind, AuthoritySegment, TurnJournal};
+
+    #[tokio::test]
+    async fn overlapping_steers_keep_room_for_their_original_receipts() -> Result<()> {
+        let dir = PrivateTemp::new();
+        let store = SessionStore::open(&dir.0)?;
+        let actor = PrincipalId::new("local")?;
+        let (session, branch, agent) = create(&store, &actor, &dir.0);
+        let epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)?
+            .writer_epoch;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        journal.begin(turn_start(&actor)).await?;
+        let prepare = |id: &str| {
+            store.prepare_steer_bounded(
+                &actor,
+                AuthoritySteerRequest {
+                    request_id: id.into(),
+                    session_id: session.id.clone(),
+                    branch_id: branch.id.clone(),
+                    writer_epoch: epoch,
+                    turn_id: 1,
+                    canonical_target: format!("{agent}/t:1"),
+                    participant: None,
+                },
+                "private update",
+                8,
+            )
+        };
+        let accept = |fact: &AuthoritySteerFact, ordinal: u32| {
+            store.authority_steer_accept(
+                &actor,
+                fact,
+                &AuthoritySegment {
+                    boundary_id: fact.request.request_id.clone(),
+                    ordinal,
+                    boundary: AuthorityBoundaryKind::Steer,
+                    fingerprint: [ordinal as u8; 32],
+                    evidence: None,
+                },
+            )
+        };
+        let a = prepare("a")?;
+        let b = prepare("b")?;
+        let full = |r| {
+            assert!(matches!(
+                r,
+                Err(Error::Limit(
+                    "AuthoritySteer audit reserves closure capacity"
+                ))
+            ))
+        };
+        full(prepare("c"));
+        let a = accept(&a, 2)?;
+        full(prepare("c"));
+        store.authority_steer_reject_prepared(&actor, &b, "not staged")?;
+        // Rejection used one of b's two slots. That leaves exactly three for c.
+        let c = prepare("c")?;
+        full(prepare("d"));
+        let a = store.authority_steer_mark_unknown(&actor, &a, "delivery not confirmed")?;
+        let c = accept(&c, 3)?;
+        let c = store.authority_steer_mark_unknown(&actor, &c, "delivery not confirmed")?;
+        let count = {
+            let conn = store.connection()?;
+            events(&conn, &session.id)?.len()
+        };
+        assert_eq!(count, 8);
+        assert_eq!(store.authority_steer_fact(&actor, &session.id, "a")?, a);
+        assert_eq!(store.authority_steer_fact(&actor, &session.id, "c")?, c);
+        assert_eq!(
+            (a.state, c.state),
+            (AuthoritySteerState::Unknown, AuthoritySteerState::Unknown)
+        );
+        full(prepare("d"));
+        assert!(matches!(
+            prepare("a"),
+            Err(Error::Conflict("AuthoritySteer request ID already used"))
+        ));
+        assert!(matches!(
+            store.authority_steer_fact(&actor, &session.id, "d"),
+            Err(Error::Denied("AuthoritySteer fact unavailable"))
+        ));
+        Ok(())
     }
 }
