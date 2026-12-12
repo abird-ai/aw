@@ -4090,7 +4090,7 @@ mod agent_tree_tests {
         let tree = Tree::new(SessionStore::in_memory().unwrap());
         tree.begin(&tree.root).await;
         let oldest = tree.job(&tree.root, "oldest", true);
-        let sibling = tree.delegate(None, "older sibling").agent;
+        let sibling = tree.delegate(None, "older sibling");
         let child = tree.running_child().await;
         let middle = tree.job(&child.agent, "middle", true);
         let grandchild = tree.delegate(Some(&child), "grandchild").agent;
@@ -4100,7 +4100,7 @@ mod agent_tree_tests {
         let (c, g, s) = (
             child.agent.canonical_ref(),
             grandchild.canonical_ref(),
-            sibling.canonical_ref(),
+            sibling.agent.canonical_ref(),
         );
         let all = tree.page(8, None, false);
         assert!(!all.replayed && all.lookahead.is_none());
@@ -4152,10 +4152,24 @@ mod agent_tree_tests {
             [newest.as_str(), c, g, &late]
         );
 
+        let parent_page = tree.page(1, Some(&head.items[0].after_cursor), false);
+        assert_eq!(refs(&parent_page), [c]);
+        assert_eq!(parent_page.lookahead.as_ref().unwrap().reference, g);
         tree.share(&child.agent, SessionParticipationPermissions::default());
+        let direct = tree
+            .store
+            .observation_read(
+                SnapshotContent::Status,
+                &tree.viewer,
+                tree.root.canonical_ref(),
+                g,
+                None,
+            )
+            .unwrap();
         assert!(
-            tree.store.agent_get(&tree.viewer, g).is_ok(),
-            "grandchild retains its independent View"
+            matches!(direct, ObservationOutcome::Snapshot { value: ObservationValue::Agent { agent, .. }, .. }
+            if agent.canonical_ref == g && agent.parent_agent_ref.is_none()),
+            "direct status retains the grandchild's own View, not its hidden parent"
         );
         for p in [&head, &deep] {
             assert!(tree.scope(&paths(p)).is_err());
@@ -4174,7 +4188,34 @@ mod agent_tree_tests {
             refs(&tree.page(8, None, false)),
             [newest.as_str(), s, &oldest]
         );
+        let pruned = tree.page(1, Some(&parent_page.items[0].after_cursor), false);
+        assert_eq!(refs(&pruned), [s]);
+        assert_eq!(pruned.lookahead.as_ref().unwrap().reference, oldest);
+        tree.store
+            .mark_subagent_running(&tree.identity.actor, &sibling.relation.id)
+            .unwrap();
+        tree.begin(&sibling.agent).await;
+        let late_sibling_job = tree.job(&sibling.agent, "after-prune", true);
         tree.share(&child.agent, SessionParticipationPermissions::VIEW_ONLY);
+        // Continue from the sibling actually returned, not the old parent cursor.
+        let tail = tree.page(8, Some(&pruned.items[0].after_cursor), false);
+        assert_eq!(refs(&tail), [oldest.as_str()]);
+        assert!(!tail.replayed && tail.lookahead.is_none());
+        assert_eq!(
+            refs(&tree.page(10, None, false)),
+            [
+                newest.as_str(),
+                c,
+                g,
+                &late,
+                &graph,
+                &leaf,
+                &middle,
+                s,
+                &late_sibling_job,
+                &oldest
+            ]
+        );
         for p in [&head, &deep] {
             assert_ne!(tree.scope(&paths(p)).unwrap(), p.proof);
         }

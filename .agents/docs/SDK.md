@@ -138,6 +138,8 @@ Native finite `jobs_get({ref, rev, wait_ms})` has a different wait condition. A 
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
+For a model or native Agent tree listing (`scope: "tree"`), continue with the cursor from the last page you received. If an ancestor becomes hidden, the next page skips its descendants even if you can still read one directly. Once a page has advanced to a sibling, regranting access does not rewind that cursor. Start a fresh listing to see the restored subtree and Jobs published since the original listing began.
+
 ## Cancel a listed Process or Graph
 
 Use the root returned by `jobs.list` for either kind. The bound origin must be the issuing Agent. On the running Linux owner, include `jobs.cancel` in `--server-control-writes`. An attached MCP Work connection must also select it with `--mcp-writes`. Portable finite cancellation requires a persistent Store to retain the operation key across restart. A fresh request needs the original publisher, its native `jobs_cancel` grant and Actor Envelope, current Store Control and the original writer. On MCP Work, Harness or Authoring, inspect the `aw_jobs_cancel` input schema in `tools/list` for finite root support.
