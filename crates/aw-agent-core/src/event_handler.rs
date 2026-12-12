@@ -38,7 +38,7 @@ pub struct EventHandlerKey<H> {
     pattern: String,
     schema_version: u32,
     registration_revision: u64,
-    identity: Arc<SchemaRegistration>,
+    identity: Arc<Option<ComponentVersion>>,
     implementation: PhantomData<fn() -> H>,
 }
 
@@ -87,7 +87,7 @@ impl<H> EventHandlerKey<H> {
 
     /// Stable native implementation, if supplied at registration.
     pub fn component_version(&self) -> Option<&ComponentVersion> {
-        self.identity.component_version()
+        self.identity.as_ref().as_ref()
     }
 
     pub const fn registration_revision(&self) -> u64 {
@@ -109,7 +109,7 @@ impl<H> EventHandlerKey<H> {
 struct EventHandlerEntry {
     descriptor: EventHandlerDescriptor,
     type_id: TypeId,
-    identity: Arc<SchemaRegistration>,
+    identity: Arc<Option<ComponentVersion>>,
     implementation: Arc<dyn Any + Send + Sync>,
 }
 
@@ -178,10 +178,26 @@ pub(crate) fn register_in<H: Send + Sync + 'static>(
     version: SchemaRegistration,
     handler: H,
 ) -> Result<EventHandlerKey<H>> {
+    let schema = version.schema_version();
+    let component = match version {
+        SchemaRegistration::SchemaOnly(_) => None,
+        SchemaRegistration::Pinned(component) => Some(component),
+    };
+    register_with_schema_in(snapshot, extension, id, pattern, schema, component, handler)
+}
+
+pub(crate) fn register_with_schema_in<H: Send + Sync + 'static>(
+    snapshot: &mut EventHandlerSnapshot,
+    extension: &str,
+    id: &str,
+    pattern: &str,
+    schema_version: u32,
+    component: Option<ComponentVersion>,
+    handler: H,
+) -> Result<EventHandlerKey<H>> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
     validate_pattern(pattern)?;
-    let schema_version = version.schema_version();
     if schema_version == 0 {
         return Err(Error::Config(
             "EventHandler schema version must be positive".into(),
@@ -200,7 +216,7 @@ pub(crate) fn register_in<H: Send + Sync + 'static>(
         return Err(Error::Limit("too many registered EventHandlers"));
     }
     let revision = next_revision(snapshot)?;
-    let identity = Arc::new(version);
+    let identity = Arc::new(component);
     let key = EventHandlerKey {
         extension,
         id,

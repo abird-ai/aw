@@ -79,6 +79,52 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
     let key = install_process_handler(&registry, 0, &options("exit"), &pin, &selector, schema)
         .await
         .unwrap();
+    let component = key
+        .component_version()
+        .expect("selected Handler member pin");
+    assert_eq!(
+        (
+            component.implementation_revision(),
+            component.contract_version(),
+            key.schema_version()
+        ),
+        ("r1", 2, 7)
+    );
+    #[cfg(feature = "harness")]
+    {
+        use aw_control::{ComponentBinding, ComponentRef, ComponentRole};
+        let snapshot = registry.snapshot().unwrap();
+        let original = snapshot.event_handler(&key).unwrap();
+        let resolve = |revision: &str, interface, delivery: Option<u32>| {
+            let pin = ComponentRef {
+                role: ComponentRole::EventHandler,
+                owner: "review".into(),
+                id: "indexer".into(),
+                revision: revision.into(),
+                contract_version: interface,
+            };
+            aw_host::FrozenComponents::from_resolved(
+                vec![ComponentBinding {
+                    component: pin.clone(),
+                    dependencies: vec![],
+                }],
+                &snapshot,
+                |resolver| {
+                    let handler = match delivery {
+                        Some(schema) => resolver.event_handler_with_schema(&pin, &key, schema)?,
+                        None => resolver.event_handler(&pin, &key)?,
+                    };
+                    assert!(std::sync::Arc::ptr_eq(&handler, &original));
+                    Ok(handler)
+                },
+            )
+        };
+        assert!(resolve("r1", 2, Some(7)).is_ok());
+        assert!(resolve("v1", 2, Some(7)).is_err()); // package, not member
+        assert!(resolve("r1", 7, Some(7)).is_err()); // delivery schema, not interface
+        assert!(resolve("r1", 2, Some(8)).is_err());
+        assert!(resolve("r1", 2, None).is_err());
+    }
     let start = EventHandlerStart::Now;
     let (active, mut binding) =
         ProcessHandlerBinding::attach(&store, &registry, &key, &authority, start).unwrap();

@@ -5,7 +5,8 @@ use super::{
     Error, Options, ProcessAction, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
-    extension_registry::authoring::ActionHandle, EventHandlerKey, ExtensionRegistry,
+    extension_registry::authoring::ActionHandle, ComponentVersion, EventHandlerKey,
+    ExtensionRegistry,
 };
 use aw_control::{
     event_subject::EventPattern,
@@ -147,10 +148,14 @@ pub async fn install_process_callback_set(
             .into_iter()
             .map(|(c, h)| {
                 c.require_available()?;
-                stage.event_handler(
+                stage.pinned_event_handler(
                     h.definition.id.as_str(),
                     h.selector.as_str(),
-                    h.delivery_schema.get(),
+                    h.delivery_schema,
+                    ComponentVersion::new(
+                        h.definition.revision.as_str(),
+                        h.definition.contract_version.get(),
+                    )?,
                     ProcessHandler(c),
                 )
             })

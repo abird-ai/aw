@@ -488,14 +488,31 @@ impl SnapshotResolver<'_> {
         self.record(result, |key| Arc::new(key.clone()))
     }
 
+    /// Shorthand for Handlers whose interface version is also their delivery schema.
     pub fn event_handler<H: Send + Sync + 'static>(
         &mut self,
         reference: &ComponentRef,
         key: &EventHandlerKey<H>,
     ) -> Result<Arc<H>> {
+        self.event_handler_with_schema(reference, key, reference.contract_version)
+    }
+
+    /// Resolve the exact callback pin and the independently expected delivery schema.
+    /// This selects an implementation, not an active subscription or Event receipt.
+    pub fn event_handler_with_schema<H: Send + Sync + 'static>(
+        &mut self,
+        reference: &ComponentRef,
+        key: &EventHandlerKey<H>,
+        delivery_schema: u32,
+    ) -> Result<Arc<H>> {
         let result = (|| {
             let index = self.declared(reference, ComponentRole::EventHandler)?;
             let handler = self.snapshot.event_handler(key)?;
+            if key.schema_version() != delivery_schema {
+                return Err(Error::Conflict(
+                    "EventHandler delivery schema differs from expected schema",
+                ));
+            }
             Self::validate_version(
                 reference,
                 key.extension(),

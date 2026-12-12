@@ -73,7 +73,7 @@ For typed row data, `defineEventReader(eventPin, parse)` pairs an exact Event pi
 
 [`ready.mts`](ready.mts) uses [`serveEventHandler`](handlers.mts) to accept exactly `{count: number}` and return text. Its pure, synchronous `parse` checks the wire value before `run` receives a typed count. No selector, Event subject, receipt ID or ACK operation is passed to this peer. The shared dispatcher checks the exact Handler role, pin, deadline and input bounds. Parser refusal returns `invalid_argument` without entering `run`; an unexpected exception from `run` returns `unknown_outcome` and ends the connection without servicing a queued invocation.
 
-The host test installs the offer, attaches a durable subscription and releases only the count. `Ready: 3` leaves the original receipt pending until the host explicitly ACKs it. Run it offline:
+The Handler’s `revision` and `contract_version` identify the callback interface. The host selects its delivery schema separately; changing the package revision is not a schema migration. The host test installs the offer, attaches a durable subscription and releases only the count. `Ready: 3` leaves the original receipt pending until the host explicitly ACKs it. Run it offline:
 
 ```sh
 AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-host --features process-handlers \

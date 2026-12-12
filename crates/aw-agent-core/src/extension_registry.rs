@@ -272,6 +272,27 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
+    /// Pin the executable interface independently of the host's durable delivery schema.
+    pub fn pinned_event_handler<H: Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        pattern: &str,
+        delivery_schema: std::num::NonZeroU32,
+        component: crate::ComponentVersion,
+        handler: H,
+    ) -> Result<EventHandlerKey<H>> {
+        let result = event_handler::register_with_schema_in(
+            &mut self.snapshot.event_handlers,
+            self.extension,
+            id,
+            pattern,
+            delivery_schema.get(),
+            Some(component),
+            handler,
+        );
+        self.contribution(result)
+    }
+
     pub fn view<V: View>(
         &mut self,
         id: &str,
