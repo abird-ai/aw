@@ -134,9 +134,9 @@ fn child_page_and_raw_range_bind_exact_owner_selector_and_limit() {
 const TURNNODE: &str = "/d:0/i:0/p:0/a:worker/t:7/n:1";
 
 #[test]
-fn original_input_and_ack_facts_match_method_key_mode_and_exact_target() {
+fn original_input_and_ack_facts_match_method_key_input_and_exact_target() {
     let key = OperationKey::new("intent-1").unwrap();
-    let send = json!({"ref":AGENT,"mode":"queue","input":{"text":"review"}});
+    let send = json!({"ref":AGENT,"input":{"text":"review"}});
     let agent = JobPayload::Send(SendReceipt::AgentQueue {
         operation_key: key.clone(),
         target: AgentRef::new(AGENT).unwrap(),
@@ -148,6 +148,9 @@ fn original_input_and_ack_facts_match_method_key_mode_and_exact_target() {
         },
     });
     assert!(check(JobMethod::Send, &send, Some(&key), &agent));
+    let mut legacy = send.clone();
+    legacy["mode"] = json!("queue");
+    assert!(!check(JobMethod::Send, &legacy, Some(&key), &agent));
     assert!(!check(JobMethod::Send, &send, None, &agent));
     let eof = json!({"ref":JOB,"input":{"eof":true},"rev":7});
     let process = JobPayload::Send(SendReceipt::ProcessInput {
