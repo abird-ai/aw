@@ -904,7 +904,7 @@ pub struct GitSourceDriver {
     git: PathBuf,
 }
 
-impl SourceDriverCompatibility for GitSourceDriver {
+impl aw_agent_core::SourceDriverUpgrade<Self> for GitSourceDriver {
     fn validate_replacement(
         &self,
         previous: &Self,
@@ -921,7 +921,9 @@ impl SourceDriverCompatibility for GitSourceDriver {
         }
         Ok(())
     }
+}
 
+impl SourceDriverCompatibility for GitSourceDriver {
     fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
         match artifact {
             RetainedSourceArtifact::Binding(binding) => {

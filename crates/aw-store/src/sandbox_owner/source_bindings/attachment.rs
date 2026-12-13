@@ -119,7 +119,9 @@ impl AttachmentBoundary {
     pub(crate) fn require_compatible(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
         registry.resolve(&self.anchor().pin()?)?;
         for binding in &self.bindings {
-            registry.resolve(&binding.binding.pin()?)?;
+            registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Binding(
+                &binding.binding,
+            ))?;
         }
         Ok(())
     }
@@ -445,7 +447,7 @@ impl<'a> PreparedSandboxAttachment<'a> {
         }
         let registry = self.store.inner.source_drivers.reader()?;
         boundary.require_compatible(&registry)?;
-        registry.resolve(&self.source().descriptor.pin()?)?;
+        self.receipt.require_compatible(&registry, None)?;
         Ok(registry)
     }
 
@@ -486,7 +488,8 @@ impl<'a> PreparedSandboxAttachment<'a> {
                 &self.boundary().baseline,
                 vec![result],
             )?;
-            self.inspection_registry(false)?;
+            self.receipt
+                .require_materializations(&self.inspection_registry(false)?, &bindings)?;
             Ok((
                 bindings.pop().expect("one inspected binding"),
                 evidence.pop().expect("one inspected proof"),
@@ -572,7 +575,9 @@ impl InspectedSandboxAttachment<'_> {
                     let boundary = attach.boundary();
                     let sandbox = &attach.observation.snapshot().canonical_ref;
                     let rev = next_source_rev(boundary.expected_rev)?;
-                    registry.resolve(&self.binding.pin()?)?;
+                    registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Binding(
+                        &self.binding,
+                    ))?;
                     let released = if let Some((old, original)) = attach.observation.replaced() {
                         remove_binding_in(tx, sandbox, &old.binding.name, old.binding_rev)?;
                         Some(release_event_id(sandbox, original)?)
@@ -893,11 +898,7 @@ impl SessionStore {
         let layout = observe_managed_in(self, &tx, actor, sandbox, boundary.expected_rev)?;
         let registry = self.inner.source_drivers.reader()?;
         boundary.require_compatible(&registry)?;
-        let sources = receipt
-            .sources
-            .as_ref()
-            .ok_or(Error::Storage("attachment descriptor missing"))?;
-        registry.resolve(&sources.sources[0].prepared.descriptor.pin()?)?;
+        receipt.require_compatible(&registry, None)?;
         let barrier = self.recover_source_mutation_barrier_in(
             &tx,
             &boundary.mutation_set(&layout.snapshot)?,

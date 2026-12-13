@@ -141,11 +141,7 @@ fn require_inspection_authority_in(
         return Err(Error::Conflict("capture origin identity changed"));
     }
     boundary.validate(sources)?;
-    for (binding, source) in boundary.bindings.iter().zip(&sources.sources) {
-        registry.resolve(&binding.binding.pin()?)?;
-        registry.resolve(&source.prepared.descriptor.pin()?)?;
-    }
-    Ok(())
+    receipt.require_compatible(registry, None)
 }
 
 impl<'a> PreparedCheckpointCapture<'a> {
@@ -230,7 +226,10 @@ impl<'a> PreparedCheckpointCapture<'a> {
                         "inspected anchor differs from the selected binding",
                     ));
                 }
-                registry.resolve(&anchor.pin()?)?;
+                registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+                    checkpoint: self.checkpoint_id(),
+                    anchor: &anchor,
+                })?;
                 anchors.push(anchor);
                 evidence.push(proof);
             }
@@ -243,7 +242,10 @@ impl<'a> PreparedCheckpointCapture<'a> {
             // external code, without relying on the previous SQLite read.
             let registry = self.inspection_registry()?;
             for anchor in &sources.anchors {
-                registry.resolve(&anchor.pin()?)?;
+                registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+                    checkpoint: self.checkpoint_id(),
+                    anchor,
+                })?;
             }
             Ok((sources, evidence))
         })();

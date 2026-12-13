@@ -1371,8 +1371,20 @@ mod tests {
             recovery: SchemaSupport::new(1, 1).unwrap(),
         };
         let registry = SourceDriverRegistry::new();
-        registry.register(git.clone(), schemas(1, 1), ()).unwrap();
-        registry.register(data.clone(), schemas(1, 1), ()).unwrap();
+        registry
+            .register(
+                git.clone(),
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        registry
+            .register(
+                data.clone(),
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
         let store = SessionStore::open_with_sources(&temp.0, registry, limit).unwrap();
         assert!(store
@@ -1478,7 +1490,13 @@ mod tests {
         // A present but incompatible driver and a missing driver are both
         // recovery-required. Their pins, source identities, revisions and layout stay intact.
         let registry = SourceDriverRegistry::new();
-        registry.register(git.clone(), schemas(2, 2), ()).unwrap();
+        registry
+            .register(
+                git.clone(),
+                schemas(2, 2),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
         let store = SessionStore::open_with_sources(&temp.0, registry, limit).unwrap();
         let degraded = store.sandbox_get(&actor, &created.canonical_ref).unwrap();
         let mut expected = created.clone();
@@ -1528,8 +1546,16 @@ mod tests {
 
         // Different registration order/revisions, explicitly compatible binding schema.
         let registry = SourceDriverRegistry::new();
-        registry.register(data, schemas(1, 1), ()).unwrap();
-        registry.register(git, schemas(1, 2), ()).unwrap();
+        registry
+            .register(
+                data,
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        registry
+            .register(git, schemas(1, 2), crate::source_compatibility::Fixture(()))
+            .unwrap();
         let store = SessionStore::open_with_sources(
             &temp.0,
             registry.clone(),

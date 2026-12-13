@@ -368,7 +368,7 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
-    pub fn source_driver<'a, T: Send + Sync + 'static>(
+    pub fn source_driver<'a, T: source_driver::SourceDriverCompatibility>(
         &mut self,
         id: impl Into<DriverRegistration<&'a str>>,
         schemas: SourceDriverSchemas,

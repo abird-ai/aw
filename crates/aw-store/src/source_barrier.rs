@@ -400,7 +400,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                (),
+                crate::source_compatibility::Fixture(()),
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();

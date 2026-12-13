@@ -2635,18 +2635,18 @@ mod tests {
         // semantically invalid Git locator at the very same schema version.
         let source_sandbox = source.agent.sandbox_ref.as_deref().unwrap();
         let conn = Connection::open(&database).unwrap();
-        let change_materialization = |value: &str| {
+        let change_materialization = |sandbox: &str, value: &str| {
             assert_eq!(
                 conn.execute(
                     "UPDATE sandbox_source_bindings_current SET materialization=?1
                  WHERE sandbox_id=?2 AND source_name=?3",
-                    [value, source_sandbox, bindings[0].name.as_str()],
+                    [value, sandbox, bindings[0].name.as_str()],
                 )
                 .unwrap(),
                 1
             );
         };
-        change_materialization("invalid-git-materialization");
+        change_materialization(source_sandbox, "invalid-git-materialization");
         assert!(matches!(
             store.replace_compatible_source_driver(
                 &previous,
@@ -2658,8 +2658,59 @@ mod tests {
                 "invalid Git materialization identity"
             ))
         ));
-        change_materialization(&bindings[0].materialization);
+        // The restored checkout's original source locator is well formed,
+        // but is not the destination of its retained cleanup descriptor.
+        let restored_sandbox = restored.agent.sandbox_ref.as_deref().unwrap();
+        let destination_id: String = conn.query_row(
+            "SELECT materialization FROM sandbox_source_bindings_current WHERE sandbox_id=?1 AND source_name=?2",
+            [restored_sandbox, bindings[0].name.as_str()], |row| row.get(0)).unwrap();
+        change_materialization(restored_sandbox, &bindings[0].materialization);
+        drop(store);
+        let reopen = || {
+            let registry = SourceDriverRegistry::new();
+            let handle = replacement().register(&registry).unwrap();
+            (
+                SessionStore::open_with_sources(&state, registry, limit).unwrap(),
+                handle,
+            )
+        };
+        let (degraded, current) = reopen();
+        use aw_store::SourceCompatibility::{Compatible, RecoveryRequired};
+        for agent in [&source.agent, &restored.agent] {
+            let snapshot = degraded
+                .sandbox_get(&actor, agent.sandbox_ref.as_deref().unwrap())
+                .unwrap();
+            assert_eq!(snapshot.sources[0].compatibility, RecoveryRequired);
+            assert_eq!(snapshot.sources[1].compatibility, Compatible);
+            assert!(matches!(
+                degraded.checkpoint_prepare_capture(
+                    &actor,
+                    &agent.canonical_ref,
+                    CheckpointCaptureSelection::Auto,
+                    None,
+                    "fixture:incompatible",
+                    |_, _| panic!("incompatible Git source reached planner")
+                ),
+                Err(aw_agent_core::Error::Denied(
+                    "SourceBinding requires owner recovery"
+                ))
+            ));
+        }
+        let inventory = degraded
+            .source_driver_dependencies(current.driver())
+            .unwrap();
+        assert!(inventory.iter().any(|dep| dep.kind
+            == aw_store::SourceDependencyKind::RetainedMaterialization
+            && dep.compatibility == RecoveryRequired));
+        assert!(inventory.iter().any(|dep| dep.kind
+            == aw_store::SourceDependencyKind::CheckpointAnchor
+            && dep.compatibility == Compatible));
+        drop(degraded);
+        change_materialization(source_sandbox, &bindings[0].materialization);
+        change_materialization(restored_sandbox, &destination_id);
         drop(conn);
+        let (mut store, previous) = reopen();
+        assert_eq!(previous.registration_revision(), revision);
         assert_eq!(
             store.source_driver_dependencies(previous.driver()).unwrap(),
             deps

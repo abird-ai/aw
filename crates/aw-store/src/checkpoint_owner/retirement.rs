@@ -100,7 +100,10 @@ fn cleanup_inputs_in(
     require_unshared_in(c, checkpoint)?;
     let registry = store.inner.source_drivers.reader()?;
     for anchor in &set.anchors {
-        registry.resolve(&anchor.pin()?)?;
+        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+            checkpoint,
+            anchor,
+        })?;
     }
     Ok(Some((set, writer)))
 }

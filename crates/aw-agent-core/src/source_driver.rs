@@ -721,7 +721,7 @@ impl SourceRecoveryInput<'_> {
 }
 
 /// Exact durable records, borrowed from their original owners during
-/// exclusive registry maintenance. Never a physical or disclosure grant.
+/// startup, admission or registry maintenance. Never a physical or disclosure grant.
 #[derive(Clone, Copy)]
 pub enum RetainedSourceArtifact<'a> {
     Binding(&'a SourceBinding),
@@ -739,20 +739,29 @@ pub enum RetainedSourceArtifact<'a> {
     },
 }
 
-/// Trusted native implementation's explicit, effect-free replacement
-/// contract. No blanket implementation or schema-only default. Validate
+/// Trusted native implementation's effect-free compatibility contract.
+/// No blanket implementation or schema-only default. Validate
 /// the exact candidate configuration and each original retained artifact,
 /// including its recovery/cleanup identity. No probing persisted locators,
 /// mutation, authorization or assumption of current physical availability.
 pub trait SourceDriverCompatibility: Send + Sync + 'static {
+    /// May run under the Store transaction. Do not reenter the Store or
+    /// registry. An error leaves the artifact unavailable for effects.
+    fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()>;
+}
+
+/// Explicit opt-in for a particular predecessor type, including Self.
+/// Validate the installed configuration and proposed schemas without I/O.
+/// The Store independently checks all retained artifacts before publication.
+pub trait SourceDriverUpgrade<Previous: SourceDriverCompatibility>:
+    SourceDriverCompatibility
+{
     fn validate_replacement(
         &self,
-        previous: &Self,
+        previous: &Previous,
         driver: &DriverKey,
         schemas: SourceDriverSchemas,
     ) -> Result<()>;
-
-    fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()>;
 }
 
 /// One operation-owned identity and bounded set of per-source descriptors.
@@ -840,6 +849,17 @@ pub struct SourceDriverDescriptor {
     pub registration_revision: u64,
 }
 
+impl SourceDriverDescriptor {
+    fn require_schema(&self, pin: &DriverSchemaPin) -> Result<()> {
+        if self.driver != pin.driver || !self.schemas.supports(pin) {
+            return Err(Error::Denied(
+                "SourceDriver does not support the durable artifact schema",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Live native definition identity, scoped to the exact owning registry.
 /// Durable DriverKey/schema compatibility remains independent of this handle.
 #[derive(Debug)]
@@ -881,19 +901,30 @@ impl<T> SourceDriverHandle<T> {
     }
 }
 
-pub(crate) type SourceDriverSnapshot = DriverDefinitions<SourceDriverDescriptor>;
+type Validate = fn(&registry::NativeDefinition, RetainedSourceArtifact<'_>) -> Result<()>;
+pub(crate) type SourceDriverSnapshot = DriverDefinitions<SourceDriverDescriptor, Validate>;
 
-fn describe(
+fn describe<T: SourceDriverCompatibility>(
     schemas: SourceDriverSchemas,
-) -> impl FnOnce(&DriverKey, u64) -> SourceDriverDescriptor {
-    move |driver, registration_revision| SourceDriverDescriptor {
-        driver: driver.clone(),
-        schemas,
-        registration_revision,
+) -> impl FnOnce(&DriverKey, u64) -> (SourceDriverDescriptor, Validate) {
+    move |driver, registration_revision| {
+        (
+            SourceDriverDescriptor {
+                driver: driver.clone(),
+                schemas,
+                registration_revision,
+            },
+            |native, artifact| {
+                native
+                    .get::<T>()?
+                    .validate_retained(artifact)
+                    .map_err(|_| Error::Denied("SourceDriver refused retained artifact"))
+            },
+        )
     }
 }
 
-pub(crate) fn register_in<T: Send + Sync + 'static>(
+pub(crate) fn register_in<T: SourceDriverCompatibility>(
     snapshot: &mut SourceDriverSnapshot,
     driver: DriverRegistration<DriverKey>,
     schemas: SourceDriverSchemas,
@@ -901,7 +932,7 @@ pub(crate) fn register_in<T: Send + Sync + 'static>(
 ) -> Result<SourceDriverHandle<T>> {
     schemas.validate()?;
     snapshot
-        .register(driver, implementation, describe(schemas))
+        .register(driver, implementation, describe::<T>(schemas))
         .map(SourceDriverHandle)
 }
 
@@ -950,7 +981,7 @@ impl SourceDriverRegistry {
         })
     }
 
-    pub fn register<T: Send + Sync + 'static>(
+    pub fn register<T: SourceDriverCompatibility>(
         &self,
         driver: impl Into<DriverRegistration<DriverKey>>,
         schemas: SourceDriverSchemas,
@@ -959,7 +990,7 @@ impl SourceDriverRegistry {
         self.register_if(driver, schemas, implementation, None)
     }
 
-    pub fn register_if<T: Send + Sync + 'static>(
+    pub fn register_if<T: SourceDriverCompatibility>(
         &self,
         driver: impl Into<DriverRegistration<DriverKey>>,
         schemas: SourceDriverSchemas,
@@ -1016,7 +1047,7 @@ impl SourceDriverRegistry {
 
     /// Atomic quiescent replacement, never remove/register piecemeal.
     /// Durable dependency semantics are the attached Store's responsibility.
-    pub fn replace<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    pub fn replace<'a, T: Send + Sync + 'static, U: SourceDriverCompatibility>(
         &mut self,
         handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
@@ -1035,7 +1066,7 @@ impl SourceDriverRegistry {
     /// Validate the exact candidate under the same exclusive staged CAS as
     /// replacement. The attached Store supplies its original custody scan;
     /// no reader or implementation user can enter between scan and publish.
-    pub fn replace_validated<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    pub fn replace_validated<'a, T: Send + Sync + 'static, U: SourceDriverCompatibility>(
         &mut self,
         handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
@@ -1059,7 +1090,7 @@ impl SourceDriverRegistry {
                     &handle.0,
                     component_version,
                     implementation,
-                    describe(schemas),
+                    describe::<U>(schemas),
                     validate,
                 )?;
                 Ok((next, SourceDriverHandle(handle)))
@@ -1097,6 +1128,38 @@ impl SourceDriverRegistryReader {
         get_in(&self.reader.snapshot()?.value.source_drivers, handle)
     }
 
+    /// Check the exact original bytes with the implementation paired with
+    /// these schemas. A live reader excludes removal and replacement.
+    pub fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+        use RetainedSourceArtifact::*;
+        let (pin, input) = match artifact {
+            Binding(binding) => (binding.pin()?, None),
+            Anchor { anchor, .. } => (anchor.pin()?, None),
+            Materialization { source, binding } => {
+                (source.prepared.descriptor.pin()?, Some(binding.pin()?))
+            }
+            Recovery { source, input } => (
+                source.prepared.descriptor.pin()?,
+                input.map(SourceRecoveryInput::pin).transpose()?,
+            ),
+        };
+        let (native, validate) = {
+            let snapshot = self.reader.snapshot()?;
+            let (descriptor, native, validate) = snapshot
+                .value
+                .source_drivers
+                .definition(&pin.driver)
+                .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
+            descriptor.require_schema(&pin)?;
+            if let Some(input) = input {
+                descriptor.require_schema(&input)?;
+            }
+            (native.clone(), *validate)
+        };
+        validate(&native, artifact)
+    }
+
+    /// Schema discovery only. Use validate_retained for durable admission.
     pub fn resolve(&self, pin: &DriverSchemaPin) -> Result<SourceDriverDescriptor> {
         pin.validate()?;
         let snapshot = self.reader.snapshot()?;
@@ -1105,11 +1168,7 @@ impl SourceDriverRegistryReader {
             .source_drivers
             .descriptor(&pin.driver)
             .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-        if !descriptor.schemas.supports(pin) {
-            return Err(Error::Denied(
-                "SourceDriver does not support the durable artifact schema",
-            ));
-        }
+        descriptor.require_schema(pin)?;
         Ok(descriptor.clone())
     }
 
@@ -1139,10 +1198,13 @@ mod tests {
     use super::*;
 
     #[derive(Debug, PartialEq, Eq)]
-    struct GitV1(&'static str);
+    struct Git<const VERSION: u8>(&'static str);
 
-    #[derive(Debug, PartialEq, Eq)]
-    struct GitV2(&'static str);
+    impl<const VERSION: u8> SourceDriverCompatibility for Git<VERSION> {
+        fn validate_retained(&self, _: RetainedSourceArtifact<'_>) -> Result<()> {
+            Err(Error::Denied("fixture has no durable sources"))
+        }
+    }
 
     fn v1_schemas() -> SourceDriverSchemas {
         SourceDriverSchemas {
@@ -1162,7 +1224,7 @@ mod tests {
             .register(
                 (driver.clone(), version.clone()),
                 v1_schemas(),
-                GitV1("first"),
+                Git::<1>("first"),
             )
             .unwrap();
         let held = root.snapshot().unwrap();
@@ -1173,7 +1235,7 @@ mod tests {
             .register(
                 DriverKey::builtin("other").unwrap(),
                 v1_schemas(),
-                GitV1("other"),
+                Git::<1>("other"),
             )
             .unwrap();
         let rev = registry.revision().unwrap();
@@ -1183,13 +1245,13 @@ mod tests {
         assert!(held.source_driver(&other).is_err());
         assert_eq!(
             held.source_driver(&first).unwrap().as_ref(),
-            &GitV1("first")
+            &Git::<1>("first")
         );
         assert!(registry
             .replace_validated(
                 &first,
                 v1_schemas(),
-                GitV2("new"),
+                Git::<2>("new"),
                 Some(rev),
                 |_, _| panic!("a held snapshot must exclude the maintenance callback"),
             )
@@ -1199,9 +1261,9 @@ mod tests {
         assert!(registry.remove(&first, Some(rev)).is_err());
         drop(clone);
         let reader = registry.reader().unwrap();
-        let recovered = reader.handle::<GitV1>(&driver).unwrap();
+        let recovered = reader.handle::<Git<1>>(&driver).unwrap();
         assert!(registry
-            .replace(&first, v1_schemas(), GitV2("new"), Some(rev))
+            .replace(&first, v1_schemas(), Git::<2>("new"), Some(rev))
             .is_err());
         let live = reader.get(&first).unwrap();
         let weak = Arc::downgrade(&live);
@@ -1216,12 +1278,12 @@ mod tests {
         assert!(registry.remove(&first, Some(rev - 1)).is_err());
         let foreign = SourceDriverRegistry::new();
         let foreign_handle = foreign
-            .register(driver.clone(), v1_schemas(), GitV1("foreign"))
+            .register(driver.clone(), v1_schemas(), Git::<1>("foreign"))
             .unwrap();
         assert!(registry.remove(&foreign_handle, Some(rev)).is_err());
         assert_eq!(registry.revision().unwrap(), rev);
         let next = registry
-            .replace(&first, v1_schemas(), GitV2("new"), Some(rev))
+            .replace(&first, v1_schemas(), Git::<2>("new"), Some(rev))
             .unwrap();
         assert_eq!(registry.revision().unwrap(), rev + 1);
         assert_eq!(
@@ -1230,19 +1292,23 @@ mod tests {
         );
         let reader = registry.reader().unwrap();
         assert!(reader.get(&first).is_err());
-        assert_eq!(reader.get(&next).unwrap().as_ref(), &GitV2("new"));
-        assert_eq!(reader.get(&other).unwrap().as_ref(), &GitV1("other"));
+        assert_eq!(reader.get(&next).unwrap().as_ref(), &Git::<2>("new"));
+        assert_eq!(reader.get(&other).unwrap().as_ref(), &Git::<1>("other"));
         drop(reader);
         assert!(registry.remove(&first, None).is_err());
         assert_eq!(registry.remove(&next, Some(rev + 1)).unwrap(), rev + 2);
-        assert!(registry.reader().unwrap().handle::<GitV2>(&driver).is_err());
+        assert!(registry
+            .reader()
+            .unwrap()
+            .handle::<Git<2>>(&driver)
+            .is_err());
         let installed = registry
-            .register(driver, v1_schemas(), GitV2("reinstalled"))
+            .register(driver, v1_schemas(), Git::<2>("reinstalled"))
             .unwrap();
         assert!(registry.reader().unwrap().get(&next).is_err());
         assert_eq!(
             registry.reader().unwrap().get(&installed).unwrap().as_ref(),
-            &GitV2("reinstalled")
+            &Git::<2>("reinstalled")
         );
         let reader = registry.reader().unwrap();
         drop(registry);
@@ -1258,14 +1324,14 @@ mod tests {
         let root = ExtensionRegistry::new();
         let registry = root.source_drivers();
         let first = registry
-            .register(driver.clone(), v1_schemas(), GitV1("first"))
+            .register(driver.clone(), v1_schemas(), Git::<1>("first"))
             .unwrap();
         let reader = registry.reader().unwrap();
-        let installed = reader.handle::<GitV1>(&driver).unwrap();
+        let installed = reader.handle::<Git<1>>(&driver).unwrap();
         assert_eq!(installed, first);
         let foreign = SourceDriverRegistry::new();
         let foreign_handle = foreign
-            .register(driver.clone(), v1_schemas(), GitV1("foreign"))
+            .register(driver.clone(), v1_schemas(), Git::<1>("foreign"))
             .unwrap();
         // Identical durable descriptor, different live owner/implementation.
         assert_eq!(foreign_handle.descriptor(), first.descriptor());
@@ -1276,8 +1342,8 @@ mod tests {
             &reader.get(&installed).unwrap(),
             &reader.get(&first).unwrap(),
         ));
-        assert!(reader.handle::<GitV2>(&driver).is_err());
-        assert_eq!(reader.get(&first).unwrap().as_ref(), &GitV1("first"));
+        assert!(reader.handle::<Git<2>>(&driver).is_err());
+        assert_eq!(reader.get(&first).unwrap().as_ref(), &Git::<1>("first"));
 
         let recovery = RecoveryDescriptor::new(
             driver.clone(),
@@ -1311,8 +1377,8 @@ mod tests {
         assert!(root
             .register("fixture", Some(1), |stage| {
                 stage.event_type::<u64>("added", 1)?;
-                abandoned = Some(stage.source_driver("object", schemas, GitV2("aborted"))?);
-                let _ = stage.source_driver("invalid id", schemas, GitV2("invalid"));
+                abandoned = Some(stage.source_driver("object", schemas, Git::<2>("aborted"))?);
+                let _ = stage.source_driver("invalid id", schemas, Git::<2>("invalid"));
                 Ok(())
             })
             .is_err());
@@ -1320,7 +1386,7 @@ mod tests {
         assert_eq!(reader.revision().unwrap(), 1);
         let other = root
             .register("fixture", Some(1), |stage| {
-                stage.source_driver("object", schemas, GitV2("other"))
+                stage.source_driver("object", schemas, Git::<2>("other"))
             })
             .unwrap();
         let abandoned = abandoned.unwrap();
@@ -1332,13 +1398,13 @@ mod tests {
         assert_ne!(abandoned, other);
         assert!(reader.get(&abandoned).is_err());
         assert!(root.snapshot().unwrap().source_driver(&abandoned).is_err());
-        assert_eq!(reader.get(&other).unwrap().as_ref(), &GitV2("other"));
+        assert_eq!(reader.get(&other).unwrap().as_ref(), &Git::<2>("other"));
         assert_eq!(
             reader.resolve(&pin).unwrap().registration_revision,
             first.registration_revision(),
             "unrelated leaf publication cannot stale durable DriverKey/schema resolution"
         );
-        assert_eq!(reader.get(&first).unwrap().as_ref(), &GitV1("first"));
+        assert_eq!(reader.get(&first).unwrap().as_ref(), &Git::<1>("first"));
 
         let unsupported = DriverSchemaPin::new(driver, DriverArtifact::Recovery, 2).unwrap();
         assert!(reader.resolve(&unsupported).is_err());

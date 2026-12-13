@@ -334,10 +334,7 @@ impl PreparedCheckpointCapture<'_> {
         if &observed != boundary {
             return Err(Error::Conflict("checkpoint capture boundary changed"));
         }
-        for source in &self.sources().sources {
-            registry.resolve(&source.prepared.descriptor.pin()?)?;
-        }
-        Ok(())
+        self.receipt.require_compatible(registry, None)
     }
 
     fn require_current_in(&self, tx: &Transaction<'_>) -> Result<SourceDriverRegistryReader> {
@@ -588,7 +585,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                (),
+                crate::source_compatibility::Fixture(()),
             )
             .unwrap();
         let store =
@@ -987,7 +984,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                (),
+                crate::source_compatibility::Fixture(()),
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
@@ -1096,6 +1093,50 @@ mod tests {
                 panic!("unavailable recovery schema must refuse before inspection")
             })
             .is_err());
+        drop(store);
+        // Identical pin ranges, but this successor cannot inspect the
+        // original recovery inputs. Do not consume the hazard or run it.
+        struct NoRecovery;
+        impl aw_agent_core::SourceDriverCompatibility for NoRecovery {
+            fn validate_retained(
+                &self,
+                artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+            ) -> Result<()> {
+                match artifact {
+                    aw_agent_core::RetainedSourceArtifact::Binding(b) => b.validate(),
+                    aw_agent_core::RetainedSourceArtifact::Recovery {
+                        input: Some(aw_agent_core::SourceRecoveryInput::Binding(_)),
+                        ..
+                    } => Err(Error::Conflict("fixture recipe changed")),
+                    _ => panic!("missing original capture input"),
+                }
+            }
+        }
+        let successor = SourceDriverRegistry::new();
+        successor
+            .register(
+                driver.clone(),
+                registry.list().unwrap()[0].schemas,
+                NoRecovery,
+            )
+            .unwrap();
+        let store = SessionStore::open_with_sources(&temp.0, successor, limit).unwrap();
+        for dep in store.source_driver_dependencies(&driver).unwrap() {
+            assert_eq!(
+                dep.compatibility,
+                if dep.kind == crate::SourceDependencyKind::Binding {
+                    crate::SourceCompatibility::Compatible
+                } else {
+                    crate::SourceCompatibility::RecoveryRequired
+                }
+            );
+        }
+        assert!(matches!(
+            store.checkpoint_inspect_capture(&actor, "host:recover", |_, _, _| {
+                panic!("incompatible driver reached recovery")
+            }),
+            Err(Error::Denied("SourceDriver refused retained artifact"))
+        ));
         drop(store);
         let store = SessionStore::open_with_sources(&temp.0, registry.clone(), limit).unwrap();
 

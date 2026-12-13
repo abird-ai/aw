@@ -1,10 +1,10 @@
-//! Shared schema-pin compatibility check for the existing durable owners.
+//! Shared schema and semantic compatibility check for the existing durable owners.
 //! Diagnostics are not driver authority or proof of external materialization.
 use crate::{db, Error, Inner, Result, SessionStore, StoreMode};
 use aw_agent_core::{
     DriverArtifact, DriverKey, DriverRegistration, DriverSchemaPin, RetainedSourceArtifact,
     SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry,
-    SourceDriverRegistryReader, SourceDriverSchemas,
+    SourceDriverRegistryReader, SourceDriverSchemas, SourceDriverUpgrade,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -34,11 +34,8 @@ impl SourceCompatibility {
     }
 }
 
-pub(crate) fn compatibility(
-    registry: &SourceDriverRegistryReader,
-    pin: &DriverSchemaPin,
-) -> Result<SourceCompatibility> {
-    match registry.resolve(pin) {
+pub(crate) fn compatibility(validation: Result<()>) -> Result<SourceCompatibility> {
+    match validation {
         Ok(_) => Ok(SourceCompatibility::Compatible),
         Err(Error::Denied(_)) => Ok(SourceCompatibility::RecoveryRequired),
         Err(error) => Err(error),
@@ -52,11 +49,17 @@ pub(crate) fn revalidate(
 ) -> Result<()> {
     let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let registry = registry.reader()?;
+    let revision = registry.revision()?;
     crate::sandbox_owner::source_bindings::revalidate_in(&tx, &registry, exclusive_owner_recovery)?;
     crate::checkpoint_owner::revalidate_in(&tx, &registry)?;
     // Compatibility is derived on demand from retained descriptors; never
     // rewrite an immutable receipt or treat compatibility as live authority.
     crate::construction_receipt::visit_unresolved_sources(&tx, &registry, |_, _, _| Ok(()))?;
+    if registry.revision()? != revision {
+        return Err(Error::Conflict(
+            "SourceDriver registry changed during startup",
+        ));
+    }
     db(tx.commit())
 }
 
@@ -128,37 +131,36 @@ fn dependencies_in(
     driver.validate()?;
     // Stream exact owning rows, aggregate only bounded nonsecret schema
     // groups. Malformed custody refuses maintenance.
-    let mut counts = BTreeMap::<(SourceDependencyKind, DriverArtifact, u32), u64>::new();
-    let mut add = |kind, pin: DriverSchemaPin| -> Result<()> {
-        if &pin.driver == driver {
-            let key = (kind, pin.artifact, pin.schema_version);
-            if counts.len() >= 4096 && !counts.contains_key(&key) {
-                return Err(Error::Limit(
-                    "source dependency schema group bound exceeded",
-                ));
-            }
-            let count = counts.entry(key).or_default();
-            *count = count
-                .checked_add(1)
-                .ok_or(Error::Limit("source dependency count exhausted"))?;
-        }
-        Ok(())
-    };
+    let mut counts =
+        BTreeMap::<(SourceDependencyKind, DriverArtifact, u32), SourceDriverDependency>::new();
     visit_artifacts_in(connection, driver, |artifact| {
-        visit_pins(artifact, &mut add)
-    })?;
-    counts
-        .into_iter()
-        .map(|((kind, artifact, version), count)| {
-            let pin = DriverSchemaPin::new(driver.clone(), artifact, version)?;
-            Ok(SourceDriverDependency {
-                kind,
-                compatibility: compatibility(registry, &pin)?,
-                pin,
-                count,
-            })
+        let status = compatibility(registry.validate_retained(artifact))?;
+        visit_pins(artifact, |kind, pin| {
+            if &pin.driver == driver {
+                let key = (kind, pin.artifact, pin.schema_version);
+                if counts.len() >= 4096 && !counts.contains_key(&key) {
+                    return Err(Error::Limit(
+                        "source dependency schema group bound exceeded",
+                    ));
+                }
+                let group = counts.entry(key).or_insert(SourceDriverDependency {
+                    kind,
+                    pin,
+                    compatibility: status,
+                    count: 0,
+                });
+                if status == SourceCompatibility::RecoveryRequired {
+                    group.compatibility = status;
+                }
+                group.count = group
+                    .count
+                    .checked_add(1)
+                    .ok_or(Error::Limit("source dependency count exhausted"))?;
+            }
+            Ok(())
         })
-        .collect()
+    })?;
+    Ok(counts.into_values().collect())
 }
 
 fn require_unused_in(
@@ -223,7 +225,7 @@ impl SessionStore {
     /// First replacement cut is deliberately dependency-free. A declared
     /// version range alone cannot prove recovery semantics for live data.
     /// A versioned replacement supplies its own component pin, not its predecessor's.
-    pub fn replace_source_driver<'a, T: Send + Sync + 'static, U: Send + Sync + 'static>(
+    pub fn replace_source_driver<'a, T: Send + Sync + 'static, U: SourceDriverCompatibility>(
         &mut self,
         handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
@@ -237,17 +239,20 @@ impl SessionStore {
         })
     }
 
-    /// Explicit semantic replacement for a trusted native implementation of
-    /// the same concrete type. Neither a schema declaration nor a caller
-    /// supplied success flag can admit retained custody. No durable writes
-    /// or source effects, and no recovery-required status is cleared here.
-    pub fn replace_compatible_source_driver<'a, T: SourceDriverCompatibility>(
+    /// The candidate explicitly supports this predecessor type. Neither
+    /// schema ranges nor a caller flag admit retained custody. No durable
+    /// writes, source effects or clearing of recovery-required diagnostics.
+    pub fn replace_compatible_source_driver<
+        'a,
+        T: SourceDriverCompatibility,
+        U: SourceDriverUpgrade<T>,
+    >(
         &mut self,
         handle: impl Into<DriverRegistration<&'a SourceDriverHandle<T>>>,
         schemas: SourceDriverSchemas,
-        implementation: T,
+        implementation: U,
         expected_revision: Option<u64>,
-    ) -> Result<SourceDriverHandle<T>> {
+    ) -> Result<SourceDriverHandle<U>> {
         let successor = handle.into();
         let handle = successor.key;
         self.with_source_driver_maintenance(|tx, registry| {
@@ -319,6 +324,21 @@ impl SessionStore {
 }
 
 #[cfg(test)]
+pub(crate) struct Fixture<T>(pub T);
+
+#[cfg(test)]
+impl<T: Send + Sync + 'static> SourceDriverCompatibility for Fixture<T> {
+    fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+        match artifact {
+            RetainedSourceArtifact::Binding(binding) => binding.validate(),
+            RetainedSourceArtifact::Anchor { anchor, .. } => anchor.validate(),
+            RetainedSourceArtifact::Materialization { source, .. }
+            | RetainedSourceArtifact::Recovery { source, .. } => source.prepared.validate(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aw_agent_core::{
@@ -346,14 +366,14 @@ mod tests {
         };
         let handle = root
             .register("fixture", None, |r| {
-                r.source_driver("driver", schemas, "original")
+                r.source_driver("driver", schemas, Fixture("original"))
             })
             .unwrap();
         let driver = handle.driver().clone();
         let snapshot = root.snapshot().unwrap();
         drop(root);
         let unused = registry
-            .register(DriverKey::builtin("unused").unwrap(), schemas, ())
+            .register(DriverKey::builtin("unused").unwrap(), schemas, Fixture(()))
             .unwrap();
         let limit = SourceSetLimit::default();
         let mut store = SessionStore::open_with_sources(&temp.0, registry.clone(), limit).unwrap();
@@ -391,7 +411,7 @@ mod tests {
             .is_empty());
         let v2 = aw_agent_core::DriverVersion::new("fixture:v2", 1).unwrap();
         let next = store
-            .replace_source_driver((&handle, v2.clone()), schemas, 7u32, Some(rev))
+            .replace_source_driver((&handle, v2.clone()), schemas, Fixture(7u32), Some(rev))
             .unwrap();
         assert_eq!(next.component_version(), Some(&v2));
         assert!(store
@@ -402,13 +422,14 @@ mod tests {
             .get(&handle)
             .is_err());
         assert_eq!(
-            *store
+            store
                 .inner
                 .source_drivers
                 .reader()
                 .unwrap()
                 .get(&next)
-                .unwrap(),
+                .unwrap()
+                .0,
             7
         );
 
@@ -445,9 +466,11 @@ mod tests {
         // No binding row identifies the driver; an empty inventory is not clearance.
         drop(store);
         let fresh = SourceDriverRegistry::new();
-        let current = fresh.register((driver.clone(), v2), schemas, 7u32).unwrap();
+        let current = fresh
+            .register((driver.clone(), v2), schemas, Fixture(7u32))
+            .unwrap();
         let unused = fresh
-            .register(unused.driver().clone(), schemas, ())
+            .register(unused.driver().clone(), schemas, Fixture(()))
             .unwrap();
         let rev = fresh.revision().unwrap();
         let mut store = SessionStore::open_with_sources(&temp.0, fresh, limit).unwrap();
@@ -456,7 +479,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(matches!(
-            store.replace_source_driver(&current, schemas, 8u32, Some(rev)),
+            store.replace_source_driver(&current, schemas, Fixture(8u32), Some(rev)),
             Err(Error::Conflict(
                 "unresolved source mutation custody prevents registry maintenance"
             ))
@@ -493,7 +516,7 @@ mod tests {
             .source_drivers
             .reader()
             .unwrap()
-            .handle::<u32>(&driver)
+            .handle::<Fixture<u32>>(&driver)
             .is_err());
         assert_eq!(
             store.remove_source_driver(&unused, Some(rev + 1)).unwrap(),

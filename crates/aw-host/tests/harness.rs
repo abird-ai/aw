@@ -1282,6 +1282,22 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
         };
         let version = DriverVersion::new("native-v2", 3).unwrap();
         let schema = SchemaSupport::new(1, 7).unwrap();
+        struct FixtureSource;
+
+        impl aw_agent_core::SourceDriverCompatibility for FixtureSource {
+            fn validate_retained(
+                &self,
+                artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+            ) -> aw_agent_core::Result<()> {
+                match artifact {
+                    aw_agent_core::RetainedSourceArtifact::Binding(binding) => binding.validate(),
+                    _ => Err(aw_agent_core::Error::Denied(
+                        "fixture supports bindings only",
+                    )),
+                }
+            }
+        }
+
         let source = root
             .source_drivers()
             .register(
@@ -1291,7 +1307,7 @@ fn public_frozen_composition_preserves_exact_native_custody_without_execution() 
                     anchor: schema,
                     recovery: schema,
                 },
-                "source",
+                FixtureSource,
             )
             .unwrap();
         let (sandbox, vault) = root

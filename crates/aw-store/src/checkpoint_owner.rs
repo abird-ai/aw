@@ -344,10 +344,12 @@ fn publish_in(
     publication: Publication<'_>,
 ) -> Result<()> {
     publication.sources.admit(limit)?;
-    // Complete admission precedes any publication. This only resolves
-    // schemas, not actual provider authority or retention.
+    // Check exact checkpoint identity, not physical authority or retention.
     for anchor in &publication.sources.anchors {
-        registry.resolve(&anchor.pin()?)?;
+        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+            checkpoint: publication.checkpoint,
+            anchor,
+        })?;
     }
     let reference = agent_owner::canonical_ref(tx, publication.source)?;
     let history_head = history_head_in(tx, publication.history_base_id)?;
@@ -713,7 +715,12 @@ pub(crate) fn revalidate_in(
         let coverage = parse_coverage(&db(row.get::<_, String>(1))?)?;
         let (set, compatibilities) = sources_in(connection, &checkpoint, coverage)?;
         for (anchor, stored) in set.anchors.into_iter().zip(compatibilities) {
-            let next = compatibility(registry, &anchor.pin()?)?;
+            let next = compatibility(registry.validate_retained(
+                aw_agent_core::RetainedSourceArtifact::Anchor {
+                    checkpoint: &checkpoint,
+                    anchor: &anchor,
+                },
+            ))?;
             if next != stored {
                 db(connection.execute(
                     "UPDATE checkpoint_sources SET compatibility=?1
@@ -798,9 +805,19 @@ mod tests {
             recovery: SchemaSupport::new(1, 1).unwrap(),
         };
         let registry = SourceDriverRegistry::new();
-        registry.register(git.clone(), schemas(1, 2), ()).unwrap();
         registry
-            .register(dataset.clone(), schemas(1, 1), ())
+            .register(
+                git.clone(),
+                schemas(1, 2),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        registry
+            .register(
+                dataset.clone(),
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
         let store = SessionStore::open_with_sources(&temp.0, registry.clone(), limit).unwrap();
@@ -1134,7 +1151,11 @@ mod tests {
         // Missing/incompatible exact artifact schemas do not rewrite anchors.
         let incompatible = SourceDriverRegistry::new();
         incompatible
-            .register(git.clone(), schemas(1, 1), ())
+            .register(
+                git.clone(),
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
             .unwrap();
         let store = SessionStore::open_with_sources(&temp.0, incompatible, limit).unwrap();
         for driver in [&git, &dataset] {
@@ -1164,10 +1185,18 @@ mod tests {
 
         let reinstalled = SourceDriverRegistry::new();
         let dataset_handle = reinstalled
-            .register(dataset.clone(), schemas(1, 1), ())
+            .register(
+                dataset.clone(),
+                schemas(1, 1),
+                crate::source_compatibility::Fixture(()),
+            )
             .unwrap();
         let git_handle = reinstalled
-            .register(git.clone(), schemas(1, 2), ())
+            .register(
+                git.clone(),
+                schemas(1, 2),
+                crate::source_compatibility::Fixture(()),
+            )
             .unwrap();
         let store = SessionStore::open_with_sources(
             &temp.0,
@@ -1422,11 +1451,79 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            store.replace_source_driver(&git_handle, schemas(1, 2), (), None),
+            store.replace_source_driver(
+                &git_handle,
+                schemas(1, 2),
+                crate::source_compatibility::Fixture(()),
+                None
+            ),
             Err(Error::Conflict(
                 "SourceDriver has retained durable dependencies"
             ))
         ));
+        // Changing concrete types requires explicit support for the
+        // predecessor, and still cannot reinterpret a retained checkpoint.
+        struct Successor(String, SourceAnchor);
+        impl aw_agent_core::SourceDriverCompatibility for Successor {
+            fn validate_retained(
+                &self,
+                artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+            ) -> Result<()> {
+                match artifact {
+                    aw_agent_core::RetainedSourceArtifact::Anchor { checkpoint, anchor }
+                        if checkpoint == self.0 && anchor == &self.1 =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(Error::Conflict("fixture retention differs")),
+                }
+            }
+        }
+        impl aw_agent_core::SourceDriverUpgrade<crate::source_compatibility::Fixture<()>> for Successor {
+            fn validate_replacement(
+                &self,
+                _: &crate::source_compatibility::Fixture<()>,
+                driver: &DriverKey,
+                declared: SourceDriverSchemas,
+            ) -> Result<()> {
+                if driver == &self.1.driver && declared.supports(&self.1.pin()?) {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict("wrong fixture driver"))
+                }
+            }
+        }
+        let revision = git_handle.registration_revision();
+        let mut changed = set.anchors[0].clone();
+        changed.retention.push_str("-other");
+        assert!(matches!(
+            store.replace_compatible_source_driver(
+                &git_handle,
+                schemas(1, 2),
+                Successor(checkpoint.clone(), changed),
+                Some(revision)
+            ),
+            Err(Error::Conflict("fixture retention differs"))
+        ));
+        assert!(store.source_driver(&git_handle).is_ok());
+        let next = store
+            .replace_compatible_source_driver(
+                &git_handle,
+                schemas(1, 2),
+                Successor(checkpoint.clone(), set.anchors[0].clone()),
+                Some(revision),
+            )
+            .unwrap();
+        assert_eq!(next.registration_revision(), revision + 1);
+        assert!(store.source_driver(&git_handle).is_err());
+        assert_eq!(
+            store.source_driver_dependencies(&git).unwrap()[0].compatibility,
+            SourceCompatibility::Compatible
+        );
+        assert_eq!(
+            store.checkpoint_get_metadata(&actor, &checkpoint).unwrap(),
+            expected
+        );
         {
             let conn = store.connection().unwrap();
             assert_eq!(

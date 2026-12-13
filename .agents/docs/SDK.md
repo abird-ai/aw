@@ -981,6 +981,23 @@ aborted handle cannot resolve a later retry. Drop retained snapshots and other
 facades before exclusive driver maintenance. The Store still checks live users,
 retained artifacts and recovery compatibility. See the [native Host consumer](../../crates/aw-host/src/source_process.rs).
 
+### SourceDriver compatibility
+
+Implement `SourceDriverCompatibility::validate_retained` for every native
+SourceDriver. Check the original binding, checkpoint and anchor, binding and
+materialization recipe, or recovery descriptor and its original input. Reject
+missing evidence you need. `resolve` checks schema support only. Validators
+can run inside a Store transaction: no I/O, effects or Store/registry reentry.
+
+Install drivers before opening the Store. Missing or incompatible definitions
+leave affected dependencies in `RecoveryRequired`, not permission to replace
+the input, retry an effect or discard custody. The Store validates again at
+use. To upgrade with retained dependencies, explicitly implement
+`SourceDriverUpgrade<Previous>` (even for `Self`) and validate the predecessor
+configuration. `replace_compatible_source_driver` checks that contract and all
+retained artifacts before publishing. Failure preserves the original handle
+and revision. Success does not clear startup diagnostics or grant access.
+
 ## Reviewed Git worktree handoff
 
 With `aw-git/source-driver`, a trusted host can preserve staged changes

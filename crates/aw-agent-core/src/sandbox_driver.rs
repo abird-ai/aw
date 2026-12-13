@@ -43,10 +43,13 @@ pub(crate) fn register_in<T: Send + Sync + 'static>(
 ) -> Result<SandboxDriverHandle<T>> {
     snapshot
         .register(driver, implementation, |driver, revision| {
-            SandboxDriverDescriptor {
-                driver: driver.clone(),
-                registration_revision: revision,
-            }
+            (
+                SandboxDriverDescriptor {
+                    driver: driver.clone(),
+                    registration_revision: revision,
+                },
+                (),
+            )
         })
         .map(SandboxDriverHandle)
 }

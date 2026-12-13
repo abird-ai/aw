@@ -367,7 +367,10 @@ fn observe_in(
     let (sources, _) = sources_in(connection, &request.checkpoint, snapshot.source_coverage)?;
     sources.admit(limit)?;
     for anchor in &sources.anchors {
-        registry.resolve(&anchor.pin()?)?;
+        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+            checkpoint: &request.checkpoint,
+            anchor,
+        })?;
     }
     let title = request.title.as_deref().unwrap_or("Restored Agent");
     label(title, 160)?;
@@ -562,9 +565,8 @@ impl<'a> PreparedCheckpointRestore<'a> {
         {
             return Err(Error::Conflict("checkpoint restore boundary changed"));
         }
-        for source in &self.sources().sources {
-            registry.resolve(&source.prepared.descriptor.pin()?)?;
-        }
+        self.receipt
+            .require_compatible(registry, Some(&self.anchors))?;
         require_candidate_absent(tx, &self.receipt.candidate)?;
         sandbox_owner::require_fresh_layout_in(tx, &boundary.destination_project, binding)?;
         Ok(observed.history)
@@ -634,9 +636,8 @@ impl<'a> PreparedCheckpointRestore<'a> {
             let (bindings, evidence) =
                 validate_inspected_bindings(&registry, &self.anchors, results)?;
             let registry = self.inspection_registry()?;
-            for binding in &bindings {
-                registry.resolve(&binding.pin()?)?;
-            }
+            self.receipt
+                .require_materializations(&registry, &bindings)?;
             Ok((bindings, evidence))
         })();
         match result {
@@ -840,16 +841,15 @@ fn inspection_sources_in(
         &parse_project_ref(&boundary.destination_project)?,
     )?;
     let anchors = boundary.materialization_sources_in(tx, receipt)?;
-    for (anchor, source) in anchors.anchors.iter().zip(
-        &receipt
-            .sources
-            .as_ref()
-            .ok_or(Error::Storage("restore descriptors missing"))?
-            .sources,
-    ) {
-        registry.resolve(&anchor.pin()?)?;
-        registry.resolve(&source.prepared.descriptor.pin()?)?;
+    if boundary.baseline_sources.is_none() {
+        for anchor in &anchors.anchors {
+            registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+                checkpoint: boundary.checkpoint(),
+                anchor,
+            })?;
+        }
     }
+    receipt.require_compatible(registry, Some(&anchors))?;
     require_candidate_absent(tx, &receipt.candidate)?;
     Ok(anchors)
 }
@@ -1998,7 +1998,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                (),
+                crate::source_compatibility::Fixture(()),
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();

@@ -702,6 +702,22 @@ mod tests {
     };
     use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+    struct FixtureSource;
+
+    impl aw_agent_core::SourceDriverCompatibility for FixtureSource {
+        fn validate_retained(
+            &self,
+            artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+        ) -> aw_agent_core::Result<()> {
+            match artifact {
+                aw_agent_core::RetainedSourceArtifact::Binding(binding) => binding.validate(),
+                _ => Err(aw_agent_core::Error::Denied(
+                    "fixture supports bindings only",
+                )),
+            }
+        }
+    }
+
     struct Temp(PathBuf);
     impl Temp {
         fn new(prefix: &str) -> Self {
@@ -909,7 +925,7 @@ mod tests {
                             anchor: schema,
                             recovery: schema,
                         },
-                        (),
+                        FixtureSource,
                     )?,
                     r.sandbox_driver("fixture-process", FixtureDriver { bash: bash() })?,
                 ))
@@ -2221,7 +2237,7 @@ mod tests {
                         anchor: schema,
                         recovery: schema,
                     },
-                    (),
+                    FixtureSource,
                 )
                 .unwrap();
             [("code", &root), ("data", &data)].map(|(name, path)| SourceBinding {

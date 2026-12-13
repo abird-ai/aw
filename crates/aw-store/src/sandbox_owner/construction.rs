@@ -425,18 +425,6 @@ fn require_new(
     Ok(creator)
 }
 
-fn compatible(
-    registry: &SourceDriverRegistryReader,
-    boundary: &SandboxCreateBoundary,
-    sources: &PreparedSourceSet,
-) -> Result<()> {
-    boundary.require_compatible(registry)?;
-    for source in &sources.sources {
-        registry.resolve(&source.prepared.descriptor.pin()?)?;
-    }
-    Ok(())
-}
-
 /// Original private candidate and complete source custody.
 #[must_use = "retain the original candidate through publication or recovery"]
 pub struct PreparedSandboxCreate<'a> {
@@ -475,7 +463,7 @@ impl<'a> PreparedSandboxCreate<'a> {
         )?;
         self.boundary().authorize(tx, &self.actor, true)?;
         let registry = self.store.inner.source_drivers.reader()?;
-        compatible(&registry, self.boundary(), self.sources())?;
+        self.receipt.require_compatible(&registry, None)?;
         Ok(registry)
     }
 
@@ -517,7 +505,8 @@ impl<'a> PreparedSandboxCreate<'a> {
             let registry = self.inspection_registry()?;
             let results = inspect(&registry, self.input(), self.sources())?;
             let (bindings, evidence) = self.input().validate_inspection(&registry, results)?;
-            self.inspection_registry()?;
+            self.receipt
+                .require_materializations(&self.inspection_registry()?, &bindings)?;
             Ok((bindings, evidence))
         })();
         match result {
@@ -596,7 +585,7 @@ impl InspectedSandboxCreate<'_> {
                         .boundary()
                         .require_current(tx, &create.actor, binding, &registry)?;
                     create.receipt.candidate.require_absent_in(tx)?;
-                    compatible(&registry, create.boundary(), create.sources())?;
+                    create.receipt.require_compatible(&registry, None)?;
                     let fresh = publish_constructed_in(
                         tx,
                         &create.actor,
@@ -921,14 +910,7 @@ impl SessionStore {
         }
         boundary.authorize(&tx, actor, true)?;
         receipt.candidate.require_absent_in(&tx)?;
-        compatible(
-            &self.inner.source_drivers.reader()?,
-            boundary,
-            receipt
-                .sources
-                .as_ref()
-                .ok_or(Error::Storage("Sandbox recovery descriptors missing"))?,
-        )?;
+        receipt.require_compatible(&self.inner.source_drivers.reader()?, None)?;
         let set = boundary.input().mutation_set()?;
         let barrier =
             self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;

@@ -4,9 +4,9 @@ use crate::{
     SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{
-    validate_source_set_hard_limit, CheckpointPolicy, DriverKey, SourceAccess, SourceBinding,
-    SourceDriverRegistry, SourceDriverRegistryReader, SourceName, SourceSetLimit,
-    HARD_MAX_SOURCES_PER_SANDBOX,
+    validate_source_set_hard_limit, CheckpointPolicy, DriverKey, NamedPreparedSource,
+    RetainedSourceArtifact, SourceAccess, SourceBinding, SourceDriverRegistry,
+    SourceDriverRegistryReader, SourceName, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX,
 };
 use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -212,9 +212,21 @@ pub(super) fn summaries(
         .collect())
 }
 
+fn require_binding(
+    registry: &SourceDriverRegistryReader,
+    binding: &SourceBinding,
+    preparation: Option<&NamedPreparedSource>,
+) -> Result<()> {
+    registry.validate_retained(RetainedSourceArtifact::Binding(binding))?;
+    if let Some(source) = preparation {
+        registry.validate_retained(RetainedSourceArtifact::Materialization { binding, source })?;
+    }
+    Ok(())
+}
+
 /// Select exactly the required bindings (None) or the named subset (Some).
-/// Decode once in canonical name order. Compatibility is resolved against the
-/// live registry snapshot, not a persisted diagnostic bit.
+/// Startup can veto a binding for an incompatible retained cleanup recipe.
+/// A positive diagnostic never replaces live registration and validation.
 pub(crate) fn select_in(
     connection: &Connection,
     sandbox: &str,
@@ -248,7 +260,10 @@ pub(crate) fn select_in(
         };
         if include {
             limit.admit(selected.len() + 1)?;
-            registry.resolve(&stored.binding.pin()?)?;
+            if stored.compatibility == SourceBindingCompatibility::RecoveryRequired {
+                return Err(Error::Denied("SourceBinding requires owner recovery"));
+            }
+            registry.validate_retained(RetainedSourceArtifact::Binding(&stored.binding))?;
             selected.push(VersionedSourceBinding {
                 binding: stored.binding,
                 binding_rev: stored.binding_rev,
@@ -281,7 +296,7 @@ pub(crate) fn validate_set(
         if !names.insert(binding.name.as_str()) {
             return Err(Error::Conflict("duplicate SourceBinding name"));
         }
-        registry.resolve(&binding.pin()?)?;
+        registry.validate_retained(RetainedSourceArtifact::Binding(binding))?;
     }
     Ok(())
 }
@@ -611,11 +626,12 @@ impl SessionStore {
         super::require_layout_quiescent_in(&tx, &sandbox, &tool_root_key(&current.tool_root)?)?;
         SourceMutationSet::from_binding_refs(bindings.iter().map(|stored| &stored.binding))?
             .require_unleased_in(&tx)?;
+        let registry = self.inner.source_drivers.reader()?;
+        if let Some(old) = old {
+            registry.validate_retained(RetainedSourceArtifact::Binding(&old.binding))?;
+        }
         if let Some(binding) = binding {
-            self.inner
-                .source_drivers
-                .reader()?
-                .resolve(&binding.pin()?)?;
+            registry.validate_retained(RetainedSourceArtifact::Binding(binding))?;
             // Check the incoming source even at the exact hard set bound.
             // Both checks share the same write transaction, so no claim
             // can interleave between them or with the publication.
@@ -624,10 +640,6 @@ impl SessionStore {
         }
         final_fence = if count == 0 {
             let old = old.ok_or(Error::Conflict("final source binding disappeared"))?;
-            self.inner
-                .source_drivers
-                .reader()?
-                .resolve(&old.binding.pin()?)?;
             let verify = verify_final.ok_or(Error::Conflict(
                 "source-free layout verification unavailable",
             ))?;
@@ -797,8 +809,13 @@ fn closed_cleanup_inputs_in(
         super::require_close_quiescent_in(c, &snapshot, true)?;
         require_unshared_materializations_in(c, &snapshot)?;
         let registry = store.inner.source_drivers.reader()?;
-        for binding in &bindings {
-            registry.resolve(&binding.binding.pin()?)?;
+        let recipes = release::managed_preparations_in(c, &snapshot.canonical_ref, &bindings)?;
+        for (i, binding) in bindings.iter().enumerate() {
+            require_binding(
+                &registry,
+                &binding.binding,
+                recipes.as_ref().map(|set| &set[i]),
+            )?;
         }
     }
     Ok((snapshot, bindings))
@@ -851,8 +868,8 @@ impl SessionStore {
         let (_, bindings) = closed_retained_in(&tx, &sandbox)?;
         let sources = release::retained_preparations_in(&tx, &sandbox, &bindings)?;
         let registry = self.inner.source_drivers.reader()?;
-        for source in &sources {
-            registry.resolve(&source.prepared.descriptor.pin()?)?;
+        for (binding, source) in bindings.iter().zip(&sources) {
+            require_binding(&registry, &binding.binding, Some(source))?;
         }
         db(tx.commit())?;
         Ok(sources)
@@ -1016,7 +1033,6 @@ pub(crate) fn visit_driver_artifacts(
     driver: &DriverKey,
     mut visit: impl FnMut(aw_agent_core::RetainedSourceArtifact<'_>) -> Result<()>,
 ) -> Result<()> {
-    use aw_agent_core::RetainedSourceArtifact;
     let driver_key = crate::json(driver)?;
     let mut query = db(connection.prepare(
         "SELECT DISTINCT sandbox_id FROM sandbox_source_bindings_current WHERE driver_key=?1 ORDER BY sandbox_id",
@@ -1032,11 +1048,9 @@ pub(crate) fn visit_driver_artifacts(
         }
         // Only genuinely managed layouts have release recipes. Ambiguous
         // or inconsistent managed custody is an error, never no dependency.
-        if crate::construction_receipt::original_materializations_in(connection, &sandbox)?
-            .is_some()
-            || attachment::has_attachment_in(connection, &sandbox)?
+        if let Some(preparations) =
+            release::managed_preparations_in(connection, &sandbox, &bindings)?
         {
-            let preparations = release::retained_preparations_in(connection, &sandbox, &bindings)?;
             for (binding, source) in bindings.iter().zip(&preparations) {
                 if &source.prepared.descriptor.driver == driver {
                     visit(RetainedSourceArtifact::Materialization {
@@ -1134,9 +1148,26 @@ pub(crate) fn revalidate_in(
         let mut rows = db(query.query([]))?;
         while let Some(row) = db(rows.next())? {
             let sandbox: String = db(row.get(0))?;
-            for stored in bindings_in(tx, &sandbox)? {
-                let next = compatibility(registry, &stored.binding.pin()?)?;
-                if next != stored.compatibility {
+            let (bindings, statuses): (Vec<_>, Vec<_>) = bindings_in(tx, &sandbox)?
+                .into_iter()
+                .map(|stored| {
+                    (
+                        VersionedSourceBinding {
+                            binding: stored.binding,
+                            binding_rev: stored.binding_rev,
+                        },
+                        stored.compatibility,
+                    )
+                })
+                .unzip();
+            let recipes = release::managed_preparations_in(tx, &sandbox, &bindings)?;
+            for (i, (stored, previous)) in bindings.iter().zip(statuses).enumerate() {
+                let next = compatibility(require_binding(
+                    registry,
+                    &stored.binding,
+                    recipes.as_ref().map(|set| &set[i]),
+                ))?;
+                if next != previous {
                     db(tx.execute(
                         "UPDATE sandbox_source_bindings_current SET compatibility=?1
                          WHERE sandbox_id=?2 AND source_name=?3",

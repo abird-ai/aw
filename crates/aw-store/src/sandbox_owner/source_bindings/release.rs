@@ -58,8 +58,24 @@ pub(super) fn retained_preparations_in(
     sandbox: &str,
     bindings: &[VersionedSourceBinding],
 ) -> Result<Vec<NamedPreparedSource>> {
-    let mut original = crate::construction_receipt::original_materializations_in(c, sandbox)?
-        .map_or_else(Vec::new, |set| set.sources);
+    managed_preparations_in(c, sandbox, bindings)?
+        .ok_or(Error::Conflict("original materialization unavailable"))
+}
+
+/// None only for a metadata-only layout, never for ambiguous custody.
+pub(super) fn managed_preparations_in(
+    c: &Connection,
+    sandbox: &str,
+    bindings: &[VersionedSourceBinding],
+) -> Result<Option<Vec<NamedPreparedSource>>> {
+    let original = crate::construction_receipt::original_materializations_in(c, sandbox)?;
+    if original.is_none()
+        && !bindings.is_empty()
+        && !super::attachment::has_attachment_in(c, sandbox)?
+    {
+        return Ok(None);
+    }
+    let mut original = original.map_or_else(Vec::new, |set| set.sources);
     original.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let mut current = bindings.iter().peekable();
     for source in &original {
@@ -98,7 +114,7 @@ pub(super) fn retained_preparations_in(
         }
         retained.push(source);
     }
-    Ok(retained)
+    Ok(Some(retained))
 }
 
 /// Trusted observation, not authority. Includes the whole retained layout
@@ -273,8 +289,7 @@ pub(super) fn observe_managed_in(
     let preparation = retained_preparations_in(tx, sandbox, &bindings)?;
     let registry = store.inner.source_drivers.reader()?;
     for (binding, source) in bindings.iter().zip(&preparation) {
-        registry.resolve(&binding.binding.pin()?)?;
-        registry.resolve(&source.prepared.descriptor.pin()?)?;
+        super::require_binding(&registry, &binding.binding, Some(source))?;
     }
     let writer_epoch = crate::workspace_writer::writer_row(tx, &key.project.project)?.writer_epoch;
     Ok(ManagedMutation {

@@ -11,9 +11,9 @@ use crate::{
 };
 use aw_agent_core::{
     ExternalEvidence, NamedPreparedSource, PreparedSourceSet, PrincipalId, RecoveryInspection,
-    SourceBinding, SourceDriverRegistry, SourceDriverRegistryReader, SourceOperationKind,
-    SourcePublicationFence, SourcePublicationProof, SourceSet, SourceSetLimit,
-    HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
+    RetainedSourceArtifact, SourceBinding, SourceDriverRegistry, SourceDriverRegistryReader,
+    SourceOperationKind, SourcePublicationFence, SourcePublicationProof, SourceRecoveryInput,
+    SourceSet, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
 };
 use rusqlite::{params, Connection, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -505,21 +505,69 @@ impl ConstructionPreparation {
         Ok(())
     }
 
-    fn admit(&self, registry: &SourceDriverRegistry, limit: SourceSetLimit) -> Result<()> {
-        if let Some(sources) = &self.sources {
-            limit.admit(sources.sources.len())?;
+    // The owner has already validated the boundary and original source ordering.
+    fn visit_source_inputs(
+        &self,
+        restored: Option<&SourceSet>,
+        mut visit: impl FnMut(&NamedPreparedSource, Option<SourceRecoveryInput<'_>>) -> Result<()>,
+    ) -> Result<()> {
+        let sources = self
+            .sources
+            .as_ref()
+            .ok_or(Error::Storage("source custody missing"))?;
+        if self.restore_boundary.is_some() != restored.is_some()
+            || restored.is_some_and(|set| set.anchors.len() != sources.sources.len())
+        {
+            return Err(Error::Storage(
+                "restore recovery inputs differ from receipt",
+            ));
         }
-        self.validate()?;
-        if let Some(sources) = &self.sources {
-            let reader = registry.reader()?;
-            for source in &sources.sources {
-                reader.resolve(&source.prepared.descriptor.pin()?)?;
-            }
-            if let Some(boundary) = &self.capture_boundary {
-                for binding in &boundary.bindings {
-                    reader.resolve(&binding.binding.pin()?)?;
-                }
-            }
+        for (index, source) in sources.sources.iter().enumerate() {
+            let input = if let Some(boundary) = &self.capture_boundary {
+                Some(SourceRecoveryInput::Binding(
+                    &boundary.bindings[index].binding,
+                ))
+            } else if let Some(set) = restored {
+                Some(SourceRecoveryInput::Anchor(&set.anchors[index]))
+            } else if let Some(boundary) = &self.sandbox_boundary {
+                Some(boundary.source_input(index))
+            } else if let ConstructionCandidate::SandboxAttachment { boundary, .. } =
+                &self.candidate
+            {
+                Some(SourceRecoveryInput::Anchor(boundary.anchor()))
+            } else {
+                None
+            };
+            visit(source, input)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_compatible(
+        &self,
+        registry: &SourceDriverRegistryReader,
+        restored: Option<&SourceSet>,
+    ) -> Result<()> {
+        self.visit_source_inputs(restored, |source, input| {
+            registry.validate_retained(RetainedSourceArtifact::Recovery { source, input })
+        })
+    }
+
+    pub(crate) fn require_materializations(
+        &self,
+        registry: &SourceDriverRegistryReader,
+        bindings: &[SourceBinding],
+    ) -> Result<()> {
+        let sources = self
+            .sources
+            .as_ref()
+            .ok_or(Error::Storage("missing materialization recipes"))?;
+        if sources.sources.len() != bindings.len() {
+            return Err(Error::Conflict("incomplete materialization set"));
+        }
+        for (binding, source) in bindings.iter().zip(&sources.sources) {
+            registry
+                .validate_retained(RetainedSourceArtifact::Materialization { binding, source })?;
         }
         Ok(())
     }
@@ -690,18 +738,14 @@ pub(crate) fn claim_in(
             "construction request already claimed; inspect original receipt",
         ));
     }
-    receipt.admit(registry, limit)?;
+    if let Some(sources) = &receipt.sources {
+        limit.admit(sources.sources.len())?;
+    }
+    receipt.validate()?;
     // Leave room for terminal result/diagnostic metadata. Never persist a
     // new claim whose exact receipt cannot be decoded after restart.
     if crate::json(receipt)?.len() > MAX_RECEIPT_BYTES - 16384 {
         return Err(Error::Limit("construction receipt exceeds encoded bound"));
-    }
-    if let Some(boundary) = &receipt.restore_boundary {
-        let set = boundary.materialization_sources_in(tx, receipt)?;
-        let reader = registry.reader()?;
-        for anchor in &set.anchors {
-            reader.resolve(&anchor.pin()?)?;
-        }
     }
     if receipt.operation == ConstructionOperation::CheckpointCreate {
         let published: bool = db(tx.query_row(
@@ -724,6 +768,14 @@ pub(crate) fn claim_in(
         boundary.require_compatible(&registry.reader()?)?;
     } else {
         agent_owner::authorize_permission(tx, actor, receipt.origin(), AgentPermission::View)?;
+    }
+    let restored = receipt
+        .restore_boundary
+        .as_ref()
+        .map(|b| b.materialization_sources_in(tx, receipt))
+        .transpose()?;
+    if receipt.sources.is_some() {
+        receipt.require_compatible(&registry.reader()?, restored.as_ref())?;
     }
     append_in(tx, actor, receipt)
 }
@@ -1199,7 +1251,7 @@ pub(crate) fn validate_materialized_bindings(
         binding.validate()?;
         proof.validate()?;
         require_binding(index, &binding)?;
-        registry.resolve(&binding.pin()?)?;
+        registry.validate_retained(RetainedSourceArtifact::Binding(&binding))?;
         bindings.push(binding);
         evidence.push(proof);
     }
@@ -1405,33 +1457,11 @@ pub(crate) fn visit_unresolved_sources(
         SourceCompatibility,
     ) -> Result<()>,
 ) -> Result<()> {
-    visit_unresolved_source_pins(connection, |receipt, source, pins| {
-        let mut status = SourceCompatibility::Compatible;
-        for pin in pins {
-            if compatibility(registry, pin)? == SourceCompatibility::RecoveryRequired {
-                status = SourceCompatibility::RecoveryRequired;
-            }
-        }
-        visit(receipt, source, status)
-    })
-}
-
-/// Exact descriptor and input schema dependencies from the original
-/// unresolved receipt, independent of what is currently installed.
-pub(crate) fn visit_unresolved_source_pins(
-    connection: &Connection,
-    mut visit: impl FnMut(
-        &ConstructionPreparation,
-        &NamedPreparedSource,
-        &[aw_agent_core::DriverSchemaPin],
-    ) -> Result<()>,
-) -> Result<()> {
     visit_unresolved_source_inputs(connection, |receipt, source, input| {
-        let mut pins = vec![source.prepared.descriptor.pin()?];
-        if let Some(input) = input {
-            pins.push(input.pin()?);
-        }
-        visit(receipt, source, &pins)
+        let status = compatibility(
+            registry.validate_retained(RetainedSourceArtifact::Recovery { source, input }),
+        )?;
+        visit(receipt, source, status)
     })
 }
 
@@ -1444,7 +1474,6 @@ pub(crate) fn visit_unresolved_source_inputs(
         Option<aw_agent_core::SourceRecoveryInput<'_>>,
     ) -> Result<()>,
 ) -> Result<()> {
-    use aw_agent_core::SourceRecoveryInput;
     // The initial Prepared claim owns the dependency, even if a later
     // current receipt is malformed. The unique preparation index bounds
     // this scan to source-bearing claims, not the Session audit history.
@@ -1461,33 +1490,14 @@ pub(crate) fn visit_unresolved_source_inputs(
         if !receipt.state.unresolved() {
             continue;
         }
-        let sources = receipt
-            .sources
-            .as_ref()
-            .ok_or(Error::Storage("source custody missing"))?;
         let restore_set = receipt
             .restore_boundary
             .as_ref()
             .map(|boundary| boundary.materialization_sources_in(connection, &receipt))
             .transpose()?;
-        for (index, source) in sources.sources.iter().enumerate() {
-            let input = if let Some(boundary) = &receipt.capture_boundary {
-                Some(SourceRecoveryInput::Binding(
-                    &boundary.bindings[index].binding,
-                ))
-            } else if let Some(set) = &restore_set {
-                Some(SourceRecoveryInput::Anchor(&set.anchors[index]))
-            } else if let Some(boundary) = &receipt.sandbox_boundary {
-                Some(boundary.source_input(index))
-            } else if let ConstructionCandidate::SandboxAttachment { boundary, .. } =
-                &receipt.candidate
-            {
-                Some(SourceRecoveryInput::Anchor(boundary.anchor()))
-            } else {
-                None
-            };
-            visit(&receipt, source, input)?;
-        }
+        receipt.visit_source_inputs(restore_set.as_ref(), |source, input| {
+            visit(&receipt, source, input)
+        })?;
     }
     Ok(())
 }
@@ -1636,8 +1646,20 @@ mod tests {
         let git = DriverKey::builtin("fixture-git").unwrap();
         let data = DriverKey::extension("fixture", "data").unwrap();
         let registry = SourceDriverRegistry::new();
-        registry.register(git.clone(), schemas(3), ()).unwrap();
-        registry.register(data.clone(), schemas(1), ()).unwrap();
+        registry
+            .register(
+                git.clone(),
+                schemas(3),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        registry
+            .register(
+                data.clone(),
+                schemas(1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
         let store = SessionStore::open_with_sources(&temp.0, registry, limit).unwrap();
         {
@@ -1861,7 +1883,13 @@ mod tests {
         // Independent recovery schema pins survive missing/incompatible restart.
         // No driver or source effect is invoked, no receipt state is rewritten.
         let incompatible = SourceDriverRegistry::new();
-        incompatible.register(git.clone(), schemas(1), ()).unwrap();
+        incompatible
+            .register(
+                git.clone(),
+                schemas(1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
         let store = SessionStore::open_with_sources(&temp.0, incompatible, limit).unwrap();
         check(&store, SourceCompatibility::RecoveryRequired);
         assert!(
@@ -1873,8 +1901,20 @@ mod tests {
         drop(store);
 
         let reinstalled = SourceDriverRegistry::new();
-        reinstalled.register(data.clone(), schemas(1), ()).unwrap();
-        reinstalled.register(git.clone(), schemas(3), ()).unwrap();
+        reinstalled
+            .register(
+                data.clone(),
+                schemas(1),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        reinstalled
+            .register(
+                git.clone(),
+                schemas(3),
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
         let store =
             SessionStore::open_with_sources(&temp.0, reinstalled, SourceSetLimit::new(1).unwrap())
                 .unwrap();

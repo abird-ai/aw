@@ -194,13 +194,14 @@ impl<D: PartialEq, T> PartialEq for DriverHandle<D, T> {
 impl<D: Eq, T> Eq for DriverHandle<D, T> {}
 
 #[derive(Clone)]
-struct DriverEntry<D> {
+struct DriverEntry<D, V> {
     descriptor: D,
+    validation: V,
     registration: Arc<Option<DriverVersion>>,
     implementation: NativeDefinition,
 }
 
-impl<D: Clone> DriverEntry<D> {
+impl<D: Clone, V> DriverEntry<D, V> {
     fn handle<T>(&self) -> DriverHandle<D, T> {
         DriverHandle {
             descriptor: self.descriptor.clone(),
@@ -212,13 +213,13 @@ impl<D: Clone> DriverEntry<D> {
 
 /// Storage shared by the DriverKey-based native leaves, not their maintenance policy.
 #[derive(Clone)]
-pub(crate) struct DriverDefinitions<D> {
+pub(crate) struct DriverDefinitions<D, V = ()> {
     pub(crate) revision: u64,
     // Unrelated root publications retain the same immutable leaf map.
-    entries: Arc<BTreeMap<DriverKey, DriverEntry<D>>>,
+    entries: Arc<BTreeMap<DriverKey, DriverEntry<D, V>>>,
 }
 
-impl<D> Default for DriverDefinitions<D> {
+impl<D, V> Default for DriverDefinitions<D, V> {
     fn default() -> Self {
         Self {
             revision: 0,
@@ -227,7 +228,7 @@ impl<D> Default for DriverDefinitions<D> {
     }
 }
 
-impl<D: Clone + Eq> DriverDefinitions<D> {
+impl<D: Clone + Eq, V: Clone> DriverDefinitions<D, V> {
     pub(crate) fn require_revision(&self, expected: Option<u64>) -> Result<()> {
         if expected.is_some_and(|revision| revision != self.revision) {
             return Err(Error::Conflict("stale registry revision"));
@@ -256,7 +257,7 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
         &mut self,
         registration: DriverRegistration<DriverKey>,
         implementation: T,
-        describe: impl FnOnce(&DriverKey, u64) -> D,
+        describe: impl FnOnce(&DriverKey, u64) -> (D, V),
     ) -> Result<DriverHandle<D, T>> {
         registration.key.validate()?;
         if self.entries.contains_key(&registration.key) {
@@ -272,10 +273,12 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
         registration: DriverRegistration<DriverKey>,
         implementation: T,
         revision: u64,
-        describe: impl FnOnce(&DriverKey, u64) -> D,
+        describe: impl FnOnce(&DriverKey, u64) -> (D, V),
     ) -> DriverHandle<D, T> {
+        let (descriptor, validation) = describe(&registration.key, revision);
         let entry = DriverEntry {
-            descriptor: describe(&registration.key, revision),
+            descriptor,
+            validation,
             registration: Arc::new(registration.component_version),
             implementation: NativeDefinition::new(implementation),
         };
@@ -305,7 +308,7 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
         handle: &DriverHandle<D, T>,
         component_version: Option<DriverVersion>,
         implementation: U,
-        describe: impl FnOnce(&DriverKey, u64) -> D,
+        describe: impl FnOnce(&DriverKey, u64) -> (D, V),
         validate: impl FnOnce(&T, &U) -> Result<()>,
     ) -> Result<DriverHandle<D, U>> {
         let previous = self.exact(key, handle)?;
@@ -340,6 +343,12 @@ impl<D: Clone + Eq> DriverDefinitions<D> {
             })
             .map(|entry| &entry.implementation)
             .ok_or(Error::Denied("driver registration unavailable"))
+    }
+
+    pub(crate) fn definition(&self, key: &DriverKey) -> Option<(&D, &NativeDefinition, &V)> {
+        self.entries
+            .get(key)
+            .map(|entry| (&entry.descriptor, &entry.implementation, &entry.validation))
     }
 
     pub(crate) fn descriptor(&self, key: &DriverKey) -> Option<&D> {

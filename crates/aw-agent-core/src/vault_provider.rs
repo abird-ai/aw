@@ -84,11 +84,14 @@ pub(crate) fn register_in<T: Send + Sync + 'static>(
     }
     snapshot
         .register(provider, implementation, |provider, revision| {
-            VaultProviderDescriptor {
-                provider: provider.clone(),
-                projections,
-                registration_revision: revision,
-            }
+            (
+                VaultProviderDescriptor {
+                    provider: provider.clone(),
+                    projections,
+                    registration_revision: revision,
+                },
+                (),
+            )
         })
         .map(VaultProviderHandle)
 }

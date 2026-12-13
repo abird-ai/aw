@@ -10234,6 +10234,22 @@ mod phase54_cli_tests {
             destination_fingerprint: "0".repeat(64),
         };
         let actor = aw::PrincipalId::new("internal:fixture:metadata-owner").unwrap();
+        struct FixtureSource;
+
+        impl aw_agent_core::SourceDriverCompatibility for FixtureSource {
+            fn validate_retained(
+                &self,
+                artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+            ) -> aw_agent_core::Result<()> {
+                match artifact {
+                    aw_agent_core::RetainedSourceArtifact::Binding(binding) => binding.validate(),
+                    _ => Err(aw_agent_core::Error::Denied(
+                        "fixture supports bindings only",
+                    )),
+                }
+            }
+        }
+
         let registry = SourceDriverRegistry::new();
         let driver = DriverKey::extension("private-provider", "private-driver").unwrap();
         let schema = SchemaSupport::new(1, 1).unwrap();
@@ -10245,7 +10261,7 @@ mod phase54_cli_tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                (),
+                FixtureSource,
             )
             .unwrap();
         let store = SessionStore::open_with_sources(&state, registry, Default::default()).unwrap();
