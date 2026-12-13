@@ -1126,6 +1126,18 @@ async fn delegated_agent_docking_is_exact_recipient_read_only_and_ack_gated() {
         .status(),
         StatusCode::OK
     );
+    // Start Bob's heartbeat before Alice confirms, but withhold its body
+    // until afterwards. It cannot answer a later challenge.
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let mut early = req(
+        "POST",
+        "/api/dock/agent/heartbeat",
+        serde_json::Value::Null,
+        Some(&bob_cookie),
+    );
+    *early.body_mut() = Body::from_stream(futures_util::stream::once(rx));
+    let mut early = std::pin::pin!(router.clone().oneshot(early));
+    assert!(early.as_mut().now_or_never().is_none());
     assert_eq!(
         send(
             &router,
@@ -1138,6 +1150,9 @@ async fn delegated_agent_docking_is_exact_recipient_read_only_and_ack_gated() {
         .status(),
         StatusCode::OK
     );
+    tx.send(serde_json::to_vec(&receiver_envelope).unwrap())
+        .unwrap();
+    assert_eq!(data(early.await.unwrap()).await["state"], "confirming");
     assert_eq!(
         send(
             &router,

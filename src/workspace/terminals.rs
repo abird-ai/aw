@@ -176,13 +176,13 @@ impl Pool {
     pub fn snapshot_docked(
         &self,
         lease: &Lease,
-        scrollback: usize,
-    ) -> aw::Result<aw_terminal::Snapshot> {
+        previous: Option<u64>,
+    ) -> aw::Result<Option<aw_terminal::Snapshot>> {
         let terminal = self
             .get(lease.terminal_id())
             .ok_or(aw::Error::Denied("unknown retained PTY"))?;
         self.control
-            .docked(lease, || Ok(terminal.snapshot(scrollback)))
+            .docked(lease, || Ok(terminal.snapshot_if_changed(0, previous)))
     }
 
     pub fn all(&self) -> Vec<Arc<Terminal>> {
@@ -515,7 +515,8 @@ mod tests {
         assert!(pool.terminate_local(&id).is_err());
         assert!(pool.accept_dock(&id, &invitation.ticket).is_err());
         assert!(pool.prepare_dock(&id).is_err());
-        assert_eq!(pool.snapshot_docked(&lease, 0).unwrap().id, initial.id);
+        let screen = pool.snapshot_docked(&lease, None).unwrap().unwrap();
+        assert_eq!(screen.id, initial.id);
         assert!(std::sync::Arc::ptr_eq(&original, &pool.get(&id).unwrap()));
         pool.input_docked(&lease, b"echo ORIGINAL_PTY_DOCKED\n".to_vec())
             .unwrap();

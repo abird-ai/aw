@@ -421,6 +421,10 @@ impl Terminal {
             .unwrap_or_else(|e| e.into_inner())
             .status
     }
+    /// Queued or in-flight bytes, not evidence of shell execution.
+    pub fn pending_input(&self) -> usize {
+        self.shared.pending.load(Ordering::Acquire)
+    }
     pub fn input(&self, bytes: Vec<u8>) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -554,6 +558,19 @@ impl Terminal {
     }
     pub fn snapshot(&self, scrollback: usize) -> Snapshot {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.snapshot_locked(&mut state, scrollback)
+    }
+    /// Skip cell projection for an unchanged display at the same scrollback.
+    /// Input drain is independent of the display version; use `pending_input`.
+    pub fn snapshot_if_changed(
+        &self,
+        scrollback: usize,
+        previous: Option<u64>,
+    ) -> Option<Snapshot> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        (previous != Some(state.version)).then(|| self.snapshot_locked(&mut state, scrollback))
+    }
+    fn snapshot_locked(&self, state: &mut State, scrollback: usize) -> Snapshot {
         state
             .parser
             .screen_mut()
@@ -596,7 +613,7 @@ impl Terminal {
             scrollback: s.scrollback(),
             status: state.status,
             notice: state.notice.clone(),
-            pending_input: self.shared.pending.load(Ordering::Acquire),
+            pending_input: self.pending_input(),
         };
         state.parser.screen_mut().set_scrollback(0);
         result
@@ -626,7 +643,7 @@ impl<'owner> Quiesced<'owner> {
             && state.status == Status::Running
             && state.source_release == SourceRelease::Retained
             && !self.terminal.shared.stop.load(Ordering::Acquire)
-            && self.terminal.shared.pending.load(Ordering::Acquire) == 0
+            && self.terminal.pending_input() == 0
             && self
                 .terminal
                 .shared
@@ -650,7 +667,7 @@ impl<'owner> Quiesced<'owner> {
             || state.quiesce_epoch != self.epoch
             || state.status != Status::Running
             || self.terminal.shared.stop.load(Ordering::Acquire)
-            || self.terminal.shared.pending.load(Ordering::Acquire) != 0
+            || self.terminal.pending_input() != 0
             || !self
                 .terminal
                 .shared
@@ -805,7 +822,7 @@ impl Staged<'_, '_> {
                 || state.source_release != SourceRelease::Retained
                 || state.status != Status::Running
                 || gate.terminal.shared.stop.load(Ordering::Acquire)
-                || gate.terminal.shared.pending.load(Ordering::Acquire) != 0
+                || gate.terminal.pending_input() != 0
                 || !gate
                     .terminal
                     .shared

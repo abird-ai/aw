@@ -1181,7 +1181,6 @@ No concurrent target administration or reserved UX access.
   native Agent views 12/12, browser Agent/Workspace/docking controllers 107/107,
   strict all-targets `aw-cli` Clippy, both reduced-feature builds, embedded Vite
   bundle. No schema, grant protocol, live provider or public service change.
-- **Next:** §10.2.2 post-ACK partition and PTY custody. This qualifies committed
-  Agent branch reads, not remote execution, a running transcript or a separate
-  remote member-withdrawal renderer. Workspace remains 232/240; DL-200 and
-  the paused live harness are unchanged.
+- **Scope:** committed Agent branch reads, not remote execution, a running
+  transcript or a separate remote member-withdrawal renderer. See the
+  [Workspace checklist](TODO.md) for §10.2.2 partition and PTY custody.

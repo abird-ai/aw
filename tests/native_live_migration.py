@@ -186,6 +186,19 @@ try:
             stale.settimeout(4); stale.connect(code['socket'])
             stale.sendall(encode_hello(code))
             with stale.makefile('rb') as r: assert json.loads(r.readline())['op'] == 'error'
+        # A partial command is not a heartbeat. Its newline arrives after the
+        # attachment deadline but within four seconds of the first fragment.
+        stream, reader, code = connect()
+        try:
+            assert json.loads(reader.readline())['snapshot']['id'] == transaction['terminal']
+            time.sleep(2.5)
+            stream.sendall(b'{"op":"input","bytes":[88]}')
+            time.sleep(2.5)
+            try: stream.sendall(b'\n')
+            except (BrokenPipeError, ConnectionResetError): pass
+            until(lambda: invitation()['ticket'] != code['ticket'], seconds=3)
+        finally:
+            reader.close(); stream.close()
         assert source[0].poll() is None, 'source must still be present and fenced'
     os.write(source[1], b'touch SOURCE_MUST_NOT_EXECUTE\r'); drain(source, .2)
     palette(source, 'terminal-forget')
@@ -237,7 +250,7 @@ try:
     assert (work / 'once').read_text() == 'MARK\n', 'input replayed'
     inspected = subprocess.run([binary, 'workspace', 'persistent', 'inspect', str(endpoint)], env=env,
                                 capture_output=True, text=True, check=True)
-    assert 'ACTIVE_RECORDED' in inspected.stdout
+    assert 'ACTIVE_RECORDED; broker fence held' in inspected.stdout, inspected.stdout
     stopped = subprocess.run([binary, 'workspace', 'persistent', 'stop', str(endpoint / 'invite')], env=env,
                               capture_output=True, text=True, timeout=8, check=True)
     until(lambda: not endpoint.exists())

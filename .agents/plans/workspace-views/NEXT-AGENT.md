@@ -1,10 +1,16 @@
-# Next agent — Workspace offline/stale/expiry (published checkpoint)
+# Next agent — Workspace views before DL-200
 
-**Current continuation, 10 December 2026.** Verified upstream main `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Start at [master §10.2.1](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#1021-active-next-slice--offline-stale-source-expiry-and-read-revalidation), [history companion](../../docs/AW-HISTORY-THROUGH-2026-12-10.md), [starting prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md), this plan's README/TODO and [trust record §§1–19](REMOTE-DEVICE-TRUST.md). L5 only, existing main, root queue coordinator-owned, reserved UX and staging opaque; no new commit/push without authorization.
+**Current continuation:** follow [the live scope](TODO.md#current-workspace-scope--handoff-102) in master §10.2 order. [§20](REMOTE-DEVICE-TRUST.md#20-offline-stale-snapshot-and-known-expiry--scoped-continuation) covers offline/stale/expiry on the real clients. Same-owner Chrome partition/crash and native attachment expiry have their own evidence. Do not restart these from the dated prompt below.
+
+Focus on remaining Workspace coverage: a distinct member's exact Agent View over a protected transport, then the outstanding custody and platform gates. Use real device proof and the original branch ACL owner; Session membership alone does not disclose an Agent. A browser read grant is never shell authority. Reconcile external gates explicitly before DL-200 §10.3. The wider harness stays paused.
+
+## 10 December entry point (historical baseline)
+
+Verified upstream main `47f2c24b5dbf484d6715f78578a0baaf87542f2d`. Start at [master §10.2.1](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#1021-active-next-slice--offline-stale-source-expiry-and-read-revalidation), [history companion](../../docs/AW-HISTORY-THROUGH-2026-12-10.md), [starting prompt](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md), this plan's README/TODO and [trust record §§1–19](REMOTE-DEVICE-TRUST.md). L5 only, existing main, root queue coordinator-owned, reserved UX and staging opaque; no new commit/push without authorization.
 
 Published qualified slices: framing, immediate rematch, resident denial, exact persisted grant lifecycle, actual HTTP/native/browser Files/Git/immutable Review and committed Agent documents. Preserve exact independent target/source/scope/Store/Session/branch, permission family, Local draft/caret and shell. Member ACL withdrawal Store-qualified; actual transport original author after handoff, not separate distinct-member renderer or running transcript. Original checklist 232/240. No schema migration.
 
-**Next:** execute master §10.2.1, reusing shared typed reader/error/lifetime contracts. Distinguish transient unavailable, known expiry, actual denial and changed source/scope. Scrub protected content/derived state; keep unrelated Local and independent pins, retain only inert binding needed for exact explicit recovery. No Local fallback, implicit execution or auto-rebind. Extend existing real two-AwNode fixture minimally. Follow with post-ACK partition and remaining PTY custody; native Windows/macOS and other-owner visual gates separate. Then DL-200 §10.3. Read relevant custody specs first.
+**Original §10.2.1 scope (now qualified):** reuse shared typed reader/error/lifetime contracts. Distinguish transient unavailable, known expiry, actual denial and changed source/scope. Scrub protected content/derived state; keep unrelated Local and independent pins, retain only inert binding needed for exact explicit recovery. No Local fallback, implicit execution or auto-rebind. Extend existing real two-AwNode fixture minimally. Follow with post-ACK partition and remaining PTY custody; native Windows/macOS and other-owner visual gates separate. Then DL-200 §10.3. Read relevant custody specs first.
 
 ## Historical predecessor workflow (superseded — not current instructions)
 

@@ -44,6 +44,8 @@ mod agent_view;
 mod approval;
 #[cfg(target_os = "linux")]
 mod composer_input;
+#[cfg(any(feature = "surfaces", all(feature = "team", target_os = "linux")))]
+mod confirmation;
 mod context_flow;
 mod delegation;
 #[cfg(feature = "surfaces")]

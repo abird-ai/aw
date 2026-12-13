@@ -189,7 +189,7 @@ impl Control {
             // Only a definite source-worker rejection can restore custody.
             entry.owner = Owner::Local;
         }
-        if matches!(entry.owner, Owner::Settling) && terminal.snapshot(0).pending_input == 0 {
+        if matches!(entry.owner, Owner::Settling) && terminal.pending_input() == 0 {
             entry.owner = Owner::Local;
         }
     }
@@ -305,7 +305,7 @@ impl Control {
         }
         // No previous input is allowed to cross the control boundary as
         // "newly authorized" input in the destination.
-        if terminal.snapshot(0).pending_input != 0 {
+        if terminal.pending_input() != 0 {
             return Err(denied("terminal input is still settling; retry explicitly"));
         }
         entry.epoch = entry

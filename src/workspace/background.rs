@@ -183,20 +183,16 @@ mod tests {
     #[test]
     fn queue_full_is_nonblocking_and_explicit() {
         let executor = Executor::with_limits(1, 1).unwrap();
+        let (started, ready) = channel::channel();
         let (gate_tx, gate_rx) = channel::sync_channel::<()>(0);
         executor
             .try_submit("test", move || {
+                started.send(()).unwrap();
                 let _ = gate_rx.recv();
             })
             .unwrap();
-        // Give the worker a chance to consume the first task, then occupy queue.
-        std::thread::sleep(Duration::from_millis(20));
-        let (done_tx, _done_rx) = channel::channel::<()>();
-        executor
-            .try_submit("test", move || {
-                let _ = done_tx.send(());
-            })
-            .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        executor.try_submit("test", || {}).unwrap();
         let start = std::time::Instant::now();
         let error = executor.try_submit("test", || {}).unwrap_err();
         assert!(start.elapsed() < Duration::from_millis(50));

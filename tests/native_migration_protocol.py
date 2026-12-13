@@ -211,7 +211,17 @@ try:
                     fixture.broker.kill(); fixture.broker.wait(timeout=4)
                     check = subprocess.run([binary, 'workspace', 'persistent', 'inspect', str(fixture.path)], env=env,
                                            capture_output=True, text=True, check=True)
-                    assert 'ACTIVE_RECORDED' in check.stdout and 'verify liveness' in check.stdout
+                    assert 'ACTIVE_RECORDED' in check.stdout and 'custody UNKNOWN' in check.stdout, check.stdout
+                    # Same private path and UID, but not the released broker.
+                    # A stale invitation must not send even the Stop proof.
+                    endpoint = fixture.path / 'socket'
+                    endpoint.unlink()
+                    with socket.socket(socket.AF_UNIX) as replacement:
+                        replacement.bind(str(endpoint)); replacement.listen(1); replacement.settimeout(3)
+                        stop = subprocess.run([binary, 'workspace', 'persistent', 'stop', str(fixture.path / 'invite')],
+                                              env=env, capture_output=True, timeout=8)
+                        assert stop.returncode != 0 and b'does not match signed migration' in stop.stderr, stop.stderr
+                        with replacement.accept()[0] as peer: assert peer.recv(1) == b''
                 else:
                     stopped = subprocess.run([binary, 'workspace', 'persistent', 'stop', str(fixture.path / 'invite')], env=env,
                                              capture_output=True, timeout=8, check=True)

@@ -1,6 +1,7 @@
 //! Ephemeral, owner-mediated read-only File/Review handoff between browser
 //! windows. A ticket is correlation only: every receiver read is authorized by
 //! the original SurfaceHost, and no plaintext, grants or execution owner move.
+use super::confirmation::Confirmation;
 use super::surface_read::{self, Resource, Target};
 use super::*;
 use axum::extract::rejection::JsonRejection;
@@ -12,10 +13,6 @@ const MAX_WINDOWS: usize = 24;
 const MAX_TICKETS: usize = 24;
 const WINDOW_TTL: Duration = Duration::from_secs(180);
 const TICKET_TTL: Duration = Duration::from_secs(90);
-/// Liveness is a short, receiver-proven observation, never proof the browser
-/// cannot crash immediately afterwards. Origin must ask for an ACK *after*
-/// it observes acceptance, avoiding an old registration as release authority.
-const RECEIVER_ACK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Registry {
@@ -114,8 +111,7 @@ enum Phase {
     Prepared,
     Accepted {
         receiver_id: String,
-        confirmation_requested: bool,
-        acknowledged_at: Option<Instant>,
+        confirmation: Confirmation,
     },
     Declined,
     Released,
@@ -132,12 +128,7 @@ impl Registry {
     #[cfg(test)]
     pub(super) fn stale_ack_for_test(&mut self, ticket: &str) {
         match &mut self.tickets.get_mut(ticket).unwrap().phase {
-            Phase::Accepted {
-                acknowledged_at, ..
-            } => {
-                *acknowledged_at =
-                    Some(Instant::now() - RECEIVER_ACK_TTL - Duration::from_millis(10));
-            }
+            Phase::Accepted { confirmation, .. } => confirmation.expire_for_test(),
             _ => panic!("test requires accepted receiver"),
         }
     }
@@ -524,8 +515,7 @@ pub(super) async fn accept(
     }
     held.phase = Phase::Accepted {
         receiver_id: request.window_id,
-        confirmation_requested: false,
-        acknowledged_at: None,
+        confirmation: Confirmation::Waiting,
     };
     Ok(Json(serde_json::json!({"state":"accepted"})).into_response())
 }
@@ -601,18 +591,8 @@ pub(super) async fn confirm(
         .tickets
         .get_mut(&request.ticket)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
-    if let Phase::Accepted {
-        confirmation_requested,
-        acknowledged_at,
-        ..
-    } = &mut held.phase
-    {
-        // Repeated confirmation may not invalidate a newly received ACK:
-        // a second request is idempotent until ticket closure/expiration.
-        if !*confirmation_requested {
-            *confirmation_requested = true;
-            *acknowledged_at = None;
-        }
+    if let Phase::Accepted { confirmation, .. } = &mut held.phase {
+        confirmation.request();
     }
     Ok(Json(serde_json::json!({"state":"confirming"})).into_response())
 }
@@ -622,9 +602,11 @@ pub(super) async fn confirm(
 /// epoch, authenticated browser, and live window on every observation.
 pub(super) async fn heartbeat(
     State(app): State<AppState>,
-    payload: std::result::Result<Json<Envelope>, JsonRejection>,
+    payload: Request,
 ) -> ApiResult<Response> {
-    let request = body(payload)?;
+    use axum::extract::FromRequest;
+    let received = Instant::now();
+    let request: Envelope = body(Json::from_request(payload, &app).await)?;
     let ticket = retrieve(&app, &request, false)?;
     let mut registry = lock(&app.0.dock);
     registry.prune();
@@ -641,16 +623,8 @@ pub(super) async fn heartbeat(
     let state = match &mut held.phase {
         Phase::Accepted {
             receiver_id,
-            confirmation_requested,
-            acknowledged_at,
-        } if receiver_id == &request.window_id => {
-            if *confirmation_requested {
-                *acknowledged_at = Some(Instant::now());
-                "accepted"
-            } else {
-                "confirming"
-            }
-        }
+            confirmation,
+        } if receiver_id == &request.window_id => confirmation.heartbeat(received),
         Phase::Released => "released",
         _ => return Err(ApiError(StatusCode::CONFLICT, "receiver not accepted")),
     };
@@ -706,8 +680,7 @@ pub(super) async fn status(
         Phase::Prepared => "prepared",
         Phase::Accepted {
             receiver_id,
-            confirmation_requested,
-            acknowledged_at,
+            confirmation,
         } if receiver_id != &ticket.origin_id => {
             // Do not instruct the source to close for an already-expired
             // receiving presentation. This is a lease, not a claim of perfect
@@ -719,14 +692,8 @@ pub(super) async fn status(
                 .is_none_or(|w| w.deadline <= Instant::now())
             {
                 "receiver_unavailable"
-            } else if !confirmation_requested {
-                "confirming"
-            } else if acknowledged_at
-                .is_some_and(|time| Instant::now().duration_since(time) <= RECEIVER_ACK_TTL)
-            {
-                "accepted"
             } else {
-                "confirming"
+                confirmation.state()
             }
         }
         Phase::Accepted { .. } => "unavailable",
@@ -764,12 +731,9 @@ pub(super) async fn release(
     {
         Phase::Accepted {
             receiver_id,
-            confirmation_requested,
-            acknowledged_at,
+            confirmation,
         } => {
-            *confirmation_requested
-                && acknowledged_at
-                    .is_some_and(|time| Instant::now().duration_since(time) <= RECEIVER_ACK_TTL)
+            confirmation.fresh()
                 && registry
                     .windows
                     .get(receiver_id)

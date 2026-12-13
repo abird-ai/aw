@@ -25,16 +25,20 @@ A SQLite-only restore can show a staged Input without its text. Restore the matc
   into an independent broker, retaining its PID/parser after Workspace exit.
   Cancel outstanding docking offers first; use the printed, quoted attach command.
 - `aw workspace attach INVITE`: one admitted native controller; F12 detaches.
+  A partial request does not renew the four-second control window. On loss,
+  inspect the original shell before sending more input; never resend blindly.
 - `aw workspace persistent stop INVITE`: explicit stop after detach; success
   requires observed exit of the exact shell, not all escaped descendants.
-- `aw workspace persistent inspect DIRECTORY`: read-only custody record status;
-  missing proof is UNKNOWN and never causes input or shell replay.
+- `aw workspace persistent inspect DIRECTORY`: read-only custody status.
+  `ACTIVE_RECORDED` is historical. A missing broker lock, including on older
+  brokers, leaves custody `UNKNOWN`. A held lock is not a shell health check.
+  Neither outcome resumes the source or replays input.
 - `aw workspace persistent start ABSOLUTE_ROOT ABSOLUTE_BASH` continues to create
   a new broker-owned shell. Native docking still needs its original owner.
 
 The broker creates no Agent/State/provider context. Migration is Linux trusted
-local; actual different-UID runtime rejection needs a privileged runner and
-remains unexecuted. See [native custody](../plans/workspace-views/NATIVE-PTY-CUSTODY.md).
+local. The [different-UID test](../plans/workspace-views/NATIVE-PTY-CUSTODY.md#different-uid-runtime-gate)
+qualifies FD-transfer refusal, not cross-user custody.
 
 ---
 

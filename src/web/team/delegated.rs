@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::sessions::branch_view::{Reader, Target as AgentTarget};
+use crate::web::confirmation::Confirmation;
 #[cfg(feature = "surfaces")]
 use crate::web::{dock::Presentation, surface_read};
 use axum::body::to_bytes;
@@ -18,7 +19,6 @@ const MAX_WINDOWS: usize = 24;
 const MAX_TICKETS: usize = 24;
 const WINDOW_TTL: Duration = Duration::from_secs(180);
 const TICKET_TTL: Duration = Duration::from_secs(90);
-const RECEIVER_ACK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Registry {
@@ -58,13 +58,11 @@ impl Registry {
 
     pub(super) fn stale_ack_for_test(&mut self, ticket: &str) {
         if let Some(Ticket {
-            phase: Phase::Accepted {
-                acknowledged_at, ..
-            },
+            phase: Phase::Accepted(confirmation),
             ..
         }) = self.tickets.get_mut(ticket)
         {
-            *acknowledged_at = Some(Instant::now() - RECEIVER_ACK_TTL - Duration::from_millis(10));
+            confirmation.expire_for_test();
         }
     }
 }
@@ -125,10 +123,7 @@ struct Ticket {
 #[derive(Clone)]
 enum Phase {
     Prepared,
-    Accepted {
-        confirmation_requested: bool,
-        acknowledged_at: Option<Instant>,
-    },
+    Accepted(Confirmation),
     Released,
     Revoked,
 }
@@ -1182,10 +1177,7 @@ async fn accept(
             "recipient must complete the current delegated read before acceptance",
         ));
     }
-    held.phase = Phase::Accepted {
-        confirmation_requested: false,
-        acknowledged_at: None,
-    };
+    held.phase = Phase::Accepted(Confirmation::Waiting);
     Ok(Json(serde_json::json!({"state":"accepted"})).into_response())
 }
 
@@ -1205,15 +1197,7 @@ async fn confirm(
         "delegated handoff unavailable",
     ))?;
     match &mut held.phase {
-        Phase::Accepted {
-            confirmation_requested,
-            acknowledged_at,
-        } => {
-            if !*confirmation_requested {
-                *confirmation_requested = true;
-                *acknowledged_at = None;
-            }
-        }
+        Phase::Accepted(confirmation) => confirmation.request(),
         _ => {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -1230,32 +1214,36 @@ async fn heartbeat(
     request: Request,
     expected: RouteKind,
 ) -> ApiResult<Response> {
+    let received = Instant::now();
     let request: Envelope = body(request).await?;
     let (ticket, owner) = ticket_for_recipient(team, entry, &request)?;
     ensure_kind(&ticket, expected)?;
     revalidate_grant(&owner, &ticket)?;
     let mut registry = lock(&team.0.delegated);
+    prune(&mut registry);
+    window(
+        &registry,
+        &request.window_id,
+        &request.window_proof,
+        entry,
+        &ticket.authority_store_id,
+        &ticket.source_epoch,
+    )?;
     let held = registry.tickets.get_mut(&request.ticket).ok_or(ApiError(
         StatusCode::NOT_FOUND,
         "delegated handoff unavailable",
     ))?;
-    match &mut held.phase {
-        Phase::Accepted {
-            confirmation_requested,
-            acknowledged_at,
-        } if *confirmation_requested => {
-            *acknowledged_at = Some(Instant::now());
-            Ok(Json(serde_json::json!({"state":"accepted"})).into_response())
+    let state = match &mut held.phase {
+        Phase::Accepted(confirmation) => confirmation.heartbeat(received),
+        Phase::Released => "released",
+        Phase::Prepared | Phase::Revoked => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "delegated receiver is not accepted",
+            ))
         }
-        Phase::Accepted { .. } => {
-            Ok(Json(serde_json::json!({"state":"confirming"})).into_response())
-        }
-        Phase::Released => Ok(Json(serde_json::json!({"state":"released"})).into_response()),
-        Phase::Prepared | Phase::Revoked => Err(ApiError(
-            StatusCode::CONFLICT,
-            "delegated receiver is not accepted",
-        )),
-    }
+    };
+    Ok(Json(serde_json::json!({"state":state})).into_response())
 }
 
 async fn status(
@@ -1282,10 +1270,7 @@ async fn status(
             .phase
         {
             Phase::Prepared => "prepared",
-            Phase::Accepted {
-                confirmation_requested,
-                acknowledged_at,
-            } => {
+            Phase::Accepted(confirmation) => {
                 let receiver_live = ticket
                     .receiver_id
                     .as_ref()
@@ -1293,13 +1278,8 @@ async fn status(
                     .is_some_and(|window| window.deadline > Instant::now());
                 if !receiver_live {
                     "receiver_unavailable"
-                } else if *confirmation_requested
-                    && acknowledged_at
-                        .is_some_and(|time| Instant::now().duration_since(time) <= RECEIVER_ACK_TTL)
-                {
-                    "accepted"
                 } else {
-                    "confirming"
+                    confirmation.state()
                 }
             }
             Phase::Released => "released",
@@ -1329,10 +1309,12 @@ async fn release(
     }
     let (store, parent) = ticket_parent(entry, &ticket)?;
     let grants = lock(&entry.app.0.delegation);
+    let mut registry = lock(&team.0.delegated);
+    // Identity reads may block. Sample window and ACK freshness only after
+    // the last one, keeping the grant fence through the release transition.
     grants
         .revalidate(&store, &witness, &parent)
         .map_err(api_error)?;
-    let mut registry = lock(&team.0.delegated);
     prune(&mut registry);
     let receiver_live = ticket
         .receiver_id
@@ -1343,24 +1325,13 @@ async fn release(
         StatusCode::NOT_FOUND,
         "delegated handoff unavailable",
     ))?;
-    let confirmed = matches!(
-        &held.phase,
-        Phase::Accepted {
-            confirmation_requested: true,
-            acknowledged_at: Some(time),
-        } if Instant::now().duration_since(*time) <= RECEIVER_ACK_TTL
-    );
+    let confirmed = matches!(&held.phase, Phase::Accepted(confirmation) if confirmation.fresh());
     if !receiver_live || !confirmed {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "delegated receiver no longer confirmed",
         ));
     }
-    // Keep the grant fence held through the irreversible source-release state
-    // change so concurrent revoke cannot win between validation and commit.
-    grants
-        .revalidate(&store, &witness, &parent)
-        .map_err(api_error)?;
     held.phase = Phase::Released;
     Ok(Json(serde_json::json!({
         "state":"released",

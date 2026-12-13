@@ -218,26 +218,13 @@ pub(super) fn serve_pool(
 /// successful termination; never signal an unverified PID from a file.
 pub fn stop_persistent(path: &Path) -> Result<u8> {
     let invite = read_invite(path)?;
-    let mut connection = UnixStream::connect(&invite.socket).map_err(Error::Io)?;
-    connection
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(Error::Io)?;
-    connection
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(Error::Io)?;
-    let mut request_bytes = serde_json::to_vec(&Request::Stop {
-        ticket: invite.ticket,
-    })
-    .map_err(|error| fail(error.to_string()))?;
-    request_bytes.push(b'\n');
-    connection.write_all(&request_bytes).map_err(Error::Io)?;
-    let mut reader = BufReader::new(connection);
-    let Some(response) = request(&mut reader, 4096).map_err(Error::Io)? else {
-        return Err(Error::Denied("native PTY stop response is unknown"));
-    };
-    match serde_json::from_slice::<Reply>(&response)
-        .map_err(|_| Error::Denied("invalid native PTY stop response"))?
-    {
+    let (_, reply) = contact_owner(
+        &invite,
+        &Request::Stop {
+            ticket: invite.ticket.clone(),
+        },
+    )?;
+    match reply {
         Reply::Stopped { terminal } if terminal == invite.terminal => Ok(0),
         Reply::Error { message } => Err(fail(message)),
         _ => Err(Error::Denied(

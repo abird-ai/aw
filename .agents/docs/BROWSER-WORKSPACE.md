@@ -198,9 +198,10 @@ authenticated handoff, not in the URL fragment, browser storage or logs.
 After the receiving File/Review is independently loaded and rendered, its
 **Accept** response is not by itself a release receipt. The origin must
 request a fresh confirmation, and the same accepted receiver must answer
-using its original registered window proof. The owner checks that this
-post-confirmation ACK is at most three seconds old before allowing the
-source tab to close. A pagehide attempts a same-origin keepalive retirement
+using its original registered window proof. A heartbeat already in flight at
+the owner before that challenge cannot answer it. The three-second ACK window
+starts when the owner begins handling the heartbeat, not when a slow body or
+permission check finishes. A pagehide attempts a same-origin keepalive retirement
 to block reuse of the window identity; a missed retirement is not treated
 as liveness. Receiver browser reload cannot silently reuse the stripped
 ticket/old proof or restore an old view automatically. On missed/unknown

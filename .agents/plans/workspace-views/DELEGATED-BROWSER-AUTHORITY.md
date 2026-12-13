@@ -1,7 +1,7 @@
 # Delegated browser read authority
 
 Owner: @pvl
-Status: Agent branch complete; File/Review CLI + Solid delegation complete; presentation + live acceptance pending
+Status: Agent branch and File/Review browser handoff qualified locally; no execution delegation.
 
 ## Boundary
 
@@ -43,7 +43,12 @@ Revoke is monotonic. Regrant allocates a new generation; stale work from the pri
 
 The registry is bounded and non-persistent. Owner logout/expiry/shutdown revokes all grants and protected receiver state must be scrubbed by the browser integration. Browser reload/reconnect has no grant-restoration path; it must reacquire an explicitly current capability.
 
-Receiver heartbeat/ACK is presentation/liveness evidence only. It is never part of grant authority and never proves perpetual receiver liveness. Crash/partition after an ACK leaves the grant inspectable/revocable but cannot authorize source release or execution.
+Same-owner and delegated tickets share one confirmation rule. Only a heartbeat
+that enters the handler after the source challenge can ACK it. Body and authority
+checks consume the same three-second window; a late reply cannot renew it.
+Release checks the grant, windows and ACK after the final blocking read.
+A recent ACK may outlast a receiver crash. It is neither a read grant nor a
+transfer of PTY custody.
 
 ## Non-authority
 

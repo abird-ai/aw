@@ -84,18 +84,17 @@ fn terminal_error(error: aw_terminal::Error) -> Error {
     fail(error.to_string())
 }
 
-fn create_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+fn create_json(path: &Path, value: &impl Serialize) -> io::Result<fs::File> {
+    let mut file = aw_platform::open_private_new(path)?;
     file.write_all(&serde_json::to_vec(value)?)?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(file)
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    // NOFOLLOW is supplied by the platform's private read helper.
-    let mut file = aw_platform::open_private_existing(path, false).map_err(Error::Io)?;
+    let file = aw_platform::open_private_existing(path, false).map_err(Error::Io)?;
+    decode_record(&file)
+}
+fn decode_record<T: serde::de::DeserializeOwned>(mut file: &fs::File) -> Result<T> {
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(16_385)
@@ -171,9 +170,6 @@ fn send_frame(socket: &mut UnixStream, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
-}
-fn record_matches(path: &Path, expected: &Record) -> bool {
-    matches!(read_json::<Record>(path), Ok(actual) if actual == *expected)
 }
 fn timeout(message: &str, directory: &Path) -> Error {
     fail(format!(
@@ -420,7 +416,10 @@ pub fn serve_adoption(directory: &Path) -> Result<u8> {
     let escrow = Adoption::prepare(checkpoint, master, pidfd, transaction.identity)
         .map_err(terminal_error)?;
     let expected = transaction.record()?;
-    create_json(&directory.join("prepared"), &expected).map_err(Error::Io)?;
+    // A crash leaves the signed history and socket path behind, not this lock.
+    // Acquire before readiness, while a refusal still retains source custody.
+    let prepared = create_json(&directory.join("prepared"), &expected).map_err(Error::Io)?;
+    fs2::FileExt::try_lock_exclusive(&prepared).map_err(Error::Io)?;
     cleanup.transfer();
     send_frame(
         &mut socket,
@@ -452,20 +451,55 @@ pub fn serve_adoption(directory: &Path) -> Result<u8> {
     Ok(0)
 }
 
+/// Check the connected endpoint before sending any invitation proof. Other
+/// native docks have no migration transaction; the kernel UID check still applies.
+pub(super) fn check_peer(invite: &Invite, peer: u32) -> Result<()> {
+    let path = invite.socket.with_file_name("transaction");
+    let tx: Transaction = match read_json(&path) {
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            if !path.with_file_name("active").try_exists()?
+                && !path.with_file_name("prepared").try_exists()?
+            {
+                return Ok(());
+            }
+            return Err(Error::Denied("missing PTY migration transaction"));
+        }
+        other => other?,
+    };
+    if tx.version != VERSION
+        || tx.terminal != invite.terminal
+        || tx.broker_pid != peer
+        || read_release(&path.with_file_name("active"), &tx).is_none()
+    {
+        return Err(Error::Denied("PTY broker does not match signed migration"));
+    }
+    Ok(())
+}
+
 /// Read-only factual transaction inspection. Never activates or retries input.
 pub fn inspect_migration(directory: &Path) -> Result<u8> {
     aw_platform::validate_private_dir(directory).map_err(Error::Io)?;
     let transaction: Transaction = read_json(&directory.join("transaction"))?;
     let expected = transaction.record()?;
+    let prepared = aw_platform::open_private_existing(&directory.join("prepared"), false)
+        .ok()
+        .filter(|file| matches!(decode_record::<Record>(file), Ok(record) if record == expected));
     let state = if read_release(&directory.join("active"), &transaction).is_some() {
-        if read_invite(&directory.join("invite")).is_ok() {
-            "ACTIVE_RECORDED; endpoint present (connect to verify liveness)"
+        // Inspection neither connects nor consumes a ticket. Contention is not
+        // proof that the broker is responsive or the shell is still running.
+        let held = prepared.is_some_and(|file| matches!(fs2::FileExt::try_lock_shared(&file), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        if !held {
+            "ACTIVE_RECORDED; broker fence unconfirmed, custody UNKNOWN; source must not resume"
+        } else if read_invite(&directory.join("invite"))
+            .is_ok_and(|i| i.terminal == transaction.terminal)
+        {
+            "ACTIVE_RECORDED; broker fence held (connect to verify liveness)"
         } else {
-            "ACTIVE_RECORDED; endpoint unavailable, custody UNKNOWN"
+            "ACTIVE_RECORDED; invitation unavailable, custody UNKNOWN"
         }
     } else if read_release(&directory.join("released"), &transaction).is_some() {
         "SOURCE_RELEASED; destination activation UNKNOWN; source must not resume"
-    } else if record_matches(&directory.join("prepared"), &expected) {
+    } else if prepared.is_some() {
         "PREPARED; source release unproved; activation forbidden"
     } else {
         "INTENT; source release unproved; activation forbidden"

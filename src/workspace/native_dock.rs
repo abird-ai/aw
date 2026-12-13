@@ -138,11 +138,19 @@ fn send(stream: &mut UnixStream, value: &Reply) -> io::Result<()> {
     encoded.push(b'\n');
     stream.write_all(&encoded)
 }
-fn request(reader: &mut BufReader<UnixStream>, max: usize) -> io::Result<Option<Vec<u8>>> {
+// Partial bytes do not buy a new heartbeat window, even on a busy socket.
+fn request(
+    reader: &mut BufReader<UnixStream>,
+    max: usize,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
-    let started = Instant::now();
-    loop {
-        match reader.fill_buf() {
+    while Instant::now() < deadline {
+        let chunk = reader.fill_buf();
+        if Instant::now() >= deadline {
+            break;
+        }
+        match chunk {
             Ok([]) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -176,16 +184,14 @@ fn request(reader: &mut BufReader<UnixStream>, max: usize) -> io::Result<Option<
                 if line.is_empty() {
                     return Ok(None);
                 }
-                if started.elapsed() >= HEARTBEAT_TTL {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "incomplete native input frame",
-                    ));
-                }
             }
             Err(error) => return Err(error),
         }
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "native frame deadline",
+    ))
 }
 fn serve(
     mut stream: UnixStream,
@@ -193,23 +199,16 @@ fn serve(
     invite: &Invite,
     persistent: bool,
 ) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    aw_platform::fd_transfer::peer_pid(&stream)?;
     stream.set_read_timeout(Some(Duration::from_millis(130)))?;
     stream.set_write_timeout(Some(Duration::from_millis(850)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let until = Instant::now() + Duration::from_secs(4);
+    let until = Instant::now() + HEARTBEAT_TTL;
     let hello = loop {
-        match request(&mut reader, 256)? {
-            Some(value) => {
-                break serde_json::from_slice::<Request>(&value)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-            }
-            None if Instant::now() < until => {}
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "no explicit terminal hello",
-                ))
-            }
+        if let Some(value) = request(&mut reader, 256, until)? {
+            break serde_json::from_slice::<Request>(&value)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         }
     };
     if let Request::Stop { ticket } = &hello {
@@ -296,12 +295,12 @@ fn serve(
             terminal: invite.terminal.clone(),
         },
     )?;
-    let mut last_seen = Instant::now();
+    let mut deadline = Instant::now() + HEARTBEAT_TTL;
     let mut detached_by_request = false;
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
     let mut last_version = None;
     loop {
-        if pool.is_shutting_down() || last_seen.elapsed() > HEARTBEAT_TTL {
+        if pool.is_shutting_down() || Instant::now() >= deadline {
             break;
         }
         // A separately broker-owned PTY ends with its original child.
@@ -320,28 +319,25 @@ fn serve(
             break;
         }
         if last_frame.elapsed() >= FRAME_INTERVAL {
-            let snapshot = match pool.snapshot_docked(&lease, 0) {
-                Ok(snapshot) => snapshot,
+            match pool.snapshot_docked(&lease, last_version) {
+                Ok(Some(snapshot)) => {
+                    last_version = Some(snapshot.version);
+                    send(&mut stream, &Reply::Frame { snapshot })?;
+                }
+                Ok(None) => {}
                 Err(_) => break,
-            };
-            if last_version != Some(snapshot.version)
-                || last_frame.elapsed() >= Duration::from_secs(1)
-            {
-                send(
-                    &mut stream,
-                    &Reply::Frame {
-                        snapshot: snapshot.clone(),
-                    },
-                )?;
-                last_version = Some(snapshot.version);
             }
             last_frame = Instant::now();
         }
-        match request(&mut reader, MAX_CLIENT) {
+        match request(&mut reader, MAX_CLIENT, deadline) {
             Ok(Some(frame)) => {
                 let request = serde_json::from_slice::<Request>(&frame)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                last_seen = Instant::now();
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                deadline = now + HEARTBEAT_TTL;
                 match request {
                     Request::Heartbeat => {}
                     Request::Resize { rows, cols } => {
@@ -375,7 +371,14 @@ fn serve(
                 }
             }
             Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
             Err(error) => return Err(error),
         }
     }
@@ -512,32 +515,17 @@ fn read_invite(path: &Path) -> Result<Invite> {
     let parent = path
         .parent()
         .ok_or(Error::Denied("invalid invitation directory"))?;
-    let folder = fs::symlink_metadata(parent).map_err(|error| fail(error.to_string()))?;
-    if !meta.file_type().is_file()
-        || !folder.file_type().is_dir()
-        || meta.mode() & 0o077 != 0
-        || folder.mode() & 0o077 != 0
-        || meta.uid() != folder.uid()
-        || meta.len() > 4096
-        || meta.len() == 0
-    {
+    aw_platform::validate_private_dir(parent)?;
+    if !meta.is_file() || meta.len() > 4096 || meta.len() == 0 {
         return Err(Error::Denied(
             "native invitation must be private and bounded",
         ));
     }
     // Refuse a pathname swapped between metadata checks and opening the
     // invitation. Read from the *opened inode* with a hard 4096-byte cap.
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(Error::Io)?;
-    let opened = file.metadata().map_err(Error::Io)?;
-    if !opened.is_file()
-        || opened.dev() != meta.dev()
-        || opened.ino() != meta.ino()
-        || opened.uid() != folder.uid()
-        || opened.mode() & 0o077 != 0
-    {
+    let file = aw_platform::open_private_existing(path, false)?;
+    let opened = file.metadata()?;
+    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
         return Err(Error::Denied("native invitation identity replaced"));
     }
     let mut bytes = Vec::with_capacity(opened.len() as usize);
@@ -561,6 +549,29 @@ fn read_invite(path: &Path) -> Result<Invite> {
     Ok(invitation)
 }
 
+// Attach and Stop both disclose the one-use ticket. Check the connected
+// peer first, not just the private path where we found the invitation.
+fn contact_owner(invite: &Invite, request_body: &Request) -> Result<(UnixStream, Reply)> {
+    let mut stream = UnixStream::connect(&invite.socket)?;
+    #[cfg(target_os = "linux")]
+    migration::check_peer(invite, aw_platform::fd_transfer::peer_pid(&stream)?)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(130)))?;
+    let mut data = serde_json::to_vec(request_body).map_err(|e| fail(e.to_string()))?;
+    data.push(b'\n');
+    stream.write_all(&data)?;
+    // Do not prefetch the first streamed snapshot before Tokio takes over.
+    let mut reader = BufReader::with_capacity(1, stream);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(line) = request(&mut reader, 4096, until)? {
+            let reply = serde_json::from_slice(&line)
+                .map_err(|_| Error::Denied("invalid native docking owner reply"))?;
+            return Ok((reader.into_inner(), reply));
+        }
+    }
+}
+
 async fn send_async(
     writer: &mut tokio::io::WriteHalf<tokio::net::UnixStream>,
     request: Request,
@@ -570,7 +581,10 @@ async fn send_async(
         return Err(Error::Denied("native control request too large"));
     }
     data.push(b'\n');
-    writer.write_all(&data).await.map_err(Error::Io)
+    tokio::time::timeout(HEARTBEAT_TTL, writer.write_all(&data))
+        .await
+        .map_err(|_| Error::Denied("native PTY write outcome unknown; no input replayed"))?
+        .map_err(Error::Io)
 }
 
 /// An untrusted or malformed owner frame must not allocate unbounded memory.
@@ -633,33 +647,13 @@ pub fn attach(invitation_path: &Path) -> Result<u8> {
         ));
     }
     let invitation = read_invite(invitation_path)?;
-    let mut stream = UnixStream::connect(&invitation.socket).map_err(Error::Io)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(Error::Io)?;
-    let hello = serde_json::to_vec(&Request::Hello {
-        version: PROTOCOL,
-        ticket: invitation.ticket,
-    })
-    .map_err(|error| fail(error.to_string()))?;
-    stream.write_all(&hello).map_err(Error::Io)?;
-    stream.write_all(b"\n").map_err(Error::Io)?;
-    // Consume exactly one reply line. Avoid a BufReader that might prefetch
-    // and discard the first streamed snapshot before Tokio takes over.
-    let mut first = Vec::new();
-    loop {
-        let mut byte = [0_u8; 1];
-        stream.read_exact(&mut byte).map_err(Error::Io)?;
-        if byte[0] == b'\n' {
-            break;
-        }
-        if first.len() == 4096 {
-            return Err(Error::Denied("native docking admission exceeds bound"));
-        }
-        first.push(byte[0]);
-    }
-    let reply: Reply = serde_json::from_slice(&first)
-        .map_err(|_| Error::Denied("invalid native docking owner reply"))?;
+    let (stream, reply) = contact_owner(
+        &invitation,
+        &Request::Hello {
+            version: PROTOCOL,
+            ticket: invitation.ticket.clone(),
+        },
+    )?;
     match reply {
         Reply::Ready { version, terminal }
             if version == PROTOCOL && terminal == invitation.terminal => {}
@@ -672,7 +666,8 @@ pub fn attach(invitation_path: &Path) -> Result<u8> {
     }
     // The invitation's one-use proof is now consumed by the *original*
     // retained Pool, not by another shell or a parallel Agent owner.
-    stream.set_read_timeout(None).map_err(Error::Io)?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
     stream.set_nonblocking(true).map_err(Error::Io)?;
     let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -905,9 +900,13 @@ mod tests {
         .unwrap();
         socket.write_all(&request).unwrap();
         socket.write_all(b"\n").unwrap();
-        let response = super::request(&mut BufReader::new(socket), 4096)
-            .unwrap()
-            .unwrap();
+        let response = super::request(
+            &mut BufReader::new(socket),
+            4096,
+            Instant::now() + HEARTBEAT_TTL,
+        )
+        .unwrap()
+        .unwrap();
         assert!(matches!(
             serde_json::from_slice::<Reply>(&response).unwrap(),
             Reply::Error { .. }
@@ -972,7 +971,9 @@ mod tests {
             .write_all(b"{\"op\":\"hello\",\"version\":1,\"ticket\":\"f\"}\n")
             .unwrap();
         let mut reader = BufReader::new(invalid);
-        let line = request(&mut reader, 8192).unwrap().unwrap();
+        let line = request(&mut reader, 8192, Instant::now() + HEARTBEAT_TTL)
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             serde_json::from_slice::<Reply>(&line).unwrap(),
             Reply::Error { .. }
@@ -997,7 +998,9 @@ mod tests {
         socket.write_all(&hello).unwrap();
         socket.write_all(b"\n").unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
-        let admission = request(&mut reader, 8192).unwrap().unwrap();
+        let admission = request(&mut reader, 8192, Instant::now() + HEARTBEAT_TTL)
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             serde_json::from_slice::<Reply>(&admission).unwrap(),
             Reply::Ready { version: 1, .. }
@@ -1015,7 +1018,9 @@ mod tests {
         .unwrap();
         socket.write_all(&request_bytes).unwrap();
         socket.write_all(b"\n").unwrap();
-        let received = request(&mut reader, MAX_WIRE).unwrap().unwrap();
+        let received = request(&mut reader, MAX_WIRE, Instant::now() + HEARTBEAT_TTL)
+            .unwrap()
+            .unwrap();
         let Reply::Frame { snapshot } = serde_json::from_slice::<Reply>(&received).unwrap() else {
             panic!("receiver must read a real original PTY snapshot")
         };

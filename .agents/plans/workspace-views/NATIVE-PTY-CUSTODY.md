@@ -22,8 +22,10 @@ Current continuation of [migration prerequisites](LIVE-PTY-MIGRATION.md) and
   Success requires observed process exit. Disowned/escaped descendants may
   survive; shell exit is not whole-job termination.
 - `aw workspace persistent inspect DIRECTORY` is read-only. It reports recorded
-  intent/preparation/release/activation. An activation record never proves
-  perpetual process liveness; connecting checks the current endpoint.
+  intent/preparation/release/activation without connecting or consuming a ticket.
+  The broker locks the original `prepared` record before announcing readiness.
+  After a crash, a stale `active` record and invitation cannot establish current
+  custody. Lock contention alone never proves responsiveness or shell liveness.
 
 ## Custody transaction
 
@@ -76,8 +78,11 @@ Current continuation of [migration prerequisites](LIVE-PTY-MIGRATION.md) and
 - After validated preparation, errors retain transaction/release diagnosis.
   Cleanup follows an observed normal shell exit/explicit successful stop;
   wrong-recipient/reused endpoints cannot become generic directory cleaners.
-- Broker loss never reactivates the source or replays input. Its record may
-  remain stale. There is no broker-SIGKILL/reboot execution-restoration promise.
+- Broker loss never reactivates the source or replays input. Linux attach and
+  stop check the connected peer's UID and, for a migration, its PID and terminal
+  against the signed transaction before sending the invitation proof. This is
+  a mismatch check, not PID-based authority to signal or restore a process.
+  There is no broker-SIGKILL/reboot execution-restoration promise.
 - Adopted lifecycle uses exact-pidfd TERM/KILL and non-consuming exit observation.
   Sibling brokerage does not confer parentage. Preserve unavailable exit status;
   never steal the original parent's wait receipt. Linux reparents on source exit.
@@ -104,11 +109,15 @@ Current continuation of [migration prerequisites](LIVE-PTY-MIGRATION.md) and
   still alive. A new attachment verified the broker PID/UID via `SO_PEERCRED`
   and continued the original terminal ID, Bash PID and parser. The original
   source did not regain input; the test ended with an explicit broker stop.
-  Only the attachment expired, not the signed custody transaction.
+  Only the attachment expired, not the signed custody transaction. A split
+  input frame completed after the four-second deadline used to reach the
+  original child (`X` before its DSR reply); it now expires with the attachment.
 - [x] `tests/native_migration_protocol.py`: 26 real-process scenarios covering
   wrong version/root/Actor/site/terminal/epoch/hash/master/pidfd/proof/peer,
   bounded/incomplete frames, absent/forged/stale release, lost/duplicate ACK,
   receiver loss and source death at intent/escrow/prepared/released boundaries.
+  After broker SIGKILL, inspection retained `ACTIVE_RECORDED` with custody
+  `UNKNOWN`; a different process at the same private path received no Stop proof.
 - [x] Pinned split Rust: **1,731 passed, 4 existing ignored**; Node **174**,
   web-only Rust **139**; platform/terminal/CLI strict all-target Clippy,
   formatting, minimal/Workspace checks and `aw 0.15.0` build passed.
