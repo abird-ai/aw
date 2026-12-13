@@ -202,20 +202,6 @@ fn canonical_agent_ref(domain: &str, identity: &str, project: &str, agent: &str)
     format!("/d:{domain}/i:{identity}/p:{project}/a:{agent}")
 }
 
-fn key_for_ref_in(connection: &Connection, canonical_ref: &str) -> Result<(String, String)> {
-    let row = db(connection
-        .query_row(
-            "SELECT session_id,branch_id
-             FROM agent_state_current
-             WHERE '/d:' || domain_handle || '/i:' || identity_handle ||
-                   '/p:' || project_handle || '/a:' || agent_handle = ?1",
-            [canonical_ref],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional())?;
-    row.ok_or(Error::Denied("Agent ref is unavailable or not authorized"))
-}
-
 fn canonical_current_agent(context: &AgentCreateContext) -> Result<Option<AgentRef>> {
     let Some(reference) = context.current_agent_ref.as_deref() else {
         return Ok(None);
@@ -509,7 +495,7 @@ fn parent_if_visible(
     let Some(parent) = parent else {
         return Ok(None);
     };
-    let (session, branch) = key_for_ref_in(connection, &parent)?;
+    let (session, branch) = agent_owner::key_for_ref(connection, &parent)?;
     match agent_owner::authorize_permission(
         connection,
         actor,
@@ -553,7 +539,7 @@ pub(crate) fn snapshot_in(
     actor: &PrincipalId,
     canonical_ref: &str,
 ) -> Result<AgentSnapshot> {
-    let (session, branch) = key_for_ref_in(connection, canonical_ref)?;
+    let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
     let agent = agent_owner::AgentKey::new(&session, &branch);
     let access =
         agent_owner::authorize_permission(connection, actor, agent, AgentPermission::View)?;
@@ -718,7 +704,7 @@ fn authorize_host_origin_in(
     actor: &PrincipalId,
     origin_ref: &str,
 ) -> Result<()> {
-    let (session, branch) = key_for_ref_in(connection, origin_ref)?;
+    let (session, branch) = agent_owner::key_for_ref(connection, origin_ref)?;
     agent_owner::authorize_permission(
         connection,
         actor,
@@ -735,9 +721,18 @@ impl SessionStore {
         origin_ref: &str,
         read: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        self.read_agent_snapshot(|tx| {
+            authorize_host_origin_in(tx, actor, origin_ref)?;
+            read(tx)
+        })
+    }
+
+    pub(crate) fn read_agent_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        authorize_host_origin_in(&tx, actor, origin_ref)?;
         let value = read(&tx)?;
         db(tx.commit())?;
         Ok(value)
@@ -857,8 +852,7 @@ impl SessionStore {
 
     /// Pure authoritative Agent read by canonical ref.
     pub fn agent_get(&self, actor: &PrincipalId, canonical_ref: &str) -> Result<AgentSnapshot> {
-        let connection = self.connection()?;
-        snapshot_in(&connection, actor, canonical_ref)
+        self.read_agent_snapshot(|tx| snapshot_in(tx, actor, canonical_ref))
     }
 
     /// Exact structural binding for trusted host composition, not an
@@ -868,17 +862,12 @@ impl SessionStore {
         actor: &PrincipalId,
         canonical_ref: &str,
     ) -> Result<aw_agent_core::AgentExecutionBinding> {
-        let connection = self.connection()?;
-        let (session, branch) = agent_owner::key_for_ref(&connection, canonical_ref)?;
-        let key = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&connection, actor, key, AgentPermission::View)?;
-        let reference = agent_owner::canonical_ref(&connection, key)?;
-        if reference != canonical_ref {
-            return Err(Error::Denied(
-                "host binding requires an exact canonical Agent",
-            ));
-        }
-        aw_agent_core::AgentExecutionBinding::from_trusted_host(reference, session, branch)
+        self.read_agent_snapshot(|connection| {
+            let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
+            let key = agent_owner::AgentKey::new(&session, &branch);
+            agent_owner::authorize_permission(connection, actor, key, AgentPermission::View)?;
+            aw_agent_core::AgentExecutionBinding::from_trusted_host(canonical_ref, session, branch)
+        })
     }
 
     /// Bounded project-scoped Agent enumeration. after is the canonical ref
@@ -890,8 +879,7 @@ impl SessionStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AgentSnapshot>> {
-        let connection = self.connection()?;
-        Self::agent_list_in(&connection, actor, project_ref, after, limit)
+        self.read_agent_snapshot(|tx| Self::agent_list_in(tx, actor, project_ref, after, limit))
     }
 
     fn agent_list_in(
@@ -906,13 +894,14 @@ impl SessionStore {
         }
         let project = parse_project_ref(project_ref)?;
         let mut cursor = if let Some(reference) = after {
+            let (session, branch) = agent_owner::key_for_ref_optional(connection, reference)?
+                .ok_or(Error::Denied("Agent list cursor is unavailable"))?;
             let row: Option<(i64, String, String, String, String)> = db(connection
                 .query_row(
                     "SELECT created_at,agent_handle,domain_handle,identity_handle,project_handle
                      FROM agent_state_current
-                     WHERE '/d:' || domain_handle || '/i:' || identity_handle ||
-                           '/p:' || project_handle || '/a:' || agent_handle = ?1",
-                    [reference],
+                     WHERE session_id=?1 AND branch_id=?2",
+                    params![session, branch],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -948,7 +937,7 @@ impl SessionStore {
                 "SELECT created_at,agent_handle
                  FROM agent_state_current
                  WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
-                   AND (created_at>?4 OR (created_at=?4 AND agent_handle>?5))
+                   AND (created_at,agent_handle)>(?4,?5)
                  ORDER BY created_at,agent_handle
                  LIMIT ?6",
             ))?;
@@ -1016,7 +1005,7 @@ impl SessionStore {
     ) -> Result<Option<String>> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        let (session, branch) = key_for_ref_in(&tx, reference)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
         agent_owner::authorize_permission(
             &tx,
             actor,
@@ -1197,7 +1186,7 @@ impl SessionStore {
                     &context.binding,
                     requested_sandbox,
                 )?;
-                let (session, branch) = key_for_ref_in(&tx, &parent_ref)?;
+                let (session, branch) = agent_owner::key_for_ref(&tx, &parent_ref)?;
                 agent_owner::authorize_permission(
                     &tx,
                     actor,
@@ -1301,7 +1290,7 @@ impl SessionStore {
                     &context.binding,
                     requested_sandbox,
                 )?;
-                let (session, branch) = key_for_ref_in(&tx, &parent_ref)?;
+                let (session, branch) = agent_owner::key_for_ref(&tx, &parent_ref)?;
                 if session != parent_session || branch != parent_branch {
                     return Err(Error::Conflict(
                         "current Agent identity changed before create preparation",
@@ -1421,7 +1410,7 @@ impl SessionStore {
                     (request_id, context.current_agent_ref.as_deref())
                 {
                     validate_host_request_id(request_id)?;
-                    let (session, branch) = key_for_ref_in(&tx, origin)?;
+                    let (session, branch) = agent_owner::key_for_ref(&tx, origin)?;
                     if agent_create_preparation_in(&tx, &session, &branch, request_id)?.is_some() {
                         return Err(Error::Conflict(
                             "Agent create request is non-retryable; inspect its prepared receipt",
@@ -1621,7 +1610,7 @@ impl SessionStore {
         if let Some(origin_ref) = origin_ref {
             authorize_host_origin_in(&tx, actor, origin_ref)?;
         }
-        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
         Self::set_agent_title_in(
             &tx,
             actor,
@@ -1677,7 +1666,7 @@ impl SessionStore {
         if let Some(origin_ref) = origin_ref {
             authorize_host_origin_in(&tx, actor, origin_ref)?;
         }
-        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Manage)?;
         let (rev, changed) = agent_owner::set_admission(
@@ -1726,7 +1715,7 @@ impl SessionStore {
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        let (session, branch) = key_for_ref_in(connection, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(connection, actor, agent, AgentPermission::Control)?;
         let revision = agent_owner::revision(connection, agent)?;
@@ -1762,7 +1751,7 @@ impl SessionStore {
         if let Some(origin_ref) = origin_ref {
             authorize_host_origin_in(&tx, actor, origin_ref)?;
         }
-        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Control)?;
         let before = agent_owner::revision(&tx, agent)?;
@@ -1809,7 +1798,7 @@ impl SessionStore {
     ) -> Result<AgentSnapshot> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
         agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Control)?;
         let (lifecycle, _) = agent_owner::lifecycle(&tx, agent)?;
@@ -1870,7 +1859,7 @@ impl SessionStore {
         actor: &PrincipalId,
         canonical_ref: &str,
     ) -> Result<AgentAccessSnapshot> {
-        let (session, branch) = key_for_ref_in(connection, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
         agent_owner::access_snapshot(
             connection,
             actor,
@@ -1910,7 +1899,7 @@ impl SessionStore {
         if let Some(origin_ref) = origin_ref {
             authorize_host_origin_in(&tx, actor, origin_ref)?;
         }
-        let (session, branch) = key_for_ref_in(&tx, canonical_ref)?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
         Self::agent_access_set_in(
             &tx,
             actor,
@@ -2129,6 +2118,19 @@ mod tests {
         assert!(listed
             .iter()
             .any(|candidate| candidate.canonical_ref == created.canonical_ref));
+        let cursor = &listed[0].canonical_ref;
+        assert_eq!(
+            store
+                .agent_list(&actor, &project_ref, Some(cursor), 16)
+                .unwrap(),
+            listed[1..],
+        );
+        assert!(matches!(
+            store.agent_list(&actor, &redirected_project, Some(cursor), 16),
+            Err(Error::Denied(
+                "Agent list cursor belongs to another Project"
+            ))
+        ));
 
         let edited = store
             .agent_edit(
@@ -2480,7 +2482,7 @@ mod tests {
             .unwrap();
         let connection = store.connection().unwrap();
         let (child_session, child_branch) =
-            key_for_ref_in(&connection, &created.canonical_ref).unwrap();
+            agent_owner::key_for_ref(&connection, &created.canonical_ref).unwrap();
         let queue = actor_queue::events(&connection, &child_session).unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].state, crate::QueueState::Pending);
@@ -2637,7 +2639,8 @@ mod tests {
         );
         {
             let connection = store.connection().unwrap();
-            let (session, _) = key_for_ref_in(&connection, &keyed_task.canonical_ref).unwrap();
+            let (session, _) =
+                agent_owner::key_for_ref(&connection, &keyed_task.canonical_ref).unwrap();
             let facts = actor_queue::events(&connection, &session).unwrap();
             assert_eq!(facts.len(), 1);
             assert_eq!(
@@ -2850,7 +2853,8 @@ mod tests {
                 true,
             )
             .unwrap();
-            let (session, branch) = key_for_ref_in(&tx, &keyed_task.canonical_ref).unwrap();
+            let (session, branch) =
+                agent_owner::key_for_ref(&tx, &keyed_task.canonical_ref).unwrap();
             intent.record_in(&tx, &session, &branch).unwrap();
             tx.commit().unwrap();
         }

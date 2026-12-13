@@ -980,28 +980,10 @@ impl SessionStore {
             crate::validate_agent_handle_component(value)?;
         }
         let canonical_ref = agent_ref(domain_handle, identity_handle, project_handle, agent_handle);
-        let connection = self.connection()?;
-        let candidate: Option<(String, String)> = db(connection
-            .query_row(
-                "SELECT session_id,branch_id
-                 FROM job_exposure_current
-                 WHERE kind='agent' AND generation='' AND canonical_ref=?1
-                   AND state='published'",
-                [&canonical_ref],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional())?;
-        let (session_id, branch_id) =
-            candidate.ok_or(Error::Denied("Agent ref is unavailable or not authorized"))?;
-        let binding = crate::agent_binding_in(&connection, actor, &session_id, &branch_id)?;
-        if binding.domain_handle != domain_handle
-            || binding.identity_handle != identity_handle
-            || binding.project_handle != project_handle
-            || binding.agent_handle != agent_handle
-        {
-            return Err(Error::Denied("Agent ref is unavailable or not authorized"));
-        }
-        Ok(binding)
+        self.read_agent_snapshot(|tx| {
+            let (session, branch) = crate::agent_owner::key_for_ref(tx, &canonical_ref)?;
+            agent_binding_in(tx, actor, &session, &branch)
+        })
     }
 
     /// Live Store seek in descending exposure order. Each call reads one snapshot;
@@ -1572,6 +1554,21 @@ mod tests {
                 8,
             )
             .unwrap();
+        // A wrong indexed candidate must not retarget a read, even for a
+        // caller with View on both Agents. No fallback namespace scan.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE job_exposure_current SET session_id=?2,branch_id=?3
+             WHERE kind='agent' AND generation='' AND canonical_ref=?1",
+                params![first_ref, second_session.id, second_branch.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.agent_get(&actor, &first_ref),
+            Err(Error::Storage(_))
+        ));
         let repair = {
             let mut connection = store.connection().unwrap();
             connection

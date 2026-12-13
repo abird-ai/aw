@@ -791,27 +791,26 @@ pub(crate) fn key_for_ref_optional(
     connection: &Connection,
     reference: &str,
 ) -> Result<Option<(String, String)>> {
-    let candidate: Option<(String, String)> = db(connection
-        .query_row(
-            "SELECT session_id,branch_id FROM job_exposure_current
-             WHERE kind='agent' AND generation='' AND state='published' AND canonical_ref=?1",
-            [reference],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional())?;
-    let Some(candidate) = candidate else {
+    // Seek the published key, then verify the exact owner in the same read.
+    // Never use a derived row on its own, or scan the namespace by concatenation.
+    let mut query = db(connection.prepare_cached(
+        "SELECT e.session_id,e.branch_id,
+                e.canonical_ref=('/d:' || a.domain_handle || '/i:' || a.identity_handle ||
+                                 '/p:' || a.project_handle || '/a:' || a.agent_handle)
+         FROM job_exposure_current e
+         LEFT JOIN agent_state_current a USING(session_id,branch_id)
+         WHERE e.kind='agent' AND e.generation='' AND e.state='published' AND e.canonical_ref=?1",
+    ))?;
+    let mut rows = db(query.query([reference]))?;
+    let Some(row) = db(rows.next())? else {
         return Ok(None);
     };
-    let actual = canonical_ref(
-        connection,
-        AgentKey::new(candidate.0.as_str(), candidate.1.as_str()),
-    )?;
-    if actual != reference {
+    if db(row.get::<_, Option<bool>>(2))? != Some(true) {
         return Err(Error::Storage(
             "Agent exposure canonical ref disagrees with authoritative owner state",
         ));
     }
-    Ok(Some(candidate))
+    Ok(Some((db(row.get(0))?, db(row.get(1))?)))
 }
 
 pub(crate) fn key_for_ref(connection: &Connection, reference: &str) -> Result<(String, String)> {

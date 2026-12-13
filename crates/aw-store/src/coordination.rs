@@ -1620,8 +1620,24 @@ mod tests {
         let backup = path.with_extension("backup.sqlite3");
         let store = SessionStore::open(&path).unwrap();
         let actor = actor();
-        store.create(&actor, "before backup", binding()).unwrap();
+        let (session, branch) = store.create(&actor, "before backup", binding()).unwrap();
+        let reference = crate::agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            crate::agent_owner::AgentKey::new(&session.id, &branch.id),
+        )
+        .unwrap();
+        let held = store
+            .agent_admission(&actor, &reference, crate::AgentAdmission::Held, None)
+            .unwrap();
         store.backup(&backup).unwrap();
+        store
+            .agent_admission(
+                &actor,
+                &reference,
+                crate::AgentAdmission::Open,
+                Some(held.rev),
+            )
+            .unwrap();
         store.create(&actor, "after backup", binding()).unwrap();
         assert_eq!(store.list(&actor).unwrap().len(), 2);
 
@@ -1631,6 +1647,7 @@ mod tests {
 
         assert_eq!(store.local_process_info().unwrap().store_generation, 2);
         assert_eq!(store.list(&actor).unwrap().len(), 1);
+        assert_eq!(store.agent_get(&actor, &reference).unwrap(), held);
         assert!(matches!(
             stale.local_process_info(),
             Err(Error::Conflict(message)) if message.contains("store generation changed")

@@ -2944,7 +2944,7 @@ fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
             34 => migrate_remote_view_trust(c)?,
             35 => migrate_runtime_admission_indexes(c)?,
             36 => migrate_job_exposure_repair(c)?,
-            37 => migrate_agent_owner(c)?,
+            37 => db(stage_agent_owner(c)?.commit())?,
             38 => migrate_domain_principals(c)?,
             39 => migrate_history_owner(c)?,
             40 => migrate_sandbox_owner(c)?,
@@ -3146,7 +3146,7 @@ fn migrate_job_exposure_repair(c: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate_agent_owner(c: &mut Connection) -> Result<()> {
+fn stage_agent_owner(c: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
     let lease_changed = db(tx.execute(
         "UPDATE migration_lease
@@ -3206,8 +3206,7 @@ fn migrate_agent_owner(c: &mut Connection) -> Result<()> {
         [now()],
     ))?;
     db(tx.pragma_update(None, "user_version", 38))?;
-    db(tx.commit())?;
-    Ok(())
+    Ok(tx)
 }
 
 fn migrate_domain_principals(c: &mut Connection) -> Result<()> {
@@ -8280,7 +8279,8 @@ mod phase5_agent_binding_regressions {
 
     #[test]
     fn v37_agent_owner_migration_seeds_exact_revision_title_and_direct_access() {
-        let store = SessionStore::in_memory().unwrap();
+        let temp = crate::harness_binding::tests::PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
         let owner = PrincipalId::new("internal:fixture:v38-owner").unwrap();
         let member = PrincipalId::new("internal:fixture:v38-member").unwrap();
         let (session, branch) = store.create(&owner, "before cutover", binding()).unwrap();
@@ -8325,7 +8325,27 @@ mod phase5_agent_binding_regressions {
         )
         .unwrap();
 
-        migrate_agent_owner(&mut c).unwrap();
+        // A second connection sees v37 throughout the seed, but cannot write it.
+        let legacy = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+        legacy.busy_timeout(Duration::ZERO).unwrap();
+        let version = || {
+            legacy
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let tx = stage_agent_owner(&mut c).unwrap();
+        assert_eq!(version(), 37);
+        assert!(matches!(
+            db(legacy.execute(
+                "UPDATE sessions SET title='raced' WHERE id=?1",
+                [&session.id]
+            )),
+            Err(Error::Conflict(SQLITE_BUSY))
+        ));
+        tx.rollback().unwrap();
+        assert_eq!(version(), 37);
+        stage_agent_owner(&mut c).unwrap().commit().unwrap();
+        assert_eq!(version(), 38);
         assert_eq!(
             c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),

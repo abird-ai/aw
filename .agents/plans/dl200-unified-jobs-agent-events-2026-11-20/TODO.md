@@ -2229,6 +2229,18 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped source recovery (#119, `d5d92d62`):** `job-3914-1500` exited 0; 13/13 locked/offline tests passed. Four Git fixtures covered exact clean/dirty capture (including gitlinks), restoring the captured tree without exposing the synthetic HEAD, and reconciling an interrupted derive without replay. Seven Store tests covered checkpoint capture/restore/restart (4), named construction dependencies, complete-set mutation barriers and exclusive driver maintenance with unresolved custody. Both private stdio fixtures passed: configured construction/retention and, with `sqlite3` and explicit `--ignored`, recovery/abandonment of the original encrypted empty-baseline task. Strict Clippy passed for the Git source driver, Store and CLI stdio test. No production code changed. This qualifies local recovery under the existing approvals, not broader source-bearing/cross-Domain authority, Project retirement grants, Vault dispatch or physical containment.
 - [~] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
       their own high-water and ancestor-fenced tree traversal.
+  - **13 December, indexed ownership:** host exact reads, mutations and
+    list cursors seek the published key and verify the original Agent in
+    one indexed join. Lookup never falls back to a scan. Direct reads
+    snapshot access with state; Project paging seeks the creation tuple.
+    A wrong candidate failed despite View on both Agents. The v37 disk
+    fixture's second connection saw v37 but could not write during seeding;
+    rollback retained v37, commit exposed v38 with both branches and ACLs.
+    Separately, current-schema backup/restore recovered the exact Held
+    snapshot and fenced the old handle. Store 68 library + 10 integration
+    tests passed locked/offline, including projection catch-up, cursor
+    resumption, ancestor withdrawal and Event disclosure. Strict Store
+    Clippy and scoped format/diff passed; no new schema or wait change.
   - **2026-12-13, disclosure scale and traversal:** charge source input work
     before deduplication or creating a ceiling, bound unique roots per walk,
     seal each Session/policy revision once and hash borrowed fact references.
@@ -2485,9 +2497,9 @@ the grouped phase gates in `IMPLEMENTATION.md` instead.
       16/16. Strict AW root + dotlink all-target/all-feature Clippy, test-graph checks, fmt/diff are
       green. Publication/repin is complete; real Bubblewrap and Windows-native qualification were
       explicitly deferred by the user and no longer block Phase 1.
-- [~] Phase 1/4: StoreScope/StorePos foundation live; remaining work is exclusive Agent-state
-      activation + exact indexed lookup, scalable live-authority-rechecked DisclosureManifest, and
-      StoreScope-bound/gap-safe/path-reauthorized high-water `jobs_list` cursor pages with swap
-      catch-up and race-free revision waits.
+- [~] Phase 1/4: exclusive activation, indexed ownership, bounded shared disclosure,
+      StoreScope-bound high-water pages, swap catch-up and ancestor rechecks qualified
+      above. Agent revision and finite settlement waits are distinct. Positive finite
+      `jobs_get` still needs a contract decision before full acceptance.
 - [x] Phase 2: gap-free Event projection progress, authority-scoped EventStore affinity, same-store Event→Agent Input transaction boundary, source-first candidate-oblivious retryable auth-unavailable with external authority fence semantics, exact source-owner delivery cutover rev + legacy accepted-input provenance sidecars, subscription/admission race linearization and explicit cross-store refusal/rebaseline.
 - [~] Phase 3: durable DriverKey + artifact-schema/recovery vocabulary, staged SourceDriver leaf, v55 named binding persistence/startup compatibility, Git clean/dirty capture/private retention/inspection/gitlinks and isolated Prepared restore, v56 immutable checkpoint/source storage and trusted history-only replay, v57 indexed construction receipt/Prepared source custody and unresolved dependency resolution, plus Store-local complete-set source mutation barriers, receipt-bound checkpoint capture preparation, exact restart inspection/recovery, evidence-fenced atomic checkpoint publication/replay, receipt-bound non-destructive restore preparation/inspection, atomic held Agent/Sandbox restore publication, v58 independent SandboxGrant evidence/source preflight, typed SandboxDriver/fenced host source-effect handoff, original PipeProcess source-aware host composition, direct ToolStarted/ToolFinished-linked custody/recovery, pinned native single-source route/deferred post-journal settlement, concrete Git materialization resolution, root-free native registration, live native source approval, explicit Actor host selection, quiescent metadata-only binding mutation, checkpoint retirement/retained-anchor reconciliation and source-bearing Sandbox logical close/retained-layout fencing and trusted closed-Sandbox materialization reconciliation and exact managed Git restore-materialization release/original Applied restore provenance and metadata-only fresh baseline restore/empty Auto capture and unpublished capture/restore candidate reconciliation and shared custom initial history ACL construction and captured-source restore initial-task custody/publication and task-only baseline restore/recovery and fenced Git checkpoint capture/restore/retention reconciliation, managed closed-Sandbox retirement, effectful versioned baseline restore host composition, v59 Agent VaultGrant references and staged VaultProvider leaf with actual local signing broker and fenced derived Process proof projection, plus interrupted source-effect custody recovery and worker-owned native/finite Process quiescence are live; remaining work is production source-root activation and broader live source-aware execution/recovery, production approval provisioning, complete source-aware Job/Process dispatch and containment, broader Run-hazard reconciliation and production physical recovery proof acquisition, final-source removal/effectful structural mutation, remaining partial/scratch and production candidate/retention cleanup, effectful fresh baseline materialization, concrete provider fences, full contextual replay/preflight ordering, remaining Vault projections/dispatch and host RPCs (configured signing local activation and redacted list/set landed).
