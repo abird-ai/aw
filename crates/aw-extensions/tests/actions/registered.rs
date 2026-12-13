@@ -4,7 +4,7 @@ use aw_agent_core::{
     PrincipalId, Tool, ToolContext, ToolEffect, ToolFuture, ToolSpec,
 };
 
-struct Inert(&'static str);
+struct Inert(&'static str, Option<bool>);
 impl Tool for Inert {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
@@ -15,7 +15,8 @@ impl Tool for Inert {
         }
     }
     fn is_available(&self) -> bool {
-        panic!("registration inspection must not probe Tools")
+        self.1
+            .expect("registration inspection must not probe Tools")
     }
     fn validate(&self, _: &Value) -> aw_agent_core::Result<()> {
         panic!("unexpected Tool validation")
@@ -68,7 +69,7 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
             "metrics",
             4,
             ComponentVersion::new("r2", 1).unwrap(),
-            Arc::new(Inert(name)),
+            Arc::new(Inert(name, None)),
         )
     };
     let (count, private) = registry
@@ -83,7 +84,7 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
     registry.bind_tool(&private, &mut agent).unwrap();
     agent
         .register_source_tool(
-            Arc::new(Inert("unversioned")),
+            Arc::new(Inert("unversioned", None)),
             aw_agent_core::ToolSource::new(
                 aw_agent_kernel::capability::SourceKind::Extension,
                 "metrics",
@@ -149,6 +150,127 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
 
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
+) -> aw_agent_core::Result<()> {
+    use aw_agent_core::{
+        Hook, HookContext, HookEvent, HookFuture, HookStage, ToolSelection, ToolSource,
+        ToolVisibilityScope,
+    };
+    use aw_agent_kernel::capability::SourceKind;
+    use aw_control::process_extension::ToolView;
+
+    struct Inspect {
+        action: Arc<ProcessAction>,
+        scope: ToolSelection,
+        visibility: ToolVisibilityScope,
+    }
+    impl Hook for Inspect {
+        fn name(&self) -> &str {
+            "inspect"
+        }
+        fn wants_stage(&self, stage: HookStage) -> bool {
+            stage == HookStage::Prompt
+        }
+        fn tool_scope(&self) -> Option<&ToolSelection> {
+            Some(&self.scope)
+        }
+        fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
+            Some(&self.visibility)
+        }
+        fn on_hook<'a>(&'a self, context: HookContext<'a>, _: HookEvent) -> HookFuture<'a> {
+            Box::pin(async move {
+                let tools = context.tools.unwrap();
+                let cancel = CancellationToken::new();
+                let release = |view| ctx(&cancel, None).with_tool_view(tools, view);
+                let visible = release(ToolView::Visible)?;
+                assert!(release(ToolView::Callable)?
+                    .with_tool_view(tools, ToolView::Visible)
+                    .is_err());
+                assert_eq!(
+                    self.action
+                        .invoke(release(ToolView::Callable)?, input("registered"))
+                        .await?,
+                    Err(Fault::PermissionDenied)
+                );
+                let expected = json!([{"owner":"metrics","role":"tool","id":"count","revision":"r2","contract_version":1}]);
+                let before = self
+                    .action
+                    .invoke(release(ToolView::Visible)?, input("visible"))
+                    .await?
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(before.get().as_str().unwrap()).unwrap(),
+                    expected
+                );
+
+                // Prepared before the native restriction, read by the peer afterwards.
+                context.tool_visibility.unwrap().restrict_visible(&[])?;
+                assert_eq!(
+                    self.action
+                        .invoke(visible, input("visible"))
+                        .await?
+                        .unwrap()
+                        .get(),
+                    "[]"
+                );
+                assert_eq!(
+                    self.action
+                        .invoke(release(ToolView::Callable)?, input("callable"))
+                        .await?
+                        .unwrap(),
+                    before
+                );
+                Err(Error::Denied("inspection complete"))
+            })
+        }
+    }
+    let registry = ExtensionRegistry::new();
+    let action = inventory(&registry, "demo.3", Some("--live")).await;
+    let mut agent = make();
+    let names = ["ext__metrics__count", "ungranted", "offline"];
+    let source = ToolSource::new(SourceKind::Extension, "metrics", 4)?;
+    let keys = registry.register("metrics", Some(registry.revision()?), |stage| {
+        names
+            .iter()
+            .map(|&name| {
+                let prepared = PreparedExtensionTool::new(
+                    "metrics",
+                    4,
+                    ComponentVersion::new("r2", 1)?,
+                    Arc::new(Inert(name, Some(name != "offline"))),
+                )?;
+                stage.tool(if name == names[0] {
+                    prepared.with_local_id("count")?
+                } else {
+                    prepared
+                })
+            })
+            .collect::<aw_agent_core::Result<Vec<_>>>()
+    })?;
+    for key in &keys {
+        registry.bind_tool(key, &mut agent)?;
+        if key.name() != "ungranted" {
+            agent.permit_registered_source_tool(agent.actor().clone(), key.name(), &source)?;
+        }
+    }
+    let authority = agent.tool_binding_authority();
+    agent.register_host_extension(Arc::new(Inspect {
+        action,
+        scope: authority.select_tools(&names)?,
+        visibility: authority.authorize_tool_visibility(&names)?,
+    }))?;
+    assert!(matches!(
+        agent
+            .prompt("inspect", std::future::pending(), |_| Ok(()))
+            .await,
+        Err(Error::Denied("inspection complete"))
+    ));
+    assert!(agent.turns().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn tool_and_model_disclosure_share_a_budget_but_not_authority() {
     use aw_agent_core::{AccountDescriptor, ProviderAccounts};
     let registry = ExtensionRegistry::new();
@@ -158,7 +280,7 @@ async fn tool_and_model_disclosure_share_a_budget_but_not_authority() {
         "metrics",
         4,
         ComponentVersion::new("r2", 1).unwrap(),
-        Arc::new(Inert("count")),
+        Arc::new(Inert("count", None)),
     )
     .unwrap();
     let key = registry

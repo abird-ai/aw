@@ -30,7 +30,7 @@ pub struct ScopedProcessInvocation<'a> {
     pub(super) base: ProcessInvocation<'a>,
     pub(super) caller: Option<PrincipalId>,
     pub(super) models: Option<ModelRead<'a>>,
-    pub(super) registered_tools: Option<super::tool_inspect::RegisteredRead>,
+    pub(super) tools: Option<super::tool_inspect::ToolRead<'a>>,
     #[cfg(feature = "store-events")]
     pub(super) event_page: Option<Box<super::ReleasedEventPage>>,
 }
@@ -40,7 +40,7 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
             base,
             caller: None,
             models: None,
-            registered_tools: None,
+            tools: None,
             #[cfg(feature = "store-events")]
             event_page: None,
         }
@@ -238,7 +238,7 @@ impl Callback {
         let ScopedProcessInvocation {
             base: ctx,
             models,
-            registered_tools,
+            tools,
             #[cfg(feature = "store-events")]
             mut event_page,
             ..
@@ -304,13 +304,15 @@ impl Callback {
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }
-                PortCall::ToolsRegistered { invocation }
+                PortCall::ToolsRegistered { .. }
+                | PortCall::ToolsCallable { .. }
+                | PortCall::ToolsVisible { .. }
                     if invoke
                         .check_port(&call, &self.declaration, &[Port::ToolsInspect])
                         .is_ok() =>
                 {
-                    match &registered_tools {
-                        Some(release) => release.reply(request.id, invocation)?,
+                    match &tools {
+                        Some(release) => release.reply(request.id, &call)?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }

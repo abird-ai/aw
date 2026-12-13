@@ -32,7 +32,7 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
 }
 export type ModelChoices = { models: readonly string[]; selected: string | null };
 export type CallbackContext = {
-  tools: { registered(): Promise<readonly DefinitionPin<"tool">[]> };
+  tools: Record<"registered" | "callable" | "visible", () => Promise<readonly DefinitionPin<"tool">[]>>;
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
   events: EventReadPort;
@@ -291,17 +291,19 @@ async function drive(
         pending = false;
       }
     };
+    const inspect = (view: keyof CallbackContext["tools"]) =>
+      request("tools_inspect", `ctx.tools.${view}`, {}, (value) => {
+        const r = fields(value, "invocation", "view", "tools");
+        check(r.view === view && Array.isArray(r.tools) && r.tools.length <= 32);
+        const pins = r.tools.map((p) => readPin(p, "tool"));
+        check(new Set(pins.map((p) => `${p.owner}/${p.id}`)).size === pins.length);
+        return pins;
+      });
     const ctx: CallbackContext = {
       tools: {
-        registered() {
-          return request("tools_inspect", "ctx.tools.registered", {}, (value) => {
-            const r = fields(value, "invocation", "view", "tools");
-            check(r.view === "registered" && Array.isArray(r.tools) && r.tools.length <= 32);
-            const pins = r.tools.map((p) => readPin(p, "tool"));
-            check(new Set(pins.map((p) => `${p.owner}/${p.id}`)).size === pins.length);
-            return pins;
-          });
-        },
+        registered: () => inspect("registered"),
+        callable: () => inspect("callable"),
+        visible: () => inspect("visible"),
       },
       events: {
         read(pin, after, limit) {

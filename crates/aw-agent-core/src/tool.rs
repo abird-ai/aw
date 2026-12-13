@@ -1442,6 +1442,11 @@ impl ToolSelection {
         self.entries.contains_key(name)
     }
 
+    /// Borrow the selected names in canonical order without copying schemas.
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
     /// Cached schemas in canonical name order; no Tool method is invoked.
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.entries
@@ -1690,6 +1695,27 @@ impl std::fmt::Debug for NativeToolInspection<'_> {
 }
 
 impl NativeToolInspection<'_> {
+    pub fn actor(&self) -> &PrincipalId {
+        self.actor
+    }
+
+    /// Original metadata scope, not a snapshot of policy or availability.
+    pub fn selection(&self) -> &ToolSelection {
+        self.scope
+    }
+
+    /// Out-of-scope names never trigger an availability probe.
+    pub fn is_callable(&self, name: &str) -> bool {
+        self.scope.contains(name)
+            && self
+                .registry
+                .allows_bound(self.actor, self.policy, name, self.gate)
+    }
+
+    pub fn is_visible(&self, name: &str) -> bool {
+        self.declarations.contains(self.registry, name) && self.is_callable(name)
+    }
+
     /// Cached registered schemas inside this callback's exact disclosure scope.
     pub fn registered(&self) -> Vec<ToolSpec> {
         self.scope.specs()
@@ -1698,26 +1724,20 @@ impl NativeToolInspection<'_> {
     /// Scoped registrations allowed by current availability, policy and Envelope.
     /// The returned metadata is an observation, never an invocation grant.
     pub fn callable(&self) -> Vec<ToolSpec> {
-        self.inspect(false)
+        self.inspect(|name| self.is_callable(name))
     }
 
     /// Currently callable scoped registrations in the original declaration boundary.
     /// Prompt is prospective; Tool callbacks use their originating invocation.
     pub fn visible(&self) -> Vec<ToolSpec> {
-        self.inspect(true)
+        self.inspect(|name| self.is_visible(name))
     }
 
-    fn inspect(&self, selected_only: bool) -> Vec<ToolSpec> {
+    fn inspect(&self, include: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
         self.scope
             .entries
             .values()
-            .filter(|entry| {
-                !selected_only || self.declarations.contains(self.registry, &entry.spec.name)
-            })
-            .filter(|entry| {
-                self.registry
-                    .allows_bound(self.actor, self.policy, &entry.spec.name, self.gate)
-            })
+            .filter(|entry| include(&entry.spec.name))
             .map(|entry| entry.spec.clone())
             .collect()
     }

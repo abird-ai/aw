@@ -1,11 +1,11 @@
-//! Explicit registration metadata only: no Tool schema, availability probe, call or grant.
+//! One explicitly released Tool projection. No schemas, calls or visibility changes.
 use super::{
     callback::fault_frame, discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation,
 };
-use aw_agent_core::{Agent, PrincipalId, ToolSelection};
+use aw_agent_core::{Agent, NativeToolInspection, PrincipalId, ToolSelection};
 use aw_agent_kernel::capability::SourceKind;
 use aw_control::process_extension::{
-    self as wire, DefinitionRef, Fault, Reply, Role, Token, ToolListReply, ToolView,
+    self as wire, DefinitionRef, Fault, PortCall, Reply, Role, Token, ToolListReply, ToolView,
 };
 
 impl<'a> ProcessInvocation<'a> {
@@ -19,84 +19,157 @@ impl<'a> ProcessInvocation<'a> {
     ) -> Result<ScopedProcessInvocation<'a>> {
         ScopedProcessInvocation::from(self).with_registered_tools(caller, agent, names)
     }
+
+    /// Release one projection from a live native callback's exact inspection scope.
+    pub fn with_tool_view(
+        self,
+        inspection: NativeToolInspection<'a>,
+        view: ToolView,
+    ) -> Result<ScopedProcessInvocation<'a>> {
+        ScopedProcessInvocation::from(self).with_tool_view(inspection, view)
+    }
 }
 
-impl ScopedProcessInvocation<'_> {
+impl<'a> ScopedProcessInvocation<'a> {
     pub fn with_registered_tools(
         mut self,
         caller: &PrincipalId,
         agent: &Agent,
         names: &[&str],
     ) -> Result<Self> {
-        if self.registered_tools.is_some() {
-            return Err(Error::Conflict(
-                "callback already has a Tool inspection release",
-            ));
-        }
-        self.bind_caller(caller)?;
+        self.bind_tools(caller)?;
         if caller != agent.actor() {
             return Err(Error::Denied("Tool inspection belongs to another caller"));
         }
         let selection = agent.tool_binding_authority().select_tools(names)?;
-        let label =
-            |s: &str| Token::new(s).map_err(|_| Error::Denied("Tool pin is not an ABI 3 label"));
-        let mut tools = Vec::with_capacity(names.len());
-        for name in names {
-            let (source, version) = selection
-                .pinned_tool(name)
-                .filter(|(s, _)| s.kind == SourceKind::Extension)
-                .ok_or(Error::Denied(
-                    "Tool inspection requires a version-pinned Extension Tool",
-                ))?;
-            tools.push(DefinitionRef {
-                owner: label(&source.id)?,
-                role: Role::Tool,
-                id: label(
-                    selection
-                        .definition_id(name)
-                        .expect("selected registration"),
-                )?,
-                revision: label(version.implementation_revision())?,
-                contract_version: version
-                    .contract_version()
-                    .try_into()
-                    .expect("nonzero component contract"),
-            });
-        }
-        let mut distinct = std::collections::BTreeSet::new();
-        if !tools
-            .iter()
-            .all(|pin| distinct.insert((&pin.owner, &pin.id)))
-        {
-            return Err(Error::Denied("ambiguous Tool inspection pin"));
-        }
-        self.registered_tools = Some(RegisteredRead { selection, tools });
+        let tools = pins(&selection, names.iter().copied())?;
+        self.tools = Some(ToolRead::Registered { selection, tools });
         Ok(self)
+    }
+
+    pub fn with_tool_view(
+        mut self,
+        inspection: NativeToolInspection<'a>,
+        view: ToolView,
+    ) -> Result<Self> {
+        self.bind_tools(inspection.actor())?;
+        let scope = inspection.selection();
+        let tools = pins(scope, scope.names())?;
+        self.tools = Some(ToolRead::Native {
+            inspection,
+            view,
+            tools,
+        });
+        Ok(self)
+    }
+
+    fn bind_tools(&mut self, caller: &PrincipalId) -> Result<()> {
+        if self.tools.is_some() {
+            return Err(Error::Conflict(
+                "callback already has a Tool inspection release",
+            ));
+        }
+        self.bind_caller(caller)
     }
 }
 
-pub(super) struct RegisteredRead {
-    selection: ToolSelection,
-    tools: Vec<DefinitionRef>,
+fn pins<'a>(
+    selection: &ToolSelection,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<Vec<DefinitionRef>> {
+    let label =
+        |s: &str| Token::new(s).map_err(|_| Error::Denied("Tool pin is not an ABI 3 label"));
+    let mut tools = Vec::with_capacity(names.len());
+    for name in names {
+        let (source, version) = selection
+            .pinned_tool(name)
+            .filter(|(s, _)| s.kind == SourceKind::Extension)
+            .ok_or(Error::Denied(
+                "Tool inspection requires a version-pinned Extension Tool",
+            ))?;
+        tools.push(DefinitionRef {
+            owner: label(&source.id)?,
+            role: Role::Tool,
+            id: label(
+                selection
+                    .definition_id(name)
+                    .expect("selected registration"),
+            )?,
+            revision: label(version.implementation_revision())?,
+            contract_version: version
+                .contract_version()
+                .try_into()
+                .expect("nonzero component contract"),
+        });
+    }
+    let mut distinct = std::collections::BTreeSet::new();
+    if !tools
+        .iter()
+        .all(|pin| distinct.insert((&pin.owner, &pin.id)))
+    {
+        return Err(Error::Denied("ambiguous Tool inspection pin"));
+    }
+    Ok(tools)
 }
 
-impl RegisteredRead {
-    pub(super) fn reply(&self, id: Token, invocation: &Token) -> Result<Vec<u8>> {
-        // Never substitute same-named registrations or consult ToolPolicy for this projection.
-        if let Err(e) = self.selection.revalidate() {
+pub(super) enum ToolRead<'a> {
+    Registered {
+        selection: ToolSelection,
+        tools: Vec<DefinitionRef>,
+    },
+    Native {
+        inspection: NativeToolInspection<'a>,
+        view: ToolView,
+        tools: Vec<DefinitionRef>,
+    },
+}
+
+impl ToolRead<'_> {
+    pub(super) fn reply(&self, id: Token, call: &PortCall) -> Result<Vec<u8>> {
+        let view = match call {
+            PortCall::ToolsRegistered { .. } => ToolView::Registered,
+            PortCall::ToolsCallable { .. } => ToolView::Callable,
+            PortCall::ToolsVisible { .. } => ToolView::Visible,
+            _ => return fault_frame(id, Fault::PermissionDenied),
+        };
+        let selection = match self {
+            Self::Registered { selection, .. } if view == ToolView::Registered => selection,
+            Self::Native {
+                inspection,
+                view: allowed,
+                ..
+            } if *allowed == view => inspection.selection(),
+            _ => return fault_frame(id, Fault::PermissionDenied),
+        };
+        if let Err(e) = selection.revalidate() {
             return match e {
                 Error::Denied(_) => fault_frame(id, Fault::PermissionDenied),
                 _ => fault_frame(id, Fault::Unavailable),
             };
         }
+        let tools = match self {
+            Self::Registered { tools, .. } => tools.clone(),
+            Self::Native {
+                inspection, tools, ..
+            } => selection
+                .names()
+                .zip(tools)
+                .filter(|(name, _)| match view {
+                    ToolView::Registered => true,
+                    ToolView::Callable => inspection.is_callable(name),
+                    ToolView::Visible => inspection.is_visible(name),
+                })
+                .map(|(_, pin)| pin.clone())
+                .collect(),
+        };
         discovery::frame(&Reply {
             v: wire::ABI,
             id,
             ok: true,
             result: Some(ToolListReply {
-                invocation: invocation.clone(),
-                view: ToolView::Registered,
-                tools: self.tools.clone(),
+                invocation: call.invocation().clone(),
+                view,
+                tools,
             }),
             error: None,
         })

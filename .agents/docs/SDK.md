@@ -764,6 +764,17 @@ If `reset` reports a vault I/O error, inspect the redacted `view` before retryin
 
 For `ctx.tools.registered()`, pass `invocation.with_registered_tools(&caller, &agent, &["count"])?` to `invoke`. This discloses only the selected version-pinned Extension Tool identities from that caller’s Agent, without probing Tools or returning their schemas. `&[]` releases an empty list; omitting the release denies the read. Each request checks the original registration selection. The selection pins those Tool definitions while held, not their authority owner. It neither reads nor changes callability or model visibility and cannot authorize execution.
 
+A trusted native callback with `HookContext::tools` can instead pass
+`invocation.with_tool_view(inspection, ToolView::Visible)?` to one selected
+Action or Handler. Choose exactly one of `Registered`, `Callable` or `Visible`
+from `aw_control::process_extension::ToolView`. The whole native inspection
+scope must consist of version-pinned Extension Tools. Authorize disclosure
+to the peer separately. On each nested read, `ctx.tools.callable()` checks
+availability, Actor policy and the current Envelope. `ctx.tools.visible()`
+also checks this Prompt’s current restrictions or the originating Tool
+invocation’s declarations. Only pins are returned. A different view is
+denied; no Tool call, visibility write or Process Agent gate port is granted.
+
 For `ctx.models.read()`, the host can pass `invocation.with_models(&caller, &current, &alternatives)?` to `ProcessAction::invoke` or `ProcessHandler::invoke`. Supply the authenticated caller and explicitly selected leases from one account registration. This releases at most 32 distinct ABI labels, current model first. Each nested read checks the declaration and original live grant again. Revocation or same-name replacement denies a previously prepared release. A plain invocation exposes no models. The [model choices peer](../../examples/process-extension-ts/model-choices.mts) gets names and the selected name only—not account metadata, `models_select`, or inference authority. The [`ready` Handler](../../examples/process-extension-ts/ready.mts) (`--with-models`, `ready=demo.4`) reads the same projection alongside a separately released Event count. Neither reading the names nor returning the count settles its Store receipt.
 
 With the optional `aw-extensions/store-events` feature, use `ReleasedEventPage::new(&store, &registry.event_types(), &key, &caller, &agent, checkpoint, limit)?` and pass `invocation.with_event_page(page)` to `invoke`. Select a version-pinned `EventKey<serde_json::Value>`, an exact Agent and a checkpoint from its native typed reader. This releases **one read of the full authorized typed payloads** to the selected child, not a field mask. The peer must declare `events_read` and ask for the exact Event pin and starting checkpoint within the host’s row limit. Rows come from the Store at read time. An unused release does not keep the Store or its `owner.lock` open. If the original Store closes, the peer receives `unavailable`, even if a new owner has reopened the same directory. To continue after an ordinary reopen, authorize a fresh release using a still-valid typed checkpoint. A later ACL regrant or same-name reinstall does not revive a release. No `now`/`earliest` baseline, live wait, publish or ACK; another page requires another explicit release. This feature is off by default.

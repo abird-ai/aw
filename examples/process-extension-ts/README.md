@@ -94,6 +94,12 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
 
 Run `registered-tools.mts --with-models` (`inventory=demo.2`) to advertise both `tools_inspect` and `models_read`. The Action reads the selected Tool pins first, then the model names. Release both separately for the same Actor and supply at least two nested calls. A declaration, a Tool pin or an extra call credit cannot substitute for the missing model release.
 
+With `--live` (`inventory=demo.3`), send the Action `"callable"` or `"visible"`
+to request `ctx.tools.callable()` or `ctx.tools.visible()`. The native host
+must release that exact view from a live inspection scope. A Tool hidden
+from the model can still be callable. Neither read executes it.
+`"registered"` needs its own release, even for the same pins.
+
 [`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
 
 [`event-counts.mts`](event-counts.mts) (`counts=demo.1`) accepts a starting checkpoint as text. Its `read` Action calls `ctx.events.read(eventPin, after, 1)` and returns `{cursor, events: [{id, data}]}`. The Rust host needs `aw-extensions/store-events` and a `ReleasedEventPage` for that exact pin, Actor, Agent and checkpoint. A returned cursor is not a grant for another page. This is a read of the authorized typed stream, not a Handler delivery or ACK.
