@@ -92,6 +92,65 @@ impl AsyncView for ProcessAgentView {
     }
 }
 
+#[cfg(feature = "native-ui")]
+mod status {
+    use super::*;
+    use aw_agent_core::extension_registry::authoring::ui::{
+        AsyncStatus, Line, RegistryError, Slot, Tone, MAX_TEXT_BYTES,
+    };
+
+    pub struct ProcessStatus(Callback);
+    pub struct ProcessStatusRequest {
+        /// Explicit public text, not a UI Context or a State read.
+        pub status: String,
+        pub deadline: Instant,
+        pub cancellation: CancellationToken,
+    }
+
+    impl ProcessStatus {
+        pub(crate) fn new(callback: Callback) -> Result<Self> {
+            if !object_to_text_without_ports(&callback) {
+                return Err(Error::Denied(
+                    "UI status requires object input, text output and no ports",
+                ));
+            }
+            Ok(Self(callback))
+        }
+    }
+
+    impl AsyncStatus for ProcessStatus {
+        type Input = ProcessStatusRequest;
+        async fn project(
+            &self,
+            slot: Slot,
+            input: Self::Input,
+        ) -> std::result::Result<Line, RegistryError> {
+            if input.status.len() > MAX_TEXT_BYTES {
+                return Err(RegistryError::InvalidContribution);
+            }
+            let body = Body::new(json!({"slot":slot, "status":input.status}))
+                .map_err(|_| RegistryError::InvalidContribution)?;
+            let call = ProcessInvocation {
+                deadline: input.deadline,
+                ..invocation(&input.cancellation)
+            };
+            let text = self
+                .0
+                .invoke(call.into(), body)
+                .await
+                .map_err(|_| RegistryError::HostRejected)?
+                .map_err(|_| RegistryError::HostRejected)?;
+            let Value::String(text) = text.into_value() else {
+                return Err(RegistryError::InvalidHostResponse);
+            };
+            Ok(Line::plain(text, Tone::Normal))
+        }
+    }
+}
+
+#[cfg(feature = "native-ui")]
+pub use status::{ProcessStatus, ProcessStatusRequest};
+
 pub(super) fn model_name(pin: &DefinitionRef) -> Result<String> {
     // The separator must identify one owner, even when local IDs contain it.
     if pin.owner.as_str().contains("__") {

@@ -225,7 +225,10 @@ impl Registry {
             {
                 continue;
             }
-            let answer = ext.host.request(Request::Event {
+            let super::Host::Sync(host) = &ext.host else {
+                continue;
+            };
+            let answer = host.request(Request::Event {
                 event: Box::new(event.clone()),
             })?;
             let Response::Event {
@@ -261,7 +264,7 @@ impl Registry {
         Ok(lines)
     }
 }
-fn valid_notice_lines(lines: &[Line]) -> bool {
+pub(super) fn valid_notice_lines(lines: &[Line]) -> bool {
     lines.iter().all(|line| {
         line.spans.len() <= super::MAX_SPANS_PER_LINE
             && line.spans.iter().all(|span| {

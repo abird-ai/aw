@@ -420,7 +420,7 @@ mod surface {
     use super::*;
     use aw_ui_extension::{
         settings::{OrdinarySetting, SettingDefinition, SettingKey, SettingsRegistry},
-        Context, Line, Manifest, Slot, UiExtension, UiKey,
+        AsyncStatus, Context, Line, Manifest, Slot, UiExtension, UiKey,
     };
 
     /// Presentation-only pair selected by the host; no separate command name,
@@ -428,6 +428,22 @@ mod surface {
     pub struct UiAction<A> {
         ui: UiKey,
         action: ActionHandle<A>,
+    }
+
+    /// Typed projection pin. The original UI key also fences Action bindings
+    /// and withdrawal; the renderer does not live in the handle.
+    pub struct StatusKey<T> {
+        key: UiKey,
+        name: DefinitionName,
+        marker: PhantomData<fn() -> T>,
+    }
+    impl<T> StatusKey<T> {
+        pub fn key(&self) -> &UiKey {
+            &self.key
+        }
+        pub fn name(&self) -> &DefinitionName {
+            &self.name
+        }
     }
 
     /// A version pin for an ordinary setting registered by the trusted native
@@ -461,6 +477,29 @@ mod surface {
             } else {
                 Err(Error::Denied("UI manifest belongs to another extension"))
             };
+            self.contribution(result)
+        }
+        pub fn status<T: AsyncStatus>(
+            &mut self,
+            id: &str,
+            version: ComponentVersion,
+            slot: Slot,
+            renderer: T,
+        ) -> Result<StatusKey<T>> {
+            let result = registry::validate_local_id(id).and_then(|()| {
+                Arc::make_mut(&mut self.snapshot.authoring.surface)
+                    .add_status(self.extension, slot, renderer)
+                    .map(|key| StatusKey {
+                        key,
+                        name: DefinitionName {
+                            extension: self.extension.into(),
+                            id: id.into(),
+                            version,
+                        },
+                        marker: PhantomData,
+                    })
+                    .map_err(|_| Error::Denied("invalid UI status registration"))
+            });
             self.contribution(result)
         }
         pub fn setting<T: OrdinarySetting>(
@@ -516,6 +555,25 @@ mod surface {
         }
     }
     impl ExtensionRegistry {
+        /// Authorize disclosure first. No registry snapshot spans renderer I/O.
+        pub async fn project_status<T: AsyncStatus>(
+            &self,
+            key: &StatusKey<T>,
+            slot: Slot,
+            released: T::Input,
+        ) -> Result<Line> {
+            let project = self
+                .owner
+                .current()?
+                .value
+                .authoring
+                .surface
+                .project_status::<T>(key.key(), slot, released)
+                .map_err(|_| Error::Denied("UI status not selected"))?;
+            project
+                .await
+                .map_err(|_| Error::Unavailable("UI status unavailable"))
+        }
         pub fn remove_ui(&mut self, key: &UiKey, expected: Option<u64>) -> Result<u64> {
             self.withdraw_authored(expected, |defs| {
                 Arc::make_mut(&mut defs.surface)
@@ -540,4 +598,4 @@ mod surface {
 #[cfg(feature = "native-ui")]
 pub use aw_ui_extension as ui;
 #[cfg(feature = "native-ui")]
-pub use surface::{PinnedSetting, UiAction};
+pub use surface::{PinnedSetting, StatusKey, UiAction};

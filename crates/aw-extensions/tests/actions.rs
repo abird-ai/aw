@@ -14,6 +14,151 @@ use tokio::time::Instant;
 #[path = "actions/registered.rs"]
 mod registered;
 
+#[cfg(feature = "native-ui")]
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn typed_declarations_and_executable_members_share_one_publication(
+) -> aw_agent_core::Result<()> {
+    use aw_agent_core::extension_registry::authoring::ui::settings::{
+        SettingDefinition, SettingKind,
+    };
+    use aw_agent_core::extension_registry::authoring::ui::{Context, Slot};
+    use aw_control::process_extension::{Declaration, DefinitionRef, Role};
+    use aw_extensions::{install_process_offer, ProcessStatusRequest, SelectedProcessMembers};
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Greeted {}
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("greeter={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["greeter=demo.2".into()],
+        child_args: vec![
+            concat!(
+                "greeter=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/process-extension-ts/greet.mts"
+            )
+            .into(),
+            "greeter=--definitions".into(),
+        ],
+        ..Default::default()
+    };
+    let pin = |role, id| DefinitionRef {
+        owner: Token::new("greeter").unwrap(),
+        role,
+        id: Token::new(id).unwrap(),
+        revision: Token::new("r1").unwrap(),
+        contract_version: 1.try_into().unwrap(),
+    };
+    let actions = [pin(Role::Action, "hello")];
+    let members = || SelectedProcessMembers {
+        actions: &actions,
+        ..Default::default()
+    };
+    let decl = |role, id, schema| Declaration {
+        definition: pin(role, id),
+        input_schema: input(schema),
+        result_schema: input(true),
+        requested_ports: Vec::new(),
+        state: None,
+    };
+    let mut defs = [
+        decl(Role::Resource, "welcome", json!(true)),
+        decl(Role::Event, "greeted", json!({"type":"object"})),
+        decl(Role::Setting, "greeting", json!({"type":"string"})),
+        decl(Role::State, "count", json!({"type":"integer","minimum":0})),
+        decl(Role::Ui, "hello", json!({"type":"object"})),
+    ];
+    defs[3].state = Some(aw_control::process_extension::StateContract {
+        namespace: Token::new("greeter").unwrap(),
+        schema_version: 2.try_into().unwrap(),
+        semantics: Token::new("total").unwrap(),
+    });
+    defs[4].result_schema = input(json!({"type":"string"}));
+    let mut registry = ExtensionRegistry::new();
+    let mut changed = defs.clone();
+    changed[3].state.as_mut().unwrap().schema_version = 3.try_into().unwrap();
+    assert!(install_process_offer(
+        &registry,
+        0,
+        &opts,
+        members(),
+        &changed,
+        |_| -> aw_agent_core::Result<()> { panic!("owner selection must precede staging") }
+    )
+    .await
+    .is_err());
+    assert!(
+        install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
+            stage.event_type::<Greeted>("greeted")
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(registry.revision()?, 0);
+    let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
+    let (set, (resource, event, setting, state, ui)) =
+        install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
+            Ok((
+                stage.resource("welcome", Arc::new("Welcome".to_owned()))?,
+                stage.event_type::<Greeted>("greeted")?,
+                stage.setting::<String>(SettingDefinition {
+                    extension: "greeter".into(),
+                    name: "greeting".into(),
+                    kind: SettingKind::Text { max_bytes: 32 },
+                    default: None,
+                    description: "Greeting".into(),
+                })?,
+                stage.state("count", owner.clone())?,
+                stage.status("hello", Slot::LeftStatus)?,
+            ))
+        })
+        .await?;
+    let snapshot = registry.snapshot()?;
+    assert_eq!(snapshot.revision(), 1);
+    assert_eq!(snapshot.event_type(&event)?.event, "#greeter_greeted");
+    assert_eq!(snapshot.resource(&resource)?.as_str(), "Welcome");
+    assert_eq!(setting.key().definition().name, "greeting");
+    assert!(Arc::ptr_eq(&snapshot.state(&state)?, &owner));
+    assert_eq!(state.contract().schema_version, 2);
+    assert_eq!(state.contract().scope, aw_agent_core::StateScope::Agent);
+    let binding = snapshot.bind_ui_action(ui.key(), &set.callbacks.actions[0])?;
+    assert!(snapshot
+        .project_ui(ui.key(), Slot::LeftStatus, &Context::default())
+        .is_err());
+    drop(snapshot);
+    let cancel = CancellationToken::new();
+    let status = |value: &str| ProcessStatusRequest {
+        status: value.into(),
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancellation: cancel.clone(),
+    };
+    assert!(registry
+        .project_status(&ui, Slot::RightStatus, status("hidden"))
+        .await
+        .is_err());
+    assert!(registry
+        .project_status(&ui, Slot::LeftStatus, status("bad\u{202e}"))
+        .await
+        .is_err());
+    let line = registry
+        .project_status(&ui, Slot::LeftStatus, status("ready"))
+        .await?;
+    assert_eq!(line.spans[0].text, "Hello: ready");
+    let action = registry.snapshot()?.bound_action(&binding)?;
+    assert_eq!(registry.remove_ui(ui.key(), Some(1))?, 2);
+    assert!(registry
+        .project_status(&ui, Slot::LeftStatus, status("hidden"))
+        .await
+        .is_err());
+    assert!(registry.snapshot()?.bound_action(&binding).is_err());
+    assert!(matches!(
+        action.run(ctx(&cancel, None), input("Ada")).await?,
+        Err(Fault::PermissionDenied)
+    ));
+    assert_eq!(owner.load(std::sync::atomic::Ordering::SeqCst), 7);
+    Ok(())
+}
+
 struct NoInference;
 impl aw_agent_core::Provider for NoInference {
     fn stream<'a>(

@@ -8,6 +8,7 @@ license = "MIT"
 description = "Versioned bounded process-extension host for aw Agent hooks and tools"
 
 [features]
+native-ui = ["aw-agent-core/native-ui"]
 store-events = ["dep:aw-store"]
 
 [dependencies]

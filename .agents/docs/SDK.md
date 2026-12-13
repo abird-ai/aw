@@ -709,6 +709,34 @@ to history or model context. `AsyncView` uses the same typed registry as
 live users before `registry.remove_view(key, Some(root_generation))`.
 A stale selection fails without resolving a replacement by name.
 
+### Publish typed declarations and a status renderer
+
+Use `aw_extensions::install_process_offer` for a mixed offer. Supply the
+usual member pins plus the **complete host-approved declarations** for
+Resources, Events, State, ordinary Settings and UI, including their schemas.
+Bind each once inside the staging closure. Missing, changed, duplicate or
+rejected contributions abort the whole generation. See the
+[working host](../../crates/aw-extensions/tests/actions.rs) and
+[peer](../../examples/process-extension-ts/greet.mts).
+
+- `resource` takes host content, not Project approval. `event_type::<T>`
+  selects the host codec, not permission to publish. Match the Rust types
+  to the reviewed schemas; schema validation cannot attest native code.
+- `state` registers the Agent-local contract and the original host owner.
+  It creates no persistent value or read/write port. The child receives
+  none of the native handles.
+- With `aw-extensions/native-ui`, `setting::<T>` requires an ordinary
+  definition. Registration does not resolve or disclose a value.
+- `status` binds one UI renderer per Extension to a host-selected status
+  slot. Call `registry.project_status(&key, slot, ProcessStatusRequest {
+  status, deadline, cancellation }).await` only for text authorized for
+  that Process. The child gets `{slot, status}`, **not** the UI Context,
+  State or ports. The host validates one plain line, rejecting controls
+  and bidi overrides. Input and displayed text are each ≤4096 bytes.
+  Treat renderer failure as missing presentation. `key.key()` is the
+  original UI key for Action binding and withdrawal. Neither rendering
+  nor a binding authorizes an Action.
+
 ### Invoke a pinned ABI 3 Action
 
 For a trusted host, `aw_extensions::install_process_actions(&registry, expected_revision, &options).await?` selects **one** pinned ABI 3 process and installs its entire Action-only offer in one registry publication. An empty or mixed offer installs nothing. Discovery remains separate. Resolve a returned handle with `registry.snapshot()?.action(&handle)?`; invoking it is a host decision, not an Agent Tool grant.

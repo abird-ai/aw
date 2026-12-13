@@ -35,6 +35,7 @@ export type Definition =
   })
   | (Base & { role: "resource" | "event" | "setting" })
   | (Base & { role: "state"; state: { namespace: string; schema_version: number; semantics: string } });
+export type InertDefinition = Extract<Definition, { role: "resource" | "event" | "setting" | "state" }>;
 export type DefinitionOffer = Identity & { definitions: readonly Definition[] };
 
 export function token(value: unknown): string {

@@ -5,9 +5,8 @@
 //! grant provider credentials, model/tool authority, filesystem/process/network
 //! access, or agent-hook authority.
 //!
-//! Extensions are compiled into the single aw binary today. The serde request,
-//! response, manifest and contribution types deliberately form a future
-//! extension-host protocol without forcing IPC into the current implementation.
+//! Synchronous presentation and explicitly selected asynchronous status
+//! projections share the same UI registrations, slots and withdrawal.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -247,10 +246,26 @@ impl UiKey {
     }
 }
 
+/// One status line from an explicitly released input. No ambient Context.
+pub trait AsyncStatus: Send + Sync + 'static {
+    type Input: Send + 'static;
+    fn project(
+        &self,
+        slot: Slot,
+        input: Self::Input,
+    ) -> impl std::future::Future<Output = Result<Line, RegistryError>> + Send;
+}
+
+#[derive(Clone)]
+enum Host {
+    Sync(Arc<dyn ExtensionHost>),
+    Status(Arc<dyn std::any::Any + Send + Sync>),
+}
+
 #[derive(Clone)]
 struct HostedExtension {
     manifest: Arc<Manifest>,
-    host: Arc<dyn ExtensionHost>,
+    host: Host,
 }
 
 #[derive(Clone, Default)]
@@ -281,7 +296,7 @@ impl Registry {
                 Response::Manifest { manifest } => manifest,
                 _ => return Err(RegistryError::InvalidHostResponse),
             };
-            result.add_host(manifest, host)?;
+            result.add_host(manifest, Host::Sync(host))?;
         }
         Ok(result)
     }
@@ -295,15 +310,66 @@ impl Registry {
     ) -> Result<UiKey, RegistryError> {
         self.add_host(
             manifest,
-            Arc::new(InProcessExtensionHost::new(Arc::new(extension))),
+            Host::Sync(Arc::new(InProcessExtensionHost::new(Arc::new(extension)))),
         )
     }
 
-    fn add_host(
+    /// Host-selected status slot only. No manifest callback or implicit
+    /// disclosure during synchronous projection or event delivery.
+    pub fn add_status<T: AsyncStatus>(
         &mut self,
-        manifest: Manifest,
-        host: Arc<dyn ExtensionHost>,
+        owner: &str,
+        slot: Slot,
+        status: T,
     ) -> Result<UiKey, RegistryError> {
+        if !matches!(
+            slot,
+            Slot::LeftStatus | Slot::RightStatus | Slot::BelowStatus | Slot::FullscreenStatus
+        ) {
+            return Err(RegistryError::InvalidId);
+        }
+        self.add_host(
+            Manifest {
+                id: owner.into(),
+                protocol_version: status_events::STATUS_PROTOCOL,
+                slots: vec![slot],
+                settings: Vec::new(),
+            },
+            Host::Status(Arc::new(status)),
+        )
+    }
+
+    /// Resolve now; only the selected renderer and input span the await.
+    pub fn project_status<T: AsyncStatus>(
+        &self,
+        key: &UiKey,
+        slot: Slot,
+        input: T::Input,
+    ) -> Result<
+        impl std::future::Future<Output = Result<Line, RegistryError>> + Send + use<T>,
+        RegistryError,
+    > {
+        let entry = &self.extensions[self.position(key)?];
+        let Host::Status(host) = &entry.host else {
+            return Err(RegistryError::InvalidId);
+        };
+        if !entry.manifest.slots.contains(&slot) {
+            return Err(RegistryError::HostRejected);
+        }
+        let renderer = host
+            .clone()
+            .downcast::<T>()
+            .map_err(|_| RegistryError::InvalidId)?;
+        Ok(async move {
+            let line = renderer.project(slot, input).await?;
+            if !status_events::valid_notice_lines(std::slice::from_ref(&line)) {
+                return Err(RegistryError::InvalidContribution);
+            }
+            Ok(line)
+        })
+    }
+
+    fn add_host(&mut self, manifest: Manifest, host: Host) -> Result<UiKey, RegistryError> {
         if self.extensions.len() >= MAX_UI_EXTENSIONS {
             return Err(RegistryError::TooMany);
         }
@@ -455,7 +521,13 @@ impl Registry {
             if !extension.manifest.slots.contains(&slot) {
                 continue;
             }
-            let projected = match extension.host.request(Request::Project {
+            let Host::Sync(host) = &extension.host else {
+                if selected_limit.is_some() {
+                    return Err(RegistryError::HostRejected);
+                }
+                continue;
+            };
+            let projected = match host.request(Request::Project {
                 slot,
                 context: Box::new(context.clone()),
             })? {

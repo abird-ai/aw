@@ -134,7 +134,8 @@ pub enum Role {
     State,
 }
 impl Role {
-    fn callable(self) -> bool {
+    /// Wire shape only. A callable declaration is not an invocation grant.
+    pub fn callable(self) -> bool {
         !matches!(
             self,
             Self::Resource | Self::Event | Self::Setting | Self::State
@@ -169,7 +170,7 @@ pub struct DefinitionRef {
 /// Dynamic State is Agent-local. Shared-service/native writer authority is not
 /// a selectable wire field. Semantic meaning and value schema are independent
 /// of component implementation and interface versions.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StateContract {
@@ -178,7 +179,7 @@ pub struct StateContract {
     pub semantics: Token,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {

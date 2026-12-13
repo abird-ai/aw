@@ -37,6 +37,7 @@ use tokio::{
 mod action;
 mod agent_members;
 mod callback;
+mod definitions;
 mod discovery;
 #[cfg(feature = "store-events")]
 mod event_page;
@@ -45,14 +46,18 @@ mod model_read;
 mod tool_inspect;
 pub use action::{install_process_actions, ActionInvocation, ProcessAction};
 pub use agent_members::{ProcessAgentHook, ProcessAgentView, ProcessTool, ProcessViewRequest};
+#[cfg(feature = "native-ui")]
+pub use agent_members::{ProcessStatus, ProcessStatusRequest};
 pub use callback::{ProcessInvocation, ReleasedSetting, ScopedProcessInvocation};
+pub use definitions::ProcessDefinitions;
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
 #[cfg(feature = "store-events")]
 pub use event_page::ReleasedEventPage;
 pub use handler::{
     install_process_callback_set, install_process_callbacks, install_process_handler,
-    install_process_members, InstalledProcessCallbackSet, InstalledProcessCallbacks,
-    InstalledProcessMembers, ProcessHandler, SelectedProcessHandler, SelectedProcessMembers,
+    install_process_members, install_process_offer, InstalledProcessCallbackSet,
+    InstalledProcessCallbacks, InstalledProcessMembers, ProcessHandler, SelectedProcessHandler,
+    SelectedProcessMembers,
 };
 
 const ABI: u32 = 2;

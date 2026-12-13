@@ -6,6 +6,7 @@ import {
   type DefinitionOffer,
   type DefinitionPin,
   hostId,
+  type InertDefinition,
   prepareOffer,
   readPin,
   token,
@@ -70,7 +71,7 @@ export type TypedCallback<T> = {
 };
 
 type Gate = "prompt_hook" | "tool_call_hook" | "tool_result_hook";
-type CallbackRole = "action" | "event_handler" | "tool" | "view" | Gate;
+type CallbackRole = "action" | "event_handler" | "tool" | "view" | "ui" | Gate;
 
 function gate(role: string): role is Gate {
   return role === "prompt_hook" || role === "tool_call_hook" || role === "tool_result_hook";
@@ -136,40 +137,49 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
   await drive(manifest, (role) => role === "event_handler" && prepareHandler ? prepareHandler : prepare);
 }
 
-type AgentMember<T, R> = Omit<TypedCallback<T>, "requested_ports" | "run"> & {
+type PortlessMember<T, R> = Omit<TypedCallback<T>, "requested_ports" | "run"> & {
   run: (value: T) => R | Promise<R>;
 };
 
-function agentMember<T>(role: Gate | "tool" | "view", member: AgentMember<T, string>) {
+function portless<T>(role: Gate | "tool" | "view" | "ui", member: PortlessMember<T, string>) {
   fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
   const { run } = member;
   check(typeof run === "function");
   return defineCallback(role, { ...member, requested_ports: [], run: (value) => run(value) });
 }
 
-export function defineAgentTool<T>(member: AgentMember<T, string>) {
+export function defineAgentTool<T>(member: PortlessMember<T, string>) {
   check(object(member.input_schema).type === "object");
-  return agentMember("tool", member);
+  return portless("tool", member);
 }
 
-export function defineAgentView<T>(member: AgentMember<T, string>) {
+export function defineAgentView<T>(member: PortlessMember<T, string>) {
   check(object(member.input_schema).type === "object");
-  return agentMember("view", member);
+  return portless("view", member);
 }
 
-export function defineAgentGate<T>(role: Gate, member: AgentMember<T, "allow" | "veto">) {
+export function defineStatus<T>(member: PortlessMember<T, string>) {
+  check(object(member.input_schema).type === "object");
+  return portless("ui", member);
+}
+
+export function defineAgentGate<T>(role: Gate, member: PortlessMember<T, "allow" | "veto">) {
   check(gate(role));
-  return agentMember(role, member);
+  return portless(role, member);
 }
 
-/** One Process, exact role-local routes. No ports on Agent Tools, Views or gates. */
+/** One Process, exact role-local routes. No ports on Agent Tools, Views, status or gates. */
 export async function serveMembers(offer: {
   name: string;
   revision: string;
   members: readonly ReturnType<typeof defineCallback>[];
-}) {
+}, inert: readonly InertDefinition[] = []) {
   fields(offer, "name", "revision", "members");
-  check(Array.isArray(offer.members) && offer.members.length > 0 && offer.members.length <= 64);
+  check(
+    Array.isArray(offer.members) && Array.isArray(inert) && offer.members.length > 0 &&
+      offer.members.length + inert.length <= 64,
+  );
+  check(inert.every((d) => ["resource", "event", "setting", "state"].includes(d.role)));
   const routes = new Map<string, Prepare>();
   const definitions = Array.from(offer.members, (member) => {
     fields(member, "definition", "prepare");
@@ -177,15 +187,23 @@ export async function serveMembers(offer: {
     const { role, id, requested_ports } = definition;
     check(typeof prepare === "function" && Array.isArray(requested_ports));
     check(
-      role === "tool" || role === "view" || gate(role)
+      role === "tool" || role === "view" || role === "ui" || gate(role)
         ? requested_ports.length === 0
         : (role === "action" || role === "event_handler") && requested_ports.every(supportedReadPort),
     );
     routes.set(`${role}/${id}`, prepare);
     return definition;
   });
-  const manifest = prepareOffer({ name: offer.name, revision: offer.revision, definitions });
-  await drive(manifest, (role, id) => routes.get(`${role}/${id}`)!);
+  const manifest = prepareOffer({
+    name: offer.name,
+    revision: offer.revision,
+    definitions: [...definitions, ...inert],
+  });
+  await drive(manifest, (role, id) => {
+    const prepare = routes.get(`${role}/${id}`);
+    check(prepare);
+    return prepare;
+  });
 }
 
 async function drive(

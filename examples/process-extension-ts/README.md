@@ -65,7 +65,21 @@ separate host callback, not an implicit model Tool.
 
 ## Run a text Action under a selected host (ABI 3)
 
-[`greet.mts`](greet.mts) uses [`serveTextActions`](actions.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
+[`greet.mts`](greet.mts) uses [`defineTextAction`](actions.mts) with [`serveMembers`](callbacks.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
+
+Pass `--definitions` (`greeter=demo.2`) for the same Action alongside
+a UI status renderer and four inert declarations. Pass inert declarations
+as the second argument to `serveMembers`; they have no callback or ports.
+`defineStatus` gets only the selected slot and released status text, not the
+full UI context. Return one plain line (≤4096 UTF-8 bytes, no controls or
+bidi overrides). The host chooses the slot and supplies the Resource,
+Event codec, ordinary Setting definition and Agent-local State owner.
+The same local ID for the UI and Action does not bind or run the Action.
+
+```sh
+AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --features native-ui \
+  --test actions typed_declarations_and_executable_members_share_one_publication -- --exact --ignored
+```
 
 A Rust host with `aw-cli/native-ui` can use `aw::extension_settings::prepare_process_setting` on its native registration to prepare `greeting`. The Process receives neither the registry nor the setting source. The host must still supply the released scalar to the chosen invocation.
 

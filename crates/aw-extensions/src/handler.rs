@@ -3,7 +3,7 @@ use super::{
     action::stage_action,
     agent_members::{model_name, ProcessAgentHook, ProcessAgentView, ProcessTool},
     callback::{prepare_callbacks, Callback},
-    Error, Options, ProcessAction, Result, ScopedProcessInvocation,
+    Error, Options, ProcessAction, ProcessDefinitions, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
     extension_registry::{
@@ -14,7 +14,7 @@ use aw_agent_core::{
 };
 use aw_control::{
     event_subject::EventPattern,
-    process_extension::{Body, DefinitionRef, Fault, Role, MAX_DEFINITIONS},
+    process_extension::{Body, Declaration, DefinitionRef, Fault, Role, MAX_DEFINITIONS},
 };
 use std::{
     collections::BTreeMap,
@@ -137,6 +137,24 @@ pub async fn install_process_members(
     options: &Options,
     selection: SelectedProcessMembers<'_>,
 ) -> Result<InstalledProcessMembers> {
+    install_process_offer(registry, expected_revision, options, selection, &[], |_| {
+        Ok(())
+    })
+    .await
+    .map(|(members, ())| members)
+}
+
+/// Publish the entire offer in one root transaction. In addition to member
+/// pins, select exact Resource/Event/State/Setting/UI declarations. Supply
+/// each host type, owner or presentation slot exactly once in 'register'.
+pub async fn install_process_offer<T>(
+    registry: &ExtensionRegistry,
+    expected_revision: u64,
+    options: &Options,
+    selection: SelectedProcessMembers<'_>,
+    definitions: &[Declaration],
+    register: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<T>,
+) -> Result<(InstalledProcessMembers, T)> {
     let SelectedProcessMembers {
         tools,
         hooks,
@@ -151,9 +169,18 @@ pub async fn install_process_members(
         || (pins.len() + hooks.len() + agent_views.len())
             .saturating_add(actions.len())
             .saturating_add(handlers.len())
+            .saturating_add(definitions.len())
             > MAX_DEFINITIONS
     {
         return Err(Error::Limit("too many selected callbacks"));
+    }
+    for def in definitions {
+        match def.definition.role {
+            Role::Event | Role::Resource | Role::State => {}
+            #[cfg(feature = "native-ui")]
+            Role::Setting | Role::Ui => {}
+            _ => return Err(Error::Denied("unsupported host-bound Process definition")),
+        }
     }
     let mut wanted = BTreeMap::new();
     let mut hook_ids = std::collections::BTreeSet::new();
@@ -164,6 +191,11 @@ pub async fn install_process_members(
         .chain(hooks.iter().map(|p| (p, p.role)))
         .chain(agent_views.iter().map(|p| (p, Role::View)))
         .chain(handlers.iter().map(|h| (h.definition, Role::EventHandler)))
+        .chain(
+            definitions
+                .iter()
+                .map(|d| (&d.definition, d.definition.role)),
+        )
     {
         validate_local_id(pin.id.as_str())?;
         if role != pin.role || wanted.insert((role, &pin.id), pin).is_some() {
@@ -202,13 +234,26 @@ pub async fn install_process_members(
         return Err(mismatch());
     }
 
+    let mut pending = Vec::with_capacity(definitions.len());
     let mut prepared = Vec::with_capacity(pins.len());
     let mut selected_hooks = Vec::with_capacity(hooks.len());
     let mut selected_views = Vec::with_capacity(agent_views.len());
     let mut selected_actions = Vec::with_capacity(actions.len());
     let mut selected_handlers = Vec::with_capacity(handlers.len());
     for callback in callbacks {
-        callback.require_available()?;
+        let role = callback.definition().role;
+        if role.callable() {
+            callback.require_available()?;
+        }
+        if !role.callable() || role == Role::Ui {
+            if !definitions.contains(callback.declaration()) {
+                return Err(Error::Denied(
+                    "Process declaration differs from host contract",
+                ));
+            }
+            pending.push(callback);
+            continue;
+        }
         let def = callback.definition();
         match def.role {
             Role::Tool => prepared.push(ProcessTool::prepare(
@@ -272,7 +317,8 @@ pub async fn install_process_members(
                     ProcessHandler(c),
                 )?);
         }
-        Ok(installed)
+        let keys = ProcessDefinitions::publish(stage, pending, register)?;
+        Ok((installed, keys))
     })
 }
 
