@@ -3542,25 +3542,6 @@ impl AgentJobRouter for Router {
             self.reconcile_legacy_event_inputs(canonical_agent_ref, true)?;
             self.notify_event_subscribers();
 
-            let pending = self.store.pending_agent_job_events(
-                &self.actor,
-                &binding.session_id,
-                &binding.branch_id,
-            )?;
-            for delivery in pending {
-                match self.admit_event(delivery.clone()).await {
-                    Ok(()) | Err(Error::Denied(_) | Error::Conflict(_) | Error::Limit(_)) => {
-                        self.store.ack_agent_job_event(
-                            &self.actor,
-                            &binding.session_id,
-                            &binding.branch_id,
-                            &delivery,
-                        )?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-
             // Post-cutover v36 rules are exact DL-200 subscriptions. Drive only
             // those compatibility subjects from this existing source-transition
             // wake point; generic Event subscriptions keep their normal lower
@@ -5167,11 +5148,11 @@ mod tests {
             .unwrap();
         assert_eq!(first_page.items.len(), 2);
         assert_eq!(
-            first_page.items[0].reference,
-            Router::canonical(&second),
-            "newer Agent creation must sort above an earlier finite reservation"
+            first_page.items[0].reference, finite_ref,
+            "finite publication after import must sort above the imported Agent"
         );
-        let reference = &first_page.items[0].reference;
+        let reference = &first_page.items[1].reference;
+        assert_eq!(reference, &Router::canonical(&second));
         let status = router
             .get(
                 &ctx,
@@ -5194,7 +5175,6 @@ mod tests {
                 second_session.next_turn
             )
         );
-        assert_eq!(first_page.items[1].reference, finite_ref);
         let cursor = first_page
             .next_cursor
             .clone()
@@ -5214,7 +5194,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(fresh.items.iter().any(|item| item.reference == late));
+        assert_eq!(fresh.items[0].reference, late);
+        assert_eq!(fresh.items[1].reference, finite_ref);
         let second_page = router
             .list(
                 &ctx,

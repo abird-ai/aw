@@ -385,7 +385,7 @@ fn emit_occurrence(
     };
     let status = if allowed {
         let data = serde_json::json!({"occurrence":schedule.next_occurrence_no.to_string(),"skipped":skipped});
-        let revision = event_source::emit_system_events(
+        event_source::emit_system_events(
             c,
             event.source_ref(),
             actor,
@@ -397,11 +397,6 @@ fn emit_occurrence(
             None,
         )?
         .ok_or(Error::Storage("schedule Event owner unavailable"))?;
-        agent_job_events::advance_legacy_revision_without_delivery_in(
-            c,
-            event.source_ref(),
-            revision,
-        )?;
         "published"
     } else {
         "withheld"

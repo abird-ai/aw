@@ -139,11 +139,6 @@ impl SessionStore {
         let outcome = event_source::emit_custom_event(
             tx, agent_ref, actor, None, event, data, schema, &manifest,
         )?;
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            tx,
-            agent_ref,
-            outcome.event_rev(),
-        )?;
         Ok((project_outcome(outcome, None, schema.cloned()), manifest))
     }
 }
@@ -240,11 +235,6 @@ impl SessionStore {
             data,
             schema,
             &manifest,
-        )?;
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            tx,
-            &source_ref,
-            outcome.event_rev(),
         )?;
 
         let result = match outcome {

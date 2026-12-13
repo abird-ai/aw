@@ -1353,20 +1353,10 @@ mod tests {
         // Exercise a real v54 disk restart, not merely the migration SQL in isolation.
         {
             let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
+            crate::remove_post_v54_fixture_objects(&connection);
             connection
                 .execute_batch(
-                    "DROP TABLE node_context_disclosure;
-                 DROP TABLE context_plan_disclosure;
-                 DROP TABLE agent_vault_grants_current;
-                 DROP TABLE agent_sandbox_grants_current;
-                 DROP INDEX construction_legacy_actor;
-                 DROP INDEX construction_source_prepare_id;
-                 DROP INDEX construction_receipt_replay;
-                 DROP TABLE checkpoint_sources;
-                 DROP TABLE checkpoints;
-                 DROP TABLE sandbox_source_bindings_current;
-                 UPDATE store_meta SET value='54' WHERE key='schema_epoch';
+                    "UPDATE store_meta SET value='54' WHERE key='schema_epoch';
                  UPDATE schema_meta SET schema_epoch=54,activation_epoch=54 WHERE singleton=1;
                  UPDATE migration_lease SET current_epoch=54 WHERE singleton=1;
                  PRAGMA user_version=54;",

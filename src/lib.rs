@@ -45,13 +45,14 @@ pub mod extension_status;
 pub mod headless;
 #[cfg(feature = "jsonl")]
 pub mod jsonl_compaction;
-#[cfg(feature = "durable")]
+// Historical receipt/restart fixtures, never installable model Tools.
+#[cfg(all(test, feature = "durable"))]
 pub mod model_agent_control;
-#[cfg(feature = "durable")]
+#[cfg(all(test, feature = "durable"))]
 pub mod model_effects;
-#[cfg(feature = "durable")]
+#[cfg(all(test, feature = "durable"))]
 pub mod model_management;
-#[cfg(feature = "durable")]
+#[cfg(all(test, feature = "durable"))]
 pub mod model_process_control;
 #[cfg(feature = "oidc")]
 pub mod oidc_flow;

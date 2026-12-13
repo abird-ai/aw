@@ -308,6 +308,27 @@ The Rust shortcut `client.agent(&reference)` binds a ref without I/O. Its `get()
 
 For a complete attached Rust call, `client.agent(&target).run(text, &key, RunWait::default())` sends once and follows the original Input through `operations.get`. A settled receipt identifies the exact Turn. `jobs.get` checks current authority before returning its observation. A positive read budget checks that the attachment can observe the target Turn before submitting. The returned `AgentRun` carries the submission, any observed Turn and its admission-time harness selection. A zero read budget returns the submission alone. After a disconnect, use `resume_run(&operation_ref, wait)` against the same origin and target. Retain both references and the key before submitting. The [client guide](../../crates/aw-client/README.md#submit-once-and-follow-the-original-turn) covers the read budget and partial outcomes.
 
+### Migrating older model Tools
+
+The opt-in `aw::model_management`, `model_effects`, `model_agent_control`
+and `model_process_control` installers are no longer shipped. Do not map
+old grants onto new names.
+
+- Observe via `jobs_list`, `jobs_get`, `jobs_read`; request delivery with
+  `events_subscribe`. Reading does not ACK output.
+- Use host `agent.inputs` operations for staged text, edits, deletion and
+  explicit steer/interrupt. Host admission `held` stops future Turns. It
+  does not release an older pause receipt or cancel the current Turn.
+- Use `jobs_send` for Agent text or Process input/EOF and `jobs_cancel`
+  for supported exact targets. Neither grants arbitrary OS signals.
+
+The Store upgrades Agent/Turn subscriptions on exclusive open. A pending
+notification is **not** proof that the recipient lacks the Input: a lost
+ACK can leave both records. If an older bridge overlaps an original
+`jc_` queue item, inspect its original queue/Input facts. Do not resubmit
+under the `edi_` ID. Closing a recipient disables live subscriptions
+without rewriting historical rules or deleting accepted Inputs.
+
 ## Wait for a source
 
 A source registration returns a Job ref. Keep the operation key until you have recorded the ref. Use `operations.get` to recover a lost registration, `jobs.get` to inspect the Job, and `jobs.cancel` to cancel it. Terminal source Jobs publish `result` and `settled`. Read Events from a saved checkpoint for an index. Use a one-shot subscription for delivery to an Agent.

@@ -409,6 +409,29 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     Ok(format!("sec_{:x}", hash.finalize()))
 }
 
+/// Factual queue identity shared by finite Job wakes and the v54 bridge.
+/// Auto and Queue have the same effective scheduling mode.
+pub fn job_event_queue_id(
+    source: &str,
+    event_rev: u64,
+    recipient: &str,
+    generation: u64,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"aw-job-event-continuation-v1\0");
+    for part in [
+        source.as_bytes(),
+        &event_rev.to_be_bytes(),
+        recipient.as_bytes(),
+        &generation.to_be_bytes(),
+        b"queue",
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    format!("jc_{:x}", hash.finalize())
+}
+
 pub(crate) fn hash_payload(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
 }
@@ -2086,6 +2109,15 @@ impl SessionStore {
             return Err(Error::Conflict(
                 "queued Input belonged to a different writer epoch; inspect before reauthorization",
             ));
+        }
+        // As at journal binding, refuse an already-custodied Event before claim.
+        if selected.request.request_id.starts_with("edi_") {
+            crate::event_causal::event_input_scope_for_turn(
+                &tx,
+                &selected.request.request_id,
+                session,
+                branch,
+            )?;
         }
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?

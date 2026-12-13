@@ -4,13 +4,13 @@ Author: @pvl
 Co-authors: OpenAI GPT-5.6 Sol
 Owner: @pvl
 
-**Current priority (10 December 2026):** DL-200 follows Workspace views and
-precedes remaining live programmable harness/Codex/Pi delivery. R6 remains
-sealed; Phase 0B and 1–2 have published scoped exits, Phase 3 is advanced,
-Phase 4 and 5–6 have later partial implementation, Phase 7 remains open.
+**Current priority (13 December 2026):** DL-200 follows the available
+Workspace work. R6 is sealed and promoted. Phase 0B and scoped 1–2 have
+published exits. Phases 3–7 have local checkpoints, not full acceptance.
+The wider live harness remains paused.
 Use the [current TODO](TODO.md) and [owner continuation order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first); the Phase-0 wording below is historical.
 
-**R6 SEALED (2026-11-21), INCLUDING THE SEALED SHARED PROCESS/RELEASE-CORRECTION AMENDMENT / IMPLEMENTATION PROMOTED / PHASE 0 CORRECTIVE GATE PENDING.**
+**Original seal (2026-11-21):** R6 including the shared Process/release-correction amendment.
 R6 was explicitly approved for implementation checkpointing on 2026-11-21 after the
 final live-owner review. It keeps the public model/API/phases unchanged and tightens the
 internal ownership boundaries below. Commit/push/release/deploy remain separately gated.
@@ -214,8 +214,7 @@ See also the [DL150 snapshot](../dotlink-tool-port/reference/DL150-LIVE-CA89F959
 [Nov 20 Dotlink handoff](../../docs/AW-DOTLINK-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md),
 and [Nov 20 DL-200 handoff](../../archive/2026-q4/notes/AW-DL200-FULL-COMPREHENSIVE-HANDOFF-2026-11-20.md).
 
-**Design gate:** R6 is sealed and is now the normative DL-200 design. The prior separate
-implementation promotion remains in force for Phase 0. Do not report any R6 source behavior
-as implemented until the code and focused tests prove it. Work on L5 only, preserve unrelated
+**Design gate:** R6 is sealed and implementation is promoted. Report only behavior
+proven by source and focused tests. Work on L5 only, preserve unrelated
 changes, do not inspect `.agents/plans/ux/**`, and do not commit/push/release/deploy without
 separate user authorization.

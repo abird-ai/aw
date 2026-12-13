@@ -1621,6 +1621,46 @@ fn validate_legacy_session_expansion(
     Ok(())
 }
 
+// A manifest union may carry unrelated Agent sources. Only the exact source
+// recorded for this Input can supply its missing disclosure authority. The
+// ordinary agent_source checks below still authorize every such dependency.
+fn reconstructed_legacy_inputs(
+    connection: &Connection,
+    roots: &[(String, String, String, String)],
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<BTreeSet<String>> {
+    let mut reconstructed = BTreeSet::new();
+    if !roots
+        .iter()
+        .any(|(_, kind, _, _)| kind == "legacy_protected")
+    {
+        return Ok(reconstructed);
+    }
+    let sources: BTreeSet<_> = roots
+        .iter()
+        .filter(|(_, kind, _, _)| kind == "agent_source")
+        .map(|(_, _, key, _)| key.as_str())
+        .collect();
+    let mut query = db(connection.prepare_cached(
+        "SELECT source_agent_ref FROM legacy_event_input_compat WHERE input_request_id=?1",
+    ))?;
+    for (_, kind, key, _) in roots {
+        if kind == "legacy_protected" {
+            checkpoint()?;
+            let source = db(query
+                .query_row([key], |row| row.get::<_, Option<String>>(0))
+                .optional())?;
+            if source
+                .flatten()
+                .is_some_and(|s| sources.contains(s.as_str()))
+            {
+                reconstructed.insert(key.clone());
+            }
+        }
+    }
+    Ok(reconstructed)
+}
+
 fn validate_manifest_expansion(
     connection: &Connection,
     actor: &PrincipalId,
@@ -1629,7 +1669,7 @@ fn validate_manifest_expansion(
     principal_handle: &str,
 ) -> Result<()> {
     let roots = manifest_authority_roots(connection, manifest)?;
-    let has_source_root = roots.iter().any(|(_, kind, _, _)| kind == "agent_source");
+    let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
     for (_root, kind, stable_key, evidence) in roots {
         match kind.as_str() {
             source::KIND | source::CONTEXT_KIND => {
@@ -1660,7 +1700,7 @@ fn validate_manifest_expansion(
                     &stable_key,
                     principal_kind,
                     principal_handle,
-                )? && !has_source_root
+                )? && !reconstructed.contains(&stable_key)
                 {
                     return Err(Error::Denied(
                         "legacy protected Event input cannot expand without reconstructed source authority",
@@ -1794,7 +1834,7 @@ fn authorize_manifest_reader_in(
         &BTreeSet::new(),
         checkpoint,
     )?;
-    let has_source_root = roots.iter().any(|(_, kind, _, _)| kind == "agent_source");
+    let reconstructed = reconstructed_legacy_inputs(connection, &roots, checkpoint)?;
     for (_root, kind, stable_key, evidence) in roots {
         checkpoint()?;
         if generation.is_some()
@@ -1845,7 +1885,9 @@ fn authorize_manifest_reader_in(
                 }
             }
             "legacy_protected" => {
-                if !legacy_protected_reader(connection, actor, &stable_key)? && !has_source_root {
+                if !legacy_protected_reader(connection, actor, &stable_key)?
+                    && !reconstructed.contains(&stable_key)
+                {
                     return Ok(DisclosureAuthorization::Deny);
                 }
             }
@@ -1920,7 +1962,7 @@ pub(crate) fn authorize_event_delivery(
 
     if let Some(manifest) = manifest {
         let roots = manifest_authority_roots(connection, manifest)?;
-        let has_source_root = roots.iter().any(|(_, kind, _, _)| kind == "agent_source");
+        let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
         for (_root, kind, stable_key, evidence) in roots {
             match kind.as_str() {
                 source::KIND | source::CONTEXT_KIND => {
@@ -1975,7 +2017,7 @@ pub(crate) fn authorize_event_delivery(
                     }
                 }
                 "legacy_protected" => {
-                    if !has_source_root {
+                    if !reconstructed.contains(&stable_key) {
                         for (principal_kind, principal_handle) in &recipient_audience {
                             if !legacy_protected_principal(
                                 connection,
@@ -2039,7 +2081,7 @@ fn validate_fork_manifest_for_principal(
     };
 
     let roots = manifest_authority_roots(connection, new_manifest)?;
-    let has_source_root = roots.iter().any(|(_, kind, _, _)| kind == "agent_source");
+    let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
     for (root, kind, stable_key, evidence) in roots {
         match kind.as_str() {
             source::KIND | source::CONTEXT_KIND => {
@@ -2066,7 +2108,7 @@ fn validate_fork_manifest_for_principal(
                     &stable_key,
                     principal_kind,
                     principal_handle,
-                )? && !has_source_root
+                )? && !reconstructed.contains(&stable_key)
                 {
                     return Err(Error::Denied(
                         "legacy protected Event input cannot expand without reconstructed source authority",

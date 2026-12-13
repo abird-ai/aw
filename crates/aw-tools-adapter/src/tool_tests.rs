@@ -2318,6 +2318,16 @@ fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
     }
     for legacy in [
         "jobs_subscribe",
+        "jobs_control",
+        "agent",
+        "queue",
+        "process",
+        "queue_enqueue",
+        "queue_update",
+        "queue_delete",
+        "agent_pause_after_turn",
+        "process_close_stdin",
+        "process_terminate",
         "job_start",
         "job_list",
         "job_get",

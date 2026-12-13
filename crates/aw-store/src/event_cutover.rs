@@ -75,17 +75,6 @@ impl crate::SessionStore {
         Ok(rows)
     }
 
-    pub fn legacy_event_input_wake(
-        &self,
-        delivery_id: &str,
-    ) -> Result<Option<LegacyEventInputWake>> {
-        let connection = self.connection()?;
-        if !compat_schema_active(&connection)? {
-            return Ok(None);
-        }
-        legacy_event_input_wake_in(&connection, delivery_id)
-    }
-
     pub fn legacy_event_inputs_for_recipient(
         &self,
         recipient_ref: &str,
@@ -101,33 +90,58 @@ impl crate::SessionStore {
             return Ok(Vec::new());
         }
         let mut query = db(connection.prepare(
-            "SELECT c.delivery_id,c.recipient_ref,c.source_ref,c.event_rev,c.mode
+            "SELECT c.delivery_id,c.recipient_ref,c.source_ref,c.event_rev,c.mode,
+                    c.legacy_generation,s.delivery_cutover_rev
              FROM event_legacy_input_compat c
              JOIN agent_event_inputs i ON i.delivery_id=c.delivery_id
+             LEFT JOIN event_sources_current s ON s.source_ref=c.source_ref
              WHERE c.recipient_ref=?1
                AND NOT EXISTS(
                    SELECT 1 FROM runs r WHERE r.event_input_delivery_id=c.delivery_id
                )
-             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT ?2",
+             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT 4097",
         ))?;
-        let rows = db(
-            query.query_map(params![recipient_ref, (limit + 1) as i64], |row| {
-                Ok(LegacyEventInputWake {
+        let rows = db(query.query_map([recipient_ref], |row| {
+            Ok((
+                LegacyEventInputWake {
                     delivery_id: row.get(0)?,
                     recipient_ref: row.get(1)?,
                     source_ref: row.get(2)?,
                     event_rev: row.get(3)?,
                     mode: row.get(4)?,
-                })
-            }),
-        )?;
-        let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        if rows.len() > limit {
-            return Err(Error::Limit(
-                "legacy EventInput reconciliation bound exceeded",
-            ));
+                },
+                row.get::<_, u64>(5)?,
+                row.get::<_, u64>(6)?,
+            ))
+        }))?;
+        let mut ready = Vec::new();
+        for (scanned, row) in rows.enumerate() {
+            if scanned == 4096 {
+                return Err(Error::Limit("legacy EventInput scan bound exceeded"));
+            }
+            let (wake, generation, cutover) = db(row)?;
+            // Older v54 openers may already have bridged an accepted wake.
+            // Preserve both records; never project the duplicate into the Queue.
+            if wake.event_rev < cutover
+                && wake.mode == "queue"
+                && already_queued(
+                    &connection,
+                    &wake.source_ref,
+                    wake.event_rev,
+                    recipient_ref,
+                    generation,
+                )?
+            {
+                continue;
+            }
+            if ready.len() == limit {
+                return Err(Error::Limit(
+                    "legacy EventInput reconciliation bound exceeded",
+                ));
+            }
+            ready.push(wake);
         }
-        Ok(rows)
+        Ok(ready)
     }
 }
 
@@ -136,26 +150,68 @@ fn compat_schema_active(connection: &Connection) -> Result<bool> {
     Ok(version >= 54)
 }
 
-fn legacy_event_input_wake_in(
+// A lost source ACK can leave a delivery pending after the recipient took
+// custody. Any disposition of that exact queue item precludes another Input.
+fn already_queued(
     connection: &Connection,
-    delivery_id: &str,
-) -> Result<Option<LegacyEventInputWake>> {
-    db(connection
-        .query_row(
-            "SELECT delivery_id,recipient_ref,source_ref,event_rev,mode
-             FROM event_legacy_input_compat WHERE delivery_id=?1",
-            [delivery_id],
-            |row| {
-                Ok(LegacyEventInputWake {
-                    delivery_id: row.get(0)?,
-                    recipient_ref: row.get(1)?,
-                    source_ref: row.get(2)?,
-                    event_rev: row.get(3)?,
-                    mode: row.get(4)?,
-                })
-            },
-        )
-        .optional())
+    source: &str,
+    rev: u64,
+    recipient: &str,
+    generation: u64,
+) -> Result<bool> {
+    let (session, branch) = agent_owner::key_for_ref(connection, recipient)?;
+    let id = actor_queue::job_event_queue_id(source, rev, recipient, generation);
+    let mut query = db(connection.prepare_cached(
+        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+         AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq LIMIT 1",
+    ))?;
+    let Some(encoded) = db(query
+        .query_row(params![session, actor_queue::ACTION, id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional())?
+    else {
+        return Ok(false);
+    };
+    let original: crate::ActorQueueFact = crate::decode(&encoded)?;
+    if original.request.branch_id != branch
+        || original.request.session_id != session
+        || original.request.sender != format!("job-event:{:x}", Sha256::digest(source.as_bytes()))
+        || original.payload_sha256
+            != actor_queue::hash_payload(format!("job event source={source} rev={rev}").as_bytes())
+    {
+        return Err(Error::Storage("legacy Job wake custody mismatch"));
+    }
+    Ok(true)
+}
+
+/// An older opener could have projected the bridge to the queue already.
+/// Keep its evidence, but do not let it start a second Turn.
+pub(crate) fn require_unique_delivery(connection: &Connection, delivery: &str) -> Result<()> {
+    let mut query = db(connection.prepare_cached(
+        "SELECT c.source_ref,c.event_rev,c.recipient_ref,c.legacy_generation,s.delivery_cutover_rev
+         FROM event_legacy_input_compat c
+         LEFT JOIN event_sources_current s ON s.source_ref=c.source_ref
+         WHERE c.delivery_id=?1 AND c.mode='queue'",
+    ))?;
+    let mut rows = db(query.query([delivery]))?;
+    if let Some(row) = db(rows.next())? {
+        let rev = db(row.get::<_, u64>(1))?;
+        if rev < db(row.get::<_, u64>(4))?
+            && already_queued(
+                connection,
+                &db(row.get::<_, String>(0))?,
+                rev,
+                &db(row.get::<_, String>(2))?,
+                db(row.get(3))?,
+            )?
+        {
+            return Err(Error::Conflict(
+                "legacy Job wake already has queue custody; inspect original Input",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cutover_all_in(connection: &Connection) -> Result<()> {
@@ -256,6 +312,17 @@ fn cutover_source_in(connection: &Connection, legacy: &LegacySourceRow) -> Resul
             // wake that can no longer pass current admission.
             continue;
         };
+        if mode == JobWakeMode::Queue
+            && already_queued(
+                connection,
+                &delivery.source_ref,
+                delivery.event_rev,
+                &delivery.recipient_ref,
+                delivery.subscription_generation,
+            )?
+        {
+            continue;
+        }
         bridge_pending_delivery(connection, delivery, mode, &subscription)?;
     }
 

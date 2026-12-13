@@ -2,7 +2,24 @@
 
 Base: `f035a00031b8f5879f4d77f3fd14bfe02b89305c`
 
-Status: **R6 + SHARED PROCESS/RELEASE-CORRECTION PUBLISHED / PHASE 0B COMPLETE / PHASES 1–2 COMPLETE AND PUBLISHED / PHASE 3 UNDERWAY / PHASES 4–7 PENDING**
+Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phases 3–7 underway locally.**
+
+- **3:** Retained Git history baselines, exact recovery and abandonment
+  (`72009f9a`). Broader source dispatch, structural changes, protected
+  restore and Vault work below remain. Strong containment, production
+  approval and Project retention issuance are not implied.
+- **4:** Fixed-cut pages, ancestor rechecks, repair catch-up and bounded
+  shared disclosure (`865e2564`) are qualified in the scopes below. Positive
+  finite `jobs_get` still waits for settlement, unlike R6's revision rule.
+  Resolve that contract before changing either implementation or SPEC.
+- **5–6:** Atomic native binding (`d1c60f64`) and explicit ABI 3 Tool/gate
+  dispatch (`68c05049`) reuse the original Agent and Process. Remaining
+  dynamic families, scoped ports and automatic Handler loss handling are
+  not covered. Per-Agent durable State needs a storage decision; registered
+  keys and process-local values are not durable CAS.
+- **7:** See the cutover evidence below. Keep accepted Input provenance,
+  translated subscriptions, finite Job wakes, lower custody and historical
+  recovery. No schema contraction, pause conversion or dotlink repin.
 
 **Owner-priority checkpoint (2026-12-10):** 37/43 entries checked. Resume
 this work after Workspace views; the wider harness is paused. Reconcile the
@@ -17,7 +34,7 @@ Control and exact receipts. The two overlapping verification entries are not
 new engines. No duplicated registry/runtime, unsafe generic credential
 projection, new schema, or thaw of generic mount/config-v13 work by implication.
 
-Current implementation: manifest-preserving private manual context transfer (this checkpoint; local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
+Historical Phase 3 checkpoint: manifest-preserving private manual context transfer (local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
 
 ## Committed
 
@@ -2352,10 +2369,31 @@ Current implementation: manifest-preserving private manual context transfer (thi
   - **Native name checks before ABI 3 callback startup (#138):** installation uses the original native registry’s namespace validator and, for individually selected Actions/Handlers, its local ID validator. In the traced peer fixture, the `Demo` namespace and `local.part` Action/Handler selections started no child and left registry revision zero. A valid selection still started and described the Process; wrong package revision and a registration conflict discovered after `describe` did not publish. Discovery alone still accepted the wire-only `brief.v1` View ID. `job-3914-1625`, `DL200_CALLBACK_NAME_PREFLIGHT_EXIT=0`: 29/29 locked/offline (10 adapter, 9 Action, 9 Process Handler, 1 native authoring), strict core/extension all-feature/all-target Clippy and scoped format/diff. No wire grammar change, executable attestation, preflight of unadvertised names, or new installation/port authority.
   - **Process Handler component pin versus delivery schema (#134):** `install_process_callback_set` retains the selected member revision/interface in the original Handler key, independently of the host’s delivery schema. The checked host resolver returned the same `Arc` for `review/indexer@r1`, interface 2, schema 7. It refused package revision `v1`, interface 7, schema 8 and the equal-version shorthand. Store attachment still refused an incompatible delivery schema and resumed the suspended generation and original receipt on a compatible reinstall; resolution alone did not attach, invoke or ACK. `job-3914-1600` exited 0: 15/15 locked/offline (native Handler leaf 1, frozen host composition 3, Process Handlers 9 including Node peers, Store Handlers 2), strict core/extension/host Clippy, minimal host build check and scoped format/diff. No wire or durable descriptor migration, code-integrity guarantee or change to Process lifetime.
   - **Typed Actions alongside Process Handlers (#128):** the TypeScript mixed-offer helpers accept `defineAction(...)` as well as text Actions. On one `ready@demo.5` connection, Handler `report@v1` parsed `{count:3}` and returned `Ready: 3`; Action `report@v2` parsed `{title:"review"}`, refused a missing setting and returned `Operator: review` only with its own release. Neither return ACKed the receipt. The Node peer rejected each sibling’s input before requesting a port or handling the queued call. `job-3914-1556` exited 0: Node SDK 16/16, opted-in host Handlers 9/9, Actions 9/9; offline Deno, strict host test Clippy and scoped format/lint/diff passed. No wire, grant, cross-callback invocation or durable cursor change.
-- [ ] **Phase 7** — remove old Event/Session/Job compatibility code and duplicated
+- [~] **Phase 7** — remove old Event/Session/Job compatibility code and duplicated
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document
       deduplication is an R6 design gate, not deferred runtime work.
+  - **Agent/Turn delivery cutover, 13 December:** on-disk v53 → current,
+    reopen before projection and again after delivery. A lost ACK kept the
+    original `jc_`/Input, genuine pending Result + Settled bridged once,
+    and the next revision used the translated subscription. Older bridge
+    overlap is refused at claim/Turn binding; inspect both facts. A union
+    with another Agent’s root did not expand a protected Input. Recipient
+    close retired wake authority, not accepted Inputs or the frozen book.
+    Production no longer drains or updates old books. Watermarks, translated
+    wakes, finite continuations and historical custody/recovery remain.
+    Legacy model installers now build only in tests; no grant remapping.
+  - **Locked/offline checks:** Store 59 library + 2 integration, then the
+    strengthened restart pair + 6 Queue integrations. Adapter 3/3. CLI 41
+    library + 38 integrations + 4 binary tests including publication order,
+    host control, Input, execution, lost binary-copy ACK and live Agent close.
+    Real local dotlink stdio peer 1/1: typed media and node read/ACK credit;
+    a tail read did not release the prefix. Strict affected Clippy, minimal
+    and no-default CLI checks, scoped format/diff passed. No HTTP, downstream
+    edit or repin.
+  - Still open: provenance contraction without losing historical audience,
+    older pause recovery, broader public-surface retirement and product gates.
+    No schema migration, automatic pause translation or release.
 
 **Qualification policy:** One grouped failure-boundary check per affected owner and one
 cross-repo integration gate at coherent checkpoints. No fixture explosion, artificial

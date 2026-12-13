@@ -42,15 +42,6 @@ pub(crate) enum CustomEventEmitOutcome {
     CausalExhausted { event_rev: u64, root: String },
 }
 
-impl CustomEventEmitOutcome {
-    pub(crate) const fn event_rev(&self) -> u64 {
-        match self {
-            Self::Published(emission) => emission.event_rev,
-            Self::CausalExhausted { event_rev, .. } => *event_rev,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_custom_event(
     connection: &Connection,
@@ -322,6 +313,7 @@ pub(crate) fn legacy_delivery_admission_open(
     Ok(delivery_cutover_revision(connection, source_ref)?.is_none())
 }
 
+#[cfg(test)]
 pub(crate) fn delivery_cutover_revision(
     connection: &Connection,
     source_ref: &str,
@@ -426,6 +418,12 @@ fn reserve_revision(
         return Err(Error::Conflict(
             "Event source revision changed concurrently",
         ));
+    }
+    #[cfg(test)]
+    if version < 54 && expected_revision.is_none() {
+        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
+            connection, source_ref, current,
+        )?;
     }
     Ok(current)
 }

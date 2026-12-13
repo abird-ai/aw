@@ -47,6 +47,7 @@ pub(crate) fn event_input_scope_for_turn(
             "EventInput is unavailable, belongs to another Agent, or is already bound",
         ));
     };
+    crate::event_cutover::require_unique_delivery(connection, delivery_id)?;
     if parent_event_hop > 16 {
         return Err(Error::Storage("EventInput causal hop exceeds v1 bound"));
     }

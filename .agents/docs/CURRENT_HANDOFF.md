@@ -1,6 +1,18 @@
 # Current handoff — aw live programmable harness and DL-200 R6
 
-## Current owner priority — 10 December 2026
+## Current cut — 13 December 2026
+
+- [Workspace](../plans/workspace-views/TODO.md): 235/240 original entries.
+  Stale/expiry, local handoff and distinct-member View withdrawal qualified
+  within the recorded limits. External custody, platforms and UX remain open.
+- [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+  is active. Use its current scope and verification, not the historical
+  Phase-0 or Workspace next-step text. [SDK migration](SDK.md#migrating-older-model-tools)
+  covers retired installers and lost-ACK recovery. The wider harness stays paused.
+- No production authority, new storage schema, dotlink repin or release
+  follows from these local checkpoints.
+
+## Earlier owner priority — 10 December 2026
 
 The owner changed the continuation order after the parity review. This
 instruction supersedes the older daily-coding next-checkpoint text below;

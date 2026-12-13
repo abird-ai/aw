@@ -15,16 +15,19 @@ use aw_agent_kernel::{
     actor::ActorKey,
     message::{ActorMessage, ControlKind, Kind, Scope, TurnTarget},
 };
+#[cfg(test)]
 use aw_store::{
     model_agent_pause_id, model_process_intent_id, model_queue_disposition_id,
-    model_queue_request_id, queued_input_request_id, ActorControlAction, ActorControlAdmission,
-    ActorControlFact, ActorControlState, ActorInputAdmission, ActorInputFact, ActorNoticeFact,
-    ActorNoticeRequest, ActorNoticeState, ActorNoticeView, ActorQueueFact, ActorQueueRequest,
-    ActorQueueView, AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, CustodySweep,
-    InputAdmissionState, LegacyEventInputWake, ModelAgentPauseFact, ModelAgentPauseRequest,
-    ModelProcessAction, ModelProcessFact, ModelProcessRequest, ModelProcessState,
-    ModelQueueDispositionKind, ModelQueueDispositionRequest, ParticipantInputAdmission,
-    QueueTarget, SessionParticipationAction, SessionStore,
+    model_queue_request_id, ModelAgentPauseRequest, ModelProcessAction, ModelProcessRequest,
+    ModelProcessState, ModelQueueDispositionKind, ModelQueueDispositionRequest,
+};
+use aw_store::{
+    queued_input_request_id, ActorControlAction, ActorControlAdmission, ActorControlFact,
+    ActorControlState, ActorInputAdmission, ActorInputFact, ActorNoticeFact, ActorNoticeRequest,
+    ActorNoticeState, ActorNoticeView, ActorQueueFact, ActorQueueRequest, ActorQueueView,
+    AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, CustodySweep,
+    InputAdmissionState, LegacyEventInputWake, ModelAgentPauseFact, ModelProcessFact,
+    ParticipantInputAdmission, QueueTarget, SessionParticipationAction, SessionStore,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1746,6 +1749,7 @@ impl Service {
     /// One stable disposition ID spans both update AND delete for this
     /// originating Session+branch+Turn, so duplicate or contradictory model
     /// tool proposals cannot disposition two different items.
+    #[cfg(test)]
     pub fn dispose_model_queue(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2258,10 +2262,8 @@ impl Service {
         delivery
             .validate()
             .map_err(|_| Error::Denied("invalid Job wake delivery identity"))?;
-        let mode = match delivery.mode {
-            aw_tools::job_event::JobWakeMode::Auto | aw_tools::job_event::JobWakeMode::Queue => {
-                aw_tools::job_event::JobWakeMode::Queue
-            }
+        match delivery.mode {
+            aw_tools::job_event::JobWakeMode::Auto | aw_tools::job_event::JobWakeMode::Queue => {}
             aw_tools::job_event::JobWakeMode::Steer
             | aw_tools::job_event::JobWakeMode::Interrupt => {
                 return Err(Error::Denied(
@@ -2274,21 +2276,12 @@ impl Service {
             return Err(Error::Denied("Job event source cannot wake itself"));
         }
 
-        let mut hash = Sha256::new();
-        hash.update(b"aw-job-event-continuation-v1\0");
-        for part in [
-            delivery.source_ref.as_bytes(),
-            &delivery.event_rev.to_be_bytes(),
-            delivery.recipient_ref.as_bytes(),
-            &delivery.subscription_generation.to_be_bytes(),
-            mode.as_str().as_bytes(),
-        ] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part);
-        }
-        // Delegation continuation storage already owns the bounded causal-work
-        // reservation contract and requires this exact jc_<sha256> grammar.
-        let request_id = format!("jc_{:x}", hash.finalize());
+        let request_id = aw_store::job_event_queue_id(
+            &delivery.source_ref,
+            delivery.event_rev,
+            &delivery.recipient_ref,
+            delivery.subscription_generation,
+        );
         let payload = format!(
             "job event source={} rev={}",
             delivery.source_ref, delivery.event_rev
@@ -2429,6 +2422,7 @@ impl Service {
         Ok((&fact).into())
     }
 
+    #[cfg(test)]
     pub fn enqueue_model_future_text(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2475,6 +2469,7 @@ impl Service {
     /// Actual Process custody is independently checked by the trusted host
     /// against its explicitly registered original Process handle. Neither
     /// model JSON nor an external Process ID can select a different process.
+    #[cfg(test)]
     pub fn prepare_model_process_close(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2482,6 +2477,7 @@ impl Service {
     ) -> Result<ModelProcessFact> {
         self.prepare_model_process_effect(ctx, handle, ModelProcessAction::CloseStdin, "")
     }
+    #[cfg(test)]
     pub fn prepare_model_process_terminate(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2490,6 +2486,7 @@ impl Service {
     ) -> Result<ModelProcessFact> {
         self.prepare_model_process_effect(ctx, handle, ModelProcessAction::Terminate, binding)
     }
+    #[cfg(test)]
     fn prepare_model_process_effect(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2551,6 +2548,7 @@ impl Service {
     /// existing Process stdin ownership was dropped, NOT child exit, payment
     /// or delivery of bytes to a process. The Tool may not claim completion
     /// if the original writer/Runtime has become stale in the meantime.
+    #[cfg(test)]
     pub fn finish_model_process_close(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2559,6 +2557,7 @@ impl Service {
     ) -> Result<ModelProcessFact> {
         self.finish_model_process_effect(ctx, expected, ModelProcessAction::CloseStdin, state)
     }
+    #[cfg(test)]
     pub fn finish_model_process_terminate(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2567,6 +2566,7 @@ impl Service {
     ) -> Result<ModelProcessFact> {
         self.finish_model_process_effect(ctx, expected, ModelProcessAction::Terminate, state)
     }
+    #[cfg(test)]
     fn finish_model_process_effect(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2612,6 +2612,7 @@ impl Service {
     /// admissions. The presently journaled Tool/Turn is left uninterrupted
     /// so it can produce factual Tool and paid model receipts. No second
     /// model runner, Hook, Actor Control signal or new durable store.
+    #[cfg(test)]
     pub fn request_model_pause_after_turn(
         &self,
         ctx: &aw_agent_core::ToolContext,
@@ -2696,6 +2697,7 @@ impl Service {
 
     /// Read-only bound identity for derived first-party host services. The
     /// raw key is NEVER authority without current owner/Envelope/writer checks.
+    #[cfg(test)]
     pub(crate) fn bound_actor_key(&self) -> ActorKey {
         self.actor
     }

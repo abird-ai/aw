@@ -1,19 +1,17 @@
-//! Durable source-owned Job event state for Agent/Turn resources.
-//!
-//! The shared aw-tools SourceEventBook owns rule replacement, subscription
-//! generations and event revisions. This module only binds that pure state to
-//! the authoritative SQLite Agent/Turn lifecycle and stores exact committed
-//! deliveries until the existing Agent Job router attempts receiver admission.
+//! Agent/Turn lifecycle → Event source and exact Job wake admissions.
+//! v54 translated durable rules and drained old pending JSON. Only migration
+//! fixtures still construct, update or ACK the old source books.
 
 use crate::{
     agent_binding_in, agent_owner, audit, db, now, session_in, Error, PrincipalId, Result,
     SessionParticipationAction, SessionStore,
 };
 use aw_store_api::AgentBindingInfo;
-use aw_tools::job_event::{JobEventDelivery, JobEventKind, SourceEventBook};
+use aw_tools::job_event::JobEventKind;
 #[cfg(test)]
-use aw_tools::job_event::{EventRuleSet, SubscriptionUpdate};
+use aw_tools::job_event::{EventRuleSet, JobEventDelivery, SourceEventBook, SubscriptionUpdate};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+#[cfg(test)]
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +71,7 @@ impl AgentJobWakeAdmission {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 struct SourceState {
     book: SourceEventBook,
@@ -125,6 +124,7 @@ fn turn_is_attached(
     ))
 }
 
+#[cfg(test)]
 fn row(c: &rusqlite::Connection, source: &str) -> Result<Option<SourceState>> {
     let encoded: Option<(String, u64, i64, String)> = db(c
         .query_row(
@@ -159,6 +159,7 @@ fn row(c: &rusqlite::Connection, source: &str) -> Result<Option<SourceState>> {
         .transpose()
 }
 
+#[cfg(test)]
 pub(crate) fn advance_legacy_revision_without_delivery_in(
     c: &rusqlite::Connection,
     source_ref: &str,
@@ -204,6 +205,7 @@ pub(crate) fn advance_legacy_revision_without_delivery_in(
     Ok(())
 }
 
+#[cfg(test)]
 fn save(
     c: &rusqlite::Connection,
     binding: &AgentBindingInfo,
@@ -242,6 +244,14 @@ fn save(
 }
 
 pub(crate) fn retire_recipient_in(c: &rusqlite::Connection, recipient_ref: &str) -> Result<usize> {
+    db(c.execute(
+        "DELETE FROM agent_job_wake_admissions WHERE recipient_ref=?1",
+        [recipient_ref],
+    ))
+}
+
+#[cfg(test)]
+fn retire_legacy_recipient(c: &rusqlite::Connection, recipient_ref: &str) -> Result<usize> {
     let mut query = db(c.prepare(
         "SELECT source_ref,session_id,branch_id,event_book_json,pending_deliveries_json
          FROM agent_job_event_sources ORDER BY source_ref",
@@ -303,10 +313,7 @@ pub(crate) fn retire_recipient_in(c: &rusqlite::Connection, recipient_ref: &str)
         changed_sources += 1;
     }
 
-    db(c.execute(
-        "DELETE FROM agent_job_wake_admissions WHERE recipient_ref=?1",
-        [recipient_ref],
-    ))?;
+    retire_recipient_in(c, recipient_ref)?;
     for (session, branch) in affected_agents {
         agent_owner::changed(c, agent_owner::AgentKey::new(&session, &branch))?;
     }
@@ -364,34 +371,49 @@ fn commit_source(
     actor: &PrincipalId,
 ) -> Result<()> {
     let source = source_ref(binding, turn);
-    let mut state = row(c, &source)?;
-    if let Some(state) = state.as_mut() {
-        if let Some(result_turn) = result_turn {
-            if result_turn <= state.last_result_turn {
+    // Only migrated sources carry a pre-existing result/settlement watermark.
+    // Keep that fence, not a second subscription or delivery owner.
+    let progress = db(c
+        .query_row(
+            "SELECT j.last_result_turn,j.settled,s.delivery_cutover_rev,
+                j.pending_deliveries_json='[]'
+         FROM agent_job_event_sources j
+         LEFT JOIN event_sources_current s USING(source_ref) WHERE j.source_ref=?1",
+            [&source],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<u64>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional())?;
+    let expected_revision = match progress {
+        None => None,
+        Some((last, settled, cutover, drained)) => {
+            if result_turn.is_some_and(|turn| turn <= last) || settle && settled {
                 return Ok(());
             }
-            state.last_result_turn = result_turn;
-        }
-        if settle {
-            if state.settled {
-                return Ok(());
+            match cutover {
+                Some(_) if drained => None,
+                #[cfg(test)]
+                None if crate::event_source::legacy_delivery_admission_open(c, &source)? => {
+                    let mut state = row(c, &source)?.expect("fixture source");
+                    state
+                        .pending
+                        .extend(state.book.commit(&source, events).map_err(Error::Storage)?);
+                    save(c, binding, turn, &state)?;
+                    Some(state.book.current_event_revision())
+                }
+                _ => {
+                    return Err(Error::Storage(
+                        "Agent Job Event delivery cutover incomplete",
+                    ))
+                }
             }
-            state.settled = true;
         }
-    }
-
-    let cutover = crate::event_source::delivery_cutover_revision(c, &source)?;
-    let legacy_revision = if cutover.is_none() {
-        if let Some(state) = state.as_mut() {
-            let deliveries = state.book.commit(&source, events).map_err(Error::Storage)?;
-            let revision = state.book.current_event_revision();
-            state.pending.extend(deliveries);
-            Some(revision)
-        } else {
-            None
-        }
-    } else {
-        None
     };
     let system_events = events
         .iter()
@@ -403,11 +425,16 @@ fn commit_source(
         actor,
         result_turn.or(turn),
         &system_events,
-        legacy_revision,
+        expected_revision,
     )?;
 
-    if let Some(state) = state {
-        save(c, binding, turn, &state)?;
+    if progress.is_some() {
+        db(c.execute(
+            "UPDATE agent_job_event_sources
+             SET last_result_turn=COALESCE(?1,last_result_turn),settled=settled OR ?2,updated_at=?3
+             WHERE source_ref=?4",
+            params![result_turn, settle, now(), source],
+        ))?;
         audit(
             c,
             &binding.session_id,
@@ -712,7 +739,8 @@ impl SessionStore {
         Ok((source, update))
     }
 
-    pub fn pending_agent_job_events(
+    #[cfg(test)]
+    fn pending_agent_job_events(
         &self,
         actor: &PrincipalId,
         session: &str,
@@ -748,7 +776,8 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn ack_agent_job_event(
+    #[cfg(test)]
+    fn ack_agent_job_event(
         &self,
         actor: &PrincipalId,
         session: &str,
@@ -1283,9 +1312,17 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         // A lost wait response leaves the input checkpoint reusable, even from another caller task.
-        let replayed = store.events_read_page(&actor, &read_pattern,
-            crate::EventReadAfter::Checkpoint(owner_cursor), 16).unwrap();
-        let crate::EventReadOutcome::Page(replayed) = replayed else { panic!("expected replayed page") };
+        let replayed = store
+            .events_read_page(
+                &actor,
+                &read_pattern,
+                crate::EventReadAfter::Checkpoint(owner_cursor),
+                16,
+            )
+            .unwrap();
+        let crate::EventReadOutcome::Page(replayed) = replayed else {
+            panic!("expected replayed page")
+        };
         assert_eq!(replayed.events, owner_page.events);
         assert_eq!(owner_page.events.len(), 3);
         assert!(owner_page.events.iter().all(|event| event.event_rev == 1));
@@ -1799,7 +1836,7 @@ mod tests {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        assert_eq!(retire_recipient_in(&tx, recipient).unwrap(), 2);
+        assert_eq!(retire_legacy_recipient(&tx, recipient).unwrap(), 2);
         tx.commit().unwrap();
         drop(connection);
         assert!(store
@@ -1916,7 +1953,8 @@ mod tests {
 
     #[test]
     fn v54_cutover_bridges_pending_once_and_fences_legacy_delivery_owner() {
-        let store = SessionStore::in_memory().unwrap();
+        let temp = crate::harness_binding::tests::PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let (source_session, source_branch) =
             store.create(&actor, "cutover source", binding()).unwrap();
@@ -2086,12 +2124,23 @@ mod tests {
                 &actor,
             )
             .unwrap();
+            // Rev 1 lost its ACK after queue acceptance. Rev 2 really is pending.
+            commit_source(
+                &tx,
+                &source,
+                None,
+                &[JobEventKind::Result, JobEventKind::Settled],
+                None,
+                false,
+                &actor,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         let pending = store
             .pending_agent_job_events(&actor, &source_session.id, &source_branch.id)
             .unwrap();
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 4);
         assert_eq!(pending[0].event_rev, 1);
         assert_eq!(pending[1].event_rev, 1);
         {
@@ -2223,17 +2272,30 @@ mod tests {
             .unwrap();
         }
 
-        let mut connection = store.connection().unwrap();
-        crate::migrate_event_delivery_cutover(&mut connection).unwrap();
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            54
-        );
+        // Let the exclusive opener run the real v53 → current migrations.
+        drop(store);
+        {
+            let c = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+            crate::remove_post_v54_fixture_objects(&c);
+        }
+        let store = SessionStore::open(&temp.0).unwrap();
+        let pending_inputs = |store: &SessionStore| {
+            store
+                .legacy_event_inputs_for_recipient(&recipient_ref, 16)
+                .unwrap()
+        };
+        let bridged = pending_inputs(&store);
+        assert_eq!(bridged.len(), 1);
+        assert_eq!(bridged[0].event_rev, 2);
+        drop(store);
+
+        // Restart before ActorQueue projection: no second bridge or new identity.
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(pending_inputs(&store), bridged);
+        let connection = store.connection().unwrap();
         assert_eq!(
             crate::event_source::delivery_cutover_revision(&connection, &source_ref).unwrap(),
-            Some(2)
+            Some(3)
         );
         assert!(
             !crate::event_source::legacy_delivery_admission_open(&connection, &source_ref).unwrap()
@@ -2279,7 +2341,7 @@ mod tests {
                     "SELECT i.subject
                      FROM agent_event_inputs i
                      JOIN event_legacy_input_compat c ON c.delivery_id=i.delivery_id
-                     WHERE c.source_ref=?1 AND c.event_rev=1",
+                     WHERE c.source_ref=?1 AND c.event_rev=2",
                     [&source_ref],
                     |row| row.get::<_, String>(0),
                 )
@@ -2325,6 +2387,24 @@ mod tests {
                 .any(|(kind, handle)| kind == "user" && handle == &legacy_viewer_handle),
             "a viewer granted after the factual legacy Input cannot be inferred as historical audience"
         );
+        // A union carrying an unrelated, visible source cannot open an
+        // incomplete dependency, even to a current viewer of the recipient.
+        use crate::history_owner::{self, DisclosureAuthorization};
+        let protected =
+            history_owner::legacy_protected_input_manifest(&connection, &input_id, None).unwrap();
+        let unrelated =
+            history_owner::event_input_manifest(&connection, &recipient_ref, Some(&protected))
+                .unwrap();
+        assert!(matches!(
+            history_owner::authorize_event_manifest_reader(&connection, &actor, &unrelated)
+                .unwrap(),
+            DisclosureAuthorization::Allow { .. }
+        ));
+        assert_eq!(
+            history_owner::authorize_event_manifest_reader(&connection, &legacy_viewer, &unrelated)
+                .unwrap(),
+            DisclosureAuthorization::Deny,
+        );
         drop(connection);
 
         assert!(store
@@ -2332,7 +2412,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // Revision 2 is DL-200-owned only. The frozen legacy book stays at 1
+        // Revision 3 is DL-200-owned only. The frozen legacy book stays at 2
         // while both translated exact subscriptions coalesce the revision once.
         {
             let mut connection = store.connection().unwrap();
@@ -2367,6 +2447,13 @@ mod tests {
         assert_eq!(result_run.accepted, 1);
         assert_eq!(result_run.deduplicated, 1);
         assert_eq!(result_run.ready_inputs.len(), 2);
+        let ready = pending_inputs(&store);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0], bridged[0]);
+        assert_eq!(ready[1].event_rev, 3);
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(pending_inputs(&store), ready);
         {
             let connection = store.connection().unwrap();
             assert_eq!(
@@ -2375,7 +2462,7 @@ mod tests {
                         "SELECT i.subject
                          FROM agent_event_inputs i
                          JOIN event_legacy_input_compat c ON c.delivery_id=i.delivery_id
-                         WHERE c.source_ref=?1 AND c.event_rev=2",
+                         WHERE c.source_ref=?1 AND c.event_rev=3",
                         [&source_ref],
                         |row| row.get::<_, String>(0),
                     )
@@ -2385,7 +2472,7 @@ mod tests {
             );
         }
 
-        let frozen_revision = {
+        let frozen_book = {
             let connection = store.connection().unwrap();
             let encoded: String = connection
                 .query_row(
@@ -2396,14 +2483,13 @@ mod tests {
                 )
                 .unwrap();
             let book: SourceEventBook = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(book.current_event_revision(), 1);
+            assert_eq!(book.current_event_revision(), 2);
             assert_eq!(
                 crate::event_source::next_event_revision(&connection, &source_ref).unwrap(),
-                3
+                4
             );
-            book.current_event_revision()
+            encoded
         };
-        assert_eq!(frozen_revision, 1);
         assert!(store
             .pending_agent_job_events(&actor, &source_session.id, &source_branch.id)
             .unwrap()
@@ -2428,14 +2514,14 @@ mod tests {
                 )
                 .unwrap();
             let book: SourceEventBook = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(book.current_event_revision(), 1);
+            assert_eq!(book.current_event_revision(), 2);
             assert_eq!(
                 crate::event_source::next_event_revision(&connection, &source_ref).unwrap(),
-                4
+                5
             );
             assert_eq!(
                 crate::event_source::delivery_cutover_revision(&connection, &source_ref).unwrap(),
-                Some(2)
+                Some(3)
             );
         }
 
@@ -2453,6 +2539,67 @@ mod tests {
                 8,
             )
             .is_err());
+
+        store
+            .agent_request_close(&actor, &recipient_ref, None)
+            .unwrap();
+        assert!(store
+            .legacy_event_delivery_targets_for_agent(&source_session.id, &source_branch.id, 16)
+            .unwrap()
+            .is_empty());
+        assert!(store.agent_job_wake_admission(authority).unwrap().is_none());
+        assert_eq!(pending_inputs(&store), ready);
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT event_book_json FROM agent_job_event_sources WHERE source_ref=?1",
+                    [&source_ref],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            frozen_book,
+            "closing a recipient must not rewrite a migrated source book",
+        );
+
+        // Reproduce the older bridge's overlap with recipient custody. Even
+        // an already-projected duplicate cannot bind a new Turn after restart.
+        {
+            let connection = store.connection().unwrap();
+            let mut original = queue_fact;
+            original.request.request_id =
+                crate::job_event_queue_id(&source_ref, 2, &recipient_ref, 1);
+            original.request.message_id = 2;
+            original.payload_sha256 = crate::actor_queue::hash_payload(
+                format!("job event source={source_ref} rev=2").as_bytes(),
+            );
+            original.revision = 1;
+            original.claim = None;
+            original.state = crate::QueueState::Pending;
+            audit(
+                &connection,
+                &recipient_session.id,
+                &actor,
+                "actor.queue",
+                serde_json::to_value(original).unwrap(),
+            )
+            .unwrap();
+        }
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(pending_inputs(&store), ready[1..]);
+        assert!(matches!(
+            crate::event_causal::event_input_scope_for_turn(
+                &store.connection().unwrap(),
+                &bridged[0].delivery_id,
+                &recipient_session.id,
+                &recipient_branch.id,
+            ),
+            Err(Error::Conflict(
+                "legacy Job wake already has queue custody; inspect original Input"
+            ))
+        ));
 
         // A source born after v54 is DL-200-owned from revision 1 even though it
         // never participated in the migration.

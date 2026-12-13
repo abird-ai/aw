@@ -111,10 +111,10 @@ pub use actor_custody::CustodySweep;
 pub use actor_notice::{ActorNoticeFact, ActorNoticeRequest, ActorNoticeState, ActorNoticeView};
 pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
-    model_queue_disposition_id, model_queue_request_id, queued_input_request_id, ActorQueueFact,
-    ActorQueueRequest, ActorQueueView, AgentSendAdmission, ClaimedQueueInput,
-    ModelQueueDispositionKind, ModelQueueDispositionRequest, QueueAdmission, QueueClaim,
-    QueueDriverInput, QueueState, QueueTarget,
+    job_event_queue_id, model_queue_disposition_id, model_queue_request_id,
+    queued_input_request_id, ActorQueueFact, ActorQueueRequest, ActorQueueView, AgentSendAdmission,
+    ClaimedQueueInput, ModelQueueDispositionKind, ModelQueueDispositionRequest, QueueAdmission,
+    QueueClaim, QueueDriverInput, QueueState, QueueTarget,
 };
 pub use agent_host::{
     AgentAdmission, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext,
@@ -5380,6 +5380,24 @@ fn remove_post_v66_fixture_objects(c: &Connection) {
          DROP INDEX commit_log_auxiliary_operation;
          DROP INDEX context_plans_by_target;
          DROP INDEX context_operations_by_plan_state;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn remove_post_v54_fixture_objects(c: &Connection) {
+    remove_post_v62_fixture_objects(c);
+    c.execute_batch(
+        "DROP TABLE node_context_disclosure;
+         DROP TABLE context_plan_disclosure;
+         DROP TABLE agent_vault_grants_current;
+         DROP TABLE agent_sandbox_grants_current;
+         DROP INDEX construction_legacy_actor;
+         DROP INDEX construction_source_prepare_id;
+         DROP INDEX construction_receipt_replay;
+         DROP TABLE checkpoint_sources;
+         DROP TABLE checkpoints;
+         DROP TABLE sandbox_source_bindings_current;",
     )
     .unwrap();
 }

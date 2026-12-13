@@ -1480,7 +1480,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn live_dotlink_stdio_preserves_typed_bread_media_outside_agent_path() {
+    async fn live_dotlink_stdio_preserves_typed_bread_media_and_job_read_credit() {
         use rmcp::model::ResourceContents;
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1567,6 +1567,7 @@ mod tests {
             ],
             pass_env: vec![],
         };
+        std::fs::write(root.join("data.txt"), "abcdefghijklmnop").unwrap();
         let conn = connect(&endpoint).await.unwrap();
 
         for (path, expected) in [
@@ -1617,6 +1618,55 @@ mod tests {
                 other => panic!("unexpected typed MCP result: {other:?}"),
             }
         }
+
+        // Real read-only Graph over the same stdio peer. A tail read must not
+        // release the unread prefix, even when it reaches the end of the node.
+        let call = async |name: &'static str, args: Value| {
+            let response = conn
+                .peer
+                .lock()
+                .await
+                .call_tool_once(
+                    CallToolRequestParams::new(name)
+                        .with_arguments(args.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            McpToolResult::try_from(response).unwrap()
+        };
+        let graph = call(
+            "batch",
+            json!({
+                "ops":[["read",{"path":"data.txt","numbered":false}]], "background":true
+            }),
+        )
+        .await
+        .into_text_output()
+        .unwrap();
+        assert!(!graph.is_error, "{}", graph.content);
+        let job = job_ref(&graph);
+        let status = call("jobs_get", json!({"ref":job,"wait_ms":1000}))
+            .await
+            .into_text_output()
+            .unwrap();
+        assert!(status.content.contains("settled"), "{}", status.content);
+        let node = format!("{job}/n:1");
+        let page = |offset| json!({"ref":node, "view":"result", "offset":offset});
+        let read = async |offset| {
+            let result = call("jobs_read", page(offset)).await;
+            assert!(!result.is_error, "{:?}", result.content);
+            let ContentBlock::Text(text) = &result.content[0] else {
+                panic!("expected a Job page");
+            };
+            serde_json::from_str::<Value>(&text.text).unwrap()["next_offset"]
+                .as_u64()
+                .unwrap()
+        };
+        let through = read(8).await;
+        assert!(through > 8);
+        assert!(call("jobs_ack", page(through)).await.is_error);
+        assert_eq!(read(0).await, through);
+        assert!(!call("jobs_ack", page(through)).await.is_error);
 
         drop(conn);
         drop(cleanup);
