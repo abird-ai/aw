@@ -57,7 +57,7 @@ fn settled<'a>(events: &'a [Value], id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing settlement for {id}: {events:?}"))["data"]
 }
 
-fn fixture_provider() -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -65,7 +65,12 @@ fn fixture_provider() -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
     let counter = calls.clone();
     let thread = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(180);
-        while counter.load(Ordering::SeqCst) < 12 {
+        let (read_path, write_path, total) = if named {
+            ("docs/tracked", "code/created", 6)
+        } else {
+            ("tracked", "created", 12)
+        };
+        while counter.load(Ordering::SeqCst) < total {
             assert!(Instant::now() < deadline, "provider fixture deadline");
             let (mut socket, _) = match listener.accept() {
                 Ok(value) => value,
@@ -110,47 +115,91 @@ fn fixture_provider() -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
                 .map(|tool| tool["function"]["name"].as_str().unwrap())
                 .collect();
             names.sort_unstable();
-            assert_eq!(names, ["read", "write"]);
             let ordinal = counter.fetch_add(1, Ordering::SeqCst);
+            if (3..6).contains(&ordinal) {
+                assert_eq!(names, ["batch", "read", "write"]);
+                let batch = request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "batch")
+                    .unwrap();
+                let params = &batch["function"]["parameters"];
+                assert!(params["properties"].get("background").is_none());
+                assert!(!params.to_string().contains("bash"));
+            } else {
+                assert_eq!(names, ["read", "write"]);
+            }
             if matches!(ordinal, 6 | 7 | 10) {
                 // A real dispatched provider attempt: withdraw or kill the
                 // owning process while waiting, without a fabricated reply.
                 let _ = socket.read(&mut [0u8; 1]);
                 continue;
             }
+            let call = |id: &str, name: &str, args: Value| {
+                (
+                    json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}),
+                    "tool_calls",
+                )
+            };
+            let result = || {
+                let message = request["messages"].as_array().unwrap().last().unwrap();
+                assert_eq!(message["role"], "tool");
+                message["content"].to_string()
+            };
             let (delta, reason) = match ordinal {
-                8 => (
-                    json!({"tool_calls":[{"index":0,"id":"read-recovery","type":"function",
-                    "function":{"name":"read","arguments":json!({"path":"tracked"}).to_string()}}]}),
-                    "tool_calls",
+                0 => call("read-0", "read", json!({"path":read_path})),
+                1 => {
+                    assert!(result().contains("fixture data"));
+                    call(
+                        "write-1",
+                        "write",
+                        json!({"path":write_path,"content":"native rpc"}),
+                    )
+                }
+                2 => (json!({"content":"done"}), "stop"),
+                3 if named => call(
+                    "graph-3",
+                    "batch",
+                    json!({"ops":[
+                        ["read",{"path":"outside"}],
+                        ["write",{"path":"docs/forbidden","content":"no"},"1.fail"]
+                    ]}),
                 ),
-                9 => (
-                    json!({"tool_calls":[{"index":0,"id":"write-recovery","type":"function",
-                    "function":{"name":"write","arguments":json!({"path":"created","content":"recovery write"}).to_string()}}]}),
-                    "tool_calls",
+                3 => call(
+                    "graph-3",
+                    "batch",
+                    json!({"background":true,"ops":[
+                        ["write",{"path":"forbidden","content":"no"}]
+                    ]}),
+                ),
+                4 => call(
+                    "graph-4",
+                    "batch",
+                    json!({"ops":[
+                        ["read",{"path":read_path}],
+                        ["write",{"path":write_path,"content":"foreground graph"}],
+                        ["read",{"path":write_path}],
+                        ["write",{"path":write_path,"content":"skipped"},"1.fail"]
+                    ]}),
+                ),
+                5 => {
+                    let text = result();
+                    assert!(
+                        text.contains("fixture data") && text.contains("foreground graph"),
+                        "{text}"
+                    );
+                    (json!({"content":"done"}), "stop")
+                }
+                8 => call("read-recovery", "read", json!({"path":"tracked"})),
+                9 => call(
+                    "write-recovery",
+                    "write",
+                    json!({"path":"created","content":"recovery write"}),
                 ),
                 11 => (json!({"content":"next input only"}), "stop"),
-                _ => match ordinal % 3 {
-                    0 => (
-                        json!({"tool_calls":[{"index":0,"id":format!("read-{ordinal}"),"type":"function",
-                    "function":{"name":"read","arguments":json!({"path":"tracked"}).to_string()}}]}),
-                        "tool_calls",
-                    ),
-                    1 => {
-                        assert!(request["messages"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|message| message["role"] == "tool"
-                                && message["content"].to_string().contains("fixture data")));
-                        (
-                            json!({"tool_calls":[{"index":0,"id":format!("write-{ordinal}"),"type":"function",
-                        "function":{"name":"write","arguments":json!({"path":"created","content":"native rpc"}).to_string()}}]}),
-                            "tool_calls",
-                        )
-                    }
-                    _ => (json!({"content":"done"}), "stop"),
-                },
+                _ => unreachable!(),
             };
             let body = format!(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -165,11 +214,24 @@ fn fixture_provider() -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
 
 #[test]
 fn configured_native_root_stdio_uses_original_actor_and_current_grant() {
-    exercise_native_root_stdio(false);
-    exercise_native_root_stdio(true);
+    exercise_native_root_stdio(Layout::Standalone);
+    exercise_native_root_stdio(Layout::Linked);
 }
 
-fn exercise_native_root_stdio(linked: bool) {
+#[test]
+fn configured_native_root_stdio_fences_named_graph_peers() {
+    exercise_native_root_stdio(Layout::Named);
+}
+
+enum Layout {
+    Standalone,
+    Linked,
+    Named,
+}
+
+fn exercise_native_root_stdio(layout: Layout) {
+    let linked = matches!(layout, Layout::Linked);
+    let named = matches!(layout, Layout::Named);
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).unwrap();
     let temp = Temp(std::env::temp_dir().join(format!(
@@ -179,7 +241,13 @@ fn exercise_native_root_stdio(linked: bool) {
     aw_platform::ensure_private_dir(&temp.0).unwrap();
     let root = temp.0.canonicalize().unwrap();
     let state = root.join("state");
-    let repo = root.join("repo");
+    let base = root.join("repo");
+    let repo = if named {
+        base.join("code")
+    } else {
+        base.clone()
+    };
+    let docs = base.join("docs");
     let initial = root.join("initial");
     let approvals = root.join("approval");
     let backing = if linked {
@@ -187,6 +255,11 @@ fn exercise_native_root_stdio(linked: bool) {
     } else {
         repo.clone()
     };
+    if named {
+        aw_platform::ensure_private_dir(&base).unwrap();
+        aw_platform::ensure_private_dir(&docs).unwrap();
+        fs::write(base.join("outside"), "parent sentinel").unwrap();
+    }
     for path in [&state, &backing, &initial, &approvals] {
         aw_platform::ensure_private_dir(path).unwrap();
     }
@@ -212,15 +285,20 @@ fn exercise_native_root_stdio(linked: bool) {
             .trim_end()
             .to_owned()
     };
-    git_at(&backing, &["init", "-q"]);
-    git_at(&backing, &["config", "user.name", "Fixture"]);
-    git_at(
-        &backing,
-        &["config", "user.email", "fixture@example.invalid"],
-    );
-    fs::write(backing.join("tracked"), b"fixture data").unwrap();
-    git_at(&backing, &["add", "tracked"]);
-    git_at(&backing, &["commit", "--no-gpg-sign", "-qm", "fixture"]);
+    let init = |path: &Path, text: &str| {
+        git_at(path, &["init", "-q"]);
+        git_at(path, &["config", "user.name", "Fixture"]);
+        git_at(path, &["config", "user.email", "fixture@example.invalid"]);
+        fs::write(path.join("tracked"), text).unwrap();
+        git_at(path, &["add", "tracked"]);
+        git_at(path, &["commit", "--no-gpg-sign", "-qm", "fixture"]);
+    };
+    if named {
+        init(&docs, "fixture data");
+        init(&backing, "different data");
+    } else {
+        init(&backing, "fixture data");
+    }
     if linked {
         use std::os::unix::fs::PermissionsExt;
         git_at(
@@ -253,7 +331,7 @@ fn exercise_native_root_stdio(linked: bool) {
         ]
     });
 
-    let (url, calls, provider) = fixture_provider();
+    let (url, calls, provider) = fixture_provider(named);
     let mut profile = config::builtins().remove("llama").unwrap();
     profile.base_url = url.clone();
     profile.api_key_env = None;
@@ -300,6 +378,21 @@ fn exercise_native_root_stdio(linked: bool) {
             CheckpointPolicy::Required,
         )
         .unwrap();
+    let mut bindings = vec![binding.clone()];
+    if named {
+        bindings.push(
+            store
+                .source_driver(&handle)
+                .unwrap()
+                .binding(
+                    &docs,
+                    SourceName::new("docs").unwrap(),
+                    SourceAccess::ReadOnly,
+                    CheckpointPolicy::Required,
+                )
+                .unwrap(),
+        );
+    }
     let restored = store
         .checkpoint_restore_baseline(
             &manager,
@@ -310,8 +403,8 @@ fn exercise_native_root_stdio(linked: bool) {
                 access: AgentHistoryForkAccess::Private,
                 task: None,
             },
-            &layout(&repo),
-            std::slice::from_ref(&binding),
+            &layout(&base),
+            &bindings,
             "fixture:baseline",
             "local",
         )
@@ -329,11 +422,18 @@ fn exercise_native_root_stdio(linked: bool) {
     let mut approval = json!({
         "version":1,"store_directory":state,"store_generation":store.local_process_info().unwrap().store_generation,
         "manager":manager,"actor":owner,"agent_ref":reference,"sandbox_ref":sandbox.canonical_ref,
-        "sandbox_rev":sandbox.rev,"policy_ref":"host:fixture-native-root","base":repo,
+        "sandbox_rev":sandbox.rev,"policy_ref":"host:fixture-native-root","base":base,
         "directories":[{"name":name,"repository":repo,
             "repository_identity":aw_platform::DirectoryIdentity::open(&repo).unwrap().identity().unwrap(),
             "binding_rev":sandbox.sources[0].binding_rev,"access":"read_write"}]
     });
+    if named {
+        approval["directories"].as_array_mut().unwrap().push(json!({
+            "name":"docs","repository":docs,
+            "repository_identity":aw_platform::DirectoryIdentity::open(&docs).unwrap().identity().unwrap(),
+            "binding_rev":sandbox.sources[1].binding_rev,"access":"read_only"
+        }));
+    }
     let approval_path = approvals.join("git-native.json");
     aw_platform::open_private_new(&approval_path)
         .unwrap()
@@ -409,6 +509,9 @@ fn exercise_native_root_stdio(linked: bool) {
         invoke(true, Some(0), None, "read,write", &[], &[]),
         invoke(true, Some(0), Some(before.rev + 1), "read,write", &[], &[]),
         invoke(true, Some(0), Some(before.rev), "read,bash", &[], &[]),
+        invoke(true, Some(0), Some(before.rev), "batch", &[], &[]),
+        invoke(true, Some(0), Some(before.rev), "bread,batch", &[], &[]),
+        invoke(true, Some(0), Some(before.rev), "batch,read,bash", &[], &[]),
         invoke(
             true,
             Some(0),
@@ -422,6 +525,21 @@ fn exercise_native_root_stdio(linked: bool) {
             !result.status.success(),
             "unsupported startup reached stdio"
         );
+    }
+    if named {
+        let mut partial = approval.clone();
+        partial["directories"].as_array_mut().unwrap().pop();
+        fs::write(&approval_path, serde_json::to_vec(&partial).unwrap()).unwrap();
+        assert!(!invoke(
+            true,
+            Some(0),
+            Some(before.rev),
+            "read,write,batch",
+            &[],
+            &[]
+        )
+        .status
+        .success());
     }
     let mut wrong = approval.clone();
     wrong["directories"][0]["repository_identity"] = json!([0, 0]);
@@ -520,7 +638,7 @@ fn exercise_native_root_stdio(linked: bool) {
         true,
         Some(grant.revision),
         None,
-        "read,write",
+        "read,write,batch",
         &[],
         &[
             frame("resume-step", "actor_step", json!({})),
@@ -541,6 +659,26 @@ fn exercise_native_root_stdio(linked: bool) {
         .unwrap();
     assert_eq!(view.history.turns.len(), 2);
     assert_eq!(view.history.turns[1].prompt, "second native task");
+    let records = &view.history.turns[1].tool_records;
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|r| r.call.name == "batch"));
+    if named {
+        let failed = records[0].output.as_ref().unwrap();
+        assert!(
+            failed.is_error && !failed.content.contains("parent sentinel"),
+            "{failed:?}"
+        );
+        assert!(!docs.join("forbidden").exists());
+    } else {
+        assert_eq!(records[0].status, aw_agent_core::ToolStatus::Denied);
+    }
+    assert_eq!(records[1].status, aw_agent_core::ToolStatus::Succeeded);
+    assert!(!repo.join("forbidden").exists());
+    assert_eq!(fs::read(repo.join("created")).unwrap(), b"foreground graph");
+    let after = store.sandbox_get(&manager, &sandbox.canonical_ref).unwrap();
+    // Settled write-capable nodes advance the fence even on a known refusal.
+    assert_eq!(after.rev, current.rev + 1 + u64::from(named));
+    assert_eq!(after.sources, current.sources);
     assert!(store
         .actor_queue_list(&owner, &session)
         .unwrap()
@@ -554,6 +692,10 @@ fn exercise_native_root_stdio(linked: bool) {
         2
     );
     assert!(store.activate(&owner, &session, &branch).is_err());
+    if named {
+        provider.join().unwrap();
+        return;
+    }
     approval["sandbox_rev"] = json!(
         store
             .sandbox_get(&manager, &sandbox.canonical_ref)

@@ -925,11 +925,22 @@ impl GitNativeSourceHost {
         builder: AgentBuilder,
         options: &LocalToolOptions,
     ) -> Result<(Agent, SandboxExecution)> {
-        let mut agent = self
+        let agent = self
             .configure(store, actor.clone(), execution.clone(), builder, options)?
             .build()?;
-        agent.bind_execution_owner(execution.clone())?;
         let base = self.approval.read()?.base().to_owned();
+        self.bind_native_execution(store, actor, execution, agent, base)
+    }
+
+    fn bind_native_execution(
+        &self,
+        store: &SessionStore,
+        actor: PrincipalId,
+        execution: AgentExecutionBinding,
+        mut agent: Agent,
+        base: PathBuf,
+    ) -> Result<(Agent, SandboxExecution)> {
+        agent.bind_execution_owner(execution.clone())?;
         let base_pin = aw_platform::DirectoryIdentity::open(&base)?;
         let host = self.clone();
         let source = SandboxExecution::from_trusted_host(
@@ -994,8 +1005,7 @@ impl GitNativeSourceHost {
     }
 
     /// Explicit foreground native Graph on the original approved Git
-    /// source scope and existing JobRuntime. The ordinary native-only CLI
-    /// continues to use its narrower configuration.
+    /// source scope and existing JobRuntime. No Process or background route.
     pub fn build_execution_with_graph(
         &self,
         store: &SessionStore,
@@ -1021,22 +1031,12 @@ impl GitNativeSourceHost {
         let jobs = configured
             .job_runtime
             .ok_or(Error::Storage("source Graph Job runtime unavailable"))?;
-        let mut agent = configured.builder.shared_extension(route).build()?;
-        agent.bind_execution_owner(execution.clone())?;
+        let agent = configured.builder.shared_extension(route).build()?;
         let base = self.approval.read()?.base().to_owned();
         if base != options.root {
             return Err(Error::Denied("source Graph root differs from approval"));
         }
-        let base_pin = aw_platform::DirectoryIdentity::open(&base)?;
-        let host = self.clone();
-        let source = SandboxExecution::from_trusted_host(
-            store,
-            actor,
-            execution,
-            base,
-            &agent.tool_binding_authority(),
-            move || host.execution_fence(&base_pin),
-        )?;
+        let (agent, source) = self.bind_native_execution(store, actor, execution, agent, base)?;
         Ok((agent, source, jobs))
     }
 

@@ -46,6 +46,7 @@ pub(crate) struct Activated {
     pub persistent: PersistentSession,
     pub agent: Agent,
     pub owner: aw::actor_owner::Service,
+    pub jobs: Option<Arc<aw_tools_adapter::job_runtime::JobRuntime>>,
     pub withdrawal: Arc<Withdrawal>,
 }
 
@@ -59,22 +60,29 @@ impl aw::headless::LiveSourceWithdrawalPort for Withdrawal {
     }
 }
 
-pub(crate) fn require_native_tools(mode: ToolMode, names: &[String]) -> Result<()> {
+/// A foreground Graph requires both the constructor and an eligible peer.
+pub(crate) fn require_native_tools(mode: ToolMode, names: &[String]) -> Result<bool> {
+    let graph = names.iter().any(|name| name == "batch");
     if !matches!(mode, ToolMode::ReadOnly | ToolMode::Workspace)
         || names.is_empty()
         || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+        || (graph
+            && !names
+                .iter()
+                .any(|name| Tool::from_name(name).is_some_and(|tool| tool.graph_eligible())))
         || names.iter().any(|name| {
-            Tool::from_name(name).is_none_or(|tool| {
-                tool == Tool::Remove
-                    || (mode == ToolMode::ReadOnly && tool.action() != Action::Read)
-            })
+            name != "batch"
+                && Tool::from_name(name).is_none_or(|tool| {
+                    tool == Tool::Remove
+                        || (mode == ToolMode::ReadOnly && tool.action() != Action::Read)
+                })
         })
     {
         return Err(Error::Denied(
             "native source RPC requires an explicit non-Remove native filesystem tool set",
         ));
     }
-    Ok(())
+    Ok(graph)
 }
 
 fn require_disjoint(a: &Path, b: &Path) -> Result<()> {
@@ -113,11 +121,13 @@ impl Selection {
                 "native source startup requires valid exact revisions",
             ));
         }
-        require_native_tools(tools.mode, &tools.selected_tools)?;
+        let graph = require_native_tools(tools.mode, &tools.selected_tools)?;
         sessions::check_binding(&binding, &session.binding, false)?;
         if tools.root != binding.tool_root
             || tools.execution_site != "local"
             || tools.process_input
+            || (tools.require_write_approval
+                && tools.selected_tools.iter().any(|name| name == "write"))
             || tools.allow_agent_graph
             || tools.allow_wake
             || tools.operation_router.is_installed()?
@@ -227,13 +237,19 @@ impl Selection {
         // Fresh live authority cannot match a previous process's grant.
         // Only the explicit CAS requested at startup can publish it.
         host.publish_grant(manager, self.grant_rev)?;
-        let (mut agent, source) = host.build_execution(
-            &store,
-            actor.clone(),
-            execution,
-            Agent::builder_from_selection(selected.selection, selected.options),
-            tools,
-        )?;
+        let builder = Agent::builder_from_selection(selected.selection, selected.options);
+        let (mut agent, source, jobs) = if graph {
+            // Never pass an ambient or packaged shell to the native Graph.
+            let mut fixed = tools.clone();
+            fixed.bash = None;
+            let (agent, source, jobs) =
+                host.build_execution_with_graph(&store, actor.clone(), execution, builder, &fixed)?;
+            (agent, source, Some(jobs))
+        } else {
+            let (agent, source) =
+                host.build_execution(&store, actor.clone(), execution, builder, tools)?;
+            (agent, source, None)
+        };
         agent.set_pre_dispatch_retries(pre_dispatch_retries)?;
         if let Some(rev) = self.open_rev {
             store.agent_open_with_source(manager, rev, &source)?;
@@ -253,6 +269,7 @@ impl Selection {
             persistent,
             agent,
             owner,
+            jobs,
             withdrawal: Arc::new(Withdrawal(host)),
         })
     }

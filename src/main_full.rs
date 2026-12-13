@@ -1152,7 +1152,8 @@ struct RpcCommandCliArgs {
     #[arg(long = "actor-owner", requires = "rpc_stdio")]
     rpc_actor_owner: bool,
     /// Existing private git-native.json approval directory for this exact
-    /// local Agent. Explicit native tools only; no ambient root access.
+    /// local Agent. Explicit native tools only; add batch for a foreground
+    /// Graph of those tools. No ambient root or shell access.
     #[cfg(feature = "workspace")]
     #[arg(long = "native-source-root", requires_all = ["rpc_actor_owner", "rpc_native_source_grant_rev"], conflicts_with_all = ["rpc_checkpoint_create", "rpc_checkpoint_restore_root", "rpc_checkpoint_delete", "rpc_source_metadata_approval", "rpc_sandbox_source_approval", "rpc_signing_vault_root", "sandbox_create_approval", "sandbox_derive_approval", "checkpoint_capture_root", "checkpoint_restore_approval", "checkpoint_retention_approval", "sandbox_retention_approval"])]
     rpc_native_source_root: Option<PathBuf>,
@@ -3191,7 +3192,12 @@ fn run_agent_with_shell_containment(
                             pre_dispatch_retries: args.pre_dispatch_retries,
                         },
                     )?;
-                    native_actor = Some((activated.agent, activated.owner, activated.withdrawal));
+                    native_actor = Some((
+                        activated.agent,
+                        activated.owner,
+                        activated.jobs,
+                        activated.withdrawal,
+                    ));
                     persistent = Some(activated.persistent);
                     None
                 } else {
@@ -3952,11 +3958,12 @@ fn run_agent_with_shell_containment(
     }
     if args.rpc_stdio {
         #[cfg(feature = "workspace")]
-        if let Some((agent, owner, withdrawal)) = native_actor {
+        if let Some((agent, owner, jobs, withdrawal)) = native_actor {
             // The real source-aware Actor is already attached. Do not
             // configure ambient tools or allocate a second Runtime.
             host.agent = Some(agent);
             host.actor_owner = Some(owner);
+            host.agent_job_runtime = jobs;
             host.native_source_withdrawal = Some(withdrawal);
             return aw::headless::serve_stdio(
                 &mut host,

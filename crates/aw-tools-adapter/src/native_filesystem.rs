@@ -128,8 +128,19 @@ impl PreparedNativeRequest {
         B: SecuredFilesystem<Error = ScopedError> + ExplicitPathBackend,
     {
         let tool = self.request.tool();
-        let output = direct::execute(backend, self.request, self.limits, cancelled)
-            .map_err(canonical_direct_error)?;
+        let output = match direct::execute(backend, self.request, self.limits, cancelled) {
+            Ok(output) => output,
+            Err(error) => {
+                // Only known Tool failures can return a settled node. Propagate
+                // cancellation and uncertain publication to the custody owner.
+                let status = direct::graph_error_status(&error);
+                let output = tool_failure(
+                    Err(canonical_direct_error(error)),
+                    tool.action() != Action::Read,
+                )?;
+                return Ok(NativeNodeResult { output, status });
+            }
+        };
         let status = direct::graph_status(tool, &output);
         let content = direct::graph_text(&output).ok_or(Error::Protocol(
             "direct-only media result reached source Graph",

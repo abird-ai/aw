@@ -42,6 +42,32 @@ qualifies FD-transfer refusal, not cross-user custody.
 
 ---
 
+## Run a foreground Graph on approved Git sources
+
+For an existing local SQLite Agent, add these options to `aw rpc`:
+
+```text
+--agent-stdio --agent-actor-owner --session-id ID --session-branch BRANCH
+--agent-native-source-root APPROVAL_DIR --agent-native-source-grant-rev REV
+--tools-mode rw --tools-allow read,write,batch
+```
+
+Use the saved layout and original provider binding. The private
+`git-native.json` must approve the exact Store generation, manager, Actor,
+Agent, Sandbox revision, base and complete set of Git directories, identities,
+binding revisions and access modes. Protect these paths against aliases and
+other writers. Grant revision 0 means first grant. To open a held Agent also
+supply `--agent-native-source-open-rev CURRENT_AGENT_REV`.
+
+Use `actor_enqueue` and `actor_step`. Without `batch` only the selected
+direct tools run. With it the Agent can also propose serial foreground
+Graphs of eligible peers. `bread` stays direct-only. No shell, background
+Job, wake, subagent, removal or ambient parent access. In a named layout
+use paths such as `docs/tracked` and `code/created`; a writable sibling
+does not make `docs` writable. Known refusals are failed nodes. Inspect
+interrupted or uncertain work before doing anything else; do not resubmit
+the Graph. The live approval can be withdrawn with `native_source_withdraw`.
+
 ## Restore history with a retained Git baseline
 
 `aw rpc --agent-stdio --agent-actor-owner … --agent-checkpoint-restore-approval FILE`

@@ -5,7 +5,8 @@ Base: `f035a00031b8f5879f4d77f3fd14bfe02b89305c`
 Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phases 3–7 underway locally.**
 
 - **3:** Retained Git history baselines, exact recovery and abandonment
-  (`72009f9a`). Broader source dispatch, structural changes, protected
+  (`72009f9a`) and opt-in foreground native Graphs on approved Git roots.
+  Broader source dispatch, structural changes, protected
   restore and Vault work below remain. Strong containment, production
   approval and Project retention issuance are not implied.
 - **4:** Fixed-cut pages, ancestor rechecks, repair catch-up and bounded
@@ -470,6 +471,18 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       contraction remains Phase 7 after cross-version drain/restart proof.
 - [~] **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
       for bounded SourceSet capture/restore, checkpoint constructors and driver recovery.
+  - **13 December, production native Graphs:** explicit `batch` plus
+    eligible peers uses the original Git approval, source Actor, JobRuntime
+    and per-node claim/settlement. The real stdio owner read one named
+    repository and wrote another. The parent read and read-only sibling
+    write failed without disclosure or mutation. Known filesystem refusals
+    now project as failed nodes, not lost execution; `1.fail` actually ran.
+    Uncertain mutation or cleanup still requires inspection. Partial
+    approval, shell, background and constructor without peers refused.
+    Locked/offline Linux: two stdio tests (named, standalone and linked),
+    one Actor recovery and five adapter tests; strict CLI/host/adapter
+    Clippy and scoped format/diff passed. No Process, extension, background
+    or stronger physical containment grant.
   - **2026-12-13, retained Git versions for history-only restore:** CLI/stdio
     approval v2 requires the exact destination Project and required-only
     SourceSet. Captured v1 and independent v2 cannot substitute for each other.
