@@ -2513,9 +2513,23 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     inspection above, separately passed with Node. Fresh offline
     `bash scripts/bootstrap.sh` in a disposable copy of the tracked
     build inputs installed 68 packages; npm dependency check passed.
-  - Still open: provenance contraction without losing historical audience,
-    older pause recovery, broader public-surface retirement and product gates.
-    No schema migration, automatic pause translation or release.
+  - **Disclosure convergence, 13 December:** decode the existing v54
+    dependency once per manifest into ordinary Agent authority or a private
+    stable-user ceiling. Removed separate legacy readers and duplicate
+    fork policy. Forks walk the new manifest once across viewers; prior
+    coverage applies only to the exact old Session roots for covered
+    principals. Current View, Share, source privacy and continuity fences
+    remain independent. The disk fixture refused a late viewer, allowed
+    current Share on the reconstructed source, and denied delivery of the
+    incomplete dependency despite an unrelated visible source. No changes
+    to stored roots, digests or receipts. Locked/offline: 49 Store library
+    + 17 integration tests, strict Store Clippy, workspace fmt and scoped
+    diff passed after the full product rerun.
+  - Keep the pre-cutover Input sidecar decoder, original pause inspection
+    and release, and the v3 constructor wake hash (historical label only).
+    No public `jobs_subscribe` operation. Legacy Workspace/attached prompt
+    locators are not DL-200 addresses. Broader surface and packaging gates
+    remain open; no schema migration, automatic pause translation or release.
 
 **Qualification policy:** One grouped failure-boundary check per affected owner and one
 cross-repo integration gate at coherent checkpoints. No fixture explosion, artificial

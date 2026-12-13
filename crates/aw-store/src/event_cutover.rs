@@ -905,17 +905,34 @@ fn audited_audiences(
     Ok(())
 }
 
+// A v54 root references the original admission's one audited user. Never
+// interpret current membership or a second audience row as that witness.
+pub(crate) fn input_authority(
+    connection: &Connection,
+    input: &str,
+) -> Result<(Option<String>, String)> {
+    let mut query = db(connection.prepare_cached(
+        "SELECT i.source_agent_ref, a.principal_kind, a.principal_handle
+         FROM legacy_event_input_compat i
+         JOIN legacy_event_input_compat_audience a USING(input_request_id)
+         WHERE i.input_request_id=?1 LIMIT 2",
+    ))?;
+    let mut rows = db(query.query([input]))?;
+    let row = db(rows.next())?.ok_or(Error::Storage("missing legacy Event Input audience"))?;
+    let source = db(row.get(0))?;
+    let kind: String = db(row.get(1))?;
+    let user = db(row.get(2))?;
+    if kind != "user" || db(rows.next())?.is_some() {
+        return Err(Error::Storage("ambiguous legacy Event Input audience"));
+    }
+    Ok((source, user))
+}
+
 // Refuse mismatched sidecars left by an older opener; never rewrite history.
 pub(crate) fn validate_audiences(connection: &Connection) -> Result<()> {
     audited_audiences(connection, |input, user| {
-        let exact: bool = db(connection.query_row(
-            "SELECT count(*)=1 AND count(*) FILTER (
-                 WHERE principal_kind='user' AND principal_handle=?2
-             )=1 FROM legacy_event_input_compat_audience WHERE input_request_id=?1",
-            params![input, user],
-            |r| r.get(0),
-        ))?;
-        if !exact {
+        let (_, recorded) = input_authority(connection, input)?;
+        if recorded != user {
             return Err(Error::Storage(
                 "legacy Event Input audience differs from audited user",
             ));

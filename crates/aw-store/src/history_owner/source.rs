@@ -9,41 +9,6 @@ pub(super) const KIND: &str = "source_actor_v1";
 // destination. Carry that stronger ceiling in the same immutable DAG.
 pub(super) const CONTEXT_KIND: &str = "source_context_manual_v1";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ceiling {
-    user: String,
-}
-
-fn require_ceiling(evidence: &str, kind: &str, user: &str) -> Result<()> {
-    let ceiling: Ceiling = crate::decode(evidence)?;
-    if kind != "user" || ceiling.user != user {
-        return Err(Error::Denied(
-            "protected source disclosure is actor-private",
-        ));
-    }
-    crate::stable_user_principal(user)?;
-    Ok(())
-}
-
-pub(super) fn require_principal(
-    connection: &Connection,
-    evidence: &str,
-    kind: &str,
-    user: &str,
-) -> Result<()> {
-    require_ceiling(evidence, kind, user)?;
-    let active: bool = db(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE user_id=?1 AND status='active')",
-        [user],
-        |row| row.get(0),
-    ))?;
-    if !active {
-        return Err(Error::Denied("protected source audience is inactive"));
-    }
-    Ok(())
-}
-
 /// A source claim may expose content immediately to the live Agent/Job
 /// and all of its views. Until an independent source share policy exists,
 /// allow only one stable user across the Session's legacy and Agent

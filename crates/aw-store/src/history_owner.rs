@@ -1621,44 +1621,91 @@ fn validate_legacy_session_expansion(
     Ok(())
 }
 
-// A manifest union may carry unrelated Agent sources. Only the exact source
-// recorded for this Input can supply its missing disclosure authority. The
-// ordinary agent_source checks below still authorize every such dependency.
-fn reconstructed_legacy_inputs(
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ceiling {
+    user: String,
+}
+
+impl Ceiling {
+    fn require(&self, connection: &Connection, kind: &str, user: &str) -> Result<()> {
+        if kind != "user" || self.user != user {
+            return Err(Error::Denied(
+                "protected source disclosure is actor-private",
+            ));
+        }
+        crate::stable_user_principal(user)?;
+        let active: bool = db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE user_id=?1 AND status='active')",
+            [user],
+            |row| row.get(0),
+        ))?;
+        if !active {
+            return Err(Error::Denied("protected source audience is inactive"));
+        }
+        Ok(())
+    }
+}
+
+// A private fact constrains the selected audience; a source claim also
+// requires the whole receiving Session to be private before delivery.
+enum Requirement {
+    Private(Ceiling),
+    Source(Ceiling),
+    Agent(String),
+    Session { digest: String, session: String },
+    Materialized(String),
+    Unknown,
+}
+
+fn requirements(connection: &Connection, manifest: &str) -> Result<Vec<Requirement>> {
+    decode_requirements(
+        connection,
+        manifest_authority_roots(connection, manifest)?,
+        &|| Ok(()),
+    )
+}
+
+fn decode_requirements(
     connection: &Connection,
-    roots: &[(String, String, String, String)],
+    roots: Vec<(String, String, String, String)>,
     checkpoint: &dyn Fn() -> Result<()>,
-) -> Result<BTreeSet<String>> {
-    let mut reconstructed = BTreeSet::new();
-    if !roots
+) -> Result<Vec<Requirement>> {
+    // Decode v54 once per manifest. Only a matching root in this closure
+    // can replace a frozen ceiling; it still needs current Agent authority.
+    let mut agents = BTreeSet::new();
+    if roots
         .iter()
         .any(|(_, kind, _, _)| kind == "legacy_protected")
     {
-        return Ok(reconstructed);
-    }
-    let sources: BTreeSet<_> = roots
-        .iter()
-        .filter(|(_, kind, _, _)| kind == "agent_source")
-        .map(|(_, _, key, _)| key.as_str())
-        .collect();
-    let mut query = db(connection.prepare_cached(
-        "SELECT source_agent_ref FROM legacy_event_input_compat WHERE input_request_id=?1",
-    ))?;
-    for (_, kind, key, _) in roots {
-        if kind == "legacy_protected" {
-            checkpoint()?;
-            let source = db(query
-                .query_row([key], |row| row.get::<_, Option<String>>(0))
-                .optional())?;
-            if source
-                .flatten()
-                .is_some_and(|s| sources.contains(s.as_str()))
-            {
-                reconstructed.insert(key.clone());
+        for (_, kind, key, _) in &roots {
+            if kind == "agent_source" {
+                agents.insert(key.clone());
             }
         }
     }
-    Ok(reconstructed)
+    let mut requirements = Vec::with_capacity(roots.len());
+    for (digest, kind, key, evidence) in roots {
+        checkpoint()?;
+        requirements.push(match kind.as_str() {
+            source::KIND | source::CONTEXT_KIND => Requirement::Source(crate::decode(&evidence)?),
+            "agent_source" => Requirement::Agent(key),
+            "legacy_session" => Requirement::Session {
+                digest,
+                session: key,
+            },
+            "materialized_policy" => Requirement::Materialized(key),
+            "legacy_protected" => {
+                let (source, user) = crate::event_cutover::input_authority(connection, &key)?;
+                if source.is_some_and(|key| agents.contains(&key)) {
+                    continue;
+                }
+                Requirement::Private(Ceiling { user })
+            }
+            _ => Requirement::Unknown,
+        });
+    }
+    Ok(requirements)
 }
 
 fn validate_manifest_expansion(
@@ -1668,106 +1715,42 @@ fn validate_manifest_expansion(
     principal_kind: &str,
     principal_handle: &str,
 ) -> Result<()> {
-    let roots = manifest_authority_roots(connection, manifest)?;
-    let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
-    for (_root, kind, stable_key, evidence) in roots {
-        match kind.as_str() {
-            source::KIND | source::CONTEXT_KIND => {
-                source::require_principal(connection, &evidence, principal_kind, principal_handle)?
-            }
-            "agent_source" => validate_agent_source_expansion(
-                connection,
-                actor,
-                &stable_key,
-                principal_kind,
-                principal_handle,
-            )?,
-            "legacy_session" => validate_legacy_session_expansion(
-                connection,
-                actor,
-                &stable_key,
-                principal_kind,
-                principal_handle,
-            )?,
-            "materialized_policy" => {
-                return Err(Error::Denied(
-                    "materialized external history cannot expand audience without source share authority",
-                ));
-            }
-            "legacy_protected" => {
-                if !legacy_protected_principal(
-                    connection,
-                    &stable_key,
-                    principal_kind,
-                    principal_handle,
-                )? && !reconstructed.contains(&stable_key)
-                {
-                    return Err(Error::Denied(
-                        "legacy protected Event input cannot expand without reconstructed source authority",
-                    ));
-                }
-            }
-            _ => {
-                return Err(Error::Denied(
-                    "history disclosure authority root has no reviewed share contract",
-                ));
-            }
-        }
+    for root in requirements(connection, manifest)? {
+        root.authorize_principal(connection, actor, principal_kind, principal_handle, None)?;
     }
     Ok(())
 }
 
-fn legacy_protected_principal(
-    connection: &Connection,
-    input_request_id: &str,
-    principal_kind: &str,
-    principal_handle: &str,
-) -> Result<bool> {
-    if !matches!(principal_kind, "user" | "group") {
-        return Ok(false);
+impl Requirement {
+    fn authorize_principal(
+        &self,
+        connection: &Connection,
+        actor: &PrincipalId,
+        kind: &str,
+        handle: &str,
+        prior_sessions: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        match self {
+            Self::Private(ceiling) | Self::Source(ceiling) => {
+                ceiling.require(connection, kind, handle)
+            }
+            Self::Agent(key) => {
+                validate_agent_source_expansion(connection, actor, key, kind, handle)
+            }
+            Self::Session { digest, session } => {
+                if prior_sessions.is_some_and(|roots| roots.contains(digest)) {
+                    return Ok(());
+                }
+                validate_legacy_session_expansion(connection, actor, session, kind, handle)
+            }
+            Self::Materialized(_) => Err(Error::Denied(
+                "materialized external history cannot expand audience without source share authority",
+            )),
+            Self::Unknown => Err(Error::Denied(
+                "history disclosure authority root has no reviewed share contract",
+            )),
+        }
     }
-    db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM legacy_event_input_compat_audience
-              WHERE input_request_id=?1
-                AND principal_kind=?2
-                AND principal_handle=?3
-         )",
-        params![input_request_id, principal_kind, principal_handle],
-        |row| row.get(0),
-    ))
-}
-
-fn legacy_protected_reader(
-    connection: &Connection,
-    actor: &PrincipalId,
-    input_request_id: &str,
-) -> Result<bool> {
-    let Some(user) = user_for_principal(connection, actor)? else {
-        return Ok(false);
-    };
-    db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM legacy_event_input_compat_audience a
-             WHERE a.input_request_id=?1
-               AND (
-                   (a.principal_kind='user' AND a.principal_handle=?2)
-                   OR (
-                       a.principal_kind='group'
-                       AND EXISTS(
-                           SELECT 1 FROM principal_group_members g
-                            WHERE g.domain_id=a.domain_handle
-                              AND g.group_handle=a.principal_handle
-                              AND g.member_handle=?2
-                              AND g.state='active'
-                       )
-                   )
-               )
-         )",
-        params![input_request_id, user],
-        |row| row.get(0),
-    ))
 }
 
 fn materialized_policy_state(
@@ -1834,64 +1817,54 @@ fn authorize_manifest_reader_in(
         &BTreeSet::new(),
         checkpoint,
     )?;
-    let reconstructed = reconstructed_legacy_inputs(connection, &roots, checkpoint)?;
-    for (_root, kind, stable_key, evidence) in roots {
-        checkpoint()?;
-        if generation.is_some()
-            && !matches!(
+    if generation.is_some()
+        && roots.iter().any(|(_, kind, _, _)| {
+            !matches!(
                 kind.as_str(),
                 source::KIND | source::CONTEXT_KIND | "agent_source"
             )
-        {
-            return Ok(DisclosureAuthorization::Deny);
-        }
-        match kind.as_str() {
-            source::KIND | source::CONTEXT_KIND => {
-                if let Some(decision) = classify_disclosure_check(source::require_principal(
-                    connection, &evidence, "user", &user,
-                ))? {
+        })
+    {
+        return Ok(DisclosureAuthorization::Deny);
+    }
+    for root in decode_requirements(connection, roots, checkpoint)? {
+        checkpoint()?;
+        match root {
+            Requirement::Private(ceiling) | Requirement::Source(ceiling) => {
+                if let Some(decision) =
+                    classify_disclosure_check(ceiling.require(connection, "user", &user))?
+                {
                     return Ok(decision);
                 }
             }
-            "agent_source" => match agent_owner::key_for_ref_optional(connection, &stable_key)? {
-                Some((session, branch)) => match agent_owner::authorize_permission(
-                    connection,
-                    actor,
-                    agent_owner::AgentKey::new(&session, &branch),
-                    agent_owner::AgentPermission::View,
-                ) {
-                    Ok(view) => {
-                        if let Some(hash) = generation.as_deref_mut() {
-                            hash.update(view.access_generation);
-                        }
-                    }
-                    Err(Error::Denied(_)) => return Ok(DisclosureAuthorization::Deny),
-                    Err(Error::Conflict(_)) => return Ok(DisclosureAuthorization::Unknown),
-                    Err(error) => return Err(error),
-                },
-                None => return Ok(DisclosureAuthorization::Unknown),
-            },
-            "legacy_session" => {
-                if let Some(decision) =
-                    classify_disclosure_check(validate_legacy_session_expansion(
+            Requirement::Agent(stable_key) => {
+                match agent_owner::key_for_ref_optional(connection, &stable_key)? {
+                    Some((session, branch)) => match agent_owner::authorize_permission(
                         connection,
                         actor,
-                        &stable_key,
-                        "user",
-                        &user,
-                    ))?
-                {
+                        agent_owner::AgentKey::new(&session, &branch),
+                        agent_owner::AgentPermission::View,
+                    ) {
+                        Ok(view) => {
+                            if let Some(hash) = generation.as_deref_mut() {
+                                hash.update(view.access_generation);
+                            }
+                        }
+                        Err(Error::Denied(_)) => return Ok(DisclosureAuthorization::Deny),
+                        Err(Error::Conflict(_)) => return Ok(DisclosureAuthorization::Unknown),
+                        Err(error) => return Err(error),
+                    },
+                    None => return Ok(DisclosureAuthorization::Unknown),
+                }
+            }
+            Requirement::Session { session, .. } => {
+                if let Some(decision) = classify_disclosure_check(
+                    validate_legacy_session_expansion(connection, actor, &session, "user", &user),
+                )? {
                     return Ok(decision);
                 }
             }
-            "legacy_protected" => {
-                if !legacy_protected_reader(connection, actor, &stable_key)?
-                    && !reconstructed.contains(&stable_key)
-                {
-                    return Ok(DisclosureAuthorization::Deny);
-                }
-            }
-            "materialized_policy" => {
+            Requirement::Materialized(stable_key) => {
                 let Some((status, federation, _revision)) =
                     materialized_policy_state(connection, &stable_key)?
                 else {
@@ -1913,7 +1886,7 @@ fn authorize_manifest_reader_in(
                     Err(error) => return Err(error),
                 }
             }
-            _ => return Ok(DisclosureAuthorization::Unknown),
+            Requirement::Unknown => return Ok(DisclosureAuthorization::Unknown),
         }
     }
     Ok(DisclosureAuthorization::Allow {
@@ -1961,90 +1934,34 @@ pub(crate) fn authorize_event_delivery(
     }
 
     if let Some(manifest) = manifest {
-        let roots = manifest_authority_roots(connection, manifest)?;
-        let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
-        for (_root, kind, stable_key, evidence) in roots {
-            match kind.as_str() {
-                source::KIND | source::CONTEXT_KIND => {
-                    for (principal_kind, principal_handle) in &recipient_audience {
-                        if let Some(decision) = classify_disclosure_check(
-                            source::require_principal(
-                                connection,
-                                &evidence,
-                                principal_kind,
-                                principal_handle,
-                            )
-                            .and_then(|()| {
-                                source::require_private_audience(
-                                    connection,
-                                    &recipient_session,
-                                    principal_handle,
-                                )
-                            }),
-                        )? {
-                            return Ok(decision);
-                        }
-                    }
-                }
-                "agent_source" => {
-                    for (principal_kind, principal_handle) in &recipient_audience {
-                        if let Some(decision) =
-                            classify_disclosure_check(validate_agent_source_expansion(
-                                connection,
-                                actor,
-                                &stable_key,
-                                principal_kind,
-                                principal_handle,
-                            ))?
-                        {
-                            return Ok(decision);
-                        }
-                    }
-                }
-                "legacy_session" => {
-                    for (principal_kind, principal_handle) in &recipient_audience {
-                        if let Some(decision) =
-                            classify_disclosure_check(validate_legacy_session_expansion(
-                                connection,
-                                actor,
-                                &stable_key,
-                                principal_kind,
-                                principal_handle,
-                            ))?
-                        {
-                            return Ok(decision);
-                        }
-                    }
-                }
-                "legacy_protected" => {
-                    if !reconstructed.contains(&stable_key) {
-                        for (principal_kind, principal_handle) in &recipient_audience {
-                            if !legacy_protected_principal(
-                                connection,
-                                &stable_key,
-                                principal_kind,
-                                principal_handle,
-                            )? {
-                                return Ok(DisclosureAuthorization::Deny);
-                            }
-                        }
-                    }
-                }
-                "materialized_policy" => {
-                    let Some((status, _federation, _revision)) =
-                        materialized_policy_state(connection, &stable_key)?
-                    else {
+        for root in requirements(connection, manifest)? {
+            match &root {
+                Requirement::Materialized(key) => {
+                    let Some((status, _, _)) = materialized_policy_state(connection, key)? else {
                         return Ok(DisclosureAuthorization::Deny);
                     };
-                    if status != "active" {
-                        return Ok(DisclosureAuthorization::Deny);
-                    }
-                    // Current AW owns the exact materialization policy, but it has
-                    // no principal-level provider/share fence for a recipient
-                    // Agent's whole audience. Keep this retryable and pinned.
-                    return Ok(DisclosureAuthorization::Unknown);
+                    // No release contract for the whole recipient audience.
+                    return Ok(if status == "active" {
+                        DisclosureAuthorization::Unknown
+                    } else {
+                        DisclosureAuthorization::Deny
+                    });
                 }
-                _ => return Ok(DisclosureAuthorization::Unknown),
+                Requirement::Unknown => return Ok(DisclosureAuthorization::Unknown),
+                _ => {}
+            }
+            for (kind, handle) in &recipient_audience {
+                let check = root
+                    .authorize_principal(connection, actor, kind, handle, None)
+                    .and_then(|()| match root {
+                        Requirement::Source(_) => {
+                            source::require_private_audience(connection, &recipient_session, handle)
+                        }
+                        _ => Ok(()),
+                    });
+                if let Some(decision) = classify_disclosure_check(check)? {
+                    return Ok(decision);
+                }
             }
         }
     }
@@ -2052,85 +1969,6 @@ pub(crate) fn authorize_event_delivery(
     Ok(DisclosureAuthorization::Allow {
         audience: recipient_audience.into_iter().collect(),
     })
-}
-
-fn validate_fork_manifest_for_principal(
-    connection: &Connection,
-    actor: &PrincipalId,
-    new_manifest: &str,
-    prior_grant: Option<&str>,
-    principal_kind: &str,
-    principal_handle: &str,
-) -> Result<()> {
-    let prior_roots = if let Some(grant) = prior_grant {
-        if !grant_covers(connection, grant, principal_kind, principal_handle)? {
-            BTreeSet::new()
-        } else {
-            let prior_manifest: String = db(connection.query_row(
-                "SELECT manifest_digest FROM history_grants WHERE grant_id=?1",
-                [grant],
-                |row| row.get(0),
-            ))?;
-            manifest_authority_roots(connection, &prior_manifest)?
-                .into_iter()
-                .map(|(root, _, _, _)| root)
-                .collect()
-        }
-    } else {
-        BTreeSet::new()
-    };
-
-    let roots = manifest_authority_roots(connection, new_manifest)?;
-    let reconstructed = reconstructed_legacy_inputs(connection, &roots, &|| Ok(()))?;
-    for (root, kind, stable_key, evidence) in roots {
-        match kind.as_str() {
-            source::KIND | source::CONTEXT_KIND => {
-                source::require_principal(connection, &evidence, principal_kind, principal_handle)?
-            }
-            "agent_source" => validate_agent_source_expansion(
-                connection,
-                actor,
-                &stable_key,
-                principal_kind,
-                principal_handle,
-            )?,
-            // Explicitly revocable/materialized source policy is stronger than
-            // immutable prior disclosure and must be revalidated on every new
-            // destination. No principal-level source-share contract exists yet.
-            "materialized_policy" => {
-                return Err(Error::Denied(
-                    "materialized external history cannot be forked without source share authority",
-                ));
-            }
-            "legacy_protected" => {
-                if !legacy_protected_principal(
-                    connection,
-                    &stable_key,
-                    principal_kind,
-                    principal_handle,
-                )? && !reconstructed.contains(&stable_key)
-                {
-                    return Err(Error::Denied(
-                        "legacy protected Event input cannot expand without reconstructed source authority",
-                    ));
-                }
-            }
-            "legacy_session" if prior_roots.contains(&root) => {}
-            "legacy_session" => validate_legacy_session_expansion(
-                connection,
-                actor,
-                &stable_key,
-                principal_kind,
-                principal_handle,
-            )?,
-            _ => {
-                return Err(Error::Denied(
-                    "history disclosure authority root has no reviewed fork/share contract",
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn direct_acl_rows(
@@ -2358,29 +2196,41 @@ fn fork_audience_in(
             audience.insert((kind.clone(), handle.clone()));
         }
     }
+    let requirements = requirements(connection, &source.base.manifest_digest)?;
+    let prior_grant = source.current_grant_id.as_deref().filter(|_| {
+        requirements
+            .iter()
+            .any(|r| matches!(r, Requirement::Session { .. }))
+    });
+    let mut previous = None;
     for (kind, handle) in &audience {
-        if matches!(access, AgentHistoryForkAccess::Custom(_))
-            && (kind != "user" || handle != destination_owner)
-        {
-            // Preserve the ordinary explicit audience-expansion contract:
-            // new custom viewers must pass current source-share checks,
-            // not merely inherit a historical grant's legacy coverage.
-            validate_manifest_expansion(
-                connection,
-                actor,
-                &source.base.manifest_digest,
-                kind,
-                handle,
-            )?;
-        } else {
-            validate_fork_manifest_for_principal(
-                connection,
-                actor,
-                &source.base.manifest_digest,
-                source.current_grant_id.as_deref(),
-                kind,
-                handle,
-            )?;
+        // A custom viewer must pass current source-share checks. Only
+        // legacy Session roots allow reuse of a covered prior grant.
+        let custom_viewer = matches!(access, AgentHistoryForkAccess::Custom(_))
+            && (kind != "user" || handle != destination_owner);
+        let mut covered = None;
+        if let Some(grant) = prior_grant.filter(|_| !custom_viewer) {
+            if grant_covers(connection, grant, kind, handle)? {
+                if previous.is_none() {
+                    let prior: String = db(connection.query_row(
+                        "SELECT manifest_digest FROM history_grants WHERE grant_id=?1",
+                        [grant],
+                        |row| row.get(0),
+                    ))?;
+                    previous = Some(
+                        manifest_authority_roots(connection, &prior)?
+                            .into_iter()
+                            .filter_map(|(digest, kind, _, _)| {
+                                (kind == "legacy_session").then_some(digest)
+                            })
+                            .collect(),
+                    );
+                }
+                covered = previous.as_ref();
+            }
+        }
+        for root in &requirements {
+            root.authorize_principal(connection, actor, kind, handle, covered)?;
         }
     }
     Ok(ForkAudience { acl, audience })

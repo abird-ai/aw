@@ -2397,6 +2397,36 @@ mod tests {
                 .unwrap(),
             DisclosureAuthorization::Deny,
         );
+        let original: String = connection
+            .query_row(
+                "SELECT manifest_digest FROM legacy_event_input_compat WHERE input_request_id=?1",
+                [&input_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // A recipient's View does not imply View of the original source.
+        assert_eq!(
+            history_owner::authorize_event_manifest_reader(&connection, &legacy_viewer, &original)
+                .unwrap(),
+            DisclosureAuthorization::Deny
+        );
+        // Source Share can cover a new audience only for reconstructed
+        // dependencies. A partial manifest still has the frozen user ceiling.
+        let delivery = |manifest: &str| {
+            history_owner::authorize_event_delivery(
+                &connection,
+                &actor,
+                &source_ref,
+                &recipient_ref,
+                Some(manifest),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            delivery(&original),
+            DisclosureAuthorization::Allow { .. }
+        ));
+        assert_eq!(delivery(&unrelated), DisclosureAuthorization::Deny);
         drop(connection);
 
         assert!(store

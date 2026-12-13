@@ -336,6 +336,13 @@ sidecar naming another user, stops activation. Preserve the Store and
 inspect the original Queue, Input and audit records. Do not rename a user,
 grant View or replay the Input to work around the refusal.
 
+The same disclosure checks now govern reads, delivery, sharing and forks.
+A recorded source only counts when its exact Agent dependency is present
+in the manifest. A reader still needs current View there. For a wider
+audience, the original source must cover that audience or the caller must
+have Share. Without that exact dependency the fact stays private to its
+audited user, even in a union with other readable sources.
+
 ## Wait for a source
 
 A source registration returns a Job ref. Keep the operation key until you have recorded the ref. Use `operations.get` to recover a lost registration, `jobs.get` to inspect the Job, and `jobs.cancel` to cancel it. Terminal source Jobs publish `result` and `settled`. Read Events from a saved checkpoint for an index. Use a one-shot subscription for delivery to an Agent.
