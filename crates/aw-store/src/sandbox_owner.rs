@@ -184,17 +184,21 @@ fn layout(binding: &SessionBinding) -> Result<Layout> {
         .to_str()
         .ok_or(Error::Config("Sandbox tool root must be UTF-8".into()))?
         .to_owned();
+    Ok(Layout {
+        digest: layout_digest(&working_directory, &tool_root),
+        working_directory,
+        tool_root,
+    })
+}
+
+fn layout_digest(working_directory: &str, tool_root: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-sandbox-layout-v1\0");
     for value in [working_directory.as_bytes(), tool_root.as_bytes()] {
         hash.update((value.len() as u64).to_be_bytes());
         hash.update(value);
     }
-    Ok(Layout {
-        working_directory,
-        tool_root,
-        digest: format!("{:x}", hash.finalize()),
-    })
+    format!("{:x}", hash.finalize())
 }
 
 fn table_exists(connection: &Connection) -> Result<bool> {

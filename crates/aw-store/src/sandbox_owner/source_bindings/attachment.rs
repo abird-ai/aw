@@ -126,7 +126,7 @@ impl AttachmentBoundary {
         Ok(())
     }
 
-    pub(crate) fn require_unpublished_in(&self, c: &Connection, sandbox: &str) -> Result<()> {
+    pub(crate) fn unpublished_in(&self, c: &Connection, sandbox: &str) -> Result<SandboxSnapshot> {
         let (snapshot, bindings) = retained_in(c, sandbox)?;
         if snapshot.lifecycle != SandboxLifecycle::Open
             || snapshot.rev != self.expected_rev
@@ -136,7 +136,7 @@ impl AttachmentBoundary {
         {
             return Err(Error::Conflict("unpublished attachment layout changed"));
         }
-        Ok(())
+        Ok(snapshot)
     }
 
     pub(crate) fn require_published_in(
@@ -171,6 +171,22 @@ impl AttachmentBoundary {
         Ok(())
     }
 
+    // The incoming descriptor alone omits the outgoing and sibling drivers.
+    pub(crate) fn independent_mutation_in(
+        &self,
+        c: &Connection,
+        sandbox: &str,
+        driver: &aw_agent_core::DriverKey,
+    ) -> Result<Option<SourceMutationSet>> {
+        if self.bindings.iter().any(|b| &b.binding.driver == driver)
+            || &self.anchor().driver == driver
+        {
+            return Ok(None);
+        }
+        self.mutation_set(&self.unpublished_in(c, sandbox)?)
+            .map(Some)
+    }
+
     fn mutation_set(&self, snapshot: &SandboxSnapshot) -> Result<SourceMutationSet> {
         mutation_set(snapshot, &self.bindings, self.anchor())
     }
@@ -194,6 +210,11 @@ fn mutation_set(
             .working_directory
             .to_str()
             .ok_or(Error::Storage("invalid Sandbox working directory"))?;
+        if sandbox_owner::layout_digest(cwd, root) != snapshot.layout_digest {
+            return Err(Error::Conflict(
+                "attachment paths differ from retained layout",
+            ));
+        }
         Ok(set.with_layout(root, cwd))
     } else {
         Ok(set)

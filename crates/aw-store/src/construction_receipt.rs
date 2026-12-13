@@ -234,7 +234,7 @@ impl ConstructionCandidate {
             Self::SandboxAttachment {
                 sandbox, boundary, ..
             } => {
-                return boundary.require_unpublished_in(connection, sandbox);
+                return boundary.unpublished_in(connection, sandbox).map(drop);
             }
         };
         if exists {

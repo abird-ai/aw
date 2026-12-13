@@ -156,8 +156,7 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         {
             return Err(blocked());
         }
-        // These validated boundaries match every descriptor by name and
-        // driver. Attachments may also fence old bindings or an ambient layout.
+        // Match every source, including any extra scopes held by an attachment.
         let set = if let Some(boundary) = &receipt.capture_boundary {
             boundary.mutation_set()?
         } else if let Some(boundary) = &receipt.sandbox_boundary {
@@ -165,6 +164,15 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         } else if let Some(boundary) = &receipt.restore_boundary {
             let anchors = boundary.materialization_sources_in(c, &receipt)?;
             SourceMutationSet::from_anchors(&anchors.anchors)?
+        } else if let crate::construction_receipt::ConstructionCandidate::SandboxAttachment {
+            sandbox,
+            boundary,
+            ..
+        } = &receipt.candidate
+        {
+            boundary
+                .independent_mutation_in(c, sandbox, driver)?
+                .ok_or_else(blocked)?
         } else {
             return Err(blocked());
         };
