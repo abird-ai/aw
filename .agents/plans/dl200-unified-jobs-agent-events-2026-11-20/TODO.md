@@ -2310,6 +2310,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Action UI:** `invoke_with_ui` selects one exact public
+    notice, confirmation or ordered label selection. An expired invocation,
+    sibling without the port, changed prompt or order, or second request
+    could not display it. An invalid surface response retired the Process.
+    No automatic display, Action authority, Handler port or consent inferred
+    from an answer. Locked/offline: 26 adapter (including real Node), 12 UI,
+    9 host Handler and 3 wire tests passed; two selection tests repeated
+    after adding expiry/sibling checks. Reduced adapter, strict UI/adapter
+    Clippy, workspace fmt, scoped diff, 16 Node tests and offline Deno
+    check/lint/format passed.
   - **13 December, Rust SDK names:** core and CLI export the installed
     `Extension` and the in-flight `Hook` separately. Removed hook-only
     compatibility spellings and migrated the builder, live binding, frozen
@@ -2513,6 +2523,11 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     inspection above, separately passed with Node. Fresh offline
     `bash scripts/bootstrap.sh` in a disposable copy of the tracked
     build inputs installed 68 packages; npm dependency check passed.
+  - **Native package, 13 December:** offline `nix build .#aw --no-link
+    --print-out-paths --no-update-lock-file` at `1350eb9f` passed;
+    the output’s `bin/aw --version` printed `aw 0.15.0`. No Nix test
+    phase. Portable Linux is unverified: the offline dry run needs
+    513 derivations, including missing stage0 bootstrap source.
   - **Disclosure convergence, 13 December:** decode the existing v54
     dependency once per manifest into ordinary Agent authority or a private
     stable-user ceiling. Removed separate legacy readers and duplicate

@@ -22,6 +22,17 @@ while IFS= read -r root; do
     previous=$scope
     ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
     case $root in
+        *'"input":"notify-twice"'*)
+            for reqid in c:1 c:2; do
+                printf '{"v":3,"id":"%s","method":"ctx.ui.notify","params":{"invocation":"%s","text":"Ready"}}\n' "$reqid" "$scope"
+                IFS= read -r reply || exit 1
+                case "$reqid:$reply" in
+                    c:1:*'"id":"c:1","ok":true'*'"receipt":"displayed"'*) :;;
+                    c:2:*'"id":"c:2","ok":false,"error":"permission_denied"'*) :;;
+                    *) exit 1;;
+                esac
+            done
+            printf '{"v":3,"id":"%s","ok":true,"result":"once"}\n' "$host"; continue;;
         *'"input":"registered"'*|*'"input":"callable"'*|*'"input":"visible"'*) method=${root#*'"input":"'}; method=${method%%\"*}; printf '{"v":3,"id":"c:1","method":"ctx.tools.%s","params":{"invocation":"%s"}}\n' "$method" "$scope";;
         *'"input":"set-visible"'*) printf '{"v":3,"id":"c:1","method":"ctx.tools.set_visible","params":{"invocation":"%s","tools":[]}}\n' "$scope";;
         *'"input":"models-read"'*|*'"input":"mixed-budget"'*) printf '{"v":3,"id":"c:1","method":"ctx.models.read","params":{"invocation":"%s"}}\n' "$scope";;

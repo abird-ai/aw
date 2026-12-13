@@ -17,6 +17,126 @@ mod registered;
 #[cfg(feature = "native-ui")]
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn action_interaction_matches_the_host_prompt_and_consumes_one_reply(
+) -> aw_agent_core::Result<()> {
+    use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
+    let actor = PrincipalId::new("alice")?;
+    let options = Options {
+        abi: Some(3),
+        processes: vec![format!("palette={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["palette=demo.1".into()],
+        child_args: vec![concat!(
+            "palette=",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/process-extension-ts/palette.mts"
+        )
+        .into()],
+        ..Default::default()
+    };
+    let registry = ExtensionRegistry::new();
+    let handles = install_process_actions(&registry, 0, &options).await?;
+    let action = |id| {
+        registry
+            .snapshot()
+            .unwrap()
+            .action(handles.iter().find(|key| key.name().id == id).unwrap())
+            .unwrap()
+    };
+    let notice = action("notice");
+    let preview = action("preview");
+    let layout = action("layout");
+    let cancel = CancellationToken::new();
+    let call = || ActionInvocation {
+        nested_calls: 2,
+        ..ctx(&cancel, None)
+    };
+    let prompt = "Choose a layout";
+    let choices = ["compact", "wide"];
+
+    assert_eq!(
+        layout.invoke(call(), input(prompt)).await?,
+        Err(Fault::PermissionDenied)
+    );
+    for (label, labels) in [("Other", &choices), (prompt, &["wide", "compact"])] {
+        let denied = Interaction::Select {
+            prompt: label,
+            choices: labels,
+            answer: Box::pin(async { panic!("unapproved request must not reach the surface") }),
+        };
+        assert_eq!(
+            layout
+                .invoke_with_ui(&actor, call(), input(prompt), denied)
+                .await?,
+            Err(Fault::PermissionDenied)
+        );
+    }
+    let select = Interaction::Select {
+        prompt,
+        choices: &choices,
+        answer: Box::pin(async { Ok(Some(1)) }),
+    };
+    assert_eq!(
+        layout
+            .invoke_with_ui(&actor, call(), input(prompt), select)
+            .await?
+            .unwrap()
+            .get(),
+        "wide"
+    );
+    let confirm = Interaction::Confirm {
+        prompt: "Preview?",
+        answer: Box::pin(async { Ok(false) }),
+    };
+    assert_eq!(
+        preview
+            .invoke_with_ui(&actor, call(), input("Preview?"), confirm)
+            .await?
+            .unwrap()
+            .get(),
+        "hide"
+    );
+    let mut displays = 0;
+    let release = Interaction::Notify {
+        text: "Ready",
+        receipt: Box::pin(async {
+            displays += 1;
+            Ok("shown:1".into())
+        }),
+    };
+    assert_eq!(
+        notice
+            .invoke_with_ui(&actor, call(), input("Ready"), release)
+            .await?
+            .unwrap()
+            .get(),
+        "shown:1"
+    );
+    assert_eq!(displays, 1);
+    assert_eq!(
+        notice.invoke(call(), input("Ready")).await?,
+        Err(Fault::PermissionDenied)
+    );
+    let invalid = Interaction::Select {
+        prompt,
+        choices: &choices,
+        answer: Box::pin(async { Ok(Some(2)) }),
+    };
+    assert!(matches!(
+        layout
+            .invoke_with_ui(&actor, call(), input(prompt), invalid)
+            .await,
+        Err(Error::Transport(_))
+    ));
+    assert!(
+        !notice.is_available(),
+        "an uncertain surface outcome retires the connection"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-ui")]
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn typed_declarations_and_executable_members_share_one_publication(
 ) -> aw_agent_core::Result<()> {
     use aw_agent_core::extension_registry::authoring::ui::settings::{
@@ -173,7 +293,7 @@ impl aw_agent_core::Provider for NoInference {
 
 fn options(other: &str) -> Options {
     let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
-    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "models_read", "tools_inspect", "tools_set_visible"]), decl(other,"plain",&[])]});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "models_read", "tools_inspect", "tools_set_visible", "ui"]), decl(other,"plain",&[])]});
     Options {
         abi: Some(3),
         processes: vec!["demo=/bin/sh".into()],
@@ -213,6 +333,47 @@ fn tone() -> ReleasedSetting {
         key: Token::new("tone").unwrap(),
         value: Some(PublicSetting::Text("brief".into())),
     }
+}
+
+#[cfg(feature = "native-ui")]
+#[tokio::test]
+async fn extra_credit_does_not_authorize_another_notice() {
+    use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
+    let actions = actions().await;
+    let cancel = CancellationToken::new();
+    let call = ActionInvocation {
+        nested_calls: 2,
+        ..ctx(&cancel, None)
+    };
+    let release = Interaction::Notify {
+        text: "Ready",
+        receipt: Box::pin(async { Ok("displayed".into()) }),
+    };
+    let actor = PrincipalId::new("alice").unwrap();
+    let never = || Interaction::Notify {
+        text: "Ready",
+        receipt: Box::pin(async { panic!("not selected for display") }),
+    };
+    let expired = ActionInvocation {
+        deadline: Instant::now(),
+        ..ctx(&cancel, None)
+    };
+    assert!(matches!(
+        actions[0]
+            .invoke_with_ui(&actor, expired, input("notify-twice"), never())
+            .await,
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        actions[1]
+            .invoke_with_ui(&actor, ctx(&cancel, None), input("notify-twice"), never())
+            .await,
+        Err(Error::Denied(_))
+    ));
+    let result = actions[0]
+        .invoke_with_ui(&actor, call, input("notify-twice"), release)
+        .await;
+    assert_eq!(result.unwrap().unwrap().get(), "once");
 }
 
 #[tokio::test]

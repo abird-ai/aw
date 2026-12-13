@@ -90,6 +90,15 @@ AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --te
   typescript_action_uses_only_the_setting_released_by_the_native_host -- --exact --ignored
 ```
 
+[`palette.mts`](palette.mts) (`palette=demo.1`) requests `ui` on three
+Actions. `ctx.ui.notify(text)` returns a public receipt,
+`ctx.ui.confirm(prompt)` a boolean, and
+`ctx.ui.select(prompt, ["compact", "wide"])` the chosen label or `null`.
+The host selects one exact request per call, including the choice order.
+A mismatch consumes the offer without showing anything. An answer is
+presentation data, not an authorization token. Try the host with
+`AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --features native-ui --test actions action_interaction_ -- --ignored`.
+
 [`registered-tools.mts`](registered-tools.mts) (`inventory=demo.1`) asks `ctx.tools.registered()` for the exact Tool pins released by the host. Each entry identifies the owner, role, name, revision and contract version; it contains no schema or call grant. This peer cannot enumerate callable or model-visible Tools. Passing an empty selection returns `[]`; without a release the read is denied.
 
 Run `registered-tools.mts --with-models` (`inventory=demo.2`) to advertise both `tools_inspect` and `models_read`. The Action reads the selected Tool pins first, then the model names. Release both separately for the same Actor and supply at least two nested calls. A declaration, a Tool pin or an extra call credit cannot substitute for the missing model release.

@@ -1,7 +1,7 @@
 // Typed Action authoring; the shared callback dispatcher owns stdio and invocation scopes.
 import {
   type CallbackContext,
-  type CallbackReadPort,
+  type CallbackPort,
   collectCallbacks,
   defineCallback,
   serveCallbacks,
@@ -14,7 +14,7 @@ type TextAction = {
   id: string;
   revision: string;
   contract_version: number;
-  requested_ports: readonly CallbackReadPort[];
+  requested_ports: readonly CallbackPort[];
   run: (input: string, ctx: ActionContext) => string | Promise<string>;
 };
 export type TextActions = { name: string; revision: string; actions: readonly TextAction[] };

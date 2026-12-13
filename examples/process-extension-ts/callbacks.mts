@@ -30,12 +30,28 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
   return port === "settings_get" || port === "models_read" || port === "events_read" ||
     port === "tools_inspect";
 }
+export type CallbackPort = CallbackReadPort | "ui";
+function supports(role: string, port: unknown): port is CallbackPort {
+  return supportedReadPort(port) || (role === "action" && port === "ui");
+}
+function uiText(value: string): string {
+  check(
+    typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 4096 &&
+      !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value),
+  );
+  return value;
+}
 export type ModelChoices = { models: readonly string[]; selected: string | null };
 export type CallbackContext = {
   tools: Record<"registered" | "callable" | "visible", () => Promise<readonly DefinitionPin<"tool">[]>>;
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
   events: EventReadPort;
+  ui: {
+    notify(text: string): Promise<string>;
+    confirm(prompt: string): Promise<boolean>;
+    select(prompt: string, choices: readonly string[]): Promise<string | null>;
+  };
 };
 function text(value: unknown, max: number): string {
   check(
@@ -64,7 +80,7 @@ export type TypedCallback<T> = {
   id: string;
   revision: string;
   contract_version: number;
-  requested_ports: readonly CallbackReadPort[];
+  requested_ports: readonly CallbackPort[];
   input_schema: ObjectValue | boolean;
   parse: (released: unknown) => T;
   run: (input: T, ctx: CallbackContext) => string | Promise<string>;
@@ -82,7 +98,7 @@ export function defineCallback<R extends CallbackRole, T>(role: R, callback: Typ
   const { id, revision, contract_version, requested_ports, input_schema, parse, run } = callback;
   check(
     typeof parse === "function" && typeof run === "function" && Array.isArray(requested_ports) &&
-      requested_ports.every(supportedReadPort),
+      requested_ports.every((port) => supports(role, port)),
   );
   const definition = {
     role,
@@ -126,7 +142,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     manifest.definitions.length > 0 &&
       manifest.definitions.every((d) =>
         (d.definition.role === "action" || d.definition.role === "event_handler") &&
-        d.requested_ports.every(supportedReadPort)
+        d.requested_ports.every((port) => supports(d.definition.role, port))
       ),
   );
   check(
@@ -189,7 +205,8 @@ export async function serveMembers(offer: {
     check(
       role === "tool" || role === "view" || role === "ui" || gate(role)
         ? requested_ports.length === 0
-        : (role === "action" || role === "event_handler") && requested_ports.every(supportedReadPort),
+        : (role === "action" || role === "event_handler") &&
+          requested_ports.every((port) => supports(role, port)),
     );
     routes.set(`${role}/${id}`, prepare);
     return definition;
@@ -257,7 +274,7 @@ async function drive(
     }
     let live = true, pending = false, broken = false, used = 0;
     const request = async <T,>(
-      port: CallbackReadPort,
+      port: CallbackPort,
       method: string,
       params: Record<string, unknown>,
       decode: (value: unknown) => T,
@@ -304,6 +321,35 @@ async function drive(
         registered: () => inspect("registered"),
         callable: () => inspect("callable"),
         visible: () => inspect("visible"),
+      },
+      ui: {
+        notify(value) {
+          return request(
+            "ui",
+            "ctx.ui.notify",
+            { text: uiText(value) },
+            (v) => token(fields(v, "invocation", "receipt").receipt),
+          );
+        },
+        confirm(prompt) {
+          return request("ui", "ctx.ui.confirm", { prompt: uiText(prompt) }, (v) => {
+            const { confirmed } = fields(v, "invocation", "confirmed");
+            check(typeof confirmed === "boolean");
+            return confirmed;
+          });
+        },
+        select(prompt, choices) {
+          check(Array.isArray(choices) && choices.length > 0 && choices.length <= 32);
+          const labels = Array.from(choices, token);
+          check(new Set(labels).size === labels.length);
+          return request("ui", "ctx.ui.select", { prompt: uiText(prompt), choices: labels }, (v) => {
+            const { selected } = fields(v, "invocation", "selected");
+            if (selected === null) return null;
+            const label = token(selected);
+            check(labels.includes(label));
+            return label;
+          });
+        },
       },
       events: {
         read(pin, after, limit) {

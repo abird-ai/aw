@@ -236,6 +236,55 @@ pub enum RegistryError {
     InvalidSettings,
 }
 
+/// Lazy, single-use surface response. Polling may display the interaction.
+/// HostRejected means the surface refused *before* display. A dropped future
+/// is not proof of absence; the surface owns cancellation and inspection.
+pub type SurfaceReply<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, RegistryError>> + Send + 'a>>;
+
+/// One host-selected presentation, not consent for any other operation.
+/// The host supplies the exact public wording and ordered choices.
+pub enum Interaction<'a> {
+    Notify {
+        text: &'a str,
+        /// Public presentation receipt, not a delivery ACK.
+        receipt: SurfaceReply<'a, String>,
+    },
+    Confirm {
+        prompt: &'a str,
+        answer: SurfaceReply<'a, bool>,
+    },
+    Select {
+        prompt: &'a str,
+        choices: &'a [&'a str],
+        /// Index in the original choices, or dismissal.
+        answer: SurfaceReply<'a, Option<usize>>,
+    },
+}
+
+impl Interaction<'_> {
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        let plain = |s: &str| !s.is_empty() && status_events::clean_metadata(s, MAX_TEXT_BYTES);
+        let valid = match self {
+            Self::Notify { text, .. } => plain(text),
+            Self::Confirm { prompt, .. } => plain(prompt),
+            Self::Select {
+                prompt, choices, ..
+            } => {
+                plain(prompt)
+                    && (1..=32).contains(&choices.len())
+                    && choices
+                        .iter()
+                        .enumerate()
+                        .all(|(i, choice)| plain(choice) && !choices[..i].contains(choice))
+            }
+        };
+        valid
+            .then_some(())
+            .ok_or(RegistryError::InvalidContribution)
+    }
+}
+
 /// Exact prepared presentation definition, not a renderer, grant or callback.
 #[derive(Clone, Debug)]
 pub struct UiKey(Arc<Manifest>);

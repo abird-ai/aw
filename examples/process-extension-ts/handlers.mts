@@ -1,9 +1,17 @@
 // Typed ABI 3 EventHandlers. The selecting host owns the selector, receipt and ACK.
-import { collectCallbacks, defineCallback, serveCallbacks, type TypedCallback } from "./callbacks.mts";
+import {
+  type CallbackReadPort,
+  collectCallbacks,
+  defineCallback,
+  serveCallbacks,
+  type TypedCallback,
+} from "./callbacks.mts";
 import { type ActionMember, defineTextAction } from "./actions.mts";
 import { check, fields } from "./stdio.mts";
 
-export type EventHandler<T> = TypedCallback<T>;
+export type EventHandler<T> = Omit<TypedCallback<T>, "requested_ports"> & {
+  requested_ports: readonly CallbackReadPort[];
+};
 type MixedOffer = { name: string; revision: string; actions: readonly ActionMember[] };
 
 /** Parse the released input before entering run. Neither callback result nor return is a durable ACK. */

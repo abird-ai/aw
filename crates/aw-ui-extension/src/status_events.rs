@@ -38,7 +38,7 @@ pub struct EventContext {
     /// put raw provider continuations, user prompt or tool bodies here.
     pub context: Context,
 }
-fn clean_metadata(value: &str, max: usize) -> bool {
+pub(super) fn clean_metadata(value: &str, max: usize) -> bool {
     value.len() <= max
         && !value.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

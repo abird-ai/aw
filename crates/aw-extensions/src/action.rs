@@ -3,11 +3,15 @@ use super::{
     callback::{prepare_callbacks, Callback},
     Error, Options, ProcessInvocation, Result, ScopedProcessInvocation,
 };
+#[cfg(feature = "native-ui")]
+use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
 use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
     ComponentVersion, ExtensionRegistration, ExtensionRegistry,
 };
 use aw_control::process_extension::{Body, Fault, Role};
+#[cfg(feature = "native-ui")]
+use aw_control::process_extension::{Port, Token};
 use std::sync::Arc;
 
 pub type ActionInvocation<'a> = ProcessInvocation<'a>;
@@ -71,6 +75,35 @@ impl ProcessAction {
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
         self.0.invoke(ctx.into(), input).await
+    }
+
+    #[cfg(feature = "native-ui")]
+    /// Poll one lazy host reply only for the matching nested request. The host
+    /// must authorize both presentation and release of the answer to this Action.
+    pub async fn invoke_with_ui<'a>(
+        &self,
+        actor: &PrincipalId,
+        ctx: impl Into<ScopedProcessInvocation<'a>>,
+        input: Body,
+        interaction: Interaction<'a>,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        let mut ctx = ctx.into();
+        ctx.bind_caller(actor)?;
+        if !self.0.declaration().requested_ports.contains(&Port::Ui) || ctx.base.nested_calls == 0 {
+            return Err(Error::Denied(
+                "Action UI requires a requested port and call credit",
+            ));
+        }
+        interaction
+            .validate()
+            .map_err(|_| Error::Denied("invalid UI interaction"))?;
+        if let Interaction::Select { choices, .. } = &interaction {
+            if choices.iter().any(|choice| Token::new(*choice).is_err()) {
+                return Err(Error::Denied("UI choice is not an ABI 3 label"));
+            }
+        }
+        ctx.ui = Some(interaction);
+        self.invoke(ctx, input).await
     }
 
     /// Observation only, not authority or proof of descendant exit.

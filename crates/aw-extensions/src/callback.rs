@@ -25,12 +25,14 @@ pub struct ProcessInvocation<'a> {
     pub setting: Option<&'a ReleasedSetting>,
 }
 
-/// Host-selected read releases for this invocation only. Plain invocations carry none.
+/// Host-selected releases for this invocation only. Plain invocations carry none.
 pub struct ScopedProcessInvocation<'a> {
     pub(super) base: ProcessInvocation<'a>,
     pub(super) caller: Option<PrincipalId>,
     pub(super) models: Option<ModelRead<'a>>,
     pub(super) tools: Option<super::tool_inspect::ToolRead<'a>>,
+    #[cfg(feature = "native-ui")]
+    pub(super) ui: Option<aw_agent_core::extension_registry::authoring::ui::Interaction<'a>>,
     #[cfg(feature = "store-events")]
     pub(super) event_page: Option<Box<super::ReleasedEventPage>>,
 }
@@ -41,6 +43,8 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
             caller: None,
             models: None,
             tools: None,
+            #[cfg(feature = "native-ui")]
+            ui: None,
             #[cfg(feature = "store-events")]
             event_page: None,
         }
@@ -239,6 +243,8 @@ impl Callback {
             base: ctx,
             models,
             tools,
+            #[cfg(feature = "native-ui")]
+            mut ui,
             #[cfg(feature = "store-events")]
             mut event_page,
             ..
@@ -285,7 +291,24 @@ impl Callback {
             if seen.len() > usize::from(ctx.nested_calls) {
                 return Err(Error::Limit("nested callback calls exhausted"));
             }
+            // The child may have spent the remaining deadline writing this frame.
+            if ctx.cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if Instant::now() >= ctx.deadline {
+                return Err(Error::Timeout);
+            }
             frame = match &call {
+                #[cfg(feature = "native-ui")]
+                PortCall::UiNotify { .. }
+                | PortCall::UiConfirm { .. }
+                | PortCall::UiSelect { .. }
+                    if invoke
+                        .check_port(&call, &self.declaration, &[Port::Ui])
+                        .is_ok() =>
+                {
+                    super::interaction::reply(ui.take(), request.id, call).await?
+                }
                 #[cfg(feature = "store-events")]
                 PortCall::EventsRead {
                     invocation,

@@ -824,6 +824,28 @@ All Actions in the offer share one Process. A busy callback returns conflict rat
 
 To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 
+### Present one Action interaction
+
+With `aw-extensions/native-ui`, call
+`action.invoke_with_ui(&caller, invocation, input, interaction).await` on
+the selected `ProcessAction`. Authorize both the presentation and disclosure
+of the answer to that Process. Supply an `aw_ui_extension::Interaction`:
+
+- `Notify`: exact text and a lazy public receipt (ABI label).
+- `Confirm`: exact prompt and a lazy boolean answer.
+- `Select`: exact prompt, 1–32 ordered, distinct ABI labels and a lazy
+  zero-based index or dismissal. The child receives the label or `null`.
+
+Use plain text (1–4096 UTF-8 bytes, no controls or bidi overrides). The
+first `ctx.ui.*` request consumes the offer; only an exact match polls the
+surface future. Recheck live surface authority there. Return
+`RegistryError::HostRejected` only for refusal **before** display.
+Other surface errors, invalid answers or cancellation after dispatch
+require inspection, not replay. The original callback deadline and
+credit apply. No Handler, renderer or ordinary `invoke` gets this port.
+Neither a receipt nor a positive answer authorizes another effect.
+See [palette](../../examples/process-extension-ts/palette.mts).
+
 ### Bind a Process Handler to a durable subscription
 
 `aw_extensions::install_process_handler` accepts a single Handler-only ABI 3 offer. Select both the pinned Process and the exact Handler definition; supply the host-approved Event selector and delivery schema version separately. Installation neither activates a cursor nor discloses an Event.
