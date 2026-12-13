@@ -13,9 +13,9 @@ Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 publish
   finite `jobs_get` still waits for settlement, unlike R6's revision rule.
   Resolve that contract before changing either implementation or SPEC.
 - **5–6:** Atomic native binding (`d1c60f64`) and explicit ABI 3 Tool/gate
-  dispatch (`68c05049`) reuse the original Agent and Process. Remaining
-  dynamic families, scoped ports and automatic Handler loss handling are
-  not covered. Per-Agent durable State needs a storage decision; registered
+  dispatch (`68c05049`) reuse the original Agent and Process. Hosts can
+  supervise Handler loss. More dynamic families and scoped ports remain.
+  Per-Agent durable State needs a storage decision; registered
   keys and process-local values are not durable CAS.
 - **7:** See the cutover evidence below. Keep accepted Input provenance,
   translated subscriptions, finite Job wakes, lower custody and historical
@@ -2287,6 +2287,17 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Process loss:** the host can drive
+    `ProcessHandlerBinding::suspend_on_retirement` alongside dispatch.
+    Subscribe before checking the exact Process; await idle exit or a
+    sticky connection failure without holding the I/O lock. Confirmed
+    loss suspends only the selected activation. The final reply survived
+    exit, sibling Action uncertainty woke the Handler, cancelling a busy
+    wait left the receipt and one-use target intact. Compatible reload
+    preserved the outstanding receipt without replay. Locked/offline
+    Linux: 9 host + 22 extension + 16 Process tests, strict affected
+    Clippy, minimal host and scoped format/diff passed. No implicit
+    watcher, ACK, restart or non-Unix execution claim.
   - **2026-12-13, explicit ABI 3 Agent members:** `install_process_members`
     publishes the whole pinned offer in one generation. Real Node `scribe`
     and an in-memory Agent: partial offer and wrong source epoch refused,

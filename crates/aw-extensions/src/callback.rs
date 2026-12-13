@@ -143,6 +143,9 @@ impl Callback {
     pub(super) fn retired(&self) -> Result<bool> {
         self.client.retired()
     }
+    pub(super) async fn wait_retired(&self) -> Result<()> {
+        self.client.wait_retired().await
+    }
     pub(super) async fn invoke(
         &self,
         call: ScopedProcessInvocation<'_>,

@@ -167,16 +167,14 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
             .get(),
         "received"
     );
-    let suspended = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(s) = binding.suspend_if_retired(&authority).unwrap() {
-                break s;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let suspended = tokio::time::timeout(
+        Duration::from_secs(3),
+        binding.suspend_on_retirement(&authority),
+    )
     .await
-    .expect("observe the original leader's exit; never treat timeout as exit");
+    .expect("observe the original leader's exit; never treat timeout as exit")
+    .unwrap()
+    .unwrap();
     assert_eq!(suspended.state, EventHandlerState::Suspended);
     assert_eq!(
         store.events_handler_poll(&definition, &authority).unwrap(),
@@ -256,6 +254,14 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
         binding.suspend_if_retired(&authority).unwrap().is_none(),
         "busy is not loss"
     );
+    // Cancelling supervision while the invocation is busy must leave its
+    // suspension target and the dispatched callback alone.
+    tokio::select! {
+        biased;
+        result = binding.suspend_on_retirement(&authority) => panic!("premature loss: {result:?}"),
+        () = std::future::ready(()) => (),
+    }
+    assert_eq!(poll(&definition), second);
     cancel.cancel();
     assert!(matches!(call.await, Err(Error::Cancelled)));
     assert_eq!(
@@ -696,25 +702,31 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
         .unwrap()
         .action(&installed.actions[0])
         .unwrap();
-    let fault = action
-        .run(ctx(), json!("next").try_into().unwrap())
-        .await
-        .unwrap()
-        .unwrap_err();
+    // Arm the Handler before its sibling poisons the connection. The peer
+    // withholds further input; no second callback is needed to discover loss.
+    let (suspension, result) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            binding.suspend_on_retirement(&authority),
+            action.run(ctx(), json!("next").try_into().unwrap())
+        )
+    })
+    .await
+    .expect("poison must wake supervision");
     assert_eq!(
-        serde_json::to_value(fault).unwrap(),
+        serde_json::to_value(result.unwrap().unwrap_err()).unwrap(),
         json!("unknown_outcome")
     );
     assert!(!action.is_available());
     assert!(binding.handler().retired().unwrap());
     assert_eq!(
-        binding
-            .suspend_if_retired(&authority)
-            .unwrap()
-            .unwrap()
-            .state,
+        suspension.unwrap().unwrap().state,
         EventHandlerState::Suspended
     );
+    assert!(binding
+        .suspend_on_retirement(&authority)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(
         store.events_handler_poll(&def, &authority).unwrap(),
         EventHandlerPoll::Suspended

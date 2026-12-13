@@ -269,6 +269,12 @@ impl ProcessHandler {
         self.0.retired()
     }
 
+    /// Observe this exact connection. Cancelling the wait neither cancels a
+    /// callback nor retires the Process. No receipt or activation is changed.
+    pub async fn wait_retired(&self) -> Result<()> {
+        self.0.wait_retired().await
+    }
+
     /// Invoke once with data released by the receipt owner. Does not poll,
     /// ACK, restart or reconcile an unknown external effect.
     pub async fn invoke<'a>(

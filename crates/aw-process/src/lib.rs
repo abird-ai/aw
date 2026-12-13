@@ -835,6 +835,35 @@ fn occupancy(result: io::Result<bool>) -> Occupancy {
     }
 }
 
+/// Wake hints for an owner that cannot borrow a Process while awaiting exit
+/// (e.g. concurrent protocol I/O). Subscribe before checking the exact leader.
+/// A wake alone is never evidence of exit, stop or descendant settlement.
+pub struct ChildChanges {
+    #[cfg(unix)]
+    changes: tokio::signal::unix::Signal,
+}
+
+impl ChildChanges {
+    pub fn subscribe() -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            changes: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?,
+        })
+    }
+
+    pub async fn changed(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.changes
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "SIGCHLD stream closed"))?;
+        // No shared SIGCHLD stream. Recheck the original handle on a timer.
+        #[cfg(not(unix))]
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(())
+    }
+}
+
 struct Scope {
     platform: aw_platform::DirectScope,
     child: Child,
@@ -860,13 +889,9 @@ impl Scope {
 
     #[cfg(unix)]
     async fn wait_ready(&self) -> io::Result<()> {
-        use tokio::signal::unix::{signal, SignalKind};
-
-        let mut changes = signal(SignalKind::child())?;
+        let mut changes = ChildChanges::subscribe()?;
         while !self.platform.ready()? {
-            changes.recv().await.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "SIGCHLD stream closed")
-            })?;
+            changes.changed().await?;
         }
         Ok(())
     }

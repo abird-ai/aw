@@ -65,6 +65,20 @@ impl ProcessHandlerBinding {
         self.suspend_target(authority)
     }
 
+    /// Run in the host's task scope alongside dispatch through the registered
+    /// Handler. Cancelling this wait leaves the one-use target intact. Loss
+    /// suspends only this activation; no ACK or automatic restart.
+    pub async fn suspend_on_retirement(
+        &mut self,
+        authority: &EventHandlerAuthority,
+    ) -> Result<Option<EventHandlerActivation>> {
+        if self.target.is_none() {
+            return Ok(None);
+        }
+        self.handler.wait_retired().await?;
+        self.suspend_target(authority)
+    }
+
     fn suspend_target(
         &mut self,
         authority: &EventHandlerAuthority,

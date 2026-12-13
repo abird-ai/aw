@@ -10,7 +10,7 @@ use aw_agent_core::{
         ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSource, ToolSpec,
         MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_RESULT_BYTES,
     },
-    Error, Result, Tool,
+    CancellationToken, Error, Result, Tool,
 };
 use aw_agent_kernel::{
     capability::SourceKind,
@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -409,19 +409,19 @@ impl Io {
 struct Client {
     io: Mutex<Option<Io>>,
     next_id: AtomicU64,
-    dead: AtomicBool,
+    dead: CancellationToken,
 }
 /// Armed before the first possible frame write. Drop the original Process
 /// under the I/O lock; only its Scope owns termination and pipe cleanup.
 struct InFlight<'a> {
-    dead: &'a AtomicBool,
+    dead: &'a CancellationToken,
     io: &'a mut Option<Io>,
     finished: bool,
 }
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.dead.store(true, Ordering::Release);
+            self.dead.cancel();
             self.io.take();
         }
     }
@@ -431,12 +431,12 @@ impl Client {
         Self {
             io: Mutex::new(Some(io)),
             next_id: AtomicU64::new(next),
-            dead: AtomicBool::new(false),
+            dead: CancellationToken::new(),
         }
     }
 
     fn check_live(&self, io: &mut Option<Io>) -> Result<()> {
-        if self.dead.load(Ordering::Acquire) {
+        if self.dead.is_cancelled() {
             return Err(Error::Denied("extension process unavailable"));
         }
         if !io
@@ -444,7 +444,7 @@ impl Client {
             .ok_or(Error::Denied("extension process unavailable"))?
             .accepts_request()?
         {
-            self.dead.store(true, Ordering::Release);
+            self.dead.cancel();
             io.take();
             return Err(Error::Denied("selected extension process exited"));
         }
@@ -476,21 +476,46 @@ impl Client {
     // Unlike a negative availability projection, loss must be established:
     // busy is not retired and an observation error conveys no exit evidence.
     fn retired(&self) -> Result<bool> {
-        if self.dead.load(Ordering::Acquire) {
+        if self.dead.is_cancelled() {
             return Ok(true);
         }
         let Ok(mut slot) = self.io.try_lock() else {
-            return Ok(self.dead.load(Ordering::Acquire));
+            return Ok(self.dead.is_cancelled());
         };
-        match self.check_live(&mut slot) {
+        self.observe_retirement(&mut slot)
+    }
+
+    fn observe_retirement(&self, slot: &mut Option<Io>) -> Result<bool> {
+        match self.check_live(slot) {
             Ok(()) => Ok(false),
-            Err(_) if self.dead.load(Ordering::Acquire) => Ok(true),
+            Err(_) if self.dead.is_cancelled() => Ok(true),
             Err(error) => Err(error),
         }
     }
 
+    async fn wait_retired(&self) -> Result<()> {
+        if self.dead.is_cancelled() {
+            return Ok(());
+        }
+        let mut changes = aw_process::ChildChanges::subscribe()?;
+        loop {
+            // Let a busy invocation finish decoding its final reply first.
+            // Never park with the protocol lock, even on unrelated child exits.
+            {
+                let mut slot = self.io.lock().await;
+                if self.observe_retirement(&mut slot)? {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                () = self.dead.cancelled() => return Ok(()),
+                result = changes.changed() => result?,
+            }
+        }
+    }
+
     fn available(&self) -> bool {
-        if self.dead.load(Ordering::Acquire) {
+        if self.dead.is_cancelled() {
             return false;
         }
         match self.io.try_lock() {
@@ -499,7 +524,7 @@ impl Client {
                 .is_some_and(|io| io.accepts_request().unwrap_or(false)),
             // A busy callback isn't a withdrawal. The next dispatch rechecks
             // under this lock; projection is neither authority nor a lease.
-            Err(_) => !self.dead.load(Ordering::Acquire),
+            Err(_) => !self.dead.is_cancelled(),
         }
     }
 
@@ -521,7 +546,7 @@ impl Client {
         deadline: tokio::time::Instant,
         decode: impl FnOnce(&RawValue) -> Result<T>,
     ) -> Result<T> {
-        if self.dead.load(Ordering::Acquire) {
+        if self.dead.is_cancelled() {
             return Err(Error::Denied(
                 "extension process is unavailable; restart/regrant required",
             ));
