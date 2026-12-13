@@ -65,6 +65,11 @@ separate host callback, not an implicit model Tool.
 
 ## Run a text Action under a selected host (ABI 3)
 
+The host supplies the deadline, call credit and depth (0–8). A host
+callback nested in another Process gets a fresh invocation, not the
+outer ports. Its requests count against all enclosing budgets. The SDK
+does not let the peer select another Action or retry on loss.
+
 [`greet.mts`](greet.mts) uses [`defineTextAction`](actions.mts) with [`serveMembers`](callbacks.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
 
 Pass `--definitions` (`greeter=demo.2`) for the same Action alongside

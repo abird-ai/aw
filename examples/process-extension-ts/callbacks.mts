@@ -281,7 +281,8 @@ async function drive(
     check(
       typeof calls === "number" && Number.isInteger(calls) && calls >= 0 && calls <= 256 &&
         typeof time === "number" && Number.isInteger(time) && time > 0 && time <= 600_000 &&
-        budget.depth === 0,
+        typeof budget.depth === "number" && Number.isInteger(budget.depth) && budget.depth >= 0 &&
+        budget.depth <= 8,
     );
     const end = performance.now() + time, credit = calls;
     let run: Run;

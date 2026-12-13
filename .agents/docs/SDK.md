@@ -843,7 +843,18 @@ A TypeScript consumer can pair an Event pin with a synchronous domain parser usi
 
 To disclose more than one projection in a callback, chain the releases, for example `invocation.with_registered_tools(&caller, &agent, &["count"])?.with_models(&caller, &current, &[])?`. Adding a second release for the same port or a release for a different Actor fails before dispatch. The Actor match alone grants nothing: each selection or Store page still needs its original owner’s authorization. Set `nested_calls` for the total number of requests across all ports; adding a release adds no credit or time. An optional setting is still just the value explicitly supplied by the host.
 
-All Actions in the offer share one Process. A busy callback returns conflict rather than queuing a second callback. Cancellation after dispatch, invalid replies and exhausted nested-call credit retire the connection. A correlated `permission_denied` is a returned fault; `unknown_outcome` is returned for inspection and retires the connection. Do not retry an uncertain effect. This path has no nested cross-Action dispatch, durable Handler activation, automatic restart, or OS sandbox. See the [text Action peer](../../examples/process-extension-ts/greet.mts).
+All Actions in the offer share one Process. A busy callback returns conflict rather than queuing a second callback. Cancellation after dispatch, invalid replies and exhausted nested-call credit retire the connection. A correlated `permission_denied` is a returned fault; `unknown_outcome` is returned for inspection and retires the connection. Do not retry an uncertain effect. The peer has no general Action dispatcher, durable Handler activation, automatic restart or OS sandbox. See the [text Action peer](../../examples/process-extension-ts/greet.mts).
+
+If trusted host code awaits another ABI 3 callback while serving a port
+(for example a UI interaction), each Process needs its own explicit
+authorization. The same task shares **limits only**: root depth 0, at
+most 8 nested levels, the earliest deadline and every enclosing
+cancellation. Each `ctx.*` request, even a refusal, costs one credit at
+every level (at most 256 for the root). No inherited setting, Actor
+grant or port. Host Event publication must remain standalone. Await
+nested callbacks inline: a started child cannot resume outside that
+parent. Spawning a separate task is not a supported delegation mechanism;
+task-local limits do not grant or supervise detached work.
 
 To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 

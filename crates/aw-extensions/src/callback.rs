@@ -1,10 +1,12 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
+mod limits;
 use super::{discovery, model_read::Models, Client, Error, Io, Options, Result};
 use aw_agent_core::{CancellationToken, ExtensionRegistry, PrincipalId};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
     PublicSetting, Reply, Request, SettingsGetReply, Token,
 };
+use limits::Frame;
 use std::{
     collections::BTreeSet,
     sync::{atomic::Ordering, Arc},
@@ -164,13 +166,29 @@ impl Callback {
 
     pub(super) async fn invoke_inner(
         &self,
-        call: ScopedProcessInvocation<'_>,
+        mut call: ScopedProcessInvocation<'_>,
         input: Body,
         read: Option<Box<super::tool_call::ReadCall<'_, '_>>>,
     ) -> Result<std::result::Result<Body, Fault>> {
-        let ctx = &call.base;
+        let ctx = &mut call.base;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        // Fail busy instead of parking a synchronous re-entry behind itself.
+        let mut slot = self
+            .client
+            .io
+            .try_lock()
+            .map_err(|_| Error::Conflict("callback process is busy"))?;
+        if ctx.nested_calls > wire::MAX_NESTED_CALLS {
+            return Err(Error::Limit("invalid callback invocation budget"));
+        }
+        let frame = Frame::enter(ctx)?;
+        #[cfg(feature = "store-events")]
+        if frame.depth != 0 && call.publication.is_some() {
+            return Err(Error::Denied(
+                "Event publication requires a standalone Action",
+            ));
         }
         let remaining = ctx
             .deadline
@@ -179,15 +197,9 @@ impl Callback {
         if remaining == 0 {
             return Err(Error::Timeout);
         }
-        if remaining > 600_000 || ctx.nested_calls > wire::MAX_NESTED_CALLS {
+        if remaining > 600_000 {
             return Err(Error::Limit("invalid callback invocation budget"));
         }
-        // Fail busy instead of parking a synchronous re-entry behind itself.
-        let mut slot = self
-            .client
-            .io
-            .try_lock()
-            .map_err(|_| Error::Conflict("callback process is busy"))?;
         self.client.check_live(&mut slot)?;
         if !self.accepts(input.get()) {
             return Err(Error::Denied("callback input fails selected schema"));
@@ -211,7 +223,7 @@ impl Callback {
                 budget: Budget {
                     remaining_ms: remaining as u32,
                     nested_calls: ctx.nested_calls,
-                    depth: 0,
+                    depth: frame.depth,
                 },
                 input,
             })),
@@ -220,9 +232,7 @@ impl Callback {
             .validate()
             .map_err(|_| Error::Limit("invalid or oversized callback request"))?;
         let bytes = discovery::frame(&request)?;
-        if ctx.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        frame.available()?;
         let mut sent = self.client.dispatch(&mut slot, id, ctx.deadline)?;
         let io = sent
             .io
@@ -230,16 +240,12 @@ impl Callback {
             .ok_or(Error::Unavailable("callback process unavailable"))?;
         let deadline = ctx.deadline;
         let cancel = ctx.cancellation;
+        let drive = frame.run(self.drive(io, call, &request, bytes, read));
         let answer = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            answer = timeout_at(deadline, self.drive(io, call, &request, bytes, read)) => answer.map_err(|_| Error::Timeout)??,
+            answer = timeout_at(deadline, drive) => answer.map_err(|_| Error::Timeout)??,
         };
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout);
-        }
+        frame.available()?;
         // Preserve a correlated unknown outcome for inspection, but do not
         // admit another callback on the uncertain connection.
         sent.finished = !matches!(answer, Err(Fault::UnknownOutcome));
@@ -270,12 +276,7 @@ impl Callback {
         };
         let mut seen = BTreeSet::new();
         loop {
-            if Instant::now() >= ctx.deadline {
-                return Err(Error::Timeout);
-            }
-            if ctx.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
+            Frame::check_live()?;
             let line = io.exchange(&frame, ctx.deadline).await?;
             #[derive(serde::Deserialize)]
             struct Header {
@@ -304,16 +305,8 @@ impl Callback {
                     "stale callback scope or duplicate nested request",
                 ));
             }
-            if seen.len() > usize::from(ctx.nested_calls) {
-                return Err(Error::Limit("nested callback calls exhausted"));
-            }
-            // The child may have spent the remaining deadline writing this frame.
-            if ctx.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if Instant::now() >= ctx.deadline {
-                return Err(Error::Timeout);
-            }
+            // Count refusals too; recheck every enclosing deadline before dispatch.
+            Frame::charge()?;
             frame = match &call {
                 #[cfg(feature = "native-ui")]
                 PortCall::UiNotify { .. }

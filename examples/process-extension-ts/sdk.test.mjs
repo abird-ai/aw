@@ -292,11 +292,11 @@ if (process.argv[2] === "plain-child") {
     const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
     const hello = req("h:1", "describe", { extension: "greeter" });
     const definition = { owner: "greeter", role: "action", id: "hello", revision: "r1", contract_version: 1 };
-    const invoke = (id, revision = "r1") =>
+    const invoke = (id, revision = "r1", depth = 0) =>
       req(id, "invoke", {
         definition: { ...definition, revision },
         invocation: "scope-1",
-        budget: { remaining_ms: 2000, depth: 0, nested_calls: 1 },
+        budget: { remaining_ms: 2000, depth, nested_calls: 1 },
         input: "Ada",
       });
     const reply = (invocation) =>
@@ -306,7 +306,10 @@ if (process.argv[2] === "plain-child") {
         ok: true,
         result: { invocation, key: "greeting", value: "Welcome" },
       }) + "\n";
-    const read = run(hello + invoke("h:2") + reply("scope-1"), child);
+    const tooDeep = run(hello + invoke("h:2", "r1", 9), child);
+    assert.notEqual(tooDeep.status, 0);
+    assert.equal(tooDeep.replies.length, 1);
+    const read = run(hello + invoke("h:2", "r1", 8) + reply("scope-1"), child);
     assert.equal(read.status, 0);
     assert.deepEqual(read.replies.slice(1), [
       { v: 3, id: "c:1", method: "ctx.settings.get", params: { invocation: "scope-1", key: "greeting" } },

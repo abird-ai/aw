@@ -44,6 +44,15 @@ while IFS= read -r root; do
                 pins='[]'
             done
             printf '{"v":3,"id":"%s","ok":true,"result":"denied"}\n' "$host"; continue;;
+        *'"input":"nest"'*)
+            depth=${root#*'"depth":'}; depth=${depth%%[!0-9]*}
+            calls=${root#*'"nested_calls":'}; calls=${calls%%[!0-9]*}
+            ms=${root#*'"remaining_ms":'}; ms=${ms%%[!0-9]*}
+            [ "$ms" -le 5000 ] || exit 1
+            printf '{"v":3,"id":"c:1","method":"ctx.ui.notify","params":{"invocation":"%s","text":"Ready"}}\n' "$scope"
+            IFS= read -r reply || exit 1
+            case "$reply" in *'"receipt":"displayed"'*) :;; *) exit 1;; esac
+            printf '{"v":3,"id":"%s","ok":true,"result":"%s:%s"}\n' "$host" "$depth" "$calls"; continue;;
         *'"input":"notify-twice"'*)
             for reqid in c:1 c:2; do
                 printf '{"v":3,"id":"%s","method":"ctx.ui.notify","params":{"invocation":"%s","text":"Ready"}}\n' "$reqid" "$scope"

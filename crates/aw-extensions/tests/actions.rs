@@ -337,6 +337,77 @@ fn tone() -> ReleasedSetting {
 
 #[cfg(feature = "native-ui")]
 #[tokio::test]
+async fn synchronous_callbacks_share_root_limits_but_not_releases() {
+    use aw_agent_core::{
+        extension_registry::authoring::ui::{Interaction, SurfaceReply},
+        PrincipalId,
+    };
+
+    fn next(peers: &[Arc<ProcessAction>], depth: usize) -> SurfaceReply<'_, String> {
+        Box::pin(async move {
+            let cancel = CancellationToken::new();
+            let release = tone();
+            let call = || ActionInvocation {
+                nested_calls: if depth == 0 { 10 } else { 256 },
+                deadline: Instant::now() + Duration::from_secs(if depth == 0 { 5 } else { 60 }),
+                ..ctx(&cancel, (depth == 0).then_some(&release))
+            };
+            if depth == 9 {
+                assert!(matches!(
+                    peers[depth].invoke(call(), input("nest")).await,
+                    Err(Error::Limit("nested callback depth exhausted"))
+                ));
+            } else {
+                let actor = PrincipalId::new("alice").unwrap();
+                let release = Interaction::Notify {
+                    text: "Ready",
+                    receipt: next(peers, depth + 1),
+                };
+                let result = peers[depth]
+                    .invoke_with_ui(&actor, call(), input("nest"), release)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result.get(), &format!("{}:{}", depth, 10 - depth));
+                if depth == 1 {
+                    // Nine notices consumed. The last credit buys one read, but
+                    // cannot inherit a release or be reused by a sibling.
+                    let peer = &peers[9];
+                    assert_eq!(
+                        peer.invoke(call(), input("read")).await.unwrap(),
+                        Err(Fault::PermissionDenied)
+                    );
+                    assert!(matches!(
+                        peer.invoke(call(), input("read")).await,
+                        Err(Error::Limit("nested callback calls exhausted"))
+                    ));
+                    assert!(peer.is_available());
+                }
+            }
+            Ok("displayed".into())
+        })
+    }
+
+    let mut peers = Vec::new();
+    for _ in 0..10 {
+        peers.push(actions().await.remove(0));
+    }
+    next(&peers, 0).await.unwrap();
+    let cancel = CancellationToken::new();
+    let setting = tone();
+    assert_eq!(
+        peers[9]
+            .invoke(ctx(&cancel, Some(&setting)), input("read"))
+            .await
+            .unwrap()
+            .unwrap()
+            .get(),
+        "brief"
+    );
+}
+
+#[cfg(feature = "native-ui")]
+#[tokio::test]
 async fn extra_credit_does_not_authorize_another_notice() {
     use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
     let actions = actions().await;
