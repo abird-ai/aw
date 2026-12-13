@@ -30,9 +30,9 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
   return port === "settings_get" || port === "models_read" || port === "events_read" ||
     port === "tools_inspect";
 }
-export type CallbackPort = CallbackReadPort | "ui";
+export type CallbackPort = CallbackReadPort | "ui" | "events_publish";
 function supports(role: string, port: unknown): port is CallbackPort {
-  return supportedReadPort(port) || (role === "action" && port === "ui");
+  return supportedReadPort(port) || (role === "action" && (port === "ui" || port === "events_publish"));
 }
 function uiText(value: string): string {
   check(
@@ -46,7 +46,9 @@ export type CallbackContext = {
   tools: Record<"registered" | "callable" | "visible", () => Promise<readonly DefinitionPin<"tool">[]>>;
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
-  events: EventReadPort;
+  events: EventReadPort & {
+    publish(pin: DefinitionPin<"event">, data: ObjectValue): Promise<string>;
+  };
   ui: {
     notify(text: string): Promise<string>;
     confirm(prompt: string): Promise<boolean>;
@@ -352,6 +354,16 @@ async function drive(
         },
       },
       events: {
+        publish(pin, data) {
+          const event = readPin(pin, "event");
+          checkValue(object(data), 4096, 8);
+          return request("events_publish", "ctx.events.publish", { event, data }, (v) => {
+            const result = fields(v, "invocation", "event", "id");
+            const echoed = readPin(result.event, "event");
+            check(Object.entries(event).every(([key, value]) => object(echoed)[key] === value));
+            return token(result.id);
+          });
+        },
         read(pin, after, limit) {
           const page = eventRead(pin, after, limit);
           return request("events_read", "ctx.events.read", page.params, page.decode);

@@ -345,6 +345,7 @@ mod tests {
             other => panic!("unexpected Event read outcome: {other:?}"),
         };
         assert_eq!(page.events.len(), 1);
+        assert_eq!(published["result"]["id"], page.events[0].id);
         assert_eq!(page.events[0].subject, subject.as_str());
         assert_eq!(page.events[0].turn, Some(1));
         assert_eq!(page.events[0].data, Some(serde_json::json!({"n":1})));

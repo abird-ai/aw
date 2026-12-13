@@ -30,6 +30,7 @@ impl<'a> SystemEvent<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CustomEventEmission {
+    pub(crate) id: String,
     pub(crate) subject: String,
     pub(crate) event_rev: u64,
     pub(crate) causal_root: Option<String>,
@@ -140,8 +141,10 @@ pub(crate) fn emit_custom_event(
     let entity_id = format!("{:x}", Sha256::digest(source_ref.as_bytes()));
     let mut payload = serde_json::Map::with_capacity(1);
     payload.insert(event_projection::EVENT_MARKER.to_owned(), envelope);
-    durability::commit_event(
+    let id = crate::id("ev")?;
+    durability::commit_event_position_with_id(
         connection,
+        &id,
         &txid,
         "event.emitted",
         "event_source",
@@ -150,6 +153,7 @@ pub(crate) fn emit_custom_event(
         serde_json::Value::Object(payload),
     )?;
     Ok(CustomEventEmitOutcome::Published(CustomEventEmission {
+        id,
         subject: subject.as_str().to_owned(),
         event_rev,
         causal_root,

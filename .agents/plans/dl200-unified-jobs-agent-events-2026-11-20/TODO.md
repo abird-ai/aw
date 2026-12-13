@@ -2310,6 +2310,19 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, host Event publication:** one isolated ABI 3 Action
+    can request the exact public object and Event pin approved by the host.
+    The original operation and typed page agree on the durable Event ID.
+    Real Node: substitution consumed the offer, revoked Control, a replaced
+    codec and a restored Store refused stale preparations. A lost reply
+    left one publication, inspectable after reopen without a codec. No
+    Handler port, Turn, child-chosen data, new ledger or Control v2 change.
+    The in-place restore test exposed a stale Event index: rebuild in staging
+    before activation, wake existing readers, reject old checkpoints and
+    return original IDs under a fresh baseline. Locked/offline: 43 distinct
+    Rust tests passed across adapter, Store, restore and CLI, including
+    crash and original vault fence coverage. Affected reruns, strict Clippy,
+    reduced adapter, fmt/diff, 16 Node tests and offline Deno checks passed.
   - **13 December, Action UI:** `invoke_with_ui` selects one exact public
     notice, confirmation or ordered label selection. An expired invocation,
     sibling without the port, changed prompt or order, or second request

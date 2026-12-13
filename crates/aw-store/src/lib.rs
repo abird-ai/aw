@@ -194,9 +194,9 @@ pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
     FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
     FiniteSendClaim, FiniteSendEnqueue, HostControlStart, HostOperationReceipt, PairedMember,
-    PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend, PreparedFiniteAck,
-    PreparedFiniteCancel, PreparedFiniteSend, PublishedFollowup, SendReceiptMetadata,
-    SettledTrialFacts,
+    PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend,
+    PreparedEventPublication, PreparedFiniteAck, PreparedFiniteCancel, PreparedFiniteSend,
+    PublishedFollowup, SendReceiptMetadata, SettledTrialFacts,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
@@ -2725,6 +2725,8 @@ impl SessionStore {
                 previous_live_generation,
                 source_generation,
             )?;
+            // Rebind the derived Event index before publishing the new StoreScope.
+            event_projection::normalize(&mut staged)?;
             source_compatibility::revalidate(&mut staged, &self.inner.source_drivers, false)?;
             let check: String = db(staged.query_row("PRAGMA quick_check", [], |r| r.get(0)))?;
             let fk: i64 = db(staged.query_row(
@@ -2782,6 +2784,8 @@ impl SessionStore {
             ));
         }
         fence.take();
+        drop(fence);
+        self.signal_event_wake();
         Ok(())
     }
 

@@ -75,20 +75,24 @@ fn readers(store: SessionStore) -> Readers {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
-async fn process_reads_one_released_event_page_under_the_original_grant() {
-    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+struct Temp(std::path::PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+fn temp_dir() -> Temp {
+    use std::{fs, os::unix::fs::DirBuilderExt};
     let path =
         std::env::temp_dir().join(format!("aw-event-page-{:016x}", getrandom::u64().unwrap()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    let dir = Temp(path);
+    Temp(path)
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn process_reads_one_released_event_page_under_the_original_grant() {
+    let dir = temp_dir();
     let Readers {
         store,
         owner,
@@ -450,4 +454,198 @@ async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_pag
             .data["n"],
         2
     );
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn host_event_action_cannot_substitute_data_or_repeat_a_lost_publication() {
+    use aw_agent_core::Error;
+    use aw_control::OperationKey;
+    let dir = temp_dir();
+    let Readers {
+        store,
+        owner,
+        actor,
+        agent,
+        principal,
+    } = readers(SessionStore::open(&dir.0).unwrap());
+    let registry = ExtensionRegistry::new();
+    let events = registry.event_types();
+    let register = || {
+        events
+            .register::<Value>(
+                "meter",
+                "count",
+                ComponentVersion::new("native.1", 1).unwrap(),
+            )
+            .unwrap()
+    };
+    let original = register();
+    let node = node_offer("counts", "demo.5", "event-counts.mts", Some("--publish"));
+    let probe = node_offer("probe", "v1", "sdk.test.mjs", Some("lose-publication"));
+    let handles = install_process_actions(&registry, registry.revision().unwrap(), &node)
+        .await
+        .unwrap();
+    let action = registry.snapshot().unwrap().action(&handles[0]).unwrap();
+    let handles = install_process_actions(&registry, registry.revision().unwrap(), &probe)
+        .await
+        .unwrap();
+    let probe = registry.snapshot().unwrap().action(&handles[0]).unwrap();
+    let grant = |permissions| {
+        store
+            .agent_access_set_ref(
+                &owner,
+                agent.as_str(),
+                &principal,
+                Some(permissions),
+                store.agent_get(&owner, agent.as_str()).unwrap().rev,
+            )
+            .unwrap()
+    };
+    grant(AgentPermissions::VIEW_ONLY);
+    let key = |name: &str| OperationKey::new(name).unwrap();
+    let prepare = |event, name: &str, n: u32| {
+        store.prepare_event_publication(&actor, &agent, key(name), &events, event, json!({"n":n}))
+    };
+    let cancel = CancellationToken::new();
+    let ctx = || ProcessInvocation {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation: &cancel,
+        nested_calls: 2,
+        setting: None,
+    };
+    assert!(matches!(
+        prepare(&original, "read-only", 7),
+        Err(Error::Denied(_))
+    ));
+    let control = AgentPermissions {
+        control: true,
+        ..AgentPermissions::VIEW_ONLY
+    };
+    grant(control);
+    let backup = dir.0.join("before.sqlite3");
+    store.backup(&backup).unwrap();
+    let before_restore = prepare(&original, "old-generation", 7).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert_eq!(
+        action
+            .invoke_with_event_publication(ctx(), before_restore)
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let stale = prepare(&original, "old-grant", 7).unwrap();
+    grant(AgentPermissions::VIEW_ONLY);
+    grant(control);
+    assert_eq!(
+        action
+            .invoke_with_event_publication(ctx(), stale)
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let withdrawn = prepare(&original, "old-codec", 7).unwrap();
+    events.remove(&original, None).unwrap();
+    let event = register();
+    assert_eq!(
+        action
+            .invoke_with_event_publication(ctx(), withdrawn)
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    assert_eq!(
+        action
+            .invoke(ctx(), Body::new(json!({"n":7})).unwrap())
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let reader = events.reader().unwrap();
+    let read = |store: &SessionStore, after| {
+        let EventReadOutcome::Page(page) = store
+            .events_read_typed_page(&reader, &event, &owner, &agent, after, 16)
+            .unwrap()
+        else {
+            panic!("missing page")
+        };
+        page
+    };
+    let start = read(&store, EventReadAfter::Now).next;
+    let denied = prepare(&event, "substitute", 7).unwrap();
+    assert_eq!(
+        probe
+            .invoke_with_event_publication(ctx(), denied)
+            .await
+            .unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    assert!(store
+        .host_operation_get(&actor, agent.as_str(), "substitute")
+        .unwrap()
+        .is_none());
+
+    let first = prepare(&event, "first", 7).unwrap();
+    let same = prepare(&event, "first", 7).unwrap();
+    let changed = prepare(&event, "first", 8).unwrap();
+    let id = action
+        .invoke_with_event_publication(ctx(), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_value();
+    assert_eq!(
+        same.publish(ctx().deadline, &cancel).await.unwrap(),
+        id.as_str().unwrap()
+    );
+    assert!(matches!(
+        changed.publish(ctx().deadline, &cancel).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        prepare(&event, "first", 7),
+        Err(Error::Conflict(_))
+    ));
+
+    let lost = prepare(&event, "lost", 9).unwrap();
+    assert!(probe
+        .invoke_with_event_publication(ctx(), lost)
+        .await
+        .is_err());
+    assert!(!probe.is_available());
+    let idle = prepare(&event, "closed", 10).unwrap();
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    assert_eq!(
+        action
+            .invoke_with_event_publication(ctx(), idle)
+            .await
+            .unwrap(),
+        Err(Fault::Unavailable)
+    );
+    let page = read(&store, EventReadAfter::Checkpoint(start));
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].id, id.as_str().unwrap());
+    assert_eq!(page.events[1].data, json!({"n":9}));
+    events.remove(&event, None).unwrap();
+    assert_eq!(
+        store
+            .host_published_event_id(&actor, &agent, &key("lost"))
+            .unwrap()
+            .as_deref(),
+        Some(page.events[1].id.as_str())
+    );
+    store
+        .agent_access_set_ref(
+            &owner,
+            agent.as_str(),
+            &principal,
+            Some(AgentPermissions::VIEW_ONLY),
+            store.agent_get(&owner, agent.as_str()).unwrap().rev,
+        )
+        .unwrap();
+    assert!(matches!(
+        store.host_published_event_id(&actor, &agent, &key("lost")),
+        Err(Error::Denied(_))
+    ));
 }

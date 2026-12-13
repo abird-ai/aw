@@ -1,4 +1,4 @@
-//! One host-released, non-waiting Store page. Never a history baseline, publish port or ACK.
+//! Independent, single-use Store releases. No automatic baseline, follow-up or ACK.
 use super::{
     callback::fault_frame, discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation,
 };
@@ -16,6 +16,80 @@ use aw_store::{
     SessionStore, WeakSessionStore,
 };
 use serde_json::Value;
+
+pub(super) fn event_pin(key: &EventKey<Value>) -> Result<DefinitionRef> {
+    let version = key
+        .component_version()
+        .ok_or(Error::Denied("Process Event requires a pinned Event type"))?;
+    let token =
+        |s: &str| Token::new(s).map_err(|_| Error::Denied("Event pin is not an ABI 3 label"));
+    let definition = DefinitionRef {
+        owner: token(key.extension())?,
+        role: Role::Event,
+        id: token(key.id())?,
+        revision: token(version.implementation_revision())?,
+        contract_version: version
+            .contract_version()
+            .try_into()
+            .expect("nonzero component contract"),
+    };
+    Ok(definition)
+}
+
+/// Only a standalone host Action. No Handler delivery, current Turn or other
+/// release may influence the publication. The host supplies the entire payload.
+pub(super) struct Publication {
+    pin: DefinitionRef,
+    prepared: aw_store::PreparedEventPublication,
+}
+
+impl Publication {
+    pub(super) fn new(prepared: aw_store::PreparedEventPublication) -> Result<Self> {
+        Ok(Self {
+            pin: event_pin(prepared.event())?,
+            prepared,
+        })
+    }
+
+    pub(super) async fn reply(
+        self,
+        id: Token,
+        invocation: Token,
+        event: &DefinitionRef,
+        data: &Body,
+        ctx: &ProcessInvocation<'_>,
+    ) -> Result<Vec<u8>> {
+        if *event != self.pin || data.get() != self.prepared.data() {
+            return fault_frame(id, Fault::PermissionDenied);
+        }
+        let published = match self.prepared.publish(ctx.deadline, ctx.cancellation).await {
+            Ok(value) => value,
+            Err(Error::Denied(_)) => return fault_frame(id, Fault::PermissionDenied),
+            Err(Error::Conflict(_) | Error::Unavailable(_)) => {
+                return fault_frame(id, Fault::Unavailable)
+            }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::Timeout) => return Err(Error::Timeout),
+            Err(_) => {
+                return Err(Error::Transport(
+                    "Event outcome uncertain; inspect the host operation",
+                ))
+            }
+        };
+        let result = wire::EventsPublishReply {
+            invocation,
+            event: self.pin,
+            id: Token::new(published).map_err(|_| Error::Storage("invalid committed Event ID"))?,
+        };
+        discovery::frame(&Reply {
+            v: wire::ABI,
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        })
+    }
+}
 
 /// One original Store, Actor grant, Agent, pinned Event registration and starting position.
 /// A peer may ask for fewer rows. A returned cursor needs a fresh host release.
@@ -46,21 +120,7 @@ impl ReleasedEventPage {
         }
         let reader = registry.reader()?;
         reader.revalidate(key)?;
-        let version = key.component_version().ok_or(Error::Denied(
-            "Process Event read requires a pinned Event type",
-        ))?;
-        let token =
-            |s: &str| Token::new(s).map_err(|_| Error::Denied("Event pin is not an ABI 3 label"));
-        let definition = DefinitionRef {
-            owner: token(key.extension())?,
-            role: Role::Event,
-            id: token(key.id())?,
-            revision: token(version.implementation_revision())?,
-            contract_version: version
-                .contract_version()
-                .try_into()
-                .expect("nonzero component contract"),
-        };
+        let definition = event_pin(key)?;
         let access = store.authorize_agent_access_ref(
             actor,
             agent.as_str(),

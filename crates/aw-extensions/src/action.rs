@@ -77,6 +77,32 @@ impl ProcessAction {
         self.0.invoke(ctx.into(), input).await
     }
 
+    /// Release only the host-approved public payload, as both Action input and
+    /// the single permitted Event body. Inspect the Store, not the Action's return,
+    /// to establish publication. Never use for a Turn or a delivery reaction.
+    #[cfg(feature = "store-events")]
+    pub async fn invoke_with_event_publication(
+        &self,
+        ctx: ProcessInvocation<'_>,
+        prepared: aw_store::PreparedEventPublication,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        if ctx.setting.is_some()
+            || ctx.nested_calls == 0
+            || self.0.declaration().requested_ports
+                != [aw_control::process_extension::Port::EventsPublish]
+        {
+            return Err(Error::Denied(
+                "Event publication requires an isolated Action port",
+            ));
+        }
+        let input = Body::new(prepared.data().clone())
+            .map_err(|_| Error::Limit("host Event exceeds Action input bound"))?;
+        let publication = super::event_page::Publication::new(prepared)?;
+        let mut call = ScopedProcessInvocation::from(ctx);
+        call.publication = Some(Box::new(publication));
+        self.invoke(call, input).await
+    }
+
     #[cfg(feature = "native-ui")]
     /// Poll one lazy host reply only for the matching nested request. The host
     /// must authorize both presentation and release of the answer to this Action.

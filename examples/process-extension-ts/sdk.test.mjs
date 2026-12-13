@@ -57,6 +57,26 @@ if (process.argv[2] === "plain-child") {
       }),
     },
   });
+} else if (process.argv[2] === "lose-publication") {
+  const pin = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
+  await serveActions({
+    name: "probe",
+    revision: "v1",
+    actions: [defineAction({
+      id: "record",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: ["events_publish"],
+      input_schema: { type: "object" },
+      parse: (value) => value,
+      async run(input, ctx) {
+        // A changed request must consume the release even if followed by an exact one.
+        if (input.n !== 9) await ctx.events.publish(pin, { n: 9 }).catch(() => null);
+        await ctx.events.publish(pin, input);
+        process.exit(0); // The host committed, but the Action result is lost.
+      },
+    })],
+  });
 } else if (process.argv[2] === "twice-page") {
   const pin = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
   await serveTextActions({

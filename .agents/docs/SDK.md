@@ -824,6 +824,39 @@ All Actions in the offer share one Process. A busy callback returns conflict rat
 
 To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 
+### Publish one host-prepared Event
+
+`aw-extensions/store-events` also supports an isolated, host-initiated
+Action. Use it only for **public data you already authorized for both
+the source and the Process**. Not for a Turn, a Handler reaction, protected
+input or data derived from another port.
+
+```rust,ignore
+let prepared = store.prepare_event_publication(
+    &actor, &agent, operation.clone(), &registry.event_types(), &count, json!({"n": 7}),
+)?;
+let result = action.invoke_with_event_publication(invocation, prepared).await;
+let committed = store.host_published_event_id(&actor, &agent, &operation)?;
+```
+
+Use a version-pinned `EventKey<Value>`, a fresh host operation key and a
+callback declaring only `events_publish`. Supply credit and no setting.
+The host-approved object is the entire input. Only the first nested
+request can publish it, with that exact pin and value. Current Control
+of the same idle open Agent, access generation, revision, history head,
+live registration, deadline and original Store generation are checked for commit.
+The Store derives the source manifest. No caller-selected subject or
+disclosure policy. The [example](../../examples/process-extension-ts/event-counts.mts)
+returns the ID, but **an Action return is not a Store receipt**.
+
+After loss or cancellation inspect the original operation, never replay the
+Process to find out. The ID is the same one a reader sees. A missing ID
+does not prove absence: commit can race cancellation, and historical
+receipts may not have one. Inspection rechecks disclosure and needs no
+live codec. New native and model publications retain the ID; the closed
+Control v2 marker stays unchanged. Preparation neither reserves the key
+nor holds the Store open.
+
 ### Present one Action interaction
 
 With `aw-extensions/native-ui`, call

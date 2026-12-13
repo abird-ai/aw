@@ -8,6 +8,7 @@
 
 mod create;
 mod events;
+pub use events::PreparedEventPublication;
 mod finite;
 mod finite_ack;
 mod finite_cancel;

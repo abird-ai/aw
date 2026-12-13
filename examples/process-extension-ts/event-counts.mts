@@ -1,4 +1,4 @@
-// One explicitly released page. The returned cursor is not permission to fetch another.
+// Separate releases for reading a page and publishing one host-approved count.
 import { argv } from "node:process";
 import { type ActionContext, defineAction, serveActions, serveTextActions } from "./actions.mts";
 import { token } from "./discovery.mts";
@@ -35,6 +35,29 @@ const checkpoint = {
 const args = argv.slice(2);
 if (!args.length) {
   await serveTextActions({ name: "counts", revision: "demo.1", actions: [single] });
+} else if (args.length === 1 && args[0] === "--publish") {
+  await serveActions({
+    name: "counts",
+    revision: "demo.5",
+    actions: [defineAction({
+      id: "record",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: ["events_publish"],
+      input_schema: {
+        type: "object",
+        required: ["n"],
+        additionalProperties: false,
+        properties: { n: { type: "integer" } },
+      },
+      parse(input) {
+        const { n } = fields(input, "n");
+        check(typeof n === "number" && Number.isSafeInteger(n));
+        return n;
+      },
+      run: (n, ctx) => ctx.events.publish(meter, { n }),
+    })],
+  });
 } else if (args.length === 1 && args[0] === "--total") {
   const counts = defineEventReader(meter, ({ n }) => {
     check(typeof n === "number" && Number.isSafeInteger(n));

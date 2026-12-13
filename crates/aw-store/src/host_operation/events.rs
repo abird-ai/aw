@@ -1,4 +1,6 @@
 //! Keyed Event writes share the original publication/subscription transaction.
+mod typed;
+
 use super::*;
 use crate::EventPublishOutcome;
 use aw_control::events::{
@@ -7,6 +9,7 @@ use aw_control::events::{
 };
 use aw_control::DecimalU64;
 use rusqlite::TransactionBehavior;
+pub use typed::PreparedEventPublication;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct TurnInput {
@@ -22,6 +25,7 @@ enum SubscriptionAuthority<'a> {
 }
 
 enum Change<'a> {
+    Typed(typed::PublicationCall<'a>),
     Subscribe(&'a SubscribeEventsRequest, SubscriptionAuthority<'a>),
     Publish(
         &'a EventSubject,
@@ -46,6 +50,7 @@ fn publication_fingerprint(subject: &EventSubject, input: Option<&TurnInput>) ->
 impl<'a> Change<'a> {
     fn identity(&self) -> (HostOperationKind, &'a str, String) {
         match self {
+            Self::Typed(call) => call.identity(),
             Self::Subscribe(req, _) => (
                 HostOperationKind::EventsSubscribe,
                 req.recipient_ref.as_str(),
@@ -77,6 +82,7 @@ impl<'a> Change<'a> {
         target: agent_owner::AgentKey<'_>,
     ) -> Result<Fact> {
         match self {
+            Self::Typed(call) => call.apply(tx),
             Self::Subscribe(req, authority) => {
                 let update = match authority {
                     SubscriptionAuthority::Wake(wake) => {
@@ -142,12 +148,13 @@ impl<'a> Change<'a> {
                         None,
                     ),
                 };
-                Ok(Fact::Publish(Publication {
+                Ok(Fact::Publish(Box::new(Publication {
                     subject: subject.clone(),
+                    typed: None,
                     turn,
                     outcome: published.0,
                     manifest: published.1,
-                }))
+                })))
             }
         }
     }
@@ -156,11 +163,29 @@ impl<'a> Change<'a> {
 #[derive(Serialize, Deserialize)]
 struct Publication {
     subject: EventSubject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed: Option<typed::TypedInput>,
     turn: Option<TurnInput>,
     outcome: EventPublishOutcome,
     manifest: String,
 }
 impl Publication {
+    fn fingerprint(&self) -> Result<String> {
+        match (&self.typed, &self.outcome) {
+            (Some(input), EventPublishOutcome::Published(event))
+                if self.turn.is_none() && event.id.is_some() =>
+            {
+                let schema = event
+                    .schema
+                    .as_ref()
+                    .ok_or(Error::Storage("typed Event receipt missing schema"))?;
+                Ok(input.fingerprint(&self.subject, schema))
+            }
+            (Some(_), _) => Err(Error::Storage("invalid typed Event receipt")),
+            (None, _) => Ok(publication_fingerprint(&self.subject, self.turn.as_ref())),
+        }
+    }
+
     fn marker(&self) -> EventPublication {
         let (rev, outcome) = match &self.outcome {
             EventPublishOutcome::Published(event) => {
@@ -187,7 +212,7 @@ impl Publication {
 )]
 enum Fact {
     Subscribe(SubscriptionUpdate),
-    Publish(Publication),
+    Publish(Box<Publication>),
 }
 
 impl Fact {
@@ -243,7 +268,7 @@ impl Fact {
                         .is_ok()
                     && HostOperationKind::EventsPublish == locator.kind
                     && p.subject.source_ref() == canonical
-                    && publication_fingerprint(&p.subject, p.turn.as_ref()) == locator.fingerprint
+                    && p.fingerprint()? == locator.fingerprint
             }
         };
         if !valid {
@@ -420,6 +445,10 @@ impl SessionStore {
             target_branch,
             creation: None,
         };
+        let typed = match &change {
+            Change::Typed(call) => Some(*call),
+            _ => None,
+        };
         if let Some(existing) =
             nonfinite_locator_in(&tx, caller, &origin_session, &locator.request_id)?
         {
@@ -435,12 +464,20 @@ impl SessionStore {
                 &locator,
                 Some(settled_watch_enable.is_some()),
             )?;
-            db(tx.commit())?;
+            if let Some(call) = typed {
+                call.authorize(&tx)?;
+                call.commit(tx)?;
+            } else {
+                db(tx.commit())?;
+            }
             return Ok(fact);
         }
 
         if settled_watch_enable == Some(true) {
             return Err(Error::Conflict("directory watch has settled"));
+        }
+        if let Some(call) = typed {
+            call.authorize(&tx)?;
         }
         let fact = change.apply(
             &tx,
@@ -460,7 +497,13 @@ impl SessionStore {
             Some(serde_json::json!({"request_id": locator.request_id})),
         )?;
         record_locator_in(&tx, &origin_session, caller, &locator)?;
-        db(tx.commit())?;
+        if let Some(call) = typed {
+            // Require disclosure of the result under the original source closure.
+            fact.validate(&tx, caller, &locator)?;
+            call.commit(tx)?;
+        } else {
+            db(tx.commit())?;
+        }
         if matches!(&fact, Fact::Publish(p) if matches!(p.outcome, EventPublishOutcome::Published(_)))
         {
             self.signal_event_wake();

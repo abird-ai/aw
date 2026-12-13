@@ -20,6 +20,9 @@ const MAX_MODEL_CUSTOM_EVENTS_PER_TURN: u64 = 32;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventPublished {
+    /// Original commit_log identity. Absent only on historical receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub subject: String,
     pub event_rev: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,39 +240,24 @@ impl SessionStore {
             &manifest,
         )?;
 
-        let result = match outcome {
-            event_source::CustomEventEmitOutcome::Published(emission) => {
-                let changed = db(tx.execute(
-                    "INSERT INTO event_custom_turn_counts(
-                         session_id,branch_id,turn_id,published_count,updated_at
-                     ) VALUES(?1,?2,?3,1,?4)
-                     ON CONFLICT(session_id,branch_id,turn_id) DO UPDATE SET
-                         published_count=event_custom_turn_counts.published_count+1,
-                         updated_at=excluded.updated_at
-                     WHERE event_custom_turn_counts.published_count<32",
-                    params![session, branch, turn, now()],
-                ))?;
-                if changed != 1 {
-                    return Err(Error::Limit(
-                        "model custom Event publications exceed 32 per Turn",
-                    ));
-                }
-                EventPublishOutcome::Published(EventPublished {
-                    subject: emission.subject,
-                    event_rev: emission.event_rev,
-                    turn: Some(turn),
-                    causal_root: emission.causal_root,
-                    causal_hop: emission.causal_hop,
-                    schema: schema.cloned(),
-                })
+        if matches!(outcome, event_source::CustomEventEmitOutcome::Published(_)) {
+            let changed = db(tx.execute(
+                "INSERT INTO event_custom_turn_counts(
+                     session_id,branch_id,turn_id,published_count,updated_at
+                 ) VALUES(?1,?2,?3,1,?4)
+                 ON CONFLICT(session_id,branch_id,turn_id) DO UPDATE SET
+                     published_count=event_custom_turn_counts.published_count+1,
+                     updated_at=excluded.updated_at
+                 WHERE event_custom_turn_counts.published_count<32",
+                params![session, branch, turn, now()],
+            ))?;
+            if changed != 1 {
+                return Err(Error::Limit(
+                    "model custom Event publications exceed 32 per Turn",
+                ));
             }
-            event_source::CustomEventEmitOutcome::CausalExhausted { event_rev, root } => {
-                EventPublishOutcome::CausalExhausted {
-                    event_rev,
-                    causal_root: root,
-                }
-            }
-        };
+        }
+        let result = project_outcome(outcome, Some(turn), schema.cloned());
         Ok((result, manifest))
     }
 }
@@ -315,6 +303,7 @@ fn project_outcome(
     match outcome {
         event_source::CustomEventEmitOutcome::Published(emission) => {
             EventPublishOutcome::Published(EventPublished {
+                id: Some(emission.id),
                 subject: emission.subject,
                 event_rev: emission.event_rev,
                 turn,

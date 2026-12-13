@@ -35,6 +35,8 @@ pub struct ScopedProcessInvocation<'a> {
     pub(super) ui: Option<aw_agent_core::extension_registry::authoring::ui::Interaction<'a>>,
     #[cfg(feature = "store-events")]
     pub(super) event_page: Option<Box<super::ReleasedEventPage>>,
+    #[cfg(feature = "store-events")]
+    pub(super) publication: Option<Box<super::event_page::Publication>>,
 }
 impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
     fn from(base: ProcessInvocation<'a>) -> Self {
@@ -47,6 +49,8 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
             ui: None,
             #[cfg(feature = "store-events")]
             event_page: None,
+            #[cfg(feature = "store-events")]
+            publication: None,
         }
     }
 }
@@ -247,6 +251,8 @@ impl Callback {
             mut ui,
             #[cfg(feature = "store-events")]
             mut event_page,
+            #[cfg(feature = "store-events")]
+            mut publication,
             ..
         } = call;
         let Call::Host(HostCall::Invoke(invoke)) = &root.call else {
@@ -308,6 +314,24 @@ impl Callback {
                         .is_ok() =>
                 {
                     super::interaction::reply(ui.take(), request.id, call).await?
+                }
+                #[cfg(feature = "store-events")]
+                PortCall::EventsPublish {
+                    invocation,
+                    event,
+                    data,
+                } if invoke
+                    .check_port(&call, &self.declaration, &[Port::EventsPublish])
+                    .is_ok() =>
+                {
+                    match publication.take() {
+                        Some(grant) => {
+                            grant
+                                .reply(request.id, invocation.clone(), event, data, &ctx)
+                                .await?
+                        }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
                 }
                 #[cfg(feature = "store-events")]
                 PortCall::EventsRead {

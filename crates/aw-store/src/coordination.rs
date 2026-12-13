@@ -1629,6 +1629,21 @@ mod tests {
         let held = store
             .agent_admission(&actor, &reference, crate::AgentAdmission::Held, None)
             .unwrap();
+        use crate::{EventPublishOutcome, EventReadAfter, EventReadOutcome};
+        let EventPublishOutcome::Published(event) = store
+            .events_publish(&actor, &reference, "#before", None)
+            .unwrap()
+        else {
+            panic!("expected original Event");
+        };
+        let read = |after| {
+            store
+                .events_read_page(&actor, &event.subject, after, 1)
+                .unwrap()
+        };
+        let EventReadOutcome::Page(old) = read(EventReadAfter::Earliest) else {
+            panic!("missing old baseline")
+        };
         store.backup(&backup).unwrap();
         store
             .agent_admission(
@@ -1643,8 +1658,22 @@ mod tests {
 
         let stale = open_stress(&path, Duration::from_secs(5));
         assert_eq!(stale.local_process_info().unwrap().store_generation, 1);
+        let wake = store.event_wake_receiver();
         store.restore_backup(&backup).unwrap();
 
+        assert!(wake.has_changed().unwrap());
+        assert_eq!(
+            read(EventReadAfter::Checkpoint(old.next)),
+            EventReadOutcome::CheckpointStale
+        );
+        let EventReadOutcome::Page(fresh) = read(EventReadAfter::Earliest) else {
+            panic!("missing new baseline")
+        };
+        let EventReadOutcome::Page(restored) = read(EventReadAfter::Checkpoint(fresh.next)) else {
+            panic!("missing restored page")
+        };
+        assert_eq!(restored.events.len(), 1);
+        assert_eq!(Some(restored.events[0].id.as_str()), event.id.as_deref());
         assert_eq!(store.local_process_info().unwrap().store_generation, 2);
         assert_eq!(store.list(&actor).unwrap().len(), 1);
         assert_eq!(store.agent_get(&actor, &reference).unwrap(), held);
