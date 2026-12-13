@@ -57,15 +57,19 @@ pub(crate) fn record_claim(
     let user = user_for_principal(connection, actor)?
         .ok_or(Error::Denied("source disclosure actor is inactive"))?;
     require_private_audience(connection, session, &user)?;
-    let evidence = json(&Ceiling { user })?;
-    let root = authority_root(connection, KIND, session, &evidence)?;
-    let mut entries: BTreeSet<ManifestEntry> = facts
-        .into_iter()
-        .map(|reference| ManifestEntry {
+    let mut entries = BTreeSet::new();
+    for (index, reference) in facts.into_iter().enumerate() {
+        // Charge input work before deduplication; reserve one entry for the root.
+        if index >= MAX_MANIFEST_INPUTS - 1 {
+            return Err(Error::Limit("disclosure manifest input bound exceeded"));
+        }
+        entries.insert(ManifestEntry {
             kind: "fact",
             reference,
-        })
-        .collect();
+        });
+    }
+    let evidence = json(&Ceiling { user })?;
+    let root = authority_root(connection, KIND, session, &evidence)?;
     entries.insert(ManifestEntry {
         kind: "authority_root",
         reference: root,

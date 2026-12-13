@@ -163,16 +163,16 @@ fn authority_root(
     Ok(digest)
 }
 
-fn insert_manifest_leaf(connection: &Connection, entries: &[ManifestEntry]) -> Result<String> {
+fn insert_manifest_leaf(connection: &Connection, entries: &[&ManifestEntry]) -> Result<String> {
     if entries.len() > MANIFEST_FANOUT {
         return Err(Error::Limit("disclosure manifest leaf fanout exceeded"));
     }
-    let mut parts = Vec::with_capacity(entries.len() * 2 + 1);
-    parts.push((entries.len() as u64).to_be_bytes().to_vec());
-    for entry in entries {
-        parts.push(entry.kind.as_bytes().to_vec());
-        parts.push(entry.reference.as_bytes().to_vec());
-    }
+    let count = (entries.len() as u64).to_be_bytes();
+    let parts = std::iter::once(count.as_slice()).chain(
+        entries
+            .iter()
+            .flat_map(|e| [e.kind.as_bytes(), e.reference.as_bytes()]),
+    );
     let digest = hash_parts(b"aw-disclosure-manifest-leaf-v1\0", parts);
     db(connection.execute(
         "INSERT OR IGNORE INTO disclosure_manifest_nodes(
@@ -180,13 +180,13 @@ fn insert_manifest_leaf(connection: &Connection, entries: &[ManifestEntry]) -> R
          ) VALUES(?1,'leaf',?2,?3)",
         params![digest, entries.len() as u64, now()],
     ))?;
+    let mut insert = db(connection.prepare_cached(
+        "INSERT OR IGNORE INTO disclosure_manifest_entries(
+             node_digest,ordinal,entry_kind,entry_ref
+         ) VALUES(?1,?2,?3,?4)",
+    ))?;
     for (ordinal, entry) in entries.iter().enumerate() {
-        db(connection.execute(
-            "INSERT OR IGNORE INTO disclosure_manifest_entries(
-                 node_digest,ordinal,entry_kind,entry_ref
-             ) VALUES(?1,?2,?3,?4)",
-            params![digest, ordinal as u64, entry.kind, entry.reference],
-        ))?;
+        db(insert.execute(params![digest, ordinal as u64, entry.kind, entry.reference]))?;
     }
     let actual: (String, u64) = db(connection.query_row(
         "SELECT node_kind,item_count FROM disclosure_manifest_nodes WHERE node_digest=?1",
@@ -262,7 +262,7 @@ fn manifest_from_entries(
     if entries.is_empty() {
         return insert_manifest_leaf(connection, &[]);
     }
-    let entries = entries.iter().cloned().collect::<Vec<_>>();
+    let entries = entries.iter().collect::<Vec<_>>();
     let mut level = Vec::<(String, u64)>::new();
     for chunk in entries.chunks(MANIFEST_FANOUT) {
         level.push((insert_manifest_leaf(connection, chunk)?, chunk.len() as u64));
@@ -318,14 +318,20 @@ fn dependency_manifest(connection: &Connection, head: &str) -> Result<String> {
         if rows.len() > MAX_MANIFEST_INPUTS {
             return Err(Error::Limit("history dependency manifest bound exceeded"));
         }
+        // Ordered by Session. Preserve every node, seal its shared authority once.
+        let mut previous = None;
         for (source_session, source_node) in rows {
             let fact_digest = raw_node_digest(connection, &source_session, &source_node)?;
             entries.insert(ManifestEntry {
                 kind: "fact",
                 reference: format!("legacy-node:{source_session}:{source_node}:{fact_digest}"),
             });
+            if previous.as_ref() == Some(&source_session) {
+                continue;
+            }
             let evidence = json(&serde_json::json!({"source_session":source_session}))?;
             let root = authority_root(connection, "legacy_session", &source_session, &evidence)?;
+            previous = Some(source_session);
             entries.insert(ManifestEntry {
                 kind: "authority_root",
                 reference: root,
@@ -356,11 +362,15 @@ fn dependency_manifest(connection: &Connection, head: &str) -> Result<String> {
                 "history materialized-fact manifest bound exceeded",
             ));
         }
+        let mut policies = BTreeSet::new();
         for (materialization, fact_sha256, policy, revision) in rows {
             entries.insert(ManifestEntry {
                 kind: "fact",
                 reference: format!("materialized:{materialization}:{fact_sha256}"),
             });
+            policies.insert((policy, revision));
+        }
+        for (policy, revision) in policies {
             let stable_key = format!("{policy}@{revision}");
             let evidence = json(&serde_json::json!({
                 "authorization_policy_id":policy,
@@ -1415,6 +1425,9 @@ fn manifest_authority_roots_checked(
                     return Err(Error::Storage("disclosure manifest leaf fanout corrupted"));
                 }
                 roots.extend(rows);
+                if roots.len() > MAX_MANIFEST_INPUTS {
+                    return Err(Error::Limit("disclosure authority root bound exceeded"));
+                }
             }
             "branch" => {
                 let mut query = db(connection.prepare(
@@ -3757,17 +3770,69 @@ mod tests {
     #[test]
     fn manifest_builder_is_bounded_fanout_and_content_addressed() {
         let store = SessionStore::in_memory().unwrap();
-        let connection = store.connection().unwrap();
-        let entries = (0..130)
-            .map(|index| ManifestEntry {
-                kind: "fact",
-                reference: format!("fact:{index:04}"),
-            })
-            .collect::<BTreeSet<_>>();
-        let first = manifest_from_entries(&connection, &entries).unwrap();
-        let second = manifest_from_entries(&connection, &entries).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(manifest_count(&connection, &first).unwrap(), 130);
+        let owner = PrincipalId::new("internal:fixture:manifest-owner").unwrap();
+        let other = PrincipalId::new("internal:fixture:manifest-other").unwrap();
+        let (session, _) = store.create(&owner, "claims", binding()).unwrap();
+        let mut conn = store.connection().unwrap();
+        let connection = conn.transaction().unwrap();
+        crate::ensure_user_for_principal(&connection, &other).unwrap();
+        let claim = |facts| source::record_claim(&connection, &session.id, &owner, facts);
+        let facts = |count| (0..count).map(|i| format!("source-claim:{i:05}"));
+        assert!(matches!(
+            claim(facts(MAX_MANIFEST_INPUTS)),
+            Err(Error::Limit(_))
+        ));
+        assert_eq!(
+            source::session_ceiling(&connection, &session.id).unwrap(),
+            None
+        );
+
+        let first = claim(facts(4096)).unwrap();
+        assert_eq!(first, claim(facts(4096)).unwrap());
+        assert_eq!(manifest_count(&connection, &first).unwrap(), 4097);
+        let delta = source::record_claim(
+            &connection,
+            &session.id,
+            &owner,
+            ["source-claim:04096".into()],
+        )
+        .unwrap();
+        let before = connection.total_changes();
+        let union = union_manifests(&connection, &first, &delta).unwrap();
+        // One branch and two edges; neither input copied or replaced.
+        assert_eq!(connection.total_changes() - before, 3);
+        let roots = manifest_authority_roots_requiring(
+            &connection,
+            vec![union.clone()],
+            &BTreeSet::from([first.clone(), delta]),
+        )
+        .unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].1, source::KIND);
+        let mut reachable = connection
+            .prepare(
+                "WITH RECURSIVE nodes(digest) AS (
+                 SELECT ?1 UNION SELECT c.child_digest
+                 FROM nodes n JOIN disclosure_manifest_children c ON c.node_digest=n.digest
+             )
+             SELECT entry_ref FROM disclosure_manifest_entries
+             WHERE node_digest IN nodes AND entry_kind='fact' ORDER BY entry_ref",
+            )
+            .unwrap();
+        let exact: Vec<String> = reachable
+            .query_map([&union], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(exact.into_iter().eq(facts(4097)));
+        assert!(matches!(
+            authorize_event_manifest_reader(&connection, &owner, &union).unwrap(),
+            DisclosureAuthorization::Allow { .. }
+        ));
+        assert_eq!(
+            authorize_event_manifest_reader(&connection, &other, &union).unwrap(),
+            DisclosureAuthorization::Deny
+        );
         let kind: String = connection
             .query_row(
                 "SELECT node_kind FROM disclosure_manifest_nodes WHERE node_digest=?1",
