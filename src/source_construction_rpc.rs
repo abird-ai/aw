@@ -175,19 +175,13 @@ impl CheckpointCreatePort for CapturePort {
                     ))
                 }
             };
-        // Canonicalize the contextual selector against this connection;
-        // changing context cannot silently redirect an original request.
-        let reference = self.state.current_or_canonical_ref(&params, false)?;
-        if reference.rsplit_once("/a:").map(|(project, _)| project)
-            != Some(self.state.current_project_ref.as_str())
-        {
-            return Err(Error::Denied(
-                "cross-Project checkpoint capture unavailable",
-            ));
+        let reference = super::agent_ref_text(&params, "ref", false)?.unwrap_or(".");
+        if reference != "." {
+            super::canonical_agent_ref(None, reference)?;
         }
         let note = agent_create_optional_string(&params, "note")?;
         let request = CheckpointCaptureRequest {
-            reference: &reference,
+            reference,
             selection,
             note: note.as_deref(),
         };
@@ -198,13 +192,11 @@ impl CheckpointCreatePort for CapturePort {
             &self.approval_root,
             &request,
             &id,
-            false,
+            crate::checkpoint_capture::Capture::Create(Some(aw_store::CheckpointCreateScope {
+                current_agent_ref: &self.state.current_agent_ref,
+                current_project_ref: &self.state.current_project_ref,
+            })),
         )?;
-        if snapshot.source_agent_ref != reference {
-            return Err(Error::Conflict(
-                "checkpoint result differs from original Agent",
-            ));
-        }
         bounded_source_metadata(checkpoint_snapshot_value(&snapshot))
     }
 }

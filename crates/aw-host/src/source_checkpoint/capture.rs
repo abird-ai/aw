@@ -150,16 +150,38 @@ impl<'a> GitCheckpointCaptureHost<'a> {
         )? {
             return Ok(result);
         }
+        self.capture_new(
+            actor,
+            None,
+            CheckpointCaptureRequest {
+                reference,
+                selection,
+                note,
+            },
+            request_id,
+            |_, bindings| authorize(bindings),
+        )
+    }
+
+    /// After literal replay preflight. A concurrent claim refuses before
+    /// planning. The authorization owner sees the exact Store-resolved Agent.
+    pub fn capture_new<F: GitSourceFence>(
+        &self,
+        actor: &PrincipalId,
+        scope: Option<aw_store::CheckpointCreateScope<'_>>,
+        request: CheckpointCaptureRequest<'_>,
+        request_id: &str,
+        authorize: impl FnOnce(&str, &[VersionedSourceBinding]) -> Result<F>,
+    ) -> Result<CheckpointSnapshot> {
         let driver = self.store.source_driver(self.driver)?;
         let mut fence = None;
-        let prepared = self.store.checkpoint_prepare_capture(
+        let prepared = self.store.checkpoint_prepare_capture_for(
             actor,
-            reference,
-            selection,
-            note,
+            scope,
+            request,
             request_id,
-            |checkpoint, bindings| {
-                let approval = authorize(bindings)?;
+            |agent, checkpoint, bindings| {
+                let approval = authorize(agent, bindings)?;
                 let sources = plan(&driver, bindings, &approval, checkpoint)?;
                 fence = Some(approval);
                 Ok(sources)

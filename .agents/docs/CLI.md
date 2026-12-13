@@ -130,6 +130,23 @@ A request supplies `grant_rev` and text `message`, not an entry or scope.
 A bad selection leaves no installed provider. Restart requires fresh
 authority; replaying the old binding receipt does not grant it.
 
+## Capture a Git checkpoint
+
+With `--agent-checkpoint-capture-root DIR`, `checkpoint_create` uses the
+original caller, request ID, literal Agent selector, source selection
+and note. Omitted `ref` means `.`. On reconnect repeat that selector,
+not the resolved Agent ref. An exact replay checks current Project and
+View access to the original Agent. It neither reads `git-native.json`
+nor captures the new current Agent. Older receipts that recorded only
+a canonical ref cannot prove an alias was used.
+
+For an interrupted capture, use the **original canonical Agent** with
+`aw checkpoint-capture --state-dir STATE DIR AGENT REQUEST --agent-rpc-request --agent-recover`.
+Repeat any `--agent-note` and named `--agent-source` selections. Use
+`--agent-abandon` instead only for authorized cleanup of the original
+unpublished candidate. Both require independent control of the original
+repositories, writers and retention refs; neither retries capture.
+
 ## Restore history with a retained Git baseline
 
 `aw rpc --agent-stdio --agent-actor-owner … --agent-checkpoint-restore-approval FILE`

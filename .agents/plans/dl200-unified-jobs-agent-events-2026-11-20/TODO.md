@@ -2251,6 +2251,21 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **14 December, Git capture replay (§17.1):** the stdio port had
+    fingerprinted the resolved Agent for `.`. Keep the original selector
+    in the ordinary checkpoint fingerprint. Resolve only on a fresh
+    request; pass the canonical Agent from the Store boundary to the
+    physical approval. Replay rechecks View and the current Project.
+    Offline inspection/abandonment must name that exact canonical Agent
+    even for a contextual request. No alias inferred for older receipts.
+    Locked/offline: four Store tests plus CLI Git lifecycle/metadata,
+    native stdio and Host Git recovery passed (8 distinct). Reconnect
+    with another current Agent and no config returned the same checkpoint;
+    changing selector or Project failed. The lifecycle first exposed a
+    stale cleanup expectation after `68424ab7`: switched to explicit
+    maintenance and proved the original removal IDs replay after
+    reattachment. Strict Clippy, durable CLI (two existing warnings)
+    and workspace formatting passed.
   - **14 December, authenticated Sandbox source removal (§17.1):**
     The original stdio Git fixture accepted `binding:null` under the ID of a
     previous replacement. Reproduced before the fix; both directions now

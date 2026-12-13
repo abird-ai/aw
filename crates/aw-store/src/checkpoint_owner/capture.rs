@@ -63,8 +63,8 @@ impl CheckpointCaptureSelection {
     }
 }
 
-/// Exact semantic request for explicit source-bearing recovery. The original
-/// host envelope supplies the request ID separately, just as for creation.
+/// Literal selector on creation/replay; exact canonical Agent for offline
+/// recovery. The host supplies the original request ID separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCaptureRequest<'a> {
     pub reference: &'a str,
@@ -73,15 +73,19 @@ pub struct CheckpointCaptureRequest<'a> {
 }
 
 impl CheckpointCaptureRequest<'_> {
-    fn fingerprint(&self) -> Result<String> {
-        label(self.reference, 2048)?;
-        if let Some(note) = self.note {
-            label(note, 2048)?;
+    fn matches_recovery(&self, receipt: &ConstructionPreparation) -> Result<bool> {
+        let boundary = receipt.capture_boundary.as_ref().ok_or(Error::Conflict(
+            "capture receipt has no exact recovery boundary",
+        ))?;
+        if self.reference != boundary.agent_ref
+            || self.note != boundary.checkpoint_note.as_deref()
+            || self.selection.clone().canonicalize()? != boundary.selection
+        {
+            return Ok(false);
         }
-        fingerprint(
-            self.reference,
-            &self.selection.clone().canonicalize()?,
-            self.note,
+        Ok(
+            receipt.fingerprint == fingerprint(self.reference, &boundary.selection, self.note)?
+                || receipt.fingerprint == fingerprint(".", &boundary.selection, self.note)?,
         )
     }
 }
@@ -412,6 +416,34 @@ impl SessionStore {
         request_id: &str,
         plan: impl FnOnce(&str, &[VersionedSourceBinding]) -> Result<PreparedSourceSet>,
     ) -> Result<PreparedCheckpointCapture<'_>> {
+        self.checkpoint_prepare_capture_for(
+            actor,
+            None,
+            CheckpointCaptureRequest {
+                reference,
+                selection,
+                note,
+            },
+            request_id,
+            |_, checkpoint, bindings| plan(checkpoint, bindings),
+        )
+    }
+
+    /// As above, with optional trusted host context. Only a fresh claim
+    /// resolves `.`. The planner receives the canonical Agent and candidate.
+    pub fn checkpoint_prepare_capture_for(
+        &self,
+        actor: &PrincipalId,
+        scope: Option<super::CheckpointCreateScope<'_>>,
+        request: CheckpointCaptureRequest<'_>,
+        request_id: &str,
+        plan: impl FnOnce(&str, &str, &[VersionedSourceBinding]) -> Result<PreparedSourceSet>,
+    ) -> Result<PreparedCheckpointCapture<'_>> {
+        let CheckpointCaptureRequest {
+            reference,
+            selection,
+            note,
+        } = request;
         label(reference, 2048)?;
         label(request_id, 256)?;
         if let Some(note) = note {
@@ -431,6 +463,10 @@ impl SessionStore {
             let creator = user_for_principal(&tx, actor)?
                 .ok_or(Error::Denied("checkpoint caller is inactive or unknown"))?;
             require_new_request(&tx, &creator, request_id)?;
+            let reference = match &scope {
+                Some(scope) => scope.resolve(reference)?,
+                None => reference,
+            };
             let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
             let registry = self.inner.source_drivers.reader()?;
             let boundary = observe_in(
@@ -449,7 +485,7 @@ impl SessionStore {
         };
 
         let checkpoint = id("cp")?;
-        let mut sources = plan(&checkpoint, &boundary.bindings)?;
+        let mut sources = plan(&boundary.agent_ref, &checkpoint, &boundary.bindings)?;
         sources.admit(limit)?;
         sources
             .sources

@@ -116,48 +116,55 @@ fn authorize_capture(
     })
 }
 
+pub(crate) enum Capture<'a> {
+    Create(Option<aw_store::CheckpointCreateScope<'a>>),
+    Recover,
+}
+
 pub(crate) fn capture(
     store: &SessionStore,
     actor: &PrincipalId,
     root: &Path,
     request: &CheckpointCaptureRequest<'_>,
     request_id: &str,
-    recover: bool,
+    mode: Capture<'_>,
 ) -> Result<CheckpointSnapshot> {
-    // Applied replay must not reload private config, resolve a driver or
-    // follow a physical path. An unresolved invocation is never fresh work.
-    match store.checkpoint_replay_capture(
-        actor,
-        request.reference,
-        request.selection.clone(),
-        request.note,
-        request_id,
-    ) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) if recover => return Err(Error::Denied("original prepared capture unavailable")),
-        Ok(None) => (),
-        Err(Error::Conflict(_)) if recover => (), // exact receipt checked again by recovery owner
-        Err(error) => return Err(error),
+    // Replay before resolving context, a driver or any physical path.
+    let replay = match &mode {
+        Capture::Create(scope) => {
+            let result = store.checkpoint_replay_capture(
+                actor,
+                request.reference,
+                request.selection.clone(),
+                request.note,
+                request_id,
+            )?;
+            if let (Some(scope), Some(snapshot)) = (scope, &result) {
+                scope.require_project(&snapshot.source_agent_ref)?;
+            }
+            result
+        }
+        Capture::Recover => {
+            store.checkpoint_replay_recovered_capture(actor, request, request_id)?
+        }
+    };
+    if let Some(snapshot) = replay {
+        return Ok(snapshot);
     }
     let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
     let resolver = GitNativeSourceResolver::new(store.clone(), handle.clone())?;
     let host = GitCheckpointCaptureHost::new(store, &handle);
-    let authorize = |bindings: &[VersionedSourceBinding]| {
-        authorize_capture(store, &resolver, actor, request.reference, root, bindings)
-    };
-    if recover {
-        host.resume_exact(actor, request, request_id, |bindings, _| {
-            authorize(bindings)
-        })
-    } else {
-        host.capture(
+    match mode {
+        Capture::Recover => host.resume_exact(actor, request, request_id, |bindings, _| {
+            authorize_capture(store, &resolver, actor, request.reference, root, bindings)
+        }),
+        Capture::Create(scope) => host.capture_new(
             actor,
-            request.reference,
-            request.selection.clone(),
-            request.note,
+            scope,
+            request.clone(),
             request_id,
-            authorize,
-        )
+            |agent, bindings| authorize_capture(store, &resolver, actor, agent, root, bindings),
+        ),
     }
 }
 
@@ -213,7 +220,11 @@ pub(crate) fn run(args: Args) -> Result<u8> {
         &args.approval_root,
         &request,
         &request_id,
-        args.recover,
+        if args.recover {
+            Capture::Recover
+        } else {
+            Capture::Create(None)
+        },
     )?;
     super::print_json(
         &serde_json::json!({"id":snapshot.id, "lifecycle":snapshot.lifecycle, "source_coverage":snapshot.source_coverage}),

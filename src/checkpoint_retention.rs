@@ -163,6 +163,7 @@ pub(crate) fn run(path: &Path) -> Result<u8> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::checkpoint_capture::Capture;
     use crate::git_maintenance::lock_private_approval;
     use aw_agent_core::{
         CheckpointPolicy, ExtensionRegistry, NamedPreparedSource, PreparedSourceSet, SourceAccess,
@@ -325,7 +326,12 @@ mod tests {
             .unwrap();
         drop(native_file);
         let invoke = |store: &SessionStore, root: &Path, id: &str, recover: bool| {
-            crate::checkpoint_capture::capture(store, &actor, root, &request, id, recover)
+            let mode = if recover {
+                Capture::Recover
+            } else {
+                Capture::Create(None)
+            };
+            crate::checkpoint_capture::capture(store, &actor, root, &request, id, mode)
         };
         assert!(invoke(
             &store,
@@ -370,7 +376,7 @@ mod tests {
                 approval_root: root,
                 history_enabled: false,
             };
-        let capture_params = json!({"ref":agent_ref,"sources":"auto","note":"offline fixture"});
+        let capture_params = json!({"ref":".","sources":"auto","note":"offline fixture"});
         assert!(capture_port(&store, approvals.clone())
             .create(
                 "foreign",
@@ -387,7 +393,7 @@ mod tests {
             &store,
             &approvals,
             "rpc:stdio:checkpoint:fixture-fresh-capture",
-            false,
+            true,
         )
         .unwrap();
         assert_eq!(captured["id"], fresh.id);
@@ -400,19 +406,39 @@ mod tests {
                 .unwrap(),
             captured
         );
-        assert!(capture_port(&store, approvals.clone())
-            .create(
-                "fixture-fresh-capture",
-                json!({"ref":agent_ref,"sources":["code"],"note":"offline fixture"})
-            )
+        // Same caller and Project, different current Agent, no config.
+        let mut changed = capture_port(&store, root.join("absent-approval"));
+        std::sync::Arc::get_mut(&mut changed.state)
+            .unwrap()
+            .current_agent_ref = reference.clone();
+        assert_eq!(
+            changed
+                .create("fixture-fresh-capture", json!({"note":"offline fixture"}))
+                .unwrap(),
+            captured
+        );
+        for params in [
+            json!({"ref":agent_ref,"sources":"auto","note":"offline fixture"}),
+            json!({"ref":".","sources":["code"],"note":"offline fixture"}),
+        ] {
+            assert!(capture_port(&store, approvals.clone())
+                .create("fixture-fresh-capture", params)
+                .is_err());
+        }
+        std::sync::Arc::get_mut(&mut changed.state)
+            .unwrap()
+            .current_project_ref = "/d:other/i:other/p:other".into();
+        assert!(changed
+            .create("fixture-fresh-capture", capture_params)
             .is_err());
+        drop(changed);
         assert_eq!(fresh.sources.len(), 1);
         assert_eq!(
             invoke(
                 &store,
                 &root.join("absent-approval"),
                 "rpc:stdio:checkpoint:fixture-fresh-capture",
-                false
+                true
             )
             .unwrap(),
             fresh
@@ -628,13 +654,19 @@ mod tests {
         let driver = store.source_driver(&handle).unwrap();
         let interrupt_capture = |store: &SessionStore, id: &str| {
             let prepared = store
-                .checkpoint_prepare_capture(
+                .checkpoint_prepare_capture_for(
                     &actor,
-                    agent_ref,
-                    request.selection.clone(),
-                    request.note,
+                    Some(aw_store::CheckpointCreateScope {
+                        current_agent_ref: agent_ref,
+                        current_project_ref: project,
+                    }),
+                    CheckpointCaptureRequest {
+                        reference: ".",
+                        ..request.clone()
+                    },
                     id,
-                    |checkpoint, bindings| {
+                    |canonical, checkpoint, bindings| {
+                        assert_eq!(canonical, agent_ref);
                         assert_eq!(bindings.len(), 1);
                         Ok(PreparedSourceSet {
                             prepare_id: checkpoint.to_owned(),
@@ -683,9 +715,23 @@ mod tests {
             &approvals,
             &wrong_request,
             "fixture:capture",
-            true
+            Capture::Recover
         )
         .is_err());
+        for wrong in [".", reference.as_str()] {
+            let other = CheckpointCaptureRequest {
+                reference: wrong,
+                ..request.clone()
+            };
+            assert!(store
+                .checkpoint_inspect_capture_exact(
+                    &actor,
+                    &other,
+                    "fixture:capture",
+                    |_, _, _| panic!("wrong Agent reached inspection"),
+                )
+                .is_err());
+        }
         let capture = invoke(&store, &approvals, "fixture:capture", true).unwrap();
         assert_eq!(capture.id, interrupted_id);
         assert_eq!(
@@ -3223,14 +3269,28 @@ mod tests {
         drop(store);
         let store =
             SessionStore::open_with_sources(&state, registry.clone(), Default::default()).unwrap();
-        let reduced = apply(&store, "fixture-bound-release-reconcile", &remove_params).unwrap();
+        // Neither a duplicate nor a fresh RPC may reconcile a dirty
+        // checkout. Only the explicit maintenance owner can resume it.
+        for id in ["fixture-bound-release", "fixture-bound-release-reconcile"] {
+            assert!(apply(&store, id, &remove_params).is_err());
+        }
+        assert!(target.exists());
+        let reduced = crate::sandbox_retention::release(
+            &store,
+            &actor,
+            &setter_path,
+            &bound.canonical_ref,
+            &data_name,
+        )
+        .unwrap();
         assert_eq!(reduced.rev, added.rev + 1);
         assert_eq!(reduced.sources, bound_replaced.sources);
         assert_eq!(reduced.layout_digest, bound.layout_digest);
         assert!(!target.exists());
         assert_eq!(fs::read(&retained_file).unwrap(), b"retained sibling edit");
+        assert!(apply(&store, "fixture-bound-release-replay", &remove_params).is_err());
         assert_eq!(
-            apply(&store, "fixture-bound-release-replay", &remove_params).unwrap(),
+            apply(&store, "fixture-bound-release", &remove_params).unwrap(),
             reduced
         );
         assert_eq!(
@@ -3332,7 +3392,7 @@ mod tests {
             SessionStore::open_with_sources(&state, registry.clone(), Default::default()).unwrap();
         assert_held_empty(&store);
         assert_eq!(
-            apply(&store, "fixture-bound-final-replay", &final_params).unwrap(),
+            apply(&store, "fixture-bound-final-release", &final_params).unwrap(),
             held_empty
         );
 
@@ -3392,12 +3452,12 @@ mod tests {
         );
         fs::write(&setter_path, serde_json::to_vec(&final_config).unwrap()).unwrap();
         assert_eq!(
-            apply(&store, "fixture-bound-final-old-replay", &final_params).unwrap(),
+            apply(&store, "fixture-bound-final-release", &final_params).unwrap(),
             readded
         );
         fs::write(&setter_path, serde_json::to_vec(&remove_config).unwrap()).unwrap();
         assert_eq!(
-            apply(&store, "fixture-bound-release-old-replay", &remove_params).unwrap(),
+            apply(&store, "fixture-bound-release", &remove_params).unwrap(),
             readded
         );
         assert_eq!(

@@ -263,7 +263,67 @@ impl<'a> PreparedCheckpointCapture<'a> {
     }
 }
 
+// Recovery names the original canonical Agent even when creation used
+// `.`. Never resolve an alias or infer an Agent from shared bindings.
+fn recovery_receipt_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    request_id: &str,
+    request: Option<&CheckpointCaptureRequest<'_>>,
+) -> Result<ConstructionPreparation> {
+    let creator = user_for_principal(connection, actor)?
+        .ok_or(Error::Denied("checkpoint caller is inactive or unknown"))?;
+    let receipt = construction_receipt::lookup_in(
+        connection,
+        ConstructionOperation::CheckpointCreate,
+        &creator,
+        request_id,
+    )?
+    .ok_or(Error::Denied("checkpoint recovery receipt unavailable"))?;
+    if let Some(request) = request {
+        if !request.matches_recovery(&receipt)? {
+            return Err(Error::Denied(
+                "checkpoint recovery request differs from original semantics",
+            ));
+        }
+    }
+    Ok(receipt)
+}
+
 impl SessionStore {
+    /// Explicit operator preflight, not RPC replay. Only the original
+    /// canonical Agent may inspect an alias-based capture. No driver access.
+    pub fn checkpoint_replay_recovered_capture(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointCaptureRequest<'_>,
+        request_id: &str,
+    ) -> Result<Option<CheckpointSnapshot>> {
+        label(request_id, 256)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let receipt = recovery_receipt_in(&tx, actor, request_id, Some(request))?;
+        if receipt.state.unresolved() {
+            return Ok(None);
+        }
+        let result = super::super::replay_in(
+            &tx,
+            actor,
+            &receipt.creator,
+            request_id,
+            &receipt.fingerprint,
+        )?
+        .ok_or(Error::Storage("missing published checkpoint"))?;
+        if receipt.state != PreparationState::Applied
+            || result.id != receipt.candidate.prepare_id()
+            || result.source_agent_ref != request.reference
+        {
+            return Err(Error::Conflict("checkpoint recovery result changed"));
+        }
+        db(tx.commit())?;
+        Ok(Some(result))
+    }
+
     /// Trusted recovery of an unresolved receipt, by its original caller
     /// and request identity. No contextual target resolution, planning,
     /// creation or automatic execution occurs. An active live barrier is
@@ -301,8 +361,7 @@ impl SessionStore {
             &PreparedSourceSet,
         ) -> Result<Vec<RecoveryInspection<SourceAnchor>>>,
     ) -> Result<InspectedCheckpointCapture<'_>> {
-        let fingerprint = request.fingerprint()?;
-        self.recover_checkpoint_capture(actor, request_id, Some(&fingerprint))?
+        self.recover_checkpoint_capture(actor, request_id, Some(request))?
             .ok_or(Error::Conflict(
                 "checkpoint capture candidate already reconciled",
             ))?
@@ -340,8 +399,7 @@ impl SessionStore {
             &PreparedSourceSet,
         ) -> Result<F>,
     ) -> Result<()> {
-        let fingerprint = request.fingerprint()?;
-        match self.recover_checkpoint_capture(actor, request_id, Some(&fingerprint))? {
+        match self.recover_checkpoint_capture(actor, request_id, Some(request))? {
             Some(capture) => capture.abandon(reconcile),
             None => Ok(()),
         }
@@ -351,7 +409,7 @@ impl SessionStore {
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        expected_fingerprint: Option<&str>,
+        request: Option<&CheckpointCaptureRequest<'_>>,
     ) -> Result<Option<PreparedCheckpointCapture<'_>>> {
         label(request_id, 256)?;
         if self.inner.mode != crate::StoreMode::OwnerLock {
@@ -362,20 +420,7 @@ impl SessionStore {
         {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let creator = user_for_principal(&tx, actor)?
-                .ok_or(Error::Denied("checkpoint caller is inactive or unknown"))?;
-            let receipt = construction_receipt::lookup_in(
-                &tx,
-                ConstructionOperation::CheckpointCreate,
-                &creator,
-                request_id,
-            )?
-            .ok_or(Error::Denied("checkpoint recovery receipt unavailable"))?;
-            if expected_fingerprint.is_some_and(|expected| receipt.fingerprint != expected) {
-                return Err(Error::Denied(
-                    "checkpoint recovery request differs from original semantics",
-                ));
-            }
+            let receipt = recovery_receipt_in(&tx, actor, request_id, request)?;
             if construction_receipt::is_reconciled_in(&tx, &receipt)? {
                 return Ok(None);
             }
@@ -385,7 +430,7 @@ impl SessionStore {
             let published: bool = db(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE checkpoint_id=?1
                     OR (created_by=?2 AND request_id=?3))",
-                params![checkpoint, creator, request_id],
+                params![checkpoint, receipt.creator, request_id],
                 |row| row.get(0),
             ))?;
             if published {

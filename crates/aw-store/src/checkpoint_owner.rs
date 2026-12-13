@@ -472,7 +472,7 @@ fn fingerprint(reference: &str, note: Option<&str>) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Trusted host scope for a history checkpoint request. The original
+/// Trusted host scope for a checkpoint request. The original
 /// requested ref is fingerprinted before resolving the current Agent alias.
 /// This carries no capture or view authority by itself.
 pub struct CheckpointCreateScope<'a> {
@@ -481,7 +481,18 @@ pub struct CheckpointCreateScope<'a> {
 }
 
 impl CheckpointCreateScope<'_> {
-    fn require_project(&self, reference: &str) -> Result<()> {
+    fn resolve<'a>(&'a self, requested: &'a str) -> Result<&'a str> {
+        let reference = if requested == "." {
+            self.current_agent_ref
+        } else {
+            requested
+        };
+        self.require_project(reference)?;
+        Ok(reference)
+    }
+
+    /// Check the original Agent, not the current alias, on Applied replay.
+    pub fn require_project(&self, reference: &str) -> Result<()> {
         if reference.rsplit_once("/a:").map(|(project, _)| project)
             != Some(self.current_project_ref)
         {
@@ -590,13 +601,7 @@ impl SessionStore {
             return Ok(snapshot);
         }
         let reference = if let Some(scope) = &scope {
-            let reference = if reference == "." {
-                scope.current_agent_ref
-            } else {
-                reference
-            };
-            scope.require_project(reference)?;
-            reference
+            scope.resolve(reference)?
         } else {
             reference
         };
