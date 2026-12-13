@@ -4,7 +4,7 @@ Author: @pvl
 Co-authors: OpenAI GPT-5.6 Sol
 Owner: @pvl
 
-**Current priority (13 December 2026):** DL-200 follows the available
+**Current priority (14 December 2026):** DL-200 follows the available
 Workspace work. R6 is sealed and promoted. Phase 0B and scoped 1–2 have
 published exits. Phases 3–7 have local checkpoints, not full acceptance.
 The wider live harness remains paused.
@@ -191,10 +191,10 @@ an active Graph node; same-store Event→Input admission; scoped causal budgets;
 manifest revalidation; no arbitrary mount/env injection; strong containment fails closed
 if required. No frozen 017 mount/config-v13 implementation is promoted here.
 
-R5's implemented Phase-0A code still spells the Process field `Tree`. R6 proposes
-`Occupancy::{Empty,Live,Unknown}` and `ProcessTerminal.occupancy` **in the source cutover**;
-dotlink retains its existing `tree="leftovers"|"unknown"` wire projection unchanged.
-Historical checks remain historical; the rename needs a fresh focused AW+dotlink gate.
+The shared Process cutover uses `ProcessTerminal.occupancy` and
+`Occupancy::{Empty,Live,Unknown}`. The downstream `tree` projection is
+separate. See the [published Phase 0 checks](TODO.md#tests-and-verification);
+later local checkpoints do not update downstream pins.
 
 ## Normative files and next handoff
 

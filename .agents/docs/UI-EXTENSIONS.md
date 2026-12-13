@@ -15,7 +15,7 @@ The implementation is deliberately Rust-idiomatic:
 - no Rust dynamic-library ABI promise;
 - no extension gains execution authority merely because it can render UI.
 
-Today every built-in extension is linked into the single `aw` binary. The protocol is intentionally shaped so a future external extension-host process can proxy the exact same requests without changing the registry, slots, or TUI/workspace renderers.
+Built-ins are linked into `aw`. An explicit Rust host can also install a bounded ABI 3 status renderer or offer one Action interaction. Neither path exports the synchronous UI Context to a Process.
 
 ## Crate boundary
 
@@ -38,13 +38,11 @@ Built-in extensions implement this trait.
 
 `InProcessExtensionHost` wraps a compiled `UiExtension` today.
 
-The registry also exposes `Registry::from_hosts(...)`. A future process-backed proxy can implement `ExtensionHost` by framing the existing serde `Request` / `Response` types over an IPC channel. A unit test intentionally registers a protocol-only host that does not implement `UiExtension`, proving the registry is not coupled to compiled extension objects.
-
-No external extension process is implemented yet. When one is added, process lifecycle, framing, resource limits and sandbox policy belong to that host adapter, not to the TUI renderer.
+`Registry::from_hosts(...)` also accepts protocol-only hosts. This synchronous interface is not the external Process protocol. The same registry supports separately selected asynchronous status projection; normal projection never blocks on Process I/O.
 
 ## Slots
 
-Current presentation slots are:
+The built-in renderers use:
 
 - `above-composer`
 - `below-composer`
@@ -53,7 +51,7 @@ Current presentation slots are:
 
 The inline renderer asks the registry for above/below rows and allocates bounded terminal height. Fullscreen asks for fullscreen status rows. Finalized turn rendering asks for after-turn contributions.
 
-The renderer does not know which extension produced a line.
+The renderer does not know which extension produced a line. Opt-in slots also include `left-status`, `right-status`, `below-status`, `after-step` and `after-final-output`. Registration alone does not add chrome.
 
 ## Contribution model
 
@@ -138,32 +136,23 @@ Ordinary composer top/bottom rules use a stable per-Session accent selected from
 
 Status-extension rows are outside the two rules and keep their semantic per-span tones.
 
-## Future process extension host
+## Explicit Process UI
 
-A future external host should preserve this layering:
+With `aw-extensions/native-ui`, a trusted Rust host chooses a pinned ABI 3 offer. The Process has the OS user's rights unless independently confined. The adapter owns framing, deadlines and retirement. The renderer never starts a Process.
 
-1. aw starts/connects to a bounded extension-host process.
-2. The proxy obtains a `Manifest` through `Request::Manifest`.
-3. The normal `Registry` validates the manifest.
-4. Projection uses `Request::Project { slot, context }`.
-5. The process returns `Response::Project { contributions }`.
-6. The same registry validates every contribution before the TUI sees it.
+- **Status:** bind one `AsyncStatus` renderer to left, right, below or fullscreen status. Call `ExtensionRegistry::project_status` with the exact key and slot, deadline, cancellation and public status text. The Process gets only `{slot, status}`, no ports. Input and output text are each limited to 4096 UTF-8 bytes. Require one plain output line without controls or bidi overrides. Omit failed presentation; preserve core content.
+- **Interaction:** a separately selected Action can receive one exact `Notify`, `Confirm` or `Select`. Authorize both presentation and returning the answer. The first request consumes the offer, even on mismatch. Recheck the live surface before display. If the reply is lost, inspect the original surface instead of replaying the request. A receipt or answer grants no other effect and is not an ACK.
 
-Do not expose raw terminal handles, SQLite handles, provider clients, tool executors or model-context mutation through this UI-extension protocol.
-
-If future extensions need execution hooks, model hooks or tools, define separate capability-scoped protocols rather than silently widening the UI-extension host.
+See [status binding](SDK.md#publish-typed-declarations-and-a-status-renderer) and [Action interactions](SDK.md#present-one-action-interaction). Stock CLI ABI 3 is discovery-only. No raw terminal handles, Store handles, executors or prompt mutation.
 
 ## Non-goals / not yet implemented
 
-- external extension-host process lifecycle;
+- arbitrary remote projection of UI Context;
 - installable third-party extension packages;
 - stable Rust dylib ABI;
 - arbitrary terminal drawing callbacks;
 - JavaScript/TypeScript Pi-extension binary compatibility;
 - implicit model/tool hooks.
-
-The current boundary intentionally keeps those decisions open while making the compiled-in architecture compatible with a later host process.
-
 
 ## Phase 52 Markdown renderer boundary
 

@@ -60,6 +60,12 @@ node --test tests/web_model.test.mjs tests/web_workspace.test.mjs \
   tests/web_agent_parity.test.mjs tests/web_rich_markdown.test.mjs
 ```
 
+Keep other Cargo writers out of the same target directory through the end
+of rustdoc. A second build can replace libraries while doctests use them.
+For the optional local dotlink stdio test, set `AW_DOTLINK_STDIO_TEST_BIN`
+to the absolute executable path. Without it, a passing test does not
+establish peer contact.
+
 A source check is not a compile result. A cross-built executable is not a native
 execution result, and a local run cannot establish missing Windows/macOS hosts,
 permitted live-provider use, signing or publication. Record the exact command

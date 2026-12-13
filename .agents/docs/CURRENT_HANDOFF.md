@@ -1,6 +1,6 @@
 # Current handoff — aw live programmable harness and DL-200 R6
 
-## Current cut — 13 December 2026
+## Current cut — 14 December 2026
 
 - [Workspace](../plans/workspace-views/TODO.md): 235/240 original entries.
   Stale/expiry, local handoff and distinct-member View withdrawal qualified
@@ -9,8 +9,23 @@
   is active. Use its current scope and verification, not the historical
   Phase-0 or Workspace next-step text. [SDK migration](SDK.md#migrating-older-model-tools)
   covers retired installers and lost-ACK recovery. The wider harness stays paused.
-- No production authority, new storage schema, dotlink repin or release
-  follows from these local checkpoints.
+- Native `jobs_send` now takes ordinary Agent text or Process-root stdin/EOF,
+  not a mode. Only Send uses `aw-jobs-v2` (interface 2). A positive read
+  offset is normal; verify continuity and explicit ACK credit. Native
+  finite Get still waits for settlement, not revision changes.
+- [ABI 3 Rust hosts](SDK.md#bind-abi-3-tools-agent-gates-and-views-from-a-rust-host)
+  can bind pinned members. A scoped [authored Read](SDK.md#lend-one-journaled-native-read-to-an-action)
+  is not generic Tool execution. [Stop](SDK.md#request-one-host-approved-process-stop)
+  requests one running Process root, not launch or exit. Keep original
+  dispatch deadlines, Handler attachment fences and explicit supervision.
+- Linux at `d9c2d706`: 3,220 workspace tests passed, 20 ignored.
+  See the [product gate](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+  for separate opt-ins and package prerequisites. Native Nix stopped
+  before AW on a bootstrap archive hash mismatch; portable is unverified.
+- Next decisions: finite wait semantics, durable Agent State migration and
+  Project checkpoint-retirement issuance. Keep unproven containment and
+  source/provider authority closed. No production grant, new schema,
+  dotlink repin or release follows from these local checkpoints.
 
 ## Earlier owner priority — 10 December 2026
 

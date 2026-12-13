@@ -2,13 +2,14 @@
 
 Base: `f035a00031b8f5879f4d77f3fd14bfe02b89305c`
 
-Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phases 3–7 underway locally.**
+Status (2026-12-14): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phases 3–7 underway locally.**
 
 - **3:** Retained Git history baselines, exact recovery and abandonment
   (`72009f9a`) and opt-in foreground native Graphs on approved Git roots.
-  Broader source dispatch, structural changes, protected
-  restore and Vault work below remain. Strong containment, production
-  approval and Project retention issuance are not implied.
+  Semantic driver upgrades, exact hazard attribution and protected
+  source View selection are covered below. Broader dispatch, binding
+  changes, protected restore and Vault work remain. Strong containment,
+  production approval and Project retention issuance are not implied.
 - **4:** Fixed-cut pages, ancestor rechecks, repair catch-up and bounded
   shared disclosure (`865e2564`) are qualified in the scopes below. Positive
   finite `jobs_get` still waits for settlement, unlike R6's revision rule.
@@ -16,10 +17,14 @@ Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 publish
 - **5–6:** Atomic native binding (`d1c60f64`) and explicit ABI 3 Tool/gate
   dispatch (`68c05049`) reuse the original Agent and Process. Hosts can
   supervise Handler loss, pull Agent Views and publish typed mixed offers
-  including semantic status. Broader scoped ports and execution remain.
+  including semantic status. Scoped releases include Prompt narrowing,
+  a journaled native Read, run-local model selection, typed Event pages,
+  keyed publication, UI and one Process stop. No general Tool dispatch
+  or Process launch grant. Stock CLI ABI 3 remains discovery-only.
   Per-Agent durable State needs a storage decision; registered
   keys and process-local values are not durable CAS.
-- **7:** See the cutover evidence below. Keep accepted Input provenance,
+- **7:** Model Send has no mode; only Send advances to interface 2.
+  See the cutover evidence below. Keep accepted Input provenance,
   translated subscriptions, finite Job wakes, lower custody and historical
   recovery. No schema contraction, pause conversion or dotlink repin.
 
@@ -2614,6 +2619,29 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document
       deduplication is an R6 design gate, not deferred runtime work.
+  - **14 December, Linux product gate at `d9c2d706`:**
+    `cargo fmt --all -- --check` and serialized
+    `cargo test --workspace --locked --offline --no-fail-fast` passed
+    (3,208 non-doc + 12 doctests, 0 failed, 20 ignored, 41 rustdoc
+    targets). Includes both corrected failures and the real local dotlink
+    stdio peer via `AW_DOTLINK_STDIO_TEST_BIN`. Revalidated from the
+    same Cargo artifacts: 12 Jobs contracts, 2 payloads, disk cutover,
+    local peer and 3 CLI approval/View/Git tests passed (19/19).
+    Separate opt-ins: 5 CLI
+    tests (setting, journaled Read, Process stop, lost-ACK copy, baseline
+    recovery) and 12 all-feature Process adapter tests passed. Not additive
+    to the default total or a claim that all ignored tests ran.
+    Fresh tracked-copy offline `bash scripts/bootstrap.sh` installed 68
+    packages. `python3 tests/release_output.test.py` (8), the six
+    [product Node suites](../../docs/BUILD-STATUS.md#validate-the-current-candidate)
+    (171), offline Deno check and Process SDK Node suite (16) passed.
+  - **Packaging remains open:** `nix build --offline .#aw --no-link
+    --print-out-paths --no-update-lock-file --cores 6 -L` at `d9c2d706`
+    stopped before AW: the tinycc bootstrap archive `cb41cbfe…` failed
+    fixed-output verification. The local file still fails its pinned hash;
+    stage0 is also missing. Restore verified inputs before retrying native
+    or portable packaging. The older native pass below is not this build.
+    No hash override, lock change, downstream repin or release.
   - **14 December, native `jobs_send` (§§8, 27.4):** no model `mode`
     (including null), Turn, Graph, Node or durable-source writes. Only
     `jobs_send` advances to `aw-jobs-v2`, interface 2. Agent text requires
@@ -2798,4 +2826,15 @@ the grouped phase gates in `IMPLEMENTATION.md` instead.
       above. Agent revision and finite settlement waits are distinct. Positive finite
       `jobs_get` still needs a contract decision before full acceptance.
 - [x] Phase 2: gap-free Event projection progress, authority-scoped EventStore affinity, same-store Event→Agent Input transaction boundary, source-first candidate-oblivious retryable auth-unavailable with external authority fence semantics, exact source-owner delivery cutover rev + legacy accepted-input provenance sidecars, subscription/admission race linearization and explicit cross-store refusal/rebaseline.
-- [~] Phase 3: durable DriverKey + artifact-schema/recovery vocabulary, staged SourceDriver leaf, v55 named binding persistence/startup compatibility, Git clean/dirty capture/private retention/inspection/gitlinks and isolated Prepared restore, v56 immutable checkpoint/source storage and trusted history-only replay, v57 indexed construction receipt/Prepared source custody and unresolved dependency resolution, plus Store-local complete-set source mutation barriers, receipt-bound checkpoint capture preparation, exact restart inspection/recovery, evidence-fenced atomic checkpoint publication/replay, receipt-bound non-destructive restore preparation/inspection, atomic held Agent/Sandbox restore publication, v58 independent SandboxGrant evidence/source preflight, typed SandboxDriver/fenced host source-effect handoff, original PipeProcess source-aware host composition, direct ToolStarted/ToolFinished-linked custody/recovery, pinned native single-source route/deferred post-journal settlement, concrete Git materialization resolution, root-free native registration, live native source approval, explicit Actor host selection, quiescent metadata-only binding mutation, checkpoint retirement/retained-anchor reconciliation and source-bearing Sandbox logical close/retained-layout fencing and trusted closed-Sandbox materialization reconciliation and exact managed Git restore-materialization release/original Applied restore provenance and metadata-only fresh baseline restore/empty Auto capture and unpublished capture/restore candidate reconciliation and shared custom initial history ACL construction and captured-source restore initial-task custody/publication and task-only baseline restore/recovery and fenced Git checkpoint capture/restore/retention reconciliation, managed closed-Sandbox retirement, effectful versioned baseline restore host composition, v59 Agent VaultGrant references and staged VaultProvider leaf with actual local signing broker and fenced derived Process proof projection, plus interrupted source-effect custody recovery and worker-owned native/finite Process quiescence are live; remaining work is production source-root activation and broader live source-aware execution/recovery, production approval provisioning, complete source-aware Job/Process dispatch and containment, broader Run-hazard reconciliation and production physical recovery proof acquisition, final-source removal/effectful structural mutation, remaining partial/scratch and production candidate/retention cleanup, effectful fresh baseline materialization, concrete provider fences, full contextual replay/preflight ordering, remaining Vault projections/dispatch and host RPCs (configured signing local activation and redacted list/set landed).
+- [~] Phase 3: see the scoped evidence above for driver compatibility,
+      Git capture, restore, derivation, retained baselines, protected source
+      identity, managed attachment/replacement, named and final release,
+      protected reattachment, cleanup and exact source hazards, selected
+      native Tools/Graphs, signing Vault and broker.
+      Still open: production approvals, containment, dispatch and physical
+      recovery proof; broader Run hazards, never-managed ambient first
+      attachment and other structural changes; partial/scratch cleanup
+      and fresh baseline materialization; independent source/provider
+      authority and replay preflight; non-private cross-Project and
+      cross-Domain restore, Project retention issuance, remaining Vault
+      projections, dispatch and host RPCs.

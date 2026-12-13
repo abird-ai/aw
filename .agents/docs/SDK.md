@@ -315,7 +315,10 @@ and `model_process_control` installers are no longer shipped. Do not map
 old grants onto new names.
 
 - Observe via `jobs_list`, `jobs_get`, `jobs_read`; request delivery with
-  `events_subscribe`. Reading does not ACK output.
+  `events_subscribe`. A positive `jobs_read` offset is normal. Check for
+  gaps or repeated bytes against the returned raw end, not encoded length.
+  A tail read does not prove delivery of the prefix. Reading never ACKs;
+  `jobs_ack` may release only proven output under its own authority.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
   explicit steer/interrupt. Host admission `held` stops future Turns. It
   does not release an older pause receipt or cancel the current Turn.
