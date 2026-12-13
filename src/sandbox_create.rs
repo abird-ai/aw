@@ -3,11 +3,11 @@
 //! original Sandbox constructor owns the effect and its recovery.
 use crate::git_maintenance::{
     open_private_approval, pin_named_layout, require_existing_store, require_named_destination,
-    require_store_scope, validate_named_locations, PinnedGitLayout,
+    require_store_scope, validate_retained_baseline, PinnedGitLayout,
 };
 use aw::{Error, PrincipalId, Result};
-use aw_agent_core::{CheckpointPolicy, DriverKey, SourceCoverage, SourceSet};
-use aw_git::source_driver::{GitSourceAnchor, GitSourceDriver, GitSourceLocation};
+use aw_agent_core::{DriverKey, SourceSet};
+use aw_git::source_driver::{GitSourceDriver, GitSourceLocation};
 use aw_host::source_checkpoint::GitCheckpointRestoreHost;
 use aw_store::{
     SandboxCreateSources, SandboxRecoverySelection, SandboxSnapshot, SessionBinding, SessionStore,
@@ -86,36 +86,7 @@ impl Approval {
             &config.store_directory,
             directory,
         )?;
-        // Only the explicit complete retained-version Git baseline. No
-        // ambient HEAD selection, ephemeral fallback or new retention effect.
-        config.baseline.validate()?;
-        if config.baseline.coverage != SourceCoverage::Selected
-            || config
-                .baseline
-                .anchors
-                .iter()
-                .any(|anchor| anchor.checkpoint_policy != CheckpointPolicy::Required)
-        {
-            return Err(Error::Denied(
-                "baseline requires explicitly selected required retained versions",
-            ));
-        }
-        config
-            .baseline
-            .anchors
-            .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-        validate_named_locations(&mut config.repositories)?;
-        if config.repositories.len() != config.baseline.anchors.len() {
-            return Err(Error::Denied(
-                "baseline approval must cover the complete named source set",
-            ));
-        }
-        for (anchor, location) in config.baseline.anchors.iter().zip(&config.repositories) {
-            let anchor = GitSourceAnchor::try_from(anchor)?;
-            if anchor.name != location.name {
-                return Err(Error::Denied("baseline approval names another source"));
-            }
-        }
+        validate_retained_baseline(&mut config.baseline, &mut config.repositories)?;
         Ok(Self {
             config,
             directory: directory.to_owned(),

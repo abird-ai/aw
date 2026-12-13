@@ -885,11 +885,21 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     let abandoned_root = root.join("abandoned-task");
     let interrupted_path = approvals.join("interrupted-task.json");
     let abandoned_path = approvals.join("abandoned-task.json");
-    let interrupt_restore = |target: &Path, path: &Path, id: &str, destination: Option<&str>| {
+    let interrupt_restore = |target: &Path,
+                             path: &Path,
+                             id: &str,
+                             destination: Option<&str>,
+                             versions: Option<&SourceSet>| {
+        let checkpoint = if versions.is_some() {
+            history.id.as_str()
+        } else {
+            checkpoint
+        };
         aw_platform::ensure_private_dir(target).unwrap();
         write_private(
             path,
             &approval(json!({
+                "version":if versions.is_some() {2} else {1}, "baseline":versions,
                 "checkpoint":checkpoint,"destination_project":destination,"binding":layout(target),
                 "destination_identity":identity(target),"repositories":[location]
             })),
@@ -901,14 +911,17 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
             project: destination.map(str::to_owned),
             title: Some(id.to_owned()),
             access: AgentHistoryForkAccess::Private,
-            task: Some(task.to_owned()),
+            task: versions.is_none().then(|| task.to_owned()),
         };
         let target_layout = layout(target);
         let prepared = store
-            .checkpoint_prepare_restore(
+            .checkpoint_prepare_restore_with_layout(
                 &actor,
                 &request,
-                &target_layout,
+                aw_store::CheckpointRestoreLayout {
+                    binding: &target_layout,
+                    baseline: versions.cloned(),
+                },
                 &format!("rpc:stdio:checkpoint-restore:{id}"),
                 "local",
                 |prepare_id, _, _| {
@@ -946,7 +959,13 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         assert!(store.session(&actor, &candidate.0).is_err());
         candidate
     };
-    let candidate = interrupt_restore(&interrupted_root, &interrupted_path, "task-recovery", None);
+    let candidate = interrupt_restore(
+        &interrupted_root,
+        &interrupted_path,
+        "task-recovery",
+        None,
+        None,
+    );
     let interrupted = frame(
         "task-recovery",
         "checkpoint_restore",
@@ -1018,7 +1037,7 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     );
     drop(store);
 
-    let candidate = interrupt_restore(&abandoned_root, &abandoned_path, "task-abandon", None);
+    let candidate = interrupt_restore(&abandoned_root, &abandoned_path, "task-abandon", None, None);
     assert!(!offline_task(
         &abandoned_path,
         "task-abandon",
@@ -1346,6 +1365,114 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         .is_empty());
     drop(store);
 
+    // History-only checkpoint, independently retained destination Git versions.
+    // Neither a captured source nor today's working tree may replace that choice.
+    let fresh = root.join("versioned-history");
+    aw_platform::ensure_private_dir(&fresh).unwrap();
+    let policy = approvals.join("versioned-history.json");
+    let mut config = approval(json!({
+        "version":2, "checkpoint":checkpoint, "destination_project":destination_project,
+        "binding":layout(&fresh), "destination_identity":identity(&fresh),
+        "repositories":[location], "baseline":baseline
+    }));
+    write_private(&policy, &config);
+    let denied = cross_rpc(&policy, std::slice::from_ref(&cross_request));
+    // Applied replay of an earlier request is factual, regardless of policy.
+    assert_eq!(reply(&denied, "cross-restore", "response"), &cross);
+    let substitute = frame(
+        "substitute",
+        "checkpoint_restore",
+        json!({"id":checkpoint,"project":destination_project}),
+    );
+    reply(&cross_rpc(&policy, &[substitute]), "substitute", "error");
+    assert_eq!(fs::read_dir(&fresh).unwrap().count(), 0);
+    config["checkpoint"] = json!(history.id);
+    fs::write(&policy, serde_json::to_vec(&config).unwrap()).unwrap();
+    let versioned = frame(
+        "versioned",
+        "checkpoint_restore",
+        json!({"id":history.id,"project":destination_project,"task":task}),
+    );
+    let result = cross_rpc(&policy, std::slice::from_ref(&versioned));
+    let applied = reply(&result, "versioned", "response");
+    assert_eq!(applied["source_coverage"], "none");
+    assert_eq!(applied["agent"]["admission"], "held");
+    assert_eq!(applied["agent"]["project"], destination_project);
+    require_redacted(applied);
+    assert_eq!(
+        fs::read(fresh.join("code/tracked")).unwrap(),
+        b"captured dirty version"
+    );
+    assert_eq!(
+        reply(&cross_rpc(&absent, &[versioned]), "versioned", "response"),
+        applied
+    );
+    let store = open();
+    let target = store
+        .agent_execution_binding(&actor, applied["agent"]["ref"].as_str().unwrap())
+        .unwrap();
+    let queue = store.actor_queue_list(&actor, target.session_id()).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].state, aw_store::QueueState::Pending);
+    drop(store);
+
+    for (id, mode) in [
+        ("versions-resume", "--agent-recover"),
+        ("versions-drop", "--agent-abandon"),
+    ] {
+        let target = root.join(id);
+        let path = approvals.join(format!("{id}.json"));
+        let candidate = interrupt_restore(
+            &target,
+            &path,
+            id,
+            Some(&destination_project),
+            Some(&baseline),
+        );
+        let reconcile = |path: &Path| {
+            offline(
+                "checkpoint-restore",
+                path,
+                &history.id,
+                id,
+                &[
+                    "--agent-rpc-request",
+                    mode,
+                    "--session-title",
+                    id,
+                    "--agent-project",
+                    &destination_project,
+                ],
+            )
+        };
+        let original = fs::read(&path).unwrap();
+        let mut changed: Value = serde_json::from_slice(&original).unwrap();
+        changed["baseline"]["anchors"][0]["access"] = json!(SourceAccess::ReadOnly);
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let denied = reconcile(&path);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("differs from original semantics"));
+        assert!(target.join("code/tracked").is_file());
+        fs::write(&path, original).unwrap();
+        let result = reconcile(&path);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        if mode == "--agent-recover" {
+            assert_eq!(value["sandbox_ref"], candidate.1);
+            assert_eq!(value["source_coverage"], "none");
+            assert_eq!(value["admission"], "held");
+        } else {
+            assert_eq!(value["status"], "rejected");
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        }
+        assert!(reconcile(&absent).status.success());
+        assert_eq!(git(&["rev-parse", &retention_ref]), captured_commit);
+    }
+
     // Original explicit destination is part of the exact Prepared task
     // receipt. Missing/changed destination cannot inspect or abandon it.
     let cross_pending_root = root.join("cross-project-pending");
@@ -1355,6 +1482,7 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         &cross_pending_path,
         "cross-pending",
         Some(&destination_project),
+        None,
     );
     let pending = frame(
         "cross-pending",

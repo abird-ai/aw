@@ -42,6 +42,27 @@ qualifies FD-transfer refusal, not cross-user custody.
 
 ---
 
+## Restore history with a retained Git baseline
+
+`aw rpc --agent-stdio --agent-actor-owner … --agent-checkpoint-restore-approval FILE`
+and offline `aw checkpoint-restore --state-dir STATE FILE CHECKPOINT REQUEST --agent-project PROJECT`
+use the same private host approval. Version 1 restores the exact captured
+sources. Version 2 selects **destination** versions for a history-only
+checkpoint. Include the original Store directory, ID and generation,
+manager, checkpoint, binding, destination identity and repositories, plus
+an explicit `destination_project` and the same required-only `baseline`
+SourceSet as a retained Git Sandbox creation. Supply that exact Project
+in the request. The destination must be private and in the same Domain.
+The host must independently protect the versions, backing repositories,
+approval and destination from other writers and aliases.
+
+The result reports the checkpoint's coverage (`none`), not the new
+Sandbox contents. A task stays pending on the held Agent. After loss,
+inspect with the original invocation and `--agent-recover`, or reconcile
+an unpublished candidate with `--agent-abandon`. For stdio requests add
+`--agent-rpc-request`. Repeat the original title and exact task bytes via
+`--agent-task-stdin` if supplied. Never resubmit under a fresh ID to recover.
+
 ## R12 — machine-readable stdout and stdio RPC
 
 For one model turn without human terminal output:

@@ -722,6 +722,18 @@ To wait on a typed checkpoint in Rust, use `store.events_read_typed(&mut reader,
 
 For a native Handler, call `reader.decode(&key, delivery.event.schema.as_ref(), delivery.event.data.as_ref())?` on an authorized delivery. If application deserialization withdraws the selected Event type, decoding returns an error rather than the typed value. An unrelated registration does not invalidate the key. This check neither undoes effects inside trusted Rust code nor advances the pending receipt.
 
+## Restore a versioned Git baseline
+
+Use `GitCheckpointRestoreHost::restore_versioned_baseline` for independently
+retained destination versions, not to replace captured checkpoint sources.
+On interruption use `resume_exact` or `abandon_exact` with the original
+`CheckpointRestoreRequest`, request ID and `CheckpointRestoreLayout`.
+`baseline: Some(set)` must match every original anchor, including access and
+checkpoint policy; `None` selects only captured sources. Inspection never
+rematerializes. The host supplies a fresh whole-layout fence through final
+settlement. Abandonment releases only private worktrees, not baseline refs.
+See [CLI approval and recovery](CLI.md#restore-history-with-a-retained-git-baseline).
+
 ## Native driver registration
 
 `aw_agent_core::ExtensionRegistry::register` can publish Source, Sandbox and Vault

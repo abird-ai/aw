@@ -53,6 +53,18 @@ pub struct CheckpointRestoreLayout<'a> {
     pub baseline: Option<SourceSet>,
 }
 
+impl CheckpointRestoreLayout<'_> {
+    fn canonicalize(&mut self, limit: SourceSetLimit) -> Result<()> {
+        if let Some(baseline) = &mut self.baseline {
+            limit.admit(baseline.anchors.len())?;
+            baseline
+                .anchors
+                .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        }
+        Ok(())
+    }
+}
+
 fn fingerprint<T: Serialize>(domain: &[u8], value: &T) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(domain);
@@ -870,21 +882,23 @@ fn restore_fingerprint(request: &CheckpointRestoreRequest, request_id: &str) -> 
     }
 }
 
-fn require_exact_captured_receipt(
+fn require_source_receipt(
     receipt: &ConstructionPreparation,
     fingerprint: &str,
-    layout: Option<&str>,
+    layout: Option<(&str, Option<&SourceSet>)>,
 ) -> Result<()> {
     if receipt.fingerprint != fingerprint
         || receipt.sources.is_none()
         || receipt.restore_boundary.as_ref().is_none_or(|boundary| {
-            layout.is_some_and(|expected| boundary.binding_digest != expected)
-                || boundary.baseline_sources.is_some()
-                || boundary.has_baseline_selection()
+            boundary.has_baseline_selection()
+                || layout.is_some_and(|(digest, baseline)| {
+                    boundary.binding_digest != digest
+                        || boundary.baseline_sources.as_ref() != baseline
+                })
         })
     {
         return Err(Error::Denied(
-            "captured restore request or layout differs from original semantics",
+            "source restore request or layout differs from original semantics",
         ));
     }
     Ok(())
@@ -1578,12 +1592,7 @@ impl SessionStore {
             let creator = user_for_principal(&tx, actor)?
                 .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
             require_new_request(&tx, &creator, request_id, &fingerprint)?;
-            if let Some(baseline) = &mut layout.baseline {
-                limit.admit(baseline.anchors.len())?;
-                baseline
-                    .anchors
-                    .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-            }
+            layout.canonicalize(limit)?;
             let registry = self.inner.source_drivers.reader()?;
             let observed = observe_prepared_in(
                 &tx,
@@ -1739,13 +1748,19 @@ impl SessionStore {
             &PreparedSourceSet,
         ) -> Result<Vec<RecoveryInspection<SourceBinding>>>,
     ) -> Result<InspectedCheckpointRestore<'_>> {
-        let fingerprint = restore_fingerprint(request, request_id)?;
-        let layout = binding_digest(binding)?;
-        self.recover_checkpoint_restore(actor, request_id, Some((&fingerprint, &layout)))?
-            .ok_or(Error::Conflict(
-                "checkpoint restore candidate already reconciled",
-            ))?
-            .inspect(inspect)
+        self.checkpoint_recover_restore_exact(
+            actor,
+            request,
+            request_id,
+            CheckpointRestoreLayout {
+                binding,
+                baseline: None,
+            },
+        )?
+        .ok_or(Error::Conflict(
+            "checkpoint restore candidate already reconciled",
+        ))?
+        .inspect(inspect)
     }
 
     /// Reconcile the original abandoned restore after a crash. Never steal
@@ -1771,6 +1786,27 @@ impl SessionStore {
         request: &CheckpointRestoreRequest,
         request_id: &str,
     ) -> Result<bool> {
+        self.replay_abandoned_source_restore(actor, request, request_id, true)
+    }
+
+    /// Terminal replay for either physical restore route. Never admits inspection
+    /// or cleanup; unresolved work still requires the exact approved layout.
+    pub fn checkpoint_replay_abandoned_source_restore(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+    ) -> Result<bool> {
+        self.replay_abandoned_source_restore(actor, request, request_id, false)
+    }
+
+    fn replay_abandoned_source_restore(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        captured_only: bool,
+    ) -> Result<bool> {
         let fingerprint = restore_fingerprint(request, request_id)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
@@ -1783,7 +1819,17 @@ impl SessionStore {
             request_id,
         )?
         .ok_or(Error::Denied("checkpoint restore receipt unavailable"))?;
-        require_exact_captured_receipt(&receipt, &fingerprint, None)?;
+        require_source_receipt(&receipt, &fingerprint, None)?;
+        if captured_only
+            && receipt
+                .restore_boundary
+                .as_ref()
+                .is_some_and(|b| b.baseline_sources.is_some())
+        {
+            return Err(Error::Denied(
+                "captured restore cannot select a destination baseline",
+            ));
+        }
         receipt.require_actor(&tx, actor)?;
         let reconciled = construction_receipt::is_reconciled_in(&tx, &receipt)?;
         if !reconciled && !receipt.state.unresolved() {
@@ -1805,19 +1851,44 @@ impl SessionStore {
         request_id: &str,
         reconcile: impl FnOnce(&SourceDriverRegistryReader, &SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<()> {
-        let fingerprint = restore_fingerprint(request, request_id)?;
-        let layout = binding_digest(binding)?;
-        match self.recover_checkpoint_restore(actor, request_id, Some((&fingerprint, &layout)))? {
+        match self.checkpoint_recover_restore_exact(
+            actor,
+            request,
+            request_id,
+            CheckpointRestoreLayout {
+                binding,
+                baseline: None,
+            },
+        )? {
             Some(restore) => restore.abandon(reconcile),
             None => Ok(()),
         }
+    }
+
+    /// Reclaim only this exact unresolved request, layout and retained versions.
+    /// None means original cleanup already settled; never plan or execute again.
+    pub fn checkpoint_recover_restore_exact(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        mut layout: CheckpointRestoreLayout<'_>,
+    ) -> Result<Option<PreparedCheckpointRestore<'_>>> {
+        let fingerprint = restore_fingerprint(request, request_id)?;
+        let digest = binding_digest(layout.binding)?;
+        layout.canonicalize(self.inner.source_limit)?;
+        self.recover_checkpoint_restore(
+            actor,
+            request_id,
+            Some((&fingerprint, &digest, layout.baseline.as_ref())),
+        )
     }
 
     fn recover_checkpoint_restore(
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        exact_captured: Option<(&str, &str)>,
+        exact: Option<(&str, &str, Option<&SourceSet>)>,
     ) -> Result<Option<PreparedCheckpointRestore<'_>>> {
         label(request_id, 256)?;
         if self.inner.mode != crate::StoreMode::OwnerLock {
@@ -1837,8 +1908,8 @@ impl SessionStore {
                 request_id,
             )?
             .ok_or(Error::Denied("checkpoint restore receipt unavailable"))?;
-            if let Some((fingerprint, layout)) = exact_captured {
-                require_exact_captured_receipt(&receipt, fingerprint, Some(layout))?;
+            if let Some((fingerprint, digest, baseline)) = exact {
+                require_source_receipt(&receipt, fingerprint, Some((digest, baseline)))?;
             }
             if construction_receipt::is_reconciled_in(&tx, &receipt)? {
                 return Ok(None);

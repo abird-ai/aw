@@ -4,8 +4,8 @@ pub(crate) use crate::private_approval::{
     canonical_private_directory, lock_private_approval, open_private_approval, overlaps,
 };
 use aw::{Error, Result};
-use aw_agent_core::validate_source_set_hard_limit;
-use aw_git::source_driver::{GitRestoreLocation, GitSourceLocation};
+use aw_agent_core::{validate_source_set_hard_limit, CheckpointPolicy, SourceCoverage, SourceSet};
+use aw_git::source_driver::{GitRestoreLocation, GitSourceAnchor, GitSourceLocation};
 use aw_host::source_checkpoint::GitRestoreFence;
 use aw_platform::DirectoryIdentity;
 use aw_store::SessionStore;
@@ -30,6 +30,41 @@ pub(crate) fn validate_named_locations(sources: &mut [GitSourceLocation]) -> Res
     sources.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     if sources.windows(2).any(|pair| pair[0].name == pair[1].name) {
         return Err(Error::Denied("duplicate Git source approval"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_retained_baseline(
+    baseline: &mut SourceSet,
+    repositories: &mut [GitSourceLocation],
+) -> Result<()> {
+    // Only the explicit complete retained-version Git baseline. No
+    // ambient HEAD selection, ephemeral fallback or new retention effect.
+    baseline.validate()?;
+    if baseline.coverage != SourceCoverage::Selected
+        || baseline
+            .anchors
+            .iter()
+            .any(|anchor| anchor.checkpoint_policy != CheckpointPolicy::Required)
+    {
+        return Err(Error::Denied(
+            "baseline requires explicitly selected required retained versions",
+        ));
+    }
+    baseline
+        .anchors
+        .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    validate_named_locations(repositories)?;
+    if repositories.len() != baseline.anchors.len() {
+        return Err(Error::Denied(
+            "baseline approval must cover the complete named source set",
+        ));
+    }
+    for (anchor, location) in baseline.anchors.iter().zip(repositories.iter()) {
+        let anchor = GitSourceAnchor::try_from(anchor)?;
+        if anchor.name != location.name {
+            return Err(Error::Denied("baseline approval names another source"));
+        }
     }
     Ok(())
 }

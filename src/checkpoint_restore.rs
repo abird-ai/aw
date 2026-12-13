@@ -1,16 +1,16 @@
-//! Offline captured-source restore under an independently selected Git
+//! Offline captured-source or retained-baseline restore under an independently selected Git
 //! administrative and destination-layout approval. Never activates an Agent.
 use crate::git_maintenance::{
     open_private_approval, pin_named_layout, require_existing_store, require_named_destination,
-    require_store_scope, validate_named_locations, PinnedGitLayout,
+    require_store_scope, validate_named_locations, validate_retained_baseline, PinnedGitLayout,
 };
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{DriverKey, SourceSet};
 use aw_git::source_driver::{GitSourceAnchor, GitSourceDriver, GitSourceLocation};
 use aw_host::source_checkpoint::GitCheckpointRestoreHost;
 use aw_store::{
-    AgentHistoryForkAccess, CheckpointRestoreRequest, CheckpointRestoreResult, SessionBinding,
-    SessionStore,
+    AgentHistoryForkAccess, CheckpointRestoreLayout, CheckpointRestoreRequest,
+    CheckpointRestoreResult, SessionBinding, SessionStore,
 };
 use serde::Deserialize;
 use std::{
@@ -79,6 +79,9 @@ struct Config {
     // An explicit selection authorizes this exact destination and no other.
     #[serde(default)]
     destination_project: Option<String>,
+    // V2 selects independently retained destination versions, never a
+    // replacement for sources captured by the checkpoint.
+    baseline: Option<SourceSet>,
     binding: SessionBinding,
     destination_identity: (u64, u64),
     repositories: Vec<GitSourceLocation>,
@@ -101,8 +104,14 @@ impl Approval {
             .parent()
             .ok_or(Error::Denied("restore approval directory required"))?;
         let (lease, mut config): (_, Config) = open_private_approval(path)?;
-        if config.version != 1
-            || &config.manager != actor
+        if !matches!(
+            (
+                config.version,
+                config.baseline.is_some(),
+                config.destination_project.is_some()
+            ),
+            (1, false, _) | (2, true, true)
+        ) || &config.manager != actor
             || config.checkpoint != request.checkpoint
             || config.destination_project != request.project
         {
@@ -136,17 +145,28 @@ impl Approval {
             &config.store_directory,
             directory,
         )?;
-        validate_named_locations(&mut config.repositories)?;
-        if config.repositories.is_empty() {
-            return Err(Error::Denied(
-                "captured restore requires approved Git sources",
-            ));
+        if let Some(baseline) = &mut config.baseline {
+            validate_retained_baseline(baseline, &mut config.repositories)?;
+        } else {
+            validate_named_locations(&mut config.repositories)?;
+            if config.repositories.is_empty() {
+                return Err(Error::Denied(
+                    "captured restore requires approved Git sources",
+                ));
+            }
         }
         Ok(Self {
             config,
             directory: directory.to_owned(),
             _lease: lease,
         })
+    }
+
+    fn layout(&self) -> CheckpointRestoreLayout<'_> {
+        CheckpointRestoreLayout {
+            binding: &self.config.binding,
+            baseline: self.config.baseline.clone(),
+        }
     }
 
     fn fence(
@@ -164,13 +184,22 @@ impl Approval {
                 "restore approval differs from exact captured source set",
             ));
         }
-        // Check the whole original anchor set before probing physical paths.
-        for (anchor, location) in anchors.anchors.iter().zip(&c.repositories) {
-            let anchor = GitSourceAnchor::try_from(anchor)?;
-            if anchor.name != location.name || anchor.checkpoint_id != c.checkpoint {
+        // Compare complete versions for destination policy. Captured
+        // sources must instead belong to this exact checkpoint.
+        if let Some(baseline) = &c.baseline {
+            if anchors != baseline {
                 return Err(Error::Denied(
-                    "restore approval names another captured source",
+                    "restore baseline differs from approved versions",
                 ));
+            }
+        } else {
+            for (anchor, location) in anchors.anchors.iter().zip(&c.repositories) {
+                let anchor = GitSourceAnchor::try_from(anchor)?;
+                if anchor.name != location.name || anchor.checkpoint_id != c.checkpoint {
+                    return Err(Error::Denied(
+                        "restore approval names another captured source",
+                    ));
+                }
             }
         }
         pin_named_layout(
@@ -215,12 +244,21 @@ pub(crate) fn restore(
     let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
     let host = GitCheckpointRestoreHost::new(store, &handle);
     if recover {
-        host.resume_captured_exact(
+        host.resume_exact(
             actor,
             request,
             request_id,
-            &approval.config.binding,
+            approval.layout(),
             |layout, anchors, _| approval.fence(layout, anchors, true),
+        )
+    } else if let Some(baseline) = &approval.config.baseline {
+        host.restore_versioned_baseline(
+            actor,
+            request,
+            request_id,
+            "local",
+            || Ok((approval.config.binding.clone(), baseline.clone())),
+            |layout, anchors| approval.fence(layout, anchors, false),
         )
     } else {
         host.restore(
@@ -244,16 +282,16 @@ pub(crate) fn abandon(
     request_id: &str,
 ) -> Result<()> {
     require_offline_request(request)?;
-    if store.checkpoint_replay_abandoned_captured_restore(actor, request, request_id)? {
+    if store.checkpoint_replay_abandoned_source_restore(actor, request, request_id)? {
         return Ok(());
     }
     let approval = Approval::open(store, actor, request, path)?;
     let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
-    GitCheckpointRestoreHost::new(store, &handle).abandon_captured_exact(
+    GitCheckpointRestoreHost::new(store, &handle).abandon_exact(
         actor,
         request,
         request_id,
-        &approval.config.binding,
+        approval.layout(),
         |anchors, _| approval.fence(&approval.config.binding, anchors, true),
     )
 }

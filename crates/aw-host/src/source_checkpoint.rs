@@ -773,7 +773,16 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         layout: &SessionBinding,
         authorize: impl FnOnce(&SessionBinding, &SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
-        self.resume_in(actor, request_id, layout, None, authorize)
+        self.resume_in(
+            actor,
+            request_id,
+            CheckpointRestoreLayout {
+                binding: layout,
+                baseline: None,
+            },
+            None,
+            authorize,
+        )
     }
 
     /// Exact captured-source request and layout recovery; no alternate
@@ -786,6 +795,27 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         layout: &SessionBinding,
         authorize: impl FnOnce(&SessionBinding, &SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
+        self.resume_exact(
+            actor,
+            request,
+            request_id,
+            CheckpointRestoreLayout {
+                binding: layout,
+                baseline: None,
+            },
+            authorize,
+        )
+    }
+
+    /// Inspect only the original captured or independently versioned restore.
+    pub fn resume_exact<F: GitRestoreFence>(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        layout: CheckpointRestoreLayout<'_>,
+        authorize: impl FnOnce(&SessionBinding, &SourceSet, &PreparedSourceSet) -> Result<F>,
+    ) -> Result<CheckpointRestoreResult> {
         self.resume_in(actor, request_id, layout, Some(request), authorize)
     }
 
@@ -793,10 +823,11 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        layout: &SessionBinding,
+        selection: CheckpointRestoreLayout<'_>,
         request: Option<&CheckpointRestoreRequest>,
         authorize: impl FnOnce(&SessionBinding, &SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
+        let layout = selection.binding;
         let mut fence = None;
         let inspector = |registry: &aw_agent_core::SourceDriverRegistryReader,
                          anchors: &SourceSet,
@@ -813,9 +844,16 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             )
         };
         let inspected = match request {
-            Some(request) => self.store.checkpoint_inspect_captured_restore_exact(
-                actor, request, layout, request_id, inspector,
-            ),
+            Some(request) => {
+                let prepared = self
+                    .store
+                    .checkpoint_recover_restore_exact(actor, request, request_id, selection)?
+                    .ok_or(Error::Conflict(
+                        "checkpoint restore candidate already reconciled",
+                    ))?;
+                prepared.revalidate(layout)?;
+                prepared.inspect(inspector)
+            }
             None => self
                 .store
                 .checkpoint_inspect_restore(actor, request_id, inspector),
@@ -868,6 +906,27 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         layout: &SessionBinding,
         authorize: impl FnOnce(&SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<()> {
+        self.abandon_exact(
+            actor,
+            request,
+            request_id,
+            CheckpointRestoreLayout {
+                binding: layout,
+                baseline: None,
+            },
+            authorize,
+        )
+    }
+
+    /// Release only the unpublished materializations, never baseline refs.
+    pub fn abandon_exact<F: GitRestoreFence>(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+        layout: CheckpointRestoreLayout<'_>,
+        authorize: impl FnOnce(&SourceSet, &PreparedSourceSet) -> Result<F>,
+    ) -> Result<()> {
         self.abandon_in(actor, request_id, Some((request, layout)), authorize)
     }
 
@@ -875,7 +934,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        exact: Option<(&CheckpointRestoreRequest, &SessionBinding)>,
+        exact: Option<(&CheckpointRestoreRequest, CheckpointRestoreLayout<'_>)>,
         authorize: impl FnOnce(&SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<()> {
         let mut fence = None;
@@ -892,9 +951,13 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             )
         };
         match exact {
-            Some((request, layout)) => self.store.checkpoint_abandon_captured_restore_exact(
-                actor, request, layout, request_id, reconcile,
-            ),
+            Some((request, layout)) => match self
+                .store
+                .checkpoint_recover_restore_exact(actor, request, request_id, layout)?
+            {
+                Some(prepared) => prepared.abandon(reconcile),
+                None => Ok(()),
+            },
             None => self
                 .store
                 .checkpoint_abandon_restore(actor, request_id, reconcile),

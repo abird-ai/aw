@@ -66,9 +66,9 @@ pub(crate) struct Approvals {
     /// Private git-native.json directory independently authorizing Git capture.
     #[arg(long = "checkpoint-capture-root", requires = "rpc_actor_owner")]
     pub checkpoint_capture_root: Option<PathBuf>,
-    /// Private exact captured-source restore approval for the current
-    /// destination Project. Optional initial task remains held until
-    /// independently authorized source execution is opened.
+    /// Private Git restore approval: captured sources (v1) or an explicit
+    /// retained destination baseline for history only (v2). Tasks stay held
+    /// until separately authorized source execution is opened.
     #[arg(
         long = "checkpoint-restore-approval",
         requires = "rpc_actor_owner",
