@@ -24,7 +24,7 @@ pub use restore::{
     InspectedCheckpointRestore, PreparedCheckpointRestore,
 };
 pub use retirement::CheckpointDeleteOutcome;
-pub(crate) use retirement::RETENTION_CLEANUP_PREFIX;
+pub(crate) use retirement::{check_retired_hazards_in, RETENTION_CLEANUP_PREFIX};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

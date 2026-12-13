@@ -3421,6 +3421,37 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fixture_fail_source_release;")
             .unwrap();
+        // Cold maintenance can withdraw an independent definition, but
+        // neither replace Git nor consume a pending source mutation.
+        let check_hazard = || {
+            let definitions = SourceDriverRegistry::new();
+            let git = replacement().register(&definitions).unwrap();
+            let unused = definitions
+                .register(
+                    aw_agent_core::DriverKey::builtin("unused").unwrap(),
+                    git.schemas(),
+                    replacement(),
+                )
+                .unwrap();
+            let rev = definitions.revision().unwrap();
+            let mut owner = SessionStore::open_with_sources(&state, definitions, limit).unwrap();
+            assert!(matches!(
+                owner.replace_compatible_source_driver(
+                    &git,
+                    git.schemas(),
+                    replacement(),
+                    Some(rev)
+                ),
+                Err(aw_agent_core::Error::Conflict(
+                    "unresolved source mutation custody prevents registry maintenance"
+                ))
+            ));
+            assert_eq!(
+                owner.remove_source_driver(&unused, Some(rev)).unwrap(),
+                rev + 1
+            );
+        };
+        check_hazard();
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
         // A different source cannot recover the unresolved original claim.
@@ -3900,37 +3931,7 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fixture_fail_replacement;")
             .unwrap();
-        // Cold maintenance can withdraw an independent definition, but
-        // neither replace Git nor consume an outstanding attachment.
-        let check_attachment_hazard = || {
-            let definitions = SourceDriverRegistry::new();
-            let git = replacement().register(&definitions).unwrap();
-            let unused = definitions
-                .register(
-                    aw_agent_core::DriverKey::builtin("unused").unwrap(),
-                    git.schemas(),
-                    replacement(),
-                )
-                .unwrap();
-            let rev = definitions.revision().unwrap();
-            let mut owner = SessionStore::open_with_sources(&state, definitions, limit).unwrap();
-            assert!(matches!(
-                owner.replace_compatible_source_driver(
-                    &git,
-                    git.schemas(),
-                    replacement(),
-                    Some(rev)
-                ),
-                Err(aw_agent_core::Error::Conflict(
-                    "unresolved source mutation custody prevents registry maintenance"
-                ))
-            ));
-            assert_eq!(
-                owner.remove_source_driver(&unused, Some(rev)).unwrap(),
-                rev + 1
-            );
-        };
-        check_attachment_hazard();
+        check_hazard();
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
         let replaced = host
@@ -4179,7 +4180,7 @@ mod tests {
             )
             .is_err());
         drop(missing);
-        check_attachment_hazard();
+        check_hazard();
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
         let last = host
@@ -4575,6 +4576,11 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fixture_fail_retirement;")
             .unwrap();
+        drop(store);
+        check_hazard();
+        let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
+        let host = GitCheckpointRestoreHost::new(&store, &driver);
+        let capture_host = GitCheckpointCaptureHost::new(&store, &driver);
         capture_host
             .reconcile_retired(&actor, &request.checkpoint, |_| {
                 Ok(capture_fence(capture_locations(), 4, 0))
@@ -4621,6 +4627,7 @@ mod tests {
             .is_err());
         drop(store);
 
+        check_hazard();
         // The original Applied descriptors and closed binding set survive
         // restart, retirement and a lower new-admission limit.
         let store =

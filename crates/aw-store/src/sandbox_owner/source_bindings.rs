@@ -774,6 +774,55 @@ fn require_unshared_materializations_in(
     Ok(())
 }
 
+fn cleanup_id(sandbox: &str) -> String {
+    format!(
+        "{RETENTION_CLEANUP_PREFIX}{:x}",
+        Sha256::digest(sandbox.as_bytes())
+    )
+}
+
+pub(crate) fn check_retained_hazards_in(
+    c: &Connection,
+    driver: &DriverKey,
+    hazards: &mut crate::source_barrier::RetainedHazards,
+) -> Result<()> {
+    let mut query = db(c.prepare(
+        "SELECT sandbox_id,lifecycle FROM sandboxes_current s
+         WHERE ((lifecycle='closed' AND ?1) OR (lifecycle='open' AND ?2))
+           AND EXISTS(SELECT 1 FROM sandbox_source_bindings_current b WHERE b.sandbox_id=s.sandbox_id)",
+    ))?;
+    let mut rows = db(query.query(params![
+        hazards.has(RETENTION_CLEANUP_PREFIX),
+        hazards.has(SOURCE_RELEASE_PREFIX)
+    ]))?;
+    let independent = |bindings: &[VersionedSourceBinding]| {
+        if bindings.iter().any(|b| &b.binding.driver == driver) {
+            return Ok(None);
+        }
+        SourceMutationSet::from_binding_refs(bindings.iter().map(|b| &b.binding)).map(Some)
+    };
+    while let Some(row) = db(rows.next())? {
+        let sandbox: String = db(row.get(0))?;
+        if db(row.get::<_, String>(1))? == "closed" {
+            hazards.check(c, &cleanup_id(&sandbox), || {
+                let (_, bindings) = closed_retained_in(c, &sandbox)?;
+                // Closed retention also covers metadata-only layouts.
+                release::managed_preparations_in(c, &sandbox, &bindings)?;
+                independent(&bindings)
+            })?;
+        } else {
+            let (snapshot, bindings) = retained_in(c, &sandbox)?;
+            if let Some(sources) = release::managed_preparations_in(c, &sandbox, &bindings)? {
+                for source in sources {
+                    let id = release::prepare_id(&sandbox, &source, snapshot.rev)?;
+                    hazards.check(c, &id, || independent(&bindings))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn closed_cleanup_inputs_in(
     store: &SessionStore,
     c: &Connection,
@@ -932,10 +981,7 @@ impl SessionStore {
                 "retention cleanup requires exact canonical Sandbox",
             ));
         }
-        let prepare_id = format!(
-            "{RETENTION_CLEANUP_PREFIX}{:x}",
-            Sha256::digest(sandbox.as_bytes())
-        );
+        let prepare_id = cleanup_id(&sandbox);
         let (original, bindings) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction())?;

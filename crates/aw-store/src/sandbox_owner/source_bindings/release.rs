@@ -156,13 +156,20 @@ impl SandboxSourceRelease {
     }
 
     fn prepare_id(&self) -> Result<String> {
-        // All old bindings and their revision remain until settlement.
-        Ok(format!(
-            "{SOURCE_RELEASE_PREFIX}{}:{}",
-            self.event_id()?,
-            self.layout.snapshot.rev
-        ))
+        prepare_id(
+            &self.layout.snapshot.canonical_ref,
+            &self.layout.preparations[self.selected],
+            self.layout.snapshot.rev,
+        )
     }
+}
+
+// All old bindings and their revision remain until settlement.
+pub(super) fn prepare_id(sandbox: &str, source: &NamedPreparedSource, rev: u64) -> Result<String> {
+    Ok(format!(
+        "{SOURCE_RELEASE_PREFIX}{}:{rev}",
+        release_event_id(sandbox, source)?
+    ))
 }
 
 pub(super) fn observe_managed_in(

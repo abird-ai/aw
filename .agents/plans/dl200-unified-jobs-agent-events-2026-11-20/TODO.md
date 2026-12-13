@@ -2246,6 +2246,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **14 December, retained cleanup hazards:** match one immutable
+    retired checkpoint and anchor set, closed Sandbox layout, or open
+    Sandbox revision and exact Applied release recipe. Stream owning rows
+    only for outstanding cleanup families. Duplicate, missing or incomplete
+    matches block globally. No new cleanup grant, retry or receipt.
+    Real Git: after named release and checkpoint publication faults and
+    partial closed-Sandbox cleanup, fresh owners withdrew an unrelated
+    driver but refused compatible Git replacement. Original recovery
+    preserved sibling edits and user work. Locked/offline: 3 Host and
+    13 Store passed; strict affected Clippy and workspace format passed.
   - **14 December, interrupted Tool and Graph hazards:** share the original
     closed-Run and Input checks with reconciliation. Match lease holder,
     journal claim and terminal evidence, exact Agent/Sandbox and complete

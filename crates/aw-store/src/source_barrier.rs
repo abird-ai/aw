@@ -120,8 +120,6 @@ impl SourceMutationSet {
 /// complete hazard attributable to original typed custody. A
 /// preparation ID alone is insufficient: a standalone barrier can reuse it.
 pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKey) -> Result<()> {
-    let blocked =
-        || Error::Conflict("unresolved source mutation custody prevents registry maintenance");
     let store = StoreScope::load(c)?;
     let mut groups = db(c.prepare(
         "SELECT l.run_id,count(*),count(DISTINCT l.holder_process_id),
@@ -139,33 +137,94 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         i64::MAX,
         store.id().as_str()
     ]))?;
-    let mut exact = db(c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
-         WHERE scope_kind='execution' AND scope_key=?1 AND run_id=?2 AND state='hazard')",
-    ))?;
+    let mut retained = RetainedHazards::default();
     while let Some(row) = db(rows.next())? {
-        let id = db(row.get::<_, Option<String>>(0))?.ok_or_else(blocked)?;
+        let id = db(row.get::<_, Option<String>>(0))?.ok_or_else(maintenance_blocked)?;
         let count: usize = db(row.get(1))?;
         if db(row.get::<_, usize>(2))? != 1 || db(row.get::<_, usize>(3))? != count {
-            return Err(blocked());
+            return Err(maintenance_blocked());
+        }
+        if retention_claim(&id) {
+            retained.0.insert(id, Some(count));
+            continue;
         }
         let set = if id.starts_with(crate::sandbox_owner::JOURNALED_SOURCE_EFFECT_PREFIX) {
             let holder: String = db(row.get(4))?;
             crate::sandbox_owner::independent_effect_mutation_in(c, &id, &holder, driver)?
-                .ok_or_else(blocked)?
+                .ok_or_else(maintenance_blocked)?
         } else {
-            independent_construction_in(c, &id, driver)?.ok_or_else(blocked)?
+            independent_construction_in(c, &id, driver)?.ok_or_else(maintenance_blocked)?
         };
-        if set.scopes.len() != count {
-            return Err(blocked());
-        }
-        for scope in set.scopes {
-            if !db(exact.query_row([&scope, &id], |row| row.get::<_, bool>(0)))? {
-                return Err(blocked());
-            }
+        require_exact_hazard_in(c, &id, count, set)?;
+    }
+    if retained.has(crate::checkpoint_owner::RETENTION_CLEANUP_PREFIX) {
+        crate::checkpoint_owner::check_retired_hazards_in(c, driver, &mut retained)?;
+    }
+    if retained.has(crate::sandbox_owner::RETENTION_CLEANUP_PREFIX)
+        || retained.has(crate::sandbox_owner::SOURCE_RELEASE_PREFIX)
+    {
+        crate::sandbox_owner::source_bindings::check_retained_hazards_in(c, driver, &mut retained)?;
+    }
+    if retained.0.values().any(Option::is_some) {
+        return Err(maintenance_blocked());
+    }
+    Ok(())
+}
+
+fn retention_claim(id: &str) -> bool {
+    id.starts_with(crate::checkpoint_owner::RETENTION_CLEANUP_PREFIX)
+        || id.starts_with(crate::sandbox_owner::RETENTION_CLEANUP_PREFIX)
+        || id.starts_with(crate::sandbox_owner::SOURCE_RELEASE_PREFIX)
+}
+
+fn maintenance_blocked() -> Error {
+    Error::Conflict("unresolved source mutation custody prevents registry maintenance")
+}
+
+fn require_exact_hazard_in(
+    c: &Connection,
+    id: &str,
+    count: usize,
+    set: SourceMutationSet,
+) -> Result<()> {
+    if set.scopes.len() != count {
+        return Err(maintenance_blocked());
+    }
+    let mut exact = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key=?1 AND run_id=?2 AND state='hazard')",
+    ))?;
+    for scope in set.scopes {
+        if !db(exact.query_row([scope.as_str(), id], |row| row.get::<_, bool>(0)))? {
+            return Err(maintenance_blocked());
         }
     }
     Ok(())
+}
+
+/// Retention identities are one-way digests. Stream each original owner
+/// once; retain counts only for outstanding groups. None = matched once.
+#[derive(Default)]
+pub(crate) struct RetainedHazards(std::collections::BTreeMap<String, Option<usize>>);
+
+impl RetainedHazards {
+    pub(crate) fn has(&self, prefix: &str) -> bool {
+        self.0.keys().any(|id| id.starts_with(prefix))
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        c: &Connection,
+        id: &str,
+        resolve: impl FnOnce() -> Result<Option<SourceMutationSet>>,
+    ) -> Result<()> {
+        let Some(count) = self.0.get_mut(id) else {
+            return Ok(());
+        };
+        let count = count.take().ok_or_else(maintenance_blocked)?;
+        let set = resolve()?.ok_or_else(maintenance_blocked)?;
+        require_exact_hazard_in(c, id, count, set)
+    }
 }
 
 fn independent_construction_in(
@@ -352,9 +411,7 @@ impl SessionStore {
         prepare_id: &str,
     ) -> Result<SourceMutationBarrier> {
         if prepare_id.starts_with(crate::sandbox_owner::JOURNALED_SOURCE_EFFECT_PREFIX)
-            || prepare_id.starts_with(crate::checkpoint_owner::RETENTION_CLEANUP_PREFIX)
-            || prepare_id.starts_with(crate::sandbox_owner::RETENTION_CLEANUP_PREFIX)
-            || prepare_id.starts_with(crate::sandbox_owner::SOURCE_RELEASE_PREFIX)
+            || retention_claim(prepare_id)
         {
             return Err(Error::Denied(
                 "reserved source claims require their original owner",

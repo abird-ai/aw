@@ -1121,6 +1121,11 @@ in the current Store generation, a complete hazard set and original evidence:
   closed Run, exact Input, journal claim and terminal evidence, unchanged
   Agent–Sandbox binding and complete source set. A closed Run is **not**
   physical settlement. Recover the original effect separately.
+- Cleanup: match the retained anchors of a retired checkpoint or the
+  full retained layout of a closed Sandbox. Named release requires the
+  original Applied materialization and exact open Sandbox revision.
+  Sibling bindings stay pinned. Maintenance neither retries physical
+  cleanup nor releases the mutation barrier.
 
 Active, raw, partial or otherwise unattributed leases block all driver
 changes. An empty dependency list is not clearance.

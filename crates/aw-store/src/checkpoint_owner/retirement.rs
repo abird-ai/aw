@@ -108,6 +108,31 @@ fn cleanup_inputs_in(
     Ok(Some((set, writer)))
 }
 
+pub(crate) fn check_retired_hazards_in(
+    c: &Connection,
+    driver: &aw_agent_core::DriverKey,
+    hazards: &mut crate::source_barrier::RetainedHazards,
+) -> Result<()> {
+    let mut query = db(c.prepare(
+        "SELECT checkpoint_id FROM checkpoints WHERE lifecycle='retired'
+         AND EXISTS(SELECT 1 FROM checkpoint_sources s WHERE s.checkpoint_id=checkpoints.checkpoint_id)",
+    ))?;
+    let mut rows = db(query.query([]))?;
+    while let Some(row) = db(rows.next())? {
+        let checkpoint: String = db(row.get(0))?;
+        hazards.check(c, &cleanup_id(&checkpoint), || {
+            let Some(set) = retained_in(c, &row_in(c, &checkpoint)?)? else {
+                return Ok(None);
+            };
+            if set.anchors.iter().any(|a| &a.driver == driver) {
+                return Ok(None);
+            }
+            SourceMutationSet::from_anchors(&set.anchors).map(Some)
+        })?;
+    }
+    Ok(())
+}
+
 fn cleanup_id(checkpoint: &str) -> String {
     format!(
         "{RETENTION_CLEANUP_PREFIX}{:x}",
