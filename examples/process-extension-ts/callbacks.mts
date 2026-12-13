@@ -66,7 +66,9 @@ function toolList(value: unknown, view: ToolView): ToolPins {
 function samePin(pin: DefinitionPin<"tool" | "event">, echoed: DefinitionPin<"tool" | "event">) {
   return Object.entries(pin).every(([key, value]) => object(echoed)[key] === value);
 }
-export type CallbackContext = {
+/** Local time estimate only. The host enforces its original absolute deadline. */
+export type CallbackClock = { remainingMs(): number };
+export type CallbackContext = CallbackClock & {
   tools: Record<ToolView, () => Promise<ToolPins>> & {
     setVisible(tools: ToolPins): Promise<void>;
     call(pin: DefinitionPin<"tool">, args: ObjectValue): Promise<{
@@ -187,14 +189,18 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
 }
 
 type PortlessMember<T, R> = Omit<TypedCallback<T>, "requested_ports" | "run"> & {
-  run: (value: T) => R | Promise<R>;
+  run: (value: T, clock: CallbackClock) => R | Promise<R>;
 };
 
 function portless<T>(role: Gate | "tool" | "view" | "ui", member: PortlessMember<T, string>) {
   fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
   const { run } = member;
   check(typeof run === "function");
-  return defineCallback(role, { ...member, requested_ports: [], run: (value) => run(value) });
+  return defineCallback(role, {
+    ...member,
+    requested_ports: [],
+    run: (value, { remainingMs }) => run(value, { remainingMs }),
+  });
 }
 
 export function defineAgentTool<T>(member: PortlessMember<T, string>) {
@@ -345,6 +351,7 @@ async function drive(
     const inspect = (view: ToolView) =>
       request("tools_inspect", `ctx.tools.${view}`, {}, (value) => toolList(value, view));
     const ctx: CallbackContext = {
+      remainingMs: () => live ? Math.max(0, Math.floor(end - performance.now())) : 0,
       tools: {
         registered: () => inspect("registered"),
         callable: () => inspect("callable"),

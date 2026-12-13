@@ -1,4 +1,30 @@
 //! Cooperative local cancellation with a clonable signal; no task is spawned.
+use std::future::Future;
+use tokio::time::Instant;
+
+tokio::task_local! {
+    static DEADLINE: Instant;
+}
+
+/// Earliest Agent limit while polling inline work. Not a grant, a timer
+/// for detached work, or a substitute for the owner's cancellation.
+pub fn current_deadline() -> Option<Instant> {
+    DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+fn within<F: Future>(deadline: Instant, work: F) -> impl Future<Output = F::Output> {
+    let limit = current_deadline().map_or(deadline, |outer| outer.min(deadline));
+    DEADLINE.scope(limit, work)
+}
+
+/// Keep the caller's timer and expose its absolute bound to inline callbacks.
+pub(crate) fn timeout_at<F: Future>(
+    deadline: Instant,
+    work: F,
+) -> impl Future<Output = Result<F::Output, tokio::time::error::Elapsed>> {
+    tokio::time::timeout_at(deadline, within(deadline, work))
+}
+
 #[derive(Debug, Clone)]
 pub struct CancellationToken {
     signal: tokio::sync::watch::Sender<bool>,
@@ -81,7 +107,7 @@ impl<C: std::future::Future<Output = ()>> ExecutionWindow<'_, C> {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(crate::Error::Timeout);
                 }
-                work.await
+                within(deadline, work).await
             } => result,
         }
     }

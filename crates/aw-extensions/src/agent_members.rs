@@ -1,6 +1,6 @@
 //! Trusted ABI 3 Agent callbacks. Registration is inert; Agent binding selects
 //! Hook disclosures. A Tool still needs its exact independent source grant.
-use super::{callback::Callback, scoped_tool_name, ProcessInvocation, REQUEST_TIMEOUT};
+use super::{callback::Callback, scoped_tool_name, ProcessInvocation};
 use aw_agent_core::{
     extension::{Hook, HookContext, HookEvent, HookFuture},
     extension_registry::authoring::PreparedExtensionTool,
@@ -70,10 +70,7 @@ impl AsyncView for ProcessAgentView {
             "admission": resource.admission,
         }))
         .map_err(|_| ViewFailure::StaleSchema)?;
-        let call = ProcessInvocation {
-            deadline: query.deadline,
-            ..invocation(&query.cancellation)
-        };
+        let call = invocation(query.deadline, &query.cancellation);
         match self.0.invoke(call.into(), input).await {
             Ok(Ok(body)) => match body.into_value() {
                 Value::String(value) => Ok(value),
@@ -130,10 +127,7 @@ mod status {
             }
             let body = Body::new(json!({"slot":slot, "status":input.status}))
                 .map_err(|_| RegistryError::InvalidContribution)?;
-            let call = ProcessInvocation {
-                deadline: input.deadline,
-                ..invocation(&input.cancellation)
-            };
+            let call = invocation(input.deadline, &input.cancellation);
             let text = self
                 .0
                 .invoke(call.into(), body)
@@ -159,9 +153,15 @@ pub(super) fn model_name(pin: &DefinitionRef) -> Result<String> {
     scoped_tool_name(pin.owner.as_str(), pin.id.as_str())
 }
 
-fn invocation(cancellation: &CancellationToken) -> ProcessInvocation<'_> {
+fn agent_deadline() -> Result<Instant> {
+    aw_agent_core::cancellation::current_deadline().ok_or(Error::Denied(
+        "Process Agent callback requires a dispatch deadline",
+    ))
+}
+
+fn invocation(deadline: Instant, cancellation: &CancellationToken) -> ProcessInvocation<'_> {
     ProcessInvocation {
-        deadline: Instant::now() + REQUEST_TIMEOUT,
+        deadline,
         cancellation,
         nested_calls: 0,
         setting: None,
@@ -229,7 +229,7 @@ impl Tool for ProcessTool {
             ctx.check_cancellation()?;
             let input =
                 Body::new(args.clone()).map_err(|_| Error::Limit("invalid Process Tool input"))?;
-            let call = invocation(&ctx.cancellation);
+            let call = invocation(agent_deadline()?, &ctx.cancellation);
             let output = tokio::select! {
                 biased;
                 _ = ctx.cancelled() => return Err(Error::Cancelled),
@@ -288,7 +288,7 @@ impl Hook for ProcessAgentHook {
             let cancellation = CancellationToken::new();
             let verdict = self
                 .callback
-                .invoke(invocation(&cancellation).into(), input)
+                .invoke(invocation(agent_deadline()?, &cancellation).into(), input)
                 .await?
                 .map_err(fault)?;
             if verdict.get() != "allow" {

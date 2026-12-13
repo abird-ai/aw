@@ -50,6 +50,12 @@ same-ID Action in one `serveMembers` offer. Use a synchronous parser before
 `"allow"` or `"veto"`. No ports are available to either. The Action is a
 separate host callback, not an implicit model Tool.
 
+`run(value, clock)` can consult `clock.remainingMs()` on a Tool, gate,
+View or status renderer. Actions and Handlers expose the same method on
+their context. This is a local estimate, zero after return. The host
+enforces the original deadline, including transport time. Tool and Hook
+limits come from the Agent and cannot extend the enclosing Turn.
+
 - `prompt_hook`: `{prompt}`; `tool_call_hook`: `{tool,id}`;
   `tool_result_hook`: `{tool,id,is_error,truncated}`. Choose distinct Hook IDs.
 - `--with-view` (`scribe@demo.2`) adds `defineAgentView` under the same

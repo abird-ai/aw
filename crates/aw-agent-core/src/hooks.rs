@@ -292,8 +292,7 @@ pub(crate) async fn dispatch_chain<'a>(
         {
             continue;
         }
-        let remaining = chain_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if tokio::time::Instant::now() >= chain_deadline {
             return Err(Error::Timeout);
         }
         let (inspection, visibility) = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -329,8 +328,13 @@ pub(crate) async fn dispatch_chain<'a>(
         handler_ctx.continuation = reservation.as_ref().map(|r| r.token);
         handler_ctx.tools = inspection;
         handler_ctx.tool_visibility = visibility;
-        let response = AssertUnwindSafe(tokio::time::timeout(
-            per_hook_timeout.min(remaining),
+        let now = tokio::time::Instant::now();
+        let remaining = chain_deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let response = AssertUnwindSafe(crate::cancellation::timeout_at(
+            now + per_hook_timeout.min(remaining),
             async { admission.deliver(hook.as_ref(), handler_ctx, event).await },
         ))
         .catch_unwind()

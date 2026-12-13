@@ -728,6 +728,13 @@ agent.permit_registered_source_tool(agent.actor().clone(), set.tools[0].name(), 
   `ext__OWNER__ID` (64 bytes max; no `__` in the owner), effect `Unknown`.
   Registered inspection reports the original member ID. Revoking the Tool
   does not detach a Hook, disable sibling Actions or withdraw a Handler.
+- ABI 3 Tool and gate callbacks use the current Agent dispatch deadline.
+  Set `ToolPolicy.timeout` and `AgentOptions.hook_timeout`; the Turn,
+  Hook chain or auxiliary window may shorten them. Bare calls without a
+  dispatch deadline fail closed. `aw_agent_core::cancellation::current_deadline()`
+  reports the earliest limit only while polling inline work. It grants
+  nothing and does not follow spawned tasks. Standalone Process stop and
+  Event publication are refused inside these windows.
 - These Agent callbacks request **no ports**. No automatic restart, replay,
   rebind or permission transfer. Treat lost replies as uncertain; inspect
   the original Turn. Processes still run with OS-user authority. This is

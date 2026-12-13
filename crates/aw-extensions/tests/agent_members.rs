@@ -62,6 +62,74 @@ impl Provider for Propose {
     }
 }
 
+fn pin(role: Member, id: &str) -> DefinitionRef {
+    DefinitionRef {
+        owner: Token::new("scribe").unwrap(),
+        role,
+        id: Token::new(id).unwrap(),
+        revision: Token::new("r1").unwrap(),
+        contract_version: 1.try_into().unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn process_budgets_follow_each_agents_hook_tool_and_turn_limits() -> Result<()> {
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("scribe={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["scribe=clock".into()],
+        child_args: vec![
+            concat!(
+                "scribe=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/process-extension-ts/sdk.test.mjs"
+            )
+            .into(),
+            "scribe=deadline-probe".into(),
+        ],
+        ..Default::default()
+    };
+    let root = ExtensionRegistry::new();
+    let set = install_process_members(
+        &root,
+        0,
+        &opts,
+        SelectedProcessMembers {
+            tools: Some((7.try_into().unwrap(), &[pin(Member::Tool, "count")])),
+            hooks: &[pin(Member::PromptHook, "prompt")],
+            ..Default::default()
+        },
+    )
+    .await?;
+    // Same connection, distinct dispatch budgets. Neither callback may
+    // restart the Turn clock or substitute a fixed adapter timeout.
+    for turn_secs in [60, 5] {
+        let mut opts = AgentOptions::new("fixture", "model");
+        opts.request_timeout = Duration::from_secs(turn_secs);
+        opts.hook_timeout = Duration::from_secs(12);
+        let builder = Agent::builder(Arc::new(Propose), opts);
+        let mut policy = builder.tool_policy_snapshot();
+        policy.timeout = Duration::from_secs(35);
+        let mut agent = builder.tool_policy(policy).build()?;
+        root.bind_agent_set(&mut agent, &set.tools, &set.hooks)?;
+        let source = ToolSource::new(SourceKind::Extension, "scribe", 7)?;
+        agent.permit_registered_source_tool(agent.actor().clone(), NAME, &source)?;
+        let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+        let record = &turn.tool_records[0];
+        assert_eq!(record.status, ToolStatus::Succeeded);
+        let [hook, tool]: [u64; 2] =
+            serde_json::from_str(&record.output.as_ref().unwrap().content).unwrap();
+        assert!((1..=turn_secs.min(12) * 1000).contains(&hook));
+        assert!((1..=turn_secs.min(35) * 1000).contains(&tool));
+        if turn_secs == 60 {
+            assert!(tool > 20_000 && hook > 5_000);
+        }
+        assert!(aw_agent_core::cancellation::current_deadline().is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() -> Result<()> {
@@ -79,13 +147,6 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
             "scribe=--with-view".into(),
         ],
         ..Default::default()
-    };
-    let pin = |role, id| DefinitionRef {
-        owner: Token::new("scribe").unwrap(),
-        role,
-        id: Token::new(id).unwrap(),
-        revision: Token::new("r1").unwrap(),
-        contract_version: 1.try_into().unwrap(),
     };
     let mut root = ExtensionRegistry::new();
     let views = [pin(Member::View, "count")];

@@ -193,12 +193,17 @@ impl Callback {
         if ctx.nested_calls > wire::MAX_NESTED_CALLS {
             return Err(Error::Limit("invalid callback invocation budget"));
         }
+        let agent_limit = aw_agent_core::cancellation::current_deadline();
+        if let Some(deadline) = agent_limit {
+            ctx.deadline = ctx.deadline.min(deadline);
+        }
         let frame = Frame::enter(ctx)?;
-        if frame.depth != 0 && call.stop.is_some() {
+        let standalone = frame.depth == 0 && agent_limit.is_none();
+        if !standalone && call.stop.is_some() {
             return Err(Error::Denied("Process stop requires a standalone Action"));
         }
         #[cfg(feature = "store-events")]
-        if frame.depth != 0 && call.publication.is_some() {
+        if !standalone && call.publication.is_some() {
             return Err(Error::Denied(
                 "Event publication requires a standalone Action",
             ));

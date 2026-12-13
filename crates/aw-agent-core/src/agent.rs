@@ -3344,8 +3344,8 @@ impl Agent {
                                 // its actual dispatch, after journal flush.
                                 access.check(&mut tool_reader).await?;
                                 access.check_tool(&call.name, revision)?;
-                                let output = tokio::time::timeout(
-                                    policy.timeout,
+                                let output = crate::cancellation::timeout_at(
+                                    deadline.min(Instant::now() + policy.timeout),
                                     tool.execute(
                                         ToolContext {
                                             actor: identity.actor.clone(),
@@ -3994,7 +3994,7 @@ where
     F: Future<Output = Result<T>> + Send,
     C: Future<Output = ()> + Send,
 {
-    tokio::select! {biased; _=cancel.as_mut()=>Err(Error::Cancelled), result=tokio::time::timeout_at(deadline,future)=>result.map_err(|_|Error::Timeout)?}
+    tokio::select! {biased; _=cancel.as_mut()=>Err(Error::Cancelled), result=crate::cancellation::timeout_at(deadline, future)=>result.map_err(|_|Error::Timeout)?}
 }
 fn notify<F>(
     sender: &Option<broadcast::Sender<AgentEvent>>,

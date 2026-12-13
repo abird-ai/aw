@@ -121,9 +121,7 @@ impl ProcessAction {
         }
         let cancel = port.context().cancellation.clone();
         let mut call = ScopedProcessInvocation::from(ProcessInvocation {
-            deadline: port
-                .deadline()
-                .min(tokio::time::Instant::now() + super::REQUEST_TIMEOUT),
+            deadline: port.deadline(),
             cancellation: &cancel,
             nested_calls: 1,
             setting: None,

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { defineAgentGate, defineAgentTool, serveMembers } from "./callbacks.mts";
 import { defineTool, serveExtension } from "./sdk.mts";
 import { defineAction, serveActions, serveTextActions } from "./actions.mts";
 import { defineEventReader, eventRead } from "./event-read.mts";
@@ -56,6 +57,33 @@ if (process.argv[2] === "plain-child") {
         },
       }),
     },
+  });
+} else if (process.argv[2] === "deadline-probe") {
+  const member = {
+    revision: "r1", contract_version: 1, input_schema: { type: "object" }, parse: (value) => value,
+  };
+  let promptMs, previous;
+  await serveMembers({
+    name: "scribe", revision: "clock",
+    members: [
+      defineAgentGate("prompt_hook", {
+        ...member, id: "prompt",
+        run(_, clock) {
+          assert.deepEqual(Object.keys(clock), ["remainingMs"]);
+          promptMs = clock.remainingMs();
+          previous = clock;
+          return "allow";
+        },
+      }),
+      defineAgentTool({
+        ...member, id: "count",
+        run(_, clock) {
+          assert.deepEqual(Object.keys(clock), ["remainingMs"]);
+          assert.equal(previous.remainingMs(), 0);
+          return JSON.stringify([promptMs, clock.remainingMs()]);
+        },
+      }),
+    ],
   });
 } else if (process.argv[2] === "stop-probe") {
   let attempt = 0;
