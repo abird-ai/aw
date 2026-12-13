@@ -25,6 +25,10 @@ impl SourceMutationSet {
         Self::from_binding_refs(bindings.iter())
     }
 
+    pub(crate) fn from_effective(sources: &[crate::EffectiveSourceBinding]) -> Result<Self> {
+        Self::from_binding_refs(sources.iter().map(|source| &source.binding.binding))
+    }
+
     pub(crate) fn from_binding_refs<'a>(
         bindings: impl ExactSizeIterator<Item = &'a SourceBinding> + Clone,
     ) -> Result<Self> {
@@ -113,7 +117,7 @@ impl SourceMutationSet {
 }
 
 /// An unrelated driver may change only when every outstanding lease is a
-/// complete construction hazard attributable to original typed inputs. A
+/// complete hazard attributable to original typed custody. A
 /// preparation ID alone is insufficient: a standalone barrier can reuse it.
 pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKey) -> Result<()> {
     let blocked =
@@ -123,7 +127,7 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         "SELECT l.run_id,count(*),count(DISTINCT l.holder_process_id),
                 count(*) FILTER (WHERE l.state='hazard' AND l.store_generation=?1
                    AND l.expires_at=?2 AND p.store_id=?3 AND p.store_generation=?1
-                   AND p.process_kind='owner_lock')
+                   AND p.process_kind='owner_lock'), min(l.holder_process_id)
          FROM local_coordination_leases l
          LEFT JOIN local_process_incarnations p ON p.process_id=l.holder_process_id
          WHERE l.scope_kind='execution' AND l.scope_key GLOB 'source-mutation:*'
@@ -145,36 +149,12 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         if db(row.get::<_, usize>(2))? != 1 || db(row.get::<_, usize>(3))? != count {
             return Err(blocked());
         }
-        let receipt =
-            crate::construction_receipt::find_source_claim_in(c, &id)?.ok_or_else(blocked)?;
-        let sources = receipt.sources.as_ref().ok_or_else(blocked)?;
-        if !receipt.state.unresolved()
-            || sources
-                .sources
-                .iter()
-                .any(|s| &s.prepared.descriptor.driver == driver)
-        {
-            return Err(blocked());
-        }
-        // Match every source, including any extra scopes held by an attachment.
-        let set = if let Some(boundary) = &receipt.capture_boundary {
-            boundary.mutation_set()?
-        } else if let Some(boundary) = &receipt.sandbox_boundary {
-            boundary.input().mutation_set()?
-        } else if let Some(boundary) = &receipt.restore_boundary {
-            let anchors = boundary.materialization_sources_in(c, &receipt)?;
-            SourceMutationSet::from_anchors(&anchors.anchors)?
-        } else if let crate::construction_receipt::ConstructionCandidate::SandboxAttachment {
-            sandbox,
-            boundary,
-            ..
-        } = &receipt.candidate
-        {
-            boundary
-                .independent_mutation_in(c, sandbox, driver)?
+        let set = if id.starts_with(crate::sandbox_owner::JOURNALED_SOURCE_EFFECT_PREFIX) {
+            let holder: String = db(row.get(4))?;
+            crate::sandbox_owner::independent_effect_mutation_in(c, &id, &holder, driver)?
                 .ok_or_else(blocked)?
         } else {
-            return Err(blocked());
+            independent_construction_in(c, &id, driver)?.ok_or_else(blocked)?
         };
         if set.scopes.len() != count {
             return Err(blocked());
@@ -186,6 +166,45 @@ pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKe
         }
     }
     Ok(())
+}
+
+fn independent_construction_in(
+    c: &Connection,
+    id: &str,
+    driver: &DriverKey,
+) -> Result<Option<SourceMutationSet>> {
+    let Some(receipt) = crate::construction_receipt::find_source_claim_in(c, id)? else {
+        return Ok(None);
+    };
+    let Some(sources) = &receipt.sources else {
+        return Ok(None);
+    };
+    if !receipt.state.unresolved()
+        || sources
+            .sources
+            .iter()
+            .any(|s| &s.prepared.descriptor.driver == driver)
+    {
+        return Ok(None);
+    }
+    // Match every source, including any extra scopes held by an attachment.
+    if let Some(boundary) = &receipt.capture_boundary {
+        boundary.mutation_set().map(Some)
+    } else if let Some(boundary) = &receipt.sandbox_boundary {
+        boundary.input().mutation_set().map(Some)
+    } else if let Some(boundary) = &receipt.restore_boundary {
+        let anchors = boundary.materialization_sources_in(c, &receipt)?;
+        SourceMutationSet::from_anchors(&anchors.anchors).map(Some)
+    } else if let crate::construction_receipt::ConstructionCandidate::SandboxAttachment {
+        sandbox,
+        boundary,
+        ..
+    } = &receipt.candidate
+    {
+        boundary.independent_mutation_in(c, sandbox, driver)
+    } else {
+        Ok(None)
+    }
 }
 
 // Separate namespace from driver/source hashes; exact Store-known paths.

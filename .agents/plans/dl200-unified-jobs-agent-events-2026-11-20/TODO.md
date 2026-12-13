@@ -2214,7 +2214,7 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       never-managed ambient first-source authority retirement and other
       independent host gates. Both physical/ambient cases remain held.
       Explicit typed upgrades and semantic startup are covered below.
-      Non-construction mutation custody, broader protected metadata/Views,
+      Unattributed cleanup custody, broader protected metadata/Views,
       manifest-preserving transfer/export and independent source/provider share policy remain. Raw file/env and arbitrary secret exposure
       remain held; live broker is bounded fixed-challenge only. No arbitrary shell CLI
       or strong Unix backend promoted; nonstandard/overlapping linked
@@ -2246,6 +2246,15 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **14 December, interrupted Tool and Graph hazards:** share the original
+    closed-Run and Input checks with reconciliation. Match lease holder,
+    journal claim and terminal evidence, exact Agent/Sandbox and complete
+    binding digest and scopes. Cold Git Actor fixtures refused compatible
+    Git replacement, withdrew an unrelated driver and still recovered
+    the original direct Process and Graph node. No physical settlement by
+    inference. Unattributed cleanup/release leases still block globally.
+    Locked/offline: 17 tests (13 Store, 3 Host, 1 Actor; Actor rerun after
+    factoring), strict Store/Host/CLI Clippy and workspace format passed.
   - **14 December, protected source View:** select `aw.source_metadata`
     by exact handle on the SQLite host's opening registry. A sibling
     wire renderer of the same type gets no disclosure; Agent reads

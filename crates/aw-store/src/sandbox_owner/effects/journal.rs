@@ -758,6 +758,51 @@ fn authorize_recovery_in(
     Ok((observed, claim, node))
 }
 
+/// Prove independence from a closed Run without recovering its effect.
+/// Require the full current layout, not a best guess from a lease name.
+pub(crate) fn independent_effect_mutation_in(
+    c: &Connection,
+    id: &str,
+    holder: &str,
+    driver: &DriverKey,
+) -> Result<Option<crate::SourceMutationSet>> {
+    let Some(claim) = claim_in(c, id)? else {
+        return Ok(None);
+    };
+    let intent = &claim.intent;
+    if claim.store_generation != StoreScope::load(c)?.restore_generation()
+        || fact_in::<Release>(c, id, RELEASED)?.is_some()
+    {
+        return Ok(None);
+    }
+    let (session, branch) = agent_owner::key_for_ref(c, &intent.agent_ref)?;
+    let key = AgentKey::new(&session, &branch);
+    let closed = closed_direct_run_in(c, key, intent.turn_id)?;
+    if closed.run != intent.run_id
+        || closed.original.process_id != holder
+        || closed.original.actor != intent.actor
+    {
+        return Ok(None);
+    }
+    require_current_sandbox_in(c, key, &claim)?;
+    let observed = observe(c, &intent.agent_ref, intent.turn_id, &intent.call_id)?;
+    if let Some(node) = &intent.node {
+        if node::recovery_claim_in(c, &observed, node.coordinate)?.0 != claim {
+            return Ok(None);
+        }
+    } else if observed.record.effect == ToolEffect::Control || observed.intent != *intent {
+        return Ok(None);
+    }
+    terminal_in(c, &observed)?;
+    let bindings = super::super::source_bindings::versioned_bindings_in(c, &claim.sandbox_ref)?;
+    if bindings.len() != claim.sources.len() || bindings.iter().any(|b| &b.binding.driver == driver)
+    {
+        return Ok(None);
+    }
+    let sources = verify_claim_bindings(&claim, bindings)?;
+    crate::SourceMutationSet::from_effective(&sources).map(Some)
+}
+
 fn require_current_sandbox_in(tx: &Connection, key: AgentKey<'_>, claim: &Claim) -> Result<()> {
     let current: Option<String> = db(tx.query_row(
         "SELECT sandbox_id FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
@@ -768,6 +813,50 @@ fn require_current_sandbox_in(tx: &Connection, key: AgentKey<'_>, claim: &Claim)
         return Err(Error::Conflict("source effect Sandbox identity changed"));
     }
     Ok(())
+}
+
+struct ClosedRun {
+    run: String,
+    root_key: String,
+    possible: bool,
+    original: DirectRun,
+}
+
+/// Shared logical boundary for source reconciliation and attribution.
+/// Neither an absent active pointer nor a stopped Store owner proves exit.
+fn closed_direct_run_in(c: &Connection, key: AgentKey<'_>, turn: u64) -> Result<ClosedRun> {
+    let (session, branch) = (key.session, key.branch);
+    let row: Option<(String, String, String, bool)> = db(c.query_row(
+        "SELECT r.id,r.final_node,r.root_key,r.possible_effect FROM runs r
+         JOIN local_process_incarnations p ON p.process_id=r.owner_process_id
+         WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
+           AND r.status IN ('completed','failed','cancelled','incomplete','interrupted')
+           AND r.ended_at IS NOT NULL AND r.final_node IS NOT NULL AND r.attach_status='attached'
+           AND p.state IN ('stopped','fenced')
+           AND NOT EXISTS(SELECT 1 FROM branches b WHERE b.session_id=?1 AND b.active_run IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM runs live WHERE live.session_id=?1 AND live.status='running')",
+        params![session, branch, turn],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional())?;
+    let (run, final_node, root_key, possible) = row.ok_or(Error::Denied(
+        "source recovery requires original attached Run of a previous quiescent Store owner",
+    ))?;
+    let original = direct_run_in(c, session, branch, &run, turn)?;
+    let node = crate::node_in(c, session, &final_node)?;
+    if node.kind != "turn"
+        || node.parent_id.as_deref() != Some(original.prompt_node.as_str())
+        || node.actor != original.actor
+        || node.payload["id"].as_u64() != Some(turn)
+        || crate::key(&crate::session_in(c, session)?.binding)? != root_key
+    {
+        return Err(Error::Conflict("settled source Run identity changed"));
+    }
+    Ok(ClosedRun {
+        run,
+        root_key,
+        possible,
+        original,
+    })
 }
 
 struct DirectRun {
@@ -1099,9 +1188,7 @@ fn reclaim_in(
     sources: &[EffectiveSourceBinding],
 ) -> Result<super::SandboxEffectLease> {
     let effect_id = intent.effect_id();
-    let set = crate::SourceMutationSet::from_binding_refs(
-        sources.iter().map(|source| &source.binding.binding),
-    )?;
+    let set = crate::SourceMutationSet::from_effective(sources)?;
     let barrier = store.recover_source_mutation_barrier_in(tx, &set, &effect_id)?;
     Ok(super::SandboxEffectLease {
         barrier,

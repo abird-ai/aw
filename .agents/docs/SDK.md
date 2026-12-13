@@ -1109,13 +1109,19 @@ and revision. Success does not clear startup diagnostics or grant access.
 
 An unresolved mutation still pins its driver. Maintenance of an unrelated
 driver requires proof for **every** outstanding mutation: a single owner
-in the current Store generation, a complete hazard set and the matching
-unresolved capture, restore, Sandbox construction or attachment receipt.
-Attachments also pin every prior binding’s driver, including a replaced
-source. The unpublished Project, revision, layout and bindings must still
-match. A first attachment also fences the original root and working
-directory. Active, raw, partial or otherwise unattributed leases block
-all driver changes. An empty dependency list is not clearance.
+in the current Store generation, a complete hazard set and original evidence:
+
+- Capture, restore, Sandbox construction or attachment: an unresolved
+  receipt. Attachments also pin every prior binding’s driver, including
+  a replaced source. The unpublished Project, revision, layout and bindings
+  must still match. First attachment fences the root and working directory.
+- Direct Tool or Graph node: the stopped or fenced owner's attached,
+  closed Run, exact Input, journal claim and terminal evidence, unchanged
+  Agent–Sandbox binding and complete source set. A closed Run is **not**
+  physical settlement. Recover the original effect separately.
+
+Active, raw, partial or otherwise unattributed leases block all driver
+changes. An empty dependency list is not clearance.
 
 ## Reviewed Git worktree handoff
 

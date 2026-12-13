@@ -463,30 +463,16 @@ impl SessionStore {
                 ));
             }
 
-            let row: Option<(String, String, String, bool)> = db(tx.query_row(
-                "SELECT r.id,r.final_node,r.root_key,r.possible_effect FROM runs r
-                 JOIN local_process_incarnations p ON p.process_id=r.owner_process_id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
-                   AND r.status IN ('completed','failed','cancelled','incomplete','interrupted')
-                   AND r.ended_at IS NOT NULL AND r.final_node IS NOT NULL AND r.attach_status='attached'
-                   AND p.state IN ('stopped','fenced') AND p.process_id<>?4
-                   AND NOT EXISTS(SELECT 1 FROM branches b WHERE b.session_id=?1 AND b.active_run IS NOT NULL)
-                   AND NOT EXISTS(SELECT 1 FROM runs live WHERE live.session_id=?1 AND live.status='running')",
-                params![session, branch, turn, process.process_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).optional())?;
-            let (run, final_node, root_key, possible) = row.ok_or(Error::Denied(
-                "source recovery requires original attached Run of a previous quiescent Store owner",
-            ))?;
-            let original = direct_run_in(&tx, &session, &branch, &run, turn)?;
-            let node = crate::node_in(&tx, &session, &final_node)?;
-            if node.kind != "turn"
-                || node.parent_id.as_deref() != Some(original.prompt_node.as_str())
-                || node.actor != original.actor
-                || node.payload["id"].as_u64() != Some(turn)
-                || crate::key(&crate::session_in(&tx, &session)?.binding)? != root_key
-            {
-                return Err(Error::Conflict("settled source Run identity changed"));
+            let ClosedRun {
+                run,
+                root_key,
+                possible,
+                original,
+            } = closed_direct_run_in(&tx, key, turn)?;
+            if original.process_id == process.process_id {
+                return Err(Error::Denied(
+                    "source recovery requires original attached Run of a previous quiescent Store owner",
+                ));
             }
             let (summary, source_effects, unclaimed_no_start) =
                 require_releases(&tx, &run, agent_ref, &sandbox, turn, &original.actor, scope)?;

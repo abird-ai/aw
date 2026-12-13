@@ -1877,6 +1877,39 @@ mod tests {
         git(&["add", "tracked"]);
         git(&["commit", "--no-gpg-sign", "-qm", "fixture"]);
         let index = fs::read(repo.join(".git/index")).unwrap();
+        // The exclusive cold owner may withdraw an unrelated definition.
+        // Even a compatible Git update must wait for original settlement.
+        let reopen_with_hazard = || {
+            let root = SourceDriverRegistry::new();
+            let implementation = || GitSourceDriver::new(&executable).unwrap();
+            let git = implementation().register(&root).unwrap();
+            let unused = root
+                .register(
+                    aw_agent_core::DriverKey::builtin("unused").unwrap(),
+                    git.schemas(),
+                    implementation(),
+                )
+                .unwrap();
+            let rev = root.revision().unwrap();
+            let mut store =
+                SessionStore::open_with_sources(&state, root, Default::default()).unwrap();
+            assert!(matches!(
+                store.replace_compatible_source_driver(
+                    &git,
+                    git.schemas(),
+                    implementation(),
+                    Some(rev)
+                ),
+                Err(Error::Conflict(
+                    "unresolved source mutation custody prevents registry maintenance"
+                ))
+            ));
+            assert_eq!(
+                store.remove_source_driver(&unused, Some(rev)).unwrap(),
+                rev + 1
+            );
+            store
+        };
         let registry = SourceDriverRegistry::new();
         let handle = GitSourceDriver::new(&executable)
             .unwrap()
@@ -2551,8 +2584,7 @@ mod tests {
                 let store = if no_start {
                     SessionStore::open(&state).unwrap()
                 } else {
-                    SessionStore::open_with_sources(&state, registry.clone(), Default::default())
-                        .unwrap()
+                    reopen_with_hazard()
                 };
                 let interrupted = store
                     .read_agent_branch_view(&owner, &session, &branch)
@@ -3039,8 +3071,7 @@ mod tests {
             drop(approval);
             drop(store);
             let store = if unresolved {
-                SessionStore::open_with_sources(&state, registry.clone(), Default::default())
-                    .unwrap()
+                reopen_with_hazard()
             } else {
                 SessionStore::open(&state).unwrap()
             };

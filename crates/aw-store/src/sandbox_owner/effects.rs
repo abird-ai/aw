@@ -146,13 +146,7 @@ struct Boundary {
 
 impl Boundary {
     fn mutation_set(&self) -> Result<SourceMutationSet> {
-        SourceMutationSet::from_binding_refs(
-            self.plan
-                .grant
-                .sources
-                .iter()
-                .map(|source| &source.binding.binding),
-        )
+        SourceMutationSet::from_effective(&self.plan.grant.sources)
     }
 }
 
