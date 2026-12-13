@@ -14,7 +14,7 @@ use crate::{
     store_scope::{StorePos, StoreScope},
     Error, PrincipalId, Result, SessionStore, WeakSessionStore,
 };
-use aw_agent_core::EventHandlerDescriptor;
+use aw_agent_core::{EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistryReader};
 use aw_tools::event_subject::EventPattern;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -198,26 +198,31 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<EventHandlerActivation> {
-        self.activate_handler(definition, authority, start, false)
+        self.activate_handler(definition, authority, start, false, |tx| db(tx.commit()))
             .map(|(activation, _)| activation)
     }
 
     /// Admit a newly selected executor; do not take over an active cursor or rebaseline
     /// an incompatible one. Capture the loss target at the activation commit's StoreScope.
-    pub fn events_handler_attach_executor(
+    /// Require the selected registration at commit, not just at lookup.
+    pub fn events_handler_attach_executor<H: Send + Sync + 'static>(
         &self,
-        definition: &EventHandlerDescriptor,
+        registry: &EventHandlerRegistryReader,
+        key: &EventHandlerKey<H>,
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<(EventHandlerActivation, EventHandlerSuspension)> {
-        let (active, scope) = self.activate_handler(definition, authority, start, true)?;
+        let definition = key.descriptor();
+        let (active, scope) = self.activate_handler(&definition, authority, start, true, |tx| {
+            registry.try_while_registered(key, || db(tx.commit()))
+        })?;
         if active.state != EventHandlerState::Active {
             return Err(Error::Conflict("EventHandler requires explicit recovery"));
         }
         let target = EventHandlerSuspension {
             owner: self.downgrade(),
             scope,
-            definition: definition.clone(),
+            definition,
             generation: active.activation_generation,
         };
         Ok((active, target))
@@ -229,6 +234,7 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
         fresh: bool,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<()>,
     ) -> Result<(EventHandlerActivation, StoreScope)> {
         let (pattern, placement) = validate_definition(definition)?;
         validate_authority(authority)?;
@@ -275,7 +281,7 @@ impl SessionStore {
                     || current.placement_token != placement_token
                 {
                     lag_handler(&tx, current, "store_scope_stale")?;
-                    db(tx.commit())?;
+                    commit(tx)?;
                     return Ok((
                         EventHandlerActivation {
                             extension: current.extension.clone(),
@@ -295,7 +301,7 @@ impl SessionStore {
             if compatible {
                 if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
                     lag_handler(&tx, current, "retention_overtook_scan")?;
-                    db(tx.commit())?;
+                    commit(tx)?;
                     return Ok((
                         EventHandlerActivation {
                             extension: current.extension.clone(),
@@ -329,7 +335,7 @@ impl SessionStore {
                         ));
                     }
                 }
-                db(tx.commit())?;
+                commit(tx)?;
                 return Ok((
                     EventHandlerActivation {
                         extension: definition.extension.clone(),
@@ -427,7 +433,7 @@ impl SessionStore {
                 ],
             ))?;
         }
-        db(tx.commit())?;
+        commit(tx)?;
         Ok((
             EventHandlerActivation {
                 extension: definition.extension.clone(),

@@ -272,6 +272,7 @@ pub struct EventHandlerRegistry {
 
 pub struct EventHandlerRegistryReader {
     reader: publication::Reader<DefinitionSnapshot>,
+    fence: std::sync::Weak<publication::Publisher<DefinitionSnapshot>>,
 }
 
 impl Default for EventHandlerRegistry {
@@ -296,6 +297,7 @@ impl EventHandlerRegistry {
     pub fn reader(&self) -> Result<EventHandlerRegistryReader> {
         Ok(EventHandlerRegistryReader {
             reader: self.owner.reader_factory().reader()?,
+            fence: self.owner.commit_fence(),
         })
     }
 
@@ -379,6 +381,22 @@ impl EventHandlerRegistryReader {
     ) -> Result<EventHandlerDescriptor> {
         let snapshot = self.reader.snapshot()?;
         descriptor_in(&snapshot.value.event_handlers, key)
+    }
+
+    /// Commit a prepared executor attachment against this exact registration.
+    /// Do not wait, reenter the registry or invoke a Handler under the fence.
+    pub fn try_while_registered<H: Send + Sync + 'static, R>(
+        &self,
+        key: &EventHandlerKey<H>,
+        commit: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.fence
+            .upgrade()
+            .ok_or(Error::Storage("EventHandler publisher closed"))?
+            .try_with_latest(|current| {
+                revalidate_snapshot(&current.value.event_handlers, key)?;
+                commit()
+            })
     }
 
     pub fn get<H: Send + Sync + 'static>(&self, key: &EventHandlerKey<H>) -> Result<Arc<H>> {

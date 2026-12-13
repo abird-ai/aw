@@ -2487,6 +2487,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     9 host, 3 core and 3 wire tests; 16 Node, Deno check/lint, strict
     affected Clippy and scoped format/diff passed. Host-approved
     presentation only; no ports, automatic CLI path or model admission.
+  - **14 December, Handler attachment:** executor attachment now takes
+    the selected registry reader and typed key, not a descriptor alone.
+    Check exact registration under the existing publication fence at
+    Store commit. Withdrawal after resolution rolled back resume despite
+    a still-live Process. A fresh registration retained the baseline
+    and original receipt. Locked/offline: 9 real Process Handler tests
+    (including opt-ins), 2 core and 2 Store passed; strict affected
+    Clippy, reduced Host build and workspace format passed.
   - **13 December, Process loss:** the host can drive
     `ProcessHandlerBinding::suspend_on_retirement` alongside dispatch.
     Subscribe before checking the exact Process; await idle exit or a

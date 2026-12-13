@@ -228,6 +228,32 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
     )
     .await
     .unwrap();
+    // Withdrawal after resolution must not bind the suspended cursor to
+    // the stale Process, even if its implementation is still alive.
+    {
+        let reader = registry.event_handlers().reader().unwrap();
+        let resolved = reader.get(&next).unwrap();
+        registry.event_handlers().remove(&next, None).unwrap();
+        assert!(!resolved.retired().unwrap());
+        assert!(matches!(
+            store.events_handler_attach_executor(&reader, &next, &authority, start),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority).unwrap(),
+            EventHandlerPoll::Suspended
+        );
+    }
+    let next = install_process_handler(
+        &registry,
+        registry.revision().unwrap(),
+        &options("wait"),
+        &pin,
+        &selector,
+        schema,
+    )
+    .await
+    .unwrap();
     let (resumed, mut binding) =
         ProcessHandlerBinding::attach(&store, &registry, &next, &authority, start).unwrap();
     assert_eq!(resumed.activation_generation, active.activation_generation);

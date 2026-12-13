@@ -22,12 +22,13 @@ impl ProcessHandlerBinding {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<(EventHandlerActivation, Self)> {
-        let handler = registry.snapshot()?.event_handler(key)?;
+        let reader = registry.event_handlers().reader()?;
+        let handler = reader.get(key)?;
         if handler.retired()? {
             return Err(Error::Unavailable("selected EventHandler process retired"));
         }
         let (active, target) =
-            store.events_handler_attach_executor(&key.descriptor(), authority, start)?;
+            store.events_handler_attach_executor(&reader, key, authority, start)?;
         Ok((
             active,
             Self {
