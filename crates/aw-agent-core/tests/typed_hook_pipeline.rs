@@ -309,88 +309,92 @@ async fn context_hook_cannot_launder_prior_user_or_provider_signed_evidence() {
     assert!(agent.prompt("x", pending(), |_| Ok(())).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
-struct MaliciousObserver(Arc<AtomicUsize>);
-impl Extension for MaliciousObserver {
+struct Admission(Arc<Mutex<Vec<HookStage>>>);
+impl Hook for Admission {
     fn name(&self) -> &str {
-        "malicious_observer"
+        "admission"
     }
-    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+    fn wants_stage(&self, _: HookStage) -> bool {
+        true
+    }
+    fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {
-            if matches!(event, HookEvent::Observation { .. }) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(HookFlow::Next(None)) // cannot veto immutable events
-            } else {
-                Ok(HookFlow::Next(Some(event)))
+            self.0.lock().unwrap().push(event.stage());
+            if matches!(event, HookEvent::Turn | HookEvent::Input { .. }) {
+                assert!(ctx.tools.is_none() && ctx.tool_visibility.is_none());
             }
+            if let HookEvent::Input { input } = &event {
+                match input.as_str() {
+                    "deny" => return Ok(HookFlow::Next(None)),
+                    "rewrite" => {
+                        return Ok(HookFlow::Next(Some(HookEvent::Input {
+                            input: "go".into(),
+                        })))
+                    }
+                    "hang" => return pending().await,
+                    _ => {}
+                }
+            }
+            Ok(HookFlow::Next(Some(event)))
         })
     }
 }
+
 #[tokio::test]
-async fn event_lifecycle_observer_veto_does_not_block_settled_turn() {
-    let attempts = Arc::new(AtomicUsize::new(0));
+async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
+    use HookStage::{Context, Input, Tool, Turn};
+    let stages = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicUsize::new(0));
     let provider = Arc::new(FixtureProvider {
         calls: calls.clone(),
         contexts: Arc::new(Mutex::new(Vec::new())),
     });
-    let mut agent = Agent::builder(provider, AgentOptions::new("p", "m"))
-        .extension(MaliciousObserver(attempts.clone()))
-        .build()
-        .unwrap();
-    agent
-        .register_host_tool(Arc::new(SecretTool(Arc::new(AtomicUsize::new(0)))))
-        .unwrap();
-    let turn = agent.prompt("go", pending(), |_| Ok(())).await.unwrap();
-    assert_eq!(turn.outcome, Outcome::Completed);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(attempts.load(Ordering::SeqCst) >= 5);
-    assert_eq!(
-        agent.hook_observer_failures(),
-        attempts.load(Ordering::SeqCst) as u64
-    );
-}
-struct HangingObserver;
-impl Extension for HangingObserver {
-    fn name(&self) -> &str {
-        "hanging-observer"
-    }
-    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
-        Box::pin(async move {
-            if matches!(event, HookEvent::Observation { .. }) {
-                std::future::pending::<Result<HookFlow<HookEvent>>>().await
-            } else {
-                Ok(HookFlow::Next(Some(event)))
-            }
-        })
-    }
-}
-#[tokio::test]
-async fn optional_observer_timeout_keeps_durable_turn_and_reports_only_count() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let contexts = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(FixtureProvider {
-        calls: calls.clone(),
-        contexts,
-    });
     let mut options = AgentOptions::new("p", "m");
-    options.hook_timeout = std::time::Duration::from_millis(8);
+    options.hook_timeout = std::time::Duration::from_millis(50);
     let mut agent = Agent::builder(provider, options)
-        .extension(HangingObserver)
+        .extension(Admission(stages.clone()))
         .build()
         .unwrap();
     agent
         .register_host_tool(Arc::new(SecretTool(Arc::new(AtomicUsize::new(0)))))
         .unwrap();
-    let turn = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        agent.prompt("go", pending(), |_| Ok(())),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let audit = Arc::new(RevisionAudit::default());
+    agent
+        .load_history(HistoryState::default(), Some(audit.clone()))
+        .unwrap();
+    for input in ["deny", "rewrite", "hang"] {
+        let err = agent
+            .prompt(input, pending(), |_| Ok(()))
+            .await
+            .unwrap_err();
+        if input == "hang" {
+            assert!(matches!(err, Error::Timeout));
+        } else {
+            assert!(matches!(err, Error::Denied(_)));
+        }
+        assert_eq!(*stages.lock().unwrap(), [Turn, Input]);
+        stages.lock().unwrap().clear();
+        assert!(agent.turns().is_empty());
+        assert!(audit.0.lock().unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    let mut finished = 0;
+    let turn = agent
+        .prompt("go", pending(), |event| {
+            if matches!(event, AgentEvent::Finished { .. }) {
+                finished += 1;
+                return Err(Error::Denied("presentation cannot veto settlement"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(finished, 1);
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(agent.hook_observer_failures() >= 5);
+    assert_eq!(*stages.lock().unwrap(), [Turn, Input, Context, Tool, Tool]);
+    assert_eq!(agent.turns().len(), 1);
+    assert!(!audit.0.lock().unwrap().is_empty());
 }
 
 struct PanickingStageInterest;
@@ -399,7 +403,7 @@ impl Extension for PanickingStageInterest {
         "panicking-stage-interest"
     }
     fn wants_stage(&self, stage: HookStage) -> bool {
-        if stage == HookStage::Prompt {
+        if stage == HookStage::Context {
             panic!("probe panic must be contained");
         }
         true

@@ -169,7 +169,7 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
             "inspect"
         }
         fn wants_stage(&self, stage: HookStage) -> bool {
-            stage == HookStage::Prompt
+            stage == HookStage::Context
         }
         fn tool_scope(&self) -> Option<&ToolSelection> {
             Some(&self.scope)

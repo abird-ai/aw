@@ -541,7 +541,7 @@ impl Extension for PendingContextPrompt {
     }
 
     fn wants_stage(&self, stage: HookStage) -> bool {
-        stage == HookStage::Prompt
+        stage == HookStage::Context
     }
 
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {

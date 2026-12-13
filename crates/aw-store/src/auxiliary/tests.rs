@@ -43,7 +43,7 @@ impl Extension for NativeAuxiliaryHook {
         self.name
     }
     fn wants_stage(&self, stage: HookStage) -> bool {
-        matches!(stage, HookStage::Prompt | HookStage::Step)
+        matches!(stage, HookStage::Context | HookStage::Step)
     }
     fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move {

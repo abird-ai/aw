@@ -2667,7 +2667,7 @@ mod tests {
             "runtime-owned-defer"
         }
         fn wants_stage(&self, stage: aw_agent_kernel::hook_contract::Stage) -> bool {
-            stage == aw_agent_kernel::hook_contract::Stage::Prompt
+            stage == aw_agent_kernel::hook_contract::Stage::Context
         }
         fn on_hook<'a>(
             &'a self,

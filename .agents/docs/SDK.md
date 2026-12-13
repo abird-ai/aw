@@ -643,6 +643,26 @@ let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
 
 The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant. `aw_agent_core::Extension` remains the compatibility name for `Hook`; existing `.extension(...)` calls still attach callbacks, not installed units.
 
+### Migrate Agent and Runtime Hooks
+
+An Agent Hook intercepts work in flight. Select `HookStage::Context` for
+`HookEvent::Prompt` (the ABI 2/3 Prompt names are unchanged), `Step` for
+an auxiliary decision and `Tool` for proposals or result projections.
+By default a native Hook selects those three stages. Opt into `Turn` or
+`Input` in `wants_stage` to gate initial admission before Context. Turn
+gets provenance, Input also gets the original text. Neither gets Tool
+ports or can rewrite an admitted Input. Veto or timeout stops that
+attempt before the Turn begins. Provider retries and later authority
+segments do not repeat these admission gates.
+
+Post-commit observation no longer calls Agent Hooks. Use the Agent event
+sink for presentation and an authorized EventHandler for durable Events;
+neither is a Hook veto. Runtime `hooks::Registration` and `hooks::Context`
+now use `class` from `aw_agent_kernel::message::Class`: `Input` for
+pre-commit payload edits, `Control` instead of Signal, `Notify` for
+observation only. An authenticated cancellation cannot be consumed,
+rewritten or deferred. Neither layer adds a verb beyond Next and Defer.
+
 ### Publish a native Tool without granting it
 
 `PreparedExtensionTool::new(extension, host_epoch, version, tool)` captures native metadata once, before registration. Return `stage.tool(prepared)?` from the matching Extension’s registration; `snapshot.tool_spec(&key)?` reads the catalog, not a model-visible declaration. The trusted host can call `registry.bind_tool(&key, &mut agent)?` to pin that same entry without changing permissions. Use `agent.permit_registered_source_tool(actor, key.name(), &source)?` separately for the exact Extension source and epoch. Epochs come from the host, not from a Tool manifest. Binding neither replaces an existing same-name Tool nor retargets other Agents.

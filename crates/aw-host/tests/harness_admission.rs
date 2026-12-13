@@ -88,7 +88,7 @@ impl Extension for NativePromptHook {
     }
 
     fn wants_stage(&self, stage: HookStage) -> bool {
-        stage == HookStage::Prompt
+        stage == HookStage::Context
     }
 
     fn tool_scope(&self) -> Option<&ToolSelection> {

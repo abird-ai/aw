@@ -267,7 +267,7 @@ impl Hook for ProcessAgentHook {
     fn wants_stage(&self, stage: Stage) -> bool {
         matches!(
             (self.callback.definition().role, stage),
-            (Role::PromptHook, Stage::Prompt)
+            (Role::PromptHook, Stage::Context)
                 | (Role::ToolCallHook | Role::ToolResultHook, Stage::Tool)
         )
     }

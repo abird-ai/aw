@@ -49,7 +49,7 @@ impl Extension for NativePromptHook {
     }
 
     fn wants_stage(&self, stage: HookStage) -> bool {
-        stage == HookStage::Prompt
+        stage == HookStage::Context
     }
 
     fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {

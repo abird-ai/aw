@@ -104,7 +104,7 @@ impl<P: InstructionProgram> Extension for InstructionHook<P> {
     }
 
     fn wants_stage(&self, stage: HookStage) -> bool {
-        stage == HookStage::Prompt
+        stage == HookStage::Context
     }
 
     fn tool_scope(&self) -> Option<&ToolSelection> {
@@ -234,7 +234,7 @@ mod tests {
         ));
         assert!(hook.tool_scope().is_none());
         assert!(hook.tool_visibility_scope().is_none());
-        assert!(hook.wants_stage(HookStage::Prompt));
+        assert!(hook.wants_stage(HookStage::Context));
         assert!(!hook.wants_stage(HookStage::Step));
         let original = prompt();
         let next = crate::hooks::dispatch_checked(

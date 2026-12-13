@@ -95,7 +95,7 @@ async fn prepared_hook_width() -> Result<()> {
     let service = Service::from_store(store.clone());
     let harnesses = service.harnesses();
     let mut entries = Vec::new();
-    for (label, stage) in [("prompt", HookStage::Prompt), ("tool", HookStage::Tool)] {
+    for (label, stage) in [("prompt", HookStage::Context), ("tool", HookStage::Tool)] {
         for n in 0..16 {
             entries.push((
                 ComponentRef {

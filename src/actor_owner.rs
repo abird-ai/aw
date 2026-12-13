@@ -10154,7 +10154,7 @@ mod tests {
                 .expect("original provider must enter before reserving native custody");
             // A trusted native reservation retains the original Turn identity
             // even after that Turn's normal close cancellation has settled.
-            let (token, receiver) = owner.controller.reserve(1, Stage::Prompt).unwrap();
+            let (token, receiver) = owner.controller.reserve(1, Stage::Context).unwrap();
             if resolved {
                 owner.resolve_hook(token, HookFlow::Next(None)).unwrap();
             }

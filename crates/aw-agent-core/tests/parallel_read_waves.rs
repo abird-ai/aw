@@ -1016,7 +1016,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
             "native_tool_visibility"
         }
         fn wants_stage(&self, stage: HookStage) -> bool {
-            stage == HookStage::Prompt
+            stage == HookStage::Context
         }
         fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
             Some(&self.scope)
@@ -1809,7 +1809,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
             "declared_companion_policy"
         }
         fn wants_stage(&self, stage: HookStage) -> bool {
-            matches!(stage, HookStage::Prompt | HookStage::Tool)
+            matches!(stage, HookStage::Context | HookStage::Tool)
         }
         fn tool_scope(&self) -> Option<&ToolSelection> {
             Some(&self.scope)

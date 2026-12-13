@@ -789,7 +789,7 @@ impl Hook for RemoteHook {
     }
     fn wants_stage(&self, stage: Stage) -> bool {
         match stage {
-            Stage::Prompt => self.allowed.contains("prompt"),
+            Stage::Context => self.allowed.contains("prompt"),
             Stage::Tool => {
                 self.allowed.contains("tool.call") || self.allowed.contains("tool.result")
             }
@@ -819,7 +819,7 @@ impl Hook for RemoteHook {
                     })
                     .await?;
                 }
-                HookEvent::Step { .. } | HookEvent::Observation { .. } => {}
+                HookEvent::Step { .. } | HookEvent::Turn | HookEvent::Input { .. } => {}
             };
             Ok(HookFlow::Next(Some(event)))
         })

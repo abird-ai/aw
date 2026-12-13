@@ -5,8 +5,8 @@ use crate::extension::{Extension, HookContext, HookEvent};
 use crate::{Error, Result};
 use aw_agent_kernel::{
     actor::ActorKey,
-    hook_contract::{authorize_stage, Capability, Continuation, HookFlow, HookOutcome, Stage},
-    message::{ActorMessage, ControlKind, Kind},
+    hook_contract::{authorize_message, Capability, Continuation, HookFlow, HookOutcome, Stage},
+    message::{ActorMessage, Class, ControlKind, Kind},
 };
 use futures_util::FutureExt;
 use std::future::Future;
@@ -55,7 +55,7 @@ pub struct HookId(u64);
 /// direct ToolPolicy mutation or durable receipt is exposed here.
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
-    pub stage: Stage,
+    pub class: Class,
     pub actor: ActorKey,
     pub envelope_revision: u64,
     /// Host-minted token, valid only if this handler defers the current item.
@@ -66,7 +66,7 @@ pub trait RuntimeHook: Send + Sync {
 }
 pub struct Registration {
     pub owner: String,
-    pub stage: Stage,
+    pub class: Class,
     pub capability: Capability,
     pub priority: i32,
     pub handler: Arc<dyn RuntimeHook>,
@@ -74,7 +74,7 @@ pub struct Registration {
 struct Entry {
     id: HookId,
     owner: String,
-    stage: Stage,
+    class: Class,
     capability: Capability,
     priority: i32,
     handler: Arc<dyn RuntimeHook>,
@@ -106,8 +106,8 @@ impl HookPipeline {
         self.observe_failures.load(Ordering::Relaxed)
     }
     pub fn register(&mut self, spec: Registration) -> Result<HookId> {
-        authorize_stage(spec.stage, spec.capability)
-            .map_err(|_| Error::Denied("observational lifecycle/event hooks cannot mutate"))?;
+        authorize_message(spec.class, spec.capability)
+            .map_err(|_| Error::Denied("invalid Runtime message hook capability"))?;
         if spec.owner.is_empty()
             || spec.owner.len() > 128
             || !spec
@@ -134,7 +134,7 @@ impl HookPipeline {
         self.handlers.push(Entry {
             id: key,
             owner: spec.owner,
-            stage: spec.stage,
+            class: spec.class,
             capability: spec.capability,
             priority: spec.priority,
             handler: spec.handler,
@@ -152,8 +152,8 @@ impl HookPipeline {
         self.version = next;
         true
     }
-    pub fn has(&self, stage: Stage) -> bool {
-        self.handlers.iter().any(|x| x.stage == stage)
+    pub fn has(&self, class: Class) -> bool {
+        self.handlers.iter().any(|x| x.class == class)
     }
     /// A returned transformed message may change only its untrusted payload.
     /// Actor identity, target, control kind, priority and sequence are pinned.
@@ -167,6 +167,9 @@ impl HookPipeline {
             && a.source_sequence == b.source_sequence
     }
     pub fn dispatch(&self, ctx: Context, msg: ActorMessage, from_index: usize) -> Result<Dispatch> {
+        if ctx.class != msg.kind.class() || ctx.class == Class::Hook {
+            return Err(Error::Denied("invalid Runtime message hook class"));
+        }
         // This admission path is normally serialized by its Runtime owner,
         // but cap reentry and malicious synchronous recursion explicitly.
         self.active_dispatches
@@ -180,7 +183,7 @@ impl HookPipeline {
         let mut ordered: Vec<&Entry> = self
             .handlers
             .iter()
-            .filter(|e| e.stage == ctx.stage)
+            .filter(|e| e.class == ctx.class)
             .collect();
         ordered.sort_by_key(|e| (e.priority, e.id.0));
         if from_index > ordered.len() {
@@ -260,48 +263,37 @@ impl HookPipeline {
 /// Async process callbacks return their *completed* verdict as Next/None;
 /// explicit Defer is ONLY managed by the owning Actor Runtime's one-shot
 /// continuation service, never by this stateless Agent evaluator.
-async fn dispatch_report<'a>(
+pub(crate) async fn dispatch_chain<'a>(
     extensions: &'a [Arc<dyn Extension>],
     ctx: HookContext<'a>,
-    mut event: HookEvent,
+    original: HookEvent,
     per_hook_timeout: Duration,
     port: Option<&dyn HookContinuationPort>,
     tools: Option<crate::tool::NativeToolInspectionHost<'a>>,
     mut admission: impl HookAdmission,
-) -> Result<(HookEvent, u64)> {
-    if extensions.is_empty() {
-        return Ok((event, 0));
+) -> Result<HookEvent> {
+    if tools.is_some_and(|host| !host.matches_event(&original)) {
+        return Err(Error::Denied(
+            "native Tool declarations do not match hook event",
+        ));
     }
-    let original = event.clone();
-    let observe = matches!(original, HookEvent::Observation { .. });
-    let mut failures = 0u64;
-    // Bound the entire ordered chain in addition to each handler. A large
-    // explicit extension set cannot multiply a provider/tool gate indefinitely.
-    // Factual lifecycle observers fail open with counted diagnostics.
+    if extensions.is_empty() {
+        return Ok(original);
+    }
+    let mut replacement = None;
+    // Bound the whole chain as well as each callback.
     let budget = per_hook_timeout
         .saturating_mul(4)
         .min(Duration::from_secs(60));
     let chain_deadline = tokio::time::Instant::now() + budget;
     for extension in extensions {
-        let interested =
-            std::panic::catch_unwind(AssertUnwindSafe(|| extension.wants_stage(original.stage())));
-        match interested {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(_) => {
-                if observe {
-                    failures = failures.saturating_add(1);
-                    continue;
-                }
-                return Err(Error::Denied("hook stage-interest probe panicked"));
-            }
+        if !std::panic::catch_unwind(AssertUnwindSafe(|| extension.wants_stage(original.stage())))
+            .map_err(|_| Error::Denied("hook stage-interest probe panicked"))?
+        {
+            continue;
         }
         let remaining = chain_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            if observe {
-                failures = failures.saturating_add(1);
-                continue;
-            }
             return Err(Error::Timeout);
         }
         let (inspection, visibility) = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -322,8 +314,8 @@ async fn dispatch_report<'a>(
             })
         }))
         .map_err(|_| Error::Denied("native Tool scope panicked"))??;
-        let mut reservation = if !observe {
-            port.map(|owner| {
+        let mut reservation = port
+            .map(|owner| {
                 owner
                     .reserve(ctx.turn_id, original.stage())
                     .map(|(token, receiver)| Reservation {
@@ -332,10 +324,8 @@ async fn dispatch_report<'a>(
                         receiver: Some(receiver),
                     })
             })
-            .transpose()?
-        } else {
-            None
-        };
+            .transpose()?;
+        let event = replacement.as_ref().unwrap_or(&original);
         let mut handler_ctx = ctx;
         handler_ctx.continuation = reservation.as_ref().map(|r| r.token);
         handler_ctx.tools = inspection;
@@ -344,31 +334,19 @@ async fn dispatch_report<'a>(
             per_hook_timeout.min(remaining),
             async {
                 admission
-                    .deliver(extension.as_ref(), handler_ctx, &event)
+                    .deliver(extension.as_ref(), handler_ctx, event)
                     .await
             },
         ))
         .catch_unwind()
         .await;
-        if observe {
-            // Informational notifications cannot deny a completed Turn,
-            // change factual receipts or block mandatory cancellation.
-            // No private content is passed into this read-only projection.
-            let valid = matches!(response,
-                Ok(Ok(Ok(HookFlow::Next(Some(ref next)))))
-                if HookEvent::validate_next(&original,next).is_ok());
-            if !valid {
-                failures = failures.saturating_add(1);
-            }
-            continue;
-        }
         let flow = response
             .map_err(|_| Error::Denied("trusted Rust hook panicked"))?
             .map_err(|_| Error::Timeout)??;
         match flow {
             HookFlow::Next(Some(next)) => {
                 HookEvent::validate_next(&original, &next)?;
-                event = next;
+                replacement = Some(next);
             }
             HookFlow::Next(None) => return Err(Error::Denied("hosted hook vetoed this proposal")),
             HookFlow::Defer(returned) => {
@@ -394,7 +372,7 @@ async fn dispatch_report<'a>(
                 match replied {
                     HookFlow::Next(Some(next)) => {
                         HookEvent::validate_next(&original, &next)?;
-                        event = next;
+                        replacement = Some(next);
                     }
                     HookFlow::Next(None) => {
                         return Err(Error::Denied("Runtime deferred hook vetoed proposal"))
@@ -408,7 +386,7 @@ async fn dispatch_report<'a>(
             }
         }
     }
-    Ok((event, failures))
+    Ok(replacement.unwrap_or(original))
 }
 /// Private delivery gate, statically dispatched on the original chain.
 pub(crate) trait HookAdmission: Send {
@@ -511,9 +489,7 @@ pub(crate) async fn dispatch_checked<'a>(
     timeout: Duration,
     admission: impl HookAdmission,
 ) -> Result<HookEvent> {
-    dispatch_report(extensions, ctx, event, timeout, None, None, admission)
-        .await
-        .map(|(next, _)| next)
+    dispatch_chain(extensions, ctx, event, timeout, None, None, admission).await
 }
 
 /// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
@@ -527,54 +503,9 @@ pub(crate) fn dispatch_extension_with_tools<'a>(
     port: Option<&'a dyn HookContinuationPort>,
     tools: crate::tool::NativeToolInspectionHost<'a>,
 ) -> impl Future<Output = Result<HookEvent>> + 'a {
-    dispatch_checked_with_tools(extensions, ctx, event, timeout, port, tools, ())
+    dispatch_chain(extensions, ctx, event, timeout, port, Some(tools), ())
 }
 
-pub(crate) async fn dispatch_checked_with_tools<'a>(
-    extensions: &'a [Arc<dyn Extension>],
-    ctx: HookContext<'a>,
-    event: HookEvent,
-    timeout: Duration,
-    port: Option<&dyn HookContinuationPort>,
-    tools: crate::tool::NativeToolInspectionHost<'a>,
-    admission: impl HookAdmission,
-) -> Result<HookEvent> {
-    if !tools.matches_event(&event) {
-        return Err(Error::Denied(
-            "native Tool declarations do not match hook event",
-        ));
-    }
-    dispatch_report(
-        extensions,
-        ctx,
-        event,
-        timeout,
-        port,
-        Some(tools),
-        admission,
-    )
-    .await
-    .map(|(next, _)| next)
-}
-/// Event-only read projection. Hooks are best-effort observers here; no
-/// callback can withhold settled receipts or affect provider/tool admission.
-pub(crate) async fn observe_extension(
-    extensions: &[Arc<dyn Extension>],
-    ctx: HookContext<'_>,
-    stage: Stage,
-    label: &str,
-    timeout: Duration,
-) -> u64 {
-    if extensions.is_empty() {
-        return 0;
-    }
-    if let Ok(event) = HookEvent::observation(stage, label) {
-        return dispatch_report(extensions, ctx, event, timeout, None, None, ())
-            .await
-            .map_or(1, |(_, failures)| failures);
-    }
-    1
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,13 +640,7 @@ mod tests {
         for (event, owner) in [
             (event(), invocation),
             (result(), host),
-            (
-                HookEvent::Observation {
-                    stage: Stage::Tool,
-                    label: "tool".into(),
-                },
-                invocation,
-            ),
+            (HookEvent::Turn, invocation),
         ] {
             assert!(
                 dispatch_extension_with_tools(&chain, ctx, event, timeout, None, owner)
@@ -886,10 +811,10 @@ mod tests {
             generation: nz(1),
         }
     }
-    fn ctx(stage: Stage) -> Context {
+    fn ctx(class: Class) -> Context {
         let key = key();
         Context {
-            stage,
+            class,
             actor: key,
             envelope_revision: 1,
             continuation: Continuation {
@@ -936,14 +861,14 @@ mod tests {
         }
     }
     fn reg(
-        stage: Stage,
+        class: Class,
         capability: Capability,
         priority: i32,
         handler: Arc<dyn RuntimeHook>,
     ) -> Registration {
         Registration {
             owner: "local".into(),
-            stage,
+            class,
             capability,
             priority,
             handler,
@@ -952,20 +877,20 @@ mod tests {
     #[test]
     fn transformed_text_and_defer_are_one_pipeline() {
         let mut p = HookPipeline::default();
-        p.register(reg(Stage::Input, Capability::Transform, 0, Arc::new(Edit)))
+        p.register(reg(Class::Input, Capability::Transform, 0, Arc::new(Edit)))
             .unwrap();
-        p.register(reg(Stage::Input, Capability::Transform, 1, Arc::new(Defer)))
+        p.register(reg(Class::Input, Capability::Transform, 1, Arc::new(Defer)))
             .unwrap();
         let Dispatch::Deferred {
             message,
             next_index,
-        } = p.dispatch(ctx(Stage::Input), msg(), 0).unwrap()
+        } = p.dispatch(ctx(Class::Input), msg(), 0).unwrap()
         else {
             panic!("expected defer")
         };
         assert_eq!(message.payload, "raw-edited");
         assert_eq!(next_index, 2);
-        let Dispatch::Next(Some(m)) = p.dispatch(ctx(Stage::Input), message, next_index).unwrap()
+        let Dispatch::Next(Some(m)) = p.dispatch(ctx(Class::Input), message, next_index).unwrap()
         else {
             panic!("expected next")
         };
@@ -975,31 +900,32 @@ mod tests {
     fn event_cannot_transform_and_any_authority_rewrite_denied() {
         let mut p = HookPipeline::default();
         assert!(p
-            .register(reg(
-                Stage::Lifecycle,
-                Capability::Transform,
-                0,
-                Arc::new(Edit)
-            ))
+            .register(reg(Class::Notify, Capability::Transform, 0, Arc::new(Edit)))
             .is_err());
         p.register(reg(
-            Stage::Input,
+            Class::Input,
             Capability::Gate,
             0,
             Arc::new(Impersonate),
         ))
         .unwrap();
-        assert!(p.dispatch(ctx(Stage::Input), msg(), 0).is_err());
+        assert!(p.dispatch(ctx(Class::Input), msg(), 0).is_err());
     }
     #[test]
     fn failing_observer_is_bypassed_with_failure_counter() {
         let mut p = HookPipeline::default();
-        p.register(reg(Stage::Event, Capability::Observe, 0, Arc::new(Edit)))
+        p.register(reg(Class::Notify, Capability::Observe, 0, Arc::new(Edit)))
             .unwrap();
-        let Dispatch::Next(Some(out)) = p.dispatch(ctx(Stage::Event), msg(), 0).unwrap() else {
+        let notice = ActorMessage {
+            kind: Kind::Notify,
+            ..msg()
+        };
+        assert!(p.dispatch(ctx(Class::Input), notice.clone(), 0).is_err());
+        let Dispatch::Next(Some(out)) = p.dispatch(ctx(Class::Notify), notice.clone(), 0).unwrap()
+        else {
             panic!("expected next")
         };
-        assert_eq!(out, msg());
+        assert_eq!(out, notice);
         assert_eq!(p.observe_failures(), 1);
     }
     struct Recursive {
@@ -1022,7 +948,7 @@ mod tests {
         let mut pipeline = HookPipeline::default();
         pipeline
             .register(reg(
-                Stage::Input,
+                Class::Input,
                 Capability::Gate,
                 0,
                 Arc::new(Recursive {
@@ -1032,7 +958,7 @@ mod tests {
             .unwrap();
         let pipeline = Arc::new(pipeline);
         *parent.lock().unwrap() = Some(pipeline.clone());
-        assert!(pipeline.dispatch(ctx(Stage::Input), msg(), 0).is_err());
+        assert!(pipeline.dispatch(ctx(Class::Input), msg(), 0).is_err());
         assert_eq!(pipeline.active_dispatches.load(Ordering::Relaxed), 0);
         *parent.lock().unwrap() = None;
     }

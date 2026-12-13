@@ -3913,8 +3913,8 @@ mod tests {
             actor::{ActorState, RuntimeKey},
             capability::Effect,
             envelope::{Access, Budget, EnvelopeSpec, Network},
-            hook_contract::{Capability, HookFlow, HookOutcome, Stage},
-            message::{ActorMessage, ContentType, Kind, TurnTarget},
+            hook_contract::{Capability, HookFlow, HookOutcome},
+            message::{ActorMessage, Class, ContentType, Kind, TurnTarget},
         };
         use std::{num::NonZeroU64, time::Duration};
 
@@ -4112,7 +4112,7 @@ mod tests {
                     &actor,
                     Registration {
                         owner: "fixture.root-close".into(),
-                        stage: Stage::Input,
+                        class: Class::Input,
                         capability: Capability::Gate,
                         priority: 0,
                         handler: Arc::new(DeferredInput),

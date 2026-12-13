@@ -1,23 +1,13 @@
-//! Exactly two hook verbs and ten typed stages. This pure vocabulary is
-//! shared by hosted Rust and no_std ports; concrete hooks are host services.
+//! In-flight Agent stages and two hook verbs, shared by hosted and alloc ports.
+use super::message::Class;
 use core::marker::PhantomData;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     Turn,
     Step,
     Input,
-    Prompt,
-    Message,
-    Output,
+    Context,
     Tool,
-    Signal,
-    Event,
-    Lifecycle,
-}
-impl Stage {
-    pub const fn observe_only(self) -> bool {
-        matches!(self, Self::Event | Self::Lifecycle)
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
@@ -51,13 +41,13 @@ pub enum HookFlow<M> {
 }
 pub type HookOutcome<M> = core::result::Result<HookFlow<M>, Error>;
 
-/// Stage admission is pure and fails closed: observe-only stages can never
-/// receive a transform/gate capability. Host-specific guards are additional.
-pub fn authorize_stage(stage: Stage, capability: Capability) -> Result<(), Error> {
-    if stage.observe_only() && capability != Capability::Observe {
-        Err(Error::InvalidCapability)
-    } else {
-        Ok(())
+/// Runtime intercepts addressed Messages, not Agent stages. Notifications
+/// are factual; hook continuations never enter through Message admission.
+pub fn authorize_message(class: Class, capability: Capability) -> Result<(), Error> {
+    match class {
+        Class::Input | Class::Control => Ok(()),
+        Class::Notify if capability == Capability::Observe => Ok(()),
+        Class::Notify | Class::Hook => Err(Error::InvalidCapability),
     }
 }
 /// Lifetime marker for a typed stage projection; no callbacks stored in core.
@@ -79,26 +69,13 @@ impl<'a, M> StageView<'a, M> {
 mod tests {
     use super::*;
     #[test]
-    fn ten_stages_and_no_untrusted_lifecycle_rewrite() {
-        let stages = [
-            Stage::Turn,
-            Stage::Step,
-            Stage::Input,
-            Stage::Prompt,
-            Stage::Message,
-            Stage::Output,
-            Stage::Tool,
-            Stage::Signal,
-            Stage::Event,
-            Stage::Lifecycle,
-        ];
-        assert_eq!(stages.len(), 10);
-        for stage in stages {
-            assert_eq!(
-                authorize_stage(stage, Capability::Transform).is_ok(),
-                !stage.observe_only()
-            );
-        }
+    fn notifications_are_observe_only_and_hook_injection_is_forbidden() {
+        assert!(authorize_message(Class::Input, Capability::Transform).is_ok());
+        assert!(authorize_message(Class::Control, Capability::Gate).is_ok());
+        assert!(authorize_message(Class::Notify, Capability::Observe).is_ok());
+        assert!(authorize_message(Class::Notify, Capability::Transform).is_err());
+        assert!(authorize_message(Class::Notify, Capability::Gate).is_err());
+        assert!(authorize_message(Class::Hook, Capability::Observe).is_err());
         let m = "text";
         assert_eq!(StageView::new(Stage::Input, &m).message, &m);
         let next: HookFlow<&str> = HookFlow::Next(None);

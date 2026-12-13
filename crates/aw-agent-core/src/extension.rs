@@ -1,5 +1,4 @@
-//! Typed hosted hook contract. One semantic hook vocabulary for the Agent,
-//! suboperations and Actor Runtime: ten stages; ONLY Next or Defer actions.
+//! In-flight Agent interception. Agent and Runtime share only Next and Defer.
 //! A linked native extension is privileged same-UID code, not an OS sandbox.
 //! External process hooks are selected by the host and treated as verdict DATA.
 //!
@@ -80,6 +79,10 @@ pub enum DecisionPhase {
 /// provider-private signed reasoning as regular prompt/model content.
 #[derive(Clone, Debug)]
 pub enum HookEvent {
+    /// Initial Turn admission only; provenance comes from HookContext.
+    Turn,
+    /// Gate original text without rewriting an already admitted Actor Input.
+    Input { input: String },
     /// Prepared context for a new Agent or auxiliary invocation. System
     /// contributions may be prepended, but the original context is immutable.
     Prompt {
@@ -103,18 +106,15 @@ pub enum HookEvent {
         phase: DecisionPhase,
         evidence: String,
     },
-    /// Read-only public-safe event projection after its owning journal fact
-    /// (if any) was persisted. Must not contain private signed thought, raw
-    /// credentials, process output or mutable receipt/authorization fields.
-    Observation { stage: Stage, label: String },
 }
 impl HookEvent {
     pub const fn stage(&self) -> Stage {
         match self {
-            Self::Prompt { .. } => Stage::Prompt,
+            Self::Turn => Stage::Turn,
+            Self::Input { .. } => Stage::Input,
+            Self::Prompt { .. } => Stage::Context,
             Self::ToolCall { .. } | Self::ToolResult { .. } => Stage::Tool,
             Self::Step { .. } => Stage::Step,
-            Self::Observation { stage, .. } => *stage,
         }
     }
     fn same_message(a: &Message, b: &Message) -> bool {
@@ -132,6 +132,8 @@ impl HookEvent {
     /// intermediate hook from laundering identity or factual receipt changes.
     pub(crate) fn validate_next(original: &Self, next: &Self) -> Result<()> {
         match (original, next) {
+            (Self::Turn, Self::Turn) => Ok(()),
+            (Self::Input { input: a }, Self::Input { input: b }) if a == b => Ok(()),
             (
                 Self::Prompt {
                     input: from,
@@ -233,41 +235,10 @@ impl HookEvent {
                     evidence: f,
                 },
             ) if a == b && p == q && e == f => Ok(()),
-            (
-                Self::Observation { stage: a, label: x },
-                Self::Observation { stage: b, label: y },
-            ) if a == b
-                && x == y
-                && matches!(
-                    a,
-                    Stage::Turn | Stage::Message | Stage::Output | Stage::Event | Stage::Lifecycle
-                ) =>
-            {
-                Ok(())
-            }
             _ => Err(Error::Denied(
                 "hook changed stage/kind or immutable evidence",
             )),
         }
-    }
-    /// No extension may claim observational authority; only the owning Agent
-    /// produces these stage projections with bounded non-sensitive labels.
-    pub fn observation(stage: Stage, label: impl Into<String>) -> Result<Self> {
-        if !matches!(
-            stage,
-            Stage::Turn | Stage::Message | Stage::Output | Stage::Event | Stage::Lifecycle
-        ) {
-            return Err(Error::Denied(
-                "observation stage requires a typed authoritative event",
-            ));
-        }
-        let label = label.into();
-        if label.len() > 256 || label.chars().any(char::is_control) {
-            return Err(Error::Limit(
-                "observation label must be bounded and printable",
-            ));
-        }
-        Ok(Self::Observation { stage, label })
     }
     pub fn prompt(self) -> Result<Vec<Message>> {
         match self {
@@ -305,8 +276,9 @@ pub trait Hook: Send + Sync {
     }
     /// Cheap stage-interest hint for the shared dispatch hot path. This does
     /// not carry authority; mandatory ToolPolicy/journal gates always run.
-    fn wants_stage(&self, _stage: Stage) -> bool {
-        true
+    /// Turn and Input gates require explicit opt-in.
+    fn wants_stage(&self, stage: Stage) -> bool {
+        matches!(stage, Stage::Step | Stage::Context | Stage::Tool)
     }
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
         Box::pin(async move { Ok(HookFlow::Next(Some(event))) })
@@ -359,20 +331,15 @@ pub(crate) fn validate_extensions(extensions: &[Arc<dyn Hook>]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn ten_stage_vocabulary_stays_kernel_owned() {
-        let stages = [
-            Stage::Turn,
-            Stage::Step,
-            Stage::Input,
-            Stage::Prompt,
-            Stage::Message,
-            Stage::Output,
-            Stage::Tool,
-            Stage::Signal,
-            Stage::Event,
-            Stage::Lifecycle,
-        ];
-        assert_eq!(stages.len(), 10);
+    fn prepared_prompt_is_a_context_interception() {
+        assert_eq!(
+            HookEvent::Prompt {
+                input: String::new(),
+                messages: Vec::new()
+            }
+            .stage(),
+            Stage::Context
+        );
         assert_eq!(
             HookEvent::Step {
                 kind: DecisionKind::Summary,

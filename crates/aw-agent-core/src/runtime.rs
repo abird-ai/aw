@@ -203,7 +203,7 @@ struct PendingAgentHook {
 }
 struct DeferredMessage {
     message: ActorMessage,
-    stage: Stage,
+    class: Class,
     next_index: usize,
     registry_version: u64,
     envelope_revision: u64,
@@ -731,7 +731,7 @@ impl HostRuntime {
         epoch: Option<NonZeroU64>,
         msg: &ActorMessage,
         current_turn: u64,
-    ) -> Result<Stage> {
+    ) -> Result<Class> {
         self.verify_owner(principal)?;
         let from = self
             .actors
@@ -751,7 +751,8 @@ impl HostRuntime {
         if msg.kind.class() == Class::Input && to.state == ActorState::CancelRequested {
             return Err(Error::Denied("cancel-requested Actor refuses new work"));
         }
-        let stage = match msg.kind.class() {
+        let class = msg.kind.class();
+        match class {
             Class::Input | Class::Control => {
                 if msg.from != msg.to && to.parent != Some(msg.from) {
                     return Err(Error::Denied("only owner/parent may control child"));
@@ -800,17 +801,11 @@ impl HostRuntime {
                         }
                     }
                 }
-                if msg.kind.class() == Class::Input {
-                    Stage::Input
-                } else {
-                    Stage::Signal
-                }
             }
             Class::Notify => {
                 if from.parent != Some(msg.to) {
                     return Err(Error::Denied("only child may notify parent"));
                 }
-                Stage::Event
             }
             Class::Hook => return Err(Error::Denied("external hook injection refused")),
         };
@@ -827,7 +822,7 @@ impl HostRuntime {
                 }
                 _ => Error::Denied("invalid Actor message, priority or sequence"),
             })?;
-        Ok(stage)
+        Ok(class)
     }
     #[cfg(test)]
     pub(crate) fn pending_agent_hook_count(&self) -> usize {
@@ -953,14 +948,14 @@ impl HostRuntime {
     }
     fn apply_hooks(
         &self,
-        stage: Stage,
+        class: Class,
         msg: ActorMessage,
         token: Continuation,
         from_index: usize,
     ) -> Result<Dispatch> {
         self.hooks.dispatch(
             HookContext {
-                stage,
+                class,
                 actor: msg.to,
                 envelope_revision: token.envelope_revision.get(),
                 continuation: token,
@@ -974,15 +969,15 @@ impl HostRuntime {
         principal: &PrincipalId,
         epoch: Option<NonZeroU64>,
         turn: u64,
-        stage: Stage,
+        class: Class,
         token: Continuation,
         dispatch: Dispatch,
     ) -> Result<Delivery> {
         match dispatch {
             Dispatch::Next(None) => Ok(Delivery::Consumed),
             Dispatch::Next(Some(msg)) => {
-                if self.validate_message(principal, epoch, &msg, turn)? != stage {
-                    return Err(Error::Denied("hook changed message stage"));
+                if self.validate_message(principal, epoch, &msg, turn)? != class {
+                    return Err(Error::Denied("hook changed message class"));
                 }
                 if let Kind::Control(operation) = msg.kind {
                     // One synchronous Message control path. In particular,
@@ -1033,7 +1028,7 @@ impl HostRuntime {
                     token.id.get(),
                     DeferredMessage {
                         message,
-                        stage,
+                        class,
                         next_index,
                         registry_version: self.hooks.version(),
                         envelope_revision: token.envelope_revision.get(),
@@ -1056,7 +1051,7 @@ impl HostRuntime {
         msg: ActorMessage,
         turn: u64,
     ) -> Result<Delivery> {
-        let stage = self.validate_message(principal, epoch, &msg, turn)?;
+        let class = self.validate_message(principal, epoch, &msg, turn)?;
         if self
             .deferred
             .values()
@@ -1065,8 +1060,8 @@ impl HostRuntime {
             return Err(Error::Denied("duplicate pending Runtime continuation"));
         }
         let token = self.mint_continuation(principal, msg.to, epoch)?;
-        let decision = self.apply_hooks(stage, msg, token, 0)?;
-        self.finish_hook(principal, epoch, turn, stage, token, decision)
+        let decision = self.apply_hooks(class, msg, token, 0)?;
+        self.finish_hook(principal, epoch, turn, class, token, decision)
     }
 
     /// Same canonical message pipeline plus host-authenticated participant
@@ -1155,13 +1150,13 @@ impl HostRuntime {
         if !HookPipeline::same_address(&entry.message, &msg) {
             return Err(Error::Denied("resumed hook changed Actor authority"));
         }
-        let stage = self.validate_message(principal, epoch, &msg, entry.current_turn)?;
-        if stage != entry.stage {
-            return Err(Error::Denied("resumed hook changed stage"));
+        let class = self.validate_message(principal, epoch, &msg, entry.current_turn)?;
+        if class != entry.class {
+            return Err(Error::Denied("resumed hook changed class"));
         }
         let next = self.mint_continuation(principal, msg.to, epoch)?;
-        let decision = self.apply_hooks(stage, msg, next, entry.next_index)?;
-        self.finish_hook(principal, epoch, entry.current_turn, stage, next, decision)
+        let decision = self.apply_hooks(class, msg, next, entry.next_index)?;
+        self.finish_hook(principal, epoch, entry.current_turn, class, next, decision)
     }
     fn initial_authority_segment(
         principal: &PrincipalId,
@@ -1731,7 +1726,7 @@ impl HostRuntime {
         replacement.payload = payload;
         replacement.priority = priority;
         let token = self.mint_continuation(principal, key, epoch)?;
-        let result = self.apply_hooks(Stage::Input, replacement.clone(), token, 0)?;
+        let result = self.apply_hooks(Class::Input, replacement.clone(), token, 0)?;
         let next = match result {
             Dispatch::Next(Some(m)) if HookPipeline::same_address(&replacement, &m) => m,
             _ => {
@@ -2243,7 +2238,7 @@ mod tests {
     fn resolved_agent_hook_retains_original_turn_until_abandoned() {
         let (mut runtime, actor) = runtime_with_claimed_input();
         let (token, mut receiver) = runtime
-            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Context)
             .unwrap();
         runtime
             .resolve_agent_hook(&user(), actor, Some(nz(1)), token, HookFlow::Next(None))
@@ -2290,7 +2285,7 @@ mod tests {
         for resolved in [false, true] {
             let (mut runtime, actor) = runtime_with_claimed_input();
             let (token, _receiver) = runtime
-                .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+                .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Context)
                 .unwrap();
             if resolved {
                 runtime
@@ -2342,14 +2337,14 @@ mod tests {
             .bind_agent(&user(), session("sibling"), None, env(), "sibling")
             .unwrap();
         let (token, _receiver) = runtime
-            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Prompt)
+            .reserve_agent_hook(&user(), actor, Some(nz(1)), 1, Stage::Context)
             .unwrap();
         runtime
             .add_hook(
                 &user(),
                 Registration {
                     owner: "custody-fixture".into(),
-                    stage: Stage::Input,
+                    class: Class::Input,
                     capability: Capability::Gate,
                     priority: 0,
                     handler: Arc::new(DeferredHook),
@@ -2923,7 +2918,7 @@ mod tests {
     #[test]
     fn hook_defer_is_one_shot_and_denies_wrong_epoch_or_duplicate() {
         use crate::hooks::Registration;
-        use aw_agent_kernel::hook_contract::{Capability, Stage};
+        use aw_agent_kernel::hook_contract::Capability;
         use std::sync::Arc;
         let mut r = runtime();
         let root = r
@@ -2935,7 +2930,7 @@ mod tests {
             &user(),
             Registration {
                 owner: "p".into(),
-                stage: Stage::Input,
+                class: Class::Input,
                 capability: Capability::Gate,
                 priority: 0,
                 handler: Arc::new(DeferredHook),
@@ -2971,7 +2966,7 @@ mod tests {
     #[test]
     fn registry_change_or_authority_rewrite_invalidates_defer() {
         use crate::hooks::Registration;
-        use aw_agent_kernel::hook_contract::{Capability, Stage};
+        use aw_agent_kernel::hook_contract::Capability;
         use std::sync::Arc;
         let mut r = runtime();
         let root = r
@@ -2982,7 +2977,7 @@ mod tests {
                 &user(),
                 Registration {
                     owner: "p".into(),
-                    stage: Stage::Input,
+                    class: Class::Input,
                     capability: Capability::Transform,
                     priority: 0,
                     handler: Arc::new(DeferredHook),
@@ -3003,7 +2998,7 @@ mod tests {
             &user(),
             Registration {
                 owner: "p".into(),
-                stage: Stage::Input,
+                class: Class::Input,
                 capability: Capability::Transform,
                 priority: 0,
                 handler: Arc::new(RewriteHook),
@@ -3018,7 +3013,7 @@ mod tests {
     #[test]
     fn optional_hooks_cannot_swallow_authenticated_cancel() {
         use crate::hooks::Registration;
-        use aw_agent_kernel::hook_contract::{Capability, Stage};
+        use aw_agent_kernel::hook_contract::Capability;
         use std::sync::Arc;
         let mut r = runtime();
         let root = r
@@ -3028,7 +3023,7 @@ mod tests {
             &user(),
             Registration {
                 owner: "p".into(),
-                stage: Stage::Signal,
+                class: Class::Control,
                 capability: Capability::Gate,
                 priority: 0,
                 handler: Arc::new(SuppressCancel),
@@ -3058,7 +3053,7 @@ mod tests {
     #[test]
     fn expired_defer_is_reported_not_replayed_or_implicitly_approved() {
         use crate::hooks::Registration;
-        use aw_agent_kernel::hook_contract::{Capability, Stage};
+        use aw_agent_kernel::hook_contract::Capability;
         use std::sync::Arc;
         let mut r = runtime();
         let root = r
@@ -3068,7 +3063,7 @@ mod tests {
             &user(),
             Registration {
                 owner: "p".into(),
-                stage: Stage::Input,
+                class: Class::Input,
                 capability: Capability::Gate,
                 priority: 0,
                 handler: Arc::new(DeferredHook),
@@ -3131,7 +3126,7 @@ mod tests {
     #[test]
     fn policy_hook_panic_denies_without_enqueue_and_observer_panic_fails_open() {
         use crate::hooks::Registration;
-        use aw_agent_kernel::hook_contract::{Capability, Stage};
+        use aw_agent_kernel::hook_contract::Capability;
         use std::sync::Arc;
         let mut r = runtime();
         let root = r
@@ -3142,7 +3137,7 @@ mod tests {
                 &user(),
                 Registration {
                     owner: "p".into(),
-                    stage: Stage::Input,
+                    class: Class::Input,
                     capability: Capability::Gate,
                     priority: 0,
                     handler: Arc::new(PanicHook),
@@ -3158,7 +3153,7 @@ mod tests {
             &user(),
             Registration {
                 owner: "p".into(),
-                stage: Stage::Input,
+                class: Class::Input,
                 capability: Capability::Observe,
                 priority: 0,
                 handler: Arc::new(PanicHook),

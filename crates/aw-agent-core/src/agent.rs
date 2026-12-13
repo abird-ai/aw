@@ -16,16 +16,7 @@ pub use authored_read::NativeReadPort;
 pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{
-    borrow::Cow,
-    future::Future,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::broadcast, time::Instant};
 
 /// Immutable host-verified structural owner for one live Agent execution.
@@ -370,7 +361,6 @@ impl AgentBuilder {
             frozen_harness: None,
             persistence_fault: false,
             last_portable_trace: Vec::new(),
-            hook_observer_failures: AtomicU64::new(0),
         })
     }
 }
@@ -469,24 +459,24 @@ impl TurnAccess<'_> {
     async fn dispatch(
         &self,
         reader: &mut SelectionReader,
-        declarations: crate::tool::NativeToolDeclarations<'_>,
+        declarations: Option<crate::tool::NativeToolDeclarations<'_>>,
         event: HookEvent,
         revision: Option<RevisionEvidence<'_>>,
     ) -> Result<HookEvent> {
-        crate::hooks::dispatch_checked_with_tools(
+        crate::hooks::dispatch_chain(
             self.agent.turn_extensions(),
             HookContext::new(self.turn_id, self.identity),
             event,
             self.agent.options.hook_timeout,
             self.gate.and_then(|gate| gate.hook_continuation_port()),
-            crate::tool::NativeToolInspectionHost {
+            declarations.map(|declarations| crate::tool::NativeToolInspectionHost {
                 registry: &self.agent.tools,
                 authority: &self.agent.binding_authority,
                 actor: &self.identity.actor,
                 policy: &self.agent.tool_policy,
                 declarations,
                 gate: self.gate,
-            },
+            }),
             TurnHookDelivery {
                 access: self,
                 reader,
@@ -511,7 +501,7 @@ impl TurnAccess<'_> {
         } else {
             self.dispatch(
                 reader,
-                crate::tool::NativeToolDeclarations::Invocation(specs),
+                Some(crate::tool::NativeToolDeclarations::Invocation(specs)),
                 HookEvent::ToolResult {
                     call: call.clone(),
                     receipt: output.clone(),
@@ -585,7 +575,6 @@ pub struct Agent {
     // Ephemeral, data-free transition evidence from the common portable
     // kernel. Never persisted as authority, and no credentials are included.
     last_portable_trace: Vec<PortableEvent>,
-    hook_observer_failures: AtomicU64,
 }
 impl Agent {
     pub fn builder(provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
@@ -1102,7 +1091,6 @@ impl Agent {
             frozen_harness: None,
             persistence_fault: false,
             last_portable_trace: Vec::new(),
-            hook_observer_failures: AtomicU64::new(0),
         })
     }
 
@@ -1199,11 +1187,6 @@ impl Agent {
     /// For std/embedded parity inspection only; not a persisted replay plan.
     pub fn portable_trace(&self) -> &[PortableEvent] {
         &self.last_portable_trace
-    }
-    /// Diagnostics for optional read-only hooks. Failures can never change
-    /// factual journal results or block mandatory lifecycle/cancellation.
-    pub fn hook_observer_failures(&self) -> u64 {
-        self.hook_observer_failures.load(Ordering::Relaxed)
     }
     pub fn actor(&self) -> &PrincipalId {
         &self.default_actor
@@ -2024,6 +2007,22 @@ impl Agent {
             Some(_) => self.conversation.public_messages()?,
             None => self.conversation.messages_for(input)?,
         };
+        self.conversation
+            .check_retained_budget(input, self.options.max_output_bytes)?;
+        // Admission gates run once, not on later authority segments or retries.
+        let mut prompt = input.to_owned();
+        if current_turn.is_none() && !self.turn_extensions().is_empty() {
+            access
+                .dispatch(&mut reader, None, HookEvent::Turn, None)
+                .await?;
+            let HookEvent::Input { input: checked } = access
+                .dispatch(&mut reader, None, HookEvent::Input { input: prompt }, None)
+                .await?
+            else {
+                return Err(Error::Protocol("hook returned the wrong Input stage"));
+            };
+            prompt = checked;
+        }
         // Select pending attachments only before original admission. Later segments
         // reuse that exact selection under current authority, without rerunning the program.
         let visibility = crate::tool::NativeToolVisibilityState::new(self.turn_tool_mask());
@@ -2095,17 +2094,15 @@ impl Agent {
         for message in &mut messages {
             message.provider_context = None;
         }
-        self.conversation
-            .check_retained_budget(input, self.options.max_output_bytes)?;
         messages = access
             .dispatch(
                 &mut reader,
-                crate::tool::NativeToolDeclarations::Prompt {
+                Some(crate::tool::NativeToolDeclarations::Prompt {
                     selected: self.turn_toolset(),
                     visibility: Some(&visibility),
-                },
+                }),
                 HookEvent::Prompt {
-                    input: input.to_owned(),
+                    input: prompt,
                     messages,
                 },
                 None,
@@ -2227,11 +2224,6 @@ impl Agent {
             owner_cancel.as_mut().as_pin_mut(),
         );
         tokio::pin!(cancel);
-        macro_rules! hook_context {
-            () => {
-                HookContext::new(id, &identity)
-            };
-        }
         let prepare =
             self.prepare_provider_projection(&active_selection, &prompt, None, id, step_gate);
         let ProviderProjection {
@@ -2300,17 +2292,6 @@ impl Agent {
                 return Err(e);
             }
         }
-        self.hook_observer_failures.fetch_add(
-            crate::hooks::observe_extension(
-                self.turn_extensions(),
-                hook_context!(),
-                HookStage::Turn,
-                "turn_started",
-                self.options.hook_timeout,
-            )
-            .await,
-            Ordering::Relaxed,
-        );
         let mut turn = Turn {
             id,
             prompt: prompt.clone(),
@@ -2348,17 +2329,6 @@ impl Agent {
                     model: identity.model.clone(),
                 },
             )?;
-            self.hook_observer_failures.fetch_add(
-                crate::hooks::observe_extension(
-                    self.turn_extensions(),
-                    hook_context!(),
-                    HookStage::Event,
-                    "agent_started",
-                    self.options.hook_timeout,
-                )
-                .await,
-                Ordering::Relaxed,
-            );
             'model_rounds: for round in 0..self.tool_policy.max_model_rounds {
                 if let Some(gate) = step_gate {
                     // Prior effects have already been factually receipted.
@@ -2629,17 +2599,6 @@ impl Agent {
                         )
                         .await?;
                     }
-                    self.hook_observer_failures.fetch_add(
-                        crate::hooks::observe_extension(
-                            self.turn_extensions(),
-                            hook_context!(),
-                            HookStage::Output,
-                            "provider_attempt_recorded",
-                            self.options.hook_timeout,
-                        )
-                        .await,
-                        Ordering::Relaxed,
-                    );
                     let _ = notify(
                         &sender,
                         &mut on_event,
@@ -2683,17 +2642,6 @@ impl Agent {
                     j.append(id, JournalEntry::Assistant { message: recorded })
                         .await?;
                 }
-                self.hook_observer_failures.fetch_add(
-                    crate::hooks::observe_extension(
-                        self.turn_extensions(),
-                        hook_context!(),
-                        HookStage::Message,
-                        "assistant_recorded",
-                        self.options.hook_timeout,
-                    )
-                    .await,
-                    Ordering::Relaxed,
-                );
                 if reply.tool_calls.is_empty() {
                     #[cfg(feature = "structured-output")]
                     if let Some(schema) = &options.output_schema {
@@ -2790,7 +2738,7 @@ impl Agent {
                     let approval = controlled(
                         access.dispatch(
                             &mut selection_reader,
-                            crate::tool::NativeToolDeclarations::Invocation(&specs),
+                            Some(crate::tool::NativeToolDeclarations::Invocation(&specs)),
                             HookEvent::ToolCall { call: call.clone(), spec: spec.clone() },
                             None,
                         ),
@@ -3895,28 +3843,6 @@ impl Agent {
             }
         }
         let turn = Arc::make_mut(&mut self.conversation).record(turn)?;
-        self.hook_observer_failures.fetch_add(
-            crate::hooks::observe_extension(
-                self.turn_extensions(),
-                hook_context!(),
-                HookStage::Lifecycle,
-                "turn_settled",
-                self.options.hook_timeout,
-            )
-            .await,
-            Ordering::Relaxed,
-        );
-        self.hook_observer_failures.fetch_add(
-            crate::hooks::observe_extension(
-                self.turn_extensions(),
-                hook_context!(),
-                HookStage::Turn,
-                "turn_ended",
-                self.options.hook_timeout,
-            )
-            .await,
-            Ordering::Relaxed,
-        );
         let _ = notify(
             &self.events,
             &mut original_callback,
@@ -4496,6 +4422,7 @@ mod output_projection_tests {
 #[cfg(test)]
 mod native_context_tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     struct Program;
     impl ContextProgram for Program {
