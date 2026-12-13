@@ -1,18 +1,25 @@
 //! Executable Handler publication, not selector authority, durable activation or ACK.
 use super::{
     action::stage_action,
+    agent_members::{model_name, ProcessAgentHook, ProcessTool},
     callback::{prepare_callbacks, Callback},
     Error, Options, ProcessAction, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
-    extension_registry::{authoring::ActionHandle, validate_local_id},
-    ComponentVersion, EventHandlerKey, ExtensionRegistry,
+    extension_registry::{
+        authoring::{ActionHandle, ExtensionToolKey},
+        validate_local_id,
+    },
+    ComponentVersion, EventHandlerKey, ExtensionRegistry, HookKey,
 };
 use aw_control::{
     event_subject::EventPattern,
     process_extension::{Body, DefinitionRef, Fault, Role, MAX_DEFINITIONS},
 };
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 pub struct ProcessHandler(Callback);
 
@@ -72,6 +79,7 @@ pub async fn install_process_callbacks(
     })
 }
 
+#[derive(Default)]
 pub struct InstalledProcessCallbackSet {
     /// Each list is in manifest order. Publication does not activate a cursor.
     pub actions: Vec<ActionHandle<ProcessAction>>,
@@ -88,53 +96,127 @@ pub async fn install_process_callback_set(
     actions: &[DefinitionRef],
     handlers: &[SelectedProcessHandler<'_>],
 ) -> Result<InstalledProcessCallbackSet> {
-    if actions.len().saturating_add(handlers.len()) > MAX_DEFINITIONS {
+    Ok(install_process_members(
+        registry,
+        expected_revision,
+        options,
+        SelectedProcessMembers {
+            actions,
+            handlers,
+            ..Default::default()
+        },
+    )
+    .await?
+    .callbacks)
+}
+
+/// Exact complete offer. The host supplies one fresh source epoch for the
+/// selected Tools; Hook selection here is not Agent attachment.
+#[derive(Default)]
+pub struct SelectedProcessMembers<'a> {
+    pub tools: Option<(NonZeroU64, &'a [DefinitionRef])>,
+    pub hooks: &'a [DefinitionRef],
+    pub actions: &'a [DefinitionRef],
+    pub handlers: &'a [SelectedProcessHandler<'a>],
+}
+
+#[derive(Default)]
+pub struct InstalledProcessMembers {
+    pub tools: Vec<ExtensionToolKey<ProcessTool>>,
+    pub hooks: Vec<HookKey<ProcessAgentHook>>,
+    pub callbacks: InstalledProcessCallbackSet,
+}
+
+/// Publish a whole pinned Tool/Hook/Action/Handler set in one root generation.
+/// No ToolPolicy grant, Agent binding, port release or durable activation.
+pub async fn install_process_members(
+    registry: &ExtensionRegistry,
+    expected_revision: u64,
+    options: &Options,
+    selection: SelectedProcessMembers<'_>,
+) -> Result<InstalledProcessMembers> {
+    let SelectedProcessMembers {
+        tools,
+        hooks,
+        actions,
+        handlers,
+    } = selection;
+    let pins = tools.map_or(&[][..], |(_, pins)| pins);
+    if pins.len() > super::MAX_TOOLS
+        || hooks.len() > super::MAX_HOOKS
+        || (pins.len() + hooks.len())
+            .saturating_add(actions.len())
+            .saturating_add(handlers.len())
+            > MAX_DEFINITIONS
+    {
         return Err(Error::Limit("too many selected callbacks"));
     }
-    let first = actions
-        .first()
-        .or_else(|| handlers.first().map(|h| h.definition))
-        .ok_or(Error::Denied("select at least one callback definition"))?;
-    let owner = &first.owner;
-    let mut wanted_actions = BTreeMap::new();
-    for pin in actions {
+    let mut wanted = BTreeMap::new();
+    let mut hook_ids = std::collections::BTreeSet::new();
+    for (pin, role) in actions
+        .iter()
+        .map(|p| (p, Role::Action))
+        .chain(pins.iter().map(|p| (p, Role::Tool)))
+        .chain(hooks.iter().map(|p| (p, p.role)))
+        .chain(handlers.iter().map(|h| (h.definition, Role::EventHandler)))
+    {
         validate_local_id(pin.id.as_str())?;
-        if &pin.owner != owner
-            || pin.role != Role::Action
-            || wanted_actions.insert(&pin.id, pin).is_some()
-        {
-            return Err(Error::Denied("invalid or duplicate selected Action"));
+        if role != pin.role || wanted.insert((role, &pin.id), pin).is_some() {
+            return Err(Error::Denied("invalid or duplicate selected callback"));
         }
     }
-    let mut wanted_handlers = BTreeMap::new();
-    for h in handlers {
-        let pin = h.definition;
-        validate_local_id(pin.id.as_str())?;
-        if &pin.owner != owner
-            || pin.role != Role::EventHandler
-            || wanted_handlers.insert(&pin.id, h).is_some()
+    for pin in hooks {
+        if !matches!(
+            pin.role,
+            Role::PromptHook | Role::ToolCallHook | Role::ToolResultHook
+        ) || !hook_ids.insert(&pin.id)
         {
-            return Err(Error::Denied("invalid or duplicate selected Handler"));
+            return Err(Error::Denied("invalid or duplicate selected Agent Hook"));
         }
+    }
+    for pin in pins {
+        model_name(pin)?;
+    }
+    let owner = &wanted
+        .values()
+        .next()
+        .ok_or(Error::Denied("select at least one callback definition"))?
+        .owner;
+    if wanted.values().any(|p| p.owner != *owner) {
+        return Err(Error::Denied("selected callbacks have different owners"));
     }
     let (extension, callbacks) =
         prepare_callbacks(registry, expected_revision, options, Some(owner)).await?;
     let mismatch = || Error::Denied("offer differs from selected callbacks");
-    if callbacks.len() != actions.len() + handlers.len() {
+    if callbacks.len() != wanted.len()
+        || callbacks.iter().any(|c| {
+            let pin = c.definition();
+            wanted.remove(&(pin.role, &pin.id)) != Some(pin)
+        })
+    {
         return Err(mismatch());
     }
+
+    let mut prepared = Vec::with_capacity(pins.len());
+    let mut selected_hooks = Vec::with_capacity(hooks.len());
     let mut selected_actions = Vec::with_capacity(actions.len());
     let mut selected_handlers = Vec::with_capacity(handlers.len());
     for callback in callbacks {
+        callback.require_available()?;
         let def = callback.definition();
         match def.role {
-            Role::Action if wanted_actions.remove(&def.id) == Some(def) => {
-                selected_actions.push(callback)
+            Role::Tool => prepared.push(ProcessTool::prepare(
+                callback,
+                tools.ok_or_else(mismatch)?.0,
+            )?),
+            Role::PromptHook | Role::ToolCallHook | Role::ToolResultHook => {
+                selected_hooks.push((def.clone(), ProcessAgentHook::new(callback)?));
             }
+            Role::Action => selected_actions.push(callback),
             Role::EventHandler => {
-                let h = wanted_handlers
-                    .remove(&def.id)
-                    .filter(|h| h.definition == def)
+                let h = handlers
+                    .iter()
+                    .find(|h| h.definition == def)
                     .ok_or_else(mismatch)?;
                 selected_handlers.push((callback, h));
             }
@@ -142,15 +224,30 @@ pub async fn install_process_callback_set(
         }
     }
     registry.register(&extension, Some(expected_revision), |stage| {
-        let actions = selected_actions
-            .into_iter()
-            .map(|c| stage_action(stage, c))
-            .collect::<Result<_>>()?;
-        let handlers = selected_handlers
-            .into_iter()
-            .map(|(c, h)| {
-                c.require_available()?;
-                stage.pinned_event_handler(
+        let mut installed = InstalledProcessMembers::default();
+        for tool in prepared {
+            installed.tools.push(stage.tool(tool)?);
+        }
+        for (pin, hook) in selected_hooks {
+            installed.hooks.push(stage.hook(
+                pin.id.as_str(),
+                pin.revision.as_str(),
+                pin.contract_version.get(),
+                hook,
+            )?);
+        }
+        for callback in selected_actions {
+            installed
+                .callbacks
+                .actions
+                .push(stage_action(stage, callback)?);
+        }
+        for (c, h) in selected_handlers {
+            c.require_available()?;
+            installed
+                .callbacks
+                .handlers
+                .push(stage.pinned_event_handler(
                     h.definition.id.as_str(),
                     h.selector.as_str(),
                     h.delivery_schema,
@@ -159,10 +256,9 @@ pub async fn install_process_callback_set(
                         h.definition.contract_version.get(),
                     )?,
                     ProcessHandler(c),
-                )
-            })
-            .collect::<Result<_>>()?;
-        Ok(InstalledProcessCallbackSet { actions, handlers })
+                )?);
+        }
+        Ok(installed)
     })
 }
 

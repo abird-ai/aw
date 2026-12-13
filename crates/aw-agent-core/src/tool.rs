@@ -1124,6 +1124,7 @@ pub(crate) struct CapturedTool {
     tool: Arc<dyn Tool>,
     pub(crate) spec: ToolSpec,
     pub(crate) source: ToolSource,
+    pub(crate) local_id: Option<Box<str>>,
     result_ceiling_bytes: usize,
     component_version: Option<ComponentVersion>,
     claim_route: Option<ToolClaimRoute>,
@@ -1210,6 +1211,7 @@ impl CapturedTool {
             tool,
             spec,
             source,
+            local_id: None,
             result_ceiling_bytes,
             component_version,
             claim_route,
@@ -1453,6 +1455,12 @@ impl ToolSelection {
     pub fn pinned_tool(&self, name: &str) -> Option<(&ToolSource, &ComponentVersion)> {
         let entry = self.entries.get(name)?;
         Some((&entry.source, entry.component_version.as_ref()?))
+    }
+
+    /// Original member ID, independent of a host-qualified model name.
+    pub fn definition_id(&self, name: &str) -> Option<&str> {
+        let entry = self.entries.get(name)?;
+        Some(entry.local_id.as_deref().unwrap_or(&entry.spec.name))
     }
 
     fn validate_registry(&self, registry: &ToolRegistry) -> Result<()> {

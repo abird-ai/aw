@@ -1,0 +1,153 @@
+#![cfg(unix)]
+use aw_agent_core::{
+    Agent, AgentOptions, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink, Error,
+    ExtensionRegistry, Message, ModelFuture, ModelReply, Provider, Result, Role, ToolCall,
+    ToolEffect, ToolSource, ToolSpec, ToolStatus,
+};
+use aw_agent_kernel::capability::SourceKind;
+use aw_control::process_extension::{Body, DefinitionRef, Role as Member, Token};
+use aw_extensions::{install_process_members, Options, ProcessInvocation, SelectedProcessMembers};
+use serde_json::json;
+use std::{future::pending, sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+const NAME: &str = "ext__scribe__count";
+struct Propose;
+impl Provider for Propose {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        panic!("unexpected text-only call")
+    }
+    fn stream_tools<'a>(
+        &'a self,
+        messages: &'a [Message],
+        _: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].name, NAME);
+            let mut reply = ModelReply::default();
+            if messages.last().unwrap().role == Role::Tool {
+                sink("done")?;
+                reply.meta.finish_reason = "stop".into();
+            } else {
+                reply.meta = CompletionMeta {
+                    finish_reason: "tool_calls".into(),
+                    ..Default::default()
+                };
+                let prompt = &messages.last().unwrap().content;
+                reply.tool_calls.push(ToolCall {
+                    id: prompt.clone(),
+                    name: NAME.into(),
+                    arguments: if prompt == "malformed" {
+                        json!({"text":7})
+                    } else {
+                        json!({"text":"Aλ"})
+                    },
+                });
+            }
+            Ok(reply)
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() -> Result<()> {
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("scribe={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["scribe=demo.1".into()],
+        child_args: vec![concat!(
+            "scribe=",
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/process-extension-ts/agent.mts"
+        )
+        .into()],
+        ..Default::default()
+    };
+    let pin = |role, id| DefinitionRef {
+        owner: Token::new("scribe").unwrap(),
+        role,
+        id: Token::new(id).unwrap(),
+        revision: Token::new("r1").unwrap(),
+        contract_version: 1.try_into().unwrap(),
+    };
+    let root = ExtensionRegistry::new();
+    let tools = [pin(Member::Tool, "count")];
+    let hooks = [
+        pin(Member::PromptHook, "prompt"),
+        pin(Member::ToolCallHook, "proposal"),
+        pin(Member::ToolResultHook, "result"),
+    ];
+    let actions = [pin(Member::Action, "count")];
+    let selection = |hooks| SelectedProcessMembers {
+        tools: Some((7.try_into().unwrap(), &tools)),
+        hooks,
+        actions: &actions,
+        ..Default::default()
+    };
+    assert!(
+        install_process_members(&root, 0, &opts, selection(&hooks[..2]))
+            .await
+            .is_err()
+    );
+    assert_eq!(root.revision()?, 0);
+    let set = install_process_members(&root, 0, &opts, selection(&hooks)).await?;
+    assert_eq!(root.revision()?, 1);
+    let action = root.snapshot()?.action(&set.callbacks.actions[0])?;
+    let token = CancellationToken::new();
+    let counts = || {
+        action.invoke(
+            ProcessInvocation {
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancellation: &token,
+                nested_calls: 0,
+                setting: None,
+            },
+            Body::new(json!("")).unwrap(),
+        )
+    };
+    let mut agent =
+        Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build()?;
+    root.bind_agent_set(&mut agent, &set.tools, &set.hooks)?;
+    assert!(agent.tool_specs().is_empty());
+    let selected = agent.tool_binding_authority().select_tools(&[NAME])?;
+    assert_eq!(selected.definition_id(NAME), Some("count"));
+    let actor = agent.actor().clone();
+    let source = |epoch| ToolSource::new(SourceKind::Extension, "scribe", epoch).unwrap();
+    assert!(agent
+        .permit_registered_source_tool(actor.clone(), NAME, &source(8))
+        .is_err());
+    agent.permit_registered_source_tool(actor.clone(), NAME, &source(7))?;
+    assert!(matches!(
+        agent.prompt("block", pending(), |_| Ok(())).await,
+        Err(Error::Denied("Process Agent Hook veto"))
+    ));
+    assert!(agent.turns().is_empty());
+    for input in ["malformed", "decline"] {
+        let turn = agent.prompt(input, pending(), |_| Ok(())).await?;
+        assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
+    }
+    assert_eq!(counts().await?.unwrap().get(), "0/0");
+    let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.answer, "done");
+    assert_eq!(turn.tool_records.len(), 1);
+    let record = &turn.tool_records[0];
+    assert_eq!(record.effect, ToolEffect::Unknown);
+    assert_eq!(record.status, ToolStatus::Succeeded);
+    assert_eq!(record.output.as_ref().unwrap().content, "2");
+    agent.revoke_registered_source_tool(&actor, NAME, &source(7))?;
+    assert!(agent.tool_specs().is_empty());
+    assert_eq!(counts().await?.unwrap().get(), "1/1");
+    Ok(())
+}

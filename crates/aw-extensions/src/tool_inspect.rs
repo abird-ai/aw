@@ -51,13 +51,24 @@ impl ScopedProcessInvocation<'_> {
             tools.push(DefinitionRef {
                 owner: label(&source.id)?,
                 role: Role::Tool,
-                id: label(name)?,
+                id: label(
+                    selection
+                        .definition_id(name)
+                        .expect("selected registration"),
+                )?,
                 revision: label(version.implementation_revision())?,
                 contract_version: version
                     .contract_version()
                     .try_into()
                     .expect("nonzero component contract"),
             });
+        }
+        let mut distinct = std::collections::BTreeSet::new();
+        if !tools
+            .iter()
+            .all(|pin| distinct.insert((&pin.owner, &pin.id)))
+        {
+            return Err(Error::Denied("ambiguous Tool inspection pin"));
         }
         self.registered_tools = Some(RegisteredRead { selection, tools });
         Ok(self)

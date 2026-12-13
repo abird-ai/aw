@@ -2258,6 +2258,17 @@ Current implementation: manifest-preserving private manual context transfer (thi
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **2026-12-13, explicit ABI 3 Agent members:** `install_process_members`
+    publishes the whole pinned offer in one generation. Real Node `scribe`
+    and an in-memory Agent: partial offer and wrong source epoch refused,
+    Prompt veto before Turn, malformed arguments and Tool veto with zero
+    executions, then one admitted Tool and result gate. Revocation hid
+    `ext__scribe__count`; the independent same-ID Action reported `1/1`.
+    Locked/offline: extensions 22, host Handlers 9, wire 3, core capability
+    tests 11; Node SDK 16, offline Deno check/lint, strict affected Clippy
+    and scoped format/diff passed. Object→text Tools and allow/veto gates
+    only, no ports. No stock ABI 3 attachment, durable State, sandbox or
+    general cross-extension dispatch.
   - **2026-12-13, native Agent binding:** `bind_agent_set` resolves typed
     Tool and Hook keys from one registry snapshot, then reuses the original
     Agent batch. Foreign Hook and duplicate Tool left the other list untouched;

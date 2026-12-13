@@ -124,6 +124,12 @@ impl Callback {
     pub(super) fn definition(&self) -> &wire::DefinitionRef {
         &self.declaration.definition
     }
+    pub(super) fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+    pub(super) fn accepts(&self, input: &serde_json::Value) -> bool {
+        self.input.is_valid(input)
+    }
     pub(super) fn available(&self) -> bool {
         self.client.available()
     }
@@ -163,7 +169,7 @@ impl Callback {
             .try_lock()
             .map_err(|_| Error::Conflict("callback process is busy"))?;
         self.client.check_live(&mut slot)?;
-        if !self.input.is_valid(input.get()) {
+        if !self.accepts(input.get()) {
             return Err(Error::Denied("callback input fails selected schema"));
         }
         if let Some(value) = ctx.setting.and_then(|s| s.value.as_ref()) {

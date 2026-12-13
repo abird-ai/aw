@@ -1,0 +1,176 @@
+//! Trusted ABI 3 Agent callbacks. Registration is inert; Agent binding selects
+//! Hook disclosures. A Tool still needs its exact independent source grant.
+use super::{callback::Callback, scoped_tool_name, ProcessInvocation, REQUEST_TIMEOUT};
+use aw_agent_core::{
+    extension::{Hook, HookContext, HookEvent, HookFuture},
+    extension_registry::authoring::PreparedExtensionTool,
+    tool::{ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec},
+    CancellationToken, ComponentVersion, Error, Result, Tool,
+};
+use aw_agent_kernel::hook_contract::{HookFlow, Stage};
+use aw_control::process_extension::{Body, DefinitionRef, Fault, Role};
+use serde_json::{json, Value};
+use std::{num::NonZeroU64, sync::Arc};
+use tokio::time::Instant;
+
+pub struct ProcessTool {
+    callback: Callback,
+    name: String,
+}
+
+pub struct ProcessAgentHook {
+    callback: Callback,
+    name: String,
+}
+
+pub(super) fn model_name(pin: &DefinitionRef) -> Result<String> {
+    // The separator must identify one owner, even when local IDs contain it.
+    if pin.owner.as_str().contains("__") {
+        return Err(Error::Denied("ambiguous Extension Tool namespace"));
+    }
+    scoped_tool_name(pin.owner.as_str(), pin.id.as_str())
+}
+
+fn invocation(cancellation: &CancellationToken) -> ProcessInvocation<'_> {
+    ProcessInvocation {
+        deadline: Instant::now() + REQUEST_TIMEOUT,
+        cancellation,
+        nested_calls: 0,
+        setting: None,
+    }
+}
+
+fn fault(error: Fault) -> Error {
+    match error {
+        Fault::UnknownOutcome => {
+            Error::Unavailable("unknown Process callback outcome; inspect before retry")
+        }
+        Fault::Conflict => Error::Conflict("Process callback conflict"),
+        Fault::Unavailable => Error::Unavailable("Process callback unavailable"),
+        Fault::LimitExceeded => Error::Limit("Process callback limit exceeded"),
+        Fault::InvalidArgument | Fault::PermissionDenied => {
+            Error::Denied("Process callback refused")
+        }
+    }
+}
+
+impl ProcessTool {
+    pub(super) fn prepare(
+        callback: Callback,
+        epoch: NonZeroU64,
+    ) -> Result<PreparedExtensionTool<Self>> {
+        let decl = callback.declaration();
+        if !decl.requested_ports.is_empty()
+            || decl.input_schema.get()["type"] != "object"
+            || decl.result_schema.get() != &json!({"type":"string"})
+        {
+            return Err(Error::Denied(
+                "Agent Tool requires object input, text output and no ports",
+            ));
+        }
+        let pin = decl.definition.clone();
+        let name = model_name(&pin)?;
+        PreparedExtensionTool::new(
+            pin.owner.as_str(),
+            epoch.get(),
+            ComponentVersion::new(pin.revision.as_str(), pin.contract_version.get())?,
+            Arc::new(Self { callback, name }),
+        )?
+        .with_local_id(pin.id.as_str())
+    }
+}
+
+impl Tool for ProcessTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.clone(),
+            description: format!("Extension Tool {}", self.name),
+            parameters: self.callback.declaration().input_schema.get().clone(),
+            effect: ToolEffect::Unknown,
+        }
+    }
+    fn is_available(&self) -> bool {
+        self.callback.available()
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        self.callback.require_available()?;
+        if !args.is_object() || Body::validate_input(args).is_err() || !self.callback.accepts(args)
+        {
+            return Err(Error::Denied("invalid Process Tool arguments"));
+        }
+        Ok(())
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            ctx.check_cancellation()?;
+            let input =
+                Body::new(args.clone()).map_err(|_| Error::Limit("invalid Process Tool input"))?;
+            let call = invocation(&ctx.cancellation);
+            let output = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return Err(Error::Cancelled),
+                result = self.callback.invoke(call.into(), input) => result?.map_err(fault)?,
+            };
+            ctx.check_cancellation()?;
+            match output.into_value() {
+                Value::String(text) => Ok(ToolOutput::text(text)),
+                _ => Err(Error::Protocol("invalid Process Tool result")),
+            }
+        })
+    }
+}
+
+impl ProcessAgentHook {
+    pub(super) fn new(callback: Callback) -> Result<Self> {
+        let decl = callback.declaration();
+        if !decl.requested_ports.is_empty()
+            || decl.result_schema.get() != &json!({"enum":["allow","veto"]})
+        {
+            return Err(Error::Denied(
+                "Agent Hook requires a gate verdict and no ports",
+            ));
+        }
+        let pin = &decl.definition;
+        let name = format!("ext.{}.{}", pin.owner.as_str(), pin.id.as_str());
+        Ok(Self { callback, name })
+    }
+}
+
+impl Hook for ProcessAgentHook {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn wants_stage(&self, stage: Stage) -> bool {
+        matches!(
+            (self.callback.definition().role, stage),
+            (Role::PromptHook, Stage::Prompt)
+                | (Role::ToolCallHook | Role::ToolResultHook, Stage::Tool)
+        )
+    }
+    fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        Box::pin(async move {
+            // No transcript, account, signed evidence, arguments or result body.
+            let data = match (self.callback.definition().role, &event) {
+                (Role::PromptHook, HookEvent::Prompt { input, .. }) => json!({"prompt":input}),
+                (Role::ToolCallHook, HookEvent::ToolCall { call, .. }) => {
+                    json!({"tool":call.name,"id":call.id})
+                }
+                (Role::ToolResultHook, HookEvent::ToolResult { call, receipt, .. }) => {
+                    json!({"tool":call.name,"id":call.id,"is_error":receipt.is_error,"truncated":receipt.truncated})
+                }
+                _ => return Ok(HookFlow::Next(Some(event))),
+            };
+            let input = Body::new(data).map_err(|_| Error::Limit("invalid Process Hook input"))?;
+            let cancellation = CancellationToken::new();
+            let verdict = self
+                .callback
+                .invoke(invocation(&cancellation).into(), input)
+                .await?
+                .map_err(fault)?;
+            if verdict.get() != "allow" {
+                return Err(Error::Denied("Process Agent Hook veto"));
+            }
+            Ok(HookFlow::Next(Some(event)))
+        })
+    }
+}

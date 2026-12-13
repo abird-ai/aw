@@ -69,7 +69,14 @@ export type TypedCallback<T> = {
   run: (input: T, ctx: CallbackContext) => string | Promise<string>;
 };
 
-export function defineCallback<R extends "action" | "event_handler", T>(role: R, callback: TypedCallback<T>) {
+type Gate = "prompt_hook" | "tool_call_hook" | "tool_result_hook";
+type CallbackRole = "action" | "event_handler" | "tool" | Gate;
+
+function gate(role: string): role is Gate {
+  return role === "prompt_hook" || role === "tool_call_hook" || role === "tool_result_hook";
+}
+
+export function defineCallback<R extends CallbackRole, T>(role: R, callback: TypedCallback<T>) {
   fields(callback, "id", "revision", "contract_version", "requested_ports", "input_schema", "parse", "run");
   const { id, revision, contract_version, requested_ports, input_schema, parse, run } = callback;
   check(
@@ -83,7 +90,7 @@ export function defineCallback<R extends "action" | "event_handler", T>(role: R,
     contract_version,
     requested_ports,
     input_schema,
-    result_schema: { type: "string" },
+    result_schema: gate(role) ? { enum: ["allow", "veto"] } : { type: "string" },
   };
   const prepare: Prepare = (_id, released) => {
     const value = parsedSync(parse(released));
@@ -126,6 +133,60 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
       ? handlers > 0 && handlers < manifest.definitions.length
       : handlers === 0 || handlers === manifest.definitions.length,
   );
+  await drive(manifest, (role) => role === "event_handler" && prepareHandler ? prepareHandler : prepare);
+}
+
+type AgentMember<T, R> = Omit<TypedCallback<T>, "requested_ports" | "run"> & {
+  run: (value: T) => R | Promise<R>;
+};
+
+function agentMember<T>(role: Gate | "tool", member: AgentMember<T, string>) {
+  fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
+  const { run } = member;
+  check(typeof run === "function");
+  return defineCallback(role, { ...member, requested_ports: [], run: (value) => run(value) });
+}
+
+export function defineAgentTool<T>(member: AgentMember<T, string>) {
+  check(object(member.input_schema).type === "object");
+  return agentMember("tool", member);
+}
+
+export function defineAgentGate<T>(role: Gate, member: AgentMember<T, "allow" | "veto">) {
+  check(gate(role));
+  return agentMember(role, member);
+}
+
+/** One Process, exact role-local routes. No ports on Agent Tools or gates. */
+export async function serveMembers(offer: {
+  name: string;
+  revision: string;
+  members: readonly ReturnType<typeof defineCallback>[];
+}) {
+  fields(offer, "name", "revision", "members");
+  check(Array.isArray(offer.members) && offer.members.length > 0 && offer.members.length <= 64);
+  const routes = new Map<string, Prepare>();
+  const definitions = Array.from(offer.members, (member) => {
+    fields(member, "definition", "prepare");
+    const { definition, prepare } = member;
+    const { role, id, requested_ports } = definition;
+    check(typeof prepare === "function" && Array.isArray(requested_ports));
+    check(
+      role === "tool" || gate(role)
+        ? requested_ports.length === 0
+        : (role === "action" || role === "event_handler") && requested_ports.every(supportedReadPort),
+    );
+    routes.set(`${role}/${id}`, prepare);
+    return definition;
+  });
+  const manifest = prepareOffer({ name: offer.name, revision: offer.revision, definitions });
+  await drive(manifest, (role, id) => routes.get(`${role}/${id}`)!);
+}
+
+async function drive(
+  manifest: ReturnType<typeof prepareOffer>,
+  resolve: (role: string, id: string) => Prepare,
+) {
   const reader = frames({ allowCR: false });
   const first = await reader.next();
   check(!first.done);
@@ -161,7 +222,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     let run: Run;
     try {
       checkValue(p.input, 64 * 1024, 32);
-      const parse = decl.definition.role === "event_handler" && prepareHandler ? prepareHandler : prepare;
+      const parse = resolve(decl.definition.role, decl.definition.id);
       run = parse(decl.definition.id, p.input);
     } catch {
       await writeFrame({ v: 3, id: req.id, ok: false, error: "invalid_argument" });
@@ -252,6 +313,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     let output: string;
     try {
       output = text(await run(ctx), 128 * 1024);
+      if (gate(decl.definition.role)) check(output === "allow" || output === "veto");
       check(!pending && !broken && performance.now() < end);
     } catch (error) {
       live = false;

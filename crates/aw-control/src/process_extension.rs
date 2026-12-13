@@ -18,6 +18,7 @@ pub const MAX_DEFINITIONS: usize = 64;
 pub const MAX_NESTED_CALLS: u16 = 256;
 pub const MAX_CALLBACK_DEPTH: u8 = 8;
 const MAX_BODY_BYTES: usize = 128 * 1024;
+const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 
 type Result<T> = std::result::Result<T, ValidationError>;
@@ -71,10 +72,16 @@ impl Body {
     pub fn get(&self) -> &Value {
         &self.0
     }
-}
-impl TryFrom<Value> for Body {
-    type Error = ValidationError;
-    fn try_from(value: Value) -> Result<Self> {
+    pub fn into_value(self) -> Value {
+        self.0
+    }
+
+    /// Borrowed preflight before admitting an Agent Tool proposal.
+    pub fn validate_input(value: &Value) -> Result<()> {
+        Self::validate_size(value, MAX_INPUT_BYTES)
+    }
+
+    fn validate_size(value: &Value, limit: usize) -> Result<()> {
         fn walk(v: &Value, depth: u8, left: &mut usize) -> Result<()> {
             if depth > 32 || *left == 0 {
                 return Err(ValidationError("extension value exceeds structural bound"));
@@ -95,8 +102,14 @@ impl TryFrom<Value> for Body {
             }
             Ok(())
         }
-        walk(&value, 0, &mut 4096)?;
-        encoded_size(&value, MAX_BODY_BYTES)?;
+        walk(value, 0, &mut 4096)?;
+        encoded_size(value, limit).map(|_| ())
+    }
+}
+impl TryFrom<Value> for Body {
+    type Error = ValidationError;
+    fn try_from(value: Value) -> Result<Self> {
+        Self::validate_size(&value, MAX_BODY_BYTES)?;
         Ok(Self(value))
     }
 }
@@ -410,7 +423,7 @@ impl Request {
                         "invalid extension callback or causal budget",
                     ));
                 }
-                encoded_size(&i.input, 64 * 1024)?;
+                encoded_size(&i.input, MAX_INPUT_BYTES)?;
             }
             Call::Child(c) => c.validate()?,
             Call::Host(HostCall::Describe { .. }) => (),

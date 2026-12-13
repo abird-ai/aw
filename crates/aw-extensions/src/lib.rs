@@ -35,6 +35,7 @@ use tokio::{
 };
 
 mod action;
+mod agent_members;
 mod callback;
 mod discovery;
 #[cfg(feature = "store-events")]
@@ -43,13 +44,15 @@ mod handler;
 mod model_read;
 mod tool_inspect;
 pub use action::{install_process_actions, ActionInvocation, ProcessAction};
+pub use agent_members::{ProcessAgentHook, ProcessTool};
 pub use callback::{ProcessInvocation, ReleasedSetting, ScopedProcessInvocation};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
 #[cfg(feature = "store-events")]
 pub use event_page::ReleasedEventPage;
 pub use handler::{
     install_process_callback_set, install_process_callbacks, install_process_handler,
-    InstalledProcessCallbackSet, InstalledProcessCallbacks, ProcessHandler, SelectedProcessHandler,
+    install_process_members, InstalledProcessCallbackSet, InstalledProcessCallbacks,
+    InstalledProcessMembers, ProcessHandler, SelectedProcessHandler, SelectedProcessMembers,
 };
 
 const ABI: u32 = 2;
@@ -86,7 +89,7 @@ pub enum Action {
 #[derive(Clone, Debug, clap::Args, Default)]
 #[group(skip)]
 pub struct Options {
-    /// Required wire ABI (default: 2). ABI 3 supports discovery only; no probing or fallback.
+    /// Required wire ABI (default: 2). Stock CLI ABI 3 is discovery only; no probing or fallback.
     #[arg(long = "extension-abi", value_name = "VERSION")]
     pub abi: Option<u32>,
     /// Opt into one absolute external program: ID=/ABS/PROGRAM (no shell/PATH lookup).

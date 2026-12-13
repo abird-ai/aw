@@ -641,6 +641,35 @@ For TypeScript `defineTool`, return a validated domain value synchronously from 
 
 For a mixed ABI 3 manifest, use `serveDefinitionOffer` from the [TypeScript discovery SDK](../../examples/process-extension-ts/discovery.mts). The [notes example](../../examples/process-extension-ts/notes.mts) declares an Event, a versioned State key and an EventHandler in one reply. Handler port requests do not activate delivery or authorize a write. `serveViewOffer` remains available for View-only authors.
 
+### Bind ABI 3 Tools and Agent gates from a Rust host
+
+Use `aw_extensions::install_process_members` with one pinned Process and
+`SelectedProcessMembers`. Select **every** member (exact owner, role, local
+ID, revision, interface). Supply `tools: Some((host_epoch, &tool_pins))`
+with a fresh nonzero source epoch. A partial offer publishes nothing.
+The returned Tool, Hook, Action and Handler keys share the connection,
+not authority. See the [working host](../../crates/aw-extensions/tests/agent_members.rs).
+
+```rust
+registry.bind_agent_set(&mut agent, &set.tools, &set.hooks)?;
+let source = ToolSource::new(SourceKind::Extension, "scribe", host_epoch.get())?;
+agent.permit_registered_source_tool(agent.actor().clone(), set.tools[0].name(), &source)?;
+```
+
+- Binding a gate releases its matching input on **every** matching callback
+  for that Agent. Approve that disclosure independently of the Tool. Prompt
+  gets the input text; Tool gates get only call ID and name, plus error and
+  truncation flags at result. No arguments, result body or private reasoning
+  go to the gates. A veto cannot rewrite or undo a factual receipt.
+- A Tool gets only the admitted argument object. Its model name is
+  `ext__OWNER__ID` (64 bytes max; no `__` in the owner), effect `Unknown`.
+  Registered inspection reports the original member ID. Revoking the Tool
+  does not detach a Hook, disable sibling Actions or withdraw a Handler.
+- These Agent callbacks request **no ports**. No automatic restart, replay,
+  rebind or permission transfer. Treat lost replies as uncertain; inspect
+  the original Turn. Processes still run with OS-user authority. This is
+  explicit Rust-host selection, not stock CLI ABI 3 attachment.
+
 ### Invoke a pinned ABI 3 Action
 
 For a trusted host, `aw_extensions::install_process_actions(&registry, expected_revision, &options).await?` selects **one** pinned ABI 3 process and installs its entire Action-only offer in one registry publication. An empty or mixed offer installs nothing. Discovery remains separate. Resolve a returned handle with `registry.snapshot()?.action(&handle)?`; invoking it is a host decision, not an Agent Tool grant.

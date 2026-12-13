@@ -42,6 +42,23 @@ aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
 
 `DefinitionOffer` accepts the wire protocol’s dynamic roles only. Supply `requested_ports` on callable roles (read-only ports for Views); omit it on Event, State, Setting and Resource declarations. An invalid declaration makes the whole offer fail. The host remains responsible for validating the manifest and compiling schemas.
 
+## Offer Agent Tools and gates (ABI 3, Rust host)
+
+[`agent.mts`](agent.mts) combines `defineAgentTool`, `defineAgentGate` and a
+same-ID Action in one `serveMembers` offer. Use a synchronous parser before
+`run`. A Tool takes an object and returns bounded text. A gate returns exactly
+`"allow"` or `"veto"`. No ports are available to either. The Action is a
+separate host callback, not an implicit model Tool.
+
+- `prompt_hook`: `{prompt}`; `tool_call_hook`: `{tool,id}`;
+  `tool_result_hook`: `{tool,id,is_error,truncated}`. Choose distinct Hook IDs.
+- The [host](../../crates/aw-extensions/tests/agent_members.rs) selects the
+  whole offer, then binds gates and grants the qualified Tool independently.
+  A Prompt veto precedes inference. A result veto cannot undo execution.
+- Run from the checkout:
+  `AW_NODE="$(command -v node)" cargo test --offline --locked -p aw-extensions --test agent_members -- --include-ignored`.
+  Stock CLI discovery does not attach these callbacks.
+
 ## Run a text Action under a selected host (ABI 3)
 
 [`greet.mts`](greet.mts) uses [`serveTextActions`](actions.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.

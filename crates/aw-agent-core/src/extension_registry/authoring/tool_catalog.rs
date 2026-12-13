@@ -29,6 +29,13 @@ impl<T: Tool + 'static> PreparedExtensionTool<T> {
             implementation: PhantomData,
         })
     }
+
+    /// Retain the exact local member when the ToolSpec uses a qualified name.
+    pub fn with_local_id(mut self, id: &str) -> Result<Self> {
+        crate::registry::validate_local_id(id)?;
+        self.definition.local_id = Some(id.into());
+        Ok(self)
+    }
 }
 
 /// Exact registration identity, not a grant or executable handle.
@@ -115,6 +122,7 @@ impl ExtensionRegistry {
             let next = replacement.definition;
             if next.spec.name != original.spec.name
                 || next.source.id != original.source.id
+                || next.local_id != original.local_id
                 || next.source.epoch <= original.source.epoch
             {
                 return Err(Error::Denied(
