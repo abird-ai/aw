@@ -34,6 +34,10 @@ fn describe_and_invoke_are_correlated_not_activation_or_ctx_authority() {
     let invoke = request(
         json!({"v":3,"id":"h:2","method":"invoke","params":{"definition":def,"invocation":"scope-1","budget":{"remaining_ms":12000,"nested_calls":2,"depth":0},"input":{}}}),
     );
+    // The View ceiling counts the encoded result, not just text content.
+    let text = "x".repeat(32 * 1024 - 2);
+    assert!(Reply::decode_for(&invoke, &answer("h:2", &json!(text))).is_ok());
+    assert!(Reply::decode_for(&invoke, &answer("h:2", &json!(text + "x"))).is_err());
     let child = request(
         json!({"v":3,"id":"c:1","method":"ctx.state.get","params":{"invocation":"scope-1","key":"settings"}}),
     );

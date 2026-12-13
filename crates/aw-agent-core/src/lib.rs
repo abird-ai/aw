@@ -145,7 +145,8 @@ pub use tool::{
     ToolSpec, ToolStatus, ToolVisibilityScope,
 };
 pub use view::{
-    View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry, ViewRegistryReader,
+    AsyncView, View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+    ViewRegistryReader,
 };
 
 pub use vault_provider::{

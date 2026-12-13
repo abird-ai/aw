@@ -21,7 +21,7 @@ use crate::{
     source_driver::{self, SourceDriverSnapshot},
     state_registry::{self, StateDefinitionSnapshot},
     vault_provider::{self, VaultProviderSnapshot},
-    view::{self, ViewSnapshot},
+    view::{self, AsyncView, ViewSnapshot},
     ContextProgram, ContextProgramDescriptor, ContextProgramKey, ContextProgramRegistry, DriverKey,
     DriverRegistration, Error, EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistry,
     EventKey, EventPayload, EventTypeDescriptor, EventTypeRegistry, Hook, HookDescriptor, HookKey,
@@ -115,6 +115,41 @@ impl ExtensionRegistry {
 
     pub fn views(&self) -> ViewRegistry {
         ViewRegistry::from_owner(self.owner.clone(), self.identity.clone())
+    }
+
+    /// Resolve one included name only within the host's exact disclosure
+    /// selection. Do not hold the full snapshot over a potentially slow read.
+    pub async fn read_included_view<V: AsyncView>(
+        &self,
+        selected: &[ViewHandle<V>],
+        name: &str,
+        resource: &V::Resource,
+        query: V::Query,
+    ) -> std::result::Result<V::Output, view::ViewFailure> {
+        use view::ViewFailure;
+        if selected.len() > view::MAX_VIEW_NAMES {
+            return Err(ViewFailure::Denied);
+        }
+        let mut matches = selected.iter().filter(|key| key.descriptor().name == name);
+        let key = matches.next().ok_or(ViewFailure::Unknown)?;
+        if matches.next().is_some() {
+            return Err(ViewFailure::Denied);
+        }
+        let view = self
+            .snapshot()
+            .and_then(|s| s.view(key))
+            .map_err(|_| ViewFailure::Unavailable)?;
+        view.read_async(resource, query).await
+    }
+
+    /// Quiescent withdrawal by root generation, retaining the shared registry.
+    pub fn remove_view<V: AsyncView>(
+        &mut self,
+        handle: &ViewHandle<V>,
+        expected: Option<u64>,
+    ) -> Result<u64> {
+        view::withdraw(&mut self.owner, &self.identity, handle, expected, None)
+            .map(|(root, _)| root)
     }
 
     pub fn hooks(&self) -> HookRegistry {
@@ -295,7 +330,7 @@ impl ExtensionRegistration<'_> {
         self.contribution(result)
     }
 
-    pub fn view<V: View>(
+    pub fn view<V: AsyncView>(
         &mut self,
         id: &str,
         version: impl Into<SchemaRegistration>,
@@ -490,7 +525,7 @@ impl ExtensionRegistrySnapshot {
         event_handler::descriptor_in(&self.version.value.event_handlers, key)
     }
 
-    pub fn view<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
+    pub fn view<V: AsyncView>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
         view::get_in(&self.version.value.views, &self.identity, handle)
     }
 

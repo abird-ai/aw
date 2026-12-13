@@ -70,7 +70,7 @@ export type TypedCallback<T> = {
 };
 
 type Gate = "prompt_hook" | "tool_call_hook" | "tool_result_hook";
-type CallbackRole = "action" | "event_handler" | "tool" | Gate;
+type CallbackRole = "action" | "event_handler" | "tool" | "view" | Gate;
 
 function gate(role: string): role is Gate {
   return role === "prompt_hook" || role === "tool_call_hook" || role === "tool_result_hook";
@@ -140,7 +140,7 @@ type AgentMember<T, R> = Omit<TypedCallback<T>, "requested_ports" | "run"> & {
   run: (value: T) => R | Promise<R>;
 };
 
-function agentMember<T>(role: Gate | "tool", member: AgentMember<T, string>) {
+function agentMember<T>(role: Gate | "tool" | "view", member: AgentMember<T, string>) {
   fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
   const { run } = member;
   check(typeof run === "function");
@@ -152,12 +152,17 @@ export function defineAgentTool<T>(member: AgentMember<T, string>) {
   return agentMember("tool", member);
 }
 
+export function defineAgentView<T>(member: AgentMember<T, string>) {
+  check(object(member.input_schema).type === "object");
+  return agentMember("view", member);
+}
+
 export function defineAgentGate<T>(role: Gate, member: AgentMember<T, "allow" | "veto">) {
   check(gate(role));
   return agentMember(role, member);
 }
 
-/** One Process, exact role-local routes. No ports on Agent Tools or gates. */
+/** One Process, exact role-local routes. No ports on Agent Tools, Views or gates. */
 export async function serveMembers(offer: {
   name: string;
   revision: string;
@@ -172,7 +177,7 @@ export async function serveMembers(offer: {
     const { role, id, requested_ports } = definition;
     check(typeof prepare === "function" && Array.isArray(requested_ports));
     check(
-      role === "tool" || gate(role)
+      role === "tool" || role === "view" || gate(role)
         ? requested_ports.length === 0
         : (role === "action" || role === "event_handler") && requested_ports.every(supportedReadPort),
     );
@@ -312,7 +317,7 @@ async function drive(
     };
     let output: string;
     try {
-      output = text(await run(ctx), 128 * 1024);
+      output = text(await run(ctx), (decl.definition.role === "view" ? 32 : 128) * 1024);
       if (gate(decl.definition.role)) check(output === "allow" || output === "veto");
       check(!pending && !broken && performance.now() < end);
     } catch (error) {

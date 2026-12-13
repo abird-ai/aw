@@ -662,13 +662,13 @@ For TypeScript `defineTool`, return a validated domain value synchronously from 
 
 For a mixed ABI 3 manifest, use `serveDefinitionOffer` from the [TypeScript discovery SDK](../../examples/process-extension-ts/discovery.mts). The [notes example](../../examples/process-extension-ts/notes.mts) declares an Event, a versioned State key and an EventHandler in one reply. Handler port requests do not activate delivery or authorize a write. `serveViewOffer` remains available for View-only authors.
 
-### Bind ABI 3 Tools and Agent gates from a Rust host
+### Bind ABI 3 Tools, Agent gates and Views from a Rust host
 
 Use `aw_extensions::install_process_members` with one pinned Process and
 `SelectedProcessMembers`. Select **every** member (exact owner, role, local
 ID, revision, interface). Supply `tools: Some((host_epoch, &tool_pins))`
 with a fresh nonzero source epoch. A partial offer publishes nothing.
-The returned Tool, Hook, Action and Handler keys share the connection,
+The returned Tool, Hook, View, Action and Handler keys share the connection,
 not authority. See the [working host](../../crates/aw-extensions/tests/agent_members.rs).
 
 ```rust
@@ -690,6 +690,24 @@ agent.permit_registered_source_tool(agent.actor().clone(), set.tools[0].name(), 
   rebind or permission transfer. Treat lost replies as uncertain; inspect
   the original Turn. Processes still run with OS-user authority. This is
   explicit Rust-host selection, not stock CLI ABI 3 attachment.
+
+Select optional Agent Views via `agent_views`. After the core read, pass
+only handles approved to see this particular `aw_control::AgentView`:
+
+```rust
+let query = aw_extensions::ProcessViewRequest { deadline, cancellation };
+let facet = registry.read_included_view(&approved, "scribe.count", &agent_view, query).await;
+```
+
+Return the core snapshot even on `ViewFailure`. The Process receives only
+`{title, lifecycle, admission}`, no locator, revision, ACL, Turn or port.
+The host must authorize both the underlying read and disclosure to the
+Process; a permission bit in a supplied struct is not proof. Output is
+presentation-only text (32 KiB including JSON quoting). Do not admit it
+to history or model context. `AsyncView` uses the same typed registry as
+`View`; the synchronous wire reader never waits on a Process. Release all
+live users before `registry.remove_view(key, Some(root_generation))`.
+A stale selection fails without resolving a replacement by name.
 
 ### Invoke a pinned ABI 3 Action
 

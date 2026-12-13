@@ -5,7 +5,7 @@ use aw_agent_core::{
     extension::{Hook, HookContext, HookEvent, HookFuture},
     extension_registry::authoring::PreparedExtensionTool,
     tool::{ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec},
-    CancellationToken, ComponentVersion, Error, Result, Tool,
+    AsyncView, CancellationToken, ComponentVersion, Error, Result, Tool, ViewFailure,
 };
 use aw_agent_kernel::hook_contract::{HookFlow, Stage};
 use aw_control::process_extension::{Body, DefinitionRef, Fault, Role};
@@ -21,6 +21,75 @@ pub struct ProcessTool {
 pub struct ProcessAgentHook {
     callback: Callback,
     name: String,
+}
+
+/// Host presentation only. A validated, already-authorized Agent snapshot
+/// releases title, lifecycle and admission, not identity, ACLs or Turn data.
+pub struct ProcessAgentView(Callback);
+
+pub struct ProcessViewRequest {
+    pub deadline: Instant,
+    pub cancellation: CancellationToken,
+}
+
+fn object_to_text_without_ports(callback: &Callback) -> bool {
+    let decl = callback.declaration();
+    decl.requested_ports.is_empty()
+        && decl.input_schema.get()["type"] == "object"
+        && decl.result_schema.get() == &json!({"type":"string"})
+}
+
+impl ProcessAgentView {
+    pub(super) fn new(callback: Callback) -> Result<Self> {
+        if !object_to_text_without_ports(&callback) {
+            return Err(Error::Denied(
+                "Agent View requires object input, text output and no ports",
+            ));
+        }
+        Ok(Self(callback))
+    }
+}
+
+impl AsyncView for ProcessAgentView {
+    type Resource = aw_control::AgentView;
+    type Query = ProcessViewRequest;
+    type Output = String;
+
+    async fn read_async(
+        &self,
+        resource: &Self::Resource,
+        query: Self::Query,
+    ) -> std::result::Result<String, ViewFailure> {
+        if !resource.permissions.view {
+            return Err(ViewFailure::Denied);
+        }
+        resource.validate().map_err(|_| ViewFailure::StaleSchema)?;
+        let input = Body::new(json!({
+            "title": resource.title,
+            "lifecycle": resource.lifecycle,
+            "admission": resource.admission,
+        }))
+        .map_err(|_| ViewFailure::StaleSchema)?;
+        let call = ProcessInvocation {
+            deadline: query.deadline,
+            ..invocation(&query.cancellation)
+        };
+        match self.0.invoke(call.into(), input).await {
+            Ok(Ok(body)) => match body.into_value() {
+                Value::String(value) => Ok(value),
+                _ => Err(ViewFailure::ExecutionFailed),
+            },
+            Ok(Err(Fault::PermissionDenied)) => Err(ViewFailure::Denied),
+            Ok(Err(Fault::InvalidArgument)) => Err(ViewFailure::StaleSchema),
+            Ok(Err(Fault::Unavailable | Fault::Conflict))
+            | Err(Error::Unavailable(_) | Error::Conflict(_) | Error::Timeout | Error::Cancelled) => {
+                Err(ViewFailure::Unavailable)
+            }
+            Err(Error::Denied(_)) if !self.0.available() => Err(ViewFailure::Unavailable),
+            Err(Error::Denied(_)) => Err(ViewFailure::StaleSchema),
+            _ => Err(ViewFailure::ExecutionFailed),
+        }
+    }
 }
 
 pub(super) fn model_name(pin: &DefinitionRef) -> Result<String> {
@@ -59,16 +128,12 @@ impl ProcessTool {
         callback: Callback,
         epoch: NonZeroU64,
     ) -> Result<PreparedExtensionTool<Self>> {
-        let decl = callback.declaration();
-        if !decl.requested_ports.is_empty()
-            || decl.input_schema.get()["type"] != "object"
-            || decl.result_schema.get() != &json!({"type":"string"})
-        {
+        if !object_to_text_without_ports(&callback) {
             return Err(Error::Denied(
                 "Agent Tool requires object input, text output and no ports",
             ));
         }
-        let pin = decl.definition.clone();
+        let pin = callback.definition().clone();
         let name = model_name(&pin)?;
         PreparedExtensionTool::new(
             pin.owner.as_str(),

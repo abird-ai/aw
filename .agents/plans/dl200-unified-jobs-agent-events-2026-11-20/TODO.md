@@ -14,7 +14,8 @@ Status (2026-12-13): **R6 sealed and promoted. Phase 0B and scoped 1–2 publish
   Resolve that contract before changing either implementation or SPEC.
 - **5–6:** Atomic native binding (`d1c60f64`) and explicit ABI 3 Tool/gate
   dispatch (`68c05049`) reuse the original Agent and Process. Hosts can
-  supervise Handler loss. More dynamic families and scoped ports remain.
+  supervise Handler loss and pull selected Agent Views. More dynamic
+  families and scoped ports remain.
   Per-Agent durable State needs a storage decision; registered
   keys and process-local values are not durable CAS.
 - **7:** See the cutover evidence below. Keep accepted Input provenance,
@@ -2287,6 +2288,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Process Agent Views:** `read_included_view` resolves
+    the stable name within the host's exact typed selection. `AsyncView`
+    shares the native registry; no synchronous Process wait. Node
+    `scribe@demo.2` accepted only title, lifecycle and admission; denied,
+    expired, unknown and withdrawn reads left the resource and sibling
+    Action intact. A live View blocked removal. Wire accepted 32 KiB
+    encoded text and refused one byte more. Locked/offline: 22 extension,
+    9 host, 3 core and 3 wire tests; 16 Node, Deno check/lint, strict
+    affected Clippy and scoped format/diff passed. Host-approved
+    presentation only; no ports, automatic CLI path or model admission.
   - **13 December, Process loss:** the host can drive
     `ProcessHandlerBinding::suspend_on_retirement` alongside dispatch.
     Subscribe before checking the exact Process; await idle exit or a

@@ -1,7 +1,7 @@
 //! Executable Handler publication, not selector authority, durable activation or ACK.
 use super::{
     action::stage_action,
-    agent_members::{model_name, ProcessAgentHook, ProcessTool},
+    agent_members::{model_name, ProcessAgentHook, ProcessAgentView, ProcessTool},
     callback::{prepare_callbacks, Callback},
     Error, Options, ProcessAction, Result, ScopedProcessInvocation,
 };
@@ -10,7 +10,7 @@ use aw_agent_core::{
         authoring::{ActionHandle, ExtensionToolKey},
         validate_local_id,
     },
-    ComponentVersion, EventHandlerKey, ExtensionRegistry, HookKey,
+    ComponentVersion, EventHandlerKey, ExtensionRegistry, HookKey, ViewHandle,
 };
 use aw_control::{
     event_subject::EventPattern,
@@ -116,6 +116,7 @@ pub async fn install_process_callback_set(
 pub struct SelectedProcessMembers<'a> {
     pub tools: Option<(NonZeroU64, &'a [DefinitionRef])>,
     pub hooks: &'a [DefinitionRef],
+    pub agent_views: &'a [DefinitionRef],
     pub actions: &'a [DefinitionRef],
     pub handlers: &'a [SelectedProcessHandler<'a>],
 }
@@ -124,10 +125,11 @@ pub struct SelectedProcessMembers<'a> {
 pub struct InstalledProcessMembers {
     pub tools: Vec<ExtensionToolKey<ProcessTool>>,
     pub hooks: Vec<HookKey<ProcessAgentHook>>,
+    pub agent_views: Vec<ViewHandle<ProcessAgentView>>,
     pub callbacks: InstalledProcessCallbackSet,
 }
 
-/// Publish a whole pinned Tool/Hook/Action/Handler set in one root generation.
+/// Publish a whole pinned Tool/Hook/View/Action/Handler set in one root generation.
 /// No ToolPolicy grant, Agent binding, port release or durable activation.
 pub async fn install_process_members(
     registry: &ExtensionRegistry,
@@ -138,13 +140,15 @@ pub async fn install_process_members(
     let SelectedProcessMembers {
         tools,
         hooks,
+        agent_views,
         actions,
         handlers,
     } = selection;
     let pins = tools.map_or(&[][..], |(_, pins)| pins);
     if pins.len() > super::MAX_TOOLS
         || hooks.len() > super::MAX_HOOKS
-        || (pins.len() + hooks.len())
+        || agent_views.len() > aw_agent_core::view::MAX_VIEW_NAMES
+        || (pins.len() + hooks.len() + agent_views.len())
             .saturating_add(actions.len())
             .saturating_add(handlers.len())
             > MAX_DEFINITIONS
@@ -158,6 +162,7 @@ pub async fn install_process_members(
         .map(|p| (p, Role::Action))
         .chain(pins.iter().map(|p| (p, Role::Tool)))
         .chain(hooks.iter().map(|p| (p, p.role)))
+        .chain(agent_views.iter().map(|p| (p, Role::View)))
         .chain(handlers.iter().map(|h| (h.definition, Role::EventHandler)))
     {
         validate_local_id(pin.id.as_str())?;
@@ -199,6 +204,7 @@ pub async fn install_process_members(
 
     let mut prepared = Vec::with_capacity(pins.len());
     let mut selected_hooks = Vec::with_capacity(hooks.len());
+    let mut selected_views = Vec::with_capacity(agent_views.len());
     let mut selected_actions = Vec::with_capacity(actions.len());
     let mut selected_handlers = Vec::with_capacity(handlers.len());
     for callback in callbacks {
@@ -212,6 +218,7 @@ pub async fn install_process_members(
             Role::PromptHook | Role::ToolCallHook | Role::ToolResultHook => {
                 selected_hooks.push((def.clone(), ProcessAgentHook::new(callback)?));
             }
+            Role::View => selected_views.push((def.clone(), ProcessAgentView::new(callback)?)),
             Role::Action => selected_actions.push(callback),
             Role::EventHandler => {
                 let h = handlers
@@ -234,6 +241,13 @@ pub async fn install_process_members(
                 pin.revision.as_str(),
                 pin.contract_version.get(),
                 hook,
+            )?);
+        }
+        for (pin, view) in selected_views {
+            installed.agent_views.push(stage.view(
+                pin.id.as_str(),
+                ComponentVersion::new(pin.revision.as_str(), pin.contract_version.get())?,
+                view,
             )?);
         }
         for callback in selected_actions {

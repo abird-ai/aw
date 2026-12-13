@@ -53,6 +53,33 @@ pub trait View: Send + Sync + 'static {
     ) -> std::result::Result<Self::Output, ViewFailure>;
 }
 
+/// Typed pull without blocking a host thread. Native synchronous Views
+/// already satisfy this contract. Async-only facets have no sync wire reader.
+pub trait AsyncView: Send + Sync + 'static {
+    type Resource: Send + Sync + 'static;
+    type Query: Send + Sync + 'static;
+    type Output: Send + Sync + 'static;
+    fn read_async(
+        &self,
+        resource: &Self::Resource,
+        query: Self::Query,
+    ) -> impl std::future::Future<Output = std::result::Result<Self::Output, ViewFailure>> + Send;
+}
+
+impl<V: View> AsyncView for V {
+    type Resource = V::Resource;
+    type Query = V::Query;
+    type Output = V::Output;
+
+    async fn read_async(
+        &self,
+        resource: &Self::Resource,
+        query: Self::Query,
+    ) -> std::result::Result<Self::Output, ViewFailure> {
+        self.read(resource, query)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewDescriptor {
     pub name: String,
@@ -149,7 +176,7 @@ impl ViewRegistry {
         })
     }
 
-    pub fn register<V: View>(
+    pub fn register<V: AsyncView>(
         &self,
         extension: &str,
         id: &str,
@@ -182,7 +209,7 @@ impl ViewRegistry {
         )
     }
 
-    fn register_in<V: View>(
+    fn register_in<V: AsyncView>(
         &self,
         extension: &str,
         id: &str,
@@ -218,33 +245,50 @@ impl ViewRegistry {
 
     /// Quiescent definition withdrawal. A shared root also requires its sibling
     /// facades and coherent snapshots to release custody. No authority changes.
-    pub fn remove<V: View>(
+    pub fn remove<V: AsyncView>(
         &mut self,
         handle: &ViewHandle<V>,
         expected_revision: Option<u64>,
     ) -> Result<u64> {
-        if !Arc::ptr_eq(&self.identity, &handle.identity) {
-            return Err(Error::Denied("View belongs to another registry"));
-        }
-        let owner = Arc::get_mut(&mut self.owner)
-            .ok_or(Error::Conflict("View registry has live owners or readers"))?;
-        let stage = owner.stage(
+        withdraw(
+            &mut self.owner,
+            &self.identity,
+            handle,
             None,
-            |current, _| {
-                require_revision(&current.views, expected_revision)?;
-                let entry = entry_in(&current.views, &self.identity, handle)?;
-                drop(entry.implementation.get::<V>()?);
-                entry.implementation.require_idle()?;
-                let revision = next_revision(&current.views)?;
-                let mut next = current.clone();
-                next.views.entries.remove(&handle.descriptor.name);
-                next.views.revision = revision;
-                Ok((next, revision))
-            },
-            |next| validate_snapshot(&next.views),
-        )?;
-        owner.withdraw(stage).map(|(_, revision)| revision)
+            expected_revision,
+        )
+        .map(|(_, revision)| revision)
     }
+}
+
+pub(crate) fn withdraw<V: AsyncView>(
+    owner: &mut Arc<StagedRegistry<DefinitionSnapshot>>,
+    identity: &Arc<()>,
+    handle: &ViewHandle<V>,
+    expected_root: Option<u64>,
+    expected_view: Option<u64>,
+) -> Result<(u64, u64)> {
+    if !Arc::ptr_eq(identity, &handle.identity) {
+        return Err(Error::Denied("View belongs to another registry"));
+    }
+    let owner =
+        Arc::get_mut(owner).ok_or(Error::Conflict("View registry has live owners or readers"))?;
+    let stage = owner.stage(
+        expected_root,
+        |current, _| {
+            require_revision(&current.views, expected_view)?;
+            let entry = entry_in(&current.views, identity, handle)?;
+            drop(entry.implementation.get::<V>()?);
+            entry.implementation.require_idle()?;
+            let revision = next_revision(&current.views)?;
+            let mut next = current.clone();
+            next.views.entries.remove(&handle.descriptor.name);
+            next.views.revision = revision;
+            Ok((next, revision))
+        },
+        |next| validate_snapshot(&next.views),
+    )?;
+    owner.withdraw(stage)
 }
 
 fn require_revision(snapshot: &ViewSnapshot, expected: Option<u64>) -> Result<()> {
@@ -278,7 +322,7 @@ pub(crate) fn validate_snapshot(snapshot: &ViewSnapshot) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn register_native_in<V: View>(
+pub(crate) fn register_native_in<V: AsyncView>(
     snapshot: &mut ViewSnapshot,
     extension: &str,
     id: &str,
@@ -312,7 +356,7 @@ where
     )
 }
 
-fn insert_in<V: View>(
+fn insert_in<V: AsyncView>(
     snapshot: &mut ViewSnapshot,
     extension: &str,
     id: &str,
@@ -360,7 +404,7 @@ fn insert_in<V: View>(
     })
 }
 
-fn entry_in<'a, V: View>(
+fn entry_in<'a, V: AsyncView>(
     snapshot: &'a ViewSnapshot,
     identity: &Arc<()>,
     handle: &ViewHandle<V>,
@@ -378,7 +422,7 @@ fn entry_in<'a, V: View>(
         .ok_or(Error::Denied("View registration unavailable"))
 }
 
-pub(crate) fn get_in<V: View>(
+pub(crate) fn get_in<V: AsyncView>(
     snapshot: &ViewSnapshot,
     identity: &Arc<()>,
     handle: &ViewHandle<V>,
@@ -422,7 +466,7 @@ pub(crate) fn read_wire_in<R: Send + Sync + 'static>(
 }
 
 impl ViewRegistryReader {
-    pub fn get<V: View>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
+    pub fn get<V: AsyncView>(&self, handle: &ViewHandle<V>) -> Result<Arc<V>> {
         let snapshot = self.reader.snapshot()?;
         get_in(&snapshot.value.views, &self.identity, handle)
     }

@@ -1,12 +1,14 @@
 #![cfg(unix)]
 use aw_agent_core::{
-    Agent, AgentOptions, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink, Error,
-    ExtensionRegistry, Message, ModelFuture, ModelReply, Provider, Result, Role, ToolCall,
-    ToolEffect, ToolSource, ToolSpec, ToolStatus,
+    Agent, AgentOptions, AsyncView, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink,
+    Error, ExtensionRegistry, Message, ModelFuture, ModelReply, Provider, Result, Role, ToolCall,
+    ToolEffect, ToolSource, ToolSpec, ToolStatus, ViewFailure,
 };
 use aw_agent_kernel::capability::SourceKind;
 use aw_control::process_extension::{Body, DefinitionRef, Role as Member, Token};
-use aw_extensions::{install_process_members, Options, ProcessInvocation, SelectedProcessMembers};
+use aw_extensions::{
+    install_process_members, Options, ProcessInvocation, ProcessViewRequest, SelectedProcessMembers,
+};
 use serde_json::json;
 use std::{future::pending, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -66,13 +68,16 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
     let opts = Options {
         abi: Some(3),
         processes: vec![format!("scribe={}", std::env::var("AW_NODE").unwrap())],
-        pins: vec!["scribe=demo.1".into()],
-        child_args: vec![concat!(
-            "scribe=",
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../examples/process-extension-ts/agent.mts"
-        )
-        .into()],
+        pins: vec!["scribe=demo.2".into()],
+        child_args: vec![
+            concat!(
+                "scribe=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/process-extension-ts/agent.mts"
+            )
+            .into(),
+            "scribe=--with-view".into(),
+        ],
         ..Default::default()
     };
     let pin = |role, id| DefinitionRef {
@@ -82,7 +87,8 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
         revision: Token::new("r1").unwrap(),
         contract_version: 1.try_into().unwrap(),
     };
-    let root = ExtensionRegistry::new();
+    let mut root = ExtensionRegistry::new();
+    let views = [pin(Member::View, "count")];
     let tools = [pin(Member::Tool, "count")];
     let hooks = [
         pin(Member::PromptHook, "prompt"),
@@ -93,6 +99,7 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
     let selection = |hooks| SelectedProcessMembers {
         tools: Some((7.try_into().unwrap(), &tools)),
         hooks,
+        agent_views: &views,
         actions: &actions,
         ..Default::default()
     };
@@ -148,6 +155,60 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
     assert_eq!(record.output.as_ref().unwrap().content, "2");
     agent.revoke_registered_source_tool(&actor, NAME, &source(7))?;
     assert!(agent.tool_specs().is_empty());
+    assert_eq!(counts().await?.unwrap().get(), "1/1");
+
+    // The presentation facet has the same local ID but receives only the
+    // selected title and lifecycle fields. No Tool grant or Turn is needed.
+    let key = &set.agent_views[0];
+    assert_eq!(key.descriptor().name, "scribe.count");
+    let view = root.snapshot()?.view(key)?;
+    let mut resource = aw_control::AgentView {
+        agent_ref: aw_control::AgentRef::new("/d:private/i:user/p:work/a:0").unwrap(),
+        title: "Review".into(),
+        lifecycle: aw_control::AgentLifecycle::Open,
+        admission: aw_control::AgentAdmission::Held,
+        revision: aw_control::DecimalU64::new(3),
+        active_turn: Some(aw_control::DecimalU64::new(2)),
+        permissions: Default::default(),
+    };
+    let query = || ProcessViewRequest {
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancellation: token.clone(),
+    };
+    assert_eq!(
+        view.read_async(&resource, query()).await,
+        Err(ViewFailure::Denied)
+    );
+    resource.permissions.view = true;
+    let expired = ProcessViewRequest {
+        deadline: Instant::now(),
+        ..query()
+    };
+    assert_eq!(
+        view.read_async(&resource, expired).await,
+        Err(ViewFailure::Unavailable)
+    );
+    let before = resource.clone();
+    assert_eq!(
+        root.read_included_view(&set.agent_views, "scribe.other", &resource, query())
+            .await,
+        Err(ViewFailure::Unknown)
+    );
+    assert_eq!(
+        root.read_included_view(&set.agent_views, "scribe.count", &resource, query())
+            .await
+            .as_deref(),
+        Ok("Review (open/held)")
+    );
+    assert_eq!(resource, before);
+    assert!(root.remove_view(key, Some(1)).is_err());
+    drop(view);
+    assert_eq!(root.remove_view(key, Some(1))?, 2);
+    assert_eq!(
+        root.read_included_view(&set.agent_views, "scribe.count", &resource, query())
+            .await,
+        Err(ViewFailure::Unavailable)
+    );
     assert_eq!(counts().await?.unwrap().get(), "1/1");
     Ok(())
 }
