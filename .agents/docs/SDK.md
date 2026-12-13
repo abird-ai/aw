@@ -329,6 +329,13 @@ ACK can leave both records. If an older bridge overlaps an original
 under the `edi_` ID. Closing a recipient disables live subscriptions
 without rewriting historical rules or deleting accepted Inputs.
 
+The Runtime sender on a queue-derived Input is an Actor address, not a login.
+Cutover checks the original delivery and freezes the stable user recorded
+by the matching security audit. Missing or ambiguous evidence, or an older
+sidecar naming another user, stops activation. Preserve the Store and
+inspect the original Queue, Input and audit records. Do not rename a user,
+grant View or replay the Input to work around the refusal.
+
 ## Wait for a source
 
 A source registration returns a Job ref. Keep the operation key until you have recorded the ref. Use `operations.get` to recover a lost registration, `jobs.get` to inspect the Job, and `jobs.cancel` to cancel it. Terminal source Jobs publish `result` and `settled`. Read Events from a saved checkpoint for an index. Use a one-shot subscription for delivery to an Agent.

@@ -237,10 +237,8 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
             .unwrap()
             .rev
     };
-    let inherited = || {
-        inherited_outcome_in(&store.connection().unwrap(), &reader, &d.id, &fork.id, 1)
-            .unwrap()
-    };
+    let inherited =
+        || inherited_outcome_in(&store.connection().unwrap(), &reader, &d.id, &fork.id, 1).unwrap();
     let added = members(std::slice::from_ref(&reader), group.rev);
     assert_eq!(inherited().unwrap().0, Outcome::Completed);
     let original = fact(&store, &owner, &source_ref, &source_ref, 1).unwrap();

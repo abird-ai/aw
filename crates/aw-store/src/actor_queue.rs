@@ -226,6 +226,21 @@ pub struct ActorQueueFact {
 }
 
 impl ActorQueueFact {
+    /// Match the durable delivery independently of live Process custody.
+    pub(crate) fn matches_input(&self, input: &crate::ActorInputAdmission) -> bool {
+        self.claim.as_ref().is_some_and(|claim| {
+            claim.writer_epoch == input.writer_epoch
+                && claim.turn_id == input.turn_id
+                && claim.message_id == input.message_id
+                && claim.recipient_actor == input.target
+                && claim.recipient_actor == input.sender
+                && self.payload_sha256 == input.payload_sha256
+                && self.request.priority == input.priority
+                && self.request.session_id == input.session_id
+                && self.request.branch_id == input.branch_id
+        })
+    }
+
     /// Outstanding Input for this Agent, across its recipient sites. Not delivery authority.
     pub fn outstanding_on(&self, session: &str, branch: &str) -> bool {
         self.request.session_id == session
@@ -588,15 +603,7 @@ fn require_input_claim(
         .ok_or(Error::Denied("original queue claim unavailable"))?;
     if claim.owner_process_id.as_deref() != Some(process_id)
         || claim.owner_store_generation != Some(store_generation)
-        || claim.writer_epoch != input.writer_epoch
-        || claim.turn_id != input.turn_id
-        || claim.message_id != input.message_id
-        || claim.recipient_actor != input.target
-        || claim.recipient_actor != input.sender
-        || fact.payload_sha256 != input.payload_sha256
-        || fact.request.priority != input.priority
-        || fact.request.session_id != input.session_id
-        || fact.request.branch_id != input.branch_id
+        || !fact.matches_input(input)
     {
         return Err(Error::Conflict(
             "queue finalization does not match original claim",
@@ -2208,15 +2215,7 @@ impl SessionStore {
             .find(|x| x.admission.request_id == input_id)
             .ok_or(Error::Denied("queue has no original accepted Actor Input"))?;
         if accepted.state != actor_admission::InputAdmissionState::Accepted
-            || accepted.admission.session_id != expected.request.session_id
-            || accepted.admission.branch_id != expected.request.branch_id
-            || accepted.admission.writer_epoch != claim.writer_epoch
-            || accepted.admission.turn_id != claim.turn_id
-            || accepted.admission.message_id != claim.message_id
-            || accepted.admission.sender != claim.recipient_actor
-            || accepted.admission.target != claim.recipient_actor
-            || accepted.admission.payload_sha256 != expected.payload_sha256
-            || accepted.admission.priority != expected.request.priority
+            || !expected.matches_input(&accepted.admission)
         {
             return Err(Error::Denied(
                 "queue ACK does not match actual accepted Actor Input",

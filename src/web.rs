@@ -7057,8 +7057,9 @@ mod tests {
         assert!(app.contains("status_lines"));
         assert!(app.contains("Save presentation"));
         assert!(app.contains("TPS / performance"));
-        assert!(styles.contains("--sidebar-width: 286px"));
-        assert!(styles.contains("#60b786"));
+        assert!(styles.contains("--sidebar-width: 292px"));
+        assert!(app.contains(r#"localStorage.getItem("aw.sidebar.width")) || 292"#));
+        assert!(styles.contains("--green: #72bd8c"));
         assert!(styles.contains(".command-bar"));
         assert!(styles.contains(".document-tabs"));
         assert!(styles.contains(".sidebar-resizer"));

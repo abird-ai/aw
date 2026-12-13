@@ -340,6 +340,7 @@ struct DesignFileReceipt {
 struct DesignManifest {
     format: String,
     store_id: String,
+    schema: i64,
     files: Vec<DesignFileReceipt>,
 }
 
@@ -432,10 +433,11 @@ fn check_design_manifest(root: &Path, manifest: &DesignManifest) -> Result<(), &
     let check: String = sqlite
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(|_| "SQLite snapshot integrity check failed")?;
-    // This design-only fixture verifies the current live Store image. Schema
-    // v35 adds the durable remote-view trust lease; archived compatibility is
-    // tested separately by composite_staging's V1/V2 compatibility matrix.
-    if store_id != manifest.store_id || schema != 35 || app != 0x41575333 || check != "ok" {
+    if store_id != manifest.store_id
+        || schema != manifest.schema
+        || app != 0x41575333
+        || check != "ok"
+    {
         return Err("SQLite snapshot identity/schema/content does not match receipt");
     }
     Ok(())
@@ -474,18 +476,20 @@ fn aw_p6_10m_test_only_operator_manifest_rejects_tamper_before_cold_restore() {
 
     let stage = Temp::new();
     store.backup(&stage.0.join("sessions.sqlite3")).unwrap();
-    let sqlite = rusqlite::Connection::open(stage.0.join("sessions.sqlite3")).unwrap();
-    let store_id: String = sqlite
+    // Attest the source, independently of the staged copy being verified.
+    let source = rusqlite::Connection::open_with_flags(
+        original.0.join("sessions.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let schema = source
         .query_row(
-            "SELECT value FROM store_meta WHERE key='store_id'",
+            "SELECT CAST(value AS INTEGER) FROM store_meta WHERE key='schema_epoch'",
             [],
-            |row| row.get(0),
+            |r| r.get(0),
         )
         .unwrap();
-    let check: String = sqlite
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(check, "ok");
+    drop(source);
     let secrets = stage.0.join("secrets");
     DirBuilder::new().mode(0o700).create(&secrets).unwrap();
     DirBuilder::new()
@@ -503,7 +507,8 @@ fn aw_p6_10m_test_only_operator_manifest_rejects_tamper_before_cold_restore() {
     let names = ["sessions.sqlite3", "secrets/master.key", &item];
     let manifest = DesignManifest {
         format: "aw-composite-DESIGN-NOT-PRODUCTION".into(),
-        store_id,
+        store_id: store.store_id().unwrap(),
+        schema,
         files: names.iter().map(|name| receipt(&stage.0, name)).collect(),
     };
     let encoded = serde_json::to_vec(&manifest).unwrap();
@@ -518,14 +523,13 @@ fn aw_p6_10m_test_only_operator_manifest_rejects_tamper_before_cold_restore() {
     check_design_manifest(&stage.0, &reread).unwrap();
     let mut forged_identity = DesignManifest {
         store_id: "other_store_without_signed_authority".into(),
-        ..DesignManifest {
-            format: reread.format.clone(),
-            store_id: reread.store_id.clone(),
-            files: reread.files.clone(),
-        }
+        ..reread.clone()
     };
     assert!(check_design_manifest(&stage.0, &forged_identity).is_err());
     forged_identity.store_id = reread.store_id.clone();
+    forged_identity.schema += 1;
+    assert!(check_design_manifest(&stage.0, &forged_identity).is_err());
+    forged_identity.schema = reread.schema;
     forged_identity.files.swap(0, 1);
     assert!(
         check_design_manifest(&stage.0, &forged_identity).is_ok(),

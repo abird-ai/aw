@@ -163,23 +163,47 @@ impl SessionStore {
     /// its host-issued hidden grant. Generic subscription changes retain the
     /// independent visible events_subscribe admission above.
     pub(crate) fn subscribe_source_wake_in(
-        tx: &rusqlite::Connection, actor:&PrincipalId, job_ref:&str, origin:&str, wake:&str,
-    )->Result<EventSubscriptionUpdate> {
-        let (parent,_) = job_ref.rsplit_once("/j:src_").ok_or(Error::Denied("expected finite source Job"))?;
-        if crate::host_operation::canonical_target(parent,true)?.0!=origin {
-            return Err(Error::Denied("constructor wake must target the issuing Agent"));
+        tx: &rusqlite::Connection,
+        actor: &PrincipalId,
+        job_ref: &str,
+        origin: &str,
+        wake: &str,
+    ) -> Result<EventSubscriptionUpdate> {
+        let (parent, _) = job_ref
+            .rsplit_once("/j:src_")
+            .ok_or(Error::Denied("expected finite source Job"))?;
+        if crate::host_operation::canonical_target(parent, true)?.0 != origin {
+            return Err(Error::Denied(
+                "constructor wake must target the issuing Agent",
+            ));
         }
-        let subject=aw_control::events::EventSubject::from_resource_ref(job_ref,"settled")
-            .map_err(|_|Error::Denied("invalid source Job wake subject"))?;
-        let receipt=crate::agent_job_events::wake_admission_in(tx,wake)?
+        let subject = aw_control::events::EventSubject::from_resource_ref(job_ref, "settled")
+            .map_err(|_| Error::Denied("invalid source Job wake subject"))?;
+        let receipt = crate::agent_job_events::wake_admission_in(tx, wake)?
             .ok_or(Error::Denied("constructor wake admission unavailable"))?;
-        let permitted=if receipt.visible {receipt.tool_name=="events_subscribe"} else {
-            receipt.tool_name=="constructor_wake" && receipt.source_kind=="host"
+        let permitted = if receipt.visible {
+            receipt.tool_name == "events_subscribe"
+        } else {
+            receipt.tool_name == "constructor_wake" && receipt.source_kind == "host"
         };
-        if receipt.recipient_ref!=origin || receipt.actor!=actor.as_str() || receipt.effect!="control" || !permitted {
-            return Err(Error::Denied("constructor wake differs from original grant"));
+        if receipt.recipient_ref != origin
+            || receipt.actor != actor.as_str()
+            || receipt.effect != "control"
+            || !permitted
+        {
+            return Err(Error::Denied(
+                "constructor wake differs from original grant",
+            ));
         }
-        Self::subscribe_events_with_authority_in(tx,actor,subject.as_str(),origin,true,true,wake)
+        Self::subscribe_events_with_authority_in(
+            tx,
+            actor,
+            subject.as_str(),
+            origin,
+            true,
+            true,
+            wake,
+        )
     }
 
     pub(crate) fn subscribe_events_in(

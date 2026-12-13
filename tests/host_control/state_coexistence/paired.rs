@@ -108,7 +108,15 @@ fn baseline(
         Call::JobsGet(run.origin.clone().into()),
         None,
     ));
-    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot { value: aw_control::JobSnapshotValue::Agent { selected_harness: aw_control::HarnessSelection::Bound(binding), .. }, .. }) = result(&reply) else {
+    let ResultValue::JobsGet(aw_control::JobSnapshot::Snapshot {
+        value:
+            aw_control::JobSnapshotValue::Agent {
+                selected_harness: aw_control::HarnessSelection::Bound(binding),
+                ..
+            },
+        ..
+    }) = result(&reply)
+    else {
         panic!("missing baseline binding")
     };
     binding.clone()

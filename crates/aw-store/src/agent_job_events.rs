@@ -2009,7 +2009,92 @@ mod tests {
             })
             .unwrap();
 
-        let legacy_viewer = PrincipalId::new("internal:fixture:cutover-viewer").unwrap();
+        // Seed one factual already-accepted legacy qi_* Input. Migration must
+        // attach disclosure compatibility without replacing this identity.
+        let queue_id = {
+            let mut hash = Sha256::new();
+            hash.update(b"aw-job-event-continuation-v1\0");
+            for part in [
+                source_ref.as_bytes(),
+                &1u64.to_be_bytes(),
+                recipient_ref.as_bytes(),
+                &1u64.to_be_bytes(),
+                JobWakeMode::Queue.as_str().as_bytes(),
+            ] {
+                hash.update((part.len() as u64).to_be_bytes());
+                hash.update(part);
+            }
+            format!("jc_{:x}", hash.finalize())
+        };
+        let input_id = crate::queued_input_request_id(&recipient_session.id, &queue_id);
+        let payload = format!("job event source={} rev=1", source_ref);
+        let writer_epoch = {
+            let connection = store.connection().unwrap();
+            crate::workspace_writer::workspace_writer_for_session(
+                &connection,
+                &recipient_session.id,
+            )
+            .unwrap()
+            .writer_epoch
+        };
+        let receiver = "r1g1a2g1";
+        store
+            .actor_queue_enqueue(
+                &actor,
+                crate::ActorQueueRequest {
+                    request_id: queue_id.clone(),
+                    session_id: recipient_session.id.clone(),
+                    branch_id: recipient_branch.id.clone(),
+                    recipient_site: "local".into(),
+                    sender: format!("job-event:{:x}", Sha256::digest(source_ref.as_bytes())),
+                    message_id: 1,
+                    writer_epoch,
+                    target: crate::QueueTarget::Auto,
+                    priority: 0,
+                },
+                &payload,
+            )
+            .unwrap();
+        let claimed = store
+            .actor_queue_claim_next(
+                &actor,
+                &recipient_session.id,
+                &recipient_branch.id,
+                "local",
+                receiver,
+                writer_epoch,
+            )
+            .unwrap()
+            .unwrap();
+        let claim = claimed.fact.claim.as_ref().unwrap();
+        let input = crate::ActorInputAdmission {
+            request_id: input_id.clone(),
+            session_id: recipient_session.id.clone(),
+            branch_id: recipient_branch.id.clone(),
+            branch_head: recipient_branch.head.clone(),
+            branch_revision: recipient_branch.revision,
+            writer_epoch,
+            turn_id: claim.turn_id,
+            sender: receiver.into(),
+            target: receiver.into(),
+            message_id: claim.message_id,
+            payload_sha256: claimed.fact.payload_sha256.clone(),
+            priority: 0,
+            participant: None,
+        };
+        store.actor_input_prepare(&actor, input.clone()).unwrap();
+        store
+            .actor_input_transition(
+                &actor,
+                &input,
+                crate::InputAdmissionState::Prepared,
+                crate::InputAdmissionState::Accepted,
+            )
+            .unwrap();
+        let queue_fact = store.actor_queue_ack(&actor, &claimed.fact).unwrap();
+
+        // A user with the Runtime address as a login gains View only later.
+        let legacy_viewer = PrincipalId::new(receiver).unwrap();
         let (legacy_viewer_ref, legacy_viewer_handle) = {
             let connection = store.connection().unwrap();
             let handle = crate::ensure_user_for_principal(&connection, &legacy_viewer).unwrap();
@@ -2176,102 +2261,6 @@ mod tests {
             .unwrap();
         assert_eq!(generic_second.generation, Some(2));
 
-        // Seed one factual already-accepted legacy qi_* Input. Migration must
-        // attach disclosure compatibility without replacing this identity.
-        let queue_id = {
-            let mut hash = Sha256::new();
-            hash.update(b"aw-job-event-continuation-v1\0");
-            for part in [
-                source_ref.as_bytes(),
-                &1u64.to_be_bytes(),
-                recipient_ref.as_bytes(),
-                &1u64.to_be_bytes(),
-                JobWakeMode::Queue.as_str().as_bytes(),
-            ] {
-                hash.update((part.len() as u64).to_be_bytes());
-                hash.update(part);
-            }
-            format!("jc_{:x}", hash.finalize())
-        };
-        let input_id = crate::queued_input_request_id(&recipient_session.id, &queue_id);
-        let payload = format!("job event source={} rev=1", source_ref);
-        let payload_sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
-        let writer_epoch = {
-            let connection = store.connection().unwrap();
-            crate::workspace_writer::workspace_writer_for_session(
-                &connection,
-                &recipient_session.id,
-            )
-            .unwrap()
-            .writer_epoch
-        };
-        let queue_fact = crate::ActorQueueFact {
-            request: crate::ActorQueueRequest {
-                request_id: queue_id.clone(),
-                session_id: recipient_session.id.clone(),
-                branch_id: recipient_branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: format!("job-event:{:x}", Sha256::digest(source_ref.as_bytes())),
-                message_id: 1,
-                writer_epoch,
-                target: crate::QueueTarget::Auto,
-                priority: 0,
-            },
-            state: crate::QueueState::Accepted,
-            revision: 2,
-            payload_sha256: payload_sha256.clone(),
-            payload_ref: "sec_cutover_fixture".into(),
-            claim: Some(crate::QueueClaim {
-                recipient_actor: actor.as_str().to_owned(),
-                message_id: 1,
-                turn_id: 1,
-                writer_epoch,
-                owner_process_id: None,
-                owner_store_generation: None,
-            }),
-            note: None,
-        };
-        let input_fact = crate::ActorInputFact {
-            admission: crate::ActorInputAdmission {
-                request_id: input_id.clone(),
-                session_id: recipient_session.id.clone(),
-                branch_id: recipient_branch.id.clone(),
-                branch_head: recipient_branch.head.clone(),
-                branch_revision: recipient_branch.revision,
-                writer_epoch,
-                turn_id: 1,
-                sender: actor.as_str().to_owned(),
-                target: actor.as_str().to_owned(),
-                message_id: 1,
-                payload_sha256,
-                priority: 0,
-                participant: None,
-            },
-            state: crate::InputAdmissionState::Accepted,
-            web: None,
-            sponsorship: None,
-            note: None,
-        };
-        {
-            let connection = store.connection().unwrap();
-            audit(
-                &connection,
-                &recipient_session.id,
-                &actor,
-                "actor.queue",
-                serde_json::to_value(&queue_fact).unwrap(),
-            )
-            .unwrap();
-            audit(
-                &connection,
-                &recipient_session.id,
-                &actor,
-                "actor.input",
-                serde_json::to_value(&input_fact).unwrap(),
-            )
-            .unwrap();
-        }
-
         // Let the exclusive opener run the real v53 → current migrations.
         drop(store);
         {
@@ -2380,7 +2369,10 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
         };
-        assert_eq!(legacy_audience.len(), 1);
+        let historical = crate::user_for_principal(&connection, &actor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_audience, [("user".into(), historical)]);
         assert!(
             !legacy_audience
                 .iter()
@@ -2625,5 +2617,22 @@ mod tests {
             crate::event_source::delivery_cutover_revision(&connection, &fresh_ref).unwrap(),
             Some(1)
         );
+
+        // Simulate a prior opener that resolved the Runtime address as a user.
+        connection
+            .execute(
+                "UPDATE legacy_event_input_compat_audience SET principal_handle=?1
+             WHERE input_request_id=?2",
+                params![legacy_viewer_handle, input_id],
+            )
+            .unwrap();
+        drop(connection);
+        drop(store);
+        assert!(matches!(
+            SessionStore::open(&temp.0),
+            Err(Error::Storage(
+                "legacy Event Input audience differs from audited user"
+            ))
+        ));
     }
 }

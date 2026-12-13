@@ -1233,6 +1233,7 @@ impl SessionStore {
         validate_private_sqlite_sidecars(&directory)?;
         let mut conn = db(Connection::open(directory.join("sessions.sqlite3")))?;
         initialize(&mut conn)?;
+        event_cutover::validate_audiences(&conn)?;
         source_compatibility::revalidate(&mut conn, &source_drivers, true)?;
         let process = coordination::register_owner_process(&mut conn)?;
         let out = Self {
@@ -1298,6 +1299,7 @@ impl SessionStore {
         ))?;
         configure_connection(&conn)?;
         validate_current_schema(&conn)?;
+        event_cutover::validate_audiences(&conn)?;
         let process =
             coordination::register_trusted_process(&mut conn, options.heartbeat_ttl, true)?;
         let heartbeat =
@@ -2716,6 +2718,7 @@ impl SessionStore {
         let staged = (|| -> Result<(Connection, coordination::ProcessIdentity)> {
             let mut staged = db(Connection::open_in_memory())?;
             copy_sqlite_backup(&source_conn, &mut staged, "restore staging")?;
+            event_cutover::validate_audiences(&staged)?;
             let next = coordination::prepare_restore_snapshot(
                 &mut staged,
                 &process,

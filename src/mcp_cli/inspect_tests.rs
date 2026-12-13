@@ -145,7 +145,7 @@ async fn inspect_lists_and_dispatches_only_exported_reads() {
         .map(|tool| tool.name)
         .collect();
     names.sort();
-    // This Router supplies finite Job listing. Candidate custody and Sandbox listing are absent.
+    // No original finite publisher, candidate custody or Sandbox listing is attached.
     assert_eq!(
         names,
         [
@@ -155,7 +155,6 @@ async fn inspect_lists_and_dispatches_only_exported_reads() {
             "aw_inputs_list",
             "aw_inputs_read",
             "aw_jobs_get",
-            "aw_jobs_list",
             "aw_operations_get",
             "aw_system_describe"
         ]
@@ -199,6 +198,10 @@ async fn inspect_lists_and_dispatches_only_exported_reads() {
             json!({"execution_ref": format!("{agent}/t:1"), "operation_key": "guessed-cancel"}),
         ),
         ("aw_jobs_cancel", json!({"invalid": true})), // refusal before AW decoding
+        (
+            "aw_jobs_list",
+            json!({"ref":format!("{agent}/t:1"),"limit":1}),
+        ),
         ("aw_sandboxes_list", json!({})), // read allowed by the profile but not this Control
     ] {
         let err = call(name, args).await.unwrap_err();

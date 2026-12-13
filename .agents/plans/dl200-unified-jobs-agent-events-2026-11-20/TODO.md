@@ -2449,6 +2449,25 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     a tail read did not release the prefix. Strict affected Clippy, minimal
     and no-default CLI checks, scoped format/diff passed. No HTTP, downstream
     edit or repin.
+  - **Audited legacy audience, 13 December:** v53 → current now uses the
+    same delivery match as Queue ACK/finalization and the original admission’s
+    immutable security audit, not a current login matching a Runtime address.
+    The real encrypted claim and accepted Input survived restart. A later
+    namesake with View was outside the historical audience. Owner reopen
+    refused a mismatched old sidecar; the same guard precedes trusted direct
+    access and staged restore. No history rewrite, schema change or replay.
+    Locked/offline: 3 Store library and 6 Queue/disposition tests passed.
+  - **Product gate, 13 December:** `cargo fmt --all -- --check` after
+    five scoped rustfmt corrections, `python3 tests/release_output.test.py`
+    (8), and the six BUILD-STATUS Node suites (171) passed. The first
+    `cargo test --workspace --locked --offline --no-fail-fast` had
+    3205 passes, 15 failures, 16 ignored. Corrected private fixture roots,
+    current shell assertions, no-publisher MCP refusal and the test-only
+    receipt’s comparison with the original Store schema. Focused rerun:
+    7 composite + 9 CLI library + 5 binary passed, including unchanged
+    checkpoint approval exclusion (initially busy). Strict CLI/Store/adapter
+    Clippy passed together after a lost incremental-cache directory interrupted
+    standalone Store Clippy. Not a full workspace rerun.
   - Still open: provenance contraction without losing historical audience,
     older pause recovery, broader public-surface retirement and product gates.
     No schema migration, automatic pause translation or release.

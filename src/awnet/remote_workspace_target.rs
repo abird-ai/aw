@@ -258,15 +258,7 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(name: &str) -> Self {
-            let mut entropy = [0u8; 8];
-            getrandom::fill(&mut entropy).unwrap();
-            let suffix = entropy
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let path = std::env::temp_dir().join(format!("aw-{name}-{suffix}"));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(crate::test_support::temp_dir(name))
         }
         fn path(&self) -> &Path {
             &self.0

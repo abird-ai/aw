@@ -387,11 +387,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "aw-delegated-browser-test-{}",
-                random_token().unwrap()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
+            let root = crate::test_support::temp_dir("delegated-browser");
             let store = SessionStore::open(&root).unwrap();
             let owner = PrincipalId::new("unix:61001").unwrap();
             let recipient = PrincipalId::new("unix:61002").unwrap();

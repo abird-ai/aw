@@ -755,7 +755,19 @@ fn attach_accepted_legacy_input_sidecars(connection: &Connection) -> Result<()> 
             )?;
         }
     }
-    Ok(())
+    let mut insert = db(connection.prepare(
+        "INSERT INTO legacy_event_input_compat_audience(
+             input_request_id,ordinal,domain_handle,principal_kind,principal_handle
+         ) SELECT ?1,0,w.domain_id,'user',?2
+           FROM legacy_event_input_compat i JOIN sessions s ON s.id=i.session_id
+           JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE i.input_request_id=?1",
+    ))?;
+    audited_audiences(connection, |input, user| {
+        if db(insert.execute(params![input, user]))? != 1 {
+            return Err(Error::Storage("legacy Event Input Domain unavailable"));
+        }
+        Ok(())
+    })
 }
 
 fn legacy_source_hashes(connection: &Connection) -> Result<HashMap<String, Option<String>>> {
@@ -795,11 +807,9 @@ fn attach_legacy_input_sidecar(
     input: &crate::ActorInputFact,
     source_agent_ref: Option<&str>,
 ) -> Result<()> {
-    if input.admission.session_id != queue.request.session_id
-        || input.admission.branch_id != queue.request.branch_id
-    {
+    if !queue.matches_input(&input.admission) {
         return Err(Error::Storage(
-            "legacy Event queue and accepted Input disagree on recipient",
+            "legacy Event queue and accepted Input disagree on delivery",
         ));
     }
     let existing: Option<(String, String, u64)> = db(connection
@@ -825,20 +835,6 @@ fn attach_legacy_input_sidecar(
         return Ok(());
     }
 
-    let domain: String = db(connection.query_row(
-        "SELECT w.domain_id
-         FROM sessions s
-         JOIN workspaces w ON w.workspace_id=s.workspace_id
-         WHERE s.id=?1",
-        [&input.admission.session_id],
-        |row| row.get(0),
-    ))?;
-    let factual_actor = PrincipalId::new(input.admission.sender.clone())?;
-    let factual_user = crate::user_for_principal(connection, &factual_actor)?.ok_or(
-        Error::Storage("legacy accepted Event Input actor has no stable user identity"),
-    )?;
-    let frozen_audience = [("user".to_owned(), factual_user)];
-
     let manifest = history_owner::legacy_protected_input_manifest(
         connection,
         &input.admission.request_id,
@@ -860,19 +856,70 @@ fn attach_legacy_input_sidecar(
             now(),
         ],
     ))?;
-    for (ordinal, (principal_kind, principal_handle)) in frozen_audience.iter().enumerate() {
-        db(connection.execute(
-            "INSERT INTO legacy_event_input_compat_audience(
-                 input_request_id,ordinal,domain_handle,principal_kind,principal_handle
-             ) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                input.admission.request_id,
-                ordinal as u64,
-                domain,
-                principal_kind,
-                principal_handle,
-            ],
+    Ok(())
+}
+
+// Runtime sender/target are Actor addresses, never user identities. Join the
+// original admission (not a later inspection) to its immutable security twin.
+// One pass over the ledgers, not one scan per compatibility Input or read.
+fn audited_audiences(
+    connection: &Connection,
+    mut visit: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    if !db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_event_input_compat)",
+        [],
+        |r| r.get::<_, bool>(0),
+    ))? {
+        return Ok(());
+    }
+    let mut query = db(connection.prepare(
+        "WITH initial AS (
+             SELECT i.input_request_id, min(a.seq) AS seq
+             FROM audit a JOIN legacy_event_input_compat i
+               ON i.input_request_id=json_extract(a.data_json,'$.admission.request_id')
+              AND i.session_id=a.session_id
+              AND i.branch_id=json_extract(a.data_json,'$.admission.branch_id')
+              AND i.turn_id=json_extract(a.data_json,'$.admission.turn_id')
+             WHERE a.action=?1 AND json_extract(a.data_json,'$.state') IN ('prepared','accepted')
+             GROUP BY i.input_request_id
+         )
+         SELECT i.input_request_id, CASE WHEN count(s.seq)=1 THEN min(s.actor_user_id) END
+         FROM legacy_event_input_compat i
+         LEFT JOIN initial o USING(input_request_id)
+         LEFT JOIN audit a ON a.seq=o.seq
+         LEFT JOIN security_audit_events s
+           ON s.action=?1 AND s.resource_type='session' AND s.resource_id=i.session_id
+          AND s.outcome='allowed' AND s.created_at=a.created_at AND s.metadata_json=a.data_json
+          AND s.store_id=(SELECT value FROM store_meta WHERE key='store_id')
+         GROUP BY i.input_request_id",
+    ))?;
+    let mut rows = db(query.query([actor_admission::ACTION]))?;
+    while let Some(row) = db(rows.next())? {
+        let user = db(row.get::<_, Option<String>>(1))?.ok_or(Error::Storage(
+            "legacy Event Input lacks a unique audited user",
         ))?;
+        crate::stable_user_principal(&user)?;
+        visit(&db(row.get::<_, String>(0))?, &user)?;
     }
     Ok(())
+}
+
+// Refuse mismatched sidecars left by an older opener; never rewrite history.
+pub(crate) fn validate_audiences(connection: &Connection) -> Result<()> {
+    audited_audiences(connection, |input, user| {
+        let exact: bool = db(connection.query_row(
+            "SELECT count(*)=1 AND count(*) FILTER (
+                 WHERE principal_kind='user' AND principal_handle=?2
+             )=1 FROM legacy_event_input_compat_audience WHERE input_request_id=?1",
+            params![input, user],
+            |r| r.get(0),
+        ))?;
+        if !exact {
+            return Err(Error::Storage(
+                "legacy Event Input audience differs from audited user",
+            ));
+        }
+        Ok(())
+    })
 }
