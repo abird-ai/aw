@@ -1,7 +1,8 @@
 use super::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
 use crate::{
     tool::{CapturedTool, RegisteredTool},
-    Agent, ComponentVersion, Error, Result, Tool, ToolRegistry, ToolSource, ToolSpec,
+    Agent, ComponentVersion, Error, Hook, HookKey, Result, Tool, ToolRegistry, ToolSource,
+    ToolSpec,
 };
 use aw_agent_kernel::capability::SourceKind;
 use std::{
@@ -143,6 +144,31 @@ impl ExtensionRegistry {
         let entry = key
             .entry(&self.owner.current()?.value.authoring.tools)?
             .clone();
-        agent.bind_catalog_tool(entry)
+        agent.install_source_entries(Vec::new(), Vec::new(), Vec::new(), std::iter::once(entry))
+    }
+
+    /// Resolve one exact set from the current root. Selecting Hooks activates
+    /// them in caller order; Tools remain ungranted. No partial Agent update.
+    pub fn bind_agent_set<T: Tool + 'static, H: Hook + 'static>(
+        &self,
+        agent: &mut Agent,
+        tools: &[ExtensionToolKey<T>],
+        hooks: &[HookKey<H>],
+    ) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        let catalog = &snapshot.version.value.authoring.tools;
+        if tools.len() > catalog.tools.len() || hooks.len() > crate::limits::MAX_EXTENSIONS {
+            return Err(Error::Limit("too many selected Agent definitions"));
+        }
+        let entries = tools
+            .iter()
+            .map(|key| key.entry(catalog).cloned())
+            .collect::<Result<Vec<_>>>()?;
+        let hooks = hooks
+            .iter()
+            .map(|key| Ok(snapshot.hook(key)? as Arc<dyn Hook>))
+            .collect::<Result<_>>()?;
+        drop(snapshot);
+        agent.install_source_entries(hooks, Vec::new(), Vec::new(), entries.into_iter())
     }
 }

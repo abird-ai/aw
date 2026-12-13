@@ -619,6 +619,8 @@ The first line checks the selected native ID and revision and stages the unit's 
 
 `PreparedExtensionTool::new(extension, host_epoch, version, tool)` captures native metadata once, before registration. Return `stage.tool(prepared)?` from the matching Extension’s registration; `snapshot.tool_spec(&key)?` reads the catalog, not a model-visible declaration. The trusted host can call `registry.bind_tool(&key, &mut agent)?` to pin that same entry without changing permissions. Use `agent.permit_registered_source_tool(actor, key.name(), &source)?` separately for the exact Extension source and epoch. Epochs come from the host, not from a Tool manifest. Binding neither replaces an existing same-name Tool nor retargets other Agents.
 
+Use `registry.bind_agent_set(&mut agent, &tool_keys, &hook_keys)?` to select both from one current snapshot. This **activates** the selected Hooks in slice order; it grants no Tool. A foreign key, name collision, or failed publication leaves both lists unchanged.
+
 To replace a catalog registration, drop registry snapshots, bound Agents and retained Tool selections, then call `registry.replace_tool(&key, expected_root_revision, prepared)?`. Replacement requires the same Extension and Tool name with a strictly newer host-issued source epoch. Use the returned key to bind the new definition; a grant for the old epoch does not authorize it.
 
 ### Veto one tool-free summary request

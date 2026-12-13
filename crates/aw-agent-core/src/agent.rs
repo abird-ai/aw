@@ -1308,16 +1308,6 @@ impl Agent {
         self.install_source_batch(Vec::new(), vec![(tool, source)], Vec::new())
     }
 
-    pub(crate) fn bind_catalog_tool(
-        &mut self,
-        entry: Arc<crate::tool::RegisteredTool>,
-    ) -> Result<()> {
-        self.require_unfrozen_harness()?;
-        let mut tools = self.tools.clone();
-        tools.bind_entry(entry)?;
-        self.publish_tool_update(Some(tools), self.tool_policy.clone())
-    }
-
     /// Install host-selected hooks and external tools on this Agent. Registrations
     /// are inert unless independently granted by exact Actor, name and source.
     /// Publish once, after every hook, registration and grant has validated.
@@ -1327,7 +1317,18 @@ impl Agent {
         registrations: Vec<(Arc<dyn Tool>, ToolSource)>,
         grants: Vec<(PrincipalId, String, ToolSource)>,
     ) -> Result<()> {
-        if hooks.is_empty() && registrations.is_empty() && grants.is_empty() {
+        self.install_source_entries(hooks, registrations, grants, std::iter::empty())
+    }
+
+    pub(crate) fn install_source_entries(
+        &mut self,
+        hooks: Vec<Arc<dyn Hook>>,
+        registrations: Vec<(Arc<dyn Tool>, ToolSource)>,
+        grants: Vec<(PrincipalId, String, ToolSource)>,
+        entries: impl ExactSizeIterator<Item = Arc<crate::tool::RegisteredTool>>,
+    ) -> Result<()> {
+        let update_tools = !registrations.is_empty() || !grants.is_empty() || entries.len() != 0;
+        if hooks.is_empty() && !update_tools {
             return Ok(());
         }
         self.require_unfrozen_harness()?;
@@ -1340,9 +1341,12 @@ impl Agent {
             crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
             Some(next)
         };
-        if !registrations.is_empty() || !grants.is_empty() {
+        if update_tools {
             let mut tools = self.tools.clone();
             let mut policy = self.tool_policy.clone();
+            for entry in entries {
+                tools.bind_entry(entry)?;
+            }
             for (tool, source) in registrations {
                 if source.kind == aw_agent_kernel::capability::SourceKind::Host {
                     return Err(Error::Denied(

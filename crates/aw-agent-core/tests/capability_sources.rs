@@ -216,9 +216,15 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
         .is_err());
     assert_eq!(root.snapshot()?.tool_revision(), 0);
     let prepared = prepare("files")?;
-    let key = root.register("files", Some(0), |s| {
+    struct Audit;
+    impl Hook for Audit {
+        fn name(&self) -> &str {
+            "audit"
+        }
+    }
+    let (key, audit) = root.register("files", Some(0), |s| {
         s.event_type::<u8>("edited", 1)?;
-        s.tool(prepared)
+        Ok((s.tool(prepared)?, s.hook("audit", "v1", 1, Audit)?))
     })?;
     let snapshot = root.snapshot()?;
     assert_eq!(before.registered_tools().len(), 0);
@@ -243,8 +249,17 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
         .bind_tool(&key, &mut first)
         .is_err());
     assert!(first.registered_tool_names().is_empty());
-    root.bind_tool(&key, &mut first)?;
+    let tools = std::slice::from_ref(&key);
+    let hooks = std::slice::from_ref(&audit);
+    let foreign =
+        ExtensionRegistry::new().register("files", Some(0), |s| s.hook("audit", "v1", 1, Audit))?;
+    assert!(root.bind_agent_set(&mut first, tools, &[foreign]).is_err());
+    assert!(first.registered_tool_names().is_empty());
     root.bind_tool(&key, &mut other)?;
+    assert!(root.bind_agent_set(&mut other, tools, hooks).is_err());
+    assert!(other.registered_extension_names().is_empty());
+    root.bind_agent_set(&mut first, tools, hooks)?;
+    assert_eq!(first.registered_extension_names(), ["audit"]);
     assert!(root.bind_tool(&key, &mut first).is_err());
     assert!(first.tool_specs().is_empty() && other.tool_specs().is_empty());
     assert_eq!(first.registered_tool_names(), [key.name()]);
