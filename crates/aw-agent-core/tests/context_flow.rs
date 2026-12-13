@@ -489,7 +489,7 @@ async fn commit_failure_is_not_a_successful_return() {
     assert_eq!(c.load(Ordering::SeqCst), 1);
 }
 struct DenyOutput;
-impl Extension for DenyOutput {
+impl Hook for DenyOutput {
     fn name(&self) -> &str {
         "deny-summary-output"
     }
@@ -524,7 +524,7 @@ async fn output_extension_withholds_candidate_but_retains_usage() {
     assert!(result.meta.is_some());
 }
 struct DenyBefore;
-impl Extension for DenyBefore {
+impl Hook for DenyBefore {
     fn name(&self) -> &str {
         "deny-summary-admission"
     }
@@ -564,7 +564,7 @@ async fn summary_cancellation_stops_the_next_callback_not_settlement() {
         token: CancellationToken,
         seen: Arc<AtomicUsize>,
     }
-    impl Extension for StopAt {
+    impl Hook for StopAt {
         fn name(&self) -> &str {
             self.name
         }
@@ -593,7 +593,7 @@ async fn summary_cancellation_stops_the_next_callback_not_settlement() {
             let seen = Arc::new(AtomicUsize::new(0));
             for name in ["first", "next"] {
                 agent
-                    .register_host_extension(Arc::new(StopAt {
+                    .register_host_hook(Arc::new(StopAt {
                         name,
                         phase,
                         token: signal.clone(),

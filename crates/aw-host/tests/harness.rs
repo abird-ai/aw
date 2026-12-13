@@ -5,7 +5,7 @@ use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     publication::{self, Publisher, Version},
     AccountDescriptor, ComponentVersion, ContextFuture, ContextInput, ContextProgram,
-    ContextProjection, EventKey, Extension, ExtensionRegistry, LoopStrategy, Message, PrincipalId,
+    ContextProjection, EventKey, ExtensionRegistry, Hook, LoopStrategy, Message, PrincipalId,
     ProviderAccounts, ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection,
     View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
 };
@@ -130,7 +130,7 @@ impl NativeIndexer {
 }
 
 struct NativeHook(&'static str);
-impl Extension for NativeHook {
+impl Hook for NativeHook {
     fn name(&self) -> &str {
         "fixture-instructions"
     }

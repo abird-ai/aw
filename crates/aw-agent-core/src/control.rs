@@ -2662,7 +2662,7 @@ mod tests {
             crate::HookEvent,
         )>,
     }
-    impl crate::Extension for DeferredPrompt {
+    impl crate::Hook for DeferredPrompt {
         fn name(&self) -> &str {
             "runtime-owned-defer"
         }
@@ -2695,7 +2695,7 @@ mod tests {
             Arc::new(EchoProvider(calls.clone())),
             crate::AgentOptions::new("p", "m"),
         )
-        .extension(DeferredPrompt { sender: tx })
+        .hook(DeferredPrompt { sender: tx })
         .build()
         .unwrap();
         ctrl.send(input(actor, 1, 0, "deferred-prompt"), 1).unwrap();
@@ -2750,7 +2750,7 @@ mod tests {
             Arc::new(EchoProvider(calls.clone())),
             crate::AgentOptions::new("p", "m"),
         )
-        .extension(DeferredPrompt { sender: tx })
+        .hook(DeferredPrompt { sender: tx })
         .build()
         .unwrap();
         ctrl.send(input(actor, 1, 0, "cancel-defer"), 1).unwrap();

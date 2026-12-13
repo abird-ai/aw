@@ -1,6 +1,6 @@
 //! Tool-free auxiliary inference for side questions and generated metadata.
 use crate::{
-    validate_messages, CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext,
+    validate_messages, CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext,
     InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
     ProviderSelection, Result, Role, TurnJournal,
 };
@@ -206,7 +206,7 @@ pub enum AuxiliaryHookStages {
 /// Default execution has no Hooks or inherited Agent context.
 #[derive(Clone)]
 pub struct AuxiliaryExecutor {
-    extensions: Vec<Arc<dyn Extension>>,
+    hooks: Vec<Arc<dyn Hook>>,
     // Only the native suffix projects the admitted input; fixed Prompt Hooks
     // belong to context preparation. Steps use the full chain.
     selected_prompt_start: usize,
@@ -341,7 +341,7 @@ impl crate::Agent {
 impl Default for AuxiliaryExecutor {
     fn default() -> Self {
         Self {
-            extensions: Vec::new(),
+            hooks: Vec::new(),
             selected_prompt_start: 0,
             hook_timeout: Duration::from_secs(15),
             harness: None,
@@ -352,14 +352,14 @@ impl Default for AuxiliaryExecutor {
 }
 
 impl AuxiliaryExecutor {
-    pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
-        crate::extension::validate_extensions(&extensions)?;
+    pub fn new(hooks: Vec<Arc<dyn Hook>>, hook_timeout: Duration) -> Result<Self> {
+        crate::extension::validate_hooks(&hooks)?;
         if hook_timeout.is_zero() || hook_timeout > Duration::from_secs(60) {
             return Err(Error::Limit("invalid auxiliary hook configuration"));
         }
         Ok(Self {
-            selected_prompt_start: extensions.len(),
-            extensions,
+            selected_prompt_start: hooks.len(),
+            hooks,
             hook_timeout,
             harness: None,
             context_journal: None,
@@ -373,10 +373,10 @@ impl AuxiliaryExecutor {
         fixed_hook_count: usize,
         hook_timeout: Duration,
     ) -> Result<Self> {
-        if fixed_hook_count > harness.effective_extensions.len() {
+        if fixed_hook_count > harness.effective_hooks.len() {
             return Err(Error::Storage("frozen auxiliary Hook prefix is incomplete"));
         }
-        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        let mut executor = Self::new(harness.effective_hooks.clone(), hook_timeout)?;
         executor.selected_prompt_start = fixed_hook_count;
         executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
             harness, binding,
@@ -476,7 +476,7 @@ impl AuxiliaryExecutor {
             message.provider_context = None;
         }
         let messages = crate::hooks::dispatch_checked(
-            &self.extensions[..self.selected_prompt_start],
+            &self.hooks[..self.selected_prompt_start],
             HookContext::new(0, identity),
             crate::extension::HookEvent::Prompt {
                 input: prompt.to_owned(),
@@ -558,7 +558,7 @@ impl AuxiliaryExecutor {
             source,
             journal,
             cancel,
-            &self.extensions,
+            &self.hooks,
             self.selected_prompt_start,
         )
         .await
@@ -568,7 +568,7 @@ impl AuxiliaryExecutor {
     /// fixed prefix, parent journal, or per-attempt handle copies. Prompt delivery
     /// additionally requires the journal to confirm the started purpose.
     pub async fn execute_with_trusted_hooks(
-        hooks: &[Arc<dyn Extension>],
+        hooks: &[Arc<dyn Hook>],
         stages: AuxiliaryHookStages,
         selected: &ProviderSelection,
         input: &AuxiliaryInput,
@@ -580,7 +580,7 @@ impl AuxiliaryExecutor {
                 "auxiliary journal has no independent Prompt reservation",
             ));
         }
-        crate::extension::validate_extensions(hooks)?;
+        crate::extension::validate_hooks(hooks)?;
         let fixed = match stages {
             AuxiliaryHookStages::Steps => hooks.len(),
             AuxiliaryHookStages::PromptAndSteps => 0,
@@ -603,7 +603,7 @@ impl AuxiliaryExecutor {
         source: Input<'_>,
         journal: &dyn AuxiliaryJournal,
         cancel: impl Future<Output = ()> + Send,
-        hooks: &[Arc<dyn Extension>],
+        hooks: &[Arc<dyn Hook>],
         fixed: usize,
     ) -> Result<AuxiliaryResult> {
         let (bytes, timeout, foreground) = match &source {

@@ -1,10 +1,10 @@
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     publication, AccountDescriptor, Agent, AgentOptions, ComponentVersion, ContextFuture,
-    ContextInput, ContextProgram, ContextProjection, Error, Extension, ExtensionRegistry,
-    HookContext, HookEvent, HookFlow, HookFuture, HookStage, LoopStrategy, Message, ModelFuture,
-    ModelReply, NativeStateWriter, NativeToolWrite, PrincipalId, Result, Role, StateContract,
-    StateScope, Tool, ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec, Usage,
+    ContextInput, ContextProgram, ContextProjection, Error, ExtensionRegistry, Hook, HookContext,
+    HookEvent, HookFlow, HookFuture, HookStage, LoopStrategy, Message, ModelFuture, ModelReply,
+    NativeStateWriter, NativeToolWrite, PrincipalId, Result, Role, StateContract, StateScope, Tool,
+    ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec, Usage,
 };
 use aw_agent_kernel::hook_contract::Continuation;
 use aw_control::{ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits};
@@ -137,7 +137,7 @@ impl Tool for Increment {
 }
 
 struct ParkResult(Mutex<Option<Parked>>);
-impl Extension for ParkResult {
+impl Hook for ParkResult {
     fn name(&self) -> &str {
         "park-result"
     }

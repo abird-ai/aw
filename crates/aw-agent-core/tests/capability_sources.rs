@@ -257,9 +257,9 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
     assert!(first.registered_tool_names().is_empty());
     root.bind_tool(&key, &mut other)?;
     assert!(root.bind_agent_set(&mut other, tools, hooks).is_err());
-    assert!(other.registered_extension_names().is_empty());
+    assert!(other.registered_hook_names().is_empty());
     root.bind_agent_set(&mut first, tools, hooks)?;
-    assert_eq!(first.registered_extension_names(), ["audit"]);
+    assert_eq!(first.registered_hook_names(), ["audit"]);
     assert!(root.bind_tool(&key, &mut first).is_err());
     assert!(first.tool_specs().is_empty() && other.tool_specs().is_empty());
     assert_eq!(first.registered_tool_names(), [key.name()]);
@@ -523,7 +523,7 @@ fn exact_source_grant_rejects_site_actor_and_effect_mismatch() {
 #[test]
 fn source_batch_failure_keeps_original_hooks_registrations_and_exact_grants() {
     struct Gate(&'static str);
-    impl Extension for Gate {
+    impl Hook for Gate {
         fn name(&self) -> &str {
             self.0
         }
@@ -532,7 +532,7 @@ fn source_batch_failure_keeps_original_hooks_registrations_and_exact_grants() {
     let actor = agent.actor().clone();
     let other = PrincipalId::new("other").unwrap();
     agent
-        .register_host_extension(Arc::new(Gate("original")))
+        .register_host_hook(Arc::new(Gate("original")))
         .unwrap();
     agent
         .permit_registered_source_tool(actor.clone(), "shared_name", &original)
@@ -562,7 +562,7 @@ fn source_batch_failure_keeps_original_hooks_registrations_and_exact_grants() {
             "registered tool origin/epoch does not match grant"
         ))
     ));
-    assert_eq!(agent.registered_extension_names(), ["original"]);
+    assert_eq!(agent.registered_hook_names(), ["original"]);
     assert_eq!(agent.registered_tool_names(), ["shared_name"]);
     assert!(authority.permitted_binding(&actor, name).is_err());
     authority.revalidate(&actor, &prior).unwrap();
@@ -570,7 +570,7 @@ fn source_batch_failure_keeps_original_hooks_registrations_and_exact_grants() {
     agent
         .install_source_batch(vec![Arc::new(Gate("added"))], registrations(), vec![grant])
         .unwrap();
-    assert_eq!(agent.registered_extension_names(), ["original", "added"]);
+    assert_eq!(agent.registered_hook_names(), ["original", "added"]);
     let installed = authority.permitted_binding(&actor, name).unwrap();
     assert_eq!(installed.source, source);
     assert_eq!(installed.effect, ToolEffect::Unknown);

@@ -254,7 +254,7 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
         }
     }
     let authority = agent.tool_binding_authority();
-    agent.register_host_extension(Arc::new(Inspect {
+    agent.register_host_hook(Arc::new(Inspect {
         action,
         scope: authority.select_tools(&names)?,
         visibility: authority.authorize_tool_visibility(&names)?,

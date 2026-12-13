@@ -8,8 +8,8 @@ mod preparation;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     publication, AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture,
-    ContextInput, ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection, Extension,
-    ExtensionRegistration, ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture,
+    ContextInput, ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection,
+    ExtensionRegistration, ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture,
     HookKey, HookStage, InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
     InstructionProjection, LoopStrategy, LoopStrategyKey, Message, ModelFuture, ModelReply,
     NativeStateWriter, NativeToolWrite, Outcome, PrincipalId, ProviderAccounts, ProviderSelection,
@@ -82,7 +82,7 @@ struct NativePromptHook {
     tool_scope: Option<Arc<ToolSelection>>,
     tool_visibility: Option<Arc<ToolVisibilityScope>>,
 }
-impl Extension for NativePromptHook {
+impl Hook for NativePromptHook {
     fn name(&self) -> &str {
         self.name
     }
@@ -573,7 +573,7 @@ fn load_agent(
         .tool_policy_lifecycle(lifecycle)
         .tool(NativeProbeTool(tool_calls));
     if let Some(hook) = hook {
-        builder = builder.shared_extension(hook);
+        builder = builder.shared_hook(hook);
     }
     let mut agent = builder.build().unwrap();
     attach_journal(&mut agent, store, caller, canonical, session, branch);

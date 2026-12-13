@@ -1,5 +1,5 @@
 use super::*;
-use aw_agent_core::{Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage};
+use aw_agent_core::{Hook, HookContext, HookEvent, HookFlow, HookFuture, HookStage};
 use aw_store::{HarnessActivationCommit, HarnessActivationStart};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ struct PassThrough {
     calls: Arc<AtomicUsize>,
 }
 
-impl Extension for PassThrough {
+impl Hook for PassThrough {
     fn name(&self) -> &str {
         &self.name
     }

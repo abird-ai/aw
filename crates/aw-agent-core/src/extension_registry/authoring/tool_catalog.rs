@@ -165,7 +165,7 @@ impl ExtensionRegistry {
     ) -> Result<()> {
         let snapshot = self.snapshot()?;
         let catalog = &snapshot.version.value.authoring.tools;
-        if tools.len() > catalog.tools.len() || hooks.len() > crate::limits::MAX_EXTENSIONS {
+        if tools.len() > catalog.tools.len() || hooks.len() > crate::limits::MAX_AGENT_HOOKS {
             return Err(Error::Limit("too many selected Agent definitions"));
         }
         let entries = tools

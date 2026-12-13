@@ -5,9 +5,9 @@
 //! or treats classifier text as executable configuration.
 
 use crate::{
-    extension::validate_extensions, CompletionMeta, Error, Extension, HarnessExecutionScope,
-    HookContext, InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message,
-    Outcome, ProviderSelection, Result, Role,
+    extension::validate_hooks, CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext,
+    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
+    ProviderSelection, Result, Role,
 };
 use aw_routing::{parse_proposal, RoutingEvidence, RoutingProposal, MAX_ROUTING_OUTPUT_BYTES};
 use serde::{Deserialize, Serialize};
@@ -121,20 +121,20 @@ pub trait RoutingJournal: Send + Sync {
 
 #[derive(Clone)]
 pub struct RoutingExecutor {
-    extensions: Vec<Arc<dyn Extension>>,
+    hooks: Vec<Arc<dyn Hook>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
     owner_cancel: Option<crate::CancellationToken>,
 }
 
 impl RoutingExecutor {
-    pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
-        validate_extensions(&extensions)?;
+    pub fn new(hooks: Vec<Arc<dyn Hook>>, hook_timeout: Duration) -> Result<Self> {
+        validate_hooks(&hooks)?;
         if hook_timeout.is_zero() || hook_timeout > Duration::from_secs(60) {
             return Err(Error::Limit("invalid routing hook configuration"));
         }
         Ok(Self {
-            extensions,
+            hooks,
             hook_timeout,
             harness: None,
             owner_cancel: None,
@@ -146,7 +146,7 @@ impl RoutingExecutor {
         binding: &crate::AgentExecutionBinding,
         hook_timeout: Duration,
     ) -> Result<Self> {
-        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        let mut executor = Self::new(harness.effective_hooks.clone(), hook_timeout)?;
         executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
             harness, binding,
         ));
@@ -199,7 +199,7 @@ impl RoutingExecutor {
         };
         delivery
             .decision_step(
-                &self.extensions,
+                &self.hooks,
                 context,
                 self.hook_timeout,
                 crate::DecisionKind::Routing,
@@ -324,7 +324,7 @@ impl RoutingExecutor {
         if result.outcome == Outcome::Completed {
             let gate = delivery
                 .decision_step(
-                    &self.extensions,
+                    &self.hooks,
                     context,
                     self.hook_timeout,
                     crate::DecisionKind::Routing,
@@ -500,7 +500,7 @@ mod tests {
             HookEvent,
         };
         struct Stop(&'static str, DecisionPhase, CancellationToken);
-        impl Extension for Stop {
+        impl Hook for Stop {
             fn name(&self) -> &str {
                 self.0
             }
@@ -533,8 +533,8 @@ mod tests {
                     selection.clone(),
                     AgentOptions::new("router", "judge"),
                 )
-                .extension(Stop("first", phase, token.clone()))
-                .extension(Stop("next", phase, token.clone()))
+                .hook(Stop("first", phase, token.clone()))
+                .hook(Stop("next", phase, token.clone()))
                 .build()
                 .unwrap();
                 agent

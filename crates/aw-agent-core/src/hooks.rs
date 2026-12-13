@@ -1,7 +1,7 @@
 //! Nonblocking typed hook *service* over Runtime/Message, not another
 //! authority engine. An asynchronous hook returns Defer and the host later
 //! resumes its one-shot continuation; callbacks themselves must not block.
-use crate::extension::{Extension, HookContext, HookEvent};
+use crate::extension::{Hook, HookContext, HookEvent};
 use crate::{Error, Result};
 use aw_agent_kernel::{
     actor::ActorKey,
@@ -259,12 +259,12 @@ impl HookPipeline {
         self.handlers.iter().map(|e| e.owner.clone()).collect()
     }
 }
-/// Single ordered async extension chain for Agent prompt/tool/decision views.
+/// Single ordered async hook chain for Agent prompt/tool/decision views.
 /// Async process callbacks return their *completed* verdict as Next/None;
 /// explicit Defer is ONLY managed by the owning Actor Runtime's one-shot
 /// continuation service, never by this stateless Agent evaluator.
 pub(crate) async fn dispatch_chain<'a>(
-    extensions: &'a [Arc<dyn Extension>],
+    hooks: &'a [Arc<dyn Hook>],
     ctx: HookContext<'a>,
     original: HookEvent,
     per_hook_timeout: Duration,
@@ -277,7 +277,7 @@ pub(crate) async fn dispatch_chain<'a>(
             "native Tool declarations do not match hook event",
         ));
     }
-    if extensions.is_empty() {
+    if hooks.is_empty() {
         return Ok(original);
     }
     let mut replacement = None;
@@ -286,8 +286,8 @@ pub(crate) async fn dispatch_chain<'a>(
         .saturating_mul(4)
         .min(Duration::from_secs(60));
     let chain_deadline = tokio::time::Instant::now() + budget;
-    for extension in extensions {
-        if !std::panic::catch_unwind(AssertUnwindSafe(|| extension.wants_stage(original.stage())))
+    for hook in hooks {
+        if !std::panic::catch_unwind(AssertUnwindSafe(|| hook.wants_stage(original.stage())))
             .map_err(|_| Error::Denied("hook stage-interest probe panicked"))?
         {
             continue;
@@ -298,13 +298,12 @@ pub(crate) async fn dispatch_chain<'a>(
         }
         let (inspection, visibility) = std::panic::catch_unwind(AssertUnwindSafe(|| {
             tools.map_or(Ok((None, None)), |host| -> Result<_> {
-                let inspection = extension
+                let inspection = hook
                     .tool_scope()
                     .map(|scope| host.scoped(scope))
                     .transpose()?;
                 let visibility = if host.is_prompt() {
-                    extension
-                        .tool_visibility_scope()
+                    hook.tool_visibility_scope()
                         .map(|scope| host.scoped_visibility(scope))
                         .transpose()?
                 } else {
@@ -332,11 +331,7 @@ pub(crate) async fn dispatch_chain<'a>(
         handler_ctx.tool_visibility = visibility;
         let response = AssertUnwindSafe(tokio::time::timeout(
             per_hook_timeout.min(remaining),
-            async {
-                admission
-                    .deliver(extension.as_ref(), handler_ctx, event)
-                    .await
-            },
+            async { admission.deliver(hook.as_ref(), handler_ctx, event).await },
         ))
         .catch_unwind()
         .await;
@@ -392,7 +387,7 @@ pub(crate) async fn dispatch_chain<'a>(
 pub(crate) trait HookAdmission: Send {
     fn deliver(
         &mut self,
-        extension: &dyn Extension,
+        hook: &dyn Hook,
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> impl std::future::Future<Output = Result<HookFlow<HookEvent>>> + Send;
@@ -421,7 +416,7 @@ where
     /// next intent or result release requires current authority and a live window.
     pub async fn decision_step(
         &mut self,
-        extensions: &[Arc<dyn Extension>],
+        hooks: &[Arc<dyn Hook>],
         ctx: HookContext<'_>,
         timeout: Duration,
         kind: crate::DecisionKind,
@@ -433,14 +428,14 @@ where
         A: Send,
         F: Send,
     {
-        if !extensions.is_empty() {
+        if !hooks.is_empty() {
             self.revalidate().await?;
             let event = HookEvent::Step {
                 kind,
                 phase,
                 evidence: evidence()?,
             };
-            dispatch_checked(extensions, ctx, event, timeout, &mut *self).await?;
+            dispatch_checked(hooks, ctx, event, timeout, &mut *self).await?;
         }
         self.revalidate().await?;
         self.window.check().await
@@ -455,7 +450,7 @@ where
 {
     async fn deliver(
         &mut self,
-        extension: &dyn Extension,
+        hook: &dyn Hook,
         mut ctx: HookContext<'_>,
         event: &crate::HookEvent,
     ) -> Result<crate::HookFlow<crate::HookEvent>> {
@@ -464,7 +459,7 @@ where
             ctx.auxiliary_kind = kind;
         }
         self.window
-            .run(async { extension.on_hook(ctx, event.clone()).await })
+            .run(async { hook.on_hook(ctx, event.clone()).await })
             .await
     }
 }
@@ -472,38 +467,38 @@ where
 impl HookAdmission for () {
     async fn deliver(
         &mut self,
-        extension: &dyn Extension,
+        hook: &dyn Hook,
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> Result<HookFlow<HookEvent>> {
-        extension.on_hook(ctx, event.clone()).await
+        hook.on_hook(ctx, event.clone()).await
     }
 }
 
 /// Check the original disclosure or operation owner before each interested callback.
 /// Uses the same chain deadline, validated transformations and panic boundary.
 pub(crate) async fn dispatch_checked<'a>(
-    extensions: &'a [Arc<dyn Extension>],
+    hooks: &'a [Arc<dyn Hook>],
     ctx: HookContext<'a>,
     event: HookEvent,
     timeout: Duration,
     admission: impl HookAdmission,
 ) -> Result<HookEvent> {
-    dispatch_chain(extensions, ctx, event, timeout, None, None, admission).await
+    dispatch_chain(hooks, ctx, event, timeout, None, None, admission).await
 }
 
 /// Original Agent Prompt/Tool callbacks supply the owner and declaration context.
 /// Each native callback supplies its exact inspection or Prompt mutation scope.
 #[cfg(test)]
 pub(crate) fn dispatch_extension_with_tools<'a>(
-    extensions: &'a [Arc<dyn Extension>],
+    hooks: &'a [Arc<dyn Hook>],
     ctx: HookContext<'a>,
     event: HookEvent,
     timeout: Duration,
     port: Option<&'a dyn HookContinuationPort>,
     tools: crate::tool::NativeToolInspectionHost<'a>,
 ) -> impl Future<Output = Result<HookEvent>> + 'a {
-    dispatch_chain(extensions, ctx, event, timeout, port, Some(tools), ())
+    dispatch_chain(hooks, ctx, event, timeout, port, Some(tools), ())
 }
 
 #[cfg(test)]
@@ -524,7 +519,7 @@ mod tests {
             panic_callback: bool,
             expect_tools: bool,
         }
-        impl Extension for Probe {
+        impl Hook for Probe {
             fn name(&self) -> &str {
                 "inspection"
             }
@@ -591,7 +586,7 @@ mod tests {
             })
         };
         let generic = probe(scope.clone(), true, false, false);
-        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![generic.clone()];
         dispatch_checked(&chain, ctx, event(), timeout, ())
             .await
             .unwrap();
@@ -603,7 +598,7 @@ mod tests {
             probe(foreign.select_tools(&[]).unwrap(), false, false, true),
             probe(scope.clone(), true, false, true),
         ] {
-            let chain: Vec<Arc<dyn Extension>> = vec![candidate.clone()];
+            let chain: Vec<Arc<dyn Hook>> = vec![candidate.clone()];
             assert!(crate::extension::validate_tool_scopes(&chain, &authority, &registry).is_err());
             assert!(
                 dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
@@ -613,7 +608,7 @@ mod tests {
             assert_eq!(candidate.calls.load(Ordering::SeqCst), 0);
         }
         let valid = probe(scope.clone(), false, false, true);
-        let chain: Vec<Arc<dyn Extension>> = vec![valid.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![valid.clone()];
         crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
         dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
             .await
@@ -651,7 +646,7 @@ mod tests {
         assert_eq!(valid.calls.load(Ordering::SeqCst), 2);
 
         let panicking = probe(scope.clone(), false, true, true);
-        let chain: Vec<Arc<dyn Extension>> = vec![panicking.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![panicking.clone()];
         assert!(
             dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
                 .await
@@ -668,7 +663,7 @@ mod tests {
             panic_scope: bool,
             expect_visibility: bool,
         }
-        impl Extension for Probe {
+        impl Hook for Probe {
             fn name(&self) -> &str {
                 "visibility"
             }
@@ -742,7 +737,7 @@ mod tests {
         };
         let timeout = Duration::from_secs(1);
         let generic = probe(scope.clone(), true, false);
-        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![generic.clone()];
         dispatch_checked(&chain, ctx, event(), timeout, ())
             .await
             .unwrap();
@@ -754,7 +749,7 @@ mod tests {
             probe(foreign.authorize_tool_visibility(&[]).unwrap(), false, true),
             probe(scope.clone(), true, true),
         ] {
-            let chain: Vec<Arc<dyn Extension>> = vec![candidate.clone()];
+            let chain: Vec<Arc<dyn Hook>> = vec![candidate.clone()];
             assert!(crate::extension::validate_tool_scopes(&chain, &authority, &registry).is_err());
             assert!(
                 dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
@@ -764,7 +759,7 @@ mod tests {
             assert_eq!(candidate.calls.load(Ordering::SeqCst), 0);
         }
         let valid = probe(scope.clone(), false, true);
-        let chain: Vec<Arc<dyn Extension>> = vec![valid.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![valid.clone()];
         crate::extension::validate_tool_scopes(&chain, &authority, &registry).unwrap();
         dispatch_extension_with_tools(&chain, ctx, event(), timeout, None, host)
             .await
@@ -776,7 +771,7 @@ mod tests {
             declarations: crate::tool::NativeToolDeclarations::Invocation(&[]),
             ..host
         };
-        let chain: Vec<Arc<dyn Extension>> = vec![generic.clone()];
+        let chain: Vec<Arc<dyn Hook>> = vec![generic.clone()];
         dispatch_extension_with_tools(
             &chain,
             ctx,

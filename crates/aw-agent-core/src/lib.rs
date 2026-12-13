@@ -89,10 +89,10 @@ pub use event_type::{
     EventKey, EventPayload, EventSchemaRef, EventTypeDescriptor, EventTypeRegistry,
     EventTypeRegistryReader,
 };
-pub use extension::{
-    DecisionKind, DecisionPhase, Extension, Hook, HookContext, HookEvent, HookFuture,
+pub use extension::{DecisionKind, DecisionPhase, Hook, HookContext, HookEvent, HookFuture};
+pub use extension_registry::{
+    Extension, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
 };
-pub use extension_registry::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
 pub use instructions::{

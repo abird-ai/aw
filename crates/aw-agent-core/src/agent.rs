@@ -159,7 +159,7 @@ pub enum AgentEvent {
 pub struct AgentBuilder {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
-    extensions: Vec<Arc<dyn Hook>>,
+    hooks: Vec<Arc<dyn Hook>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: Vec<(Arc<dyn Tool>, Option<ComponentVersion>)>,
     tool_policy: ToolPolicy,
@@ -185,16 +185,8 @@ impl AgentBuilder {
         self.shared_hook(Arc::new(hook))
     }
     pub fn shared_hook(mut self, hook: Arc<dyn Hook>) -> Self {
-        self.extensions.push(hook);
+        self.hooks.push(hook);
         self
-    }
-    /// Compatibility spelling for `hook`; does not install registry definitions.
-    pub fn extension(self, extension: impl Hook + 'static) -> Self {
-        self.hook(extension)
-    }
-    /// Compatibility spelling for `shared_hook`.
-    pub fn shared_extension(self, extension: Arc<dyn Hook>) -> Self {
-        self.shared_hook(extension)
     }
     pub fn tool(self, tool: impl Tool + 'static) -> Self {
         self.shared_tool(Arc::new(tool))
@@ -273,12 +265,12 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent> {
         self.options.validate()?;
         self.tool_policy.validate()?;
-        crate::extension::validate_extensions(&self.extensions)?;
+        crate::extension::validate_hooks(&self.hooks)?;
         let mut tools = ToolRegistry::default();
         for (tool, version) in self.tools {
             tools.register_with_name(tool, ToolSource::trusted_host(), version)?;
         }
-        crate::extension::validate_tool_scopes(&self.extensions, &self.binding_authority, &tools)?;
+        crate::extension::validate_tool_scopes(&self.hooks, &self.binding_authority, &tools)?;
         if let Some(program) = &self.context_program {
             crate::context_program::validate_tool_scope(
                 program.as_ref(),
@@ -342,7 +334,7 @@ impl AgentBuilder {
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider,
             options: self.options,
-            extensions: self.extensions,
+            hooks: self.hooks,
             context_program: self.context_program,
             tools,
             tool_policy: self.tool_policy,
@@ -464,7 +456,7 @@ impl TurnAccess<'_> {
         revision: Option<RevisionEvidence<'_>>,
     ) -> Result<HookEvent> {
         crate::hooks::dispatch_chain(
-            self.agent.turn_extensions(),
+            self.agent.turn_hooks(),
             HookContext::new(self.turn_id, self.identity),
             event,
             self.agent.options.hook_timeout,
@@ -496,7 +488,7 @@ impl TurnAccess<'_> {
         revision: Option<RevisionEvidence<'_>>,
         budget: usize,
     ) -> Result<ToolOutput> {
-        let public = if self.agent.turn_extensions().is_empty() {
+        let public = if self.agent.turn_hooks().is_empty() {
             output
         } else {
             self.dispatch(
@@ -532,7 +524,7 @@ struct TurnHookDelivery<'a> {
 impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
     async fn deliver(
         &mut self,
-        extension: &dyn Hook,
+        hook: &dyn Hook,
         ctx: HookContext<'_>,
         event: &HookEvent,
     ) -> Result<HookFlow<HookEvent>> {
@@ -540,7 +532,7 @@ impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
         if let HookEvent::ToolCall { call, .. } | HookEvent::ToolResult { call, .. } = event {
             self.access.check_tool(&call.name, self.revision)?;
         }
-        extension.on_hook(ctx, event.clone()).await
+        hook.on_hook(ctx, event.clone()).await
     }
 }
 
@@ -554,7 +546,7 @@ pub struct Agent {
     conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
     options: AgentOptions,
-    extensions: Vec<Arc<dyn Hook>>,
+    hooks: Vec<Arc<dyn Hook>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: ToolRegistry,
     tool_policy: ToolPolicy,
@@ -581,7 +573,7 @@ impl Agent {
         AgentBuilder {
             provider,
             options,
-            extensions: Vec::new(),
+            hooks: Vec::new(),
             context_program: None,
             tools: Vec::new(),
             tool_policy: ToolPolicy::default(),
@@ -598,7 +590,7 @@ impl Agent {
     /// Build a child Agent around the exact already-authorized parent
     /// provider/account/model selection. The child shares the registry so
     /// revocation remains live, but starts with isolated conversation state and
-    /// no tools/extensions unless the embedding host explicitly adds them.
+    /// no tools/hooks unless the embedding host explicitly adds them.
     pub fn builder_from_selection(
         selection: ProviderSelection,
         options: AgentOptions,
@@ -645,13 +637,11 @@ impl Agent {
                     self.execution_binding.as_ref().ok_or(Error::Denied(
                         "harness auxiliary execution requires the original Agent execution binding",
                     ))?,
-                    self.extensions.len(),
+                    self.hooks.len(),
                     self.options.hook_timeout,
                 )?
             }
-            None => {
-                crate::AuxiliaryExecutor::new(self.extensions.clone(), self.options.hook_timeout)?
-            }
+            None => crate::AuxiliaryExecutor::new(self.hooks.clone(), self.options.hook_timeout)?,
         };
         Ok(executor.with_agent_context(self.journal.clone(), self.execution_scope.as_ref()))
     }
@@ -691,7 +681,7 @@ impl Agent {
                 ))?,
                 self.options.hook_timeout,
             ),
-            None => crate::SummaryExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+            None => crate::SummaryExecutor::new(self.hooks.clone(), self.options.hook_timeout),
         }?;
         Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
@@ -705,7 +695,7 @@ impl Agent {
                 ))?,
                 self.options.hook_timeout,
             ),
-            None => crate::RoutingExecutor::new(self.extensions.clone(), self.options.hook_timeout),
+            None => crate::RoutingExecutor::new(self.hooks.clone(), self.options.hook_timeout),
         }?;
         Ok(executor.with_owner(self.execution_scope.as_ref()))
     }
@@ -737,7 +727,7 @@ impl Agent {
     pub fn retain_harness_hook_custody(&self) -> Option<impl Send + Sync + 'static> {
         self.frozen_harness.as_ref().map(|harness| {
             (
-                harness.effective_extensions.clone(),
+                harness.effective_hooks.clone(),
                 harness._hook_custody.clone(),
                 harness.context.clone(),
                 harness.loop_strategy.clone(),
@@ -789,12 +779,12 @@ impl Agent {
 
     /// Stage exact native adoption with an ordered harness Hook segment.
     ///
-    /// Fixed host extensions run first and remain installed. Selected hooks run
+    /// Fixed host hooks run first and remain installed. Selected hooks run
     /// afterward through the original Turn dispatcher, with its validation,
     /// cancellation and continuation gates. Summary, routing and side/title Step
     /// executors capture this chain with its exact Agent scope. Side/title also
     /// dispatch the selected Prompt suffix after auxiliary admission. Fixed
-    /// Prompt preparation keeps its host extensions.
+    /// Prompt preparation keeps its host hooks.
     /// The trusted host resolves exact hooks and commits their matching durable
     /// binding before installing this guard. Custody is retained only for its
     /// lifetime; it is never downcast or invoked and conveys no authority.
@@ -809,7 +799,7 @@ impl Agent {
         self.require_unfrozen_harness()?;
         pin.validate()?;
         self.validate_frozen_harness_preparation(&system_prompt, limits)?;
-        let effective_extensions = self.prepare_harness_hook_chain(ordered_hooks)?;
+        let effective_hooks = self.prepare_harness_hook_chain(ordered_hooks)?;
         let selection = self.default_selection()?;
         Ok(crate::FrozenHarnessInstallation {
             agent: self,
@@ -817,7 +807,7 @@ impl Agent {
                 pin: Arc::new(pin),
                 selection,
                 limits,
-                effective_extensions,
+                effective_hooks,
                 context: None,
                 loop_strategy: None,
                 toolset: None,
@@ -868,7 +858,7 @@ impl Agent {
             pin: Arc::new(next),
             selection: current.selection.clone(),
             limits,
-            effective_extensions: current.effective_extensions.clone(),
+            effective_hooks: current.effective_hooks.clone(),
             context: current.context.clone(),
             loop_strategy: current.loop_strategy.clone(),
             toolset: current.toolset.clone(),
@@ -885,7 +875,7 @@ impl Agent {
     }
 
     /// Stage replacement of the selected Hook segment together with the exact
-    /// next binding, instructions and limits. Fixed host extensions and original
+    /// next binding, instructions and limits. Fixed host hooks and original
     /// provider/tool custody remain retained. Rejected preparation or a dropped
     /// guard leaves the complete installed chain unchanged.
     pub fn prepare_frozen_harness_replacement_with_hooks(
@@ -905,24 +895,24 @@ impl Agent {
         &self,
         ordered_hooks: Vec<Arc<dyn Hook>>,
     ) -> Result<Vec<Arc<dyn Hook>>> {
-        let count = self.extensions.len().saturating_add(ordered_hooks.len());
-        if count > crate::limits::MAX_EXTENSIONS {
-            return Err(Error::Limit("too many extensions"));
+        let count = self.hooks.len().saturating_add(ordered_hooks.len());
+        if count > crate::limits::MAX_AGENT_HOOKS {
+            return Err(Error::Limit("too many hooks"));
         }
         let mut effective = Vec::with_capacity(count);
-        effective.extend(self.extensions.iter().cloned());
+        effective.extend(self.hooks.iter().cloned());
         effective.extend(ordered_hooks);
-        crate::extension::validate_extensions(&effective)?;
+        crate::extension::validate_hooks(&effective)?;
         crate::extension::validate_tool_scopes(&effective, &self.binding_authority, &self.tools)?;
         Ok(effective)
     }
 
     // Immutable for the lifetime of the Turn's exclusive Agent borrow; changed
     // only through the original staged native installation.
-    fn turn_extensions(&self) -> &[Arc<dyn Hook>] {
+    fn turn_hooks(&self) -> &[Arc<dyn Hook>] {
         self.frozen_harness.as_ref().map_or_else(
-            || self.extensions.as_slice(),
-            |harness| harness.effective_extensions.as_slice(),
+            || self.hooks.as_slice(),
+            |harness| harness.effective_hooks.as_slice(),
         )
     }
 
@@ -1059,12 +1049,8 @@ impl Agent {
     pub fn fresh_execution_identity(&self) -> Result<Self> {
         self.options.validate()?;
         self.tool_policy.validate()?;
-        crate::extension::validate_extensions(&self.extensions)?;
-        crate::extension::validate_tool_scopes(
-            &self.extensions,
-            &self.binding_authority,
-            &self.tools,
-        )?;
+        crate::extension::validate_hooks(&self.hooks)?;
+        crate::extension::validate_tool_scopes(&self.hooks, &self.binding_authority, &self.tools)?;
         if let Some(program) = &self.context_program {
             self.validate_context_program(program.as_ref())?;
         }
@@ -1072,7 +1058,7 @@ impl Agent {
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider: self.provider.clone(),
             options: self.options.clone(),
-            extensions: self.extensions.clone(),
+            hooks: self.hooks.clone(),
             context_program: self.context_program.clone(),
             tools: self.tools.clone(),
             tool_policy: self.tool_policy.clone(),
@@ -1250,18 +1236,18 @@ impl Agent {
     ) -> Result<()> {
         self.binding_authority.revalidate(actor, binding)
     }
-    /// Host-only extension metadata. Remote manifest names do not authorize
+    /// Host-only hook metadata. Remote manifest names do not authorize
     /// gates; approval is a separate host decision before registration.
-    pub fn registered_extension_names(&self) -> Vec<String> {
-        self.turn_extensions()
+    pub fn registered_hook_names(&self) -> Vec<String> {
+        self.turn_hooks()
             .iter()
-            .map(|extension| extension.name().to_owned())
+            .map(|hook| hook.name().to_owned())
             .collect()
     }
     /// Attach a trusted-host selected hook to the existing Agent. The same
     /// ordered, bounded hook gates apply to CLI full and JSONL minimal.
-    pub fn register_host_extension(&mut self, extension: Arc<dyn Hook>) -> Result<()> {
-        self.install_source_batch(vec![extension], Vec::new(), Vec::new())
+    pub fn register_host_hook(&mut self, hook: Arc<dyn Hook>) -> Result<()> {
+        self.install_source_batch(vec![hook], Vec::new(), Vec::new())
     }
 
     /// Trusted embedding-host registration of one additional tool for this
@@ -1318,9 +1304,9 @@ impl Agent {
         let hooks = if hooks.is_empty() {
             None
         } else {
-            let mut next = self.extensions.clone();
+            let mut next = self.hooks.clone();
             next.extend(hooks);
-            crate::extension::validate_extensions(&next)?;
+            crate::extension::validate_hooks(&next)?;
             crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
             Some(next)
         };
@@ -1344,7 +1330,7 @@ impl Agent {
             self.publish_tool_update(Some(tools), policy)?;
         }
         if let Some(hooks) = hooks {
-            self.extensions = hooks;
+            self.hooks = hooks;
         }
         Ok(())
     }
@@ -2011,7 +1997,7 @@ impl Agent {
             .check_retained_budget(input, self.options.max_output_bytes)?;
         // Admission gates run once, not on later authority segments or retries.
         let mut prompt = input.to_owned();
-        if current_turn.is_none() && !self.turn_extensions().is_empty() {
+        if current_turn.is_none() && !self.turn_hooks().is_empty() {
             access
                 .dispatch(&mut reader, None, HookEvent::Turn, None)
                 .await?;
@@ -2809,7 +2795,7 @@ impl Agent {
                     if let Some(scope) = &authored_scope {
                         if scope.validate_for(&self.binding_authority, &self.tools, &approved.name).is_err()
                             || self.journal.is_none()
-                            || self.turn_extensions().iter().any(|extension| extension.wants_stage(HookStage::Tool))
+                            || self.turn_hooks().iter().any(|hook| hook.wants_stage(HookStage::Tool))
                         {
                             denied.insert(call.id.clone(), "authored Read scope or journal/hook boundary unavailable");
                             continue;
@@ -4126,8 +4112,8 @@ mod output_projection_tests {
             })
         }
     }
-    struct PassThroughExtension;
-    impl crate::Extension for PassThroughExtension {
+    struct PassThroughHook;
+    impl crate::Hook for PassThroughHook {
         fn name(&self) -> &str {
             "budget-pass-through"
         }
@@ -4140,7 +4126,7 @@ mod output_projection_tests {
             calls: AtomicUsize::new(0),
         });
         let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
-            .extension(PassThroughExtension)
+            .hook(PassThroughHook)
             .build()
             .unwrap();
         agent

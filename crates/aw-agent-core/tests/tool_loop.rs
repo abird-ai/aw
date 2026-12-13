@@ -421,7 +421,7 @@ fn incomplete_call_in_context_is_rejected() {
     assert!(validate_messages(&[a]).is_err());
 }
 struct DenyTool;
-impl Extension for DenyTool {
+impl Hook for DenyTool {
     fn name(&self) -> &str {
         "deny_tool"
     }
@@ -461,7 +461,7 @@ async fn extension_gate_can_deny_before_effect() {
         entered: None,
     })
     .tool_policy(policy)
-    .extension(DenyTool)
+    .hook(DenyTool)
     .build()
     .unwrap();
     assert_eq!(

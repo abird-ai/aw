@@ -634,16 +634,24 @@ report, promotion or activation authority is implied.
 
 ## Install a compiled-in Extension and select a Hook
 
-Implement `aw_agent_core::extension_registry::Extension` for the installed unit and `aw_agent_core::Hook` for an in-flight callback. The [example author](../../examples/rust-extension/src/lib.rs) returns a `HookKey<ExamplePolicy>` from `register`. The [host](../../examples/sdk-host/src/main.rs) makes two separate choices:
+Implement `aw_agent_core::Extension` for the installed unit and `aw_agent_core::Hook` for an in-flight callback. The [example author](../../examples/rust-extension/src/lib.rs) returns a `HookKey<ExamplePolicy>` from `register`. The [host](../../examples/sdk-host/src/main.rs) makes two separate choices:
 
 ```rust
 let key = registry.install("example-policy", "v1", Some(0), &PolicyExtension)?;
 let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
 ```
 
-The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant. `aw_agent_core::Extension` remains the compatibility name for `Hook`; existing `.extension(...)` calls still attach callbacks, not installed units.
+The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant.
 
 ### Migrate Agent and Runtime Hooks
+
+The Rust callback trait is `Hook`, not `Extension`. Change callback
+implementations and `Arc<dyn Hook>` bounds accordingly. Replace builder
+`.extension(...)` / `.shared_extension(...)` with `.hook(...)` /
+`.shared_hook(...)`. On an existing Agent, use `register_host_hook` and
+`registered_hook_names`. The 32-callback bound is `limits::MAX_AGENT_HOOKS`.
+The installed unit still uses `ExtensionRegistry::install`; installing a
+unit never attaches its Hooks by itself.
 
 An Agent Hook intercepts work in flight. Select `HookStage::Context` for
 `HookEvent::Prompt` (the ABI 2/3 Prompt names are unchanged), `Step` for

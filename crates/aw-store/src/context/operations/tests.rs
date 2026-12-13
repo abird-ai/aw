@@ -4,9 +4,9 @@ use crate::harness_binding::{
     HarnessActivationStart,
 };
 use aw_agent_core::{
-    AccountDescriptor, Agent, AgentOptions, CompletionMeta, DecisionPhase, Extension,
-    HarnessExecutionPin, HookContext, HookEvent, HookFlow, HookFuture, HookStage, SummaryExecutor,
-    TurnJournal, Usage,
+    AccountDescriptor, Agent, AgentOptions, CompletionMeta, DecisionPhase, HarnessExecutionPin,
+    Hook, HookContext, HookEvent, HookFlow, HookFuture, HookStage, SummaryExecutor, TurnJournal,
+    Usage,
 };
 use std::{
     sync::atomic::{AtomicU8, Ordering},
@@ -51,7 +51,7 @@ struct NativeSummaryHook {
     control: Option<Arc<SummaryHookControl>>,
 }
 
-impl Extension for NativeSummaryHook {
+impl Hook for NativeSummaryHook {
     fn name(&self) -> &str {
         self.name
     }
@@ -290,7 +290,7 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
             owner.clone(),
             "fixture-local",
         )
-        .extension(NativeSummaryHook {
+        .hook(NativeSummaryHook {
             name: "host",
             order: order.clone(),
             control: Some(control.clone()),

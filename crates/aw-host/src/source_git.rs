@@ -988,7 +988,7 @@ impl GitNativeSourceHost {
     ) -> Result<
         Arc<
             impl aw_tools_adapter::native_filesystem::SourceGraphExecutor
-                + aw_agent_core::Extension
+                + aw_agent_core::Hook
                 + 'static,
         >,
     > {
@@ -1031,7 +1031,7 @@ impl GitNativeSourceHost {
         let jobs = configured
             .job_runtime
             .ok_or(Error::Storage("source Graph Job runtime unavailable"))?;
-        let agent = configured.builder.shared_extension(route).build()?;
+        let agent = configured.builder.shared_hook(route).build()?;
         let base = self.approval.read()?.base().to_owned();
         if base != options.root {
             return Err(Error::Denied("source Graph root differs from approval"));
@@ -1156,7 +1156,7 @@ impl GitNativeSourceHost {
             store,
             actor,
             execution,
-            builder.shared_extension(native.clone()),
+            builder.shared_hook(native.clone()),
             options,
             Some(native),
         )
@@ -1183,6 +1183,6 @@ impl GitNativeSourceHost {
         let route = self.native_route(store, agent, &builder, options)?;
         let builder =
             aw_tools_adapter::configure_routed_native(builder, actor, options, route.clone())?;
-        Ok(builder.shared_extension(route))
+        Ok(builder.shared_hook(route))
     }
 }

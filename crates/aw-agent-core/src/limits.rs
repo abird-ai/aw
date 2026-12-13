@@ -4,7 +4,7 @@ pub const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_ATTEMPTS: usize = 256;
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 pub const MAX_MESSAGES: usize = 1024;
-pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_AGENT_HOOKS: usize = 32;
 
 /// Encode compact JSON without buffering bytes beyond the caller's wire limit.
 /// `FileTooLarge` distinguishes a size refusal from a serializer error.

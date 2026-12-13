@@ -7,7 +7,7 @@ use crate::{
     extension_registry::authoring::{
         PreflightDecision, PreparedProviderInfo, ProviderHook, SelectedProviderHook,
     },
-    CompletionMeta, Error, Extension, HarnessExecutionScope, HookContext, InvocationContext,
+    CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext, InvocationContext,
     InvocationIdentity, JournalFuture, Message, Outcome, ProviderSelection, Result, Role,
 };
 use serde::{Deserialize, Serialize};
@@ -304,19 +304,19 @@ pub trait SummaryJournal: Send + Sync {
 }
 #[derive(Clone)]
 pub struct SummaryExecutor {
-    extensions: Vec<Arc<dyn Extension>>,
+    hooks: Vec<Arc<dyn Hook>>,
     hook_timeout: Duration,
     harness: Option<crate::harness::HarnessExecutionCapture>,
     owner_cancel: Option<crate::CancellationToken>,
 }
 impl SummaryExecutor {
-    pub fn new(extensions: Vec<Arc<dyn Extension>>, hook_timeout: Duration) -> Result<Self> {
-        crate::extension::validate_extensions(&extensions)?;
+    pub fn new(hooks: Vec<Arc<dyn Hook>>, hook_timeout: Duration) -> Result<Self> {
+        crate::extension::validate_hooks(&hooks)?;
         if hook_timeout.is_zero() || hook_timeout > Duration::from_secs(60) {
             return Err(Error::Limit("invalid summary hook configuration"));
         }
         Ok(Self {
-            extensions,
+            hooks,
             hook_timeout,
             harness: None,
             owner_cancel: None,
@@ -328,7 +328,7 @@ impl SummaryExecutor {
         binding: &crate::AgentExecutionBinding,
         hook_timeout: Duration,
     ) -> Result<Self> {
-        let mut executor = Self::new(harness.effective_extensions.clone(), hook_timeout)?;
+        let mut executor = Self::new(harness.effective_hooks.clone(), hook_timeout)?;
         executor.harness = Some(crate::harness::HarnessExecutionCapture::new(
             harness, binding,
         ));
@@ -427,7 +427,7 @@ impl SummaryExecutor {
         };
         let prepared = delivery
             .decision_step(
-                &self.extensions,
+                &self.hooks,
                 context,
                 self.hook_timeout,
                 crate::DecisionKind::Summary,
@@ -576,7 +576,7 @@ impl SummaryExecutor {
         if result.outcome == Outcome::Completed {
             let gate = delivery
                 .decision_step(
-                    &self.extensions,
+                    &self.hooks,
                     context,
                     self.hook_timeout,
                     crate::DecisionKind::Summary,

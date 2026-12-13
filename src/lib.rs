@@ -13,7 +13,7 @@ pub use aw_agent_core::{
 };
 pub use aw_agent_core::{
     Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions, CancellationToken, Error,
-    Extension, Result,
+    Extension, Hook, Result,
 };
 pub use aw_providers::{catalog, config, discovery, provider};
 #[cfg(feature = "durable")]

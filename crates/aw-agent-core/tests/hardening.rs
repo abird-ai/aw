@@ -333,7 +333,7 @@ enum RevokeAfter {
     Account(ProviderAccounts),
     Source(Arc<AtomicBool>),
 }
-impl Extension for RevokeAfter {
+impl Hook for RevokeAfter {
     fn name(&self) -> &str {
         match self {
             Self::Account(_) => "revoke-account-after-summary",
@@ -402,7 +402,7 @@ async fn account_changed_during_output_hook_withholds_candidate() {
 }
 
 struct Named(&'static str);
-impl Extension for Named {
+impl Hook for Named {
     fn name(&self) -> &str {
         self.0
     }

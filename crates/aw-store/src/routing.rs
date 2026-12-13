@@ -2566,7 +2566,7 @@ mod tests {
         revoke: Option<(SessionStore, PrincipalId, Arc<std::sync::atomic::AtomicU8>)>,
     }
 
-    impl aw_agent_core::Extension for NativeRoutingHook {
+    impl aw_agent_core::Hook for NativeRoutingHook {
         fn name(&self) -> &str {
             self.name
         }
@@ -2803,7 +2803,7 @@ mod tests {
                 actor.clone(),
                 "local",
             )
-            .extension(NativeRoutingHook {
+            .hook(NativeRoutingHook {
                 name: "host",
                 order: order.clone(),
                 revoke: Some((store.clone(), actor.clone(), revoke.clone())),

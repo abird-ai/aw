@@ -15,7 +15,7 @@ use crate::ResolvedDefinition;
 use aw_agent_core::{harness::NativeToolset, tool::ToolBindingAuthority};
 use aw_agent_core::{
     ComponentVersion, ContextProgram, ContextProgramKey, DriverKey, DriverNamespace, Error,
-    EventHandlerKey, EventKey, EventPayload, Extension, ExtensionRegistrySnapshot, HookKey,
+    EventHandlerKey, EventKey, EventPayload, ExtensionRegistrySnapshot, Hook, HookKey,
     LoopStrategy, LoopStrategyKey, NativeStateKey, NativeStateOwner, ProviderSelection, Result,
     SandboxDriverHandle, SourceDriverHandle, StateContract, ToolSelection, VaultProviderHandle,
     View, ViewHandle,
@@ -29,7 +29,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]
 struct NativeSelections {
-    hooks: BTreeMap<ComponentRef, Arc<dyn Extension>>,
+    hooks: BTreeMap<ComponentRef, Arc<dyn Hook>>,
     contexts: BTreeMap<ComponentRef, Arc<dyn ContextProgram>>,
     strategies: BTreeMap<ComponentRef, Arc<LoopStrategy>>,
     toolsets: BTreeMap<ComponentRef, Arc<ToolSelection>>,
@@ -592,7 +592,7 @@ impl SnapshotResolver<'_> {
 
     /// Resolve and retain the exact registered native hook without invoking it.
     /// Schema-2 preparation selects these checked handles in its declared order.
-    pub fn hook<H: Extension + 'static>(
+    pub fn hook<H: Hook + 'static>(
         &mut self,
         reference: &ComponentRef,
         key: &HookKey<H>,
@@ -892,7 +892,7 @@ pub struct PreparedHarness<T> {
     independent_hooks: bool,
     pub(crate) definition: Arc<ResolvedDefinition>,
     // None keeps legacy Hooks; an empty ordered segment explicitly selects none.
-    pub(crate) ordered_hooks: Option<Arc<[Arc<dyn Extension>]>>,
+    pub(crate) ordered_hooks: Option<Arc<[Arc<dyn Hook>]>>,
     pub(crate) context_program: Option<Arc<dyn ContextProgram>>,
     pub(crate) loop_strategy: Option<Arc<LoopStrategy>>,
     pub(crate) toolset: Option<NativeToolset>,

@@ -96,7 +96,7 @@ enum Attack {
     DenyResult,
 }
 struct AttackHook(Attack);
-impl Extension for AttackHook {
+impl Hook for AttackHook {
     fn name(&self) -> &str {
         "attack_fixture"
     }
@@ -182,7 +182,7 @@ fn setup(attack: Attack) -> Setup {
         }),
         AgentOptions::new("fixture", "model"),
     )
-    .extension(AttackHook(attack))
+    .hook(AttackHook(attack))
     .build()
     .unwrap();
     agent
@@ -276,7 +276,7 @@ async fn stage_swap_denied_before_provider_without_billable_attempt() {
     assert_eq!(tools.load(Ordering::SeqCst), 0);
 }
 struct MutateHistory;
-impl Extension for MutateHistory {
+impl Hook for MutateHistory {
     fn name(&self) -> &str {
         "mutate_history"
     }
@@ -303,7 +303,7 @@ async fn context_hook_cannot_launder_prior_user_or_provider_signed_evidence() {
         contexts: Arc::new(Mutex::new(Vec::new())),
     });
     let mut agent = Agent::builder(provider, AgentOptions::new("p", "m"))
-        .extension(MutateHistory)
+        .hook(MutateHistory)
         .build()
         .unwrap();
     assert!(agent.prompt("x", pending(), |_| Ok(())).await.is_err());
@@ -352,7 +352,7 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
     let mut options = AgentOptions::new("p", "m");
     options.hook_timeout = std::time::Duration::from_millis(50);
     let mut agent = Agent::builder(provider, options)
-        .extension(Admission(stages.clone()))
+        .hook(Admission(stages.clone()))
         .build()
         .unwrap();
     agent
@@ -398,7 +398,7 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
 }
 
 struct PanickingStageInterest;
-impl Extension for PanickingStageInterest {
+impl Hook for PanickingStageInterest {
     fn name(&self) -> &str {
         "panicking-stage-interest"
     }
@@ -422,7 +422,7 @@ async fn panicking_stage_interest_fails_closed_before_model_dispatch() {
         }),
         AgentOptions::new("p", "m"),
     )
-    .extension(PanickingStageInterest)
+    .hook(PanickingStageInterest)
     .build()
     .unwrap();
     assert!(agent
@@ -462,7 +462,7 @@ impl ToolRevisionPolicy for RemoveUnsafe {
     }
 }
 struct RemoveFlag;
-impl Extension for RemoveFlag {
+impl Hook for RemoveFlag {
     fn name(&self) -> &str {
         "remove-only-the-unsafe-flag"
     }
@@ -574,8 +574,8 @@ fn revised_fixture(
 ) -> (Agent, Arc<Mutex<Vec<Value>>>, Arc<RevisionAudit>) {
     let arguments = Arc::new(Mutex::new(Vec::new()));
     let audit = Arc::new(RevisionAudit::default());
-    let mut builder = Agent::builder(Arc::new(RevisedProvider), AgentOptions::new("p", "m"))
-        .extension(RemoveFlag);
+    let mut builder =
+        Agent::builder(Arc::new(RevisedProvider), AgentOptions::new("p", "m")).hook(RemoveFlag);
     if let Some(policy) = policy {
         builder = builder.tool_revision_policy(policy);
     }

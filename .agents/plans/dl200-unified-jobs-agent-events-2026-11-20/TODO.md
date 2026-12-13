@@ -2310,6 +2310,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Rust SDK names:** core and CLI export the installed
+    `Extension` and the in-flight `Hook` separately. Removed hook-only
+    compatibility spellings and migrated the builder, live binding, frozen
+    harness, Process adapter and Rust examples. The Agent limit stays 32,
+    independent of Runtime handlers. The native authoring example confirmed
+    that publication does not activate its Hook. Strict Clippy across the
+    affected crates and examples passed. Minimal CLI passed with two existing
+    dead-code warnings. All nine opt-in extension tests passed with Node.
   - **13 December, in-flight Hooks (§25):** native Turn/Input opt-in
     before initial Context. Denial, timeout or rewriting admitted text
     stopped before inference; the two-invocation Tool Turn delivered
@@ -2497,6 +2505,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     checkpoint approval exclusion (initially busy). Strict CLI/Store/adapter
     Clippy passed together after a lost incremental-cache directory interrupted
     standalone Store Clippy. Not a full workspace rerun.
+  - **Product rerun, 13 December:** workspace fmt and
+    `cargo test --workspace --locked --offline --no-fail-fast`
+    (`RUST_TEST_THREADS=4`, local dotlink stdio peer) passed:
+    3,219 passed, 0 failed, 17 ignored. All 15 previous failures
+    ran and passed. The extra ignored test is the opt-in live Tool
+    inspection above, separately passed with Node. Fresh offline
+    `bash scripts/bootstrap.sh` in a disposable copy of the tracked
+    build inputs installed 68 packages; npm dependency check passed.
   - Still open: provenance contraction without losing historical audience,
     older pause recovery, broader public-surface retirement and product gates.
     No schema migration, automatic pause translation or release.

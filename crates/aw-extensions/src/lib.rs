@@ -948,8 +948,8 @@ pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
             .or_default()
             .insert(hook);
     }
-    let existing_hooks = agent.registered_extension_names();
-    if existing_hooks.len() + selected_hooks.len() > aw_agent_core::limits::MAX_EXTENSIONS
+    let existing_hooks = agent.registered_hook_names();
+    if existing_hooks.len() + selected_hooks.len() > aw_agent_core::limits::MAX_AGENT_HOOKS
         || existing_hooks
             .iter()
             .any(|name| selected_hooks.contains_key(name))
@@ -1389,7 +1389,7 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!(agent.registered_extension_names(), ["ext_box"]);
+        assert_eq!(agent.registered_hook_names(), ["ext_box"]);
         let ids = ["ahead", "box"];
         assert!(matches!(
             attach(&mut agent, &options(&ids, &["box:echo"], &[])).await,
@@ -1421,7 +1421,7 @@ mod tests {
         assert_eq!(fs::read(&starts).unwrap(), b"xx");
         fs::remove_file(starts).unwrap();
         assert_eq!(agent.registered_tool_names(), ["ext__box__echo"]);
-        assert_eq!(agent.registered_extension_names(), ["ext_box"]);
+        assert_eq!(agent.registered_hook_names(), ["ext_box"]);
         assert!(agent.turns().is_empty());
     }
 

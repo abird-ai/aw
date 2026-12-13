@@ -4,9 +4,9 @@ use crate::harness_binding::{
     HarnessActivationStart,
 };
 use aw_agent_core::{
-    AccountDescriptor, Agent, AgentOptions, AuxiliaryExecutor, DecisionKind, DecisionPhase,
-    Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, InvocationContext, Message,
-    Role, TurnJournal, Usage,
+    AccountDescriptor, Agent, AgentOptions, AuxiliaryExecutor, DecisionKind, DecisionPhase, Hook,
+    HookContext, HookEvent, HookFlow, HookFuture, HookStage, InvocationContext, Message, Role,
+    TurnJournal, Usage,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -38,7 +38,7 @@ struct NativeAuxiliaryHook {
     control: Option<Arc<AuxiliaryHookControl>>,
 }
 
-impl Extension for NativeAuxiliaryHook {
+impl Hook for NativeAuxiliaryHook {
     fn name(&self) -> &str {
         self.name
     }
@@ -297,7 +297,7 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             owner.clone(),
             "fixture-local",
         )
-        .extension(NativeAuxiliaryHook {
+        .hook(NativeAuxiliaryHook {
             name: "host",
             order: order.clone(),
             prompts: prompt_order.clone(),

@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct NativeHarnessPreparation {
     definition: Arc<ResolvedDefinition>,
-    hooks: Option<Arc<[Arc<dyn aw_agent_core::Extension>]>>,
+    hooks: Option<Arc<[Arc<dyn aw_agent_core::Hook>]>>,
     context_program: Option<Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<Arc<aw_agent_core::LoopStrategy>>,
     toolset: Option<NativeToolset>,
@@ -89,7 +89,7 @@ where
 struct NativePreparation<'a> {
     definition: &'a HarnessDefinition,
     digest: &'a str,
-    hooks: Option<&'a [Arc<dyn aw_agent_core::Extension>]>,
+    hooks: Option<&'a [Arc<dyn aw_agent_core::Hook>]>,
     context_program: Option<&'a Arc<dyn aw_agent_core::ContextProgram>>,
     loop_strategy: Option<&'a Arc<aw_agent_core::LoopStrategy>>,
     toolset: Option<&'a NativeToolset>,

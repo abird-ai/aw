@@ -215,7 +215,7 @@ mod tests {
             .await?
             .answer;
         assert!(answer.contains("[SDK fixture, not an LLM]"));
-        agent.register_host_extension(root.snapshot()?.hook(&key)?)?;
+        agent.register_host_hook(root.snapshot()?.hook(&key)?)?;
         let result = agent.prompt("DEMO_BLOCK", pending(), |_| Ok(())).await;
         assert!(matches!(
             result,

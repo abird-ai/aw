@@ -8,8 +8,8 @@
 
 use crate::{
     limits::{MAX_CONTEXT_BYTES, MAX_MESSAGES, MAX_PROMPT_BYTES},
-    Error, Extension, HookContext, HookEvent, HookFlow, HookFuture, HookStage, Message, Result,
-    Role, ToolSelection,
+    Error, Hook, HookContext, HookEvent, HookFlow, HookFuture, HookStage, Message, Result, Role,
+    ToolSelection,
 };
 use std::{future::Future, pin::Pin};
 
@@ -98,7 +98,7 @@ impl<P: InstructionProgram> InstructionHook<P> {
     }
 }
 
-impl<P: InstructionProgram> Extension for InstructionHook<P> {
+impl<P: InstructionProgram> Hook for InstructionHook<P> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -225,7 +225,7 @@ mod tests {
     #[tokio::test]
     async fn ordered_prefixes_preserve_original_prompt_and_accepted_tail() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let hook: Arc<dyn Extension> = Arc::new(InstructionHook::new(
+        let hook: Arc<dyn Hook> = Arc::new(InstructionHook::new(
             "authored",
             Prefixes {
                 prefixes: vec!["first instruction".into(), "second instruction".into()],
@@ -298,7 +298,7 @@ mod tests {
         ctx.tools = Some(host.scoped(&scope).unwrap());
         ctx.tool_visibility = Some(host.scoped_visibility(&visibility_scope).unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let hook = |scope| -> Arc<dyn Extension> {
+        let hook = |scope| -> Arc<dyn Hook> {
             Arc::new(InstructionHook::new(
                 "scoped",
                 ScopedPrefixes {
@@ -420,7 +420,7 @@ mod tests {
             vec!["x".repeat(MAX_PROMPT_BYTES); MAX_CONTEXT_BYTES / MAX_PROMPT_BYTES],
         ] {
             InstructionProjection::new(prefixes.clone()).unwrap();
-            let hook: Arc<dyn Extension> = Arc::new(InstructionHook::new(
+            let hook: Arc<dyn Hook> = Arc::new(InstructionHook::new(
                 "bounded",
                 Prefixes {
                     prefixes,
@@ -449,7 +449,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }
         }
-        let hook: Arc<dyn Extension> = Arc::new(InstructionHook::new("pending", Pending));
+        let hook: Arc<dyn Hook> = Arc::new(InstructionHook::new("pending", Pending));
         assert!(matches!(
             crate::hooks::dispatch_checked(
                 &[hook],

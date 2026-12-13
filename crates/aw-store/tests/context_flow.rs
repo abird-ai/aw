@@ -531,7 +531,7 @@ struct PendingContextPrompt {
     captured: Mutex<Vec<Message>>,
 }
 
-impl Extension for PendingContextPrompt {
+impl Hook for PendingContextPrompt {
     fn name(&self) -> &str {
         if self.observe_only {
             "later-prompt"
@@ -617,12 +617,12 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
         };
         let (mut next, calls, seen) = agent("alice");
         let gate = Arc::new(PendingContextPrompt::default());
-        next.register_host_extension(gate.clone()).unwrap();
+        next.register_host_hook(gate.clone()).unwrap();
         let later = Arc::new(PendingContextPrompt {
             observe_only: true,
             ..Default::default()
         });
-        next.register_host_extension(later.clone()).unwrap();
+        next.register_host_hook(later.clone()).unwrap();
         load(&store, &mut next, &t.id, &tb.id);
         let initial_view = store.read_branch_view(a.actor(), &t.id, &tb.id).unwrap();
         let initial_tree = serde_json::to_value(store.tree(a.actor(), &t.id).unwrap()).unwrap();
@@ -814,7 +814,7 @@ async fn next_prompt_attachment_is_consumed_once_and_not_repeated() {
         .unwrap();
     let (mut next, calls, seen) = agent("bob");
     let gate = Arc::new(PendingContextPrompt::default());
-    next.register_host_extension(gate.clone()).unwrap();
+    next.register_host_hook(gate.clone()).unwrap();
     load(&store, &mut next, &t.id, &tb.id);
     let initial = store.read_branch_view(bob.actor(), &t.id, &tb.id).unwrap();
     let binding = store.agent_binding(bob.actor(), &t.id, &tb.id).unwrap();

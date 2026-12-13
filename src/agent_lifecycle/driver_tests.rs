@@ -2,7 +2,7 @@ use super::*;
 use aw_agent_core::{
     provider::{CompletionFuture, DeltaSink, Provider},
     AccountDescriptor, CompletionMeta, ContextFuture, ContextInput, ContextProgram,
-    ContextProjection, Extension, ExtensionRegistry, HookContext, HookEvent, HookFlow, HookFuture,
+    ContextProjection, ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture,
     HookStage, Message, Role, Usage,
 };
 use aw_agent_kernel::hook_contract::Continuation;
@@ -43,7 +43,7 @@ struct NativePromptHook {
     )>,
 }
 
-impl Extension for NativePromptHook {
+impl Hook for NativePromptHook {
     fn name(&self) -> &str {
         self.name
     }
@@ -286,7 +286,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     });
     let load_agent = || {
         let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
-            .extension(NativePromptHook {
+            .hook(NativePromptHook {
                 name: "host",
                 prefix: "",
                 order: hook_order.clone(),

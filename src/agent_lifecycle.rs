@@ -2921,7 +2921,7 @@ mod tests {
                 )
                 .unwrap();
                 let jobs = configured.job_runtime.unwrap();
-                let mut agent = configured.builder.shared_extension(route).build().unwrap();
+                let mut agent = configured.builder.shared_hook(route).build().unwrap();
                 agent.bind_execution_owner(execution.clone()).unwrap();
                 let independent = approval.clone();
                 let source = aw_store::SandboxExecution::from_trusted_host(

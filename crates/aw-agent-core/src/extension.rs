@@ -1,5 +1,5 @@
 //! In-flight Agent interception. Agent and Runtime share only Next and Defer.
-//! A linked native extension is privileged same-UID code, not an OS sandbox.
+//! A linked native hook is privileged same-UID code, not an OS sandbox.
 //! External process hooks are selected by the host and treated as verdict DATA.
 //!
 //! This hosted adapter never replaces ToolPolicy, provider/Session validation,
@@ -285,20 +285,17 @@ pub trait Hook: Send + Sync {
     }
 }
 
-/// Compatibility name for the original hook-only SDK trait.
-pub use Hook as Extension;
-
 pub(crate) fn validate_tool_scopes(
-    extensions: &[Arc<dyn Hook>],
+    hooks: &[Arc<dyn Hook>],
     authority: &crate::tool::ToolBindingAuthority,
     registry: &crate::ToolRegistry,
 ) -> Result<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        for extension in extensions {
-            if let Some(scope) = extension.tool_scope() {
+        for hook in hooks {
+            if let Some(scope) = hook.tool_scope() {
                 scope.validate_for(authority, registry)?;
             }
-            if let Some(scope) = extension.tool_visibility_scope() {
+            if let Some(scope) = hook.tool_visibility_scope() {
                 scope.validate_for(authority, registry)?;
             }
         }
@@ -307,13 +304,13 @@ pub(crate) fn validate_tool_scopes(
     .map_err(|_| Error::Denied("native Tool scope panicked"))?
 }
 
-pub(crate) fn validate_extensions(extensions: &[Arc<dyn Hook>]) -> Result<()> {
-    if extensions.len() > crate::limits::MAX_EXTENSIONS {
-        return Err(Error::Limit("too many extensions"));
+pub(crate) fn validate_hooks(hooks: &[Arc<dyn Hook>]) -> Result<()> {
+    if hooks.len() > crate::limits::MAX_AGENT_HOOKS {
+        return Err(Error::Limit("too many hooks"));
     }
     let mut names = std::collections::HashSet::new();
-    for extension in extensions {
-        let name = extension.name();
+    for hook in hooks {
+        let name = hook.name();
         if name.is_empty()
             || name.len() > 128
             || !name
@@ -321,7 +318,7 @@ pub(crate) fn validate_extensions(extensions: &[Arc<dyn Hook>]) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             || !names.insert(name.to_owned())
         {
-            return Err(Error::Config("invalid or duplicate extension name".into()));
+            return Err(Error::Config("invalid or duplicate hook name".into()));
         }
     }
     Ok(())

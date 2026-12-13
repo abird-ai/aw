@@ -313,7 +313,7 @@ async fn cancellation_during_auxiliary_finish_withholds_delivery_not_the_receipt
 #[tokio::test]
 async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() {
     struct CancelAt(Option<DecisionPhase>, CancellationToken, &'static str);
-    impl Extension for CancelAt {
+    impl Hook for CancelAt {
         fn name(&self) -> &str {
             self.2
         }
@@ -351,7 +351,7 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
             .unwrap();
         for name in ["first", "next"] {
             agent
-                .register_host_extension(Arc::new(CancelAt(phase, token.clone(), name)))
+                .register_host_hook(Arc::new(CancelAt(phase, token.clone(), name)))
                 .unwrap();
         }
         let result = agent
@@ -419,7 +419,7 @@ impl TurnJournal for SourceJournal {
 #[tokio::test]
 async fn fixed_prompt_source_revocation_stops_disclosure_before_intent() {
     struct Revoke(&'static str, Arc<AtomicBool>);
-    impl Extension for Revoke {
+    impl Hook for Revoke {
         fn name(&self) -> &str {
             self.0
         }
@@ -446,7 +446,7 @@ async fn fixed_prompt_source_revocation_stops_disclosure_before_intent() {
         .unwrap();
     for name in ["revoke", "later"] {
         agent
-            .register_host_extension(Arc::new(Revoke(name, allowed.clone())))
+            .register_host_hook(Arc::new(Revoke(name, allowed.clone())))
             .unwrap();
     }
     let result = agent
@@ -528,7 +528,7 @@ struct RevokeContext {
     kind: DecisionKind,
     seen: Arc<Mutex<Vec<DecisionPhase>>>,
 }
-impl Extension for RevokeContext {
+impl Hook for RevokeContext {
     fn name(&self) -> &str {
         "revoke-auxiliary-context"
     }

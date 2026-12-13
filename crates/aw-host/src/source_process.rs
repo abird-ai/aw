@@ -2157,7 +2157,7 @@ mod tests {
             NativeSourceRecoveryTarget,
         };
         use aw_agent_core::{
-            AgentExecutionBinding, Extension, HookContext, HookEvent, InvocationScope, ToolContext,
+            AgentExecutionBinding, Hook, HookContext, HookEvent, InvocationScope, ToolContext,
         };
         use aw_tools::{
             filesystem::{backend::SecuredFilesystem, schema::Tool as FsTool},
@@ -2726,7 +2726,7 @@ mod tests {
             assert_eq!(configured.registered_tool_names(), ["read", "write"]);
             assert!(!explicit.operation_router.is_installed().unwrap());
             assert!(configured
-                .registered_extension_names()
+                .registered_hook_names()
                 .iter()
                 .any(|name| name == "host-source-filesystem"));
             explicit.selected_tools.push("bash".into());

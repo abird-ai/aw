@@ -1011,7 +1011,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         hide: Arc<AtomicBool>,
         proof: Arc<Proof>,
     }
-    impl Extension for RestrictTools {
+    impl Hook for RestrictTools {
         fn name(&self) -> &str {
             "native_tool_visibility"
         }
@@ -1095,7 +1095,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     }
 
     struct BeforeTool(Arc<Proof>);
-    impl Extension for BeforeTool {
+    impl Hook for BeforeTool {
         fn name(&self) -> &str {
             "native_toolset_before_tool"
         }
@@ -1195,7 +1195,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
     let inspected = Arc::new(Mutex::new(Vec::new()));
     let hide = Arc::new(AtomicBool::new(false));
     agent
-        .register_host_extension(Arc::new(RestrictTools {
+        .register_host_hook(Arc::new(RestrictTools {
             scope: authority
                 .authorize_tool_visibility(&["b", "hidden"])
                 .unwrap(),
@@ -1204,7 +1204,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         }))
         .unwrap();
     agent
-        .register_host_extension(Arc::new(InstructionHook::new(
+        .register_host_hook(Arc::new(InstructionHook::new(
             "native_toolset_instructions",
             AvailableTools {
                 proof: proof.clone(),
@@ -1214,7 +1214,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
         )))
         .unwrap();
     agent
-        .register_host_extension(Arc::new(BeforeTool(proof.clone())))
+        .register_host_hook(Arc::new(BeforeTool(proof.clone())))
         .unwrap();
     *proof.proposed_tools.lock().unwrap() = Some(vec!["a".into(), "b".into()]);
     let binding_a = authority.permitted_binding(&actor, "a").unwrap();
@@ -1804,7 +1804,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
         visibility_probes: Arc<AtomicUsize>,
         proof: Arc<Proof>,
     }
-    impl Extension for CompanionPolicy {
+    impl Hook for CompanionPolicy {
         fn name(&self) -> &str {
             "declared_companion_policy"
         }
@@ -1954,7 +1954,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
         let projection = Arc::new(Mutex::new(Projection::Redact));
         let probes = Arc::new(AtomicUsize::new(0));
         agent
-            .register_host_extension(Arc::new(CompanionPolicy {
+            .register_host_hook(Arc::new(CompanionPolicy {
                 scope: authority.select_tools(&["a", "b", "companion"]).unwrap(),
                 visibility: authority.authorize_tool_visibility(&["companion"]).unwrap(),
                 hide_companion: hide_companion.clone(),
@@ -1966,7 +1966,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
             .unwrap();
 
         agent
-            .register_host_extension(Arc::new(AfterTrace(proof.clone())))
+            .register_host_hook(Arc::new(AfterTrace(proof.clone())))
             .unwrap();
         let before = probes.load(Ordering::SeqCst);
         let denied = prompt(&mut agent).await.unwrap();
@@ -2113,7 +2113,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
 }
 
 struct AfterTrace(Arc<Proof>);
-impl Extension for AfterTrace {
+impl Hook for AfterTrace {
     fn name(&self) -> &str {
         "R9_after_trace"
     }
@@ -2150,7 +2150,7 @@ async fn post_tool_hooks_are_serial_and_in_original_proposal_order() {
         fail_receipt: None,
     });
     agent
-        .register_host_extension(Arc::new(AfterTrace(proof.clone())))
+        .register_host_hook(Arc::new(AfterTrace(proof.clone())))
         .unwrap();
     assert_eq!(
         prompt(&mut agent).await.unwrap().outcome,
@@ -2175,7 +2175,7 @@ async fn post_tool_hooks_are_serial_and_in_original_proposal_order() {
 }
 
 struct DenyAfterFirst;
-impl Extension for DenyAfterFirst {
+impl Hook for DenyAfterFirst {
     fn name(&self) -> &str {
         "R9_after_veto"
     }
@@ -2210,9 +2210,7 @@ async fn post_read_hook_veto_does_not_erase_completed_effect_receipts_or_call_mo
         fail_intent: None,
         fail_receipt: None,
     });
-    agent
-        .register_host_extension(Arc::new(DenyAfterFirst))
-        .unwrap();
+    agent.register_host_hook(Arc::new(DenyAfterFirst)).unwrap();
     let turn = prompt(&mut agent).await.unwrap();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(proof.effects.load(Ordering::SeqCst), 2);

@@ -2,8 +2,8 @@
 //! This module owns no component registry or execution authority.
 
 use crate::{
-    Agent, AgentExecutionBinding, ContextProgram, Error, Extension, LoopStrategy,
-    ProviderSelection, Result, ToolSelection,
+    Agent, AgentExecutionBinding, ContextProgram, Error, Hook, LoopStrategy, ProviderSelection,
+    Result, ToolSelection,
 };
 use aw_agent_kernel::envelope::Budget;
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ pub(crate) struct FrozenHarness {
     // The original Turn dispatcher sees fixed host hooks followed by the
     // selected harness segment. Scoped auxiliary executors capture this chain;
     // other auxiliary owners keep their fixed chain.
-    pub effective_extensions: Vec<Arc<dyn Extension>>,
+    pub effective_hooks: Vec<Arc<dyn Hook>>,
     pub context: Option<HarnessContext>,
     pub loop_strategy: Option<HarnessLoopStrategy>,
     pub toolset: Option<HarnessToolset>,
@@ -191,10 +191,10 @@ impl FrozenHarnessInstallation<'_> {
     /// and base custody stay installed. Captured executions keep their old suffix.
     pub fn with_hooks(
         mut self,
-        ordered_hooks: Vec<Arc<dyn Extension>>,
+        ordered_hooks: Vec<Arc<dyn Hook>>,
         custody: Arc<dyn Send + Sync>,
     ) -> Result<Self> {
-        self.harness.effective_extensions = self.agent.prepare_harness_hook_chain(ordered_hooks)?;
+        self.harness.effective_hooks = self.agent.prepare_harness_hook_chain(ordered_hooks)?;
         self.harness._hook_custody = custody;
         Ok(self)
     }

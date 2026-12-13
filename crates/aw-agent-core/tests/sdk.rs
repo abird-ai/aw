@@ -49,7 +49,7 @@ fn fixture() -> (
     )
 }
 struct Deny;
-impl Extension for Deny {
+impl Hook for Deny {
     fn name(&self) -> &str {
         "deny"
     }
@@ -64,7 +64,7 @@ impl Extension for Deny {
     }
 }
 struct AddContext;
-impl Extension for AddContext {
+impl Hook for AddContext {
     fn name(&self) -> &str {
         "context"
     }
@@ -84,7 +84,7 @@ impl Extension for AddContext {
     }
 }
 struct Rewrite;
-impl Extension for Rewrite {
+impl Hook for Rewrite {
     fn name(&self) -> &str {
         "rewrite"
     }
@@ -104,7 +104,7 @@ impl Extension for Rewrite {
     }
 }
 struct Hanging;
-impl Extension for Hanging {
+impl Hook for Hanging {
     fn name(&self) -> &str {
         "hanging"
     }
@@ -170,7 +170,7 @@ async fn multiple_turns_reuse_only_completed_context() {
 async fn deny_prevents_network_and_history_mutation() {
     let (p, c, _) = fixture();
     let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
-        .extension(Deny)
+        .hook(Deny)
         .build()
         .unwrap();
     let mut event = None;
@@ -189,7 +189,7 @@ async fn deny_prevents_network_and_history_mutation() {
 async fn context_injection_does_not_rewrite_history() {
     let (p, _, contexts) = fixture();
     let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
-        .extension(AddContext)
+        .hook(AddContext)
         .build()
         .unwrap();
     let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
@@ -200,7 +200,7 @@ async fn context_injection_does_not_rewrite_history() {
 async fn cannot_silently_rewrite_latest_prompt() {
     let (p, c, _) = fixture();
     let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
-        .extension(Rewrite)
+        .hook(Rewrite)
         .build()
         .unwrap();
     assert!(matches!(
@@ -213,8 +213,8 @@ async fn cannot_silently_rewrite_latest_prompt() {
 fn duplicate_extension_names_fail_registration() {
     let (p, _, _) = fixture();
     assert!(Agent::builder(p, AgentOptions::new("t", "m"))
-        .extension(Deny)
-        .extension(Deny)
+        .hook(Deny)
+        .hook(Deny)
         .build()
         .is_err());
 }
@@ -223,7 +223,7 @@ async fn gate_timeout_is_fail_closed() {
     let (p, c, _) = fixture();
     let mut o = AgentOptions::new("t", "m");
     o.hook_timeout = Duration::from_millis(1);
-    let mut a = Agent::builder(p, o).extension(Hanging).build().unwrap();
+    let mut a = Agent::builder(p, o).hook(Hanging).build().unwrap();
     assert!(matches!(
         a.prompt("hello", pending(), |_| Ok(())).await,
         Err(Error::Timeout)
@@ -234,7 +234,7 @@ async fn gate_timeout_is_fail_closed() {
 async fn cancellation_works_during_hook() {
     let (p, c, _) = fixture();
     let mut a = Agent::builder(p, AgentOptions::new("t", "m"))
-        .extension(Hanging)
+        .hook(Hanging)
         .build()
         .unwrap();
     let t = CancellationToken::new();

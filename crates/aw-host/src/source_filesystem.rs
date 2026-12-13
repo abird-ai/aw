@@ -3,7 +3,7 @@
 use crate::{source_authority::SourceToolAuthority, AuthenticatedToolGrantEvidence};
 use aw_agent_core::{
     tool::{ToolBindingAuthority, WeakToolBindingAuthority},
-    AgentBuilder, AgentExecutionBinding, DriverKey, DriverVersion, Error, Extension, HookContext,
+    AgentBuilder, AgentExecutionBinding, DriverKey, DriverVersion, Error, Hook, HookContext,
     HookEvent, HookFuture, NamedSourceAccess, Result, SandboxDriverHandle, SandboxDriverRegistry,
     SourceAccess, SourceName, Tool, ToolContext, ToolEffect, ToolFuture,
 };
@@ -281,7 +281,7 @@ where
         }
         let builder =
             aw_tools_adapter::configure_routed_native(builder, actor, options, self.clone())?;
-        Ok(builder.shared_extension(self))
+        Ok(builder.shared_hook(self))
     }
 
     async fn execute_native(
@@ -573,7 +573,7 @@ where
     }
 }
 
-impl<A, F> Extension for SourceFilesystemRoute<A, F>
+impl<A, F> Hook for SourceFilesystemRoute<A, F>
 where
     A: SandboxEffectAuthority + Send + 'static,
     F: Fn(&ToolContext, FsTool) -> Result<NativeSourceAdmission<A>> + Send + Sync + 'static,

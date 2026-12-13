@@ -7,7 +7,7 @@ use super::{
 };
 use crate::AuthenticatedToolGrantEvidence;
 use aw_agent_core::{
-    tool::WeakToolBindingAuthority, Agent, AgentBuilder, AgentExecutionBinding, Error, Extension,
+    tool::WeakToolBindingAuthority, Agent, AgentBuilder, AgentExecutionBinding, Error, Hook,
     HookContext, HookEvent, HookFlow, HookFuture, NamedSourceAccess, PrincipalId, Result,
     SandboxDriverHandle, SandboxDriverRegistry, ToolEffect, ToolSource, VaultEntryRef,
     VaultProjection, VaultProviderHandle, VaultProviderRegistry,
@@ -286,7 +286,7 @@ where
         let jobs = configured
             .job_runtime
             .ok_or(Error::Storage("source Process Job owner unavailable"))?;
-        let mut agent = configured.builder.shared_extension(route.clone()).build()?;
+        let mut agent = configured.builder.shared_hook(route.clone()).build()?;
         agent.bind_execution_owner(execution.clone())?;
         let source = SandboxExecution::from_trusted_host(
             store,
@@ -600,7 +600,7 @@ where
     }
 }
 
-impl<D, A, F> Extension for SourceProcessRoute<D, A, F>
+impl<D, A, F> Hook for SourceProcessRoute<D, A, F>
 where
     D: SourceProcessDriver,
     A: SandboxEffectAuthority + Send + 'static,
