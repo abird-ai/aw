@@ -1131,6 +1131,10 @@ pub(crate) struct CapturedTool {
     pub(crate) requires_native_approval: bool,
 }
 impl RegisteredTool {
+    fn pinned_tool(&self) -> Option<(&ToolSource, &ComponentVersion)> {
+        Some((&self.source, self.component_version.as_ref()?))
+    }
+
     fn allowed(&self, actor: &PrincipalId, policy: &ToolPolicy) -> bool {
         self.tool.is_available() && policy.allows_registration(actor, self)
     }
@@ -1338,6 +1342,9 @@ impl ToolRegistry {
                 && gate.is_none_or(|g| g.allow_tool(name, &item.source, &item.spec.effect).is_ok())
         })
     }
+    pub(crate) fn pinned_tool(&self, name: &str) -> Option<(&ToolSource, &ComponentVersion)> {
+        self.tools.get(name)?.pinned_tool()
+    }
     pub fn source_of(&self, name: &str) -> Option<&ToolSource> {
         self.tools.get(name).map(|item| &item.source)
     }
@@ -1458,8 +1465,7 @@ impl ToolSelection {
     /// Original source and host-issued pin for a selected, versioned Tool.
     /// Cached metadata only; neither liveness nor permission to invoke.
     pub fn pinned_tool(&self, name: &str) -> Option<(&ToolSource, &ComponentVersion)> {
-        let entry = self.entries.get(name)?;
-        Some((&entry.source, entry.component_version.as_ref()?))
+        self.entries.get(name)?.pinned_tool()
     }
 
     /// Original member ID, independent of a host-qualified model name.

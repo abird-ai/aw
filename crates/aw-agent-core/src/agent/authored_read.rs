@@ -37,6 +37,35 @@ pub struct NativeReadPort<'a> {
     journal_fault: bool,
 }
 
+/// One encoded request, borrowing the original dispatch until invoked or dropped.
+/// Preparation neither consumes a Turn slot nor admits a child effect.
+pub struct PreparedNativeRead<'p, 'turn> {
+    port: &'p mut NativeReadPort<'turn>,
+    binding: ToolBindingSnapshot,
+    arguments: serde_json::Value,
+}
+
+impl<'p> PreparedNativeRead<'p, '_> {
+    pub fn arguments(&self) -> &serde_json::Value {
+        &self.arguments
+    }
+
+    /// Original native registration, never a name-based invocation grant.
+    pub fn pinned_tool(&self) -> Option<(&ToolSource, &str, &ComponentVersion)> {
+        let name = &self.binding.name;
+        let (source, version) = self.port.access.agent.tools.pinned_tool(name)?;
+        Some((source, name, version))
+    }
+
+    pub async fn revalidate(&mut self) -> Result<()> {
+        self.port.revalidate(&self.binding).await
+    }
+
+    pub async fn invoke(self) -> Result<&'p ToolRecord> {
+        self.port.invoke(self.binding, self.arguments).await
+    }
+}
+
 impl<'a> NativeReadPort<'a> {
     // These are borrows of the existing dispatch owners, not configurable
     // inputs or a second execution environment.
@@ -80,6 +109,15 @@ impl<'a> NativeReadPort<'a> {
             failed: false,
             journal_fault: false,
         })
+    }
+
+    /// Original parent context and absolute deadline, not child authority.
+    pub fn context(&self) -> &ToolContext {
+        &self.parent
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// First explicitly selected target; retained for singleton callers.
@@ -216,8 +254,21 @@ impl<'a> NativeReadPort<'a> {
     /// original Tool validates the arguments; both forms borrow the same
     /// acknowledged receipt, with the same release checks.
     pub async fn call_typed<R: AuthoredReadRequest>(&mut self, request: R) -> Result<&ToolRecord> {
+        self.prepare_typed(request)?.invoke().await
+    }
+
+    /// Capture the live binding before encoding, even when a host consults
+    /// another component between selecting a request and dispatching it.
+    pub fn prepare_typed<R: AuthoredReadRequest>(
+        &mut self,
+        request: R,
+    ) -> Result<PreparedNativeRead<'_, 'a>> {
         let binding = self.selected_binding(R::TOOL_NAME)?;
-        self.invoke(binding, request.into_arguments()?).await
+        Ok(PreparedNativeRead {
+            port: self,
+            binding,
+            arguments: request.into_arguments()?,
+        })
     }
 
     fn selected_binding(&self, name: &str) -> Result<ToolBindingSnapshot> {

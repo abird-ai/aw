@@ -30,7 +30,7 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
   return port === "settings_get" || port === "models_read" || port === "events_read" ||
     port === "tools_inspect";
 }
-const actionPorts = ["ui", "events_publish", "tools_set_visible", "models_select"] as const;
+const actionPorts = ["ui", "events_publish", "tools_set_visible", "tools_call", "models_select"] as const;
 export type CallbackPort = CallbackReadPort | typeof actionPorts[number];
 function supports(role: string, port: unknown): port is CallbackPort {
   return supportedReadPort(port) || (role === "action" && actionPorts.some((p) => p === port));
@@ -62,6 +62,10 @@ function samePin(pin: DefinitionPin<"tool" | "event">, echoed: DefinitionPin<"to
 export type CallbackContext = {
   tools: Record<ToolView, () => Promise<ToolPins>> & {
     setVisible(tools: ToolPins): Promise<void>;
+    call(pin: DefinitionPin<"tool">, args: ObjectValue): Promise<{
+      receipt: string;
+      output: { content: string; is_error: boolean; truncated: boolean };
+    }>;
   };
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices>; select(model: string): Promise<void> };
@@ -315,7 +319,7 @@ async function drive(
           fields(r, "v", "id", "ok", "error");
           check(
             r.error === "permission_denied" || r.error === "unavailable" ||
-              (port === "events_read" && r.error === "limit_exceeded"),
+              ((port === "events_read" || port === "tools_call") && r.error === "limit_exceeded"),
           );
           throw new PortRefusal(r.error);
         }
@@ -336,6 +340,25 @@ async function drive(
         registered: () => inspect("registered"),
         callable: () => inspect("callable"),
         visible: () => inspect("visible"),
+        call(pin, args) {
+          const tool = readPin(pin, "tool");
+          checkValue(object(args), 64 * 1024, 32);
+          return request("tools_call", "ctx.tools.call", { tool, arguments: args }, (value) => {
+            checkValue(value, 128 * 1024, 32);
+            const result = fields(value, "invocation", "tool", "receipt", "output");
+            check(samePin(tool, readPin(result.tool, "tool")));
+            const { content, is_error, truncated } = fields(
+              result.output,
+              "content",
+              "is_error",
+              "truncated",
+            );
+            check(
+              typeof content === "string" && typeof is_error === "boolean" && typeof truncated === "boolean",
+            );
+            return { receipt: token(result.receipt), output: { content, is_error, truncated } };
+          });
+        },
         setVisible(selected) {
           const tools = toolPins(selected);
           return request("tools_set_visible", "ctx.tools.set_visible", { tools }, (value) => {

@@ -847,6 +847,38 @@ All Actions in the offer share one Process. A busy callback returns conflict rat
 
 To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 
+### Lend one journaled native Read to an Action
+
+A trusted native Tool with **Unknown** effect can call this inside
+`Tool::execute_with_read` on its original `&mut NativeReadPort`:
+
+```rust,ignore
+let request = aw_tools_adapter::JobsGet::new(&selected_turn);
+let response = action.invoke_with_tool_read(port, request).await;
+```
+
+Authorize the selected Process, complete request, child call ID and
+**full** output disclosure first. The [Turn status example](../../examples/process-extension-ts/turn-status.mts)
+uses a host-selected canonical Turn, not a model-selected Job or output
+tail. The native Jobs adapter pins its registrations at `aw-jobs-v1`,
+interface 1. A pin alone cannot run anything.
+
+- Select the exact native parent and distinct versioned Read leaf with
+  `authorize_authored_read`. Both need their own current Actor grants.
+  No claim route, recursive Tool, unjournaled parent or Tool-stage Hook.
+- The Action declares only `tools_call`. It gets `{tool, arguments}`, one
+  request and at most the parent's remaining time. The host compares the
+  complete pin and object, then invokes the retained request through
+  `PreparedNativeRead`. Preparation is not child admission.
+- The original Turn owns call and byte limits, cancellation, intent and
+  settlement. The peer receives the acknowledged child ID and ToolOutput,
+  including error/truncation flags, not a new provider message. An oversized
+  reply or lost Action return can follow a settled Read. Inspect the parent
+  and child journal records; never retry based on Action text or absence.
+
+This is not standalone Tool execution, inspection authority, a Process
+launch grant or a write/control port.
+
 ### Publish one host-prepared Event
 
 `aw-extensions/store-events` also supports an isolated, host-initiated

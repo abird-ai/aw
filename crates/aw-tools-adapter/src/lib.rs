@@ -1017,9 +1017,9 @@ fn offer_unrouted_shared(
     }
 }
 
-fn offer_required<T: Tool + 'static>(
+fn offer_job(
     builder: AgentBuilder,
-    tool: T,
+    tool: jobs_tools::JobsTool,
     required: bool,
     context: &mut OfferContext<'_, '_>,
 ) -> Result<AgentBuilder> {
@@ -1029,11 +1029,8 @@ fn offer_required<T: Tool + 'static>(
         context
             .policy
             .permit_host(context.actor.clone(), &spec.name, &spec.effect)?;
-        Ok(builder.shared_tool(routed_tool(
-            Arc::new(tool),
-            context.router,
-            context.catalog,
-        )?))
+        let tool = routed_tool(Arc::new(tool), context.router, context.catalog)?;
+        Ok(builder.versioned_tool(tool, ComponentVersion::new("aw-jobs-v1", 1)?))
     } else {
         Ok(builder)
     }
@@ -1648,7 +1645,7 @@ fn configure_inner(
             jobs_tools::JobsKind::Send,
             jobs_tools::JobsKind::Cancel,
         ] {
-            builder = offer_required(
+            builder = offer_job(
                 builder,
                 jobs_tools::JobsTool::new(runtime.clone(), kind),
                 constructor_selected,

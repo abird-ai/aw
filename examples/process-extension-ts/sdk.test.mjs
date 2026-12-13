@@ -57,6 +57,29 @@ if (process.argv[2] === "plain-child") {
       }),
     },
   });
+} else if (process.argv[2] === "read-probe") {
+  let attempt = 0;
+  await serveActions({
+    name: "probe",
+    revision: "v1",
+    actions: [defineAction({
+      id: "status",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: ["tools_call"],
+      input_schema: { type: "object" },
+      parse: (value) => value,
+      async run({ tool, arguments: args }, ctx) {
+        if (++attempt === 1) await ctx.tools.call({ ...tool, revision: "other" }, args);
+        else if (attempt === 2) await ctx.tools.call(tool, { ref: "." });
+        else {
+          await ctx.tools.call(tool, args);
+          process.exit(0); // Read settled; no Action return.
+        }
+        return "substituted";
+      },
+    })],
+  });
 } else if (process.argv[2] === "lose-publication") {
   const pin = { owner: "meter", role: "event", id: "count", revision: "native.1", contract_version: 1 };
   await serveActions({

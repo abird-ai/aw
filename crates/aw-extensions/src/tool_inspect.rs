@@ -69,12 +69,29 @@ impl<'a> ScopedProcessInvocation<'a> {
     }
 }
 
+pub(super) fn tool_pin(
+    source: &aw_agent_core::ToolSource,
+    id: &str,
+    version: &aw_agent_core::ComponentVersion,
+) -> Result<DefinitionRef> {
+    let label =
+        |s: &str| Token::new(s).map_err(|_| Error::Denied("Tool pin is not an ABI 3 label"));
+    Ok(DefinitionRef {
+        owner: label(&source.id)?,
+        role: Role::Tool,
+        id: label(id)?,
+        revision: label(version.implementation_revision())?,
+        contract_version: version
+            .contract_version()
+            .try_into()
+            .expect("nonzero component contract"),
+    })
+}
+
 fn pins<'a>(
     selection: &ToolSelection,
     names: impl ExactSizeIterator<Item = &'a str>,
 ) -> Result<Vec<DefinitionRef>> {
-    let label =
-        |s: &str| Token::new(s).map_err(|_| Error::Denied("Tool pin is not an ABI 3 label"));
     let mut tools = Vec::with_capacity(names.len());
     for name in names {
         let (source, version) = selection
@@ -83,20 +100,10 @@ fn pins<'a>(
             .ok_or(Error::Denied(
                 "Tool inspection requires a version-pinned Extension Tool",
             ))?;
-        tools.push(DefinitionRef {
-            owner: label(&source.id)?,
-            role: Role::Tool,
-            id: label(
-                selection
-                    .definition_id(name)
-                    .expect("selected registration"),
-            )?,
-            revision: label(version.implementation_revision())?,
-            contract_version: version
-                .contract_version()
-                .try_into()
-                .expect("nonzero component contract"),
-        });
+        let id = selection
+            .definition_id(name)
+            .expect("selected registration");
+        tools.push(tool_pin(source, id, version)?);
     }
     let mut distinct = std::collections::BTreeSet::new();
     if !tools

@@ -2333,6 +2333,17 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, journaled Action Read:** only an admitted Unknown-effect
+    native parent can lend a pinned Read leaf and one complete typed request
+    to an isolated Action. `PreparedNativeRead` keeps the original dispatch
+    borrowed through selection, intent and receipt. Real Actor/SQLite and
+    Node: no grant, Read-only parent, plain Action, changed pin and changed
+    ref refused. Exact `jobs_get` projected only the parent result to the
+    provider. Exit after Read preserved the successful child, interrupted
+    parent, required inspection and Dispatching Input. No generic Tool
+    execution, re-entry, write or Control. Locked/offline: 3 CLI Jobs, 2
+    Store (including cancellation), 27 adapter, 3 wire and 16 Node passed;
+    strict affected Clippy, reduced adapter, offline Deno and fmt/diff passed.
   - **13 December, Action model selection:** the host lends its run-local
     `ProviderSelection` and one authorized target, not an account editor.
     Recheck both grants under the original account publisher before changing

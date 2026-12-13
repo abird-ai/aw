@@ -116,6 +116,18 @@ The native host must supply both permissions with
 `invoke_with_tool_visibility` and at least two nested calls. The ordinary
 read release cannot hide anything. Nothing here changes callability.
 
+[`turn-status.mts`](turn-status.mts) (`timeline=demo.1`) receives one
+host-selected `{tool, arguments}` and asks `ctx.tools.call(tool, args)` for
+that exact Turn's `jobs_get` snapshot. The reply is `{receipt, output}`;
+check `output.is_error` and `output.truncated` before parsing the content.
+Only the [executing native parent](../../.agents/docs/SDK.md#lend-one-journaled-native-read-to-an-action)
+can lend this Read. A plain invocation, a copied pin or inspection cannot.
+Do not retry a lost reply: the host may already have recorded the Read.
+
+```sh
+AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-cli --test jobs_list action_read:: -- --ignored
+```
+
 [`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
 
 With `--select` (`choices=demo.2`), the separate `choose` Action asks

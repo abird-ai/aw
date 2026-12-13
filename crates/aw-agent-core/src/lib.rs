@@ -55,6 +55,7 @@ pub use accounts::{
 pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions};
 pub use agent::{
     NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolWrite,
+    PreparedNativeRead,
 };
 /// Borrowed original dispatch for a journaled native call requiring approval.
 pub type NativeToolCall<'a> = NativeToolWrite<'a>;

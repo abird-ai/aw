@@ -159,6 +159,15 @@ impl Callback {
         call: ScopedProcessInvocation<'_>,
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
+        self.invoke_inner(call, input, None).await
+    }
+
+    pub(super) async fn invoke_inner(
+        &self,
+        call: ScopedProcessInvocation<'_>,
+        input: Body,
+        read: Option<Box<super::tool_call::ReadCall<'_, '_>>>,
+    ) -> Result<std::result::Result<Body, Fault>> {
         let ctx = &call.base;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -223,7 +232,7 @@ impl Callback {
         let cancel = ctx.cancellation;
         let answer = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            answer = timeout_at(deadline, self.drive(io, call, &request, bytes)) => answer.map_err(|_| Error::Timeout)??,
+            answer = timeout_at(deadline, self.drive(io, call, &request, bytes, read)) => answer.map_err(|_| Error::Timeout)??,
         };
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -242,6 +251,7 @@ impl Callback {
         call: ScopedProcessInvocation<'_>,
         root: &Request,
         mut frame: Vec<u8>,
+        mut read: Option<Box<super::tool_call::ReadCall<'_, '_>>>,
     ) -> Result<std::result::Result<Body, Fault>> {
         let ScopedProcessInvocation {
             base: ctx,
@@ -346,6 +356,23 @@ impl Callback {
                     match event_page.take_if(|page| page.permits(event, after, *limit)) {
                         Some(page) => {
                             page.reply(request.id, invocation.clone(), *limit, &ctx)
+                                .await?
+                        }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
+                PortCall::ToolsCall {
+                    invocation,
+                    tool,
+                    arguments,
+                } if invoke
+                    .check_port(&call, &self.declaration, &[Port::ToolsCall])
+                    .is_ok() =>
+                {
+                    match read.take() {
+                        Some(release) => {
+                            release
+                                .reply(request.id, invocation, tool, arguments)
                                 .await?
                         }
                         None => fault_frame(request.id, Fault::PermissionDenied)?,

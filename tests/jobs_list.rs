@@ -2566,6 +2566,10 @@ async fn admitted_native_list_pages_children_of_the_original_foreign_live_agent(
     assert_eq!(caller.children(&other_graph, None).await, unavailable);
 }
 
+#[cfg(unix)]
+#[path = "jobs_list/action_read.rs"]
+mod action_read;
+
 #[cfg(all(unix, feature = "client", feature = "mcp-server"))]
 #[path = "support/attached_control.rs"]
 mod attached_control;

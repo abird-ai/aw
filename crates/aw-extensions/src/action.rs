@@ -77,6 +77,36 @@ impl ProcessAction {
         self.0.invoke(ctx.into(), input).await
     }
 
+    /// Offer one exact native Read from an already executing Tool. The host
+    /// authorizes disclosure of the pin, arguments, receipt ID and full output.
+    /// Only the original Turn journal establishes whether the child ran.
+    pub async fn invoke_with_tool_read<R: aw_agent_core::AuthoredReadRequest>(
+        &self,
+        port: &mut aw_agent_core::NativeReadPort<'_>,
+        request: R,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        if port.context().effect != aw_agent_core::ToolEffect::Unknown {
+            return Err(Error::Denied(
+                "Process Action requires an Unknown-effect parent Tool",
+            ));
+        }
+        if self.0.declaration().requested_ports != [Port::ToolsCall] {
+            return Err(Error::Denied("Tool Read requires an isolated Action port"));
+        }
+        let cancel = port.context().cancellation.clone();
+        let mut call = ScopedProcessInvocation::from(ProcessInvocation {
+            deadline: port
+                .deadline()
+                .min(tokio::time::Instant::now() + super::REQUEST_TIMEOUT),
+            cancellation: &cancel,
+            nested_calls: 1,
+            setting: None,
+        });
+        call.bind_caller(&port.context().actor)?;
+        let (read, input) = super::tool_call::ReadCall::prepare(port, request).await?;
+        self.0.invoke_inner(call, input, Some(Box::new(read))).await
+    }
+
     /// Release one target model name as Action input and authorize one
     /// matching request against the host's run-local selection. After a
     /// lost reply inspect `current`; never infer the choice from Action text.

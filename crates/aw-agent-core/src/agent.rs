@@ -12,7 +12,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod native_write;
-pub use authored_read::NativeReadPort;
+pub use authored_read::{NativeReadPort, PreparedNativeRead};
 pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};

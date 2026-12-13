@@ -174,6 +174,12 @@ reply!(ToolCallReply {
     receipt: Token,
     output: Body
 });
+impl ToolCallReply {
+    /// The result bound includes correlation fields, not just the Tool output.
+    pub fn validate_size(&self) -> Result<(), ValidationError> {
+        super::encoded_size(self, super::MAX_BODY_BYTES).map(|_| ())
+    }
+}
 reply!(StateGetReply {
     key: Token,
     seq: DecimalU64,
