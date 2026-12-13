@@ -471,6 +471,15 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       contraction remains Phase 7 after cross-version drain/restart proof.
 - [~] **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
       for bounded SourceSet capture/restore, checkpoint constructors and driver recovery.
+  - **13 December, stdio signing Vault:** the SQLite opener supplies
+    the original native root to the selected port. Broker selection
+    checks the exact Actor, writer, Store and provider before publication;
+    a missing entry left the root unchanged. Success published once and
+    both readers resolved the same provider. Restart refused the old
+    handle and grant; receipt replay did not regrant. Locked/offline:
+    two CLI and two Store tests, durable-only CLI (existing dead-code
+    warnings), strict CLI/Store Clippy and scoped format/diff passed.
+    No extra credential, Process projection or containment grant.
   - **13 December, production native Graphs:** explicit `batch` plus
     eligible peers uses the original Git approval, source Actor, JobRuntime
     and per-node claim/settlement. The real stdio owner read one named

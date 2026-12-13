@@ -39,26 +39,23 @@ pub fn default_directory() -> Result<PathBuf> {
 /// Only trusted host executable configuration is consulted; no repository
 /// discovery, materialization, grant issuance, or activation occurs here.
 pub fn open_sqlite_owner(directory: &Path) -> Result<SessionStore> {
-    #[cfg(feature = "workspace")]
-    {
-        open_sqlite_owner_with_definitions(directory).map(|(store, _)| store)
-    }
-    #[cfg(not(feature = "workspace"))]
-    {
-        SessionStore::open(directory)
-    }
+    open_sqlite_owner_with_definitions(directory).map(|(store, _)| store)
 }
 
 /// A trusted opening host may compose additional native definitions on this
 /// same root. Existing Store readers never receive a registry publisher.
-#[cfg(feature = "workspace")]
 pub fn open_sqlite_owner_with_definitions(
     directory: &Path,
 ) -> Result<(SessionStore, aw_agent_core::ExtensionRegistry)> {
-    let git = std::env::var_os("AW_GIT")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from));
-    open_sqlite_owner_with_git(directory, git.as_deref())
+    #[cfg(feature = "workspace")]
+    {
+        let git = std::env::var_os("AW_GIT")
+            .map(PathBuf::from)
+            .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from));
+        open_sqlite_owner_with_git(directory, git.as_deref())
+    }
+    #[cfg(not(feature = "workspace"))]
+    open_owner(directory, aw_agent_core::ExtensionRegistry::new())
 }
 
 #[cfg(feature = "workspace")]
@@ -67,11 +64,22 @@ fn open_sqlite_owner_with_git(
     git: Option<&Path>,
 ) -> Result<(SessionStore, aw_agent_core::ExtensionRegistry)> {
     let definitions = aw_agent_core::ExtensionRegistry::new();
-    let registry = definitions.source_drivers();
     if let Some(executable) = git {
-        aw_git::source_driver::GitSourceDriver::new(executable)?.register(&registry)?;
+        aw_git::source_driver::GitSourceDriver::new(executable)?
+            .register(&definitions.source_drivers())?;
     }
-    let store = SessionStore::open_with_sources(directory, registry, Default::default())?;
+    open_owner(directory, definitions)
+}
+
+fn open_owner(
+    directory: &Path,
+    definitions: aw_agent_core::ExtensionRegistry,
+) -> Result<(SessionStore, aw_agent_core::ExtensionRegistry)> {
+    let store = SessionStore::open_with_sources(
+        directory,
+        definitions.source_drivers(),
+        Default::default(),
+    )?;
     Ok((store, definitions))
 }
 

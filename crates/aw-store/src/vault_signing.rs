@@ -198,6 +198,69 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
         )
     }
 
+    /// Preflight one exact broker before publishing this provider. Failed
+    /// selection must not leave an unreachable provider in a shared root.
+    pub fn register_with_broker(
+        self,
+        registry: &VaultProviderRegistry,
+        store: SessionStore,
+        actor: &PrincipalId,
+        reference: &str,
+        entry: &str,
+        writer_epoch: u64,
+    ) -> Result<(VaultProviderHandle<Self>, SigningBroker<S>)> {
+        let selected = self.broker_policy(&store, actor, reference, entry, writer_epoch)?;
+        let handle = self.register(registry)?;
+        let broker = SigningBroker {
+            store,
+            registry: registry.clone(),
+            handle: handle.clone(),
+            selected,
+            writer_epoch,
+        };
+        Ok((handle, broker))
+    }
+
+    fn broker_policy(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        reference: &str,
+        entry: &str,
+        writer_epoch: u64,
+    ) -> Result<VaultGrantPolicy> {
+        self.with_entry(entry, |authority| {
+            let policy = authority.policy();
+            let target = &policy.target;
+            if &target.actor != actor
+                || target.agent_ref != reference
+                || target.projection != VaultProjection::Broker
+            {
+                return Err(Error::Denied(
+                    "signing broker requires the exact configured Agent and actor",
+                ));
+            }
+            let agent = store.agent_get(actor, reference)?;
+            if !agent.caller_permissions.submit
+                || agent.lifecycle != crate::AgentLifecycle::Open
+                || agent.admission != crate::AgentAdmission::Open
+                || store.vault_policy(
+                    target.clone(),
+                    policy.authority_ref.clone(),
+                    policy.authority_generation,
+                )? != *policy
+            {
+                return Err(Error::Denied(
+                    "signing broker subject or Store scope changed",
+                ));
+            }
+            let binding = store.agent_execution_binding(actor, reference)?;
+            store.actor_input_writer_fence(actor, binding.session_id(), writer_epoch)?;
+            self.signing_key(authority.entry)?;
+            Ok(policy.clone())
+        })
+    }
+
     fn prepare_entry(
         &self,
         store: &SessionStore,
@@ -609,36 +672,7 @@ impl<S: SecretStore + 'static> SigningBroker<S> {
         writer_epoch: u64,
     ) -> Result<Self> {
         let provider = registry.reader()?.get(&handle)?;
-        let selected = provider.with_entry(entry, |authority| {
-            let policy = authority.policy();
-            let target = &policy.target;
-            if &target.actor != actor
-                || target.agent_ref != reference
-                || target.projection != VaultProjection::Broker
-            {
-                return Err(Error::Denied(
-                    "signing broker requires the exact configured Agent and actor",
-                ));
-            }
-            let agent = store.agent_get(actor, reference)?;
-            if !agent.caller_permissions.submit
-                || agent.lifecycle != crate::AgentLifecycle::Open
-                || agent.admission != crate::AgentAdmission::Open
-                || store.vault_policy(
-                    target.clone(),
-                    policy.authority_ref.clone(),
-                    policy.authority_generation,
-                )? != *policy
-            {
-                return Err(Error::Denied(
-                    "signing broker subject or Store scope changed",
-                ));
-            }
-            let binding = store.agent_execution_binding(actor, reference)?;
-            store.actor_input_writer_fence(actor, binding.session_id(), writer_epoch)?;
-            provider.signing_key(authority.entry)?;
-            Ok(policy.clone())
-        })?;
+        let selected = provider.broker_policy(&store, actor, reference, entry, writer_epoch)?;
         Ok(Self {
             store,
             registry,

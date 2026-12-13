@@ -883,6 +883,14 @@ IDs and supplies the extension namespace. Use `root.source_drivers()` with
 existing consumers. A snapshot and a leaf reader resolve the same typed handle.
 Registration does not bind a source, authorize a process or grant a credential.
 
+For a new signing provider and a preselected stdio broker, use
+`provider.register_with_broker(&root.vault_providers(), store.clone(),
+&actor, agent_ref, entry, writer_epoch)?`. Selection failure publishes
+nothing. With an already registered provider, use `SigningBroker::select`.
+Neither creates an Agent grant. Each signature requires the original
+provider decision and a current grant and writer. Reopening the configured
+provider creates a new authority; old grants do not revive.
+
 For a checked harness dependency, supply the native implementation revision and
 interface version at registration. For example, inside `root.register("example", …)`:
 

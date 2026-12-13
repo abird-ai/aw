@@ -68,6 +68,30 @@ does not make `docs` writable. Known refusals are failed nodes. Inspect
 interrupted or uncertain work before doing anything else; do not resubmit
 the Graph. The live approval can be withdrawn with `native_source_withdraw`.
 
+## Select a local signing Vault
+
+For an existing tool-free Agent, add these options to `aw rpc`:
+
+```text
+--agent-stdio --agent-actor-owner --session-id ID --session-branch BRANCH
+--tools-mode off --agent-signing-vault-root PRIVATE_DIR
+```
+
+The exclusive SQLite owner registers the configured provider on its
+existing definition root. Supply the absolute canonical directory of
+the existing private `signing.json` and key store, separate from AW State
+and the Agent layout. Protect it and its ancestors from Agent access,
+aliases and other writers. Do not combine this mode with native source
+execution, extensions, subagents or MCP.
+
+`agent_vault_list` reports bindings, not key bytes. Entry references
+require separate metadata approval. Use `agent_vault_set` with the
+observed Agent revision and an authorized binding, or `null` to remove.
+Only `--agent-signing-broker-entry ENTRY` enables `signing_broker_sign`.
+A request supplies `grant_rev` and text `message`, not an entry or scope.
+A bad selection leaves no installed provider. Restart requires fresh
+authority; replaying the old binding receipt does not grant it.
+
 ## Restore history with a retained Git baseline
 
 `aw rpc --agent-stdio --agent-actor-owner … --agent-checkpoint-restore-approval FILE`

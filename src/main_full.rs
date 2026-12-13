@@ -2730,6 +2730,7 @@ fn run_agent_with_shell_containment(
 
     #[cfg(feature = "workspace")]
     let mut native_sandbox_definitions = None;
+    let mut signing_definitions = None;
     let mut store = if !using_jsonl
         && (managing
             || (local_single_web && directory.is_some())
@@ -2742,17 +2743,18 @@ fn run_agent_with_shell_containment(
         let path = directory
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
+        let (store, definitions) = sessions::open_sqlite_owner_with_definitions(path)?;
         #[cfg(feature = "workspace")]
-        let store = {
-            let (store, definitions) = sessions::open_sqlite_owner_with_definitions(path)?;
+        {
             native_sandbox_definitions = args
                 .rpc_native_source
                 .as_ref()
                 .map(|_| definitions.sandbox_drivers());
-            store
-        };
-        #[cfg(not(feature = "workspace"))]
-        let store = sessions::open_sqlite_owner(path)?;
+        }
+        signing_definitions = args
+            .rpc_signing_vault_root
+            .as_ref()
+            .map(|_| definitions.vault_providers());
         Some(store)
     } else {
         None
@@ -4011,7 +4013,12 @@ fn run_agent_with_shell_containment(
                 host.attach_rpc_sandbox_source(&path)?;
             }
             if let Some(root) = args.rpc_signing_vault_root {
-                host.attach_rpc_signing_vault(&root, args.rpc_signing_broker_entry.as_deref())?;
+                host.attach_rpc_signing_vault(
+                    signing_definitions
+                        .ok_or(Error::Unavailable("Vault startup definitions missing"))?,
+                    &root,
+                    args.rpc_signing_broker_entry.as_deref(),
+                )?;
             }
         }
         return aw::headless::serve_stdio(
@@ -4494,6 +4501,7 @@ struct StdioVaultPort {
 
 impl StdioVaultPort {
     fn open_configured(
+        registry: aw_agent_core::VaultProviderRegistry,
         state: std::sync::Arc<StdioAgentStatePort>,
         binding: &aw_store::SessionBinding,
         root: &std::path::Path,
@@ -4522,22 +4530,21 @@ impl StdioVaultPort {
                 ));
             }
         }
-        let registry = aw_agent_core::VaultProviderRegistry::new();
-        let handle = aw_store::SigningVaultProvider::open_configured(&state.store, root)?
-            .register(&registry)?;
-        let broker = broker_entry
-            .map(|(entry, writer_epoch)| {
-                aw_store::SigningBroker::select(
+        let provider = aw_store::SigningVaultProvider::open_configured(&state.store, root)?;
+        let (handle, broker) = match broker_entry {
+            Some((entry, writer_epoch)) => {
+                let (handle, broker) = provider.register_with_broker(
+                    &registry,
                     state.store.clone(),
-                    registry.clone(),
-                    handle.clone(),
                     &state.caller,
                     &state.current_agent_ref,
                     entry,
                     writer_epoch,
-                )
-            })
-            .transpose()?;
+                )?;
+                (handle, Some(broker))
+            }
+            None => (provider.register(&registry)?, None),
+        };
         Ok(Self {
             state,
             registry,
@@ -5896,6 +5903,7 @@ impl Host {
 
     fn attach_rpc_signing_vault(
         &mut self,
+        registry: aw_agent_core::VaultProviderRegistry,
         root: &std::path::Path,
         broker_entry: Option<&str>,
     ) -> Result<()> {
@@ -5916,6 +5924,7 @@ impl Host {
             .as_ref()
             .ok_or(Error::Denied("Vault requires the exact local Agent layout"))?;
         self.agent_vault_port = Some(std::sync::Arc::new(StdioVaultPort::open_configured(
+            registry,
             state.clone(),
             &creator.binding,
             root,
@@ -9797,7 +9806,8 @@ mod phase54_cli_tests {
         let tools = aw::LocalToolOptions::new(workspace.clone(), aw::ToolMode::Off);
         let binding = sessions::binding(&settings, &context, &tools).unwrap();
         let actor = sessions::actor(&context, false).unwrap();
-        let store = SessionStore::open(&state_dir).unwrap();
+        let (store, definitions) =
+            sessions::open_sqlite_owner_with_definitions(&state_dir).unwrap();
         let (session, branch) = store.create(&actor, "signing", binding.clone()).unwrap();
         let info = store
             .agent_binding(&actor, &session.id, &branch.id)
@@ -9818,6 +9828,7 @@ mod phase54_cli_tests {
         };
         let open = |store: &SessionStore, target: &str| {
             StdioVaultPort::open_configured(
+                aw_agent_core::VaultProviderRegistry::new(),
                 state_port(store, &actor, target),
                 &binding,
                 &root,
@@ -9827,6 +9838,7 @@ mod phase54_cli_tests {
         assert!(open(&store, &reference).is_err());
         assert!(!root.join("secrets").exists());
         assert!(StdioVaultPort::open_configured(
+            definitions.vault_providers(),
             state_port(&store, &actor, &reference),
             &binding,
             &workspace,
@@ -9889,7 +9901,9 @@ mod phase54_cli_tests {
         );
         host.ensure(false, "Vault RPC fixture").unwrap();
         assert!(host.agent.as_ref().unwrap().tool_specs().is_empty());
-        assert!(host.attach_rpc_signing_vault(&root, Some(entry)).is_err());
+        assert!(host
+            .attach_rpc_signing_vault(definitions.vault_providers(), &root, Some(entry))
+            .is_err());
         host.attach_rpc_actor_owner().unwrap();
         // The same actual local host can independently enable a bounded,
         // source-metadata-only policy; it grants no source or tool authority.
@@ -9906,11 +9920,23 @@ mod phase54_cli_tests {
         assert!(host.attach_rpc_source_metadata(&metadata_path).is_err());
         assert!(aw::headless::Driver::agent_vault_port(&host).is_none());
         assert!(!aw::headless::Driver::can_signing_broker(&host));
+        let original = definitions.snapshot().unwrap();
         assert!(host
-            .attach_rpc_signing_vault(&root, Some("missing-entry"))
+            .attach_rpc_signing_vault(definitions.vault_providers(), &root, Some("missing-entry"))
             .is_err());
-        host.attach_rpc_signing_vault(&root, Some(entry)).unwrap();
+        assert_eq!(definitions.revision().unwrap(), original.revision());
+        assert!(host.agent_vault_port.is_none());
+        host.attach_rpc_signing_vault(definitions.vault_providers(), &root, Some(entry))
+            .unwrap();
         let port = host.agent_vault_port.as_ref().unwrap().clone();
+        let current = definitions.snapshot().unwrap();
+        assert_eq!(current.revision(), original.revision() + 1);
+        assert!(original.vault_provider(&port.handle).is_err());
+        assert!(Arc::ptr_eq(
+            &current.vault_provider(&port.handle).unwrap(),
+            &port.registry.reader().unwrap().get(&port.handle).unwrap(),
+        ));
+        drop((original, current));
         let epoch = host.actor_owner.as_ref().unwrap().bound_peer_scope().4;
         assert!(aw::headless::Driver::can_signing_broker(&host));
         let binding_only = open(&store, &reference).unwrap();
@@ -9966,6 +9992,7 @@ mod phase54_cli_tests {
             )
             .is_err());
         let denied = StdioVaultPort::open_configured(
+            aw_agent_core::VaultProviderRegistry::new(),
             state_port(
                 &store,
                 &aw::PrincipalId::new("internal:fixture:stdio-vault-denied").unwrap(),
@@ -10085,10 +10112,10 @@ mod phase54_cli_tests {
             .unwrap();
         let info = store.agent_binding(&actor, &session.id, &other.id).unwrap();
         let other_ref = format!("{project}/a:{}", info.agent_handle);
-        drop(port);
-        drop(host);
-        drop(store);
-        let store = SessionStore::open(&state_dir).unwrap();
+        let old_handle = port.handle.clone();
+        drop((port, host, definitions, store));
+        let (store, definitions) =
+            sessions::open_sqlite_owner_with_definitions(&state_dir).unwrap();
         let rebound = open(&store, &other_ref).unwrap();
         assert_eq!(
             set(&rebound, "attach", request.clone()).unwrap(),
@@ -10096,6 +10123,7 @@ mod phase54_cli_tests {
         );
         assert_eq!(list(&rebound)["items"], json!([]));
         assert!(StdioVaultPort::open_configured(
+            definitions.vault_providers(),
             state_port(&store, &actor, &other_ref),
             &binding,
             &root,
@@ -10103,12 +10131,18 @@ mod phase54_cli_tests {
         )
         .is_err());
         let restarted = StdioVaultPort::open_configured(
+            definitions.vault_providers(),
             state_port(&store, &actor, &reference),
             &binding,
             &root,
             Some((entry, epoch)),
         )
         .unwrap();
+        assert!(definitions
+            .snapshot()
+            .unwrap()
+            .vault_provider(&old_handle)
+            .is_err());
         let broker = restarted.broker.as_ref().unwrap();
         assert_eq!(
             set(&restarted, "attach", request.clone()).unwrap(),
