@@ -1621,6 +1621,18 @@ impl std::fmt::Debug for NativeToolVisibility<'_> {
 }
 
 impl NativeToolVisibility<'_> {
+    /// Both capabilities must originate from one Prompt preparation and
+    /// cover the same registrations. Equal Actors or names alone do not suffice.
+    pub fn matches_inspection(&self, inspection: NativeToolInspection<'_>) -> bool {
+        matches!(
+            inspection.declarations,
+            NativeToolDeclarations::Prompt { visibility: Some(state), .. }
+                if std::ptr::eq(state, self.state)
+        ) && std::ptr::eq(inspection.registry, self.inspection.registry)
+            && inspection.actor == self.inspection.actor
+            && inspection.scope.names().eq(self.inspection.scope.names())
+    }
+
     /// Retain these currently visible, callable names within this scope.
     /// Other scoped Tools are hidden; Tools outside the scope remain unchanged.
     /// Invalid requests leave visibility unchanged; earlier restrictions cannot be restored.

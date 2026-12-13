@@ -30,9 +30,10 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
   return port === "settings_get" || port === "models_read" || port === "events_read" ||
     port === "tools_inspect";
 }
-export type CallbackPort = CallbackReadPort | "ui" | "events_publish";
+export type CallbackPort = CallbackReadPort | "ui" | "events_publish" | "tools_set_visible";
 function supports(role: string, port: unknown): port is CallbackPort {
-  return supportedReadPort(port) || (role === "action" && (port === "ui" || port === "events_publish"));
+  return supportedReadPort(port) ||
+    (role === "action" && (port === "ui" || port === "events_publish" || port === "tools_set_visible"));
 }
 function uiText(value: string): string {
   check(
@@ -42,8 +43,26 @@ function uiText(value: string): string {
   return value;
 }
 export type ModelChoices = { models: readonly string[]; selected: string | null };
+type ToolView = "registered" | "callable" | "visible";
+type ToolPins = readonly DefinitionPin<"tool">[];
+function toolPins(value: unknown): ToolPins {
+  check(Array.isArray(value) && value.length <= 32);
+  const pins = Array.from(value, (p) => readPin(p, "tool"));
+  check(new Set(pins.map((p) => `${p.owner}/${p.id}`)).size === pins.length);
+  return pins;
+}
+function toolList(value: unknown, view: ToolView): ToolPins {
+  const r = fields(value, "invocation", "view", "tools");
+  check(r.view === view);
+  return toolPins(r.tools);
+}
+function samePin(pin: DefinitionPin<"tool" | "event">, echoed: DefinitionPin<"tool" | "event">) {
+  return Object.entries(pin).every(([key, value]) => object(echoed)[key] === value);
+}
 export type CallbackContext = {
-  tools: Record<"registered" | "callable" | "visible", () => Promise<readonly DefinitionPin<"tool">[]>>;
+  tools: Record<ToolView, () => Promise<ToolPins>> & {
+    setVisible(tools: ToolPins): Promise<void>;
+  };
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices> };
   events: EventReadPort & {
@@ -310,19 +329,20 @@ async function drive(
         pending = false;
       }
     };
-    const inspect = (view: keyof CallbackContext["tools"]) =>
-      request("tools_inspect", `ctx.tools.${view}`, {}, (value) => {
-        const r = fields(value, "invocation", "view", "tools");
-        check(r.view === view && Array.isArray(r.tools) && r.tools.length <= 32);
-        const pins = r.tools.map((p) => readPin(p, "tool"));
-        check(new Set(pins.map((p) => `${p.owner}/${p.id}`)).size === pins.length);
-        return pins;
-      });
+    const inspect = (view: ToolView) =>
+      request("tools_inspect", `ctx.tools.${view}`, {}, (value) => toolList(value, view));
     const ctx: CallbackContext = {
       tools: {
         registered: () => inspect("registered"),
         callable: () => inspect("callable"),
         visible: () => inspect("visible"),
+        setVisible(selected) {
+          const tools = toolPins(selected);
+          return request("tools_set_visible", "ctx.tools.set_visible", { tools }, (value) => {
+            const echoed = toolList(value, "visible");
+            check(echoed.length === tools.length && tools.every((p) => echoed.some((e) => samePin(p, e))));
+          });
+        },
       },
       ui: {
         notify(value) {
@@ -360,7 +380,7 @@ async function drive(
           return request("events_publish", "ctx.events.publish", { event, data }, (v) => {
             const result = fields(v, "invocation", "event", "id");
             const echoed = readPin(result.event, "event");
-            check(Object.entries(event).every(([key, value]) => object(echoed)[key] === value));
+            check(samePin(event, echoed));
             return token(result.id);
           });
         },

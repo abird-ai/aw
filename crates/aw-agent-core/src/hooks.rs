@@ -727,6 +727,18 @@ mod tests {
             input: "input".into(),
             messages: vec![crate::Message::text(1, crate::Role::User, "input")],
         };
+        let selection = authority.select_tools(&[]).unwrap();
+        let port = ctx.tool_visibility.unwrap();
+        assert!(port.matches_inspection(host.scoped(&selection).unwrap()));
+        let other = crate::tool::NativeToolVisibilityState::default();
+        let other_host = crate::tool::NativeToolInspectionHost {
+            declarations: crate::tool::NativeToolDeclarations::Prompt {
+                selected: None,
+                visibility: Some(&other),
+            },
+            ..host
+        };
+        assert!(!port.matches_inspection(other_host.scoped(&selection).unwrap()));
         let probe = |scope, panic_scope, expect_visibility| {
             Arc::new(Probe {
                 scope,

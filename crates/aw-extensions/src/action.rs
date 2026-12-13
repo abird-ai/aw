@@ -9,9 +9,9 @@ use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
     ComponentVersion, ExtensionRegistration, ExtensionRegistry,
 };
-use aw_control::process_extension::{Body, Fault, Role};
 #[cfg(feature = "native-ui")]
-use aw_control::process_extension::{Port, Token};
+use aw_control::process_extension::Token;
+use aw_control::process_extension::{Body, Fault, Port, Role};
 use std::sync::Arc;
 
 pub type ActionInvocation<'a> = ProcessInvocation<'a>;
@@ -77,6 +77,36 @@ impl ProcessAction {
         self.0.invoke(ctx.into(), input).await
     }
 
+    /// Allow one narrowing of this Prompt's visible Tool set. Both native
+    /// permissions must cover the same registrations in the same preparation.
+    /// The host authorizes disclosure of visible pins and hiding any of them.
+    pub async fn invoke_with_tool_visibility<'a>(
+        &self,
+        ctx: ProcessInvocation<'a>,
+        input: Body,
+        inspection: aw_agent_core::NativeToolInspection<'a>,
+        visibility: aw_agent_core::NativeToolVisibility<'a>,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        let ports = &self.0.declaration().requested_ports;
+        if ctx.setting.is_some()
+            || ctx.nested_calls == 0
+            || !ports.contains(&Port::ToolsSetVisible)
+            || !visibility.matches_inspection(inspection)
+        {
+            return Err(Error::Denied(
+                "Tool visibility requires matching Prompt scopes and Action port",
+            ));
+        }
+        let mut call = ScopedProcessInvocation::from(ctx);
+        call.bind_caller(inspection.actor())?;
+        call.tools = Some(super::tool_inspect::ToolRead::native(
+            inspection,
+            aw_control::process_extension::ToolView::Visible,
+            Some(visibility),
+        )?);
+        self.invoke(call, input).await
+    }
+
     /// Release only the host-approved public payload, as both Action input and
     /// the single permitted Event body. Inspect the Store, not the Action's return,
     /// to establish publication. Never use for a Turn or a delivery reaction.
@@ -88,8 +118,7 @@ impl ProcessAction {
     ) -> Result<std::result::Result<Body, Fault>> {
         if ctx.setting.is_some()
             || ctx.nested_calls == 0
-            || self.0.declaration().requested_ports
-                != [aw_control::process_extension::Port::EventsPublish]
+            || self.0.declaration().requested_ports != [Port::EventsPublish]
         {
             return Err(Error::Denied(
                 "Event publication requires an isolated Action port",

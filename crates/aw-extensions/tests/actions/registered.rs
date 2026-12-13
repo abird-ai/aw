@@ -161,6 +161,8 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
 
     struct Inspect {
         action: Arc<ProcessAction>,
+        focus: Arc<ProcessAction>,
+        probe: Arc<ProcessAction>,
         scope: ToolSelection,
         visibility: ToolVisibilityScope,
     }
@@ -203,8 +205,53 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
                     expected
                 );
 
-                // Prepared before the native restriction, read by the peer afterwards.
-                context.tool_visibility.unwrap().restrict_visible(&[])?;
+                let visibility = context.tool_visibility.unwrap();
+                let call = || ActionInvocation {
+                    nested_calls: 2,
+                    ..ctx(&cancel, None)
+                };
+                // A live read alone cannot authorize even a well-formed restriction.
+                assert_eq!(
+                    self.focus
+                        .invoke(
+                            call().with_tool_view(tools, ToolView::Visible)?,
+                            input("other")
+                        )
+                        .await?,
+                    Err(Fault::PermissionDenied)
+                );
+                assert!(matches!(
+                    self.action
+                        .invoke_with_tool_visibility(call(), input("visible"), tools, visibility)
+                        .await,
+                    Err(Error::Denied(_))
+                ));
+                // Wrong revision consumes the offer. A second empty list would
+                // otherwise hide every scoped Tool with the spare credit.
+                assert_eq!(
+                    self.probe
+                        .invoke_with_tool_visibility(
+                            call(),
+                            input("substitute-pin"),
+                            tools,
+                            visibility
+                        )
+                        .await?
+                        .unwrap()
+                        .get(),
+                    "denied"
+                );
+                let focus = |owner: &'static str| {
+                    self.focus
+                        .invoke_with_tool_visibility(call(), input(owner), tools, visibility)
+                };
+                assert_eq!(focus("metrics").await?.unwrap(), before);
+                assert!(tools.is_visible("ext__metrics__count"));
+                assert_eq!(focus("other").await?.unwrap().get(), "[]");
+                assert!(visibility
+                    .restrict_visible(&["ext__metrics__count"])
+                    .is_err());
+                // Prepared before the Action restriction, read by the peer afterwards.
                 assert_eq!(
                     self.action
                         .invoke(visible, input("visible"))
@@ -226,6 +273,8 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
     }
     let registry = ExtensionRegistry::new();
     let action = inventory(&registry, "demo.3", Some("--live")).await;
+    let focus = inventory(&ExtensionRegistry::new(), "demo.4", Some("--focus")).await;
+    let probe = actions().await.remove(0);
     let mut agent = make();
     let names = ["ext__metrics__count", "ungranted", "offline"];
     let source = ToolSource::new(SourceKind::Extension, "metrics", 4)?;
@@ -256,6 +305,8 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
     let authority = agent.tool_binding_authority();
     agent.register_host_hook(Arc::new(Inspect {
         action,
+        focus,
+        probe,
         scope: authority.select_tools(&names)?,
         visibility: authority.authorize_tool_visibility(&names)?,
     }))?;

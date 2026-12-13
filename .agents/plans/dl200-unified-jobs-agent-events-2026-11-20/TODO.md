@@ -2333,6 +2333,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Action Tool visibility:** inspection and restriction
+    must cover one Prompt and the same registrations. Read-only dispatch
+    could not hide Tools. A wrong revision consumed the offer before a
+    second request. Real Node retained the host-qualified Tool by exact
+    local pin, then hid it without changing callability or permitting
+    re-expansion. No execution port. Locked/offline: 8 core, 27 adapter
+    (including opt-ins), 3 wire and 16 Node tests passed. Strict affected
+    Clippy, reduced adapter, workspace fmt/diff and offline Deno passed.
   - **13 December, host Event publication:** one isolated ABI 3 Action
     can request the exact public object and Event pin approved by the host.
     The original operation and typed page agree on the durable Event ID.

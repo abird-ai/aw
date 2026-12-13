@@ -1,8 +1,10 @@
-//! One explicitly released Tool projection. No schemas, calls or visibility changes.
+//! Tool pins and separately authorized Prompt restrictions. No schemas or Tool calls.
 use super::{
     callback::fault_frame, discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation,
 };
-use aw_agent_core::{Agent, NativeToolInspection, PrincipalId, ToolSelection};
+use aw_agent_core::{
+    Agent, NativeToolInspection, NativeToolVisibility, PrincipalId, ToolSelection,
+};
 use aw_agent_kernel::capability::SourceKind;
 use aw_control::process_extension::{
     self as wire, DefinitionRef, Fault, PortCall, Reply, Role, Token, ToolListReply, ToolView,
@@ -53,13 +55,7 @@ impl<'a> ScopedProcessInvocation<'a> {
         view: ToolView,
     ) -> Result<Self> {
         self.bind_tools(inspection.actor())?;
-        let scope = inspection.selection();
-        let tools = pins(scope, scope.names())?;
-        self.tools = Some(ToolRead::Native {
-            inspection,
-            view,
-            tools,
-        });
+        self.tools = Some(ToolRead::native(inspection, view, None)?);
         Ok(self)
     }
 
@@ -121,10 +117,61 @@ pub(super) enum ToolRead<'a> {
         inspection: NativeToolInspection<'a>,
         view: ToolView,
         tools: Vec<DefinitionRef>,
+        visibility: Option<NativeToolVisibility<'a>>,
     },
 }
 
-impl ToolRead<'_> {
+impl<'a> ToolRead<'a> {
+    pub(super) fn native(
+        inspection: NativeToolInspection<'a>,
+        view: ToolView,
+        visibility: Option<NativeToolVisibility<'a>>,
+    ) -> Result<Self> {
+        let scope = inspection.selection();
+        Ok(Self::Native {
+            inspection,
+            view,
+            tools: pins(scope, scope.names())?,
+            visibility,
+        })
+    }
+
+    /// Consume the offer before matching pins. Never interpret a local ID
+    /// as a model name, or silently drop an unavailable requested member.
+    pub(super) fn restrict(
+        &mut self,
+        id: Token,
+        invocation: &Token,
+        requested: &[DefinitionRef],
+    ) -> Result<Vec<u8>> {
+        let Self::Native {
+            inspection,
+            tools,
+            visibility,
+            ..
+        } = self
+        else {
+            return fault_frame(id, Fault::PermissionDenied);
+        };
+        let Some(port) = visibility.take() else {
+            return fault_frame(id, Fault::PermissionDenied);
+        };
+        let selection = inspection.selection();
+        let mut keep = Vec::with_capacity(requested.len());
+        for (name, pin) in selection.names().zip(tools.iter()) {
+            if requested.contains(pin) {
+                keep.push(name);
+            }
+        }
+        if keep.len() != requested.len()
+            || selection.revalidate().is_err()
+            || port.restrict_visible(&keep).is_err()
+        {
+            return fault_frame(id, Fault::PermissionDenied);
+        }
+        reply(id, invocation, ToolView::Visible, requested.to_vec())
+    }
+
     pub(super) fn reply(&self, id: Token, call: &PortCall) -> Result<Vec<u8>> {
         let view = match call {
             PortCall::ToolsRegistered { .. } => ToolView::Registered,
@@ -162,16 +209,25 @@ impl ToolRead<'_> {
                 .map(|(_, pin)| pin.clone())
                 .collect(),
         };
-        discovery::frame(&Reply {
-            v: wire::ABI,
-            id,
-            ok: true,
-            result: Some(ToolListReply {
-                invocation: call.invocation().clone(),
-                view,
-                tools,
-            }),
-            error: None,
-        })
+        reply(id, call.invocation(), view, tools)
     }
+}
+
+fn reply(
+    id: Token,
+    invocation: &Token,
+    view: ToolView,
+    tools: Vec<DefinitionRef>,
+) -> Result<Vec<u8>> {
+    discovery::frame(&Reply {
+        v: wire::ABI,
+        id,
+        ok: true,
+        result: Some(ToolListReply {
+            invocation: invocation.clone(),
+            view,
+            tools,
+        }),
+        error: None,
+    })
 }

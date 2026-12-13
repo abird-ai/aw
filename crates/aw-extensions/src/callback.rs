@@ -246,7 +246,7 @@ impl Callback {
         let ScopedProcessInvocation {
             base: ctx,
             models,
-            tools,
+            mut tools,
             #[cfg(feature = "native-ui")]
             mut ui,
             #[cfg(feature = "store-events")]
@@ -348,6 +348,18 @@ impl Callback {
                             page.reply(request.id, invocation.clone(), *limit, &ctx)
                                 .await?
                         }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
+                PortCall::ToolsSetVisible {
+                    invocation,
+                    tools: requested,
+                } if invoke
+                    .check_port(&call, &self.declaration, &[Port::ToolsSetVisible])
+                    .is_ok() =>
+                {
+                    match &mut tools {
+                        Some(release) => release.restrict(request.id, invocation, requested)?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }

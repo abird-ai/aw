@@ -810,6 +810,18 @@ also checks this Prompt’s current restrictions or the originating Tool
 invocation’s declarations. Only pins are returned. A different view is
 denied; no Tool call, visibility write or Process Agent gate port is granted.
 
+For one explicit Prompt restriction, pass the **two separate** native
+capabilities to `action.invoke_with_tool_visibility(invocation, input,
+inspection, visibility)`. Authorize both disclosure of visible pins and the
+right to hide any scoped Tool. Both capabilities must cover the same
+registrations in this Prompt. `tools_inspect` allows only the visible view
+here. With `tools_set_visible`, the first `ctx.tools.setVisible(pins)`
+consumes the offer even if refused. Supply the complete subset to keep;
+`[]` hides all scoped Tools. The host checks full pins, current availability,
+policy and prior restrictions. No change outside scope, restoration of hidden
+Tools, invocation grant or durable Agent edit. A lost Action reply does not
+undo a restriction. Inspect the native view before continuing.
+
 For `ctx.models.read()`, the host can pass `invocation.with_models(&caller, &current, &alternatives)?` to `ProcessAction::invoke` or `ProcessHandler::invoke`. Supply the authenticated caller and explicitly selected leases from one account registration. This releases at most 32 distinct ABI labels, current model first. Each nested read checks the declaration and original live grant again. Revocation or same-name replacement denies a previously prepared release. A plain invocation exposes no models. The [model choices peer](../../examples/process-extension-ts/model-choices.mts) gets names and the selected name only—not account metadata, `models_select`, or inference authority. The [`ready` Handler](../../examples/process-extension-ts/ready.mts) (`--with-models`, `ready=demo.4`) reads the same projection alongside a separately released Event count. Neither reading the names nor returning the count settles its Store receipt.
 
 With the optional `aw-extensions/store-events` feature, use `ReleasedEventPage::new(&store, &registry.event_types(), &key, &caller, &agent, checkpoint, limit)?` and pass `invocation.with_event_page(page)` to `invoke`. Select a version-pinned `EventKey<serde_json::Value>`, an exact Agent and a checkpoint from its native typed reader. This releases **one read of the full authorized typed payloads** to the selected child, not a field mask. The peer must declare `events_read` and ask for the exact Event pin and starting checkpoint within the host’s row limit. Rows come from the Store at read time. An unused release does not keep the Store or its `owner.lock` open. If the original Store closes, the peer receives `unavailable`, even if a new owner has reopened the same directory. To continue after an ordinary reopen, authorize a fresh release using a still-valid typed checkpoint. A later ACL regrant or same-name reinstall does not revive a release. No `now`/`earliest` baseline, live wait, publish or ACK; another page requires another explicit release. This feature is off by default.
