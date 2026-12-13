@@ -107,6 +107,79 @@ fn setup() -> (
     (store, s, b, a, c)
 }
 
+/// Trusted fixture owner for test_remote_workspace.py, between exclusive CLI owners.
+#[tokio::test]
+#[ignore = "requires the private two-AwNode fixture"]
+async fn remote_workspace_member() -> Result<()> {
+    let request: serde_json::Value = serde_json::from_str(
+        &std::env::var("AW_TEST_REMOTE_MEMBER").expect("run via test_remote_workspace.py"),
+    )
+    .unwrap();
+    let root = std::env::current_dir()?;
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("aw-remote-view-"));
+    if let Some(workspace) = request["seed"].as_str() {
+        let store = SessionStore::open(&root.join("a/state"))?;
+        let device_user = store.known_user(&PrincipalId::new(aw_platform::local_principal()?)?)?;
+        let member = stable_user_principal(&device_user.user_id)?;
+        let (mut author, _, _) = agent();
+        let (session, branch) = store.create_in_workspace(
+            author.actor(),
+            "Fixture member Agent",
+            binding(),
+            None,
+            Some(workspace),
+            None,
+        )?;
+        let owner = store.known_user(author.actor())?.user_id;
+        assert_ne!(owner, device_user.user_id);
+        let (view, journal) = store.activate(author.actor(), &session.id, &branch.id)?;
+        author.load_history(view.history, Some(Arc::new(journal)))?;
+        author
+            .prompt("Member-only prompt.", pending::<()>(), |_| Ok(()))
+            .await?;
+        store.grant(author.actor(), &session.id, &member, Some(false))?;
+        let head = store
+            .read_branch_view(&member, &session.id, &branch.id)?
+            .branch
+            .head;
+        let seed = serde_json::json!({"owner":owner,"member":device_user.user_id,
+            "session_id":session.id,"branch_id":branch.id,"head":head});
+        println!("Member fixture: {seed}");
+    } else {
+        let store = SessionStore::open(&root.join("b/state"))?;
+        let field = |key: &str| request[key].as_str().unwrap();
+        let owner = stable_user_principal(field("owner"))?;
+        let member = stable_user_principal(field("member"))?;
+        let (session, branch) = (field("session_id"), field("branch_id"));
+        let revision = store.agent_public_revision(&owner, session, branch)?;
+        let permissions = match field("action") {
+            "grant" => SessionParticipationPermissions::VIEW_ONLY,
+            "withdraw" => SessionParticipationPermissions::default(),
+            _ => panic!("unknown member fixture operation"),
+        };
+        store.set_agent_collaboration_access(
+            &owner,
+            session,
+            branch,
+            &member,
+            permissions,
+            revision,
+        )?;
+        assert_eq!(
+            store
+                .read_branch_view(&member, session, branch)?
+                .branch
+                .head,
+            field("head")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn mixed_job_exposure_positions_interleave_agents_and_finite_jobs_without_duplicate_lifecycle() {
     use aw_store_api::SessionBackend as _;

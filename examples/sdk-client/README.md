@@ -847,4 +847,11 @@ and browser pin the exact authorized remote Agent, refuse the replaced
 source, open a fresh explicit source, and scrub denied reads after
 revoke while preserving Local draft/caret and live shell custody.
 See [§19](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10).
-Broader offline/stale/partition gates are separate.
+For a distinct member, add `--member-store PATH` to the `--agents
+--agent-chrome PATH` command. Use the `store` executable printed by
+`cargo test --locked --offline -p aw-store --test store --no-run`.
+The fixture uses the public Rust Store API between exclusive owners to
+seed a second author's journal and grant/withdraw only that branch's View.
+The paired CLI user keeps Session read membership and the same remote
+grant. Target maintenance rotates the source: test old-pin erasure and
+fresh-scope discovery/denial separately. No live administrative listener.

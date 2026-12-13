@@ -1184,3 +1184,21 @@ No concurrent target administration or reserved UX access.
 - **Scope:** committed Agent branch reads, not remote execution, a running
   transcript or a separate remote member-withdrawal renderer. See the
   [Workspace checklist](TODO.md) for §10.2.2 partition and PTY custody.
+
+## 21. Distinct member withdrawal
+
+The [two-node Chrome fixture](../../../examples/sdk-client/README.md#qualify-the-production-protected-remote-workspace)
+with `--member-store` passed. A second SDK author journaled a Turn before
+signed writer handoff. Session read membership survived import, but the
+device user could neither discover nor read the branch (403). Granting
+only its Agent View let Chrome pin the original Turn. Withdrawing View
+left the same Session membership, head and device grant; fresh discovery
+omitted the branch and its exact read returned 403 `read_denied`. The
+independent author's original transcript remained readable.
+
+ACL maintenance used the Store owner **between** target processes. Source
+rotation retired both old pins on one refusal, not a second refresh of an
+already disabled tab. Chrome scrubbed the member prompt and answer, then
+explicitly reopened the surviving author. Local Session, draft/selection,
+shell PID and lease survived. Separate device-grant revoke still denied
+the author. No uninterrupted target administration or native member run.

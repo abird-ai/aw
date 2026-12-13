@@ -146,9 +146,9 @@ async function refresh(tabId, op, expected, status) {
 // Tab IDs are generated from bounded alphanumeric identifiers.
 function CSSescape(value) { return value.replace(/[^a-zA-Z0-9_-]/g, "\\$&"); }
 
-let agentOldTab, agentFreshTab, agentOldScope;
+let agentOldTab, agentFreshTab, agentOldScope, memberTab, memberScope;
 const agentPanel = '.pinned-agent-panel:not([hidden])';
-async function chooseRemoteAgent(expected) {
+async function chooseRemoteAgent(expected, title = "Fixture remote Agent", answer = marker) {
   await click('button[aria-label="Activity"]');
   await until(() => evaluate(t => [...document.querySelectorAll('select[aria-label="Remote Agent target"] option')].some(o => o.value === t), target), "Agent descriptor");
   await evaluate(t => {
@@ -156,8 +156,8 @@ async function chooseRemoteAgent(expected) {
     element.value = t;
     element.dispatchEvent(new Event("change", { bubbles: true }));
   }, target);
-  await click('button[aria-label^="Open remote read-only view of Fixture remote Agent"]');
-  await until(() => visible(agentPanel, marker), "committed Agent transcript");
+  await click(`button[aria-label^="Open remote read-only view of ${title}"]`);
+  await until(() => visible(agentPanel, answer), "committed Agent transcript");
   const trace = await requests();
   const record = trace.findLast(r => r.body?.command?.request?.op === "agent" && r.status === 200);
   assert(record);
@@ -381,6 +381,27 @@ const phases = {
     assert.notEqual(agentFreshTab, agentOldTab);
     scope = expected;
     await checkTerminal("AWPTYAGENTNEW");
+  },
+  async member_granted(expected) {
+    memberScope = expected;
+    memberTab = await chooseRemoteAgent(expected, "Fixture member Agent", "fixture reply");
+    assert.notEqual(memberTab, agentFreshTab);
+    assert(await visible(agentPanel, "Member-only prompt."));
+    await checkDraft();
+  },
+  async member_withdrawn(expected) {
+    // Offline ACL maintenance also rotates the target source. Prove erasure
+    // on the old pin, then use a fresh inventory for the surviving author.
+    await agentRead(memberTab, memberScope, 403, "source changed");
+    assert(!(await visible(agentPanel, "Member-only prompt.")));
+    assert(!(await visible(agentPanel, "fixture reply")));
+    await click("#" + CSSescape(agentFreshTab));
+    assert(await visible(agentPanel, "source changed"));
+    assert.equal(await evaluate(s => document.querySelector(s).disabled, agentRefresh), true);
+    agentFreshTab = await chooseRemoteAgent(expected);
+    scope = expected;
+    assert(!(await evaluate(() => !!document.querySelector('button[aria-label^="Open remote read-only view of Fixture member Agent"]'))));
+    await checkTerminal("AWPTYMEMBER");
   },
   async agent_expiry(expiresAt) {
     await until(() => Date.now() >= expiresAt / 1000 - 9000, "near Agent grant deadline", 75000);

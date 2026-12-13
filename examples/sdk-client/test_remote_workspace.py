@@ -140,7 +140,8 @@ class AgentSeedProvider(Provider):
 
 
 def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
-             agent_chrome=None, agent_native=False, native_expiry=False, agent_expiry=False):
+             agent_chrome=None, agent_native=False, native_expiry=False, agent_expiry=False,
+             member_store=None):
     env = owner_env(root)
     env["AW_GIT"] = shutil.which("git")
     for n in ("a", "b"):
@@ -163,11 +164,23 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                        "--net-timeout", "12")
         finish()
     print("Legacy one-shot rendezvous and real QUIC route passed.", flush=True)
-    domain = nodes.run("a", "domain", "create", "Fixture")["id"]
+    # The SDK author and the CLI user share the fixture's local Domain,
+    # not their stable identities. Replica import never creates Domain roles.
+    if member_store:
+        local_domain, = nodes.run("a", "domain", "list")
+        domain = local_domain["id"]
+    else:
+        domain = nodes.run("a", "domain", "create", "Fixture")["id"]
     device = root / "a" / "device.json"
     nodes.run("a", "identity", "device-create", device)
     nodes.run("a", "machine", "register", b, "--domain-id", domain)
     workspace = nodes.run("a", "workspace", "create", "Fixture", "--domain-id", domain)["id"]
+    def member_owner(**request):
+        # Always between CLI owners, never concurrently with a target service.
+        return subprocess.run([member_store, "--exact", "remote_workspace_member", "--ignored", "--nocapture"],
+                              env={**env, "AW_TEST_REMOTE_MEMBER": json.dumps(request)}, cwd=root,
+                              text=True, stdout=subprocess.PIPE, timeout=30, check=True).stdout
+
     if agents:
         # Only ordinary public CLI/journal writes. Seed the original author
         # before handoff; a separate target-owner Session must stay private.
@@ -186,6 +199,10 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                            "--workspace-id", workspace, "--domain-id", domain)
         private_seed = seed("b", "Private serving-owner prompt.", "Fixture private Agent")
         assert provider.calls == 2
+        if member_store:
+            result = member_owner(seed=workspace)
+            member, = [json.loads(line.removeprefix("Member fixture: ")) for line in result.splitlines()
+                       if line.startswith("Member fixture: ")]
     writer = nodes.run("a", "workspace", "writer-show", workspace, "--domain-id", domain)
     nodes.run("a", "workspace", "writer-failover", workspace, b, "--domain-id", domain,
               "--workspace-expected-epoch", str(writer["writer_epoch"]))
@@ -495,6 +512,12 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                         assert row["session_id"] == remote_seed["session"]["id"] and row["branch_id"] == remote_seed["branch"]["id"]
                         assert row["title"] == "Fixture remote Agent" and listed["read_only"]
                         exact = {"store_id": listed["store_id"], "session_id": row["session_id"], "branch_id": row["branch_id"]}
+                        if member_store:
+                            assert member["member"] == agent_grant["user_id"] != member["owner"]
+                            member_exact = {key: member[key] for key in ("session_id", "branch_id")}
+                            member_exact["store_id"] = listed["store_id"]
+                            denied = agent_view(scope, status=403, op="agent", **member_exact)
+                            assert denied["code"] == "read_denied", denied
                         snapshot = agent_view(scope, op="agent", **exact)
                         turn, = snapshot["turns"]
                         assert turn["prompt"] == "Committed remote prompt." and turn["answer"] == "Committed remote answer."
@@ -514,6 +537,8 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                                 browser("agent_unavailable")
                             browser("agent_recovered")
                         check_agents(True)
+                    if member_store:
+                        member_owner(action="grant", **member)
                     # Source-generation replacement rejects old retained Agent bindings.
                     with nodes.serve("b", *agent_service) as (_, _, check_replacement):
                         denied = agent_view(scope, status=403, op="agent", **exact)
@@ -526,7 +551,26 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                             browser("agent_replacement", {**new_scope, **exact})
                             if agent_expiry:
                                 browser("agent_expiry", agent_grant["expires_at"])
+                        if member_store:
+                            shared = agent_view(new_scope, op="agent", **member_exact)
+                            assert shared["head"] == member["head"] and shared["read_only"]
+                            turn, = shared["turns"]
+                            assert (turn["prompt"], turn["answer"]) == ("Member-only prompt.", "fixture reply")
+                            browser("member_granted", {**new_scope, **member_exact})
                         check_replacement(True)
+                    if member_store:
+                        member_owner(action="withdraw", **member)
+                        assert nodes.run("b", "identity", "remote-view-show", agent_grant["grant_id"]) == agent_grant
+                        with nodes.serve("b", *agent_service) as (_, _, check_member):
+                            cap = owner.api("workspace/target/capabilities", {"target_id": agent_target})
+                            new_scope = {"source_id": cap["source_id"], "scope_id": cap["view_root"]["id"]}
+                            assert agent_view(new_scope, op="agents") == listed
+                            denied = agent_view(new_scope, status=403, op="agent", **member_exact)
+                            assert denied["code"] == "read_denied" and "Member-only" not in json.dumps(denied)
+                            assert agent_view(new_scope, op="agent", **exact) == snapshot
+                            browser("member_withdrawn", {**new_scope, **exact})
+                            check_member(True)
+                        print("Member View withdrawn; same device grant, Session membership, head and original-author read.", flush=True)
                     if not agent_expiry:
                         nodes.run("b", "identity", "remote-view-revoke", agent_grant["grant_id"])
                         with nodes.serve("b", *agent_service) as (_, _, check_revoked):
@@ -722,6 +766,7 @@ def main():
     client.add_argument("--agents", action="store_true", help="also exercise protected remote Agent API using a real handed-off transcript")
     p.add_argument("--agent-chrome", type=Path, help="with --agents, exercise the shipping remote Agent renderer")
     p.add_argument("--agent-native", action="store_true", help="with --agents, exercise native remote Agent documents")
+    p.add_argument("--member-store", type=Path, help="Store integration test binary for the distinct-member Chrome fixture")
     p.add_argument("--native-expiry", action="store_true", help="with --native, exercise a real grant deadline instead of explicit revoke")
     p.add_argument("--agent-expiry", action="store_true", help="with an Agent renderer, qualify known grant expiry instead of revoke")
     fault = p.add_mutually_exclusive_group()
@@ -730,6 +775,8 @@ def main():
     args = p.parse_args()
     if (args.terminal_partition or args.terminal_crash) and not args.chrome:
         p.error("browser terminal fault fixtures require --chrome")
+    if args.member_store and (not args.agent_chrome or args.agent_expiry):
+        p.error("--member-store requires --agents --agent-chrome without --agent-expiry")
     if args.agent_expiry and not (args.agent_native or args.agent_chrome):
         p.error("--agent-expiry requires an Agent renderer")
     if args.native_expiry and not args.native:
@@ -746,7 +793,8 @@ def main():
                 try:
                     exercise(Path(d).resolve(), args.aw.resolve(), args.chrome.resolve() if args.chrome else None,
                              provider, args.native, args.agents,
-                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native, args.native_expiry, args.agent_expiry)
+                             args.agent_chrome.resolve() if args.agent_chrome else None, args.agent_native, args.native_expiry, args.agent_expiry,
+                             args.member_store.resolve() if args.member_store else None)
                 finally:
                     provider.shutdown()
         else:

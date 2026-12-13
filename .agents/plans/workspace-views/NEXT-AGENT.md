@@ -2,7 +2,7 @@
 
 **Current continuation:** follow [the live scope](TODO.md#current-workspace-scope--handoff-102) in master §10.2 order. [§20](REMOTE-DEVICE-TRUST.md#20-offline-stale-snapshot-and-known-expiry--scoped-continuation) covers offline/stale/expiry on the real clients. Same-owner Chrome partition/crash and native attachment expiry have their own evidence. Do not restart these from the dated prompt below.
 
-Focus on remaining Workspace coverage: a distinct member's exact Agent View over a protected transport, then the outstanding custody and platform gates. Use real device proof and the original branch ACL owner; Session membership alone does not disclose an Agent. A browser read grant is never shell authority. Reconcile external gates explicitly before DL-200 §10.3. The wider harness stays paused.
+[Distinct-member withdrawal](REMOTE-DEVICE-TRUST.md#21-distinct-member-withdrawal) passed with Chrome and two AwNodes. Continue DL-200 §10.3. The five remaining Workspace rows track other handoff timings, remote/distinct-Actor and non-Linux PTY custody, recovery after broker death/reboot, Windows filesystem execution and separately owned visuals. A browser read grant is never shell authority. The wider harness stays paused.
 
 ## 10 December entry point (historical baseline)
 
