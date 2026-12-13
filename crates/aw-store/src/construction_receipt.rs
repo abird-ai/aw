@@ -1338,6 +1338,14 @@ pub(crate) fn source_claim_by_id_in(
     connection: &Connection,
     prepare_id: &str,
 ) -> Result<ConstructionPreparation> {
+    find_source_claim_in(connection, prepare_id)?
+        .ok_or(Error::Storage("original materialization claim unavailable"))
+}
+
+pub(crate) fn find_source_claim_in(
+    connection: &Connection,
+    prepare_id: &str,
+) -> Result<Option<ConstructionPreparation>> {
     let mut query = db(connection.prepare_cached(
         "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
          WHERE action='construction.preparation'
@@ -1346,14 +1354,14 @@ pub(crate) fn source_claim_by_id_in(
            AND json_extract(data_json,'$.sources.prepare_id')=?1",
     ))?;
     let mut rows = db(query.query([prepare_id]))?;
-    let claim = decode_receipt(
-        connection,
-        db(rows.next())?.ok_or(Error::Storage("original materialization claim unavailable"))?,
-    )?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    let claim = decode_receipt(connection, row)?;
     if db(rows.next())?.is_some() {
         return Err(Error::Storage("ambiguous materialization claim"));
     }
-    current_claim_in(connection, &claim)
+    current_claim_in(connection, &claim).map(Some)
 }
 
 /// Exact original materialization provenance of a published Sandbox.

@@ -173,26 +173,7 @@ fn require_unused_in(
             "SourceDriver has retained durable dependencies",
         ));
     }
-    require_no_unresolved_mutation(connection)
-}
-
-fn require_no_unresolved_mutation(connection: &Connection) -> Result<()> {
-    // Source mutation scopes intentionally hash their identity; do not
-    // infer a driver from a hash or from missing bindings. Until every
-    // unresolved effect is attributed, any such custody holds retirement.
-    let unresolved: bool = db(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
-         WHERE scope_kind='execution' AND scope_key GLOB 'source-mutation:*'
-           AND state IN ('active','hazard'))",
-        [],
-        |row| row.get(0),
-    ))?;
-    if unresolved {
-        return Err(Error::Conflict(
-            "unresolved source mutation custody prevents registry maintenance",
-        ));
-    }
-    Ok(())
+    crate::source_barrier::require_independent_mutations_in(connection, driver)
 }
 
 impl SessionStore {
@@ -256,7 +237,7 @@ impl SessionStore {
         let successor = handle.into();
         let handle = successor.key;
         self.with_source_driver_maintenance(|tx, registry| {
-            require_no_unresolved_mutation(tx)?;
+            crate::source_barrier::require_independent_mutations_in(tx, handle.driver())?;
             registry.replace_validated(
                 successor,
                 schemas,

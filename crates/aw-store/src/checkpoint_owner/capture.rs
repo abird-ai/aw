@@ -161,7 +161,7 @@ impl CaptureBoundary {
         Ok(())
     }
 
-    fn mutation_set(&self) -> Result<SourceMutationSet> {
+    pub(crate) fn mutation_set(&self) -> Result<SourceMutationSet> {
         SourceMutationSet::from_binding_refs(self.bindings.iter().map(|binding| &binding.binding))
     }
 }
@@ -1120,7 +1120,43 @@ mod tests {
                 NoRecovery,
             )
             .unwrap();
-        let store = SessionStore::open_with_sources(&temp.0, successor, limit).unwrap();
+        let unused = successor
+            .register(
+                DriverKey::builtin("unused").unwrap(),
+                registry.list().unwrap()[0].schemas,
+                crate::source_compatibility::Fixture(()),
+            )
+            .unwrap();
+        let mut store = SessionStore::open_with_sources(&temp.0, successor, limit).unwrap();
+        // Same ID and count, different scope: never attribute by ID alone.
+        {
+            let mut c = store.connection().unwrap();
+            let tx = db(c.transaction()).unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE local_coordination_leases SET scope_key='source-mutation:other'
+                 WHERE scope_key=(SELECT min(scope_key) FROM local_coordination_leases
+                                  WHERE run_id=?1 AND state='hazard')",
+                    [&candidate],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(matches!(
+                crate::source_barrier::require_independent_mutations_in(&tx, unused.driver()),
+                Err(Error::Conflict(
+                    "unresolved source mutation custody prevents registry maintenance"
+                ))
+            ));
+            tx.rollback().unwrap();
+        }
+        // Original paired capture hazards pin their driver, not an unrelated
+        // registration. Withdrawal cannot clear the refusal or consume custody.
+        let rev = unused.registration_revision();
+        assert_eq!(
+            store.remove_source_driver(&unused, Some(rev)).unwrap(),
+            rev + 1
+        );
         for dep in store.source_driver_dependencies(&driver).unwrap() {
             assert_eq!(
                 dep.compatibility,

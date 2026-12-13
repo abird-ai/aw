@@ -93,7 +93,7 @@ pub enum SandboxCreateSources<'a> {
 }
 
 impl SandboxCreateSources<'_> {
-    fn mutation_set(self) -> Result<SourceMutationSet> {
+    pub(crate) fn mutation_set(self) -> Result<SourceMutationSet> {
         match self {
             Self::Baseline(set) => SourceMutationSet::from_anchors(&set.anchors),
             Self::Parent(bindings) => {
@@ -187,7 +187,7 @@ fn observe_parent(
 }
 
 impl SandboxCreateBoundary {
-    fn input(&self) -> SandboxCreateSources<'_> {
+    pub(crate) fn input(&self) -> SandboxCreateSources<'_> {
         match (&self.baseline, &self.parent) {
             (Some(baseline), None) => SandboxCreateSources::Baseline(baseline),
             (None, Some(parent)) => SandboxCreateSources::Parent(&parent.bindings),

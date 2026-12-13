@@ -2214,9 +2214,8 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       never-managed ambient first-source authority retirement and other
       independent host gates. Both physical/ambient cases remain held.
       Explicit typed upgrades and semantic startup are covered below.
-      Attribution of unresolved source mutation custody, broader protected
-      metadata/Views, manifest-
-      preserving transfer/export and independent source/provider share policy remain. Raw file/env and arbitrary secret exposure
+      Non-construction mutation custody, broader protected metadata/Views,
+      manifest-preserving transfer/export and independent source/provider share policy remain. Raw file/env and arbitrary secret exposure
       remain held; live broker is bounded fixed-challenge only. No arbitrary shell CLI
       or strong Unix backend promoted; nonstandard/overlapping linked
       layouts and unmarked legacy native/Process no-start remain held.
@@ -2247,6 +2246,17 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **13 December, construction hazards:** unrelated driver maintenance
+    requires every outstanding source lease to match a complete unresolved
+    capture, restore or standalone construction. Rebuild the exact scopes
+    from the immutable claim and current receipt; verify one owner, Store
+    generation and every hazard. No schema change, lease transfer or recovery
+    effect. Active, raw, attachment and ambiguous custody still block globally.
+    Cold capture allowed unrelated withdrawal but refused a different scope
+    under the same preparation ID and count. Incompatible recovery remained
+    blocked. Real Git restore still refused replacement of its own driver.
+    13 Store tests and the Git Host lifecycle passed locked/offline; strict
+    Store Clippy, workspace format and scoped diff passed.
   - **13 December, SourceDriver compatibility:** every registration supplies
     effect-free retained-artifact validation. The Store checks actual bindings,
     checkpoint anchors, managed cleanup recipes and unresolved descriptors with

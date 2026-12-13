@@ -998,6 +998,13 @@ configuration. `replace_compatible_source_driver` checks that contract and all
 retained artifacts before publishing. Failure preserves the original handle
 and revision. Success does not clear startup diagnostics or grant access.
 
+An unresolved mutation still pins its driver. Maintenance of an unrelated
+driver requires proof for **every** outstanding mutation: a single owner
+in the current Store generation, a complete hazard set and the matching
+unresolved capture, restore or standalone Sandbox construction receipt.
+Active, raw, attachment, partial or otherwise unattributed leases
+block all driver changes. An empty dependency list is not clearance.
+
 ## Reviewed Git worktree handoff
 
 With `aw-git/source-driver`, a trusted host can preserve staged changes

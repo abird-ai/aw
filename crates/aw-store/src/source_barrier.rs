@@ -112,6 +112,74 @@ impl SourceMutationSet {
     }
 }
 
+/// An unrelated driver may change only when every outstanding lease is a
+/// complete construction hazard attributable to original typed inputs. A
+/// preparation ID alone is insufficient: a standalone barrier can reuse it.
+pub(crate) fn require_independent_mutations_in(c: &Connection, driver: &DriverKey) -> Result<()> {
+    let blocked =
+        || Error::Conflict("unresolved source mutation custody prevents registry maintenance");
+    let store = StoreScope::load(c)?;
+    let mut groups = db(c.prepare(
+        "SELECT l.run_id,count(*),count(DISTINCT l.holder_process_id),
+                count(*) FILTER (WHERE l.state='hazard' AND l.store_generation=?1
+                   AND l.expires_at=?2 AND p.store_id=?3 AND p.store_generation=?1
+                   AND p.process_kind='owner_lock')
+         FROM local_coordination_leases l
+         LEFT JOIN local_process_incarnations p ON p.process_id=l.holder_process_id
+         WHERE l.scope_kind='execution' AND l.scope_key GLOB 'source-mutation:*'
+           AND l.state IN ('active','hazard')
+         GROUP BY l.run_id",
+    ))?;
+    let mut rows = db(groups.query(rusqlite::params![
+        store.restore_generation(),
+        i64::MAX,
+        store.id().as_str()
+    ]))?;
+    let mut exact = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key=?1 AND run_id=?2 AND state='hazard')",
+    ))?;
+    while let Some(row) = db(rows.next())? {
+        let id = db(row.get::<_, Option<String>>(0))?.ok_or_else(blocked)?;
+        let count: usize = db(row.get(1))?;
+        if db(row.get::<_, usize>(2))? != 1 || db(row.get::<_, usize>(3))? != count {
+            return Err(blocked());
+        }
+        let receipt =
+            crate::construction_receipt::find_source_claim_in(c, &id)?.ok_or_else(blocked)?;
+        let sources = receipt.sources.as_ref().ok_or_else(blocked)?;
+        if !receipt.state.unresolved()
+            || sources
+                .sources
+                .iter()
+                .any(|s| &s.prepared.descriptor.driver == driver)
+        {
+            return Err(blocked());
+        }
+        // These validated boundaries match every descriptor by name and
+        // driver. Attachments may also fence old bindings or an ambient layout.
+        let set = if let Some(boundary) = &receipt.capture_boundary {
+            boundary.mutation_set()?
+        } else if let Some(boundary) = &receipt.sandbox_boundary {
+            boundary.input().mutation_set()?
+        } else if let Some(boundary) = &receipt.restore_boundary {
+            let anchors = boundary.materialization_sources_in(c, &receipt)?;
+            SourceMutationSet::from_anchors(&anchors.anchors)?
+        } else {
+            return Err(blocked());
+        };
+        if set.scopes.len() != count {
+            return Err(blocked());
+        }
+        for scope in set.scopes {
+            if !db(exact.query_row([&scope, &id], |row| row.get::<_, bool>(0)))? {
+                return Err(blocked());
+            }
+        }
+    }
+    Ok(())
+}
+
 // Separate namespace from driver/source hashes; exact Store-known paths.
 // Physical aliases and ancestry still require an independent host fence.
 fn layout_scopes(root: &str, cwd: &str) -> Vec<String> {
