@@ -18,9 +18,9 @@
 //!   A finite continuation is a raw offset, not the length of rendered text or
 //!   Base64. Native delivery can earn owner credit. Portable named-stream
 //!   reads leave delivery and ACK watermarks untouched.
-//! * Send uses live Process stdin/EOF (`auto`, independent `process.input`) or
-//!   directed Agent Input. Agent roots accept text in auto/queue; steer and
-//!   interrupt target a live Turn. A reply or its loss cannot restart work.
+//! * Model Send accepts ordinary Agent text or Process-root stdin/EOF
+//!   (independent `process.input`). Host-selected input modes and interactive
+//!   node writes are separate. A reply or its loss cannot restart work.
 //! * ACK is finite-only. Through requires contiguous delivered credit; Finish
 //!   releases this owner's known-terminal streams, never independent child Jobs.
 //!   Cancel requests intent, not release or physical settlement; closing an
@@ -165,15 +165,6 @@ pub enum Offset {
     Signed(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SendMode {
-    Auto,
-    Queue,
-    Steer,
-    Interrupt,
-}
-
 /// One literal input member. EOF serializes as exactly `{"eof":true}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobInput<'a> {
@@ -242,7 +233,6 @@ pub enum JobParams<'a> {
         reference: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         rev: Option<u64>,
-        mode: SendMode,
         input: JobInput<'a>,
     },
     Ack {
@@ -306,7 +296,7 @@ fn optional<'a, T: Deserialize<'a>>(
         .map_err(|_| ValidationError("invalid Jobs argument type or value"))
 }
 
-// Serde also accepts externally tagged unit variants ({"auto":null}); the
+// Serde also accepts externally tagged unit variants ({"text":null}); the
 // deployed Tool grammar accepts only a string or null here.
 fn keyword<'a, T: Deserialize<'a>>(
     args: &'a Value,
@@ -391,7 +381,7 @@ impl JobMethod {
                 "encoding":{"type":["string","null"],"enum":["text","base64",null]},"wait_ms":range(0,limits.read_wait_ms)})
             }
             Self::Send => {
-                json!({"ref":reference,"rev":rev,"mode":{"type":["string","null"],"enum":["auto","queue","steer","interrupt",null]},
+                json!({"ref":reference,"rev":rev,
                 "input":{"oneOf":[{"type":"object","properties":{"text":{"type":"string","maxLength":crate::MAX_TEXT_BYTES}},"required":["text"],"additionalProperties":false},
                     {"type":"object","properties":{"eof":{"const":true}},"required":["eof"],"additionalProperties":false}]}})
             }
@@ -431,7 +421,7 @@ impl JobMethod {
             Self::Read => &[
                 "ref", "view", "filter", "cursor", "offset", "limit", "encoding", "wait_ms",
             ],
-            Self::Send => &["ref", "rev", "mode", "input"],
+            Self::Send => &["ref", "rev", "input"],
             Self::Ack => &["ref", "view", "offset"],
             Self::Cancel => &["ref", "rev"],
         };
@@ -552,10 +542,27 @@ impl JobMethod {
                 } else {
                     return Err(err);
                 };
+                use crate::execution_ref::{
+                    ExecutionRef,
+                    ExecutionSegment::{Job, Turn},
+                };
+                let reference = reference.unwrap_or(".");
+                let target = ExecutionRef::parse(reference)
+                    .map_err(|_| ValidationError("invalid Job input reference"))?;
+                match target.suffix() {
+                    [] if matches!(input, JobInput::Text(_)) => {}
+                    // The original Job owner distinguishes Process from Graph.
+                    [Job(h)] | [Turn(_), Job(h)]
+                        if !crate::SourceJobRef::is_source_handle(h.as_str()) => {}
+                    _ => {
+                        return Err(ValidationError(
+                            "jobs_send requires Agent text or Process root input",
+                        ))
+                    }
+                }
                 JobParams::Send {
-                    reference: reference.unwrap_or("."),
+                    reference,
                     rev,
-                    mode: keyword(args, "mode")?.unwrap_or(SendMode::Auto),
                     input,
                 }
             }

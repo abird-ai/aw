@@ -105,26 +105,12 @@ pub struct AgentJobRead {
     pub wait_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentSendMode {
-    Auto,
-    Queue,
-    Steer,
-    Interrupt,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentSendInput {
-    Text(String),
-    Eof,
-}
-
+/// Ordinary new Agent input. Scheduling and same-Turn redirects are host policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentJobSend {
     pub reference: String,
     pub revision: Option<u64>,
-    pub mode: AgentSendMode,
-    pub input: AgentSendInput,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

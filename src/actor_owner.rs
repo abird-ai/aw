@@ -1809,8 +1809,8 @@ impl Service {
         Ok(view)
     }
 
-    /// Unified jobs.send same-Turn steer. The text is encrypted and an
-    /// immutable Prepared fact commits before Runtime staging. Accepted commits
+    /// Trusted host steer, not model jobs_send. Encrypt the text and
+    /// commit immutable Prepared before Runtime staging. Accepted commits
     /// only after the exact pending AuthoritySegment exists in the live owner.
     pub fn jobs_steer_text(
         &self,

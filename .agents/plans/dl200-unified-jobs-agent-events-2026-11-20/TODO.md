@@ -2587,6 +2587,17 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document
       deduplication is an R6 design gate, not deferred runtime work.
+  - **14 December, native `jobs_send` (§§8, 27.4):** no model `mode`
+    (including null), Turn, Graph, Node or durable-source writes. Only
+    `jobs_send` advances to `aw-jobs-v2`, interface 2. Agent text requires
+    current Submit and Control Tool authority, not stdin access. Report
+    submission, not a waiting state, queue index or item revision. Process
+    roots still require independent `process.input`. Preserve optional
+    revision checks, uncertain-write handling, host steer/interrupt and
+    attached typed interactive-node requests. Locked/offline: 12 Control
+    contracts, 6 adapter, 5 Actor/child, 36 Host/Jobs integration passed;
+    3 opt-ins skipped here. Strict affected Clippy, reduced adapter and
+    workspace format passed. No downstream edit or finite-wait change.
   - **Agent/Turn delivery cutover, 13 December:** on-disk v53 → current,
     reopen before projection and again after delivery. A lost ACK kept the
     original `jc_`/Input, genuine pending Result + Settled bridged once,

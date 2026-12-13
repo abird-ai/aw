@@ -2,7 +2,7 @@
 //! JobManager/Process owner; they do not create a second scheduler or store.
 
 use crate::{
-    agent_jobs::{AgentJobCancel, AgentJobRead, AgentJobSend, AgentSendInput, AgentSendMode},
+    agent_jobs::{AgentJobCancel, AgentJobRead, AgentJobSend},
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::JobsGet,
@@ -15,7 +15,7 @@ use crate::{
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_control::job_contracts::{
-    Encoding, JobInput, JobLimits, JobMethod, JobParams, JobView, ListScope, Offset, SendMode,
+    Encoding, JobInput, JobLimits, JobMethod, JobParams, JobView, ListScope, Offset,
 };
 use aw_tools::{
     filesystem::job_manager::{OutputPosition, OutputStream},
@@ -85,6 +85,13 @@ pub(crate) struct JobsTool {
 impl JobsTool {
     pub(crate) fn new(runtime: Arc<JobRuntime>, kind: JobsKind) -> Self {
         Self { runtime, kind }
+    }
+
+    pub(crate) fn version(&self) -> Result<aw_agent_core::ComponentVersion> {
+        match self.kind {
+            JobsKind::Send => aw_agent_core::ComponentVersion::new("aw-jobs-v2", 2),
+            _ => aw_agent_core::ComponentVersion::new("aw-jobs-v1", 1),
+        }
     }
 
     fn anchor(reference: Option<&str>, scope: Option<ListScope>) -> Result<Option<ListAnchor<'_>>> {
@@ -165,7 +172,7 @@ impl JobsTool {
             },
             JobsKind::Send => ToolSpec {
                 name: "jobs_send".into(),
-                description: "Send typed input to the resolved Job. mode is auto by default; Process Jobs initially support only auto, which writes live stdin or EOF after independent current process.input authorization.".into(),
+                description: "Send new text to an Agent or stdin text/EOF to an interactive Process root with process.input authority. Turns, Graphs and Nodes do not accept model input.".into(),
                 parameters: schema(JobMethod::Send),
                 effect: ToolEffect::Control,
             },
@@ -427,15 +434,8 @@ impl Tool for JobsTool {
                 JobParams::Send {
                     reference: requested_ref,
                     rev: revision,
-                    mode,
                     input,
                 } => {
-                    let mode = match mode {
-                        SendMode::Auto => AgentSendMode::Auto,
-                        SendMode::Queue => AgentSendMode::Queue,
-                        SendMode::Steer => AgentSendMode::Steer,
-                        SendMode::Interrupt => AgentSendMode::Interrupt,
-                    };
                     let fingerprint =
                         Self::control_fingerprint("jobs.send", requested_ref, arguments)?;
                     let claim =
@@ -444,7 +444,7 @@ impl Tool for JobsTool {
                     match claim {
                         ControlReplayDecision::Existing(receipt) => {
                             if let Some(canonical) = receipt.canonical_ref.as_deref() {
-                                let finite_control = self.runtime.send_control_scope(&ctx, &host);
+                                let grant = self.runtime.input_grant(&ctx, &host)?;
                                 let authorized =
                                     if let Some(router) = self.runtime.agent_jobs_router()? {
                                         router.resolve_control_ref(&ctx, canonical)?.is_some()
@@ -456,9 +456,10 @@ impl Tool for JobsTool {
                                         &ctx,
                                         &host,
                                         receipt,
-                                        finite_control,
+                                        grant.into_process(),
                                     );
                                 }
+                                grant.check_agent()?;
                             }
                             receipt.output
                         }
@@ -466,7 +467,17 @@ impl Tool for JobsTool {
                             "unknown jobs_send outcome; do not retry automatically",
                         ),
                         ControlReplayDecision::New(key) => {
-                            let finite_control = self.runtime.send_control_scope(&ctx, &host);
+                            let grant = match self.runtime.input_grant(&ctx, &host) {
+                                Ok(grant) => grant,
+                                Err(error) => {
+                                    return job_control::finish_control_error(
+                                        &self.runtime,
+                                        key,
+                                        None,
+                                        error,
+                                    )
+                                }
+                            };
                             let router = self.runtime.agent_jobs_router()?;
                             let agent_target = match router.as_ref() {
                                 Some(router) => {
@@ -487,19 +498,29 @@ impl Tool for JobsTool {
                             if let Some(canonical) = agent_target {
                                 self.runtime.bind_control_replay_target(key, &canonical)?;
                                 let router = router.expect("Agent target requires router");
+                                if let Err(error) = grant.check_agent() {
+                                    return job_control::finish_control_error(
+                                        &self.runtime,
+                                        key,
+                                        Some(&canonical),
+                                        error,
+                                    );
+                                }
+                                let JobInput::Text(text) = input else {
+                                    return job_control::finish_control_error(
+                                        &self.runtime,
+                                        key,
+                                        Some(&canonical),
+                                        Error::Denied("Agent jobs_send does not accept EOF"),
+                                    );
+                                };
                                 match router
                                     .send(
                                         &ctx,
                                         AgentJobSend {
                                             reference: canonical.clone(),
                                             revision,
-                                            mode,
-                                            input: match input {
-                                                JobInput::Text(text) => {
-                                                    AgentSendInput::Text(text.to_owned())
-                                                }
-                                                JobInput::Eof => AgentSendInput::Eof,
-                                            },
+                                            text: text.to_owned(),
                                         },
                                     )
                                     .await
@@ -538,8 +559,7 @@ impl Tool for JobsTool {
                                             input,
                                         },
                                         key,
-                                        finite_control,
-                                        mode,
+                                        grant.into_process(),
                                     )
                                     .await?
                             }

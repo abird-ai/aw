@@ -25,8 +25,7 @@ use aw_tools::{
 use aw_tools_adapter::agent_jobs::{
     AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
     AgentJobListFuture, AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend,
-    AgentSendInput, AgentSendMode, AgentWakeRecipient, FiniteExposureOwner, HistoryCursors,
-    CONSTRUCTOR_WAKE_CAPABILITY,
+    AgentWakeRecipient, FiniteExposureOwner, HistoryCursors, CONSTRUCTOR_WAKE_CAPABILITY,
 };
 use aw_tools_adapter::job_host::FiniteJobProvenance;
 use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
@@ -3361,100 +3360,43 @@ impl AgentJobRouter for Router {
             let Some(target) = self.resolve(ctx, &request.reference)? else {
                 return Ok(None);
             };
-            let AgentSendInput::Text(text) = request.input else {
-                return Err(Error::Denied("Agent jobs_send does not accept EOF"));
+            let Target::Agent { canonical, binding } = target else {
+                return Err(Error::Denied(
+                    "jobs_send requires an Agent root, not a Turn",
+                ));
             };
-            match target {
-                Target::Agent { canonical, binding } => {
-                    if !matches!(request.mode, AgentSendMode::Auto | AgentSendMode::Queue) {
-                        return Err(Error::Denied(
-                            "Agent-root jobs_send supports auto/queue; target an active Turn for steer/interrupt",
-                        ));
-                    }
-                    let live = self.live_owner(&canonical)?;
-                    if live.wake.as_ref().is_some_and(|wake| wake.is_closing()) {
-                        return Err(Error::Conflict(
-                            "Agent is closing and accepts no future input",
-                        ));
-                    }
-                    let caller = Self::current_agent(ctx)?.canonical();
-                    let fact = if caller == canonical {
-                        live.owner
-                            .jobs_queue_text(ctx, &canonical, request.revision, &text)?
-                    } else {
-                        live.owner.jobs_queue_text_from_parent(
-                            ctx,
-                            &canonical,
-                            request.revision,
-                            &text,
-                        )?
-                    };
-                    if let Some(wake) = &live.wake {
-                        wake.wake()?;
-                    }
-                    self.publish_revision(&binding)?;
-                    let revision = self.revision(&binding)?;
-                    Ok(Some(ToolOutput::text(format!(
-                        "{canonical} agent waiting rev={revision} queued={} queue_ref={}",
-                        fact.revision, fact.request_id
-                    ))))
-                }
-                Target::Turn {
-                    canonical, binding, ..
-                } => {
-                    let agent_ref = Self::canonical(&binding);
-                    let live = self.live_owner(&agent_ref)?;
-                    match request.mode {
-                        AgentSendMode::Auto | AgentSendMode::Steer => {
-                            let fact = live.owner.jobs_steer_text(
-                                ctx,
-                                &canonical,
-                                request.revision,
-                                &text,
-                            )?;
-                            self.publish_revision(&binding)?;
-                            let revision = self.revision(&binding)?;
-                            Ok(Some(ToolOutput::text(format!(
-                                "{canonical} turn running rev={revision} steer={} segment={}",
-                                fact.request.request_id,
-                                fact.segment_ordinal.unwrap_or(0),
-                            ))))
-                        }
-                        AgentSendMode::Queue => {
-                            let fact = live.owner.jobs_queue_text(
-                                ctx,
-                                &agent_ref,
-                                request.revision,
-                                &text,
-                            )?;
-                            if let Some(wake) = &live.wake {
-                                wake.wake()?;
-                            }
-                            self.publish_revision(&binding)?;
-                            let revision = self.revision(&binding)?;
-                            Ok(Some(ToolOutput::text(format!(
-                                "{agent_ref} agent waiting rev={revision} queued={} queue_ref={}",
-                                fact.revision, fact.request_id
-                            ))))
-                        }
-                        AgentSendMode::Interrupt => {
-                            let fact = live.owner.jobs_interrupt_text(
-                                ctx,
-                                &canonical,
-                                request.revision,
-                                &text,
-                            )?;
-                            self.publish_revision(&binding)?;
-                            let revision = self.revision(&binding)?;
-                            Ok(Some(ToolOutput::text(format!(
-                                "{canonical} turn running rev={revision} interrupt={} segment={}",
-                                fact.request.request_id,
-                                fact.segment_ordinal.unwrap_or(0),
-                            ))))
-                        }
-                    }
-                }
+            self.store.authorize_agent_access(
+                &ctx.actor,
+                &binding.session_id,
+                &binding.branch_id,
+                aw_store::SessionParticipationAction::Submit,
+            )?;
+            let live = self.live_owner(&canonical)?;
+            if live.wake.as_ref().is_some_and(|wake| wake.is_closing()) {
+                return Err(Error::Conflict(
+                    "Agent is closing and accepts no future input",
+                ));
             }
+            let caller = Self::current_agent(ctx)?.canonical();
+            if caller == canonical {
+                live.owner
+                    .jobs_queue_text(ctx, &canonical, request.revision, &request.text)?;
+            } else {
+                live.owner.jobs_queue_text_from_parent(
+                    ctx,
+                    &canonical,
+                    request.revision,
+                    &request.text,
+                )?;
+            }
+            if let Some(wake) = &live.wake {
+                wake.wake()?;
+            }
+            self.publish_revision(&binding)?;
+            // Submission proves neither a waiting Agent nor a particular queue depth.
+            Ok(Some(ToolOutput::text(format!(
+                "{canonical} agent input=submitted"
+            ))))
         })
     }
 

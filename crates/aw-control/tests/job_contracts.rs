@@ -3,7 +3,6 @@
 use aw_control::{
     job_contracts::{
         Encoding, JobInput, JobLimits, JobMethod, JobOutput, JobParams, JobView, ListScope, Offset,
-        SendMode,
     },
     Call, Method, OperationKey,
 };
@@ -18,7 +17,7 @@ fn native_jobs_and_portable_control_use_their_own_selectors() {
         read_bytes: 4096,
         read_wait_ms: 1000,
     };
-    let turn = "/d:local/i:alice/p:proj/a:helper/t:7";
+    let agent = "/d:local/i:alice/p:proj/a:helper";
     let cases = [
         JobParams::List {
             reference: Some("."),
@@ -44,9 +43,8 @@ fn native_jobs_and_portable_control_use_their_own_selectors() {
             wait_ms: 0,
         },
         JobParams::Send {
-            reference: turn,
+            reference: agent,
             rev: None,
-            mode: SendMode::Steer,
             input: JobInput::Text("hi\n"),
         },
         JobParams::Ack {
@@ -127,6 +125,39 @@ fn destructive_ack_and_process_input_are_unambiguous() {
     ] {
         assert!(!parse(JobMethod::Ack, bad));
     }
+    let schema = JobMethod::Send.params_schema(JobLimits::MAX).unwrap();
+    assert!(schema["properties"].get("mode").is_none());
+    for mode in [
+        json!(null),
+        json!("auto"),
+        json!("queue"),
+        json!("steer"),
+        json!("interrupt"),
+        json!("pending"),
+    ] {
+        assert!(!parse(
+            JobMethod::Send,
+            json!({"input":{"text":"hi"}, "mode":mode})
+        ));
+    }
+    for target in [
+        reference,
+        "t:1",
+        "/d:d/i:i/p:p/a:a/t:1",
+        "/d:d/i:i/p:p/a:a/t:1/j:p/n:1",
+    ] {
+        assert!(!parse(
+            JobMethod::Send,
+            json!({"input":{"text":"hi"}, "ref":target})
+        ));
+    }
+    assert!(parse(JobMethod::Send, json!({"input":{"text":"hi"}})));
+    assert!(!parse(JobMethod::Send, json!({"input":{"eof":true}})));
+    assert!(parse(
+        JobMethod::Send,
+        json!({"ref":"/d:d/i:i/p:p/a:a/t:1/j:p","input":{"eof":true}})
+    ));
+    let reference = "j:p";
     for bad in [
         json!({"eof":false}),
         json!({"eof":true,"text":""}),
@@ -250,10 +281,10 @@ fn portable_domain_requests_preserve_original_targets_and_wide_counters() {
     let stdin: SendJobRequest =
         from_value(json!({"mode":"process","ref":node,"input":{"kind":"eof"}})).unwrap();
     assert!(
-        matches!(queue.params().unwrap(), JobParams::Send{reference:r,mode:SendMode::Queue,rev:Some(u64::MAX),input:JobInput::Text("next")} if r==agent)
+        matches!(queue.params().unwrap(), JobParams::Send{reference:r,rev:Some(u64::MAX),input:JobInput::Text("next")} if r==agent)
     );
     assert!(
-        matches!(stdin.params().unwrap(), JobParams::Send{reference:r,mode:SendMode::Auto,input:JobInput::Eof,..} if r==node)
+        matches!(stdin.params().unwrap(), JobParams::Send{reference:r,input:JobInput::Eof,..} if r==node)
     );
 }
 

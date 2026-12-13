@@ -6779,8 +6779,7 @@ mod tests {
             aw_tools_adapter::agent_jobs::AgentJobSend {
                 reference: turn_ref.strip_suffix("/t:2").unwrap().to_owned(),
                 revision: None,
-                mode: aw_tools_adapter::agent_jobs::AgentSendMode::Auto,
-                input: aw_tools_adapter::agent_jobs::AgentSendInput::Text("fork child task".into()),
+                text: "fork child task".into(),
             },
         )
         .await
@@ -7348,20 +7347,36 @@ mod tests {
             execution_scope: None,
             live_step_gate: None,
         };
+        let rejected = aw_tools_adapter::agent_jobs::AgentJobRouter::send(
+            router.as_ref(),
+            &send_ctx,
+            aw_tools_adapter::agent_jobs::AgentJobSend {
+                reference: format!("{canonical}/t:1"),
+                revision: None,
+                text: "not a steer".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            rejected,
+            Err(Error::Denied(
+                "jobs_send requires an Agent root, not a Turn"
+            ))
+        ));
         let send = aw_tools_adapter::agent_jobs::AgentJobRouter::send(
             router.as_ref(),
             &send_ctx,
             aw_tools_adapter::agent_jobs::AgentJobSend {
                 reference: canonical.clone(),
                 revision: None,
-                mode: aw_tools_adapter::agent_jobs::AgentSendMode::Auto,
-                input: aw_tools_adapter::agent_jobs::AgentSendInput::Text("continue child".into()),
+                text: "continue child".into(),
             },
         )
         .await
         .unwrap()
         .unwrap();
         assert!(!send.is_error, "{}", send.content);
+        assert_eq!(send.content, format!("{canonical} agent input=submitted"));
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

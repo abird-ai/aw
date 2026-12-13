@@ -14,7 +14,7 @@ mod stream;
 pub use request::*;
 pub use stream::*;
 
-use super::{Encoding, JobInput, JobLimits, JobParams, JobView, ListScope, Offset, SendMode};
+use super::{Encoding, JobInput, JobLimits, JobParams, JobView, ListScope, Offset};
 use crate::{
     execution_ref::{JobRef, MAX_REF_BYTES},
     AgentRef, DecimalU64, InputSubmission, OperationKey, TurnRef, ValidationError,
@@ -471,7 +471,6 @@ impl JobPayload {
                 JobParams::Send {
                     reference,
                     rev,
-                    mode,
                     input,
                 },
             ) => {
@@ -480,14 +479,14 @@ impl JobPayload {
                 {
                     return Err(mismatch);
                 }
-                match (receipt, mode, input) {
+                // AgentRef and FiniteRef are disjoint canonical target kinds.
+                match (receipt, input) {
                     (
                         SendReceipt::AgentQueue {
                             operation_key,
                             target,
                             submission,
                         },
-                        SendMode::Queue,
                         JobInput::Text(_),
                     ) if Some(operation_key) == key && target.as_str() == reference => {
                         submission.validate()?
@@ -499,7 +498,6 @@ impl JobPayload {
                             input: kind,
                             revision,
                         },
-                        SendMode::Auto,
                         _,
                     ) if Some(operation_key) == key
                         && target.as_str() == reference

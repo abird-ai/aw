@@ -3860,6 +3860,17 @@ mod tests {
         let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
         let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
         let initial = host.manager().get(&id).unwrap().sequence;
+        // Agent submission has an independent Control lifetime, even
+        // without stdin authority. Regrant cannot revive a routed send.
+        let grant = runtime.input_grant(&ctx, &host).unwrap();
+        grant.check_agent().unwrap();
+        agent
+            .revoke_registered_source_tool(&ctx.actor, "jobs_send", &ToolSource::trusted_host())
+            .unwrap();
+        agent
+            .permit_registered_host_tool(ctx.actor.clone(), "jobs_send")
+            .unwrap();
+        assert!(grant.check_agent().is_err());
         ctx.call_id = "send-missing-capability".into();
         let denied = runtime
             .send_finite(
@@ -3926,20 +3937,15 @@ mod tests {
         assert_eq!(host.manager().get(&id).unwrap().sequence, after);
 
         ctx.call_id = "send-wire-null".into();
-        let original = json!({"input":{"text":"B\n"},"ref":reference,"rev":null,"mode":null});
+        let original = json!({"input":{"text":"B\n"},"ref":reference,"rev":null});
         let second = wire.execute(ctx.clone(), &original).await.unwrap();
         assert!(!second.is_error, "{}", second.content);
         assert_eq!(wire.execute(ctx.clone(), &original).await.unwrap(), second);
-        for changed in [
-            json!({"input":{"text":"B\n"},"ref":reference,"mode":null}),
-            json!({"input":{"text":"B\n"},"ref":reference,"rev":null}),
-            json!({"input":{"text":"B\n"},"ref":reference,"rev":null,"mode":"auto"}),
-        ] {
-            assert!(matches!(
-                wire.execute(ctx.clone(), &changed).await,
-                Err(Error::Denied(_))
-            ));
-        }
+        let changed = json!({"input":{"text":"B\n"},"ref":reference});
+        assert!(matches!(
+            wire.execute(ctx.clone(), &changed).await,
+            Err(Error::Denied(_))
+        ));
         ctx.call_id = "send-empty-text".into();
         let empty = runtime
             .send_finite(
@@ -3955,27 +3961,31 @@ mod tests {
             "empty Text must not close stdin"
         );
         ctx.call_id = "send-unsupported-mode".into();
-        let mode = wire
-            .execute(
-                ctx.clone(),
-                &json!({"input":{"text":"wrong\n"},"ref":reference,"mode":"queue"}),
-            )
-            .await
-            .unwrap();
-        assert!(mode.is_error, "{}", mode.content);
+        assert!(wire.spec().parameters["properties"].get("mode").is_none());
+        let mode = json!({"input":{"text":"wrong\n"},"ref":reference,"mode":"queue"});
+        assert!(wire.validate(&mode).is_err());
+        assert!(matches!(
+            wire.execute(ctx.clone(), &mode).await,
+            Err(Error::Denied(_))
+        ));
 
         ctx.call_id = "send-explicit-node".into();
         let node = host.job_ref(&id, Some(1)).unwrap().to_string();
+        let node_args = json!({"input":{"text":"C\n"},"ref":node});
+        assert!(wire.validate(&node_args).is_err());
+        assert!(matches!(
+            wire.execute(ctx.clone(), &node_args).await,
+            Err(Error::Denied(_))
+        ));
         let node_request = FiniteJobSend::new(&node, FiniteJobInput::Text("C\n"));
         let explicit = runtime.send_finite(&ctx, node_request).await.unwrap();
         assert!(!explicit.is_error, "{}", explicit.content);
         assert!(explicit.content.starts_with(&node));
-        assert_eq!(
-            wire.execute(ctx.clone(), &json!({"input":{"text":"C\n"},"ref":node}),)
-                .await
-                .unwrap(),
-            explicit,
-        );
+        // The host's successful write does not make its receipt model-addressable.
+        assert!(matches!(
+            wire.execute(ctx.clone(), &node_args).await,
+            Err(Error::Denied(_))
+        ));
         let bytes = finish_send_process(&runtime, &mut ctx, &host, &id, &reference).await;
         assert_eq!(bytes, b"A\nB\nC\n");
         let replay_eof = wire
@@ -3984,8 +3994,7 @@ mod tests {
             .unwrap();
         assert!(!replay_eof.is_error, "{}", replay_eof.content);
 
-        // A real Graph keeps its own target rule before Process-only mode
-        // validation, even when its native node has already settled.
+        // Job kind comes from the original owner, not the ref spelling.
         fs::write(root.join("graph-input.txt"), "graph").unwrap();
         ctx.call_id = "send-graph-constructor".into();
         let graph = Batch::new(runtime.clone())
@@ -4025,19 +4034,16 @@ mod tests {
         assert!(
             graph_denied
                 .content
-                .contains("Graph jobs_send requires an interactive node ref"),
+                .contains("Graph roots do not accept jobs_send input"),
             "{}",
             graph_denied.content
         );
-        ctx.call_id = "send-graph-root-mode".into();
-        let graph_mode = wire
-            .execute(
-                ctx,
-                &json!({"input":{"text":"wrong"},"ref":graph_ref,"mode":"queue"}),
-            )
+        ctx.call_id = "send-graph-root-model".into();
+        let graph_model = wire
+            .execute(ctx, &json!({"input":{"text":"wrong"},"ref":graph_ref}))
             .await
             .unwrap();
-        assert_eq!(graph_mode, graph_denied);
+        assert_eq!(graph_model, graph_denied);
         assert_eq!(
             host.manager().get(&graph_id).unwrap().sequence,
             graph_revision

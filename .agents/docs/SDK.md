@@ -292,7 +292,7 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
 | Deliver an exact node page for later ACK | `jobs_read_for_ack(request)` | `aw_jobs_read({ref, view, offset, limit, for_ack: true})` | `jobs_read({ref, view, offset, limit})` credits the native consumer |
 | Acknowledge a delivered prefix or finish a terminal node | `jobs_ack(key, AckNodeRequest { node, boundary })` | `aw_jobs_ack({ref, boundary, operation_key})` | `jobs_ack({ref, view, offset})` for Through, `jobs_ack({ref})` for Finish |
-| Write text or EOF to a Process or interactive Graph node | `jobs_send(key, SendJobRequest::Process { target, input, rev })` | `aw_jobs_send({mode: "process", ref, input, operation_key})` | `jobs_send({ref, input: {text}})` or `jobs_send({ref, input: {eof: true}})` |
+| Write text or EOF to a Process or interactive Graph node | `jobs_send(key, SendJobRequest::Process { target, input, rev })` | `aw_jobs_send({mode: "process", ref, input, operation_key})` | Process root only: `jobs_send({ref, input: {text}})` or `jobs_send({ref, input: {eof: true}})` |
 | Cancel an exact Turn, a durable source, or a listed Process or Graph | `jobs_cancel(key, request)` | `aw_jobs_cancel` | `jobs_cancel({ref})` |
 | Read subsequent Event facts | `events_read(request)` | `aw_events_read` | `events_read({subject, after, limit, wait_ms})` |
 | Arrange future delivery | `events_subscribe(key, request)` | `aw_events_subscribe` | `events_subscribe({subject, enabled, once?})` for the calling Agent |
@@ -319,8 +319,15 @@ old grants onto new names.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
   explicit steer/interrupt. Host admission `held` stops future Turns. It
   does not release an older pause receipt or cancel the current Turn.
-- Use `jobs_send` for Agent text or Process input/EOF and `jobs_cancel`
-  for supported exact targets. Neither grants arbitrary OS signals.
+- Model `jobs_send` takes `input: {text}` for a new Agent submission
+  (default ref `.`) or interactive Process stdin. Only a Process root
+  takes `input: {eof: true}`. Process input needs the independent
+  `process.input` grant. Optional `rev` compares before admission.
+  No `mode`, Turn, Graph or Node writes. A submission is not a Turn
+  start or a queue position. The host chooses scheduling.
+- Attached Control's typed Agent queue and Process requests, including
+  exact interactive nodes, are separate. Use `jobs_cancel` for supported
+  exact targets. Neither operation grants arbitrary OS signals.
 
 The Store upgrades Agent/Turn subscriptions on exclusive open. A pending
 notification is **not** proof that the recipient lacks the Input: a lost
@@ -878,8 +885,9 @@ let response = action.invoke_with_tool_read(port, request).await;
 Authorize the selected Process, complete request, child call ID and
 **full** output disclosure first. The [Turn status example](../../examples/process-extension-ts/turn-status.mts)
 uses a host-selected canonical Turn, not a model-selected Job or output
-tail. The native Jobs adapter pins its registrations at `aw-jobs-v1`,
-interface 1. A pin alone cannot run anything.
+tail. Native `jobs_get` and the other unchanged Jobs registrations retain
+`aw-jobs-v1`, interface 1. Only `jobs_send` now uses `aw-jobs-v2`,
+interface 2. A pin alone cannot run anything.
 
 - Select the exact native parent and distinct versioned Read leaf with
   `authorize_authored_read`. Both need their own current Actor grants.

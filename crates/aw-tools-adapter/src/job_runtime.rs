@@ -186,6 +186,15 @@ impl JobScope<'_> {
         Ok(())
     }
 
+    fn check_input(&self) -> Result<()> {
+        self.check_scope("Job input scope is no longer live")?;
+        self.check_peer("Job input Control authority is not live")?;
+        self.check_current(
+            "Job input scope is no longer live",
+            "Job input Control authority is not live",
+        )
+    }
+
     fn check_binding(&self, denied: &'static str) -> Result<()> {
         self.runtime
             .authority
@@ -434,8 +443,29 @@ impl JobCancelControl<'_> {
     }
 }
 
-/// Exact jobs_send and process.input grants retained across routing and queue
-/// waits. The original Process owner still performs asynchronous OS writes.
+/// Capture both grants before routing. Missing process.input must not
+/// authorize a Process write or prevent an ordinary Agent submission.
+pub(crate) struct JobInputGrant<'a> {
+    scope: JobScope<'a>,
+    process: Result<ToolCapabilitySnapshot>,
+}
+
+impl<'a> JobInputGrant<'a> {
+    pub(crate) fn check_agent(&self) -> Result<()> {
+        self.scope.check_input()
+    }
+
+    pub(crate) fn into_process(self) -> Result<JobSendControl<'a>> {
+        let control = JobSendControl {
+            scope: self.scope,
+            capability: self.process?,
+        };
+        control.check()?;
+        Ok(control)
+    }
+}
+
+/// The original Process owner still performs asynchronous OS writes.
 pub(crate) struct JobSendControl<'a> {
     scope: JobScope<'a>,
     capability: ToolCapabilitySnapshot,
@@ -443,19 +473,12 @@ pub(crate) struct JobSendControl<'a> {
 
 impl JobSendControl<'_> {
     pub(crate) fn check(&self) -> Result<()> {
-        self.scope
-            .check_scope("Job input scope is no longer live")?;
-        self.scope
-            .check_peer("Job input Control authority is not live")?;
+        self.scope.check_input()?;
         self.scope
             .runtime
             .authority
             .revalidate_capability(&self.scope.ctx.actor, &self.capability)
-            .map_err(|_| Error::Denied("process.input authority is no longer live"))?;
-        self.scope.check_current(
-            "Job input scope is no longer live",
-            "Job input Control authority is not live",
-        )
+            .map_err(|_| Error::Denied("process.input authority is no longer live"))
     }
 
     pub(crate) async fn send(
@@ -1066,11 +1089,11 @@ impl JobRuntime {
     }
 
     /// Retain both independent input grants before routing or an async wait.
-    pub(crate) fn send_control_scope<'a>(
+    pub(crate) fn input_grant<'a>(
         &'a self,
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
-    ) -> Result<JobSendControl<'a>> {
+    ) -> Result<JobInputGrant<'a>> {
         if ctx.effect != aw_agent_core::ToolEffect::Control {
             return Err(Error::Denied(
                 "Job input requires an admitted Control operation",
@@ -1084,10 +1107,10 @@ impl JobRuntime {
             "Job input scope is no longer live",
             "Job input Control authority is not live",
         )?;
-        let capability = input_capability(&self.authority, &ctx.actor)?;
-        let control = JobSendControl { scope, capability };
-        control.check()?;
-        Ok(control)
+        Ok(JobInputGrant {
+            scope,
+            process: input_capability(&self.authority, &ctx.actor),
+        })
     }
 
     /// Status access never grants retained-output access. Bind one read to the

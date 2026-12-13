@@ -210,17 +210,16 @@ pub enum SendJobRequest {
 }
 impl SendJobRequest {
     pub fn params(&self) -> Result<JobParams<'_>, ValidationError> {
-        let (reference, rev, mode, input) = match self {
+        let (reference, rev, input) = match self {
             Self::Queue { target, text, rev } => {
                 if text.is_empty() || text.contains('\0') {
                     return Err(ValidationError("invalid Agent queue text"));
                 }
-                (target.as_str(), rev, SendMode::Queue, JobInput::Text(text))
+                (target.as_str(), rev, JobInput::Text(text))
             }
             Self::Process { target, input, rev } => (
                 target.as_str(),
                 rev,
-                SendMode::Auto,
                 match input {
                     ProcessInput::Text { text } => JobInput::Text(text),
                     ProcessInput::Eof {} => JobInput::Eof,
@@ -235,7 +234,6 @@ impl SendJobRequest {
         Ok(JobParams::Send {
             reference,
             rev: rev.map(DecimalU64::get),
-            mode,
             input,
         })
     }

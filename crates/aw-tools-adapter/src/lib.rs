@@ -1029,8 +1029,9 @@ fn offer_job(
         context
             .policy
             .permit_host(context.actor.clone(), &spec.name, &spec.effect)?;
+        let version = tool.version()?;
         let tool = routed_tool(Arc::new(tool), context.router, context.catalog)?;
-        Ok(builder.versioned_tool(tool, ComponentVersion::new("aw-jobs-v1", 1)?))
+        Ok(builder.versioned_tool(tool, version))
     } else {
         Ok(builder)
     }

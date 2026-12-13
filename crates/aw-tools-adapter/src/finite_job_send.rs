@@ -1,7 +1,6 @@
 //! Typed finite Process input through the original Job, Process and replay owners.
 
 use crate::{
-    agent_jobs::AgentSendMode,
     finite_job_ack::append_finite_provenance,
     job_control,
     job_host::JobHost,
@@ -19,7 +18,7 @@ pub enum FiniteJobInput<'a> {
     Eof,
 }
 
-/// Finite Send uses the original Process input path, equivalent to mode=auto.
+/// Host Send admits Process roots and explicitly selected interactive nodes.
 /// Revision is an optional compare-and-act precondition; replay retains the
 /// complete original request and never repeats an uncertain input operation.
 #[derive(Clone, Copy, Debug)]
@@ -71,8 +70,8 @@ impl<'a> From<FiniteJobInput<'a>> for InputFingerprint<'a> {
     }
 }
 
-// Match the existing JSON map's lexical field order. Native Auto and None omit
-// mode/rev; the wire edge keeps its original absent/null/explicit distinctions.
+// Match the JSON map's lexical order. Native None omits rev; the model
+// keeps its original absent/null/explicit revision distinctions.
 #[derive(serde::Serialize)]
 struct SendFingerprint<'a> {
     input: InputFingerprint<'a>,
@@ -114,9 +113,11 @@ impl JobRuntime {
                 ToolOutput::error("unknown jobs_send outcome; do not retry automatically")
             }
             ControlReplayDecision::New(key) => {
-                let control = self.send_control_scope(ctx, &host);
+                let control = self
+                    .input_grant(ctx, &host)
+                    .and_then(|grant| grant.into_process());
                 return self
-                    .send_finite_claimed(ctx, &host, request, key, control, AgentSendMode::Auto)
+                    .send_finite_claimed(ctx, &host, request, key, control)
                     .await;
             }
         };
@@ -131,7 +132,9 @@ impl JobRuntime {
         receipt: ControlReplayReceipt,
     ) -> Result<ToolOutput> {
         if receipt.canonical_ref.is_some() {
-            let control = self.send_control_scope(ctx, host);
+            let control = self
+                .input_grant(ctx, host)
+                .and_then(|grant| grant.into_process());
             return self.replay_finite_send_with_scope(ctx, host, receipt, control);
         }
         // Static pre-effect refusals have no contextual target to resolve.
@@ -178,7 +181,6 @@ impl JobRuntime {
         request: FiniteJobSend<'_>,
         key: [u8; 32],
         control: Result<JobSendControl<'_>>,
-        mode: AgentSendMode,
     ) -> Result<ToolOutput> {
         request.validate()?;
         let budget = ctx.result_budget(self.result_limit())?;
@@ -211,18 +213,10 @@ impl JobRuntime {
                     self,
                     key,
                     Some(&canonical),
-                    Error::Denied("Graph jobs_send requires an interactive node ref"),
+                    Error::Denied("Graph roots do not accept jobs_send input"),
                 );
             }
         };
-        if mode != AgentSendMode::Auto {
-            return job_control::finish_control_error(
-                self,
-                key,
-                Some(&canonical),
-                Error::Denied("Process jobs_send supports only mode=auto"),
-            );
-        }
         let bytes = match request.input {
             FiniteJobInput::Text(text) => Some(text.as_bytes().to_vec()),
             FiniteJobInput::Eof => None,
