@@ -10,6 +10,7 @@ use rmcp::{model::ClientConfig, service::RunningService, RoleClient, ServiceExt}
 
 pub(super) struct ShellJobs {
     pub target: JournalAgent,
+    pub router: Arc<agent_jobs::Router>,
     pub caller: PrincipalId,
     pub origin: AgentRef,
     pub control: Arc<aw_host::Control<agent_jobs::Router>>,
@@ -114,6 +115,7 @@ impl ShellJobs {
         (
             Self {
                 target,
+                router,
                 caller,
                 origin,
                 control,
@@ -159,6 +161,7 @@ impl ShellJobs {
         drop(self.sdk);
         self.stdio.join().unwrap();
         self.target.slot.clear().unwrap();
+        drop(self.router);
         drop(self.control);
         drop(self.target);
 

@@ -2342,6 +2342,17 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **14 December, Action Process stop:** `Router::prepare_process_stop`
+    captures one running Process, original publication, `jobs_cancel` grant,
+    View and Control. The standalone Action gets only an invocation-local
+    alias and Applied request ID. The normal finite claim and handoff fence
+    the effect; inspect the host key on loss. Node: Graph/Node refusal,
+    revoke/regrant, substitution then correction, misleading text, success
+    and exit after the request. Attached SDK replay and cold reopen agreed
+    with both receipts; settlement was observed separately. No launch,
+    signal selection or new ledger. Locked/offline: 6 CLI Jobs, 2 Store,
+    28 adapter, 3 wire and 16 Node passed; strict affected Clippy, reduced
+    adapter, offline Deno, workspace format and scoped diff passed.
   - **13 December, synchronous ABI 3 callbacks:** same-task host calls
     share the enclosing deadlines, cancellation and at most 256 requests.
     Real peers verified depths 0–8, refusal before dispatch at 9, shared

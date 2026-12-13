@@ -121,16 +121,47 @@ impl SessionStore {
         writer_epoch: u64,
         exposure_generation: &str,
     ) -> Result<FiniteCancelClaim> {
+        self.finite_cancel_claim_with_authority(
+            caller,
+            origin,
+            key,
+            reference,
+            expected_revision,
+            writer_epoch,
+            exposure_generation,
+            None,
+        )
+    }
+
+    /// For deferred control, require the exact authority captured before the
+    /// callback. An existing operation is for host inspection, not delegation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finite_cancel_claim_with_authority(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        key: &str,
+        reference: &FiniteRef,
+        expected_revision: Option<u64>,
+        writer_epoch: u64,
+        exposure_generation: &str,
+        admitted: Option<FiniteControlAuthority>,
+    ) -> Result<FiniteCancelClaim> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let operation =
             self.finite_cancel_operation(&tx, caller, origin, key, reference, expected_revision)?;
         if operation.exists_in(&tx)? {
+            if admitted.is_some() {
+                return Err(Error::Conflict(
+                    "prior invocation; inspect the original operation",
+                ));
+            }
             return receipt_in(&tx, caller, &operation.origin_session, &operation.locator)
                 .map(FiniteCancelClaim::Replay);
         }
         let fence =
-            FiniteFence::claim_in(&tx, &operation, writer_epoch, exposure_generation, None)?;
+            FiniteFence::claim_in(&tx, &operation, writer_epoch, exposure_generation, admitted)?;
         db(tx.commit())?;
         Ok(FiniteCancelClaim::Fresh(PreparedFiniteCancel {
             operation,

@@ -851,7 +851,7 @@ authorization. The same task shares **limits only**: root depth 0, at
 most 8 nested levels, the earliest deadline and every enclosing
 cancellation. Each `ctx.*` request, even a refusal, costs one credit at
 every level (at most 256 for the root). No inherited setting, Actor
-grant or port. Host Event publication must remain standalone. Await
+grant or port. Host Event publication and Process stop must remain standalone. Await
 nested callbacks inline: a started child cannot resume outside that
 parent. Spawning a separate task is not a supported delegation mechanism;
 task-local limits do not grant or supervise detached work.
@@ -889,6 +889,34 @@ interface 1. A pin alone cannot run anything.
 
 This is not standalone Tool execution, inspection authority, a Process
 launch grant or a write/control port.
+
+### Request one host-approved Process stop
+
+For an explicitly trusted, standalone Action declaring only
+`process_control`, use the live `aw::agent_jobs::Router` bound to the
+original Actor and persistent Store:
+
+```rust,ignore
+let stop = router.prepare_process_stop(&origin, &process_ref, key.clone())?;
+let response = stop.invoke(&action, invocation).await;
+let original = client.operation(&key).await?;
+```
+
+Prepare against one running Process root on that Agent. Allow the peer
+to receive a fresh opaque alias and the **Applied request ID**, not a PID,
+canonical Job ref, operation key, output or stdin. No Graph, Node, Turn,
+launch or signal selection. The first request spends the offer even on
+mismatch. The original publisher, writer, disclosure, Control, Actor
+envelope and exact `jobs_cancel` grant must remain live. This host request
+targets the same Job without a revision precondition.
+
+The [Action](../../examples/process-extension-ts/stop-process.mts)
+can return arbitrary text or disappear. Check the original keyed
+`JobsCancel` receipt. Applied means the owner accepted a stop request,
+not that the Process or descendants exited. Observe settlement separately.
+A dropped wait can race the commit: never repeat on an absent or uncertain
+reply. The lower-level `invoke_with_process_stop` adapter only polls a
+trusted host’s lazy request; it provides no authorization of its own.
 
 ### Publish one host-prepared Event
 

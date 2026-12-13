@@ -77,6 +77,32 @@ impl ProcessAction {
         self.0.invoke(ctx.into(), input).await
     }
 
+    /// Lend one lazy stop request to this standalone Action. The trusted
+    /// host must verify a Process root, retain its exact native authority,
+    /// and use the original keyed Jobs owner. An Applied receipt records
+    /// intent, not exit. Inspect that operation even on a missing return.
+    pub async fn invoke_with_process_stop<'a>(
+        &self,
+        actor: &aw_agent_core::PrincipalId,
+        ctx: ProcessInvocation<'a>,
+        target: &'a aw_control::FiniteRef,
+        request: impl std::future::Future<Output = Result<aw_control::CancelReceipt>> + Send + 'a,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        if ctx.setting.is_some()
+            || ctx.nested_calls == 0
+            || self.0.declaration().requested_ports != [Port::ProcessControl]
+        {
+            return Err(Error::Denied(
+                "Process stop requires an isolated Action port",
+            ));
+        }
+        let (stop, input) = super::process_stop::Stop::new(target, request)?;
+        let mut call = ScopedProcessInvocation::from(ctx);
+        call.bind_caller(actor)?;
+        call.stop = Some(stop);
+        self.invoke(call, input).await
+    }
+
     /// Offer one exact native Read from an already executing Tool. The host
     /// authorizes disclosure of the pin, arguments, receipt ID and full output.
     /// Only the original Turn journal establishes whether the child ran.

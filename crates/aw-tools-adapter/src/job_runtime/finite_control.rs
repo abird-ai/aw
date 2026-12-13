@@ -145,6 +145,11 @@ impl FiniteControlGrant<'_> {
 }
 
 impl FiniteCancelGrant<'_> {
+    /// For comparison with an earlier offer, not authority to cancel.
+    pub fn binding(&self) -> &ToolBindingSnapshot {
+        &self.0.binding
+    }
+
     /// Authenticate the publication before entering the original Actor and ToolPolicy
     /// fences. The Store holds current writer and Control through the native intent.
     pub fn cancel<T>(

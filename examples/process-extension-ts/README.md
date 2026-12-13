@@ -133,6 +133,12 @@ Do not retry a lost reply: the host may already have recorded the Read.
 AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-cli --test jobs_list action_read:: -- --ignored
 ```
 
+[`stop-process.mts`](stop-process.mts) (`cleanup=demo.1`) uses
+`await ctx.process.stop(alias)` once. The [Jobs owner](../../.agents/docs/SDK.md#request-one-host-approved-process-stop)
+selects the running Process. The alias is local to the invocation; the
+returned receipt ID records a stop request, not exit. A missing Action
+return is not permission to retry. No launch, PID or signal API.
+
 [`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
 
 With `--select` (`choices=demo.2`), the separate `choose` Action asks

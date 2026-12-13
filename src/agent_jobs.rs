@@ -211,6 +211,8 @@ struct WakeAdmission {
 
 mod event_wakes;
 mod native_sources;
+mod process_stop;
+pub use process_stop::PreparedProcessStop;
 
 #[derive(Clone)]
 pub struct Router {
@@ -2336,45 +2338,18 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         operation_key: &str,
         stop: &aw_agent_core::CancellationToken,
     ) -> Result<aw_control::CancelReceipt> {
-        let origin = context.current_agent_ref();
-        let caller = context.caller();
         let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
         if reference.is_node() {
             return Err(FINITE_UNAVAILABLE);
         }
         let publication = self.own_finite_publication(store, context, &turn, stop)?;
-        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
-        let grant = publication
-            .host
-            .finite_cancel_grant(&publication.authority, caller, site)?;
-        grant.cancel(
-            reference,
-            publication.owner.bound_tool_controller(),
-            |provenance| publication.verify(provenance).map_err(private_finite_host),
-            |intent| {
-                if stop.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                match store.finite_cancel_claim(
-                    caller,
-                    origin,
-                    operation_key,
-                    reference,
-                    expected_revision,
-                    epoch,
-                    self.root_pages.generation(),
-                )? {
-                    aw_store::FiniteCancelClaim::Replay(receipt) => Ok(receipt),
-                    aw_store::FiniteCancelClaim::Fresh(claim) => claim.apply(|| {
-                        if stop.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        intent.apply(expected_revision)
-                    }),
-                }
-            },
-        )
+        publication.cancel(reference, expected_revision, operation_key, None, || {
+            if stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        })
     }
 
     fn supports_finite_send(

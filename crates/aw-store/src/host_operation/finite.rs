@@ -77,7 +77,8 @@ impl SessionStore {
         self.finite_control_authority(caller, origin, reference)
     }
 
-    fn finite_control_authority(
+    /// Capture the exact Control and disclosure generation before a deferred handoff.
+    pub fn finite_control_authority(
         &self,
         caller: &PrincipalId,
         origin: &str,

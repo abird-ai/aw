@@ -45,6 +45,7 @@ mod handler;
 #[cfg(feature = "native-ui")]
 mod interaction;
 mod model_read;
+mod process_stop;
 mod tool_call;
 mod tool_inspect;
 pub use action::{install_process_actions, ActionInvocation, ProcessAction};

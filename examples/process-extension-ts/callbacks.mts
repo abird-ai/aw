@@ -30,7 +30,14 @@ export function supportedReadPort(port: unknown): port is CallbackReadPort {
   return port === "settings_get" || port === "models_read" || port === "events_read" ||
     port === "tools_inspect";
 }
-const actionPorts = ["ui", "events_publish", "tools_set_visible", "tools_call", "models_select"] as const;
+const actionPorts = [
+  "ui",
+  "events_publish",
+  "tools_set_visible",
+  "tools_call",
+  "models_select",
+  "process_control",
+] as const;
 export type CallbackPort = CallbackReadPort | typeof actionPorts[number];
 function supports(role: string, port: unknown): port is CallbackPort {
   return supportedReadPort(port) || (role === "action" && actionPorts.some((p) => p === port));
@@ -67,6 +74,7 @@ export type CallbackContext = {
       output: { content: string; is_error: boolean; truncated: boolean };
     }>;
   };
+  process: { stop(alias: string): Promise<string> };
   settings: { get(key: string): Promise<Scalar> };
   models: { read(): Promise<ModelChoices>; select(model: string): Promise<void> };
   events: EventReadPort & {
@@ -365,6 +373,16 @@ async function drive(
           return request("tools_set_visible", "ctx.tools.set_visible", { tools }, (value) => {
             const echoed = toolList(value, "visible");
             check(echoed.length === tools.length && tools.every((p) => echoed.some((e) => samePin(p, e))));
+          });
+        },
+      },
+      process: {
+        stop(alias) {
+          const process = token(alias);
+          return request("process_control", "ctx.process.control", { process, action: "stop" }, (v) => {
+            const r = fields(v, "invocation", "process", "action", "receipt");
+            check(r.process === process && r.action === "stop");
+            return token(r.receipt);
           });
         },
       },

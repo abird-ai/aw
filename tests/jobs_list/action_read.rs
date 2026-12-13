@@ -3,6 +3,29 @@ use super::*;
 use aw_control::process_extension::{Body, Fault};
 use aw_extensions::{install_process_actions, Options, ProcessAction, ProcessInvocation};
 
+pub(super) async fn install(
+    registry: &ExtensionRegistry,
+    name: &str,
+    rev: &str,
+    file: &str,
+    extra: Option<&str>,
+) -> Result<Arc<ProcessAction>> {
+    let mut child_args = vec![format!(
+        "{name}={}/examples/process-extension-ts/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    )];
+    child_args.extend(extra.map(|arg| format!("{name}={arg}")));
+    let options = Options {
+        abi: Some(3),
+        processes: vec![format!("{name}={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec![format!("{name}={rev}")],
+        child_args,
+        ..Default::default()
+    };
+    let actions = install_process_actions(registry, registry.revision()?, &options).await?;
+    registry.snapshot()?.action(&actions[0])
+}
+
 struct Summary {
     name: &'static str,
     effect: ToolEffect,
@@ -58,24 +81,8 @@ async fn action_reads_one_selected_turn_through_the_original_actor_and_journal()
     let mut caller = JournalAgent::start(&root, &store, &actor, router, script.clone()).await;
     let target = format!("{}/t:1", agent_ref(&caller.binding));
     let registry = ExtensionRegistry::new();
-    let install = async |name: &str, rev: &str, file: &str, extra: Option<&str>| {
-        let mut child_args = vec![format!(
-            "{name}={}/examples/process-extension-ts/{file}",
-            env!("CARGO_MANIFEST_DIR")
-        )];
-        child_args.extend(extra.map(|arg| format!("{name}={arg}")));
-        let options = Options {
-            abi: Some(3),
-            processes: vec![format!("{name}={}", std::env::var("AW_NODE").unwrap())],
-            pins: vec![format!("{name}={rev}")],
-            child_args,
-            ..Default::default()
-        };
-        let actions = install_process_actions(&registry, registry.revision()?, &options).await?;
-        registry.snapshot()?.action(&actions[0])
-    };
-    let timeline = install("timeline", "demo.1", "turn-status.mts", None).await?;
-    let probe = install("probe", "v1", "sdk.test.mjs", Some("read-probe")).await?;
+    let timeline = install(&registry, "timeline", "demo.1", "turn-status.mts", None).await?;
+    let probe = install(&registry, "probe", "v1", "sdk.test.mjs", Some("read-probe")).await?;
     let input = Body::new(json!({
         "tool":{"owner":"trusted-host","role":"tool","id":"jobs_get","revision":"aw-jobs-v1","contract_version":1},
         "arguments":{"ref":target}

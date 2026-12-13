@@ -33,6 +33,7 @@ pub struct ScopedProcessInvocation<'a> {
     pub(super) caller: Option<PrincipalId>,
     pub(super) models: Option<Models<'a>>,
     pub(super) tools: Option<super::tool_inspect::ToolRead<'a>>,
+    pub(super) stop: Option<super::process_stop::Stop<'a>>,
     #[cfg(feature = "native-ui")]
     pub(super) ui: Option<aw_agent_core::extension_registry::authoring::ui::Interaction<'a>>,
     #[cfg(feature = "store-events")]
@@ -47,6 +48,7 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
             caller: None,
             models: None,
             tools: None,
+            stop: None,
             #[cfg(feature = "native-ui")]
             ui: None,
             #[cfg(feature = "store-events")]
@@ -70,6 +72,14 @@ impl ScopedProcessInvocation<'_> {
             }
         }
     }
+}
+
+pub(super) fn nonce(prefix: &str) -> Result<Token> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| Error::Unavailable("cannot mint callback invocation scope"))?;
+    Token::new(format!("{prefix}:{:032x}", u128::from_be_bytes(bytes)))
+        .map_err(|_| Error::Protocol("invalid callback nonce"))
 }
 
 pub(super) fn fault_frame(id: Token, error: Fault) -> Result<Vec<u8>> {
@@ -184,6 +194,9 @@ impl Callback {
             return Err(Error::Limit("invalid callback invocation budget"));
         }
         let frame = Frame::enter(ctx)?;
+        if frame.depth != 0 && call.stop.is_some() {
+            return Err(Error::Denied("Process stop requires a standalone Action"));
+        }
         #[cfg(feature = "store-events")]
         if frame.depth != 0 && call.publication.is_some() {
             return Err(Error::Denied(
@@ -209,17 +222,13 @@ impl Callback {
                 .validate()
                 .map_err(|_| Error::Denied("invalid released setting"))?;
         }
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce)
-            .map_err(|_| Error::Unavailable("cannot mint callback invocation scope"))?;
         let id = self.client.next_id.load(Ordering::Relaxed);
         let request = Request {
             v: wire::ABI,
             id: Token::new(format!("h:{id}")).expect("bounded host ID"),
             call: Call::Host(HostCall::Invoke(Invoke {
                 definition: self.declaration.definition.clone(),
-                invocation: Token::new(format!("i:{:032x}", u128::from_be_bytes(nonce)))
-                    .expect("bounded invocation nonce"),
+                invocation: nonce("i")?,
                 budget: Budget {
                     remaining_ms: remaining as u32,
                     nested_calls: ctx.nested_calls,
@@ -263,6 +272,7 @@ impl Callback {
             base: ctx,
             mut models,
             mut tools,
+            mut stop,
             #[cfg(feature = "native-ui")]
             mut ui,
             #[cfg(feature = "store-events")]
@@ -351,6 +361,19 @@ impl Callback {
                             page.reply(request.id, invocation.clone(), *limit, &ctx)
                                 .await?
                         }
+                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                    }
+                }
+                PortCall::ProcessControl {
+                    invocation,
+                    process,
+                    action: wire::ProcessAction::Stop,
+                } if invoke
+                    .check_port(&call, &self.declaration, &[Port::ProcessControl])
+                    .is_ok() =>
+                {
+                    match stop.take() {
+                        Some(release) => release.reply(request.id, invocation, process).await?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }

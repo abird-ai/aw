@@ -8,6 +8,129 @@ use aw_control::{
 use finite_control::ShellJobs;
 
 #[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn action_stop_keeps_process_authority_and_the_original_durable_receipt() -> Result<()> {
+    use aw_control::process_extension::Fault;
+    let definitions = ExtensionRegistry::new();
+    let stop =
+        action_read::install(&definitions, "cleanup", "demo.1", "stop-process.mts", None).await?;
+    let probe = action_read::install(
+        &definitions,
+        "probe",
+        "v1",
+        "sdk.test.mjs",
+        Some("stop-probe"),
+    )
+    .await?;
+    let cancellation = CancellationToken::new();
+    let call = || aw_extensions::ProcessInvocation {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancellation: &cancellation,
+        nested_calls: 2,
+        setting: None,
+    };
+    for lose in [false, true] {
+        let root = Temp::empty();
+        let state = Temp::empty();
+        let (mut attached, mut jobs) = ShellJobs::open(&root, &state, "exec sleep 30", false).await;
+        let (graph, graph_version) = jobs.pop().unwrap();
+        let (process, version) = jobs.pop().unwrap();
+        let target = &process.job_ref;
+        let key = OperationKey::new("action-stop").unwrap();
+        let prepare = |job| {
+            attached
+                .router
+                .prepare_process_stop(&attached.origin, job, key.clone())
+        };
+        assert!(prepare(&graph.job_ref).is_err());
+        let node = process.node(1).unwrap();
+        assert!(prepare(&node).is_err());
+
+        if !lose {
+            let stale = prepare(target)?;
+            attached.target.agent.revoke_registered_source_tool(
+                &attached.caller,
+                "jobs_cancel",
+                &ToolSource::trusted_host(),
+            )?;
+            assert!(prepare(target).is_err());
+            attached
+                .target
+                .agent
+                .permit_registered_host_tool(attached.caller.clone(), "jobs_cancel")?;
+            assert_eq!(
+                stale.invoke(&stop, call()).await?,
+                Err(Fault::PermissionDenied)
+            );
+            // Substitution spends the release, not just a request credit.
+            assert_eq!(
+                prepare(target)?
+                    .invoke(&probe, call())
+                    .await?
+                    .unwrap()
+                    .get(),
+                "stopped"
+            );
+            assert!(attached
+                .sdk
+                .operation(&key)
+                .await
+                .unwrap()
+                .operation
+                .is_none());
+            let (id, _) = attached.target.host.resolve_job_ref(target.as_str())?;
+            assert_eq!(
+                attached.target.host.manager().get(&id).unwrap().stop_reason,
+                None
+            );
+        }
+        let result = prepare(target)?
+            .invoke(if lose { &probe } else { &stop }, call())
+            .await;
+        let Some(OperationView::JobsCancel(receipt)) =
+            attached.sdk.operation(&key).await.unwrap().operation
+        else {
+            panic!("expected original finite cancellation")
+        };
+        assert_eq!(receipt.target.as_str(), target.as_str());
+        assert_eq!(receipt.state, ControlState::Applied);
+        if lose {
+            assert!(matches!(result, Err(Error::Transport(_))));
+            assert!(!probe.is_available());
+        } else {
+            assert_eq!(result?.unwrap().get(), &receipt.request_id);
+        }
+        assert!(matches!(prepare(target), Err(Error::Conflict(_))));
+        let cancel = CancelJobRequest {
+            target: target.clone().into(),
+            expected_revision: None,
+        };
+        assert_eq!(
+            attached.sdk.jobs_cancel(key.clone(), cancel).await.unwrap(),
+            receipt
+        );
+        attached.settled(target, version).await;
+        // The separate Graph is still controlled only by its ordinary owner.
+        attached
+            .sdk
+            .jobs_cancel(
+                OperationKey::new("cleanup-graph").unwrap(),
+                CancelJobRequest {
+                    target: graph.job_ref.clone().into(),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        attached.settled(&graph.job_ref, graph_version).await;
+        attached
+            .assert_reopened(&state, vec![(key, OperationView::JobsCancel(receipt))])
+            .await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancel_listed_process_and_graph_recovers_the_original_receipt() {
     let root = Temp::empty();
     let state = Temp::empty();

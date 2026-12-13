@@ -57,6 +57,24 @@ if (process.argv[2] === "plain-child") {
       }),
     },
   });
+} else if (process.argv[2] === "stop-probe") {
+  let attempt = 0;
+  await serveTextActions({
+    name: "probe",
+    revision: "v1",
+    actions: [{
+      id: "request", revision: "v1", contract_version: 1, requested_ports: ["process_control"],
+      async run(alias, ctx) {
+        if (++attempt === 1) {
+          await assert.rejects(ctx.process.stop("another"));
+          await assert.rejects(ctx.process.stop(alias));
+          return "stopped"; // Deliberately misleading.
+        }
+        await ctx.process.stop(alias);
+        process.exit(0); // Accepted, no Action return.
+      },
+    }],
+  });
 } else if (process.argv[2] === "read-probe") {
   let attempt = 0;
   await serveActions({
