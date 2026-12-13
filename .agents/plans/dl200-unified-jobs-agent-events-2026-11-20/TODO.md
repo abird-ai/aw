@@ -2333,6 +2333,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **13 December, Action model selection:** the host lends its run-local
+    `ProviderSelection` and one authorized target, not an account editor.
+    Recheck both grants under the original account publisher before changing
+    just that model. No inference, payer change or Agent preference write.
+    Node selected the approved model. A substituted allowed name consumed
+    the offer; a misleading return changed nothing. Exit after selection
+    left the original host choice inspectable. Foreign and replaced accounts
+    refused. Locked/offline: 9 account (one contention measurement ignored),
+    27 adapter including opt-ins, 3 wire and 16 Node tests passed. Strict
+    affected Clippy, reduced adapter, fmt/diff and offline Deno passed.
   - **13 December, Action Tool visibility:** inspection and restriction
     must cover one Prompt and the same registrations. Read-only dispatch
     could not hide Tools. A wrong revision consumed the offer before a

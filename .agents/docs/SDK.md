@@ -824,6 +824,17 @@ undo a restriction. Inspect the native view before continuing.
 
 For `ctx.models.read()`, the host can pass `invocation.with_models(&caller, &current, &alternatives)?` to `ProcessAction::invoke` or `ProcessHandler::invoke`. Supply the authenticated caller and explicitly selected leases from one account registration. This releases at most 32 distinct ABI labels, current model first. Each nested read checks the declaration and original live grant again. Revocation or same-name replacement denies a previously prepared release. A plain invocation exposes no models. The [model choices peer](../../examples/process-extension-ts/model-choices.mts) gets names and the selected name only—not account metadata, `models_select`, or inference authority. The [`ready` Handler](../../examples/process-extension-ts/ready.mts) (`--with-models`, `ready=demo.4`) reads the same projection alongside a separately released Event count. Neither reading the names nor returning the count settles its Store receipt.
 
+For one **run-local** choice, use
+`action.invoke_with_model_selection(&actor, invocation, &mut run, &target)`.
+Both values are existing `ProviderSelection` leases. Authorize disclosure
+of the target label as Action input and the change separately from reads.
+The first `ctx.models.select(name)` consumes the offer even on mismatch.
+`run.try_change_model(&target)` checks the original account registration,
+Actor, payer and both model grants at the change. It never registers a
+model, changes Agent defaults, calls a provider or authorizes inference.
+Inspect `run` after a missing or misleading result; a failed Action can
+follow a successful choice. Revalidate before use.
+
 With the optional `aw-extensions/store-events` feature, use `ReleasedEventPage::new(&store, &registry.event_types(), &key, &caller, &agent, checkpoint, limit)?` and pass `invocation.with_event_page(page)` to `invoke`. Select a version-pinned `EventKey<serde_json::Value>`, an exact Agent and a checkpoint from its native typed reader. This releases **one read of the full authorized typed payloads** to the selected child, not a field mask. The peer must declare `events_read` and ask for the exact Event pin and starting checkpoint within the host’s row limit. Rows come from the Store at read time. An unused release does not keep the Store or its `owner.lock` open. If the original Store closes, the peer receives `unavailable`, even if a new owner has reopened the same directory. To continue after an ordinary reopen, authorize a fresh release using a still-valid typed checkpoint. A later ACL regrant or same-name reinstall does not revive a release. No `now`/`earliest` baseline, live wait, publish or ACK; another page requires another explicit release. This feature is off by default.
 
 Event checkpoints identify a durable schema, not the codec implementation revision. After a compatible codec replacement, the same checkpoint can replay the original row IDs. The release must use the current registration, and the peer must request its exact component pin. Changing the schema version makes the old checkpoint stale.

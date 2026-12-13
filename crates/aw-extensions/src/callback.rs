@@ -1,5 +1,5 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
-use super::{discovery, model_read::ModelRead, Client, Error, Io, Options, Result};
+use super::{discovery, model_read::Models, Client, Error, Io, Options, Result};
 use aw_agent_core::{CancellationToken, ExtensionRegistry, PrincipalId};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
@@ -29,7 +29,7 @@ pub struct ProcessInvocation<'a> {
 pub struct ScopedProcessInvocation<'a> {
     pub(super) base: ProcessInvocation<'a>,
     pub(super) caller: Option<PrincipalId>,
-    pub(super) models: Option<ModelRead<'a>>,
+    pub(super) models: Option<Models<'a>>,
     pub(super) tools: Option<super::tool_inspect::ToolRead<'a>>,
     #[cfg(feature = "native-ui")]
     pub(super) ui: Option<aw_agent_core::extension_registry::authoring::ui::Interaction<'a>>,
@@ -245,7 +245,7 @@ impl Callback {
     ) -> Result<std::result::Result<Body, Fault>> {
         let ScopedProcessInvocation {
             base: ctx,
-            models,
+            mut models,
             mut tools,
             #[cfg(feature = "native-ui")]
             mut ui,
@@ -375,13 +375,17 @@ impl Callback {
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }
-                PortCall::ModelsRead { invocation }
+                PortCall::ModelsRead { .. } | PortCall::ModelsSelect { .. }
                     if invoke
-                        .check_port(&call, &self.declaration, &[Port::ModelsRead])
+                        .check_port(
+                            &call,
+                            &self.declaration,
+                            &[Port::ModelsRead, Port::ModelsSelect],
+                        )
                         .is_ok() =>
                 {
-                    match &models {
-                        Some(models) => models.reply(request.id, invocation)?,
+                    match &mut models {
+                        Some(models) => models.reply(request.id, &call)?,
                         None => fault_frame(request.id, Fault::PermissionDenied)?,
                     }
                 }

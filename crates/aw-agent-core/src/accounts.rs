@@ -483,14 +483,28 @@ impl ProviderSelection {
     /// Both leases must remain authorized in one current owner snapshot. This
     /// publishes no permissions and invokes no provider method.
     pub fn validate_model_change_from(&self, original: &Self) -> Result<()> {
+        let current = original.pool.state.current().map_err(registry_error)?;
+        self.validate_model_pair(original, &current.value)
+    }
+
+    /// Change this caller's run-local choice under the original live grant.
+    /// No Agent default, other selection, account or provider is changed.
+    pub fn try_change_model(&mut self, target: &Self) -> Result<()> {
+        target.pool.state.try_with_latest(|current| {
+            target.validate_model_pair(self, &current.value)?;
+            self.identity.model.clone_from(&target.identity.model);
+            Ok(())
+        })
+    }
+
+    fn validate_model_pair(&self, original: &Self, state: &PoolState) -> Result<()> {
         if !self.same_account_registration(original) {
             return Err(Error::Denied(
                 "native route requires the original account registration",
             ));
         }
-        let current = original.pool.state.current().map_err(registry_error)?;
-        validate_selection(&current.value, &original.identity)?;
-        validate_selection(&current.value, &self.identity)?;
+        validate_selection(state, &original.identity)?;
+        validate_selection(state, &self.identity)?;
         Ok(())
     }
 
@@ -778,6 +792,11 @@ mod publication_tests {
         assert!(unauthorized.same_account_registration(&original));
         assert!(unauthorized.validate_model_change_from(&original).is_err());
         assert!(next.validate_model_change_from(&unauthorized).is_err());
+        let mut running = original.clone();
+        assert!(running.try_change_model(&unauthorized).is_err());
+        assert!(running.same_selection(&original));
+        running.try_change_model(&next).unwrap();
+        assert!(running.same_selection(&next));
         assert_eq!(pool.state.current().unwrap().generation, generation);
         assert!(pool.select(&actor, "main", "not-authorized").is_err());
 
@@ -789,6 +808,9 @@ mod publication_tests {
         assert!(next.validate_model_change_from(&original).is_err());
         assert!(next.validate_model_change_from(&fresh_original).is_err());
         assert!(fresh_next.validate_model_change_from(&original).is_err());
+        assert!(running.try_change_model(&original).is_err());
+        assert!(running.try_change_model(&fresh_original).is_err());
+        assert!(running.same_selection(&next));
         fresh_next
             .validate_model_change_from(&fresh_original)
             .unwrap();

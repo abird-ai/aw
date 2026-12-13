@@ -22,6 +22,19 @@ while IFS= read -r root; do
     previous=$scope
     ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
     case $root in
+        *'"input":"review"'*)
+            model=hidden
+            for reqid in c:1 c:2; do
+                printf '{"v":3,"id":"%s","method":"ctx.models.select","params":{"invocation":"%s","model":"%s"}}\n' "$reqid" "$scope" "$model"
+                IFS= read -r reply || exit 1
+                case $reply in *'"ok":false,"error":"permission_denied"'*) :;; *) exit 1;; esac
+                model=review
+            done
+            printf '{"v":3,"id":"%s","ok":true,"result":"review"}\n' "$host"; continue;;
+        *'"input":"work"'*)
+            printf '{"v":3,"id":"c:1","method":"ctx.models.select","params":{"invocation":"%s","model":"work"}}\n' "$scope"
+            IFS= read -r reply || exit 1
+            exit 0;;
         *'"input":"substitute-pin"'*)
             pins='[{"owner":"metrics","role":"tool","id":"count","revision":"r1","contract_version":1}]'
             for reqid in c:1 c:2; do

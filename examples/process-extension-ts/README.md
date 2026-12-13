@@ -118,6 +118,12 @@ read release cannot hide anything. Nothing here changes callability.
 
 [`model-choices.mts`](model-choices.mts) requests `models_read` for its `list` Action. `await ctx.models.read()` returns `{models, selected}` for the names explicitly released to this invocation. Without a release (or after the original grant changes), the read is refused. It does not enumerate accounts, change selection or call a provider. Pin `choices=demo.1` for discovery.
 
+With `--select` (`choices=demo.2`), the separate `choose` Action asks
+`ctx.models.select(model)` for the one model label released as its input.
+Only `invoke_with_model_selection` supplies that permission. The host's
+selection for this run is authoritative, not the text the Action returns.
+No model list, account access, default edit or provider call.
+
 [`event-counts.mts`](event-counts.mts) (`counts=demo.1`) accepts a starting checkpoint as text. Its `read` Action calls `ctx.events.read(eventPin, after, 1)` and returns `{cursor, events: [{id, data}]}`. The Rust host needs `aw-extensions/store-events` and a `ReleasedEventPage` for that exact pin, Actor, Agent and checkpoint. A returned cursor is not a grant for another page. This is a read of the authorized typed stream, not a Handler delivery or ACK.
 
 With `event-counts.mts --publish` (`counts=demo.5`), `record` requests only

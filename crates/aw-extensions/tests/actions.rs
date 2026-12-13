@@ -737,7 +737,7 @@ async fn models_read_releases_only_named_choices_under_the_original_live_grant()
         .unwrap();
     let foreign = peer.select(&alice, "private-account", "review").unwrap();
     assert!(matches!(
-        call().with_models(&alice, &current, &[foreign]),
+        call().with_models(&alice, &current, std::slice::from_ref(&foreign)),
         Err(Error::Denied(_))
     ));
     assert!(matches!(
@@ -777,6 +777,57 @@ async fn models_read_releases_only_named_choices_under_the_original_live_grant()
         serde_json::from_str::<Value>(output.get().as_str().unwrap()).unwrap(),
         json!({"models":["work","review"],"selected":"work"})
     );
+    let mut opts = opts;
+    opts.pins[0] = "choices=demo.2".into();
+    opts.child_args.push("choices=--select".into());
+    let root = ExtensionRegistry::new();
+    let keys = install_process_actions(&root, 0, &opts).await.unwrap();
+    let choose = root.snapshot().unwrap().action(&keys[0]).unwrap();
+    let mut run = current.clone();
+    assert_eq!(
+        choose.invoke(release(), input("review")).await.unwrap(),
+        Err(Fault::PermissionDenied)
+    );
+    let bob = PrincipalId::new("bob").unwrap();
+    for (actor, target) in [(&bob, &review), (&alice, &foreign)] {
+        assert!(matches!(
+            choose
+                .invoke_with_model_selection(actor, call(), &mut run, target)
+                .await,
+            Err(Error::Denied(_))
+        ));
+    }
+    // Even an allowed third model is not the chosen target. The peer
+    // then retries the right name and lies about success in its result.
+    let two = ActionInvocation {
+        nested_calls: 2,
+        ..call()
+    };
+    let claimed = peers[0]
+        .invoke_with_model_selection(&alice, two, &mut run, &review)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.get(), "review");
+    assert!(run.same_selection(&current));
+    let result = choose
+        .invoke_with_model_selection(&alice, call(), &mut run, &review)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.get(), "review");
+    assert!(run.same_selection(&review));
+    assert_eq!(current.identity().model, "work");
+    // The child exits after the nested commit, before the root reply.
+    assert!(matches!(
+        peers[0]
+            .invoke_with_model_selection(&alice, call(), &mut run, &current)
+            .await,
+        Err(Error::Transport(_))
+    ));
+    assert!(run.same_selection(&current));
+    assert!(!peers[0].is_available());
+
     let stale = release();
     accounts.revoke("private-account").unwrap();
     accounts
@@ -790,6 +841,15 @@ async fn models_read_releases_only_named_choices_under_the_original_live_grant()
     let fresh = accounts
         .select(&alice, "private-account", "review")
         .unwrap();
+    for target in [&review, &fresh] {
+        assert!(matches!(
+            choose
+                .invoke_with_model_selection(&alice, call(), &mut run, target)
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert!(run.same_selection(&current));
+    }
     let output = list
         .invoke(call().with_models(&alice, &fresh, &[]).unwrap(), input(""))
         .await

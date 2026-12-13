@@ -77,6 +77,35 @@ impl ProcessAction {
         self.0.invoke(ctx.into(), input).await
     }
 
+    /// Release one target model name as Action input and authorize one
+    /// matching request against the host's run-local selection. After a
+    /// lost reply inspect `current`; never infer the choice from Action text.
+    pub async fn invoke_with_model_selection<'a>(
+        &self,
+        actor: &aw_agent_core::PrincipalId,
+        ctx: ProcessInvocation<'a>,
+        current: &'a mut aw_agent_core::ProviderSelection,
+        target: &'a aw_agent_core::ProviderSelection,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        if ctx.setting.is_some()
+            || ctx.nested_calls == 0
+            || !self
+                .0
+                .declaration()
+                .requested_ports
+                .contains(&Port::ModelsSelect)
+        {
+            return Err(Error::Denied(
+                "model selection requires an Action port and call credit without settings",
+            ));
+        }
+        let (selection, input) = super::model_read::Models::selection(actor, current, target)?;
+        let mut call = ScopedProcessInvocation::from(ctx);
+        call.bind_caller(actor)?;
+        call.models = Some(selection);
+        self.invoke(call, input).await
+    }
+
     /// Allow one narrowing of this Prompt's visible Tool set. Both native
     /// permissions must cover the same registrations in the same preparation.
     /// The host authorizes disclosure of visible pins and hiding any of them.

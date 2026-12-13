@@ -1,7 +1,9 @@
-//! Per-invocation model names, never a provider catalog, route or selection grant.
+//! Disclose model names or change one host-owned run selection. Never invoke a provider.
 use super::{discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation};
 use aw_agent_core::{PrincipalId, ProviderSelection};
-use aw_control::process_extension::{self as wire, Fault, ModelsReadReply, Reply, Token};
+use aw_control::process_extension::{
+    self as wire, Body, Fault, ModelsReadReply, ModelsSelectReply, PortCall, Reply, Token,
+};
 
 impl<'a> ProcessInvocation<'a> {
     /// Release only these model names to this callback. All selections must be
@@ -34,48 +36,100 @@ impl<'a> ScopedProcessInvocation<'a> {
             return Err(Error::Limit("too many released model choices"));
         }
         current.revalidate()?;
-        let token = |s: &ProviderSelection| {
-            Token::new(s.identity().model.as_str())
-                .map_err(|_| Error::Denied("released model is not an ABI 3 label"))
-        };
         let mut names = Vec::with_capacity(alternatives.len() + 1);
-        names.push(token(current)?);
+        names.push(label(current)?);
         for other in alternatives {
             other.validate_model_change_from(current)?;
-            let name = token(other)?;
+            let name = label(other)?;
             if names.contains(&name) {
                 return Err(Error::Denied("duplicate released model"));
             }
             names.push(name);
         }
-        self.models = Some(ModelRead { current, names });
+        self.models = Some(Models::Read { current, names });
         Ok(self)
     }
 }
 
-pub(super) struct ModelRead<'a> {
-    current: &'a ProviderSelection,
-    // Current first, followed by the host's explicitly selected alternatives.
-    names: Vec<Token>,
+pub(super) enum Models<'a> {
+    Read {
+        current: &'a ProviderSelection,
+        // Current first, followed by the host's explicitly selected alternatives.
+        names: Vec<Token>,
+    },
+    Select {
+        current: &'a mut ProviderSelection,
+        target: Option<&'a ProviderSelection>,
+    },
 }
-impl ModelRead<'_> {
-    pub(super) fn reply(&self, id: Token, invocation: &Token) -> Result<Vec<u8>> {
-        // Release a bounded frame under the original grant fence. Never hold
-        // the account owner across Process I/O or call a provider here.
-        let allowed = self.current.try_while_authorized(|| {
-            discovery::frame(&Reply {
-                v: wire::ABI,
-                id: id.clone(),
-                ok: true,
-                result: Some(ModelsReadReply {
-                    invocation: invocation.clone(),
-                    models: self.names.clone(),
-                    selected: Some(self.names[0].clone()),
+
+fn label(s: &ProviderSelection) -> Result<Token> {
+    Token::new(s.identity().model.as_str())
+        .map_err(|_| Error::Denied("released model is not an ABI 3 label"))
+}
+
+impl<'a> Models<'a> {
+    pub(super) fn selection(
+        actor: &PrincipalId,
+        current: &'a mut ProviderSelection,
+        target: &'a ProviderSelection,
+    ) -> Result<(Self, Body)> {
+        if actor != &current.identity().actor {
+            return Err(Error::Denied("model release belongs to another caller"));
+        }
+        target.validate_model_change_from(current)?;
+        let name = label(target)?;
+        let input = Body::new(name.as_str().into())
+            .map_err(|_| Error::Limit("model name exceeds Action input bound"))?;
+        Ok((
+            Self::Select {
+                current,
+                target: Some(target),
+            },
+            input,
+        ))
+    }
+
+    pub(super) fn reply(&mut self, id: Token, call: &PortCall) -> Result<Vec<u8>> {
+        let result = match (self, call) {
+            (Self::Read { current, names }, PortCall::ModelsRead { invocation }) => current
+                .try_while_authorized(|| {
+                    discovery::frame(&Reply {
+                        v: wire::ABI,
+                        id: id.clone(),
+                        ok: true,
+                        result: Some(ModelsReadReply {
+                            invocation: invocation.clone(),
+                            models: names.clone(),
+                            selected: Some(names[0].clone()),
+                        }),
+                        error: None,
+                    })
                 }),
-                error: None,
-            })
-        });
-        match allowed {
+            (Self::Select { current, target }, PortCall::ModelsSelect { invocation, model }) => {
+                let Some(target) = target
+                    .take()
+                    .filter(|t| t.identity().model == model.as_str())
+                else {
+                    return super::callback::fault_frame(id, Fault::PermissionDenied);
+                };
+                // Prepare the bounded reply before committing. No account
+                // lock across serialization, Process I/O or provider calls.
+                let frame = discovery::frame(&Reply {
+                    v: wire::ABI,
+                    id: id.clone(),
+                    ok: true,
+                    result: Some(ModelsSelectReply {
+                        invocation: invocation.clone(),
+                        model: model.clone(),
+                    }),
+                    error: None,
+                })?;
+                current.try_change_model(target).map(|()| frame)
+            }
+            _ => return super::callback::fault_frame(id, Fault::PermissionDenied),
+        };
+        match result {
             Err(Error::Denied(_)) => super::callback::fault_frame(id, Fault::PermissionDenied),
             Err(Error::Conflict(_) | Error::Storage(_)) => {
                 super::callback::fault_frame(id, Fault::Unavailable)
