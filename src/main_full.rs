@@ -2730,7 +2730,7 @@ fn run_agent_with_shell_containment(
 
     #[cfg(feature = "workspace")]
     let mut native_sandbox_definitions = None;
-    let mut signing_definitions = None;
+    let mut rpc_definitions = None;
     let mut store = if !using_jsonl
         && (managing
             || (local_single_web && directory.is_some())
@@ -2751,10 +2751,9 @@ fn run_agent_with_shell_containment(
                 .as_ref()
                 .map(|_| definitions.sandbox_drivers());
         }
-        signing_definitions = args
-            .rpc_signing_vault_root
-            .as_ref()
-            .map(|_| definitions.vault_providers());
+        if args.rpc_source_metadata_approval.is_some() || args.rpc_signing_vault_root.is_some() {
+            rpc_definitions = Some(definitions);
+        }
         Some(store)
     } else {
         None
@@ -4005,8 +4004,13 @@ fn run_agent_with_shell_containment(
                 host.source_construction = args.source_construction;
                 host.source_retention = args.source_retention;
             }
+            let definitions = || {
+                rpc_definitions
+                    .as_ref()
+                    .ok_or(Error::Unavailable("RPC startup definitions missing"))
+            };
             if let Some(path) = args.rpc_source_metadata_approval {
-                host.attach_rpc_source_metadata(&path)?;
+                host.attach_rpc_source_metadata(definitions()?, &path)?;
             }
             #[cfg(feature = "workspace")]
             if let Some(path) = args.rpc_sandbox_source_approval {
@@ -4014,8 +4018,7 @@ fn run_agent_with_shell_containment(
             }
             if let Some(root) = args.rpc_signing_vault_root {
                 host.attach_rpc_signing_vault(
-                    signing_definitions
-                        .ok_or(Error::Unavailable("Vault startup definitions missing"))?,
+                    definitions()?.vault_providers(),
                     &root,
                     args.rpc_signing_broker_entry.as_deref(),
                 )?;
@@ -4485,7 +4488,7 @@ struct StdioAgentStatePort {
     caller: aw::PrincipalId,
     current_agent_ref: String,
     current_project_ref: String,
-    source_metadata: Option<std::sync::Arc<source_metadata::ApprovalFile>>,
+    source_metadata: Option<std::sync::Arc<view_projection::SourceView>>,
 }
 
 /// One explicitly activated, exact-Agent host capability. The registered
@@ -4674,7 +4677,7 @@ struct StdioSandboxPort {
     store: SessionStore,
     caller: aw::PrincipalId,
     current_project_ref: String,
-    source_metadata: Option<std::sync::Arc<source_metadata::ApprovalFile>>,
+    source_metadata: Option<std::sync::Arc<view_projection::SourceView>>,
 }
 
 fn agent_ref_text<'a>(
@@ -4923,7 +4926,7 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 let names = view_projection::include(&params, false)?;
                 let reference = agent_ref_text(&params, "ref", false)?.unwrap_or(".");
                 let snapshot = agents.get(&context, reference)?;
-                view_projection::append(agent_snapshot_value(&snapshot), &names, &())
+                view_projection::append_agent(agent_snapshot_value(&snapshot), &names)
             }
             "agent_edit" => {
                 let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
@@ -5129,9 +5132,10 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                 // The existing optional inline identity projection is best
                 // effort. Never replace the authorized core page with an
                 // approval error or a page read at a different revision.
-                if let Some(file) = &self.source_metadata {
+                if let Some(view) = &self.source_metadata {
                     if let Ok(approval) =
-                        file.read(&self.store, &self.caller, &self.current_project_ref)
+                        view.file
+                            .read(&self.store, &self.caller, &self.current_project_ref)
                     {
                         if let Ok(views) = self.store.checkpoint_list_with_source_metadata(
                             &self.caller,
@@ -5168,7 +5172,7 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                     store: &self.store,
                     actor: &self.caller,
                     project: &self.current_project_ref,
-                    approval: self.source_metadata.as_deref(),
+                    view: self.source_metadata.as_deref(),
                 }
                 .render(
                     &snapshot,
@@ -5349,7 +5353,7 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                     store: &self.store,
                     actor: &self.caller,
                     project: &self.current_project_ref,
-                    approval: self.source_metadata.as_deref(),
+                    view: self.source_metadata.as_deref(),
                 }
                 .render(&snapshot, value, &names, |approval| {
                     self.store
@@ -5847,7 +5851,11 @@ impl Host {
         Ok(())
     }
 
-    fn attach_rpc_source_metadata(&mut self, path: &std::path::Path) -> Result<()> {
+    fn attach_rpc_source_metadata(
+        &mut self,
+        definitions: &aw_agent_core::ExtensionRegistry,
+        path: &std::path::Path,
+    ) -> Result<()> {
         let owner = self.actor_owner.as_ref().ok_or(Error::Denied(
             "source metadata requires the local Actor owner",
         ))?;
@@ -5864,15 +5872,16 @@ impl Host {
         if state.source_metadata.is_some() || sandbox.source_metadata.is_some() {
             return Err(Error::Conflict("source metadata policy already selected"));
         }
-        let approval = std::sync::Arc::new(source_metadata::ApprovalFile::open(
+        let file = source_metadata::ApprovalFile::open(
             path,
             &state.store,
             &state.caller,
             &state.current_project_ref,
             &creator.binding,
-        )?);
-        std::sync::Arc::make_mut(state).source_metadata = Some(approval.clone());
-        std::sync::Arc::make_mut(sandbox).source_metadata = Some(approval);
+        )?;
+        let view = Arc::new(view_projection::SourceView::install(definitions, file)?);
+        std::sync::Arc::make_mut(state).source_metadata = Some(view.clone());
+        std::sync::Arc::make_mut(sandbox).source_metadata = Some(view);
         Ok(())
     }
 
@@ -9916,8 +9925,17 @@ mod phase54_cli_tests {
                 "actor":actor,"actor_user_id":store.current_user(&actor).unwrap().user_id,"project":project,"sources":[]}
         })).unwrap()).unwrap();
         drop(metadata_file);
-        host.attach_rpc_source_metadata(&metadata_path).unwrap();
-        assert!(host.attach_rpc_source_metadata(&metadata_path).is_err());
+        let before_view = definitions.revision().unwrap();
+        host.attach_rpc_source_metadata(&definitions, &metadata_path)
+            .unwrap();
+        assert!(host
+            .attach_rpc_source_metadata(&definitions, &metadata_path)
+            .is_err());
+        assert_eq!(definitions.revision().unwrap(), before_view + 1);
+        assert_eq!(
+            definitions.views().list().unwrap()[0].name,
+            view_projection::SOURCE_METADATA
+        );
         assert!(aw::headless::Driver::agent_vault_port(&host).is_none());
         assert!(!aw::headless::Driver::can_signing_broker(&host));
         let original = definitions.snapshot().unwrap();

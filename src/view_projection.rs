@@ -4,11 +4,11 @@ use crate::source_metadata::ApprovalFile;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{
     view::{MAX_VIEW_NAMES, MAX_VIEW_NAME_BYTES, MAX_VIEW_RESULT_BYTES},
-    ExtensionRegistry, ExtensionRegistrySnapshot, View, ViewFailure,
+    ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome,
 };
 use aw_store::{SessionStore, SourceMetadataApproval, SourceMetadataRef, SourceMetadataView};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::collections::BTreeSet;
 
 pub(crate) const SOURCE_METADATA: &str = "aw.source_metadata";
 
@@ -62,18 +62,50 @@ impl View for SourceIdentityView {
     }
 }
 
-fn registry() -> Result<&'static ExtensionRegistry> {
-    // Fixed trusted host installation. Nothing is loaded or activated from
-    // include names; registered definitions are not independent authority.
-    static VIEWS: OnceLock<ExtensionRegistry> = OnceLock::new();
-    if let Some(views) = VIEWS.get() {
-        return Ok(views);
+/// Only this installed definition can receive the approved source projection.
+/// An include name is not permission to run a sibling on the same root.
+struct SourceFacet {
+    definitions: ExtensionRegistry,
+    key: ViewHandle<SourceIdentityView>,
+}
+
+impl SourceFacet {
+    fn install(definitions: &ExtensionRegistry) -> Result<Self> {
+        let key = definitions.register("aw", Some(definitions.revision()?), |stage| {
+            stage.wire_view("source_metadata", 1, SourceIdentityView)
+        })?;
+        Ok(Self {
+            definitions: definitions.clone(),
+            key,
+        })
     }
-    let views = ExtensionRegistry::new();
-    views.register("aw", Some(0), |stage| {
-        stage.wire_view("source_metadata", 1, SourceIdentityView)
-    })?;
-    Ok(VIEWS.get_or_init(|| views))
+
+    fn read(&self, name: &str, resource: &ApprovedSources) -> ViewOutcome {
+        if name != self.key.descriptor().name {
+            return ViewFailure::Unknown.into();
+        }
+        let Ok(snapshot) = self.definitions.snapshot() else {
+            return ViewFailure::Unavailable.into();
+        };
+        if snapshot.view(&self.key).is_err() {
+            return ViewFailure::Unavailable.into();
+        }
+        snapshot.read_wire_view(name, resource, Value::Null, MAX_VIEW_RESULT_BYTES)
+    }
+}
+
+pub(crate) struct SourceView {
+    pub file: ApprovalFile,
+    facet: SourceFacet,
+}
+
+impl SourceView {
+    pub(crate) fn install(definitions: &ExtensionRegistry, file: ApprovalFile) -> Result<Self> {
+        Ok(Self {
+            file,
+            facet: SourceFacet::install(definitions)?,
+        })
+    }
 }
 
 fn failure(error: &Error) -> ViewFailure {
@@ -90,25 +122,16 @@ fn fits(value: &Value) -> bool {
     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= WIRE_LIMIT)
 }
 
-pub(crate) fn append<R: Send + Sync + 'static>(
-    core: Value,
-    names: &[String],
-    resource: &R,
-) -> Result<Value> {
-    let core = super::bounded_source_metadata(core)?;
+pub(crate) fn append_agent(core: Value, names: &[String]) -> Result<Value> {
+    // No Agent facets selected by this host.
+    append(core, names, |_| ViewFailure::Unknown.into())
+}
+
+fn append(core: Value, names: &[String], render: impl Fn(&str) -> ViewOutcome) -> Result<Value> {
+    let mut core = super::bounded_source_metadata(core)?;
     if names.is_empty() {
         return Ok(core);
     }
-    let snapshot = registry().and_then(ExtensionRegistry::snapshot);
-    append_facets(core, names, resource, snapshot.ok().as_ref())
-}
-
-fn append_facets<R: Send + Sync + 'static>(
-    mut core: Value,
-    names: &[String],
-    resource: &R,
-    snapshot: Option<&ExtensionRegistrySnapshot>,
-) -> Result<Value> {
     let extensions = core
         .as_object_mut()
         .ok_or(Error::Storage("View core snapshot missing"))?;
@@ -123,10 +146,7 @@ fn append_facets<R: Send + Sync + 'static>(
         ),
     );
     for name in names {
-        let outcome = match snapshot {
-            Some(s) => s.read_wire_view(name, resource, Value::Null, MAX_VIEW_RESULT_BYTES),
-            None => ViewFailure::Unavailable.into(),
-        };
+        let outcome = render(name);
         core["extensions"][name] = match serde_json::to_value(outcome) {
             Ok(value) => value,
             Err(_) => json!({"status":"error","code":"execution_failed"}),
@@ -143,7 +163,7 @@ pub(crate) struct SourceViewContext<'a> {
     pub store: &'a SessionStore,
     pub actor: &'a PrincipalId,
     pub project: &'a str,
-    pub approval: Option<&'a ApprovalFile>,
+    pub view: Option<&'a SourceView>,
 }
 
 impl SourceViewContext<'_> {
@@ -155,8 +175,8 @@ impl SourceViewContext<'_> {
         fetch: impl FnOnce(&SourceMetadataApproval) -> Result<SourceMetadataView<T>>,
     ) -> Result<Value> {
         let approval = self
-            .approval
-            .map(|file| file.read(self.store, self.actor, self.project))
+            .view
+            .map(|view| view.file.read(self.store, self.actor, self.project))
             .transpose();
         let disclosed = match &approval {
             Ok(Some(approval)) => match fetch(approval.policy()) {
@@ -186,7 +206,12 @@ impl SourceViewContext<'_> {
                 }
             }
         }
-        append(core, names, &ApprovedSources(disclosed))
+        let resource = ApprovedSources(disclosed);
+        append(core, names, |name| match self.view {
+            Some(view) => view.facet.read(name, &resource),
+            None if name == SOURCE_METADATA => ViewFailure::Denied.into(),
+            None => ViewFailure::Unknown.into(),
+        })
     }
 }
 
@@ -224,12 +249,10 @@ mod tests {
         let names = ["fixture.fails", "fixture.late", "fixture.stable"].map(String::from);
         let resource = ApprovedSources(Err(ViewFailure::Denied));
         let core = json!({"ref":"fixture", "rev":1});
-        let mut out = append_facets(
-            core.clone(),
-            &names,
-            &resource,
-            Some(&root.snapshot().unwrap()),
-        )
+        let snapshot = root.snapshot().unwrap();
+        let mut out = append(core.clone(), &names, |name| {
+            snapshot.read_wire_view(name, &resource, Value::Null, MAX_VIEW_RESULT_BYTES)
+        })
         .unwrap();
         assert_eq!(
             out.as_object_mut().unwrap().remove("extensions").unwrap(),
@@ -264,12 +287,24 @@ mod tests {
         assert!(include(&json!({"include":["same","same"]}), false).is_err());
         assert!(include(&json!({"include":[42]}), false).is_err());
         let core = json!({"ref":"fixture","rev":1,"sources":[]});
-        let output = append(
-            core.clone(),
-            &names,
-            &ApprovedSources(Err(ViewFailure::Denied)),
-        )
+        let root = ExtensionRegistry::new();
+        let selected = SourceFacet::install(&root).unwrap();
+        // Same type and resource, valid wire registration, no selection.
+        root.register("missing", Some(1), |s| {
+            s.wire_view("view", 1, SourceIdentityView)
+        })
         .unwrap();
+        let resource = ApprovedSources(Err(ViewFailure::Denied));
+        assert_eq!(
+            root.snapshot().unwrap().read_wire_view(
+                "missing.view",
+                &resource,
+                Value::Null,
+                MAX_VIEW_RESULT_BYTES
+            ),
+            ViewFailure::Denied.into()
+        );
+        let output = append(core.clone(), &names, |name| selected.read(name, &resource)).unwrap();
         assert_eq!(
             output["extensions"]["missing.view"],
             json!({"status":"error","code":"unknown"})
@@ -288,7 +323,7 @@ mod tests {
         let names: Vec<_> = (0..MAX_VIEW_NAMES)
             .map(|i| format!("missing.{}{}", "x".repeat(84), i))
             .collect();
-        let result = append(core.clone(), &names, &()).unwrap();
+        let result = append_agent(core.clone(), &names).unwrap();
         assert!(fits(&result));
         assert_eq!(result["body"], core["body"]);
         assert_eq!(

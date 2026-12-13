@@ -167,8 +167,8 @@ mod tests {
     use super::*;
     use crate::git_maintenance::lock_private_approval;
     use aw_agent_core::{
-        CheckpointPolicy, NamedPreparedSource, PreparedSourceSet, SourceAccess,
-        SourceDriverRegistry, SourceName, SourceOperationKind,
+        CheckpointPolicy, ExtensionRegistry, NamedPreparedSource, PreparedSourceSet, SourceAccess,
+        SourceName, SourceOperationKind,
     };
     use aw_git::source_driver::{GitRestoreLocation, GitSourceDriver};
     use aw_store::{
@@ -235,7 +235,8 @@ mod tests {
         let head = git(&executable, &repo, &["rev-parse", "HEAD"]);
         let index = fs::read(repo.join(".git/index")).unwrap();
         fs::write(repo.join("tracked"), b"dirty checkpoint").unwrap();
-        let registry = SourceDriverRegistry::new();
+        let definitions = ExtensionRegistry::new();
+        let registry = definitions.source_drivers();
         let handle = GitSourceDriver::new(&executable)
             .unwrap()
             .register(&registry)
@@ -454,16 +455,16 @@ mod tests {
             .write_all(&serde_json::to_vec(&metadata_config).unwrap())
             .unwrap();
         drop(metadata_file);
-        let metadata = Arc::new(
-            crate::source_metadata::ApprovalFile::open(
-                &metadata_path,
-                &store,
-                &actor,
-                project,
-                &layout(&initial),
-            )
-            .unwrap(),
-        );
+        let file = crate::source_metadata::ApprovalFile::open(
+            &metadata_path,
+            &store,
+            &actor,
+            project,
+            &layout(&initial),
+        )
+        .unwrap();
+        let metadata =
+            Arc::new(crate::view_projection::SourceView::install(&definitions, file).unwrap());
         let sandbox_port = |store: &SessionStore, approval: bool| crate::StdioSandboxPort {
             store: store.clone(),
             caller: actor.clone(),

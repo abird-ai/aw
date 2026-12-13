@@ -68,6 +68,22 @@ does not make `docs` writable. Known refusals are failed nodes. Inspect
 interrupted or uncertain work before doing anything else; do not resubmit
 the Graph. The live approval can be withdrawn with `native_source_withdraw`.
 
+## Read approved source identities
+
+A tool-free SQLite Actor owner can opt into
+`--agent-source-metadata-approval FILE`. Keep this private file and its
+ancestors outside Agent and State directories. The host registers
+`aw.source_metadata` on the Store's opening definition root. Each read
+still needs the original resource permission and a current approval for
+the exact Store generation, caller, Project and binding or anchor.
+
+Request `"include":["aw.source_metadata"]` on `sandbox_get` or
+`checkpoint_get`. Approved identities appear under `extensions`, not
+twice in the core. A denied or unavailable View leaves core data readable.
+Other registered Views aren't selected by name. Without this include,
+the existing approved inline projection remains available. Neither path
+grants source use or exposes recovery locations.
+
 ## Select a local signing Vault
 
 For an existing tool-free Agent, add these options to `aw rpc`:
