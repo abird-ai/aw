@@ -70,6 +70,26 @@ does not make `docs` writable. Known refusals are failed nodes. Inspect
 interrupted or uncertain work before doing anything else; do not resubmit
 the Graph. The live approval can be withdrawn with `native_source_withdraw`.
 
+## Change a managed Git source
+
+A tool-free local SQLite Actor owner can opt into
+`--agent-sandbox-source-approval FILE`. Use `sandbox_sources_set` with
+the exact current Project Sandbox `ref`, `name`, `binding` and positive
+`rev`. The private approval fixes the entire isolated layout and the
+permitted change. A bound Sandbox requires one quiescent, held Agent.
+Only an explicit `binding: null` requests removal.
+
+Keep the original request ID across reconnects. Attach, replace and
+remove share one ID namespace per caller. Renewing approval or changing
+the revision does not free an ID. A settled removal returns the current
+authorized snapshot, not permission to remove a later attachment.
+For an uncertain removal, inspect the original revision and release
+evidence. Only an independently authorized offline operator can reconcile
+it with `aw sandbox-source-release --state-dir STATE FILE SANDBOX NAME`.
+That command can also perform a fresh removal; it is **not** a read-only
+probe. Do not resubmit under another ID or infer an old request ID from
+an unkeyed historical release.
+
 ## Read approved source identities
 
 A tool-free SQLite Actor owner can opt into

@@ -248,9 +248,10 @@ pub use sandbox_owner::{
     SandboxEffectOutcome, SandboxEffectPlan, SandboxEffectRequest, SandboxExecution,
     SandboxGrantObservation, SandboxGrantPolicy, SandboxGrantStatus, SandboxGraphNodeRecovery,
     SandboxLifecycle, SandboxMaterializationRequest, SandboxPolicyEvidence,
-    SandboxRecoverySelection, SandboxSnapshot, SandboxSourceGrant, SandboxSourceRelease,
-    SandboxToolRecovery, SandboxToolRecoverySelection, SandboxToolTerminalRef,
-    SourceBindingCompatibility, SourceBindingSummary, SourceTurnReconciliation,
+    SandboxRecoverySelection, SandboxReleaseIntent, SandboxSnapshot, SandboxSourceGrant,
+    SandboxSourceRelease, SandboxToolRecovery, SandboxToolRecoverySelection,
+    SandboxToolTerminalRef, SourceBindingCompatibility, SourceBindingSummary,
+    SourceTurnReconciliation,
 };
 #[cfg(feature = "pipelines")]
 pub use schedules::*;

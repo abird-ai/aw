@@ -325,19 +325,67 @@ fn observe_in(
     Ok(SandboxSourceRelease { layout, selected })
 }
 
+/// A keyed setter never resumes a possibly interrupted release. Only
+/// explicit trusted maintenance may inspect and reconcile its original CAS.
+#[derive(Clone, Copy)]
+pub enum SandboxReleaseIntent<'a> {
+    Request { rev: u64, request_id: &'a str },
+    Maintenance(u64),
+}
+
+// A bare revision preserves the trusted host's existing maintenance API.
+impl From<u64> for SandboxReleaseIntent<'_> {
+    fn from(rev: u64) -> Self {
+        Self::Maintenance(rev)
+    }
+}
+
+impl SandboxReleaseIntent<'_> {
+    fn rev(self) -> u64 {
+        match self {
+            Self::Request { rev, .. } | Self::Maintenance(rev) => rev,
+        }
+    }
+
+    fn request_in(self, c: &Connection, actor: &PrincipalId) -> Result<Option<super::Setter>> {
+        let Self::Request { request_id, .. } = self else {
+            return Ok(None);
+        };
+        let setter = super::setter_in(c, actor, request_id)?;
+        if setter.attachment.is_some() {
+            return Err(Error::Conflict("source setter ID used for materialization"));
+        }
+        Ok(Some(setter))
+    }
+
+    fn fresh_in(self, c: &Connection, actor: &PrincipalId) -> Result<Option<String>> {
+        let Some(setter) = self.request_in(c, actor)? else {
+            return Ok(None);
+        };
+        if setter.removal.is_some() {
+            return Err(Error::Conflict(
+                "source removal already claimed; replay or inspect",
+            ));
+        }
+        Ok(Some(setter.removal_id))
+    }
+}
+
 impl SessionStore {
     /// Replay the exact prior physical removal (Sandbox, name, original
     /// CAS revision) using the existing immutable source-change fact.
     /// A metadata-only change, replacement, another name or later
     /// revision cannot serve as its receipt. A later attachment is never
     /// touched. Only the current authorized redacted snapshot is returned.
-    pub fn sandbox_replay_source_release(
+    pub fn sandbox_replay_source_release<'r>(
         &self,
         actor: &PrincipalId,
         sandbox: &str,
         name: &SourceName,
-        expected_rev: u64,
+        intent: impl Into<SandboxReleaseIntent<'r>>,
     ) -> Result<Option<SandboxSnapshot>> {
+        let intent = intent.into();
+        let expected_rev = intent.rev();
         if self.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied(
                 "source release replay requires the exclusive Store owner",
@@ -356,9 +404,23 @@ impl SessionStore {
         let tx = db(connection.transaction())?;
         sandbox_owner::authorize_project(&tx, actor, &key.project, false)?;
         let current = sandbox_owner::snapshot_row(&tx, sandbox)?;
-        // Normal admission need not inspect history at all. The original
-        // release owner still revalidates the complete live observation.
-        let result = if current.rev == expected_rev {
+        // A stale CAS alone cannot prove which transport request ran.
+        // The keyed intent points to the exact original immutable release.
+        let release = if let Some(setter) = intent.request_in(&tx, actor)? {
+            match setter.removal {
+                Some(prior) if prior.matches(sandbox, name, expected_rev) => Some(prior.release),
+                Some(_) => {
+                    return Err(Error::Conflict(
+                        "source removal request differs from original",
+                    ))
+                }
+                None if current.rev == expected_rev => None,
+                None => return Err(Error::Conflict("no original keyed source removal")),
+            }
+        } else {
+            None
+        };
+        let result = if current.rev == expected_rev && release.is_none() {
             None
         } else {
             // Use the existing entity-indexed history only for stale CAS
@@ -370,8 +432,9 @@ impl SessionStore {
                    AND kind='sandbox.sources.changed' AND event_id GLOB 'sbx-release:*'
                    AND json_extract(payload_json,'$.source_name')=?2
                    AND json_extract(payload_json,'$.rev')=?3
-                   AND json_type(payload_json,'$.released')='true')",
-                params![sandbox, name.as_str(), settled_rev],
+                   AND json_type(payload_json,'$.released')='true'
+                   AND (?4 IS NULL OR event_id=?4))",
+                params![sandbox, name.as_str(), settled_rev, release],
                 |row| row.get(0),
             ))?;
             if !settled || current.rev < settled_rev {
@@ -392,12 +455,12 @@ impl SessionStore {
     /// claim. The caller reconciles only the original descriptor, with
     /// its physical/provider fence held through commit. Failed effects
     /// or publication retain the whole old binding set and hazard.
-    pub fn sandbox_release_source<F>(
+    pub fn sandbox_release_source<'r, F>(
         &self,
         actor: &PrincipalId,
         sandbox_ref: &str,
         name: &SourceName,
-        expected_rev: u64,
+        intent: impl Into<SandboxReleaseIntent<'r>>,
         authorize: impl FnOnce(&SandboxSourceRelease) -> Result<F>,
         reconcile: impl FnOnce(&SandboxSourceRelease, &F) -> Result<()>,
     ) -> Result<SandboxSnapshot> {
@@ -411,21 +474,24 @@ impl SessionStore {
         if sandbox != sandbox_ref {
             return Err(Error::Denied("source release requires canonical Sandbox"));
         }
+        let intent = intent.into();
+        let expected_rev = intent.rev();
         let observe =
             |tx: &Transaction<'_>| observe_in(self, tx, actor, &sandbox, name, expected_rev);
-        let original = {
+        let (original, request) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let request = intent.fresh_in(&tx, actor)?;
             let observation = observe(&tx)?;
             db(tx.commit())?;
-            observation
+            (observation, request)
         };
         let fence = authorize(&original)?;
         let prepare_id = original.prepare_id()?;
         let barrier = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if observe(&tx)? != original {
+            if intent.fresh_in(&tx, actor)? != request || observe(&tx)? != original {
                 return Err(Error::Conflict(
                     "Sandbox source release changed during authorization",
                 ));
@@ -437,7 +503,24 @@ impl SessionStore {
                     .iter()
                     .map(|binding| &binding.binding),
             )?;
-            let barrier = self.reconcile_retained_sources_in(&tx, &set, &prepare_id)?;
+            let barrier = if let Some(id) = &request {
+                // A fresh setter cannot recover an existing hazard.
+                // Claim the request and all scopes in one transaction.
+                crate::durability::commit_event_position_with_id(
+                    &tx,
+                    id,
+                    &crate::durability::tx_id()?,
+                    "sandbox.source.release.prepared",
+                    "sandbox",
+                    &sandbox,
+                    Some(actor),
+                    serde_json::json!({"sync_scope":"local", "source_name":name.as_str(),
+                        "rev":expected_rev, "release_event":original.event_id()?}),
+                )?;
+                self.acquire_source_mutation_barrier_in(&tx, &set, &prepare_id)?
+            } else {
+                self.reconcile_retained_sources_in(&tx, &set, &prepare_id)?
+            };
             db(tx.commit())?;
             barrier
         };
@@ -446,6 +529,19 @@ impl SessionStore {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             barrier.require_preparation_in(&tx, &prepare_id)?;
+            if let Some(id) = &request {
+                let setter = intent
+                    .request_in(&tx, actor)?
+                    .ok_or(Error::Storage("source removal intent missing"))?;
+                let event = original.event_id()?;
+                if &setter.removal_id != id
+                    || !setter.removal.is_some_and(|prior| {
+                        prior.matches(&sandbox, name, expected_rev) && prior.release == event
+                    })
+                {
+                    return Err(Error::Conflict("source removal intent changed"));
+                }
+            }
             if observe(&tx)? != original {
                 return Err(Error::Conflict(
                     "Sandbox source release changed before publication",

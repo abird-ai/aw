@@ -21,8 +21,8 @@ pub use attachment::{
     SandboxMaterializationRequest,
 };
 mod release;
-pub use release::SandboxSourceRelease;
 pub(crate) use release::SOURCE_RELEASE_PREFIX;
+pub use release::{SandboxReleaseIntent, SandboxSourceRelease};
 
 use crate::source_compatibility::compatibility;
 pub use crate::source_compatibility::SourceCompatibility as SourceBindingCompatibility;
@@ -371,6 +371,71 @@ fn remove_binding_in(
         return Err(Error::Conflict("source binding changed during mutation"));
     }
     Ok(())
+}
+
+// One caller/request namespace for all three forms of sources.set. The
+// construction receipt owns incoming materializations; a removal intent
+// points to the original release event, never to a new cleanup recipe.
+struct Setter {
+    creator: String,
+    attachment: Option<crate::construction_receipt::ConstructionPreparation>,
+    removal_id: String,
+    removal: Option<Removal>,
+}
+
+struct Removal {
+    sandbox: String,
+    name: String,
+    rev: u64,
+    release: String,
+}
+
+impl Removal {
+    fn matches(&self, sandbox: &str, name: &SourceName, rev: u64) -> bool {
+        self.sandbox == sandbox && self.name == name.as_str() && self.rev == rev
+    }
+}
+
+fn setter_in(c: &Connection, actor: &PrincipalId, request_id: &str) -> Result<Setter> {
+    use crate::construction_receipt::{lookup_in, ConstructionOperation};
+    use rusqlite::OptionalExtension;
+
+    crate::label(request_id, 256)?;
+    let creator = crate::user_for_principal(c, actor)?
+        .ok_or(Error::Denied("source setter caller unavailable"))?;
+    let attachment = lookup_in(
+        c,
+        ConstructionOperation::SandboxSourceAttach,
+        &creator,
+        request_id,
+    )?;
+    let mut hash = Sha256::new();
+    hash.update(b"aw-sandbox-source-removal-v1\0");
+    hash.update(crate::json(&(&creator, request_id))?.as_bytes());
+    let removal_id = format!("sbx-remove:{:x}", hash.finalize());
+    let removal = db(c
+        .query_row(
+            "SELECT CASE WHEN entity_type='sandbox' AND kind='sandbox.source.release.prepared'
+                      THEN entity_id END, json_extract(payload_json,'$.source_name'),
+                json_extract(payload_json,'$.rev'), json_extract(payload_json,'$.release_event')
+         FROM commit_log WHERE event_id=?1",
+            [&removal_id],
+            |row| {
+                Ok(Removal {
+                    sandbox: row.get(0)?,
+                    name: row.get(1)?,
+                    rev: row.get(2)?,
+                    release: row.get(3)?,
+                })
+            },
+        )
+        .optional())?;
+    Ok(Setter {
+        creator,
+        attachment,
+        removal_id,
+        removal,
+    })
 }
 
 // One binding mutation linearization point and changed fact. A proven

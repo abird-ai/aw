@@ -150,6 +150,7 @@ impl Approval {
         &self,
         store: &SessionStore,
         sandbox: &str,
+        request_id: Option<&str>,
         extra_protected: &[&Path],
     ) -> Result<SandboxSnapshot> {
         let c = &self.config;
@@ -162,10 +163,16 @@ impl Approval {
             ));
         }
         require_store_scope(store, &c.store_directory, &c.store_id, c.store_generation)?;
-        // Original CAS/name is the complete semantic request. A settled
-        // replay has no physical work, even after a later reattachment.
+        let intent = match request_id {
+            Some(request_id) => aw_store::SandboxReleaseIntent::Request {
+                rev: c.sandbox_rev,
+                request_id,
+            },
+            None => aw_store::SandboxReleaseIntent::Maintenance(c.sandbox_rev),
+        };
+        // No physical work on settled replay, even after reattachment.
         if let Some(result) =
-            store.sandbox_replay_source_release(&c.manager, sandbox, name, c.sandbox_rev)?
+            store.sandbox_replay_source_release(&c.manager, sandbox, name, intent)?
         {
             return Ok(result);
         }
@@ -174,7 +181,7 @@ impl Approval {
             &c.manager,
             sandbox,
             name,
-            c.sandbox_rev,
+            intent,
             |release| {
                 self.fence(
                     release.snapshot(),
@@ -233,7 +240,7 @@ pub(crate) fn release(
     sandbox: &str,
     source: &SourceName,
 ) -> Result<SandboxSnapshot> {
-    Approval::open_in(path, actor, Some(source))?.release(store, sandbox, &[])
+    Approval::open_in(path, actor, Some(source))?.release(store, sandbox, None, &[])
 }
 
 pub(crate) fn run_release(args: ReleaseArgs) -> Result<u8> {

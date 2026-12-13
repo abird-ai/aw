@@ -248,9 +248,7 @@ impl ApprovalFile {
                         "source request differs from the independent removal approval",
                     ));
                 }
-                // The original revision-fenced release owner already
-                // distinguishes fresh, unresolved and settled effects.
-                approval.release(store, &request.reference, &protected)
+                approval.release(store, &request.reference, Some(&id), &protected)
             }
         }
     }
@@ -575,6 +573,18 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let release_params =
             json!({"ref":sandbox.canonical_ref,"name":name,"binding":null,"rev":replaced.rev});
+        // An approved removal cannot reuse a previous replacement ID,
+        // even on a fresh connection with the correct new revision.
+        let reused = serve(&mut host, vec![frame("replace", release_params.clone())]);
+        assert_eq!(response(&reused, "replace")["type"], "error");
+        assert_eq!(
+            store.sandbox_get(&actor, &sandbox.canonical_ref).unwrap(),
+            replaced
+        );
+        assert_eq!(
+            fs::read(destination.join("code/tracked")).unwrap(),
+            b"second"
+        );
         let mut missing = release_params.clone();
         missing.as_object_mut().unwrap().remove("binding");
         let frames = serve(
@@ -599,6 +609,12 @@ mod tests {
         // owner, not by another transport attempt or a new invocation.
         let config = approval(&store, released.rev, &anchor);
         fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let reused = serve(
+            &mut host,
+            vec![frame("release", request(released.rev, &anchor))],
+        );
+        assert_eq!(response(&reused, "release")["type"], "error");
+        assert!(!destination.join("code").exists());
         let id = sandbox_source_attach::rpc_invocation_id("interrupted").unwrap();
         let prepared = store
             .sandbox_prepare_attachment(

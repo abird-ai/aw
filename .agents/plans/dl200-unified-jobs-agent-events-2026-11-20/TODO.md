@@ -2251,6 +2251,19 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **14 December, authenticated Sandbox source removal (§17.1):**
+    The original stdio Git fixture accepted `binding:null` under the ID of a
+    previous replacement. Reproduced before the fix; both directions now
+    refuse without modifying the checkout. Resolve attach/replace receipts
+    and keyed removal intents in one caller namespace. Commit the local
+    intent and fresh source leases together before physical cleanup. Replay
+    requires the exact Sandbox, name, revision and original release event.
+    No new ledger or migration. Historical unkeyed facts remain available
+    for explicit maintenance, not proof of an RPC identity.
+    Cold Git restart after lost publication refused both duplicate and
+    fresh RPCs; explicit maintenance reconciled the original release.
+    Locked/offline: 11 passed (stdio, Host, Store, native RPC), strict
+    Clippy, durable CLI and format passed (two existing reduced warnings).
   - **14 December, retained cleanup hazards:** match one immutable
     retired checkpoint and anchor set, closed Sandbox layout, or open
     Sandbox revision and exact Applied release recipe. Stream owning rows

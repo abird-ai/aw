@@ -10,10 +10,10 @@ use crate::{
         self, ConstructionCandidate, ConstructionOperation, ConstructionPreparation,
         PreparationState,
     },
-    db, id, label, sandbox_owner,
+    db, id, sandbox_owner,
     store_scope::StoreScope,
-    user_for_principal, Error, PrincipalId, Result, SandboxLifecycle, SandboxSnapshot,
-    SessionStore, SourceMutationBarrier, SourceMutationSet, StoreMode,
+    Error, PrincipalId, Result, SandboxLifecycle, SandboxSnapshot, SessionStore,
+    SourceMutationBarrier, SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, ExternalEvidence, NamedPreparedSource, PreparedSourceOperation,
@@ -374,20 +374,20 @@ fn prior(
     sandbox: &str,
     request_id: &str,
 ) -> Result<(String, Option<ConstructionPreparation>)> {
-    label(request_id, 256)?;
     let key = sandbox_owner::parse_sandbox_ref(sandbox)?;
     sandbox_owner::authorize_project(c, actor, &key.project, false)?;
     if key.canonical() != sandbox {
         return Err(Error::Denied("attachment requires canonical Sandbox"));
     }
-    let creator =
-        user_for_principal(c, actor)?.ok_or(Error::Denied("attachment caller unavailable"))?;
-    let receipt = construction_receipt::lookup_in(
-        c,
-        ConstructionOperation::SandboxSourceAttach,
-        &creator,
-        request_id,
-    )?;
+    let super::Setter {
+        creator,
+        attachment: receipt,
+        removal,
+        ..
+    } = super::setter_in(c, actor, request_id)?;
+    if removal.is_some() {
+        return Err(Error::Conflict("source setter ID used for removal"));
+    }
     if let Some(receipt) = &receipt {
         receipt.require_actor(c, actor)?;
         if !matches!(&receipt.candidate, ConstructionCandidate::SandboxAttachment { sandbox: original, .. } if original == sandbox)

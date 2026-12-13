@@ -13,8 +13,8 @@ use aw_store::{
     CheckpointRestoreLayout, CheckpointRestoreRequest, CheckpointRestoreResult,
     InspectedCheckpointRestore, InspectedSandboxAttachment, InspectedSandboxCreate,
     PreparedSandboxAttachment, SandboxAttachment, SandboxCreateFrom, SandboxCreateSources,
-    SandboxMaterializationRequest, SandboxRecoverySelection, SandboxSnapshot, SandboxSourceRelease,
-    SessionBinding, SessionStore, VersionedSourceBinding,
+    SandboxMaterializationRequest, SandboxRecoverySelection, SandboxReleaseIntent, SandboxSnapshot,
+    SandboxSourceRelease, SessionBinding, SessionStore, VersionedSourceBinding,
 };
 use std::{
     collections::HashSet,
@@ -1733,12 +1733,12 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// source-only boundary. The protected named parent remains the same layout
     /// after removal, including final-source removal. The fence covers
     /// every retained source and its backing, never just a target path.
-    pub fn release_sandbox_source<F: GitRestoreFence>(
+    pub fn release_sandbox_source<'r, F: GitRestoreFence>(
         &self,
         actor: &PrincipalId,
         sandbox: &str,
         name: &SourceName,
-        expected_rev: u64,
+        intent: impl Into<SandboxReleaseIntent<'r>>,
         authorize: impl FnOnce(&SandboxSourceRelease) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         let driver = self.store.source_driver(self.driver)?;
@@ -1746,7 +1746,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             actor,
             sandbox,
             name,
-            expected_rev,
+            intent,
             |release| {
                 let fence = authorize(release)?;
                 let snapshot = release.snapshot();
@@ -3382,12 +3382,16 @@ mod tests {
             "CREATE TRIGGER fixture_fail_source_release BEFORE UPDATE OF rev ON sandboxes_current
              BEGIN SELECT RAISE(ABORT,'fixture source release publication failure'); END;",
         ).unwrap();
+        let removal = aw_store::SandboxReleaseIntent::Request {
+            rev: child.rev,
+            request_id: "fixture:remove-code",
+        };
         assert!(host
             .release_sandbox_source(
                 &actor,
                 &child.canonical_ref,
                 &removed_name,
-                child.rev,
+                removal,
                 |release| {
                     assert_eq!(release.snapshot(), &child);
                     assert_eq!(release.bindings().len(), 2);
@@ -3454,6 +3458,29 @@ mod tests {
         check_hazard();
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
+        // Lost publication: neither a duplicate nor a new request may
+        // take over the original physical release after restart.
+        assert!(store
+            .sandbox_replay_source_release(&actor, &child.canonical_ref, &removed_name, removal)
+            .is_err());
+        for intent in [
+            removal,
+            aw_store::SandboxReleaseIntent::Request {
+                rev: child.rev,
+                request_id: "fixture:second-removal",
+            },
+        ] {
+            assert!(store
+                .sandbox_release_source(
+                    &actor,
+                    &child.canonical_ref,
+                    &removed_name,
+                    intent,
+                    |_| Ok(()),
+                    |_, _| panic!("RPC cannot resume a release"),
+                )
+                .is_err());
+        }
         // A different source cannot recover the unresolved original claim.
         assert!(store
             .sandbox_release_source(
@@ -3477,6 +3504,23 @@ mod tests {
         assert_eq!(reduced.rev, child.rev + 1);
         assert_eq!(reduced.sources, child.sources[1..]);
         assert_eq!(reduced.layout_digest, child.layout_digest);
+        assert_eq!(
+            store
+                .sandbox_replay_source_release(&actor, &child.canonical_ref, &removed_name, removal)
+                .unwrap(),
+            Some(reduced.clone())
+        );
+        assert!(store
+            .sandbox_replay_source_release(
+                &actor,
+                &child.canonical_ref,
+                &removed_name,
+                aw_store::SandboxReleaseIntent::Request {
+                    rev: child.rev,
+                    request_id: "fixture:second-removal"
+                },
+            )
+            .is_err());
         assert_eq!(fs::read(&sibling).unwrap(), b"independent sibling edits");
         assert_eq!(
             store
