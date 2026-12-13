@@ -137,11 +137,10 @@ impl Agents<'_> {
     /// resolved for this call. All destination, history, Sandbox and task
     /// publication checks remain in the original Store.
     ///
-    /// Task-bearing creation preserves the Store's existing prepared receipt
-    /// and replay semantics. Passing `request_id` does not make task-less
-    /// creation idempotent. If activation fails after publication, the durable
-    /// Agent remains published; this method does not invent a rollback or retry
-    /// ledger.
+    /// A stable request ID binds creation to this origin even without a
+    /// task. External task custody still uses its original preparation.
+    /// Publication survives activation failure. Retry with the same ID and
+    /// request; use `create_keyed` for a Control operation receipt.
     pub fn create<'c, A: AgentActivator + ?Sized>(
         &self,
         context: impl Into<ScopedCall<'c>>,

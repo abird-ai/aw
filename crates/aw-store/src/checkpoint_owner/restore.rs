@@ -1390,7 +1390,7 @@ impl SessionStore {
             baseline_sources,
         )?;
         receipt.result_ref = Some(reference);
-        construction_receipt::record_atomic_restore_in(&tx, actor, &receipt)?;
+        construction_receipt::record_atomic_agent_in(&tx, actor, &receipt)?;
         db(tx.commit())?;
         Ok(result)
     }

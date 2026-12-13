@@ -488,19 +488,33 @@ impl ConstructionPreparation {
                     "prepared source set does not belong to construction candidate",
                 ));
             }
-        } else if !((self.operation == ConstructionOperation::AgentCreate && self.task.is_some())
-            || (self.operation == ConstructionOperation::CheckpointRestore
-                && self.restore_boundary.is_some()
-                && ((self.state == PreparationState::Applied && self.task.is_none())
-                    || (self.task.is_some()
-                        && self
-                            .restore_boundary
-                            .as_ref()
-                            .is_some_and(|boundary| boundary.has_baseline_selection())))))
-        {
-            return Err(Error::Storage(
-                "external construction receipt has no custody",
-            ));
+        } else {
+            let valid = match (self.operation, self.task.is_some()) {
+                (ConstructionOperation::AgentCreate, true) => true,
+                (ConstructionOperation::AgentCreate, false) => {
+                    self.state == PreparationState::Applied
+                        && matches!(
+                            &self.candidate,
+                            ConstructionCandidate::Agent {
+                                sandbox: Some(_),
+                                ..
+                            }
+                        )
+                }
+                (ConstructionOperation::CheckpointRestore, true) => self
+                    .restore_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| boundary.has_baseline_selection()),
+                (ConstructionOperation::CheckpointRestore, false) => {
+                    self.state == PreparationState::Applied && self.restore_boundary.is_some()
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::Storage(
+                    "external construction receipt has no custody",
+                ));
+            }
         }
         Ok(())
     }
@@ -1042,7 +1056,7 @@ pub(crate) fn transition_in(
     Ok(next)
 }
 
-fn require_published_candidate_in(
+pub(crate) fn require_published_candidate_in(
     tx: &Transaction<'_>,
     receipt: &ConstructionPreparation,
     result_ref: &str,
@@ -1143,20 +1157,22 @@ pub(crate) fn publish_task_baseline_in(
     Ok(())
 }
 
-/// A metadata-only restore has no external effects to prepare or recover.
-/// Publish its original replay identity in the resource transaction.
-pub(crate) fn record_atomic_restore_in(
+/// Metadata-only creation and restore publish their replay identity
+/// in the Agent transaction. No external effects to prepare or recover.
+pub(crate) fn record_atomic_agent_in(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
     receipt: &ConstructionPreparation,
 ) -> Result<()> {
-    if receipt.operation != ConstructionOperation::CheckpointRestore
-        || receipt.state != PreparationState::Applied
+    if !matches!(
+        receipt.operation,
+        ConstructionOperation::AgentCreate | ConstructionOperation::CheckpointRestore
+    ) || receipt.state != PreparationState::Applied
         || receipt.sources.is_some()
         || receipt.task.is_some()
     {
         return Err(Error::Conflict(
-            "atomic restore receipt requires no external custody",
+            "atomic Agent receipt requires no external custody",
         ));
     }
     receipt.require_actor(tx, actor)?;
@@ -1170,7 +1186,7 @@ pub(crate) fn record_atomic_restore_in(
         receipt
             .result_ref
             .as_deref()
-            .ok_or(Error::Storage("atomic restore result missing"))?,
+            .ok_or(Error::Storage("atomic Agent result missing"))?,
     )?;
     append_in(tx, actor, receipt)
 }

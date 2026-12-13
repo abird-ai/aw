@@ -4449,6 +4449,35 @@ mod tests {
         assert!(!router.has_live_owner(&published[0].canonical_ref).unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+        // A lost taskless activation response must not duplicate the
+        // publication on a later RPC with the same frame ID.
+        for _ in 0..2 {
+            assert!(matches!(
+                service.agents().create(
+                    &context,
+                    "host-activation-idle",
+                    AgentCreateRequest {
+                        title: Some("idle activation".into()),
+                        ..Default::default()
+                    },
+                    config,
+                    &legacy,
+                ),
+                Err(Error::Conflict("fixture activation unavailable"))
+            ));
+        }
+        assert_eq!(
+            service
+                .agents()
+                .list(&context, Some(&root_project), None, 8)
+                .unwrap()
+                .iter()
+                .filter(|agent| agent.title == "idle activation")
+                .count(),
+            1
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
         // Activate another published child while its original Input is displaced.
         // Neither that head nor a later edit of the original may run on create replay.
         let delayed_spec = AgentCreateRequest {

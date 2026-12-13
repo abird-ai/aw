@@ -396,6 +396,15 @@ Select `agents.create` in the Linux owner's `--server-control-writes`. Persist `
 
 To supply an initial Input, select `--server-control-create-task` on the owner and set `spec.task`. Recover the child and Input through the original creation receipt after a lost reply. A socket offering `--server-control-child-turns` can select the exact Turn as soon as the journal admits that Input. Call `Client::into_control_for_creation(&parent, &key)`, bind the published child, and call `resume_run` with the saved creation operation ref. A running observation has no final answer. For a conditional wait, call `jobs_get` on the selected Turn to obtain a snapshot version, then pass that version as `after` on the same Turn. [Rust attachment](../../crates/aw-client/README.md#create-an-agent-through-its-original-owner) · [MCP attachment](../../crates/aw-mcp/README.md#create-a-private-agent-on-the-running-owner)
 
+For the native `Agents::create` API and stdio `agent_create`, keep the
+original caller, origin Agent, request ID and arguments across reconnects.
+This also applies without an initial task: a retry returns the current
+authorized snapshot of the original Agent, not a second child. A request
+ID cannot switch between task and taskless creation. Publication does not
+prove a live worker or a completed Turn. Use `create_keyed` for a Control
+operation receipt. Older taskless calls that recorded no ID cannot be
+recovered this way; inspect the original Agent list before retrying.
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.

@@ -147,8 +147,8 @@ pub struct AgentCreateContext {
     /// Trusted current-host Sandbox policy for sandbox=auto. This is an
     /// immutable current Agent binding, never history-derived or model-chosen.
     pub auto_sandbox_ref: Option<String>,
-    /// Stable authenticated host/RPC request identity. Required only for
-    /// task-bearing construction because it owns prepared external custody.
+    /// Stable authenticated host/RPC identity scoped to the bound origin.
+    /// Required for task custody; also binds taskless publication when supplied.
     pub request_id: Option<String>,
     /// Trusted logical execution site selected by the host. Never accepted
     /// from model-visible Agent constructor arguments.
@@ -282,7 +282,7 @@ pub(crate) fn validate_execution_site(value: &str) -> Result<()> {
 fn agent_create_fingerprint(
     context: &AgentCreateContext,
     request: &AgentCreateRequest,
-    canonical_source: Option<&str>,
+    source: Option<&str>,
     project: &ProjectRef,
     title: &str,
 ) -> Result<String> {
@@ -293,7 +293,7 @@ fn agent_create_fingerprint(
     let mut semantic = serde_json::json!({
         "version":1,
         "current_agent":context.current_agent_ref,
-        "from":canonical_source,
+        "from":source,
         "project":project.canonical(),
         "title":title,
         "task_sha256":task_sha256,
@@ -1162,30 +1162,6 @@ impl SessionStore {
             let (parent_session, parent_branch, creator) = {
                 let mut connection = self.connection()?;
                 let tx = db(connection.transaction())?;
-                authorize_project_create(&tx, actor, &selected_project)?;
-                if let Some((canonical_source, _, _)) = source.as_ref() {
-                    history_owner::preflight_canonical_history_source_in(
-                        &tx,
-                        actor,
-                        canonical_source,
-                    )?;
-                    if redirected_from_source {
-                        history_owner::authorize_canonical_history_share_in(
-                            &tx,
-                            actor,
-                            canonical_source,
-                        )?;
-                    }
-                }
-                crate::sandbox_owner::preflight_initial_selection(
-                    &tx,
-                    actor,
-                    &selected_project.domain,
-                    &selected_project.identity,
-                    &selected_project.project,
-                    &context.binding,
-                    requested_sandbox,
-                )?;
                 let (session, branch) = agent_owner::key_for_ref(&tx, &parent_ref)?;
                 agent_owner::authorize_permission(
                     &tx,
@@ -1225,6 +1201,30 @@ impl SessionStore {
                     db(tx.commit())?;
                     return Ok(replay);
                 }
+                authorize_project_create(&tx, actor, &selected_project)?;
+                if let Some((canonical_source, _, _)) = source.as_ref() {
+                    history_owner::preflight_canonical_history_source_in(
+                        &tx,
+                        actor,
+                        canonical_source,
+                    )?;
+                    if redirected_from_source {
+                        history_owner::authorize_canonical_history_share_in(
+                            &tx,
+                            actor,
+                            canonical_source,
+                        )?;
+                    }
+                }
+                crate::sandbox_owner::preflight_initial_selection(
+                    &tx,
+                    actor,
+                    &selected_project.domain,
+                    &selected_project.identity,
+                    &selected_project.project,
+                    &context.binding,
+                    requested_sandbox,
+                )?;
                 let creator = user_for_principal(&tx, actor)?
                     .ok_or(Error::Denied("Agent create caller unavailable"))?;
                 db(tx.commit())?;
@@ -1403,19 +1403,52 @@ impl SessionStore {
                     }
                 }
             }
-            // Do not turn a consumed effectful request into a store-only
-            // constructor by removing its task on retry.
-            if request.task.is_none() {
-                if let (Some(request_id), Some(origin)) =
-                    (request_id, context.current_agent_ref.as_deref())
-                {
-                    validate_host_request_id(request_id)?;
-                    let (session, branch) = agent_owner::key_for_ref(&tx, origin)?;
-                    if agent_create_preparation_in(&tx, &session, &branch, request_id)?.is_some() {
-                        return Err(Error::Conflict(
-                            "Agent create request is non-retryable; inspect its prepared receipt",
-                        ));
+            // Control owns keyed publication via its locator. A bound
+            // host request without a task shares its ID with task custody.
+            let mut atomic = None;
+            if let (None, Some(id), Some(origin)) = (
+                &request.task,
+                request_id,
+                context.current_agent_ref.as_deref(),
+            ) {
+                validate_host_request_id(id)?;
+                let (session, branch) = agent_owner::key_for_ref(&tx, origin)?;
+                let prior = agent_create_preparation_in(&tx, &session, &branch, id)?;
+                if host_operation.is_none() {
+                    let parent = agent_owner::AgentKey::new(&session, &branch);
+                    agent_owner::authorize_permission(&tx, actor, parent, AgentPermission::View)?;
+                    let fingerprint = agent_create_fingerprint(
+                        context,
+                        &request,
+                        request.from.as_deref(),
+                        &selected_project,
+                        title,
+                    )?;
+                    if let Some(prior) = prior {
+                        prior.require_actor(&tx, actor)?;
+                        if prior.task.is_some()
+                            || prior.fingerprint != fingerprint
+                            || prior.state != AgentCreatePreparationState::Applied
+                        {
+                            return Err(Error::Conflict(
+                                "Agent create request is non-retryable; inspect its prepared receipt",
+                            ));
+                        }
+                        let reference = prior.result_ref.as_deref().ok_or(Error::Storage(
+                            "applied Agent create receipt lost its result ref",
+                        ))?;
+                        construction_receipt::require_published_candidate_in(
+                            &tx, &prior, reference,
+                        )?;
+                        return Ok(reference.to_owned());
                     }
+                    let creator = user_for_principal(&tx, actor)?
+                        .ok_or(Error::Denied("Agent create caller unavailable"))?;
+                    atomic = Some((session, branch, creator, id, fingerprint));
+                } else if prior.is_some() {
+                    return Err(Error::Conflict(
+                        "Agent creation already has construction custody",
+                    ));
                 }
             }
 
@@ -1558,6 +1591,37 @@ impl SessionStore {
                     Some(canonical.clone()),
                     None,
                 )?;
+            }
+            if let Some((parent_session, parent_branch, creator, request_id, fingerprint)) = atomic
+            {
+                let operation = ConstructionOperation::AgentCreate;
+                let receipt = AgentCreatePreparation {
+                    operation,
+                    scope: operation.scope(
+                        &creator,
+                        agent_owner::AgentKey::new(&parent_session, &parent_branch),
+                    ),
+                    creator,
+                    parent_session_id: parent_session,
+                    parent_branch_id: parent_branch,
+                    request_id: request_id.to_owned(),
+                    fingerprint,
+                    state: AgentCreatePreparationState::Applied,
+                    candidate: ConstructionCandidate::Agent {
+                        session: session.id,
+                        root: session.root_node,
+                        branch: branch.id,
+                        sandbox: Some(selected_sandbox),
+                    },
+                    task: None,
+                    sources: None,
+                    capture_boundary: None,
+                    restore_boundary: None,
+                    sandbox_boundary: None,
+                    result_ref: Some(canonical.clone()),
+                    note: None,
+                };
+                construction_receipt::record_atomic_agent_in(&tx, actor, &receipt)?;
             }
             Ok(canonical)
         })();
@@ -2529,6 +2593,50 @@ mod tests {
             store.agent_create(&actor, &context, changed),
             Err(Error::Denied(_))
         ));
+
+        // Taskless host publication has no external preparation, but it
+        // still consumes the request ID, including across owner restart.
+        let idle_context = AgentCreateContext {
+            request_id: Some("host-idle-create".into()),
+            ..context.clone()
+        };
+        let idle = AgentCreateRequest {
+            from: Some(".".into()),
+            title: Some("idle child".into()),
+            ..Default::default()
+        };
+        assert!(store.agent_create(&actor, &context, idle.clone()).is_err());
+        let published = store
+            .agent_create(&actor, &idle_context, idle.clone())
+            .unwrap();
+        let latest = store
+            .agent_edit(
+                &actor,
+                &published.canonical_ref,
+                published.rev,
+                "edited idle child",
+            )
+            .unwrap();
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(
+            store
+                .agent_create(&actor, &idle_context, idle.clone())
+                .unwrap(),
+            latest
+        );
+        let mut changed = idle.clone();
+        changed.from = Some(root_ref.clone());
+        assert!(store.agent_create(&actor, &idle_context, changed).is_err());
+        let mut added = idle;
+        added.task = Some("never dispatch".into());
+        assert!(store.agent_create(&actor, &idle_context, added).is_err());
+        assert_eq!(
+            store
+                .agent_created_initial_task(&actor, &latest.canonical_ref)
+                .unwrap(),
+            None
+        );
 
         // Canonical keys retain metadata-only publication and survive a changed
         // current title. The legacy request ID in context is not the keyed identity.
