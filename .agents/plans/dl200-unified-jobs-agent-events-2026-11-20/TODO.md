@@ -2651,6 +2651,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     refused a mismatched old sidecar; the same guard precedes trusted direct
     access and staged restore. No history rewrite, schema change or replay.
     Locked/offline: 3 Store library and 6 Queue/disposition tests passed.
+  - **14 December, workspace corrections:** concurrent Cargo writers
+    left 16 rustdoc targets with mismatched artifacts after 3,207 non-doc
+    passes. Serialized at `9d529e96`: all 12 doctests passed; 3,205
+    non-doc passed, 20 ignored, 2 failed. Fixed the stale Send fixture
+    (`89da4daf`) and reproduced a private approval lock outliving its
+    owner via a duplicated descriptor. Explicit unlock on lease drop
+    preserves immediate exclusion without waiting or retry. Locked/offline
+    `job_payloads` 2/2 and CLI approval, protected View and Git lifecycle
+    3/3 passed. Strict affected Clippy, format and durable build passed
+    (two pre-existing dead-code warnings in the reduced build).
   - **Product gate, 13 December:** `cargo fmt --all -- --check` after
     five scoped rustfmt corrections, `python3 tests/release_output.test.py`
     (8), and the six BUILD-STATUS Node suites (171) passed. The first

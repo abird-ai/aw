@@ -8,6 +8,7 @@ use crate::git_maintenance::{
     canonical_private_directory, open_private_approval, overlaps, pin_private_checkout,
     pin_private_linked_checkout, require_existing_store, require_store_scope, LinkedGitApproval,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{validate_source_set_hard_limit, SourceAccess};
 use aw_git::source_driver::GitSourceLocation;
@@ -18,10 +19,7 @@ use aw_host::{
 use aw_platform::DirectoryIdentity;
 use aw_store::{SandboxEffectOutcome, SandboxToolRecovery, SessionStore};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,7 +58,7 @@ struct Config {
 struct Approval {
     config: Config,
     artifact_state: PathBuf,
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 struct Fence {

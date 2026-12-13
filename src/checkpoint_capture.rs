@@ -5,6 +5,7 @@ use crate::git_maintenance::{
     canonical_private_directory, lock_private_approval, overlaps, pin_private_checkout,
     require_existing_store,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{DriverKey, SourceName};
 use aw_git::source_driver::{GitSourceDriver, GitSourceLocation};
@@ -18,10 +19,7 @@ use aw_store::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, CheckpointSnapshot, SessionStore,
     VersionedSourceBinding,
 };
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -59,7 +57,7 @@ struct Fence {
     _approval: NativeSourceApproval,
     locations: Vec<GitSourceLocation>,
     _pins: Vec<DirectoryIdentity>,
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 impl GitSourceFence for Fence {

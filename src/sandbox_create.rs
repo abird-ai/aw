@@ -5,6 +5,7 @@ use crate::git_maintenance::{
     open_private_approval, pin_named_layout, require_existing_store, require_named_destination,
     require_store_scope, validate_retained_baseline, PinnedGitLayout,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{DriverKey, SourceSet};
 use aw_git::source_driver::{GitSourceDriver, GitSourceLocation};
@@ -13,10 +14,7 @@ use aw_store::{
     SandboxCreateSources, SandboxRecoverySelection, SandboxSnapshot, SessionBinding, SessionStore,
 };
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -60,7 +58,7 @@ struct Config {
 struct Approval {
     config: Config,
     directory: PathBuf,
-    lease: File,
+    lease: ApprovalLease,
 }
 
 impl Approval {

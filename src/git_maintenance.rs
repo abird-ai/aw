@@ -1,5 +1,6 @@
 //! Shared local-host observations and approval lease for offline Git
 //! maintenance. Pins and advisory locks are not physical containment.
+use crate::private_approval::ApprovalLease;
 pub(crate) use crate::private_approval::{
     canonical_private_directory, lock_private_approval, open_private_approval, overlaps,
 };
@@ -11,7 +12,6 @@ use aw_platform::DirectoryIdentity;
 use aw_store::SessionStore;
 use serde::Deserialize;
 use std::{
-    fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -304,7 +304,7 @@ pub(crate) fn require_named_destination(
 /// Retain the original approval lease and exact directory observations as
 /// the common physical fence for the existing Git maintenance consumers.
 pub(crate) struct PinnedGitLayout<'a> {
-    _lease: &'a File,
+    _lease: &'a ApprovalLease,
     locations: Vec<GitRestoreLocation>,
     pins: Vec<DirectoryIdentity>,
     replaced: Option<GitRestoreLocation>,
@@ -364,7 +364,7 @@ impl GitRestoreFence for PinnedGitLayout<'_> {
 /// content and recovery checks. Retain these observations with the real
 /// independent host fence. No containment or ambient authority.
 pub(crate) fn pin_named_layout<'a>(
-    lease: &'a File,
+    lease: &'a ApprovalLease,
     root: &Path,
     expected_identity: (u64, u64),
     sources: &[GitSourceLocation],

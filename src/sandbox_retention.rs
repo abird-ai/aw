@@ -4,16 +4,14 @@ use crate::git_maintenance::{
     open_private_approval, overlaps, pin_named_layout, require_existing_store, require_store_scope,
     validate_named_locations, PinnedGitLayout,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{DriverKey, NamedPreparedSource, SourceName};
 use aw_git::source_driver::{GitSourceDriver, GitSourceLocation};
 use aw_host::source_checkpoint::{reconcile_closed_git_sandbox, GitCheckpointRestoreHost};
 use aw_store::{SandboxSnapshot, SessionStore, VersionedSourceBinding};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct ReleaseArgs {
@@ -50,7 +48,7 @@ pub(crate) struct Config {
 pub(crate) struct Approval {
     config: Config,
     directory: PathBuf,
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 impl Approval {
@@ -71,7 +69,7 @@ impl Approval {
         path: &Path,
         manager: &PrincipalId,
         source: Option<&SourceName>,
-        lease: File,
+        lease: ApprovalLease,
         mut config: Config,
     ) -> Result<Self> {
         let parent = path

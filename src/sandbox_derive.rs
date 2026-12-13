@@ -5,6 +5,7 @@ use crate::git_maintenance::{
     require_existing_store, require_named_destination, require_store_scope,
     validate_named_locations, PinnedGitLayout,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{CheckpointPolicy, DriverKey, SourceName};
 use aw_git::{
@@ -19,10 +20,7 @@ use aw_store::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -84,7 +82,7 @@ struct Approval {
     config: Config,
     directory: PathBuf,
     parent_root: PathBuf,
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 impl Approval {

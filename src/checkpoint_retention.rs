@@ -4,6 +4,7 @@ use crate::git_maintenance::{
     open_private_approval, overlaps, pin_private_checkout, require_existing_store,
     require_store_scope, validate_named_locations,
 };
+use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::SourceSet;
 use aw_git::source_driver::{GitSourceAnchor, GitSourceLocation};
@@ -11,10 +12,7 @@ use aw_host::source_checkpoint::{reconcile_retired_git, GitSourceFence};
 use aw_platform::DirectoryIdentity;
 use aw_store::SessionStore;
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 // An independently supplied administrative decision, not a stored SandboxGrant
 // or an authorization inferred from retained source metadata.
@@ -37,7 +35,7 @@ struct Approval {
     // before changing/withdrawing the decision. Never replace its inode while
     // live. The operator independently excludes external physical writers and
     // other retention users. This lock does not provide filesystem isolation.
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 impl Approval {

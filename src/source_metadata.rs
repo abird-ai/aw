@@ -1,13 +1,11 @@
 //! Explicit host-owned metadata decisions, renewed from a private file per
 //! read. These are disclosure permissions, never source execution grants.
+use crate::private_approval::ApprovalLease;
 use crate::private_approval::{open_private_approval, overlaps};
 use aw::{Error, PrincipalId, Result};
 use aw_store::{SessionBinding, SessionStore, SourceMetadataApproval, SourceMetadataSpec};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +21,7 @@ pub(crate) struct ApprovalFile {
 
 pub(crate) struct ApprovalRead {
     policy: SourceMetadataApproval,
-    _lease: File,
+    _lease: ApprovalLease,
 }
 
 impl ApprovalRead {
