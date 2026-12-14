@@ -17,9 +17,9 @@ use crate::{
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, ExternalEvidence, NamedPreparedSource, PreparedSourceOperation,
-    PreparedSourceSet, RecoveryInspection, SourceAnchor, SourceBinding, SourceCoverage,
-    SourceDriverRegistryReader, SourceName, SourceOperationKind, SourcePublicationFence,
-    SourcePublicationProof, SourceSet,
+    PreparedSourceSet, RecoveryInspection, SourceAnchor, SourceBinding, SourceBindingSelection,
+    SourceCoverage, SourceDriverRegistryReader, SourceName, SourceOperationKind,
+    SourcePublicationFence, SourcePublicationProof, SourceSet,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -36,14 +36,6 @@ pub(crate) struct AttachmentBoundary {
     baseline: SourceSet,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replace: bool,
-}
-
-fn matches_anchor(anchor: &SourceAnchor, binding: &SourceBinding) -> bool {
-    binding.name == anchor.name
-        && binding.driver == anchor.driver
-        && binding.source_ref == anchor.source_ref
-        && binding.access == anchor.access
-        && binding.checkpoint_policy == anchor.checkpoint_policy
 }
 
 impl AttachmentBoundary {
@@ -153,7 +145,8 @@ impl AttachmentBoundary {
             || snapshot.project_ref != self.project_ref
             || bindings.len() != self.bindings.len() + usize::from(!self.replace)
             || !bindings.iter().any(|binding| {
-                binding.binding_rev == rev && matches_anchor(self.anchor(), &binding.binding)
+                binding.binding_rev == rev
+                    && self.anchor().selection() == binding.binding.selection()
             })
             || !bindings
                 .iter()
@@ -279,7 +272,7 @@ pub(super) fn attached_preparation_in(
         || original != sandbox
         || receipt.result_ref.as_deref() != Some(sandbox)
         || next_source_rev(boundary.expected_rev)? != binding.binding_rev
-        || !matches_anchor(boundary.anchor(), &binding.binding)
+        || boundary.anchor().selection() != binding.binding.selection()
     {
         return Err(Error::Conflict(
             "binding differs from original Applied attachment",
@@ -334,7 +327,8 @@ fn fingerprint(sandbox: &str, rev: u64, anchor: &SourceAnchor, replace: bool) ->
     } else {
         b"aw-sandbox-attach-version-v1\0".as_slice()
     });
-    hash.update(crate::json(&(sandbox, rev, anchor))?.as_bytes());
+    serde_json::to_writer(&mut hash, &(sandbox, rev, anchor))
+        .map_err(|_| Error::Storage("cannot encode attachment fingerprint"))?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -658,7 +652,9 @@ impl SessionStore {
         request_id: &str,
         anchor: &SourceAnchor,
     ) -> Result<Option<SandboxSnapshot>> {
-        self.replay_materialization(actor, sandbox, expected_rev, request_id, anchor, false)
+        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
+            !original.replace && original.anchor() == anchor
+        })
     }
 
     pub fn sandbox_replay_replacement(
@@ -669,7 +665,24 @@ impl SessionStore {
         request_id: &str,
         anchor: &SourceAnchor,
     ) -> Result<Option<SandboxSnapshot>> {
-        self.replay_materialization(actor, sandbox, expected_rev, request_id, anchor, true)
+        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
+            original.replace && original.anchor() == anchor
+        })
+    }
+
+    /// Host sources.set selects a binding, not the private retained version
+    /// or attach/replace mode. Resolve both from the original claim only.
+    pub fn sandbox_replay_source_binding(
+        &self,
+        actor: &PrincipalId,
+        sandbox: &str,
+        expected_rev: u64,
+        request_id: &str,
+        selection: SourceBindingSelection<'_>,
+    ) -> Result<Option<SandboxSnapshot>> {
+        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
+            original.anchor().selection() == selection
+        })
     }
 
     fn replay_materialization(
@@ -678,8 +691,7 @@ impl SessionStore {
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
-        anchor: &SourceAnchor,
-        replace: bool,
+        matches: impl FnOnce(&AttachmentBoundary) -> bool,
     ) -> Result<Option<SandboxSnapshot>> {
         owner(self)?;
         let mut connection = self.connection()?;
@@ -688,10 +700,17 @@ impl SessionStore {
         let result = match receipt {
             None => None,
             Some(receipt) => {
+                let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
+                else {
+                    return Err(Error::Storage("attachment boundary unavailable"));
+                };
+                if expected_rev != boundary.expected_rev || !matches(boundary) {
+                    return Err(Error::Conflict("attachment request differs from original"));
+                }
                 SandboxMaterializationRequest {
                     expected_rev,
-                    anchor,
-                    replace,
+                    anchor: boundary.anchor(),
+                    replace: boundary.replace,
                 }
                 .require_original(sandbox, &receipt)?;
                 if receipt.state != PreparationState::Applied

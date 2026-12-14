@@ -216,12 +216,7 @@ impl<'a> PreparedCheckpointCapture<'a> {
                 anchor.validate()?;
                 proof.validate()?;
                 let binding = &version.binding;
-                if anchor.name != binding.name
-                    || anchor.driver != binding.driver
-                    || anchor.source_ref != binding.source_ref
-                    || anchor.access != binding.access
-                    || anchor.checkpoint_policy != binding.checkpoint_policy
-                {
+                if anchor.selection() != binding.selection() {
                     return Err(Error::Conflict(
                         "inspected anchor differs from the selected binding",
                     ));

@@ -241,6 +241,17 @@ pub enum CheckpointPolicy {
     Ephemeral,
 }
 
+/// Requested binding, shared by capture, materialization and setter replay.
+/// Not a version, materialization locator, schema pin or grant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SourceBindingSelection<'a> {
+    pub name: &'a SourceName,
+    pub driver: &'a DriverKey,
+    pub source_ref: &'a str,
+    pub access: SourceAccess,
+    pub checkpoint_policy: CheckpointPolicy,
+}
+
 /// A named, already-materialized source. References are non-secret driver-issued
 /// identities/locators, never credential URLs or authority to use the source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +268,16 @@ pub struct SourceBinding {
 }
 
 impl SourceBinding {
+    pub fn selection(&self) -> SourceBindingSelection<'_> {
+        SourceBindingSelection {
+            name: &self.name,
+            driver: &self.driver,
+            source_ref: &self.source_ref,
+            access: self.access,
+            checkpoint_policy: self.checkpoint_policy,
+        }
+    }
+
     pub fn pin(&self) -> Result<DriverSchemaPin> {
         DriverSchemaPin::new(
             self.driver.clone(),
@@ -431,6 +452,16 @@ pub struct SourceAnchor {
 }
 
 impl SourceAnchor {
+    pub fn selection(&self) -> SourceBindingSelection<'_> {
+        SourceBindingSelection {
+            name: &self.name,
+            driver: &self.driver,
+            source_ref: &self.source_ref,
+            access: self.access,
+            checkpoint_policy: self.checkpoint_policy,
+        }
+    }
+
     pub fn pin(&self) -> Result<DriverSchemaPin> {
         DriverSchemaPin::new(
             self.driver.clone(),

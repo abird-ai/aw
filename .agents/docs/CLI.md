@@ -83,8 +83,11 @@ Only an explicit `binding: null` requests removal.
 
 Keep the original request ID across reconnects. Attach, replace and
 remove share one ID namespace per caller. Renewing approval or changing
-the revision does not free an ID. A settled removal returns the current
-authorized snapshot, not permission to remove a later attachment.
+the revision does not free an ID. Once the port is configured, an exact
+retry of a settled change reads its receipt before consulting the current
+approval. It returns the current redacted Sandbox snapshot, not the
+original private version or permission to remove a later attachment.
+Fresh work and offline recovery still require independent approval.
 For an uncertain removal, inspect the original revision and release
 evidence. Only an independently authorized offline operator can reconcile
 it with `aw sandbox-source-release --state-dir STATE FILE SANDBOX NAME`.

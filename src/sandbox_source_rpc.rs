@@ -7,9 +7,11 @@ use crate::{
     sandbox_source_attach::{self, MaterializationMode},
 };
 use aw::{Error, PrincipalId, Result};
-use aw_agent_core::{CheckpointPolicy, DriverKey, SourceAccess, SourceName};
+use aw_agent_core::{
+    CheckpointPolicy, DriverKey, SourceAccess, SourceBindingSelection, SourceName,
+};
 use aw_git::source_driver::GitSourceLocation;
-use aw_store::{SandboxSnapshot, SessionBinding, SessionStore};
+use aw_store::{SandboxReleaseIntent, SandboxSnapshot, SessionBinding, SessionStore};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -33,7 +35,8 @@ struct Request {
     reference: String,
     name: SourceName,
     // Explicit null is removal; omission is never removal.
-    binding: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
+    binding: Option<Binding>,
     rev: u64,
 }
 
@@ -52,7 +55,7 @@ struct SourceRef {
     source_ref: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Access {
     Ro,
@@ -210,46 +213,70 @@ impl ApprovalFile {
                 "source mutation requires exact current Project ref and revision",
             ));
         }
+        let selected = request
+            .binding
+            .as_ref()
+            .map(|binding| SourceBindingSelection {
+                name: &request.name,
+                driver: &binding.source.driver,
+                source_ref: &binding.source.source_ref,
+                checkpoint_policy: binding.checkpoint,
+                access: binding.access.into(),
+            });
+        let sandbox = request.reference.as_str();
+        let rev = request.rev;
+        // A renewed approval may select a different version. Only the
+        // original receipt knows which version or removal was committed.
+        let replay = match selected {
+            Some(selection) => {
+                selection.driver.validate()?;
+                store.sandbox_replay_source_binding(actor, sandbox, rev, &id, selection)?
+            }
+            None => store.sandbox_replay_source_release(
+                actor,
+                sandbox,
+                &request.name,
+                SandboxReleaseIntent::Request {
+                    rev,
+                    request_id: &id,
+                },
+            )?,
+        };
+        if let Some(snapshot) = replay {
+            return Ok(snapshot);
+        }
+
         let protected = self
             .protected
             .iter()
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
-        match self.read(store, actor, project)? {
-            Approval::Materialize(approval) => {
+        match (selected, self.read(store, actor, project)?) {
+            (Some(selection), Approval::Materialize(approval)) => {
                 let c = approval.config();
-                let selection: Binding = serde_json::from_value(request.binding)
-                    .map_err(|_| Error::Protocol("invalid source binding selection"))?;
-                selection.source.driver.validate()?;
-                if request.reference != c.sandbox
-                    || request.rev != c.sandbox_rev
-                    || request.name != c.anchor.name
-                    || selection.source.driver != c.anchor.driver
-                    || selection.source.source_ref != c.anchor.source_ref
-                    || selection.checkpoint != c.anchor.checkpoint_policy
-                    || SourceAccess::from(selection.access) != c.anchor.access
+                if sandbox != c.sandbox || rev != c.sandbox_rev || selection != c.anchor.selection()
                 {
                     return Err(Error::Denied(
                         "source request differs from the independent approved selection",
                     ));
                 }
-                // Fresh or exact Applied replay only. Unknown effects must
-                // be reconciled by the original explicit offline owner.
                 approval.materialize(store, actor, &id, MaterializationMode::Fresh, &protected)
             }
-            Approval::Release(approval) => {
+            (None, Approval::Release(approval)) => {
                 let c = approval.config();
-                if request.reference != c.sandbox
-                    || request.rev != c.sandbox_rev
+                if sandbox != c.sandbox
+                    || rev != c.sandbox_rev
                     || c.source.as_ref() != Some(&request.name)
-                    || !request.binding.is_null()
                 {
                     return Err(Error::Denied(
                         "source request differs from the independent removal approval",
                     ));
                 }
-                approval.release(store, &request.reference, Some(&id), &protected)
+                approval.release(store, sandbox, Some(&id), &protected)
             }
+            _ => Err(Error::Denied(
+                "source request differs from approved operation",
+            )),
         }
     }
 }
@@ -554,7 +581,7 @@ mod tests {
             &mut host,
             vec![
                 frame("attach", replace_params.clone()),
-                frame("replace", replace_params),
+                frame("replace", replace_params.clone()),
             ],
         );
         assert_eq!(response(&frames, "attach")["type"], "error");
@@ -585,6 +612,10 @@ mod tests {
             fs::read(destination.join("code/tracked")).unwrap(),
             b"second"
         );
+        let busy = crate::private_approval::lock_private_approval(&path).unwrap();
+        let refused = serve(&mut host, vec![frame("fresh", release_params.clone())]);
+        assert_eq!(response(&refused, "fresh")["type"], "error");
+        drop(busy);
         let mut missing = release_params.clone();
         missing.as_object_mut().unwrap().remove("binding");
         let frames = serve(
@@ -600,10 +631,10 @@ mod tests {
         assert_eq!(released.rev, replaced.rev + 1);
         assert!(released.sources.is_empty());
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
-        assert_eq!(
-            serve(&mut host, vec![frame("release", release_params)])[1]["type"],
-            "response"
-        );
+        let mut changed = params.clone();
+        changed["binding"]["access"] = json!("ro");
+        let conflict = serve(&mut host, vec![frame("attach", changed)]);
+        assert_eq!(response(&conflict, "attach")["type"], "error");
 
         // Original RPC custody is recoverable by the same explicit offline
         // owner, not by another transport attempt or a new invocation.
@@ -660,9 +691,27 @@ mod tests {
                 .unwrap();
         let mut host = make_host(&store);
         host.attach_rpc_sandbox_source(&path).unwrap();
+        // The new approval is unavailable for fresh work. Observe all
+        // four settled mutations without retargeting the current binding.
+        let _busy = crate::private_approval::lock_private_approval(&path).unwrap();
+        let replays = serve(
+            &mut host,
+            vec![
+                frame("attach", params),
+                frame("replace", replace_params),
+                frame("release", release_params),
+                frame("interrupted", interrupted),
+            ],
+        );
+        for id in ["attach", "replace", "release", "interrupted"] {
+            let reply = response(&replays, id);
+            assert_eq!(reply["type"], "response", "{reply}");
+            assert_eq!(reply["data"]["rev"], recovered.rev);
+            assert!(!reply.to_string().contains(&anchor.source_ref));
+        }
         assert_eq!(
-            serve(&mut host, vec![frame("interrupted", interrupted)])[1]["type"],
-            "response"
+            fs::read(destination.join("code/tracked")).unwrap(),
+            b"first"
         );
         assert_eq!(
             store.sandbox_get(&actor, &sandbox.canonical_ref).unwrap(),

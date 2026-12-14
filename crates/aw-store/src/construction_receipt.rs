@@ -1226,12 +1226,7 @@ pub(crate) fn validate_inspected_bindings(
         results,
         |index, binding| {
             let anchor = &anchors.anchors[index];
-            if binding.name != anchor.name
-                || binding.driver != anchor.driver
-                || binding.source_ref != anchor.source_ref
-                || binding.access != anchor.access
-                || binding.checkpoint_policy != anchor.checkpoint_policy
-            {
+            if binding.selection() != anchor.selection() {
                 return Err(Error::Conflict(
                     "restored binding differs from its source anchor",
                 ));
