@@ -1053,160 +1053,82 @@ impl Router {
             .agent_public_revision(&self.actor, &binding.session_id, &binding.branch_id)
     }
 
-    fn queue_facts(&self, binding: &AgentBindingInfo) -> Result<Vec<aw_store::ActorQueueFact>> {
-        self.store
-            .actor_queue_list(&self.actor, &binding.session_id)
-    }
-
-    fn agent_state(
+    // Compact rendering only. The same Store read as versioned Jobs owns
+    // origin/target View, Turn disclosure, Queue activity and harness access.
+    fn snapshot(
         &self,
-        binding: &AgentBindingInfo,
-        active_run: bool,
-        needs_reconciliation: bool,
-    ) -> Result<(&'static str, usize)> {
-        let (lifecycle, _) =
+        ctx: &ToolContext,
+        target: &Target,
+    ) -> Result<(u64, String, aw_control::HarnessSelection)> {
+        use aw_control::{AgentJobState, SettledTurnOutcome, TurnJobActivity};
+        use aw_store::{AgentLifecycle, ObservationValue};
+        let (Target::Agent { canonical, .. } | Target::Turn { canonical, .. }) = target;
+        let origin = ctx
+            .execution_owner
+            .as_ref()
+            .ok_or(Error::Denied("missing Jobs origin"))?;
+        ctx.check_cancellation()?;
+        let (revision, value) =
             self.store
-                .agent_lifecycle(&self.actor, &binding.session_id, &binding.branch_id)?;
-        if lifecycle == "closed" {
-            return Ok(("closed", 0));
-        }
-        if lifecycle == "closing" {
-            return Ok(("closing", 0));
-        }
-        let queue = self.queue_facts(binding)?;
-        let queued = queue
-            .iter()
-            .filter(|fact| fact.outstanding_on(&binding.session_id, &binding.branch_id))
-            .count();
-        let controls = self
-            .store
-            .actor_control_list(&self.actor, &binding.session_id)?;
-        // Session-wide inspection can still block admission on a sibling.
-        let blocked = needs_reconciliation
-            || queue.iter().any(|fact| fact.state.needs_inspection())
-            || controls.iter().any(|fact| fact.state.needs_inspection());
-        let state = if blocked {
-            "blocked"
-        } else if active_run {
-            "running"
-        } else {
-            "idle"
-        };
-        Ok((state, queued))
-    }
-
-    fn outcome_label(outcome: Outcome) -> &'static str {
-        match outcome {
-            Outcome::Completed => "ok",
-            Outcome::Cancelled => "cancelled",
-            Outcome::Incomplete => "unknown",
-            Outcome::Failed => "fail",
-        }
-    }
-
-    fn snapshot(&self, ctx: &ToolContext, target: &Target) -> Result<(u64, String)> {
-        let (Target::Agent { binding, .. } | Target::Turn { binding, .. }) = target;
-        let activity = self.store.agent_branch_activity(
-            &self.actor,
-            &binding.session_id,
-            &binding.branch_id,
-        )?;
-        match target {
-            Target::Agent { canonical, .. } => {
-                let needs_reconciliation = if !activity.has_active_run {
-                    self.store.idle_agent_needs_reconciliation(
-                        &self.actor,
-                        &binding.session_id,
-                        &binding.branch_id,
-                    )?
-                } else {
-                    false
-                };
-                let revision = self.revision(binding)?;
-                let (state, queued) =
-                    self.agent_state(binding, activity.has_active_run, needs_reconciliation)?;
-                let current_turn = activity.active_turn.unwrap_or(activity.next_turn);
-                Ok((
-                    revision,
-                    format!(
-                        "{canonical} agent {state} rev={revision} current_turn=t:{current_turn} queued={queued}"
-                    ),
-                ))
-            }
-            Target::Turn {
-                canonical, turn, ..
+                .agent_job_status(&ctx.actor, origin.canonical_ref(), canonical)?;
+        let (status, harness) = match value {
+            ObservationValue::Agent {
+                agent,
+                activity,
+                selected_harness,
             } => {
-                let revision = self.revision(binding)?;
-                if activity.active_turn == Some(*turn) {
-                    let cancelling = self
-                        .store
-                        .actor_control_list(&self.actor, &binding.session_id)?
-                        .iter()
-                        .any(|fact| {
-                            fact.admission.branch_id == binding.branch_id
-                                && fact.admission.turn_id == *turn
-                                && fact.admission.action == aw_store::ActorControlAction::CancelTurn
-                                && matches!(
-                                    fact.state,
-                                    aw_store::ActorControlState::Prepared
-                                        | aw_store::ActorControlState::Applied
-                                        | aw_store::ActorControlState::Unknown
-                                )
-                        });
-                    return Ok((
-                        revision,
-                        format!(
-                            "{canonical} turn {} rev={revision}",
-                            if cancelling { "cancelling" } else { "running" }
-                        ),
-                    ));
-                }
-
-                // A queued future Input is observable even while an earlier Turn
-                // is active. It is waiting, never a synthetic blocked Turn.
-                if *turn == activity.next_turn {
-                    let waiting = self.queue_facts(binding)?.iter().any(|fact| {
-                        fact.waits_for_next(&binding.session_id, &binding.branch_id, *turn)
-                    });
-                    if waiting {
-                        return Ok((revision, format!("{canonical} turn waiting rev={revision}")));
-                    }
-                }
-
-                let unavailable = Error::Denied("Turn is unavailable or not yet admitted");
-                let outcome = if !activity.has_active_run {
-                    self.view(&self.actor, binding)?
-                        .history
-                        .turns
-                        .iter()
-                        .find(|record| record.id == *turn)
-                        .map(|record| record.outcome)
-                        .ok_or(unavailable)?
-                } else if activity.active_turn.is_some() {
-                    // Another Turn is running. Prove the settled member without opening its transcript.
-                    self.store
-                        .committed_turn_outcome(
-                            &ctx.actor,
-                            &Self::current_agent(ctx)?.canonical(),
-                            canonical,
-                            &ctx.cancellation,
-                        )
-                        .map_err(|err| match err {
-                            Error::Denied(_) => unavailable,
-                            other => other,
-                        })?
-                } else {
-                    return Err(unavailable);
-                };
-                Ok((
-                    revision,
+                let row = if let Some(activity) = activity {
+                    let state = match activity.state {
+                        AgentJobState::Idle => "idle",
+                        AgentJobState::Running => "running",
+                        AgentJobState::Blocked => "blocked",
+                        AgentJobState::Closing => "closing",
+                        AgentJobState::Closed => "closed",
+                    };
                     format!(
-                        "{canonical} turn settled rev={revision} outcome={}",
-                        Self::outcome_label(outcome)
-                    ),
-                ))
+                        "{canonical} agent {state} rev={revision} current_turn=t:{} queued={}",
+                        activity.current_turn, activity.queued
+                    )
+                } else {
+                    let lifecycle = match agent.lifecycle {
+                        AgentLifecycle::Open => "open",
+                        AgentLifecycle::Closing => "closing",
+                        AgentLifecycle::Closed => "closed",
+                    };
+                    format!("{canonical} agent {lifecycle} rev={revision}")
+                };
+                (row, selected_harness)
             }
-        }
+            ObservationValue::Turn {
+                activity,
+                admitted_harness,
+                ..
+            } => {
+                let row = match activity
+                    .ok_or(Error::Denied("Turn is unavailable or not yet admitted"))?
+                {
+                    TurnJobActivity::Waiting => format!("{canonical} turn waiting rev={revision}"),
+                    TurnJobActivity::Running => format!("{canonical} turn running rev={revision}"),
+                    TurnJobActivity::Cancelling => {
+                        format!("{canonical} turn cancelling rev={revision}")
+                    }
+                    TurnJobActivity::Settled { outcome } => {
+                        let outcome = match outcome {
+                            SettledTurnOutcome::Completed => "ok",
+                            SettledTurnOutcome::Cancelled => "cancelled",
+                            SettledTurnOutcome::Incomplete => "unknown",
+                            SettledTurnOutcome::Failed => "fail",
+                        };
+                        format!("{canonical} turn settled rev={revision} outcome={outcome}")
+                    }
+                };
+                (row, admitted_harness)
+            }
+            ObservationValue::Source(_) => {
+                return Err(Error::Protocol("expected Agent or Turn status"))
+            }
+        };
+        Ok((revision, status, harness))
     }
 
     fn normalized_selection(request: &AgentJobRead) -> Result<String> {
@@ -3285,56 +3207,46 @@ impl AgentJobRouter for Router {
             let baseline = request.revision.unwrap_or(snapshot.0);
             let should_wait = snapshot.0 == baseline && request.wait_ms != 0;
             if let Some(mut revision) = self.observe_revision(binding, snapshot.0, should_wait)? {
-                let wait = Duration::from_millis(request.wait_ms);
-                // Registration follows the snapshot. Close the gap at the original owner.
-                if self.revision(binding)? == baseline {
+                // Store commits include authority changes without an Agent rev.
+                // The original router also signals live transitions and retirement.
+                let origin = ctx
+                    .execution_owner
+                    .as_ref()
+                    .ok_or(Error::Denied("missing Jobs origin"))?;
+                let agent_ref = binding.canonical_ref();
+                let store = self.store.agent_revision_watch(
+                    &ctx.actor,
+                    origin.canonical_ref(),
+                    &agent_ref,
+                    baseline,
+                    request.wait_ms,
+                );
+                tokio::pin!(store);
+                loop {
                     tokio::select! {
                         biased;
                         _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
+                        result = &mut store => { result?; break; }
                         changed = revision.changed() => {
-                            let _ = changed;
+                            if changed.is_err() || self.revision(binding)? != baseline {
+                                break;
+                            }
                         }
-                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
-                self.store.authorize_agent_access(
-                    &ctx.actor,
-                    &binding.session_id,
-                    &binding.branch_id,
-                    aw_store::SessionParticipationAction::View,
-                )?;
                 snapshot = self.snapshot(ctx, &target)?;
             }
-            // The target decides which selection is factual. Keep candidate
-            // disclosure independent of basic Job visibility.
-            let origin = ctx
-                .execution_owner
-                .as_ref()
-                .ok_or(Error::Denied("missing Jobs origin"))?;
-            let selection = match &target {
-                Target::Agent { canonical, .. } => {
-                    self.store
-                        .host_harness_binding(&ctx.actor, origin.canonical_ref(), canonical)
-                }
-                Target::Turn { canonical, .. } => {
-                    self.store
-                        .host_harness_for_turn(&ctx.actor, origin.canonical_ref(), canonical)
-                }
-            };
-            match selection {
-                Ok(Some(binding)) => {
-                    use std::fmt::Write;
-                    write!(
-                        snapshot.1,
-                        " harness_revision={} binding_revision={}",
-                        binding.revision, binding.binding_revision
-                    )
-                    .expect("writing to String");
-                }
-                Ok(None) | Err(Error::Denied(_)) => {}
-                Err(error) => return Err(error),
+            let (_, mut row, harness) = snapshot;
+            if let aw_control::HarnessSelection::Bound(binding) = harness {
+                use std::fmt::Write;
+                write!(
+                    row,
+                    " harness_revision={} binding_revision={}",
+                    binding.revision, binding.binding_revision
+                )
+                .expect("writing to String");
             }
-            Ok(Some(self.bounded_text(ctx, &snapshot.1)?))
+            Ok(Some(self.bounded_text(ctx, &row)?))
         })
     }
 
@@ -3965,6 +3877,14 @@ mod tests {
         );
         assert_waiting(&mut waiter).await;
 
+        let (other, sibling) = store.create(&actor, "unrelated", binding()).unwrap();
+        let rev = store
+            .agent_public_revision(&actor, &other.id, &sibling.id)
+            .unwrap();
+        store
+            .set_agent_title(&actor, &other.id, &sibling.id, rev, "other change")
+            .unwrap();
+        assert_waiting(&mut waiter).await;
         store
             .set_agent_title(
                 &actor,
@@ -3974,8 +3894,7 @@ mod tests {
                 "wait Agent changed",
             )
             .unwrap();
-        router.publish_revision(&binding_info).unwrap();
-
+        // The Store commit alone must wake a router wait.
         let current = store
             .agent_public_revision(&actor, &session.id, &branch.id)
             .unwrap();
@@ -4261,6 +4180,39 @@ mod tests {
         let agent_rev_before_membership = store
             .agent_public_revision(&alice, &session.id, &branch.id)
             .unwrap();
+        // The versioned reader and the native revision reader both depend
+        // on Bob's group. Neither may borrow Alice's Queue disclosure.
+        let reader = router.for_actor(bob.clone());
+        let status = reader
+            .get_snapshot(&read_ctx, ".", None, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status.content).unwrap();
+        let version = status["version"].as_str().unwrap();
+        let mut visible = reader.get_snapshot(&read_ctx, ".", Some(version), 5_000);
+        assert_waiting(&mut visible).await;
+        let get = |wait_ms| {
+            router.get(
+                &read_ctx,
+                AgentJobGet {
+                    reference: ".".into(),
+                    revision: Some(agent_rev_before_membership),
+                    wait_ms,
+                },
+            )
+        };
+        let row = get(0).await.unwrap().unwrap();
+        assert_eq!(
+            row.content,
+            format!(
+                "{} agent open rev={agent_rev_before_membership}",
+                binding_info.canonical_ref()
+            )
+        );
+        let mut revision = get(5_000);
+        assert_waiting(&mut revision).await;
+
         let removed = store
             .edit_principal_group(
                 &alice,
@@ -4272,6 +4224,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(removed.rev, group.rev + 1);
+        for pending in [visible, revision] {
+            let observed = tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .expect("group revocation must wake the pending Job read");
+            assert!(matches!(observed, Err(Error::Denied(_))), "{observed:?}");
+        }
         assert_eq!(
             store
                 .agent_public_revision(&alice, &session.id, &branch.id)

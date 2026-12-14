@@ -589,8 +589,10 @@ impl SessionStore {
                 "name_changed":name.is_some(),"members_changed":members.is_some()
             }),
         )?;
-        db(tx.commit())?;
-        group_row(&connection, &domain.id, handle)
+        // A group revision invalidates access without touching Agent revisions.
+        let updated = group_row(&tx, &domain.id, handle)?;
+        self.commit_and_wake(tx)?;
+        Ok(updated)
     }
 
     /// Compatibility adapter for the five legacy collaboration permissions.

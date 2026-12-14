@@ -2369,6 +2369,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped source recovery (#119, `d5d92d62`):** `job-3914-1500` exited 0; 13/13 locked/offline tests passed. Four Git fixtures covered exact clean/dirty capture (including gitlinks), restoring the captured tree without exposing the synthetic HEAD, and reconciling an interrupted derive without replay. Seven Store tests covered checkpoint capture/restore/restart (4), named construction dependencies, complete-set mutation barriers and exclusive driver maintenance with unresolved custody. Both private stdio fixtures passed: configured construction/retention and, with `sqlite3` and explicit `--ignored`, recovery/abandonment of the original encrypted empty-baseline task. Strict Clippy passed for the Git source driver, Store and CLI stdio test. No production code changed. This qualifies local recovery under the existing approvals, not broader source-bearing/cross-Domain authority, Project retirement grants, Vault dispatch or physical containment.
 - [~] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
       their own high-water and ancestor-fenced tree traversal.
+  - **14 December, Job read authority (§§6, 24.5, 25.1):** native
+    Agent/Turn status and versioned reads share one Store projection.
+    Group withdrawal woke both pending readers and denied access without
+    advancing Agent rev. No owner Queue details for a group viewer.
+    A Store-only title edit woke the revision reader; an unrelated edit
+    did not finish it. Finite waits unchanged. Resumed locked/offline gate:
+    43 passed (12 CLI, 7 Jobs, 11 Store, 13 Control), strict Clippy,
+    format and durable CLI passed (two existing reduced-build warnings).
   - **14 December, model Agent constructor (§§17.1, 19.1):** verify
     parent binding and read the original ToolCall receipt before account
     selection or history resolution. A canonical ref could not replace

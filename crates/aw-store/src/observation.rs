@@ -257,7 +257,154 @@ fn value_digest(value: &ObservationValue) -> Result<String> {
     }
 }
 
+fn target_revision(
+    connection: &rusqlite::Connection,
+    authority: &turn_observation::ReadAuthority,
+) -> Result<u64> {
+    crate::agent_owner::revision(
+        connection,
+        crate::agent_owner::AgentKey::new(&authority.session, &authority.branch),
+    )
+}
+
+// One authorized projection for compact native status and versioned reads.
+fn agent_or_turn_in(
+    connection: &rusqlite::Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    agent_ref: &str,
+    authority: &turn_observation::ReadAuthority,
+    turn: Option<(&str, u64)>,
+    content: SnapshotContent,
+) -> Result<(ObservationValue, Disclosure)> {
+    Ok(match turn {
+        Some((canonical_ref, turn)) => {
+            let (observation, node) = turn_observation::turn_in(
+                connection,
+                caller,
+                authority,
+                canonical_ref,
+                turn,
+                content,
+            )?;
+            let (activity, inherited_generation) = activity::turn_activity_in(
+                connection,
+                caller,
+                authority,
+                turn,
+                observation.as_ref(),
+            )?;
+            let (admitted_harness, generation) = crate::harness_binding::job_harness_in(
+                connection,
+                caller,
+                origin_ref,
+                agent_ref,
+                authority,
+                Some(turn),
+                observation.is_none(),
+            )?;
+            (
+                ObservationValue::Turn {
+                    execution_ref: canonical_ref.to_owned(),
+                    observation,
+                    activity,
+                    admitted_harness,
+                },
+                Disclosure {
+                    node,
+                    inherited_generation,
+                    harness_generation: generation,
+                    ..Default::default()
+                },
+            )
+        }
+        None => {
+            let mut agent = agent_host::snapshot_in(connection, caller, agent_ref)?;
+            let active_turn_generation = match agent.active_turn {
+                Some(turn) => active_turn_generation_in(connection, caller, authority, turn)?,
+                None => None,
+            };
+            let activity = if agent.active_turn.is_some() && active_turn_generation.is_none() {
+                // Agent View survives loss of the Turn's source. Queue activity can also
+                // identify the active Turn via its current_turn field.
+                agent.active_turn = None;
+                None
+            } else {
+                activity::agent_activity_in(connection, caller, authority, agent.lifecycle)?
+            };
+            let (selected_harness, generation) = crate::harness_binding::job_harness_in(
+                connection, caller, origin_ref, agent_ref, authority, None, false,
+            )?;
+            (
+                ObservationValue::Agent {
+                    agent,
+                    activity,
+                    selected_harness,
+                },
+                Disclosure {
+                    harness_generation: generation,
+                    active_turn_generation,
+                    ..Default::default()
+                },
+            )
+        }
+    })
+}
+
 impl SessionStore {
+    /// Agent or Turn metadata under the caller's origin, target and source
+    /// gates. The Agent revision is not a snapshot version or disclosure grant.
+    pub fn agent_job_status(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        reference: &str,
+    ) -> Result<(u64, ObservationValue)> {
+        let (agent_ref, turn) =
+            host_operation::canonical_target(reference, reference.contains("/t:"))?;
+        self.read_agent_snapshot(|c| {
+            let authority = turn_observation::authorize_read_in(c, caller, origin_ref, &agent_ref)?;
+            let (value, _) = agent_or_turn_in(
+                c,
+                caller,
+                origin_ref,
+                &agent_ref,
+                &authority,
+                turn.map(|id| (reference, id)),
+                SnapshotContent::Status,
+            )?;
+            let rev = match &value {
+                ObservationValue::Agent { agent, .. } => agent.rev,
+                _ => target_revision(c, &authority)?,
+            };
+            Ok((rev, value))
+        })
+    }
+
+    /// Compare only the persisted Agent revision, reauthorizing both Views
+    /// after each wake. A caller must still obtain a fresh authorized status.
+    pub async fn agent_revision_watch(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        agent_ref: &str,
+        after: u64,
+        wait_ms: u64,
+    ) -> Result<u64> {
+        self.watch_while(
+            wait_ms,
+            || {
+                self.read_agent_snapshot(|c| {
+                    let authority =
+                        turn_observation::authorize_read_in(c, caller, origin_ref, agent_ref)?;
+                    target_revision(c, &authority)
+                })
+            },
+            |rev| *rev == after,
+        )
+        .await
+    }
+
     /// Read an exact Agent, Turn or durable source from one authorized snapshot.
     ///
     /// Reusing a cursor never advances retained state. Current origin, target and
@@ -337,84 +484,15 @@ impl SessionStore {
                     },
                 )
             }
-            (None, Some(turn)) => {
-                let (observation, node) = turn_observation::turn_in(
-                    &transaction,
-                    caller,
-                    &authority,
-                    canonical_ref,
-                    turn,
-                    content,
-                )?;
-                let (activity, inherited_generation) = activity::turn_activity_in(
-                    &transaction,
-                    caller,
-                    &authority,
-                    turn,
-                    observation.as_ref(),
-                )?;
-                let (admitted_harness, generation) = crate::harness_binding::job_harness_in(
-                    &transaction,
-                    caller,
-                    origin_ref,
-                    &agent_ref,
-                    &authority,
-                    Some(turn),
-                    observation.is_none(),
-                )?;
-                (
-                    ObservationValue::Turn {
-                        execution_ref: canonical_ref.to_owned(),
-                        observation,
-                        activity,
-                        admitted_harness,
-                    },
-                    Disclosure {
-                        node,
-                        inherited_generation,
-                        harness_generation: generation,
-                        ..Default::default()
-                    },
-                )
-            }
-            (None, None) => {
-                let mut agent = agent_host::snapshot_in(&transaction, caller, &agent_ref)?;
-                let active_turn_generation = match agent.active_turn {
-                    Some(turn) => {
-                        active_turn_generation_in(&transaction, caller, &authority, turn)?
-                    }
-                    None => None,
-                };
-                let activity = if agent.active_turn.is_some() && active_turn_generation.is_none() {
-                    // Agent View survives loss of the Turn's source. Queue activity can also
-                    // identify the active Turn via its current_turn field.
-                    agent.active_turn = None;
-                    None
-                } else {
-                    activity::agent_activity_in(&transaction, caller, &authority, agent.lifecycle)?
-                };
-                let (selected_harness, generation) = crate::harness_binding::job_harness_in(
-                    &transaction,
-                    caller,
-                    origin_ref,
-                    &agent_ref,
-                    &authority,
-                    None,
-                    false,
-                )?;
-                (
-                    ObservationValue::Agent {
-                        agent,
-                        activity,
-                        selected_harness,
-                    },
-                    Disclosure {
-                        harness_generation: generation,
-                        active_turn_generation,
-                        ..Default::default()
-                    },
-                )
-            }
+            (None, turn) => agent_or_turn_in(
+                &transaction,
+                caller,
+                origin_ref,
+                &agent_ref,
+                &authority,
+                turn.map(|id| (canonical_ref, id)),
+                content,
+            )?,
             (Some(_), None) => return Err(Error::Protocol("source job requires a parent Turn")),
         };
         let scope = StoreScope::load(&transaction)?;
@@ -509,21 +587,24 @@ impl SessionStore {
         after: &str,
         wait_ms: u64,
     ) -> Result<ObservationOutcome> {
-        if wait_ms > MAX_OBSERVATION_WAIT_MS {
-            return Err(Error::Limit("observation wait_ms must be 0..30000"));
-        }
         let caller = caller.into();
-        self.watch_snapshot(wait_ms, || {
-            self.observation_read(content, caller, origin_ref, canonical_ref, Some(after))
-        })
+        self.watch_while(
+            wait_ms,
+            || self.observation_read(content, caller, origin_ref, canonical_ref, Some(after)),
+            |outcome| matches!(outcome, ObservationOutcome::Unchanged { .. }),
+        )
         .await
     }
 
-    async fn watch_snapshot(
+    async fn watch_while<T>(
         &self,
         wait_ms: u64,
-        mut read: impl FnMut() -> Result<ObservationOutcome>,
-    ) -> Result<ObservationOutcome> {
+        mut read: impl FnMut() -> Result<T>,
+        unchanged: impl Fn(&T) -> bool,
+    ) -> Result<T> {
+        if wait_ms > MAX_OBSERVATION_WAIT_MS {
+            return Err(Error::Limit("observation wait_ms must be 0..30000"));
+        }
         if wait_ms == 0 {
             return read();
         }
@@ -531,9 +612,7 @@ impl SessionStore {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
             let outcome = read()?;
-            if !matches!(outcome, ObservationOutcome::Unchanged { .. })
-                || tokio::time::Instant::now() >= deadline
-            {
+            if !unchanged(&outcome) || tokio::time::Instant::now() >= deadline {
                 return Ok(outcome);
             }
             match tokio::time::timeout_at(deadline, wake.changed()).await {
@@ -628,13 +707,17 @@ mod tests {
         let revision = store.agent_get(&owner, &agent).unwrap().rev;
         let mut reads = 0;
         let changed = store
-            .watch_snapshot(MAX_OBSERVATION_WAIT_MS, || {
-                reads += 1;
-                assert_eq!(reads, 1, "the first comparison should already see the edit");
-                assert_eq!(store.inner.event_wake.receiver_count(), 1);
-                store.agent_edit(&owner, &agent, revision, "First read")?;
-                read(&owner, &agent, Some(&initial))
-            })
+            .watch_while(
+                MAX_OBSERVATION_WAIT_MS,
+                || {
+                    reads += 1;
+                    assert_eq!(reads, 1, "the first comparison should already see the edit");
+                    assert_eq!(store.inner.event_wake.receiver_count(), 1);
+                    store.agent_edit(&owner, &agent, revision, "First read")?;
+                    read(&owner, &agent, Some(&initial))
+                },
+                |outcome| matches!(outcome, ObservationOutcome::Unchanged { .. }),
+            )
             .await
             .unwrap();
         let (version, value) = snapshot(changed);
