@@ -136,6 +136,12 @@ pub trait AgentInputsPort: Send + Sync {
 /// constructors use their separate serialized, explicitly enabled port.
 pub trait SandboxPort: Send + Sync {
     fn apply(&self, method: &str, params: Value) -> Result<Value>;
+
+    /// Override to bind logical close to the authenticated request. Legacy
+    /// unkeyed ports cannot promise safe replay after a lost response.
+    fn close(&self, _request_id: &str, params: Value) -> Result<Value> {
+        self.apply("sandbox_close", params)
+    }
 }
 
 /// Authenticated checkpoint metadata only. No source disclosure authority,
@@ -1080,7 +1086,11 @@ fn stdin_reader<R: Read + Send + 'static>(
                 if let Some(port) = &ports.sandbox {
                     let outcome = (|| -> Result<Value> {
                         validate_method_params(&request.method, &request.params)?;
-                        port.apply(&request.method, request.params.clone())
+                        if request.method == "sandbox_close" {
+                            port.close(&request.id, request.params.clone())
+                        } else {
+                            port.apply(&request.method, request.params.clone())
+                        }
                     })();
                     parsed =
                         Inbound::LiveResult(request.clone(), outcome.map_err(|e| error_code(&e)));

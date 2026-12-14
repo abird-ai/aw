@@ -178,17 +178,6 @@ fn retire_in(c: &Connection, store: &SessionStore, row: &CheckpointRow) -> Resul
     Ok(true)
 }
 
-// The existing immutable commit-log identity is the indexed receipt. The
-// complete request semantics are the exact checkpoint ID in its entity_id.
-// Never derive this identity from the target: reuse for another target must
-// conflict, including after retirement or a reconnect.
-fn delete_event_id(user: &str, request_id: &str) -> Result<String> {
-    let mut hash = Sha256::new();
-    hash.update(b"aw-checkpoint-delete-v1\0");
-    hash.update(crate::json(&(user, request_id))?.as_bytes());
-    Ok(format!("cp-delete:{:x}", hash.finalize()))
-}
-
 impl SessionStore {
     /// Bounded live checkpoint metadata in creation order. Cursor is the
     /// exact immutable checkpoint ID (including a since-retired cursor).
@@ -321,7 +310,12 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let user = user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("checkpoint caller is inactive or unknown"))?;
-        let event_id = delete_event_id(&user, request_id)?;
+        let event_id = durability::request_event_id(
+            "cp-delete",
+            b"aw-checkpoint-delete-v1\0",
+            &user,
+            request_id,
+        )?;
         let prior: Option<(String, String, String)> = db(tx
             .query_row(
                 "SELECT kind,entity_type,entity_id FROM commit_log WHERE event_id=?1",

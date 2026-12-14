@@ -409,10 +409,12 @@ fn setter_in(c: &Connection, actor: &PrincipalId, request_id: &str) -> Result<Se
         &creator,
         request_id,
     )?;
-    let mut hash = Sha256::new();
-    hash.update(b"aw-sandbox-source-removal-v1\0");
-    hash.update(crate::json(&(&creator, request_id))?.as_bytes());
-    let removal_id = format!("sbx-remove:{:x}", hash.finalize());
+    let removal_id = durability::request_event_id(
+        "sbx-remove",
+        b"aw-sandbox-source-removal-v1\0",
+        &creator,
+        request_id,
+    )?;
     let removal = db(c
         .query_row(
             "SELECT CASE WHEN entity_type='sandbox' AND kind='sandbox.source.release.prepared'

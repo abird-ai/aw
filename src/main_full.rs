@@ -5078,9 +5078,9 @@ fn checkpoint_snapshot_value(snapshot: &aw_store::CheckpointSnapshot) -> serde_j
 // transport tries to emit it, leaving the connection usable for a smaller
 // page. Reserve room for the outer JSONL response envelope.
 fn bounded_source_metadata(value: serde_json::Value) -> Result<serde_json::Value> {
-    let encoded = serde_json::to_vec(&value)
+    let size = aw_tools::budget::json_len(&value)
         .map_err(|_| Error::Protocol("source metadata encoding failed"))?;
-    if encoded.len() > aw::headless::MAX_FRAME_BYTES - 4096 {
+    if size > aw::headless::MAX_FRAME_BYTES - 4096 {
         return Err(Error::Limit(
             "source metadata page too large; reduce list limit",
         ));
@@ -5263,7 +5263,7 @@ fn sandbox_snapshot_value(
             .expect("Sandbox snapshot JSON object")
             .insert(
                 "sources".into(),
-                serde_json::json!(sandbox_sources_value(snapshot)),
+                serde_json::Value::Array(sandbox_sources_value(snapshot)),
             );
     }
     value
@@ -5360,27 +5360,32 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                         .sandbox_get_with_source_metadata(&self.caller, reference, approval)
                 })
             }
-            "sandbox_close" => {
-                let reference = params
-                    .get("ref")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(Error::Protocol("sandbox_close ref must be a string"))?;
-                let expected_rev = params
-                    .get("rev")
-                    .map(|value| {
-                        value.as_u64().ok_or(Error::Protocol(
-                            "sandbox_close rev must be a nonnegative integer",
-                        ))
-                    })
-                    .transpose()?;
-                let current = self.store.sandbox_get(&self.caller, reference)?;
-                self.require_current_project(&current)?;
-                let closed = self
-                    .store
-                    .sandbox_close(&self.caller, reference, expected_rev)?;
-                Ok(sandbox_snapshot_value(&closed, false))
-            }
             _ => Err(Error::Protocol("unsupported Sandbox host operation")),
+        }
+    }
+
+    fn close(&self, request_id: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let reference = params
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(Error::Protocol("sandbox_close ref must be a string"))?;
+        let expected_rev = params
+            .get("rev")
+            .map(|value| {
+                value.as_u64().ok_or(Error::Protocol(
+                    "sandbox_close rev must be a nonnegative integer",
+                ))
+            })
+            .transpose()?;
+        match self.store.sandbox_close_host(
+            &self.caller,
+            &self.current_project_ref,
+            reference,
+            expected_rev,
+            &format!("rpc:stdio:sandbox-close:{request_id}"),
+        )? {
+            Some(snapshot) => Ok(sandbox_snapshot_value(&snapshot, false)),
+            None => Ok(serde_json::json!({"status":"prior_invocation"})),
         }
     }
 }

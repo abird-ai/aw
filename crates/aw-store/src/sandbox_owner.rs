@@ -220,6 +220,15 @@ fn authorize_project(
 ) -> Result<()> {
     let user = user_for_principal(connection, actor)?
         .ok_or(Error::Denied("Sandbox Project authority unavailable"))?;
+    authorize_project_user(connection, &user, project, write)
+}
+
+fn authorize_project_user(
+    connection: &Connection,
+    user: &str,
+    project: &ProjectKey,
+    write: bool,
+) -> Result<()> {
     if user != project.identity {
         return Err(Error::Denied(
             "Sandbox Project principal differs from authenticated user",
@@ -1186,14 +1195,127 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         authorize_project(&tx, actor, &key.project, true)?;
-        let current = snapshot_row(&tx, &key.canonical())?;
+        let result = self.close_sandbox_in(&tx, actor, &key, expected_rev, None)?;
+        db(tx.commit())?;
+        Ok(result)
+    }
+
+    /// Close under a stable caller's request ID. Replay returns the currently
+    /// visible tombstone, or None when its disclosure is no longer authorized.
+    /// Neither outcome authorizes physical cleanup.
+    pub fn sandbox_close_host(
+        &self,
+        actor: &PrincipalId,
+        project: &str,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+        request_id: &str,
+    ) -> Result<Option<SandboxSnapshot>> {
+        crate::label(request_id, 256)?;
+        let key = parse_sandbox_ref(canonical_ref)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let user =
+            user_for_principal(&tx, actor)?.ok_or(Error::Denied("Sandbox caller unavailable"))?;
+        let event =
+            durability::request_event_id("sbx-close", b"aw-sandbox-close-v1\0", &user, request_id)?;
+        let prior: Option<(String, Option<u64>, u64)> = db(tx
+            .query_row(
+                "SELECT CASE WHEN entity_type='sandbox' AND kind IN
+                ('sandbox.closed','sandbox.close.acknowledged')
+                 AND json_type(payload_json,'$.expected_rev') IN ('integer','null')
+                THEN entity_id END, json_extract(payload_json,'$.expected_rev'),
+                json_extract(payload_json,'$.rev')
+             FROM commit_log WHERE event_id=?1",
+                [&event],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional())?;
+        let in_scope = key.project.canonical() == project;
+        if let Some((target, expected, rev)) = prior {
+            if target != canonical_ref || expected != expected_rev {
+                return Err(Error::Conflict(
+                    "Sandbox close ID reused with different semantics",
+                ));
+            }
+            if !in_scope {
+                return Ok(None);
+            }
+            match authorize_project_user(&tx, &user, &key.project, false) {
+                Ok(()) => {}
+                Err(Error::Denied(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let current = snapshot_with_sources(&tx, canonical_ref)?;
+            // Retention cleanup may advance the closed Sandbox revision.
+            if current.lifecycle != SandboxLifecycle::Closed
+                || current.project_ref != project
+                || rev == 0
+                || rev > current.rev
+            {
+                return Err(Error::Storage("Sandbox close receipt lacks its tombstone"));
+            }
+            return Ok(Some(current));
+        }
+        if !in_scope {
+            return Err(Error::Denied("Sandbox belongs to another Project"));
+        }
+        authorize_project_user(&tx, &user, &key.project, true)?;
+        let result = self.close_sandbox_in(&tx, actor, &key, expected_rev, Some(event))?;
+        db(tx.commit())?;
+        Ok(Some(result))
+    }
+
+    fn close_sandbox_in(
+        &self,
+        tx: &Transaction<'_>,
+        actor: &PrincipalId,
+        key: &SandboxKey,
+        expected_rev: Option<u64>,
+        request_event: Option<String>,
+    ) -> Result<SandboxSnapshot> {
+        let canonical = key.canonical();
+        let canonical_ref = canonical.as_str();
+        let current = snapshot_row(tx, canonical_ref)?;
+        if current.project_ref != key.project.canonical() {
+            return Err(Error::Storage("Sandbox Project identity changed"));
+        }
         if expected_rev.is_some_and(|rev| rev != current.rev) {
             return Err(Error::Conflict("Sandbox revision changed"));
         }
-        if current.lifecycle == SandboxLifecycle::Closed {
-            db(tx.commit())?;
-            return snapshot_with_sources(&connection, &key.canonical());
+        let changed = current.lifecycle == SandboxLifecycle::Open;
+        if changed {
+            self.close_open_sandbox_in(tx, &current)?;
         }
+        let result = snapshot_with_sources(tx, canonical_ref)?;
+        if changed || request_event.is_some() {
+            let mut payload = serde_json::json!({"sandbox_ref":canonical_ref, "rev":result.rev});
+            let event = match request_event {
+                Some(id) => {
+                    payload["expected_rev"] = serde_json::json!(expected_rev);
+                    id
+                }
+                None => id("ev")?,
+            };
+            durability::commit_event_position_with_id(
+                tx,
+                &event,
+                &durability::tx_id()?,
+                if changed {
+                    "sandbox.closed"
+                } else {
+                    "sandbox.close.acknowledged"
+                },
+                "sandbox",
+                canonical_ref,
+                Some(actor),
+                payload,
+            )?;
+        }
+        Ok(result)
+    }
+
+    fn close_open_sandbox_in(&self, tx: &Transaction<'_>, current: &SandboxSnapshot) -> Result<()> {
         let root = current
             .tool_root
             .to_str()
@@ -1202,40 +1324,28 @@ impl SessionStore {
             .working_directory
             .to_str()
             .ok_or(Error::Storage("invalid Sandbox working directory"))?;
-        crate::source_barrier::require_unleased_layout_in(&tx, root, cwd)?;
-        let source_protected = source_bindings::has_sources(&tx, &current.canonical_ref)?
-            || source_bindings::has_held_source_boundary_in(&tx, &current.canonical_ref)?;
-        require_close_quiescent_in(&tx, &current, source_protected)?;
+        crate::source_barrier::require_unleased_layout_in(tx, root, cwd)?;
+        let source_protected = source_bindings::has_sources(tx, &current.canonical_ref)?
+            || source_bindings::has_held_source_boundary_in(tx, &current.canonical_ref)?;
+        require_close_quiescent_in(tx, current, source_protected)?;
         if source_protected {
             if self.inner.mode != crate::StoreMode::OwnerLock {
                 return Err(Error::Denied(
                     "source Sandbox close requires the exclusive Store owner",
                 ));
             }
-            source_bindings::require_unleased_layout_in(&tx, &current.canonical_ref)?;
+            source_bindings::require_unleased_layout_in(tx, &current.canonical_ref)?;
         }
         let changed = db(tx.execute(
             "UPDATE sandboxes_current
              SET lifecycle='closed',rev=rev+1,updated_at=?1
              WHERE sandbox_id=?2 AND lifecycle='open' AND rev<9223372036854775807",
-            params![now(), key.canonical()],
+            params![now(), &current.canonical_ref],
         ))?;
         if changed != 1 {
             return Err(Error::Limit("Sandbox revision unavailable or exhausted"));
         }
-        let txid = durability::tx_id()?;
-        durability::commit_event(
-            &tx,
-            &txid,
-            "sandbox.closed",
-            "sandbox",
-            &key.canonical(),
-            Some(actor),
-            serde_json::json!({"sandbox_ref":key.canonical(),"rev":current.rev + 1}),
-        )?;
-        let result = snapshot_with_sources(&tx, &key.canonical())?;
-        db(tx.commit())?;
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -1709,10 +1819,48 @@ mod tests {
         let fresh = store
             .sandbox_create_fresh(&actor, &project_ref, &binding("/tmp"))
             .unwrap();
-        let closed = store
-            .sandbox_close(&actor, &fresh.canonical_ref, Some(fresh.rev))
+        let close = |target: &str, rev, id: &str| {
+            store.sandbox_close_host(&actor, &project_ref, target, rev, id)
+        };
+        let closed = close(&fresh.canonical_ref, Some(fresh.rev), "close")
+            .unwrap()
             .unwrap();
         assert_eq!(closed.lifecycle, SandboxLifecycle::Closed);
+        assert_eq!(
+            close(&fresh.canonical_ref, Some(fresh.rev), "close")
+                .unwrap()
+                .as_ref(),
+            Some(&closed)
+        );
+        assert!(close(&fresh.canonical_ref, Some(fresh.rev), "new").is_err());
+        assert!(close(&fresh.canonical_ref, None, "close").is_err());
+        assert!(store
+            .sandbox_close_host(
+                &actor,
+                "/d:d/i:i/p:other",
+                &fresh.canonical_ref,
+                Some(fresh.rev),
+                "close"
+            )
+            .unwrap()
+            .is_none());
+
+        // A fresh acknowledgement of an already closed Sandbox consumes
+        // its own ID too; neither ID can close a different open Sandbox.
+        close(&fresh.canonical_ref, None, "ack").unwrap().unwrap();
+        let other = store
+            .sandbox_create_fresh(&actor, &project_ref, &binding("/tmp/other"))
+            .unwrap();
+        for id in ["close", "ack"] {
+            assert!(matches!(
+                close(&other.canonical_ref, None, id),
+                Err(Error::Conflict(_))
+            ));
+        }
+        assert_eq!(
+            store.sandbox_get(&actor, &other.canonical_ref).unwrap(),
+            other
+        );
         assert!(closed.rev > fresh.rev);
         let replay = store
             .sandbox_close(&actor, &fresh.canonical_ref, Some(closed.rev))

@@ -472,10 +472,12 @@ impl HostVaultSet<'_> {
         }
         let user = user_for_principal(c, self.manager)?
             .ok_or(Error::Denied("Vault manager unavailable"))?;
-        let mut hash = Sha256::new();
-        hash.update(b"aw-vault-set-request-v1\0");
-        hash.update(crate::json(&(user, self.request_id))?.as_bytes());
-        let event_id = format!("vault-set:{:x}", hash.finalize());
+        let event_id = durability::request_event_id(
+            "vault-set",
+            b"aw-vault-set-request-v1\0",
+            &user,
+            self.request_id,
+        )?;
         let mut hash = Sha256::new();
         hash.update(b"aw-vault-set-semantics-v1\0");
         hash.update(crate::json(self.request)?.as_bytes());

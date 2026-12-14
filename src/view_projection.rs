@@ -7,6 +7,7 @@ use aw_agent_core::{
     ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome,
 };
 use aw_store::{SessionStore, SourceMetadataApproval, SourceMetadataRef, SourceMetadataView};
+use aw_tools::budget::json_len;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -118,9 +119,6 @@ fn failure(error: &Error) -> ViewFailure {
 // Keep core's existing 4 KiB envelope reserve. Included names and constant
 // errors are bounded by 16 * (97+64) bytes, safely inside that reserve.
 const WIRE_LIMIT: usize = aw::headless::MAX_FRAME_BYTES - 1024;
-fn fits(value: &Value) -> bool {
-    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= WIRE_LIMIT)
-}
 
 pub(crate) fn append_agent(core: Value, names: &[String]) -> Result<Value> {
     // No Agent facets selected by this host.
@@ -135,24 +133,29 @@ fn append(core: Value, names: &[String], render: impl Fn(&str) -> ViewOutcome) -
     let extensions = core
         .as_object_mut()
         .ok_or(Error::Storage("View core snapshot missing"))?;
-    // Reserve all per-View error entries before admitting any result.
+    // Reserve each failure first. Replacing a value changes only its own
+    // compact JSON length; never encode the entire page for each View.
+    let unavailable = json!({"status":"error","code":"unavailable"});
+    let reserved = json_len(&unavailable).expect("static View error");
     extensions.insert(
         "extensions".into(),
         Value::Object(
             names
                 .iter()
-                .map(|name| (name.clone(), json!({"status":"error","code":"unavailable"})))
+                .map(|name| (name.clone(), unavailable.clone()))
                 .collect(),
         ),
     );
+    let mut used = json_len(&core).map_err(|_| Error::Protocol("View core encoding failed"))?;
     for name in names {
-        let outcome = render(name);
-        core["extensions"][name] = match serde_json::to_value(outcome) {
-            Ok(value) => value,
-            Err(_) => json!({"status":"error","code":"execution_failed"}),
-        };
-        if !fits(&core) {
-            core["extensions"][name] = json!({"status":"error","code":"unavailable"});
+        let value = serde_json::to_value(render(name))
+            .unwrap_or_else(|_| json!({"status":"error","code":"execution_failed"}));
+        if let Ok(size) = json_len(&value) {
+            let next = used - reserved + size;
+            if next <= WIRE_LIMIT {
+                core["extensions"][name] = value;
+                used = next;
+            }
         }
     }
     Ok(core)
@@ -199,10 +202,10 @@ impl SourceViewContext<'_> {
         if !names.iter().any(|name| name == SOURCE_METADATA) {
             if let Ok(disclosed) = &disclosed {
                 let mut enriched = core.clone();
-                if super::enrich_source_metadata(&mut enriched, disclosed).is_ok()
-                    && super::bounded_source_metadata(enriched.clone()).is_ok()
-                {
-                    core = enriched;
+                if super::enrich_source_metadata(&mut enriched, disclosed).is_ok() {
+                    if let Ok(bounded) = super::bounded_source_metadata(enriched) {
+                        core = bounded;
+                    }
                 }
             }
         }
@@ -324,11 +327,21 @@ mod tests {
             .map(|i| format!("missing.{}{}", "x".repeat(84), i))
             .collect();
         let result = append_agent(core.clone(), &names).unwrap();
-        assert!(fits(&result));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= WIRE_LIMIT);
         assert_eq!(result["body"], core["body"]);
         assert_eq!(
             result["extensions"].as_object().unwrap().len(),
             MAX_VIEW_NAMES
         );
+
+        // Each escaped value fits alone, not together. Preserve request
+        // order and charge the encoded bytes, not the raw string length.
+        let result = append(core, &names[..2], |_| ViewOutcome::Ok {
+            value: Value::String("\n".repeat(1024)),
+        })
+        .unwrap();
+        assert_eq!(result["extensions"][&names[0]]["status"], "ok");
+        assert_eq!(result["extensions"][&names[1]]["code"], "unavailable");
+        assert!(serde_json::to_vec(&result).unwrap().len() <= WIRE_LIMIT);
     }
 }

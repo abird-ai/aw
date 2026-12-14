@@ -1790,20 +1790,21 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     reply(&events, "sbx-cleanup", "error");
     assert_eq!(git(&["rev-parse", &retention_ref]), captured_commit);
     assert!(baseline_root.join("code/tracked").is_file());
+    let close = frame(
+        "close",
+        "sandbox_close",
+        json!({"ref":baseline_ref,"rev":baseline_rev}),
+    );
     let events = invoke(
         &[],
         &["--agent-checkpoint-delete"],
         &[
             frame("retire", "checkpoint_delete", json!({"id":checkpoint})),
-            frame(
-                "close",
-                "sandbox_close",
-                json!({"ref":baseline_ref,"rev":baseline_rev}),
-            ),
+            close.clone(),
         ],
     );
     reply(&events, "retire", "response");
-    reply(&events, "close", "response");
+    assert_eq!(reply(&events, "close", "response")["rev"], baseline_rev + 1);
     assert_eq!(git(&["rev-parse", &retention_ref]), captured_commit);
     assert!(baseline_root.join("code/tracked").is_file());
     // Real subprocess failure after the original closed-layout claim:
@@ -1862,7 +1863,13 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     assert_eq!(released["rev"], baseline_rev + 2);
     assert!(git(&["for-each-ref", "--format=%(refname)", &retention_ref]).is_empty());
     assert_eq!(fs::read_dir(&baseline_root).unwrap().count(), 0);
-    let events = invoke(&retention, &[], &[cp_cleanup, sbx_cleanup]);
+    // Lost close reply, then cleanup in another owner. Only the original
+    // request can replay through both revision changes.
+    let events = invoke(&retention, &[], &[cp_cleanup, sbx_cleanup, close]);
+    let replay = reply(&events, "close", "response");
+    assert_eq!(replay["ref"], baseline_ref);
+    assert_eq!(replay["rev"], released["rev"]);
+    assert_eq!(replay["source_count"], 0);
     assert_eq!(
         reply(&events, "cp-cleanup", "response")["status"],
         "settled"

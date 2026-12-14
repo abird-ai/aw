@@ -90,6 +90,17 @@ That command can also perform a fresh removal; it is **not** a read-only
 probe. Do not resubmit under another ID or infer an old request ID from
 an unkeyed historical release.
 
+## Close a Sandbox
+
+Use `sandbox_close` with the canonical current-Project `ref` and
+optionally its observed `rev`. On reconnect, send the same request ID,
+ref and revision (including omission). A successful close or an
+acknowledgement of an already closed Sandbox consumes the ID. Exact
+replay returns the currently authorized closed snapshot, which may
+reflect later cleanup, or only `prior_invocation` if access was lost.
+New requests still check the supplied revision. Close requires quiescence;
+it never removes files. Historical unkeyed closes have no replay receipt.
+
 ## Read approved source identities
 
 A tool-free SQLite Actor owner can opt into
