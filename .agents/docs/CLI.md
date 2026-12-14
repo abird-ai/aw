@@ -21,6 +21,8 @@ A host steer or interrupt targets one exact running Turn. If that Turn ends befo
 
 A SQLite-only restore can show a staged Input without its text. Restore the matching SecretStore key and encrypted items before adding or sending Inputs; resubmitting the draft does not recover it.
 
+A stdio `agent_inputs_send` error can mean the remaining drafts could not be read **after** publication. Inspect the original Input and use the [same request and origin](SDK.md#staged-input-retries), not a new ID or a different spelling of the target.
+
 ## Native terminal custody
 
 - Linux Workspace palette `terminal-promote`: move the focused running shell

@@ -279,37 +279,6 @@ impl aw_host::service::AgentCloseRuntime for HostAgentClose {
     }
 }
 
-impl aw_host::service::InputOwner for actor_owner::Service {
-    fn binding(&self) -> aw_host::service::InputOwnerBinding<'_> {
-        let (owner, _, _, execution_site, writer_epoch) = self.bound_peer_scope();
-        aw_host::service::InputOwnerBinding {
-            owner,
-            execution_site,
-            writer_epoch,
-        }
-    }
-
-    fn stage(
-        &self,
-        control: &aw_store::AgentInputSendControl,
-    ) -> Result<aw_agent_core::AuthoritySegment> {
-        self.stage_host_authority_update(
-            control.turn,
-            &control.request_id,
-            control.boundary,
-            control.text(),
-        )
-    }
-
-    fn withdraw(
-        &self,
-        control: &aw_store::AgentInputSendControl,
-        segment: &aw_agent_core::AuthoritySegment,
-    ) -> Result<()> {
-        self.withdraw_host_authority_update(control.turn, &control.request_id, segment.fingerprint)
-    }
-}
-
 impl aw_host::service::AgentExecutionOwner for actor_owner::Service {
     fn send(&self, request: aw_store::PreparedAgentSend) -> Result<aw_store::ActorQueueView> {
         self.host_send(request)
@@ -469,6 +438,9 @@ impl HostAgentInputs {
         current_agent_ref: impl Into<String>,
         router: Arc<agent_jobs::Router>,
     ) -> Result<Self> {
+        if !store.shares_owner(router.event_store()) {
+            return Err(Error::Denied("Agent input route belongs to another Store"));
+        }
         let current_agent_ref = current_agent_ref.into();
         let current = store.agent_get(&actor, &current_agent_ref)?;
         if current.canonical_ref != current_agent_ref {
@@ -493,34 +465,10 @@ impl HostAgentInputs {
         )
     }
 
-    // Preserve legacy denied-reference errors at the compatibility boundary.
-    fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
-        if reference == "." {
-            return Ok(&self.current_agent_ref);
-        }
-        let parsed =
-            ExecutionRef::parse(reference).map_err(|_| Error::Denied("invalid Agent input ref"))?;
-        if !parsed.is_canonical() {
-            return Err(Error::Denied(
-                "non-current Agent input operations require a canonical Agent ref",
-            ));
-        }
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid Agent input ref"))?;
-        if !resolved.suffix().is_empty() {
-            return Err(Error::Denied(
-                "Agent input operations require an Agent root ref",
-            ));
-        }
-        Ok(reference)
-    }
-
     pub fn list(&self, reference: &str) -> Result<aw_store::AgentInputPlanSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
         self.service
             .inputs(self.router.as_ref())
-            .list(&self.context()?, canonical)
+            .list(&self.context()?, reference)
     }
 
     pub fn add(
@@ -530,11 +478,10 @@ impl HostAgentInputs {
         items: &[aw_store::AgentInputAdd],
         expected_rev: Option<u64>,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
         self.service.inputs(self.router.as_ref()).add(
             &self.context()?,
             request_id,
-            canonical,
+            reference,
             items,
             expected_rev,
         )
@@ -548,11 +495,10 @@ impl HostAgentInputs {
         edit: aw_store::AgentInputEdit,
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
         self.service.inputs(self.router.as_ref()).edit(
             &self.context()?,
             request_id,
-            canonical,
+            reference,
             id,
             edit,
             expected_rev,
@@ -566,11 +512,10 @@ impl HostAgentInputs {
         ids: &[String],
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
         self.service.inputs(self.router.as_ref()).delete(
             &self.context()?,
             request_id,
-            canonical,
+            reference,
             ids,
             expected_rev,
         )
@@ -583,11 +528,10 @@ impl HostAgentInputs {
         ids: Option<&[String]>,
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
         self.service.inputs(self.router.as_ref()).send(
             &self.context()?,
             request_id,
-            canonical,
+            reference,
             ids,
             expected_rev,
         )
@@ -4727,6 +4671,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(send_replay.inputs_rev, sent.inputs_rev);
+        let child_context = aw_host::CallContext::from_trusted_host(
+            &actor,
+            &created.canonical_ref,
+            &created.project_ref,
+        )
+        .unwrap();
+        assert!(matches!(
+            inputs.send(
+                &child_context,
+                "host-input-send-1",
+                &created.canonical_ref,
+                None,
+                staged.inputs_rev
+            ),
+            Err(Error::Conflict(
+                "staged Agent input request identity was reused with changed semantics"
+            ))
+        ));
         aw_host::service::ChildWorkerOwner::retire(&*waiting).unwrap();
         assert_eq!(fact(&initial.request.request_id), edited_initial);
         assert_eq!(fact(&other.request.request_id), other);

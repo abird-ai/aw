@@ -35,21 +35,7 @@ fn authorized_target(
     origin_ref: &str,
     canonical_ref: &str,
 ) -> Result<(String, String)> {
-    let (session, branch, _) = agent_key(
-        connection,
-        caller,
-        origin_ref,
-        agent_owner::AgentPermission::View,
-    )?;
-    if origin_ref == canonical_ref {
-        return Ok((session, branch));
-    }
-    let (session, branch, _) = agent_key(
-        connection,
-        caller,
-        canonical_ref,
-        agent_owner::AgentPermission::View,
-    )?;
+    let (session, branch, _) = plan_view_in(connection, caller, Some(origin_ref), canonical_ref)?;
     Ok((session, branch))
 }
 

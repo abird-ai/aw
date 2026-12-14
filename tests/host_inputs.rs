@@ -21,9 +21,12 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Notify;
+
+#[path = "../src/test_support.rs"]
+mod test_support;
 
 struct Temp(PathBuf);
 
@@ -58,6 +61,7 @@ struct Observed {
     calls: Vec<&'static str>,
     original_segment: Option<AuthoritySegment>,
     request_stop: CancellationToken,
+    preserve_segment: bool,
 }
 
 struct FaultRuntime {
@@ -105,7 +109,9 @@ impl InputOwner for FaultOwner {
         // Corrupt only the returned receipt. The real Runtime still holds its
         // authentic segment; both durable accept and mismatched withdrawal
         // must fail rather than fabricate a successful rollback.
-        segment.fingerprint = [0; 32];
+        if !observed.preserve_segment {
+            segment.fingerprint = [0; 32];
+        }
         Ok(segment)
     }
 
@@ -117,12 +123,16 @@ impl InputOwner for FaultOwner {
 
 #[tokio::test]
 async fn uncertain_send_retains_original_owner_and_blocks_replay() {
-    let temp = Temp(std::env::temp_dir().join(format!(
-        "aw-host-inputs-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-    )));
-    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    send_fault(false).await;
+}
+
+#[tokio::test]
+async fn unreadable_remaining_draft_never_withdraws_an_accepted_steer() {
+    send_fault(true).await;
+}
+
+async fn send_fault(missing_remainder: bool) {
+    let temp = Temp(test_support::temp_dir("host-inputs"));
     let store = SessionStore::open(&temp.0).unwrap();
     let actor = PrincipalId::new("local").unwrap();
     let (session, branch) = store
@@ -187,7 +197,10 @@ async fn uncertain_send_retains_original_owner_and_blocks_replay() {
         .await
         .expect("the original provider must be running before staging control");
 
-    let observed = Arc::new(Mutex::new(Observed::default()));
+    let observed = Arc::new(Mutex::new(Observed {
+        preserve_segment: missing_remainder,
+        ..Default::default()
+    }));
     let runtime = FaultRuntime {
         router: router.clone(),
         observed: observed.clone(),
@@ -209,6 +222,84 @@ async fn uncertain_send_retains_original_owner_and_blocks_replay() {
             None,
         )
         .unwrap();
+    if missing_remainder {
+        let files = || {
+            std::fs::read_dir(temp.0.join("secrets/items"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = files();
+        let drafts = inputs
+            .add(
+                &context,
+                "separate",
+                ".",
+                &[AgentInputAdd {
+                    text: "kept private".into(),
+                    intent: AgentInputIntent::Followup { after: None },
+                    before: None,
+                    after: None,
+                }],
+                None,
+            )
+            .unwrap();
+        let remaining = files().difference(&before).next().unwrap().clone();
+        let offline = temp.0.join("offline");
+        std::fs::rename(&remaining, &offline).unwrap();
+        let send = || {
+            inputs.send(
+                &context,
+                "send-one",
+                ".",
+                Some(std::slice::from_ref(&staged.items[0].id)),
+                drafts.inputs_rev,
+            )
+        };
+        assert!(send().is_err(), "the remaining private plan is unavailable");
+        std::fs::rename(&offline, &remaining).unwrap();
+        let replay = send().unwrap();
+        assert_eq!(replay.items, drafts.items[1..]);
+        // Same Agent, different literal request. The route is already gone.
+        assert!(matches!(
+            inputs.send(
+                &context,
+                "send-one",
+                &canonical,
+                Some(std::slice::from_ref(&staged.items[0].id)),
+                drafts.inputs_rev
+            ),
+            Err(Error::Conflict(
+                "staged Agent input request identity was reused with changed semantics"
+            ))
+        ));
+        let segment = observed.lock().unwrap().original_segment.clone().unwrap();
+        assert_eq!(observed.lock().unwrap().calls, ["resolve", "stage", "wake"]);
+        let fact = || {
+            store
+                .authority_steer_fact(&actor, &session.id, &segment.boundary_id)
+                .unwrap()
+        };
+        let accepted = fact();
+        assert_eq!(accepted.state, AuthoritySteerState::Accepted);
+        assert_eq!(accepted.segment_fingerprint, Some(segment.fingerprint));
+
+        // Cancellation before the next boundary cannot prove application.
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Conflict(
+                "accepted AuthoritySteer lacks matching TurnJournal segment"
+            ))
+        ));
+        assert_eq!(fact(), accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        return;
+    }
     let stop = observed.lock().unwrap().request_stop.clone();
     let call = context.for_request(
         &stop,

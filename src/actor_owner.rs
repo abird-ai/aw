@@ -285,6 +285,33 @@ fn label(key: ActorKey) -> String {
         key.runtime.id, key.runtime.generation, key.id, key.generation
     )
 }
+impl aw_host::service::InputOwner for Service {
+    fn binding(&self) -> aw_host::service::InputOwnerBinding<'_> {
+        let (owner, session, branch, site, epoch) = self.bound_peer_scope();
+        aw_host::service::InputOwnerBinding::new(&self.store, owner, session, branch, site, epoch)
+    }
+
+    fn stage(
+        &self,
+        control: &aw_store::AgentInputSendControl,
+    ) -> Result<aw_agent_core::AuthoritySegment> {
+        self.stage_host_authority_update(
+            control.turn,
+            &control.request_id,
+            control.boundary,
+            control.text(),
+        )
+    }
+
+    fn withdraw(
+        &self,
+        control: &aw_store::AgentInputSendControl,
+        segment: &aw_agent_core::AuthoritySegment,
+    ) -> Result<()> {
+        self.withdraw_host_authority_update(control.turn, &control.request_id, segment.fingerprint)
+    }
+}
+
 impl Service {
     /// Clones share one original live owner; equal binding fields are insufficient.
     pub(crate) fn same_instance(&self, other: &Self) -> bool {

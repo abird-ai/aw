@@ -14,16 +14,7 @@ use aw_store::{
 };
 use std::sync::Arc;
 
-/// Structural identity borrowed from the original live Input owner.
-///
-/// These fields are trusted host metadata, not an authorization grant. The
-/// Store validates the runtime principal and writer epoch when binding Send.
-#[derive(Clone, Copy, Debug)]
-pub struct InputOwnerBinding<'a> {
-    pub owner: &'a PrincipalId,
-    pub execution_site: &'a str,
-    pub writer_epoch: u64,
-}
+pub use aw_store::InputOwnerBinding;
 
 /// The existing live authority owner used throughout one staged Input Send.
 ///
@@ -230,6 +221,19 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         )
     }
 
+    fn plan_target<'a>(
+        context: super::CallContext<'a>,
+        reference: &'a str,
+    ) -> Result<aw_store::AgentInputTarget<'a>> {
+        context
+            .resolve_agent(reference)
+            .map_err(|_| Error::Denied("invalid Agent input ref"))?;
+        Ok(aw_store::AgentInputTarget::bound(
+            context.current_agent_ref,
+            reference,
+        ))
+    }
+
     pub fn list<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
@@ -237,7 +241,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     ) -> Result<AgentInputPlanSnapshot> {
         context.into().read(|context| {
             self.store
-                .agent_inputs_list(context.caller, context.resolve_agent(reference)?)
+                .agent_inputs_list(context.caller, Self::plan_target(context, reference)?)
         })
     }
 
@@ -252,7 +256,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.agent_inputs_add_host(
             context.caller,
-            context.resolve_agent(reference)?,
+            Self::plan_target(context, reference)?,
             request_id,
             items,
             expected_rev,
@@ -271,7 +275,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.agent_inputs_edit_host(
             context.caller,
-            context.resolve_agent(reference)?,
+            Self::plan_target(context, reference)?,
             request_id,
             id,
             edit,
@@ -290,7 +294,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.agent_inputs_delete_host(
             context.caller,
-            context.resolve_agent(reference)?,
+            Self::plan_target(context, reference)?,
             request_id,
             ids,
             expected_rev,
@@ -311,10 +315,10 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
     ) -> Result<AgentInputPlanSnapshot> {
         let call = context.into().enter()?;
         let context = call.origin;
-        let canonical = context.resolve_agent(reference)?;
+        let target = Self::plan_target(context, reference)?;
         let prepared = match self.store.agent_inputs_prepare_send(
             context.caller,
-            canonical,
+            target,
             request_id,
             ids,
             expected_rev,
@@ -325,12 +329,13 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
 
         self.publish_send(
             call,
-            canonical,
+            target.canonical(),
             prepared,
             |store, actor, prepared, segment| {
-                store.agent_inputs_commit_send(actor, prepared, segment)
+                store.agent_inputs_publish_send(actor, prepared, segment)
             },
-        )
+        )?;
+        self.store.agent_inputs_list(context.caller, target)
     }
 
     fn publish_send<T>(
@@ -354,13 +359,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         // withdrawal on the same owner even if this request stops thereafter.
         call.check()?;
         let context = call.origin;
-        let bound = self.store.agent_inputs_bind_send_runtime(
-            context.caller,
-            prepared,
-            binding.owner.clone(),
-            binding.execution_site,
-            binding.writer_epoch,
-        )?;
+        let bound = binding.bind(context.caller, prepared)?;
 
         let segment = if let Some(control) = bound.control() {
             match live.stage(control) {
@@ -387,6 +386,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             }
             Err(error) => {
                 if let (Some(control), Some(segment)) = (bound.control(), segment.as_ref()) {
+                    bound.require_unpublished_control()?;
                     let uncertain = live.withdraw(control, segment).is_err();
                     let _ = self.store.agent_inputs_abort_send(
                         &bound,

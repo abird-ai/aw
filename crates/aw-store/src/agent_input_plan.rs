@@ -8,9 +8,8 @@ mod inspection;
 pub use inspection::{AgentInputPlanView, AgentInputSummary, AgentInputText};
 
 use crate::{
-    actor_queue, agent_owner, db, durability, host_operation::HostInputOperation, now,
-    principal_is_session_owner, session_in, workspace_writer, Error, PrincipalId, Result,
-    SecretStore, SessionStore,
+    actor_queue, agent_owner, db, durability, host_operation::HostInputOperation, now, session_in,
+    workspace_writer, Error, PrincipalId, Result, SecretStore, SessionStore,
 };
 use getrandom::fill;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -243,10 +242,124 @@ impl AgentInputSendControl {
     }
 }
 
+/// A full-plan host call binds its actual origin and the literal selector.
+/// A bare canonical ref keeps the trusted direct Store API and its v1 receipts.
+#[derive(Clone, Copy)]
+pub struct AgentInputTarget<'a> {
+    origin: Option<&'a str>,
+    reference: &'a str,
+}
+
+impl<'a> AgentInputTarget<'a> {
+    pub fn bound(origin: &'a str, reference: &'a str) -> Self {
+        Self {
+            origin: Some(origin),
+            reference,
+        }
+    }
+
+    pub fn canonical(self) -> &'a str {
+        if self.reference == "." {
+            self.origin.unwrap_or(self.reference)
+        } else {
+            self.reference
+        }
+    }
+
+    fn view_in(
+        self,
+        connection: &Connection,
+        actor: &PrincipalId,
+    ) -> Result<(String, String, String)> {
+        plan_view_in(connection, actor, self.origin, self.canonical())
+    }
+}
+
+fn plan_view_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    origin: Option<&str>,
+    target: &str,
+) -> Result<(String, String, String)> {
+    if let Some(origin) = origin.filter(|origin| *origin != target) {
+        agent_key(
+            connection,
+            actor,
+            origin,
+            agent_owner::AgentPermission::View,
+        )?;
+    }
+    agent_key(
+        connection,
+        actor,
+        target,
+        agent_owner::AgentPermission::View,
+    )
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for AgentInputTarget<'a> {
+    fn from(reference: &'a T) -> Self {
+        Self {
+            origin: None,
+            reference: reference.as_ref(),
+        }
+    }
+}
+
+/// Borrowed from the original live Input owner. The target and open Store
+/// must match the prepared Send, not just the owner, site and writer epoch.
+#[derive(Clone, Copy)]
+pub struct InputOwnerBinding<'a> {
+    store: &'a SessionStore,
+    session: &'a str,
+    branch: &'a str,
+    pub owner: &'a PrincipalId,
+    pub execution_site: &'a str,
+    pub writer_epoch: u64,
+}
+
+impl<'a> InputOwnerBinding<'a> {
+    pub fn new(
+        store: &'a SessionStore,
+        owner: &'a PrincipalId,
+        session: &'a str,
+        branch: &'a str,
+        execution_site: &'a str,
+        writer_epoch: u64,
+    ) -> Self {
+        Self {
+            store,
+            owner,
+            session,
+            branch,
+            execution_site,
+            writer_epoch,
+        }
+    }
+
+    pub fn bind(
+        self,
+        actor: &PrincipalId,
+        prepared: PreparedAgentInputSend,
+    ) -> Result<PreparedAgentInputSend> {
+        if self.session != prepared.session || self.branch != prepared.branch {
+            return Err(Error::Denied("live Input owner belongs to another Agent"));
+        }
+        self.store.agent_inputs_bind_send_runtime(
+            actor,
+            prepared,
+            self.owner.clone(),
+            self.execution_site,
+            self.writer_epoch,
+        )
+    }
+}
+
 pub struct PreparedAgentInputSend {
     store: SessionStore,
     caller: PrincipalId,
     host: Option<HostInputOperation>,
+    bound_origin: Option<String>,
     canonical_ref: String,
     session: String,
     branch: String,
@@ -287,8 +400,72 @@ impl PreparedAgentInputSend {
         Ok(())
     }
 
+    /// Recheck the same ordered selection at both live binding and publication.
+    /// A revoked origin prevents new work, not settlement of existing custody.
+    fn require_live_in(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        connection: &Connection,
+        owner: &PrincipalId,
+        epoch: u64,
+    ) -> Result<(String, String)> {
+        self.require_scope(store, actor, connection)?;
+        let (session, branch, _) = plan_view_in(
+            connection,
+            actor,
+            self.bound_origin.as_deref(),
+            &self.canonical_ref,
+        )?;
+        if session != self.session || branch != self.branch {
+            return Err(Error::Conflict("Agent input Send target changed"));
+        }
+        require_open(connection, &session, &branch)?;
+        require_rev(
+            plan_rev(connection, &session, &branch)?,
+            Some(self.expected_rev),
+        )?;
+        crate::actor_admission::require_owner_epoch_in(connection, owner, &session, epoch)?;
+        let agent = agent_owner::AgentKey::new(&session, &branch);
+        let mut current = load_items(connection, &session, &branch)?.into_iter();
+        for item in &self.selected {
+            if !current.any(|candidate| &candidate == item) {
+                return Err(Error::Conflict("staged Agent input selection changed"));
+            }
+            require_send_permission(connection, actor, agent, &self.actor_user, item)?;
+            validate_intent(connection, &session, &branch, &item.intent)?;
+        }
+        Ok((session, branch))
+    }
+
     pub fn canonical_ref(&self) -> &str {
         &self.canonical_ref
+    }
+
+    /// For the original coordinator after an unsuccessful publication.
+    /// Absent, inaccessible or uncertain evidence never permits withdrawal.
+    pub fn require_unpublished_control(&self) -> Result<()> {
+        let fact = self
+            .prepared_control
+            .as_ref()
+            .ok_or(Error::Conflict("Input Send lacks Prepared control"))?;
+        let mut guard = self.store.connection()?;
+        let connection = db(guard.transaction())?;
+        if replay_state_in(
+            &connection,
+            &self.actor_user,
+            &self.request_id,
+            "send",
+            &self.fingerprint,
+            &self.session,
+            &self.branch,
+        )? == Some(AgentInputMutationState::Prepared)
+        {
+            return crate::actor_authority_steer::require_prepared_in(&connection, fact);
+        }
+        Err(Error::Conflict(
+            "Input Send publication not known to be pending; inspect original receipt",
+        ))
     }
 
     pub fn control(&self) -> Option<&AgentInputSendControl> {
@@ -323,7 +500,7 @@ trait MutationProjection {
     fn finish(
         store: &SessionStore,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: AgentInputTarget<'_>,
         captured: Self::Captured,
     ) -> Result<Self::Output>;
 }
@@ -343,10 +520,10 @@ impl MutationProjection for PlanProjection {
     fn finish(
         store: &SessionStore,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: AgentInputTarget<'_>,
         _: (),
     ) -> Result<Self::Output> {
-        store.agent_inputs_list(actor, canonical_ref)
+        store.agent_inputs_list(actor, target)
     }
 }
 
@@ -368,7 +545,7 @@ impl MutationProjection for ReceiptProjection {
     fn finish(
         _: &SessionStore,
         _: &PrincipalId,
-        _: &str,
+        _: AgentInputTarget<'_>,
         captured: Self::Captured,
     ) -> Result<Self::Output> {
         Ok(captured)
@@ -433,15 +610,19 @@ fn validate_request_id(value: &str) -> Result<()> {
 
 fn mutation_fingerprint(
     operation: &str,
-    canonical_ref: &str,
+    target: AgentInputTarget<'_>,
     semantic: serde_json::Value,
 ) -> Result<String> {
     let mut request = serde_json::json!({
         "version":1,
         "operation":operation,
-        "agent":canonical_ref,
+        "agent":target.canonical(),
         "semantic":null,
     });
+    if let Some(origin) = target.origin {
+        request["origin"] = origin.into();
+        request["reference"] = target.reference.into();
+    }
     request["semantic"] = semantic;
     let mut hash = Sha256::new();
     hash.update(b"aw-agent-input-mutation-v1\0");
@@ -882,12 +1063,12 @@ fn require_send_permission(
     Ok(())
 }
 
-fn selected_items(items: &[StoredItem], ids: Option<&[String]>) -> Result<Vec<StoredItem>> {
+fn selected_items(mut items: Vec<StoredItem>, ids: Option<&[String]>) -> Result<Vec<StoredItem>> {
     let Some(ids) = ids else {
         if items.is_empty() {
             return Err(Error::Denied("Agent input Send selected no staged items"));
         }
-        return Ok(items.to_vec());
+        return Ok(items);
     };
     if ids.is_empty() || ids.len() > MAX_ITEMS {
         return Err(Error::Limit("invalid staged Agent input Send count"));
@@ -896,15 +1077,11 @@ fn selected_items(items: &[StoredItem], ids: Option<&[String]>) -> Result<Vec<St
     if wanted.len() != ids.len() {
         return Err(Error::Denied("duplicate staged Agent input Send id"));
     }
-    let selected = items
-        .iter()
-        .filter(|item| wanted.contains(&item.id))
-        .cloned()
-        .collect::<Vec<_>>();
-    if selected.len() != wanted.len() {
+    items.retain(|item| wanted.contains(&item.id));
+    if items.len() != wanted.len() {
         return Err(Error::Denied("staged Agent input Send item does not exist"));
     }
-    Ok(selected)
+    Ok(items)
 }
 
 pub(crate) fn runtime_request_id(
@@ -1051,25 +1228,18 @@ fn insertion_order(
 }
 
 impl SessionStore {
-    pub fn agent_inputs_list(
+    pub fn agent_inputs_list<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: impl Into<AgentInputTarget<'a>>,
     ) -> Result<AgentInputPlanSnapshot> {
-        let (rev, items, domain) = {
-            let connection = self.connection()?;
-            let (session, branch, domain) = agent_key(
-                &connection,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            (
-                plan_rev(&connection, &session, &branch)?,
-                load_items(&connection, &session, &branch)?,
-                domain,
-            )
-        };
+        let target = target.into();
+        let mut guard = self.connection()?;
+        let connection = db(guard.transaction())?;
+        let (session, branch, domain) = target.view_in(&connection, actor)?;
+        let rev = plan_rev(&connection, &session, &branch)?;
+        let items = load_items(&connection, &session, &branch)?;
+        let canonical_ref = target.canonical();
         let mut snapshot = AgentInputPlanSnapshot {
             agent_ref: canonical_ref.to_owned(),
             inputs_rev: rev,
@@ -1122,23 +1292,23 @@ impl SessionStore {
             canonical_ref,
             operation_key,
             operation,
-            mutation_fingerprint(operation.as_str(), canonical_ref, semantic)?,
+            mutation_fingerprint(operation.as_str(), canonical_ref.into(), semantic)?,
         )?;
         db(transaction.commit())?;
         Ok(operation)
     }
 
-    pub fn agent_inputs_prepare_send(
+    pub fn agent_inputs_prepare_send<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: impl Into<AgentInputTarget<'a>>,
         request_id: &str,
         ids: Option<&[String]>,
         expected_rev: u64,
     ) -> Result<AgentInputSendStart> {
         match self.agent_inputs_prepare_send_inner::<PlanProjection>(
             actor,
-            canonical_ref,
+            target.into(),
             request_id,
             ids,
             expected_rev,
@@ -1185,7 +1355,7 @@ impl SessionStore {
         let request_id = host.request_id().to_owned();
         match self.agent_inputs_prepare_send_inner::<ReceiptProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             &request_id,
             ids,
             expected_rev,
@@ -1199,40 +1369,39 @@ impl SessionStore {
     fn agent_inputs_prepare_send_inner<P: MutationProjection>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: AgentInputTarget<'_>,
         request_id: &str,
         ids: Option<&[String]>,
         expected_rev: u64,
         host: Option<HostInputOperation>,
     ) -> Result<InputSendPreparation<P::Output>> {
         validate_request_id(request_id)?;
-        let actor_user = self.current_user(actor)?.user_id;
-        let semantic_ids = ids.map(|ids| {
-            let mut normalized = ids.to_vec();
-            normalized.sort();
-            normalized
-        });
+        let canonical_ref = target.canonical();
         let fingerprint = match &host {
             Some(host) => host.fingerprint().to_owned(),
-            None => mutation_fingerprint(
-                "send",
-                canonical_ref,
-                serde_json::json!({"ids":semantic_ids,"rev":expected_rev}),
-            )?,
+            None => {
+                let semantic_ids = ids.map(|ids| {
+                    let mut normalized: Vec<_> = ids.iter().collect();
+                    normalized.sort_unstable();
+                    normalized
+                });
+                mutation_fingerprint(
+                    "send",
+                    target,
+                    serde_json::json!({"ids":semantic_ids,"rev":expected_rev}),
+                )?
+            }
         };
 
-        let prepared = {
+        let (session, branch, selected, control_index, actor_user) = {
             let mut guard = self.connection()?;
             let connection = db(guard.transaction())?;
             if let Some(host) = &host {
                 host.check_in(self, actor, &connection)?;
             }
-            let (session, branch, _) = agent_key(
-                &connection,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
+            let (session, branch, _) = target.view_in(&connection, actor)?;
+            let actor_user = crate::user_for_principal(&connection, actor)?
+                .ok_or(Error::Denied("Input Send caller unavailable"))?;
             if let Some(receipt) = receipt_in(&connection, &actor_user, request_id)? {
                 validate_replay(&receipt, "send", &fingerprint, &session, &branch)?;
                 return match receipt.state {
@@ -1241,10 +1410,7 @@ impl SessionStore {
                         drop(connection);
                         drop(guard);
                         Ok(InputSendPreparation::Replay(P::finish(
-                            self,
-                            actor,
-                            canonical_ref,
-                            captured,
+                            self, actor, target, captured,
                         )?))
                     }
                     AgentInputMutationState::Prepared
@@ -1259,7 +1425,7 @@ impl SessionStore {
             let current = plan_rev(&connection, &session, &branch)?;
             require_rev(current, Some(expected_rev))?;
             let items = load_items(&connection, &session, &branch)?;
-            let selected = selected_items(&items, ids)?;
+            let selected = selected_items(items, ids)?;
             let agent = agent_owner::AgentKey::new(&session, &branch);
             let mut control_index = None;
             for (index, item) in selected.iter().enumerate() {
@@ -1273,19 +1439,19 @@ impl SessionStore {
                     ));
                 }
             }
-            (session, branch, selected, control_index)
+            (session, branch, selected, control_index, actor_user)
         };
 
         let vault = self.existing_local_secret_store()?;
         let mut control = None;
-        for (index, item) in prepared.2.iter().enumerate() {
+        for (index, item) in selected.iter().enumerate() {
             let bytes = vault.get(&item.payload_ref)?;
             if format!("{:x}", Sha256::digest(bytes.as_slice())) != item.payload_sha256 {
                 return Err(Error::Storage(
                     "staged Agent input payload digest no longer matches",
                 ));
             }
-            if prepared.3 == Some(index) {
+            if control_index == Some(index) {
                 let text = String::from_utf8(bytes.to_vec())
                     .map_err(|_| Error::Storage("staged Agent input payload is not UTF-8"))?;
                 let (turn, boundary, kind) = match item.intent {
@@ -1314,13 +1480,14 @@ impl SessionStore {
                 caller: actor.clone(),
                 host,
                 canonical_ref: canonical_ref.to_owned(),
-                session: prepared.0,
-                branch: prepared.1,
+                session,
+                branch,
                 actor_user,
+                bound_origin: target.origin.map(str::to_owned),
                 request_id: request_id.to_owned(),
                 fingerprint,
                 expected_rev,
-                selected: prepared.2,
+                selected,
                 control,
                 runtime_owner: None,
                 recipient_site: None,
@@ -1349,45 +1516,8 @@ impl SessionStore {
         {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            prepared.require_scope(self, actor, &tx)?;
-            let (session, branch, _) = agent_key(
-                &tx,
-                actor,
-                &prepared.canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            if session != prepared.session || branch != prepared.branch {
-                return Err(Error::Conflict(
-                    "Agent input Send target changed before live binding",
-                ));
-            }
-            require_open(&tx, &session, &branch)?;
-            require_rev(
-                plan_rev(&tx, &session, &branch)?,
-                Some(prepared.expected_rev),
-            )?;
-            if !principal_is_session_owner(&tx, &session, &runtime_owner)? {
-                return Err(Error::Denied(
-                    "live Agent input owner differs from durable Session owner",
-                ));
-            }
-            workspace_writer::verify_writer_epoch_for_session(&tx, &session, writer_epoch)?;
-            let current = load_items(&tx, &session, &branch)?;
-            let ids = prepared
-                .selected
-                .iter()
-                .map(|item| item.id.clone())
-                .collect::<Vec<_>>();
-            if selected_items(&current, Some(&ids))? != prepared.selected {
-                return Err(Error::Conflict(
-                    "staged Agent input selection changed before live binding",
-                ));
-            }
-            let agent = agent_owner::AgentKey::new(&session, &branch);
-            for item in &prepared.selected {
-                require_send_permission(&tx, actor, agent, &prepared.actor_user, item)?;
-                validate_intent(&tx, &session, &branch, &item.intent)?;
-            }
+            let (session, branch) =
+                prepared.require_live_in(self, actor, &tx, &runtime_owner, writer_epoch)?;
             if prepared.control.is_some() {
                 if receipt_in(&tx, &prepared.actor_user, &prepared.request_id)?.is_some() {
                     return Err(Error::Conflict(
@@ -1473,6 +1603,24 @@ impl SessionStore {
         prepared: &PreparedAgentInputSend,
         control_segment: Option<&aw_agent_core::AuthoritySegment>,
     ) -> Result<AgentInputPlanSnapshot> {
+        self.agent_inputs_publish_send(actor, prepared, control_segment)?;
+        self.agent_inputs_list(
+            actor,
+            AgentInputTarget {
+                origin: prepared.bound_origin.as_deref(),
+                reference: &prepared.canonical_ref,
+            },
+        )
+    }
+
+    /// Publish without rereading the remaining private drafts. A later plan
+    /// read failure cannot undo publication or authorize live withdrawal.
+    pub fn agent_inputs_publish_send(
+        &self,
+        actor: &PrincipalId,
+        prepared: &PreparedAgentInputSend,
+        control_segment: Option<&aw_agent_core::AuthoritySegment>,
+    ) -> Result<()> {
         self.agent_inputs_commit_send_inner::<PlanProjection>(actor, prepared, control_segment)
     }
 
@@ -1495,7 +1643,7 @@ impl SessionStore {
         actor: &PrincipalId,
         prepared: &PreparedAgentInputSend,
         control_segment: Option<&aw_agent_core::AuthoritySegment>,
-    ) -> Result<P::Output> {
+    ) -> Result<P::Captured> {
         let runtime_owner = prepared.runtime_owner.as_ref().ok_or(Error::Conflict(
             "Agent input Send lacks live runtime owner binding",
         ))?;
@@ -1513,72 +1661,21 @@ impl SessionStore {
             ));
         }
 
-        let control_staged_custody = prepared.control.as_ref().and_then(|control| {
-            prepared
-                .selected
-                .iter()
-                .find(|item| {
-                    matches!(
-                        (&item.intent, control.boundary),
-                        (
-                            AgentInputIntent::Steer { turn },
-                            aw_agent_core::AuthorityBoundaryKind::Steer
-                        ) if *turn == control.turn
-                    ) || matches!(
-                        (&item.intent, control.boundary),
-                        (
-                            AgentInputIntent::Interrupt { turn },
-                            aw_agent_core::AuthorityBoundaryKind::Interrupt
-                        ) if *turn == control.turn
-                    )
-                })
-                .map(|item| actor_queue::PreparedQueueCustody {
-                    payload_ref: item.payload_ref.clone(),
-                    payload_sha256: item.payload_sha256.clone(),
-                })
-        });
+        if let (Some(control), Some(segment)) = (&prepared.control, control_segment) {
+            if control.boundary != segment.boundary || segment.evidence.is_some() {
+                return Err(Error::Denied(
+                    "staged Input control does not match the requested boundary",
+                ));
+            }
+        }
 
+        let mut control_staged_custody = None;
         let captured = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            prepared.require_scope(self, actor, &tx)?;
-            let (session, branch, _) = agent_key(
-                &tx,
-                actor,
-                &prepared.canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            if session != prepared.session || branch != prepared.branch {
-                return Err(Error::Conflict(
-                    "Agent input Send target changed before publication",
-                ));
-            }
-            require_open(&tx, &session, &branch)?;
-            let current_rev = plan_rev(&tx, &session, &branch)?;
-            require_rev(current_rev, Some(prepared.expected_rev))?;
-            if !principal_is_session_owner(&tx, &session, runtime_owner)? {
-                return Err(Error::Denied(
-                    "live Agent input owner differs from durable Session owner",
-                ));
-            }
-            workspace_writer::verify_writer_epoch_for_session(&tx, &session, writer_epoch)?;
-            let current = load_items(&tx, &session, &branch)?;
-            let ids = prepared
-                .selected
-                .iter()
-                .map(|item| item.id.clone())
-                .collect::<Vec<_>>();
-            let selected = selected_items(&current, Some(&ids))?;
-            if selected != prepared.selected {
-                return Err(Error::Conflict(
-                    "staged Agent input selection changed before Send publication",
-                ));
-            }
+            let (session, branch) =
+                prepared.require_live_in(self, actor, &tx, runtime_owner, writer_epoch)?;
             let agent = agent_owner::AgentKey::new(&session, &branch);
-            for item in &selected {
-                require_send_permission(&tx, actor, agent, &prepared.actor_user, item)?;
-                validate_intent(&tx, &session, &branch, &item.intent)?;
-            }
 
             if let (Some(fact), Some(segment)) =
                 (prepared.prepared_control.as_ref(), control_segment)
@@ -1601,8 +1698,14 @@ impl SessionStore {
 
             let sender = sender_token(&prepared.actor_user);
             let mut message_id = actor_queue::next_message_id_in(&tx, &session, &sender)?;
-            for item in &selected {
+            let mut vault = None;
+            for item in &prepared.selected {
+                let custody = actor_queue::PreparedQueueCustody {
+                    payload_ref: item.payload_ref.clone(),
+                    payload_sha256: item.payload_sha256.clone(),
+                };
                 if !matches!(item.intent, AgentInputIntent::Followup { .. }) {
+                    control_staged_custody = Some(custody);
                     continue;
                 }
                 actor_queue::publish_prepared_queue_in(
@@ -1624,27 +1727,30 @@ impl SessionStore {
                         target: crate::QueueTarget::Auto,
                         priority: 0,
                     },
-                    &actor_queue::PreparedQueueCustody {
-                        payload_ref: item.payload_ref.clone(),
-                        payload_sha256: item.payload_sha256.clone(),
-                    },
+                    &custody,
                 )?;
+                // The selected file may have disappeared since preparation.
+                let opened = match &vault {
+                    Some(vault) => vault,
+                    None => vault.insert(self.existing_local_secret_store()?),
+                };
+                custody.verify(opened)?;
                 message_id = message_id
                     .checked_add(1)
                     .ok_or(Error::Limit("Actor queue sender sequence exhausted"))?;
             }
 
-            for item in &selected {
+            for item in &prepared.selected {
                 db(tx.execute(
                     "DELETE FROM agent_input_plan_items
                      WHERE session_id=?1 AND branch_id=?2 AND input_id=?3",
                     params![session, branch, item.id],
                 ))?;
             }
-            let next = next_rev(&tx, &session, &branch, current_rev)?;
+            let next = next_rev(&tx, &session, &branch, prepared.expected_rev)?;
             agent_owner::changed(&tx, agent)?;
             publish_changed(&tx, actor, &session, &branch, next)?;
-            let result_json = send_result_json(&selected)?;
+            let result_json = send_result_json(&prepared.selected)?;
             if let Some(receipt) = receipt_in(&tx, &prepared.actor_user, &prepared.request_id)? {
                 let _ = transition_receipt_in(
                     &tx,
@@ -1683,7 +1789,7 @@ impl SessionStore {
         if let Some(custody) = control_staged_custody {
             let _ = self.discard_prepared_queue_custody(&custody);
         }
-        P::finish(self, actor, &prepared.canonical_ref, captured)
+        Ok(captured)
     }
 
     pub fn agent_inputs_abort_send(
@@ -2180,6 +2286,11 @@ mod tests {
             HostAgentInputSendStart::Prepared(value) => *value,
             HostAgentInputSendStart::Replay(_) => panic!("expected fresh Send preparation"),
         };
+        let wrong = InputOwnerBinding::new(&store, &actor, &session.id, &branch.id, "local", epoch);
+        assert!(matches!(
+            wrong.bind(&actor, prepare()),
+            Err(Error::Denied("live Input owner belongs to another Agent"))
+        ));
         let first = store
             .agent_inputs_bind_send_runtime(&actor, prepare(), actor.clone(), "local", epoch)
             .unwrap();
@@ -2208,6 +2319,22 @@ mod tests {
                 "prepared Input Send belongs to another live Store owner"
             ))
         ));
+        // A good preflight does not prove the payload is still present at transfer.
+        let path = temp
+            .0
+            .join("secrets/items")
+            .join(format!("{}.bin", first.selected[0].payload_ref));
+        let offline = temp.0.join("held-draft");
+        std::fs::rename(&path, &offline).unwrap();
+        assert!(store
+            .host_inputs_commit_send(&actor, &second, None)
+            .is_err());
+        assert!(store
+            .host_operation_get(&actor, &target, "shared-send")
+            .unwrap()
+            .is_none());
+        std::fs::rename(&offline, &path).unwrap();
+
         // A bound draft is not queued. The original status watch must wake on
         // Send publication, without a runtime starting the next Turn.
         use crate::{ObservationOutcome, ObservationValue, SnapshotContent};

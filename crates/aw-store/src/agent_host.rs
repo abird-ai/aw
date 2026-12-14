@@ -2534,6 +2534,13 @@ mod tests {
             Err(Error::Denied(_))
         ));
 
+        let drafts = || {
+            store.agent_inputs_list(
+                &collaborator,
+                crate::AgentInputTarget::bound(close_origin, &created.canonical_ref),
+            )
+        };
+        assert!(drafts().is_ok());
         let origin_revoked = store
             .agent_access_set_ref(
                 &actor,
@@ -2552,6 +2559,10 @@ mod tests {
             ),
             Err(Error::Denied(_))
         ));
+        assert!(matches!(drafts(), Err(Error::Denied(_))));
+        assert!(store
+            .agent_inputs_list(&collaborator, &created.canonical_ref)
+            .is_ok());
         let unchanged = store.agent_get(&actor, &created.canonical_ref).unwrap();
         assert_eq!(unchanged.lifecycle, AgentLifecycle::Open);
         assert_eq!(unchanged.rev, granted.rev);

@@ -346,6 +346,20 @@ fn current(events: &[ActorInputFact], request_id: &str) -> Option<ActorInputFact
         .find(|event| event.admission.request_id == request_id)
         .cloned()
 }
+
+pub(crate) fn require_owner_epoch_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    session: &str,
+    expected_epoch: u64,
+) -> Result<()> {
+    if !principal_is_session_owner(c, session, actor)? {
+        return Err(Error::Denied("Actor controller is not the Session owner"));
+    }
+    workspace_writer::verify_writer_epoch_for_session(c, session, expected_epoch)?;
+    Ok(())
+}
+
 pub(crate) fn writer_guard(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
@@ -625,11 +639,7 @@ impl SessionStore {
         expected_epoch: u64,
     ) -> Result<()> {
         let c = self.connection()?;
-        if !principal_is_session_owner(&c, session, actor)? {
-            return Err(Error::Denied("Actor controller is not the Session owner"));
-        }
-        workspace_writer::verify_writer_epoch_for_session(&c, session, expected_epoch)?;
-        Ok(())
+        require_owner_epoch_in(&c, actor, session, expected_epoch)
     }
     /// Durable *proposal*, not accepted queue state. The sole owner validates
     /// the exact existing SQLite writer epoch + branch head/revision + Turn.

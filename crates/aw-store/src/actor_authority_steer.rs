@@ -189,6 +189,19 @@ fn audit_fact(
     )
 }
 
+pub(crate) fn require_prepared_in(
+    connection: &rusqlite::Connection,
+    prepared: &AuthoritySteerFact,
+) -> Result<()> {
+    let all = events(connection, &prepared.request.session_id)?;
+    let current = latest(&all, &prepared.request.request_id)
+        .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
+    if prepared.state != AuthoritySteerState::Prepared || current != prepared {
+        return Err(Error::Conflict("AuthoritySteer preparation changed"));
+    }
+    Ok(())
+}
+
 fn accept_in(
     connection: &rusqlite::Connection,
     owner: &PrincipalId,
@@ -237,12 +250,7 @@ fn accept_in(
         &prepared.request.session_id,
         prepared.request.writer_epoch,
     )?;
-    let all = events(connection, &prepared.request.session_id)?;
-    let current = latest(&all, &prepared.request.request_id)
-        .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
-    if current != prepared {
-        return Err(Error::Conflict("AuthoritySteer fact changed before accept"));
-    }
+    require_prepared_in(connection, prepared)?;
     prepared.request.active_target_in(connection)?;
     let mut next = prepared.clone();
     next.state = AuthoritySteerState::Accepted;
@@ -440,14 +448,7 @@ impl SessionStore {
             &prepared.request.session_id,
             prepared.request.writer_epoch,
         )?;
-        let all = events(&tx, &prepared.request.session_id)?;
-        let current = latest(&all, &prepared.request.request_id)
-            .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
-        if current != prepared {
-            return Err(Error::Conflict(
-                "AuthoritySteer fact changed before rejection",
-            ));
-        }
+        require_prepared_in(&tx, prepared)?;
         let mut next = prepared.clone();
         next.state = AuthoritySteerState::Rejected;
         next.revision = next

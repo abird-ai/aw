@@ -125,7 +125,8 @@ pub use agent_input_plan::{
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputMutationOperation,
     AgentInputMutationReceipt, AgentInputMutationState, AgentInputPlanItem, AgentInputPlanSnapshot,
     AgentInputPlanView, AgentInputSendControl, AgentInputSendStart, AgentInputSummary,
-    AgentInputText, HostAgentInputSendStart, PreparedAgentInputSend,
+    AgentInputTarget, AgentInputText, HostAgentInputSendStart, InputOwnerBinding,
+    PreparedAgentInputSend,
 };
 pub use agent_job_events::AgentJobWakeAdmission;
 pub use agent_owner::{

@@ -433,6 +433,21 @@ outstanding work before asking it to finish. Only `closed` is terminal.
 A Rust runtime must opt in via `AgentCloseRuntime::supports_keyed_close`
 for the same Store. Existing unkeyed ports provide no replay guarantee.
 
+### Staged Input retries
+
+For full-plan `Inputs` calls and stock stdio `agent_inputs_*`, retain the
+same caller, origin, ID, literal target (`.` is distinct from an explicit
+Agent ref), selection and plan revision. Both origin and target need
+current View. A retry reads the current plan. An older unbound receipt
+cannot prove the origin or spelling: inspect instead of changing the ID.
+Attached Control's keyed methods still return the original compact receipt.
+
+Implement `InputOwner::binding` with `InputOwnerBinding::new`, borrowing
+the live owner's Store, principal, Session, branch, site and writer epoch.
+Send publishes before rereading unselected drafts. A failed read does not
+withdraw an accepted steer. Check the original facts; acceptance is not
+delivery or Turn completion.
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.

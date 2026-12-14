@@ -107,7 +107,7 @@ impl SessionStore {
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Add(additions, Some(expected_rev)),
             Caller::Control {
                 origin_ref,
@@ -129,7 +129,7 @@ impl SessionStore {
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Edit(id, &edit, expected_rev),
             Caller::Control {
                 origin_ref,
@@ -149,7 +149,7 @@ impl SessionStore {
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Delete(ids, expected_rev),
             Caller::Control {
                 origin_ref,
@@ -167,23 +167,23 @@ impl SessionStore {
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Add(additions, expected_rev),
             Caller::Direct,
         )
     }
 
-    pub fn agent_inputs_add_host(
+    pub fn agent_inputs_add_host<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: impl Into<AgentInputTarget<'a>>,
         request_id: &str,
         additions: &[AgentInputAdd],
         expected_rev: Option<u64>,
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            target.into(),
             Draft::Add(additions, expected_rev),
             Caller::Keyed(request_id),
         )
@@ -199,16 +199,16 @@ impl SessionStore {
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Edit(id, &edit, expected_rev),
             Caller::Direct,
         )
     }
 
-    pub fn agent_inputs_edit_host(
+    pub fn agent_inputs_edit_host<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: impl Into<AgentInputTarget<'a>>,
         request_id: &str,
         id: &str,
         edit: AgentInputEdit,
@@ -216,7 +216,7 @@ impl SessionStore {
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            target.into(),
             Draft::Edit(id, &edit, expected_rev),
             Caller::Keyed(request_id),
         )
@@ -231,23 +231,23 @@ impl SessionStore {
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            canonical_ref.into(),
             Draft::Delete(ids, expected_rev),
             Caller::Direct,
         )
     }
 
-    pub fn agent_inputs_delete_host(
+    pub fn agent_inputs_delete_host<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: impl Into<AgentInputTarget<'a>>,
         request_id: &str,
         ids: &[String],
         expected_rev: u64,
     ) -> Result<AgentInputPlanSnapshot> {
         self.mutate_draft::<PlanProjection>(
             actor,
-            canonical_ref,
+            target.into(),
             Draft::Delete(ids, expected_rev),
             Caller::Keyed(request_id),
         )
@@ -256,7 +256,7 @@ impl SessionStore {
     fn mutate_draft<P: MutationProjection>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        target: AgentInputTarget<'_>,
         change: Draft<'_>,
         caller: Caller<'_>,
     ) -> Result<P::Output> {
@@ -267,8 +267,7 @@ impl SessionStore {
             Caller::Direct => (None, None),
             Caller::Keyed(id) => {
                 validate_request_id(id)?;
-                fingerprint =
-                    mutation_fingerprint(operation.as_str(), canonical_ref, change.semantic())?;
+                fingerprint = mutation_fingerprint(operation.as_str(), target, change.semantic())?;
                 (None, Some((id, fingerprint.as_str())))
             }
             Caller::Control {
@@ -278,7 +277,7 @@ impl SessionStore {
                 control = self.prepare_host_input_operation(
                     actor,
                     origin_ref,
-                    canonical_ref,
+                    target.canonical(),
                     operation_key,
                     operation,
                     change.semantic(),
@@ -294,12 +293,7 @@ impl SessionStore {
         if let Some(host) = host {
             host.check_in(self, actor, &tx)?;
         }
-        let (session, branch, _) = agent_key(
-            &tx,
-            actor,
-            canonical_ref,
-            agent_owner::AgentPermission::View,
-        )?;
+        let (session, branch, _) = target.view_in(&tx, actor)?;
         let user = crate::user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("Agent input caller unavailable"))?;
         if let Some((id, fingerprint)) = identity {
@@ -320,7 +314,7 @@ impl SessionStore {
                 let captured = P::capture(&tx, self, actor, host)?;
                 drop(tx);
                 drop(connection);
-                return P::finish(self, actor, canonical_ref, captured);
+                return P::finish(self, actor, target, captured);
             }
         }
         require_open(&tx, &session, &branch)?;
@@ -372,7 +366,7 @@ impl SessionStore {
                 }
             }
         }
-        P::finish(self, actor, canonical_ref, captured)
+        P::finish(self, actor, target, captured)
     }
 
     fn apply_draft_in<'a>(
