@@ -2487,6 +2487,13 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **14 December, ABI 3 preflight:** check host-bound roles, wire
+    declarations and schemas before spawning. An invalid Resource port
+    and a non-compiling schema left the peer trace empty. Reuse compiled
+    validators by exact declaration, not offer order. A changed State schema
+    and incomplete binding still failed before publication. Locked/offline:
+    109 Control, adapter, Host Handler, core and Rust peer tests passed
+    including Node opt-ins. Strict Clippy, reduced builds and format passed.
   - **14 December, Process framing:** ABI 2 borrows Tool, Hook and render
     inputs and uses Control's bounded byte counter for schemas and
     arguments. Both ABIs share the newline-inclusive encoder. Existing

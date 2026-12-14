@@ -192,6 +192,31 @@ pub struct Declaration {
     pub state: Option<StateContract>,
 }
 
+impl Declaration {
+    /// Wire checks shared by host selection and complete-offer validation.
+    /// This neither compiles the schemas nor grants a port.
+    pub fn validate(&self) -> Result<()> {
+        let role = self.definition.role;
+        if self.state.is_some() != (role == Role::State) {
+            return Err(ValidationError(
+                "State semantics required only on State keys",
+            ));
+        }
+        let ports = &self.requested_ports;
+        if ports.len() > 24
+            || (!role.callable() && !ports.is_empty())
+            || ports
+                .iter()
+                .enumerate()
+                .any(|(i, p)| ports[..i].contains(p) || (role == Role::View && !p.is_read_only()))
+        {
+            return Err(ValidationError("invalid ports for extension role"));
+        }
+        check_schema(&self.input_schema)?;
+        check_schema(&self.result_schema)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -227,22 +252,7 @@ impl Manifest {
             if tools > 32 || hooks > 3 || views > 16 {
                 return Err(ValidationError("extension role count exceeds bound"));
             }
-            if decl.state.is_some() != (r.role == Role::State) {
-                return Err(ValidationError(
-                    "State semantics required only on State keys",
-                ));
-            }
-            let ports = &decl.requested_ports;
-            if ports.len() > 24
-                || (!r.role.callable() && !ports.is_empty())
-                || ports.iter().enumerate().any(|(i, p)| {
-                    ports[..i].contains(p) || (r.role == Role::View && !p.is_read_only())
-                })
-            {
-                return Err(ValidationError("invalid ports for extension role"));
-            }
-            check_schema(&decl.input_schema)?;
-            check_schema(&decl.result_schema)?;
+            decl.validate()?;
         }
         Ok(())
     }

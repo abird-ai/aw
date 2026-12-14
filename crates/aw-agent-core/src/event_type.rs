@@ -148,7 +148,8 @@ fn encode_extension_id(value: &str) -> String {
     out
 }
 
-fn wire_event(extension: &str, id: &str) -> Result<String> {
+/// Qualified custom Event token. Checks naming only, not registration or access.
+pub fn wire_event(extension: &str, id: &str) -> Result<String> {
     registry::validate_extension_id(extension)?;
     registry::validate_local_id(id)?;
     let extension = encode_extension_id(extension);

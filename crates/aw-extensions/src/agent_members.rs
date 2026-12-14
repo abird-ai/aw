@@ -8,7 +8,7 @@ use aw_agent_core::{
     AsyncView, CancellationToken, ComponentVersion, Error, Result, Tool, ViewFailure,
 };
 use aw_agent_kernel::hook_contract::{HookFlow, Stage};
-use aw_control::process_extension::{Body, DefinitionRef, Fault, Role};
+use aw_control::process_extension::{Body, Declaration, DefinitionRef, Fault, Role};
 use serde_json::{json, Value};
 use std::{num::NonZeroU64, sync::Arc};
 use tokio::time::Instant;
@@ -32,8 +32,7 @@ pub struct ProcessViewRequest {
     pub cancellation: CancellationToken,
 }
 
-fn object_to_text_without_ports(callback: &Callback) -> bool {
-    let decl = callback.declaration();
+fn object_to_text_without_ports(decl: &Declaration) -> bool {
     decl.requested_ports.is_empty()
         && decl.input_schema.get()["type"] == "object"
         && decl.result_schema.get() == &json!({"type":"string"})
@@ -41,7 +40,7 @@ fn object_to_text_without_ports(callback: &Callback) -> bool {
 
 impl ProcessAgentView {
     pub(super) fn new(callback: Callback) -> Result<Self> {
-        if !object_to_text_without_ports(&callback) {
+        if !object_to_text_without_ports(callback.declaration()) {
             return Err(Error::Denied(
                 "Agent View requires object input, text output and no ports",
             ));
@@ -105,12 +104,16 @@ mod status {
     }
 
     impl ProcessStatus {
-        pub(crate) fn new(callback: Callback) -> Result<Self> {
-            if !object_to_text_without_ports(&callback) {
+        pub(crate) fn validate(decl: &Declaration) -> Result<()> {
+            if !object_to_text_without_ports(decl) {
                 return Err(Error::Denied(
                     "UI status requires object input, text output and no ports",
                 ));
             }
+            Ok(())
+        }
+        pub(crate) fn new(callback: Callback) -> Result<Self> {
+            Self::validate(callback.declaration())?;
             Ok(Self(callback))
         }
     }
@@ -187,7 +190,7 @@ impl ProcessTool {
         callback: Callback,
         epoch: NonZeroU64,
     ) -> Result<PreparedExtensionTool<Self>> {
-        if !object_to_text_without_ports(&callback) {
+        if !object_to_text_without_ports(callback.declaration()) {
             return Err(Error::Denied(
                 "Agent Tool requires object input, text output and no ports",
             ));

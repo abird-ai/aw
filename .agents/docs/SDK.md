@@ -827,8 +827,11 @@ A stale selection fails without resolving a replacement by name.
 Use `aw_extensions::install_process_offer` for a mixed offer. Supply the
 usual member pins plus the **complete host-approved declarations** for
 Resources, Events, State, ordinary Settings and UI, including their schemas.
-Bind each once inside the staging closure. Missing, changed, duplicate or
-rejected contributions abort the whole generation. See the
+The host checks these declarations and compiles their schemas before
+starting the Process. It reuses the validators only for exact matches in
+`describe`, regardless of order. The complete offer must still match before
+staging. Bind each definition once inside the staging closure. Missing,
+changed, duplicate or rejected contributions abort the whole generation. See the
 [working host](../../crates/aw-extensions/tests/actions.rs) and
 [peer](../../examples/process-extension-ts/greet.mts).
 

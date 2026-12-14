@@ -2,7 +2,7 @@
 
 use super::{compile_schema, encode_frame, Error, Io, Options, Result, Spec, HANDSHAKE_TIMEOUT};
 use aw_control::process_extension::{
-    self as wire, Answer, Call, HostCall, Manifest, Reply, Request, Token,
+    self as wire, Answer, Call, Declaration, HostCall, Manifest, Reply, Request, Token,
 };
 use tokio::time::{timeout_at, Instant};
 
@@ -14,7 +14,7 @@ pub async fn inspect_definitions(options: &Options) -> Result<Vec<Manifest>> {
     let specs = definition_specs(options)?;
     let mut offers = Vec::with_capacity(specs.len());
     for spec in specs {
-        let (_, manifest) = describe(&spec, |_, _| ()).await?;
+        let (_, manifest) = describe(&spec, &[], |_, _| ()).await?;
         offers.push(manifest);
     }
     Ok(offers)
@@ -34,8 +34,16 @@ pub(super) fn frame<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     encode_frame(value).map_err(|_| Error::Limit("cannot encode bounded extension frame"))
 }
 
+fn compile(decl: &Declaration) -> Result<(jsonschema::Validator, jsonschema::Validator)> {
+    Ok((
+        compile_schema(decl.input_schema.get())?,
+        compile_schema(decl.result_schema.get())?,
+    ))
+}
+
 pub(super) async fn describe(
     spec: &Spec,
+    selected: &[Declaration],
     mut checked: impl FnMut(jsonschema::Validator, jsonschema::Validator),
 ) -> Result<(Io, Manifest)> {
     let request = Request {
@@ -48,6 +56,21 @@ pub(super) async fn describe(
     };
     let bytes = frame(&request)?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    // A host-supplied contract can be rejected before starting any code.
+    // Keep validators only for an exact echo, irrespective of offer order.
+    let mut prepared = std::collections::BTreeMap::new();
+    if !selected.is_empty() {
+        aw_control::bounded_json_size(&selected, wire::MAX_MANIFEST_BYTES)
+            .map_err(|_| Error::Limit("selected definitions exceed manifest bound"))?;
+        for decl in selected {
+            decl.validate()
+                .map_err(|_| Error::Denied("invalid selected Process declaration"))?;
+            prepared.insert(&decl.definition, (decl, compile(decl)?));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+    }
     let mut io = Io::spawn(spec, deadline).await?;
     let frame = timeout_at(deadline, io.exchange(&bytes, deadline))
         .await
@@ -69,10 +92,19 @@ pub(super) async fn describe(
         ));
     }
     for declaration in &manifest.definitions {
-        checked(
-            compile_schema(declaration.input_schema.get())?,
-            compile_schema(declaration.result_schema.get())?,
-        );
+        let (input, result) = match prepared.remove(&declaration.definition) {
+            Some((expected, validators)) if expected == declaration => validators,
+            Some(_) => {
+                return Err(Error::Denied(
+                    "Process declaration differs from host contract",
+                ))
+            }
+            None => compile(declaration)?,
+        };
+        checked(input, result);
+    }
+    if !prepared.is_empty() {
+        return Err(Error::Denied("selected Process declaration missing"));
     }
     if Instant::now() >= deadline {
         return Err(Error::Timeout);

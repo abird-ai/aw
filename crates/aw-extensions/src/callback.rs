@@ -104,6 +104,7 @@ pub(super) async fn prepare_callbacks(
     expected_revision: u64,
     options: &Options,
     selected_owner: Option<&Token>,
+    definitions: &[Declaration],
 ) -> Result<(String, Vec<Callback>)> {
     let mut specs = discovery::definition_specs(options)?;
     if specs.len() != 1 {
@@ -123,8 +124,10 @@ pub(super) async fn prepare_callbacks(
         return Err(Error::Conflict("stale callback installation revision"));
     }
     let mut schemas = Vec::new();
-    let (io, manifest) =
-        discovery::describe(&spec, |input, result| schemas.push((input, result))).await?;
+    let (io, manifest) = discovery::describe(&spec, definitions, |input, result| {
+        schemas.push((input, result))
+    })
+    .await?;
     let client = Arc::new(Client::new(io, 2));
     let callbacks = manifest
         .definitions

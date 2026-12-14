@@ -24,7 +24,8 @@ pub async fn install_process_actions(
     expected_revision: u64,
     options: &Options,
 ) -> Result<Vec<ActionHandle<ProcessAction>>> {
-    let (owner, callbacks) = prepare_callbacks(registry, expected_revision, options, None).await?;
+    let (owner, callbacks) =
+        prepare_callbacks(registry, expected_revision, options, None, &[]).await?;
     if callbacks.is_empty()
         || callbacks
             .iter()

@@ -174,14 +174,7 @@ pub async fn install_process_offer<T>(
     {
         return Err(Error::Limit("too many selected callbacks"));
     }
-    for def in definitions {
-        match def.definition.role {
-            Role::Event | Role::Resource | Role::State => {}
-            #[cfg(feature = "native-ui")]
-            Role::Setting | Role::Ui => {}
-            _ => return Err(Error::Denied("unsupported host-bound Process definition")),
-        }
-    }
+    super::definitions::validate_selection(definitions)?;
     let mut wanted = BTreeMap::new();
     let mut hook_ids = std::collections::BTreeSet::new();
     for (pin, role) in actions
@@ -222,8 +215,14 @@ pub async fn install_process_offer<T>(
     if wanted.values().any(|p| p.owner != *owner) {
         return Err(Error::Denied("selected callbacks have different owners"));
     }
-    let (extension, callbacks) =
-        prepare_callbacks(registry, expected_revision, options, Some(owner)).await?;
+    let (extension, callbacks) = prepare_callbacks(
+        registry,
+        expected_revision,
+        options,
+        Some(owner),
+        definitions,
+    )
+    .await?;
     let mismatch = || Error::Denied("offer differs from selected callbacks");
     if callbacks.len() != wanted.len()
         || callbacks.iter().any(|c| {
@@ -246,11 +245,6 @@ pub async fn install_process_offer<T>(
             callback.require_available()?;
         }
         if !role.callable() || role == Role::Ui {
-            if !definitions.contains(callback.declaration()) {
-                return Err(Error::Denied(
-                    "Process declaration differs from host contract",
-                ));
-            }
             pending.push(callback);
             continue;
         }

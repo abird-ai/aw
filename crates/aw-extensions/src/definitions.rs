@@ -5,17 +5,46 @@ use aw_agent_core::{
     extension_registry::authoring::ResourceHandle, ComponentVersion, Error, EventKey, EventPayload,
     ExtensionRegistration, NativeStateKey, Result, StateContract, StateScope,
 };
-use aw_control::process_extension::Role;
+use aw_control::process_extension::{Declaration, Role};
 use std::sync::Arc;
 
 #[cfg(feature = "native-ui")]
 use aw_agent_core::extension_registry::authoring::{
     ui::{
-        settings::{OrdinarySetting, SettingDefinition},
+        settings::{OrdinarySetting, SettingDefinition, MAX_EXTENSION_SETTINGS},
         Slot,
     },
     PinnedSetting, StatusKey,
 };
+
+/// Native restrictions beyond the discovery wire contract.
+pub(super) fn validate_selection(definitions: &[Declaration]) -> Result<()> {
+    #[cfg(feature = "native-ui")]
+    let (mut settings, mut status) = (0, false);
+    for def in definitions {
+        let pin = &def.definition;
+        match pin.role {
+            Role::Event => {
+                aw_agent_core::event_type::wire_event(pin.owner.as_str(), pin.id.as_str())?;
+            }
+            Role::Resource | Role::State => {}
+            #[cfg(feature = "native-ui")]
+            Role::Setting => {
+                settings += 1;
+                if settings > MAX_EXTENSION_SETTINGS {
+                    return Err(Error::Limit("too many selected Process settings"));
+                }
+            }
+            #[cfg(feature = "native-ui")]
+            Role::Ui if !status => {
+                super::ProcessStatus::validate(def)?;
+                status = true;
+            }
+            _ => return Err(Error::Denied("unsupported host-bound Process definition")),
+        }
+    }
+    Ok(())
+}
 
 /// One publication stage. Host-selected schemas must match the supplied
 /// Rust types. As with native registration, do not perform effects here.

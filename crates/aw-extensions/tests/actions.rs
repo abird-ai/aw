@@ -215,6 +215,7 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         .is_err()
     );
     assert_eq!(registry.revision()?, 0);
+    defs.reverse(); // Member identity, not describe order, selects validators.
     let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
     let (set, (resource, event, setting, state, ui)) =
         install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
@@ -647,10 +648,43 @@ async fn reload_describes_again_and_never_revives_or_replays_the_lost_action() {
         .await,
         Err(Error::Config(_))
     ));
+    use aw_control::process_extension::{Declaration, Port, Role};
+    pin.role = Role::Resource;
+    pin.id = Token::new("help").unwrap();
+    for (input_schema, requested_ports, expected) in [
+        (
+            input(true),
+            vec![Port::SettingsGet],
+            "invalid selected Process declaration",
+        ),
+        (
+            input(json!({"properties":[]})),
+            vec![],
+            "extension JSON Schema invalid/unresolvable",
+        ),
+    ] {
+        let definition = Declaration {
+            definition: pin.clone(),
+            input_schema,
+            result_schema: input(true),
+            requested_ports,
+            state: None,
+        };
+        let installed = aw_extensions::install_process_offer(
+            &registry,
+            0,
+            &opts,
+            Default::default(),
+            &[definition],
+            |_| -> aw_agent_core::Result<()> { panic!("invalid contract reached registration") },
+        )
+        .await;
+        assert!(matches!(installed, Err(Error::Denied(message)) if message == expected));
+    }
     assert_eq!(
         counts(),
         "",
-        "impossible namespace or member must not start the peer"
+        "impossible namespace, member or definition must not start the peer"
     );
     assert_eq!(registry.revision().unwrap(), 0);
     let old = install_process_actions(&registry, 0, &opts).await.unwrap();
