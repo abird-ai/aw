@@ -320,8 +320,11 @@ old grants onto new names.
   A tail read does not prove delivery of the prefix. Reading never ACKs;
   `jobs_ack` may release only proven output under its own authority.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
-  explicit steer/interrupt. Host admission `held` stops future Turns. It
-  does not release an older pause receipt or cancel the current Turn.
+  explicit steer/interrupt. Use the plan's `inputs_rev` as `rev`, not the
+  Agent revision. Only a blind append on the native or stdio plan API
+  can omit it. A hold stops future Turns but permits draft changes.
+  Closing freezes the plan. A hold neither releases an older pause nor
+  cancels a Turn.
 - Model `jobs_send` takes `input: {text}` for a new Agent submission
   (default ref `.`) or interactive Process stdin. Only a Process root
   takes `input: {eof: true}`. Process input needs the independent

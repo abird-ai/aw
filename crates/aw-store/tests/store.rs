@@ -11570,7 +11570,23 @@ fn restored_staged_draft_requires_original_vault_before_new_encryption() -> Resu
     let key = temp.0.join("secrets/master.key");
     assert!(store.agent_inputs_list(&owner, &agent)?.items.is_empty());
     assert!(!key.exists(), "listing no drafts needs no vault key");
-    let saved = add("original draft", 1)?;
+    let original = || {
+        store.host_inputs_add(
+            &owner,
+            &agent,
+            &agent,
+            "original-draft",
+            &[AgentInputAdd {
+                text: "original draft".into(),
+                intent: AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            }],
+            1,
+        )
+    };
+    let receipt = original()?;
+    let saved = store.agent_inputs_list(&owner, &agent)?;
     assert!(key.exists());
     let plan = store.host_inputs_list(&owner, &agent, &agent)?;
     let backup = temp.0.join("draft-cut.sqlite3");
@@ -11583,11 +11599,42 @@ fn restored_staged_draft_requires_original_vault_before_new_encryption() -> Resu
             store.host_inputs_list(&owner, &agent, &agent).unwrap(),
             plan
         );
+        assert_eq!(original().unwrap(), receipt);
+        let edit = |rev| {
+            store.agent_inputs_edit(
+                &owner,
+                &agent,
+                &saved.items[0].id,
+                AgentInputEdit {
+                    text: Some("replacement".into()),
+                    intent: None,
+                    before: None,
+                    after: None,
+                },
+                rev,
+            )
+        };
+        assert!(matches!(
+            edit(1),
+            Err(Error::Conflict("stale Agent input-plan revision"))
+        ));
+        assert!(matches!(
+            add("stale", 1),
+            Err(Error::Conflict("stale Agent input-plan revision"))
+        ));
         assert!(matches!(
             add("must not be encrypted with a new key", saved.inputs_rev),
             Err(Error::Denied(reason)) if reason.contains("restore matching original master key")
         ));
         assert!(store.agent_inputs_list(&owner, &agent).is_err());
+        store.agent_request_close(&owner, &agent, None).unwrap();
+        assert!(matches!(
+            edit(saved.inputs_rev),
+            Err(Error::Conflict(
+                "staged Agent input plan is frozen after close begins"
+            ))
+        ));
+        assert_eq!(original().unwrap(), receipt);
     });
     assert_eq!(store.agent_inputs_list(&owner, &agent)?, saved);
     Ok(())

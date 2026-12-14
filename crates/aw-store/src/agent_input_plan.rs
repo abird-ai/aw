@@ -3,6 +3,7 @@
 //! Staged drafts are host state with one owner-local revision. Runtime custody
 //! stays in ActorQueue/AuthoritySteer after the later Send boundary.
 
+mod draft;
 mod inspection;
 pub use inspection::{AgentInputPlanView, AgentInputSummary, AgentInputText};
 
@@ -435,16 +436,17 @@ fn mutation_fingerprint(
     canonical_ref: &str,
     semantic: serde_json::Value,
 ) -> Result<String> {
-    let encoded = serde_json::to_vec(&serde_json::json!({
+    let mut request = serde_json::json!({
         "version":1,
         "operation":operation,
         "agent":canonical_ref,
-        "semantic":semantic,
-    }))
-    .map_err(|_| Error::Storage("cannot encode staged Agent input mutation fingerprint"))?;
+        "semantic":null,
+    });
+    request["semantic"] = semantic;
     let mut hash = Sha256::new();
     hash.update(b"aw-agent-input-mutation-v1\0");
-    hash.update(encoded);
+    serde_json::to_writer(&mut hash, &request)
+        .map_err(|_| Error::Storage("cannot encode staged Agent input mutation fingerprint"))?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -1012,24 +1014,17 @@ fn insertion_order(
     before: Option<&str>,
     after: Option<&str>,
 ) -> Result<i64> {
-    if before.is_some() && after.is_some() {
-        return Err(Error::Denied(
-            "staged input position accepts only one of before or after",
-        ));
-    }
+    let Some(anchor) = before.or(after) else {
+        let mut statement = db(connection.prepare_cached(
+            "SELECT COALESCE(MAX(order_key),0) FROM agent_input_plan_items
+             WHERE session_id=?1 AND branch_id=?2",
+        ))?;
+        let last: i64 = db(statement.query_row(params![session, branch], |row| row.get(0)))?;
+        return last
+            .checked_add(ORDER_STEP)
+            .ok_or(Error::Limit("staged input order exhausted"));
+    };
     let items = load_items(connection, session, branch)?;
-    if before.is_none() && after.is_none() {
-        return items
-            .last()
-            .map(|item| {
-                item.order
-                    .checked_add(ORDER_STEP)
-                    .ok_or(Error::Limit("staged input order exhausted"))
-            })
-            .transpose()
-            .map(|value| value.unwrap_or(ORDER_STEP));
-    }
-    let anchor = before.or(after).expect("position anchor checked");
     let index = items
         .iter()
         .position(|item| item.id == anchor)
@@ -1131,814 +1126,6 @@ impl SessionStore {
         )?;
         db(transaction.commit())?;
         Ok(operation)
-    }
-
-    pub fn host_inputs_add(
-        &self,
-        actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
-        operation_key: &str,
-        additions: &[AgentInputAdd],
-        expected_rev: u64,
-    ) -> Result<AgentInputMutationReceipt> {
-        if additions.is_empty() || additions.len() > MAX_ITEMS {
-            return Err(Error::Limit("invalid staged Agent input add count"));
-        }
-        for addition in additions {
-            validate_text(&addition.text)?;
-            for id in [addition.before.as_deref(), addition.after.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                validate_request_id(id)?;
-            }
-        }
-        let host = self.prepare_host_input_operation(
-            actor,
-            origin_ref,
-            canonical_ref,
-            operation_key,
-            AgentInputMutationOperation::Add,
-            serde_json::json!({"items":additions,"rev":expected_rev}),
-        )?;
-        self.agent_inputs_add_inner::<ReceiptProjection>(
-            actor,
-            canonical_ref,
-            additions,
-            Some(expected_rev),
-            Some(host.request_id()),
-            Some(&host),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn host_inputs_edit(
-        &self,
-        actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
-        operation_key: &str,
-        id: &str,
-        edit: AgentInputEdit,
-        expected_rev: u64,
-    ) -> Result<AgentInputMutationReceipt> {
-        validate_request_id(id)?;
-        if let Some(text) = &edit.text {
-            validate_text(text)?;
-        }
-        for id in [edit.before.as_deref(), edit.after.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            validate_request_id(id)?;
-        }
-        let host = self.prepare_host_input_operation(
-            actor,
-            origin_ref,
-            canonical_ref,
-            operation_key,
-            AgentInputMutationOperation::Edit,
-            serde_json::json!({"id":id,"edit":edit,"rev":expected_rev}),
-        )?;
-        self.agent_inputs_edit_inner::<ReceiptProjection>(
-            actor,
-            canonical_ref,
-            id,
-            edit,
-            expected_rev,
-            Some(host.request_id()),
-            Some(&host),
-        )
-    }
-
-    pub fn host_inputs_delete(
-        &self,
-        actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
-        operation_key: &str,
-        ids: &[String],
-        expected_rev: u64,
-    ) -> Result<AgentInputMutationReceipt> {
-        if ids.is_empty() || ids.len() > MAX_ITEMS {
-            return Err(Error::Limit("invalid staged Agent input delete count"));
-        }
-        for id in ids {
-            validate_request_id(id)?;
-        }
-        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-            return Err(Error::Denied("duplicate staged Agent input id"));
-        }
-        let mut normalized = ids.to_vec();
-        normalized.sort();
-        let host = self.prepare_host_input_operation(
-            actor,
-            origin_ref,
-            canonical_ref,
-            operation_key,
-            AgentInputMutationOperation::Delete,
-            serde_json::json!({"ids":normalized,"rev":expected_rev}),
-        )?;
-        self.agent_inputs_delete_inner::<ReceiptProjection>(
-            actor,
-            canonical_ref,
-            ids,
-            expected_rev,
-            Some(host.request_id()),
-            Some(&host),
-        )
-    }
-
-    pub fn agent_inputs_add(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        additions: &[AgentInputAdd],
-        expected_rev: Option<u64>,
-    ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_add_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            additions,
-            expected_rev,
-            None,
-            None,
-        )
-    }
-
-    pub fn agent_inputs_add_host(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        request_id: &str,
-        additions: &[AgentInputAdd],
-        expected_rev: Option<u64>,
-    ) -> Result<AgentInputPlanSnapshot> {
-        validate_request_id(request_id)?;
-        self.agent_inputs_add_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            additions,
-            expected_rev,
-            Some(request_id),
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn agent_inputs_add_inner<P: MutationProjection>(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        additions: &[AgentInputAdd],
-        expected_rev: Option<u64>,
-        request_id: Option<&str>,
-        host: Option<&HostInputOperation>,
-    ) -> Result<P::Output> {
-        if additions.is_empty() || additions.len() > MAX_ITEMS {
-            return Err(Error::Limit("invalid staged Agent input add count"));
-        }
-        let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = if let Some(host) = host {
-            Some(host.fingerprint().to_owned())
-        } else {
-            request_id
-                .map(|_| {
-                    mutation_fingerprint(
-                        "add",
-                        canonical_ref,
-                        serde_json::json!({"items":additions,"rev":expected_rev}),
-                    )
-                })
-                .transpose()?
-        };
-        if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let mut guard = self.connection()?;
-            let connection = db(guard.transaction())?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &connection)?;
-            }
-            let (session, branch, _) = agent_key(
-                &connection,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            if let Some(state) = replay_state_in(
-                &connection,
-                &actor_user,
-                request_id,
-                "add",
-                fingerprint,
-                &session,
-                &branch,
-            )? {
-                return match state {
-                    AgentInputMutationState::Applied => {
-                        let captured = P::capture(&connection, self, actor, host)?;
-                        drop(connection);
-                        drop(guard);
-                        P::finish(self, actor, canonical_ref, captured)
-                    }
-                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
-                        Err(Error::Conflict(
-                            "staged Agent input add request is non-retryable; inspect its mutation receipt",
-                        ))
-                    }
-                };
-            }
-        }
-
-        let mut custody = Vec::with_capacity(additions.len());
-        let mut ids = Vec::with_capacity(additions.len());
-        for addition in additions {
-            validate_text(&addition.text)?;
-            let id = mint_id()?;
-            let prepared = actor_queue::mint_prepared_queue_custody("staged", &id, &addition.text)?;
-            self.write_prepared_queue_custody(&prepared, &addition.text)?;
-            ids.push(id);
-            custody.push(prepared);
-        }
-
-        let result = (|| {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &tx)?;
-            }
-            let (session, branch, _) = agent_key(
-                &tx,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            require_open(&tx, &session, &branch)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                if replay_state_in(
-                    &tx,
-                    &actor_user,
-                    request_id,
-                    "add",
-                    fingerprint,
-                    &session,
-                    &branch,
-                )?
-                .is_some()
-                {
-                    return Err(Error::Conflict(
-                        "staged Agent input add request was claimed concurrently",
-                    ));
-                }
-            }
-            let current = plan_rev(&tx, &session, &branch)?;
-            require_rev(current, expected_rev)?;
-            let existing = load_items(&tx, &session, &branch)?;
-            if existing.len().saturating_add(additions.len()) > MAX_ITEMS {
-                return Err(Error::Limit("staged Agent input plan capacity reached"));
-            }
-            let agent = agent_owner::AgentKey::new(&session, &branch);
-            for addition in additions {
-                agent_owner::authorize_permission(&tx, actor, agent, addition.intent.permission())?;
-                validate_intent(&tx, &session, &branch, &addition.intent)?;
-                if (addition.before.is_some() || addition.after.is_some()) && expected_rev.is_none()
-                {
-                    return Err(Error::Conflict(
-                        "relative staged input insertion requires inputs_rev",
-                    ));
-                }
-            }
-            let when = now();
-            for (index, addition) in additions.iter().enumerate() {
-                let order = insertion_order(
-                    &tx,
-                    &session,
-                    &branch,
-                    addition.before.as_deref(),
-                    addition.after.as_deref(),
-                )?;
-                let (kind, turn) = addition.intent.stored();
-                db(tx.execute(
-                    "INSERT INTO agent_input_plan_items(
-                         session_id,branch_id,input_id,intent_kind,target_turn,order_key,
-                         creator_handle,source_kind,last_editor_handle,payload_ref,payload_sha256,
-                         created_at,updated_at
-                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,'host',?7,?8,?9,?10,?10)",
-                    params![
-                        session,
-                        branch,
-                        ids[index],
-                        kind,
-                        turn,
-                        order,
-                        actor_user,
-                        custody[index].payload_ref,
-                        custody[index].payload_sha256,
-                        when
-                    ],
-                ))?;
-            }
-            let next = next_rev(&tx, &session, &branch, current)?;
-            publish_changed(&tx, actor, &session, &branch, next)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                let result_json =
-                    serde_json::to_string(&serde_json::json!({"ids":ids,"inputs_rev":next}))
-                        .map_err(|_| Error::Storage("cannot encode staged input add result"))?;
-                if let Some(host) = host {
-                    host.record_in(self, actor, &tx)?;
-                }
-                insert_receipt_in(
-                    &tx,
-                    &MutationReceipt {
-                        actor_user: actor_user.clone(),
-                        request_id: request_id.to_owned(),
-                        operation: "add".into(),
-                        fingerprint: fingerprint.to_owned(),
-                        session: session.clone(),
-                        branch: branch.clone(),
-                        state: AgentInputMutationState::Applied,
-                        resulting_inputs_rev: Some(next),
-                        result_json,
-                    },
-                    None,
-                )?;
-            }
-            let captured = P::capture(&tx, self, actor, host)?;
-            db(tx.commit())?;
-            Ok(captured)
-        })();
-        if result.is_err() {
-            for prepared in &custody {
-                let _ = self.discard_prepared_queue_custody(prepared);
-            }
-        }
-        P::finish(self, actor, canonical_ref, result?)
-    }
-
-    pub fn agent_inputs_edit(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        id: &str,
-        edit: AgentInputEdit,
-        expected_rev: u64,
-    ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_edit_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            id,
-            edit,
-            expected_rev,
-            None,
-            None,
-        )
-    }
-
-    pub fn agent_inputs_edit_host(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        request_id: &str,
-        id: &str,
-        edit: AgentInputEdit,
-        expected_rev: u64,
-    ) -> Result<AgentInputPlanSnapshot> {
-        validate_request_id(request_id)?;
-        self.agent_inputs_edit_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            id,
-            edit,
-            expected_rev,
-            Some(request_id),
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn agent_inputs_edit_inner<P: MutationProjection>(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        id: &str,
-        edit: AgentInputEdit,
-        expected_rev: u64,
-        request_id: Option<&str>,
-        host: Option<&HostInputOperation>,
-    ) -> Result<P::Output> {
-        if edit.text.is_none()
-            && edit.intent.is_none()
-            && edit.before.is_none()
-            && edit.after.is_none()
-        {
-            return Err(Error::Denied("staged input edit has no changes"));
-        }
-        if edit.before.is_some() && edit.after.is_some() {
-            return Err(Error::Denied(
-                "staged input edit accepts only one of before or after",
-            ));
-        }
-        if edit.before.as_deref() == Some(id) || edit.after.as_deref() == Some(id) {
-            return Err(Error::Denied("staged input cannot move relative to itself"));
-        }
-        let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = if let Some(host) = host {
-            Some(host.fingerprint().to_owned())
-        } else {
-            request_id
-                .map(|_| {
-                    mutation_fingerprint(
-                        "edit",
-                        canonical_ref,
-                        serde_json::json!({"id":id,"edit":edit,"rev":expected_rev}),
-                    )
-                })
-                .transpose()?
-        };
-        if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let mut guard = self.connection()?;
-            let connection = db(guard.transaction())?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &connection)?;
-            }
-            let (session, branch, _) = agent_key(
-                &connection,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            if let Some(state) = replay_state_in(
-                &connection,
-                &actor_user,
-                request_id,
-                "edit",
-                fingerprint,
-                &session,
-                &branch,
-            )? {
-                return match state {
-                    AgentInputMutationState::Applied => {
-                        let captured = P::capture(&connection, self, actor, host)?;
-                        drop(connection);
-                        drop(guard);
-                        P::finish(self, actor, canonical_ref, captured)
-                    }
-                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
-                        Err(Error::Conflict(
-                            "staged Agent input edit request is non-retryable; inspect its mutation receipt",
-                        ))
-                    }
-                };
-            }
-        }
-
-        let prepared = edit
-            .text
-            .as_deref()
-            .map(|text| {
-                validate_text(text)?;
-                let prepared = actor_queue::mint_prepared_queue_custody("staged", id, text)?;
-                self.write_prepared_queue_custody(&prepared, text)?;
-                Ok::<_, Error>(prepared)
-            })
-            .transpose()?;
-        let mut old_custody = None;
-        let result = (|| {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &tx)?;
-            }
-            let (session, branch, _) = agent_key(
-                &tx,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            require_open(&tx, &session, &branch)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                if replay_state_in(
-                    &tx,
-                    &actor_user,
-                    request_id,
-                    "edit",
-                    fingerprint,
-                    &session,
-                    &branch,
-                )?
-                .is_some()
-                {
-                    return Err(Error::Conflict(
-                        "staged Agent input edit request was claimed concurrently",
-                    ));
-                }
-            }
-            let current = plan_rev(&tx, &session, &branch)?;
-            require_rev(current, Some(expected_rev))?;
-            let items = load_items(&tx, &session, &branch)?;
-            let old = items
-                .iter()
-                .find(|item| item.id == id)
-                .cloned()
-                .ok_or(Error::Denied("staged input item does not exist"))?;
-            let next_intent = edit.intent.clone().unwrap_or_else(|| old.intent.clone());
-            let agent = agent_owner::AgentKey::new(&session, &branch);
-            require_item_permission(&tx, actor, agent, &actor_user, &old.creator, &old.intent)?;
-            require_item_permission(&tx, actor, agent, &actor_user, &old.creator, &next_intent)?;
-            validate_intent(&tx, &session, &branch, &next_intent)?;
-            let order = if edit.before.is_some() || edit.after.is_some() {
-                insertion_order(
-                    &tx,
-                    &session,
-                    &branch,
-                    edit.before.as_deref(),
-                    edit.after.as_deref(),
-                )?
-            } else {
-                old.order
-            };
-            let (kind, turn) = next_intent.stored();
-            let (payload_ref, payload_sha256) = prepared
-                .as_ref()
-                .map(|prepared| {
-                    (
-                        prepared.payload_ref.as_str(),
-                        prepared.payload_sha256.as_str(),
-                    )
-                })
-                .unwrap_or((&old.payload_ref, &old.payload_sha256));
-            db(tx.execute(
-                "UPDATE agent_input_plan_items
-                 SET intent_kind=?1,target_turn=?2,order_key=?3,last_editor_handle=?4,
-                     payload_ref=?5,payload_sha256=?6,updated_at=MAX(?7,updated_at+1)
-                 WHERE session_id=?8 AND branch_id=?9 AND input_id=?10",
-                params![
-                    kind,
-                    turn,
-                    order,
-                    actor_user,
-                    payload_ref,
-                    payload_sha256,
-                    now(),
-                    session,
-                    branch,
-                    id
-                ],
-            ))?;
-            let next = next_rev(&tx, &session, &branch, current)?;
-            publish_changed(&tx, actor, &session, &branch, next)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                let result_json =
-                    serde_json::to_string(&serde_json::json!({"id":id,"inputs_rev":next}))
-                        .map_err(|_| Error::Storage("cannot encode staged input edit result"))?;
-                if let Some(host) = host {
-                    host.record_in(self, actor, &tx)?;
-                }
-                insert_receipt_in(
-                    &tx,
-                    &MutationReceipt {
-                        actor_user: actor_user.clone(),
-                        request_id: request_id.to_owned(),
-                        operation: "edit".into(),
-                        fingerprint: fingerprint.to_owned(),
-                        session: session.clone(),
-                        branch: branch.clone(),
-                        state: AgentInputMutationState::Applied,
-                        resulting_inputs_rev: Some(next),
-                        result_json,
-                    },
-                    None,
-                )?;
-            }
-            if prepared.is_some() {
-                old_custody = Some(actor_queue::PreparedQueueCustody {
-                    payload_ref: old.payload_ref,
-                    payload_sha256: old.payload_sha256,
-                });
-            }
-            let captured = P::capture(&tx, self, actor, host)?;
-            db(tx.commit())?;
-            Ok(captured)
-        })();
-        match result {
-            Ok(captured) => {
-                if let Some(old) = old_custody {
-                    let _ = self.discard_prepared_queue_custody(&old);
-                }
-                P::finish(self, actor, canonical_ref, captured)
-            }
-            Err(error) => {
-                if let Some(prepared) = &prepared {
-                    let _ = self.discard_prepared_queue_custody(prepared);
-                }
-                Err(error)
-            }
-        }
-    }
-
-    pub fn agent_inputs_delete(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        ids: &[String],
-        expected_rev: u64,
-    ) -> Result<AgentInputPlanSnapshot> {
-        self.agent_inputs_delete_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            ids,
-            expected_rev,
-            None,
-            None,
-        )
-    }
-
-    pub fn agent_inputs_delete_host(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        request_id: &str,
-        ids: &[String],
-        expected_rev: u64,
-    ) -> Result<AgentInputPlanSnapshot> {
-        validate_request_id(request_id)?;
-        self.agent_inputs_delete_inner::<PlanProjection>(
-            actor,
-            canonical_ref,
-            ids,
-            expected_rev,
-            Some(request_id),
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn agent_inputs_delete_inner<P: MutationProjection>(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        ids: &[String],
-        expected_rev: u64,
-        request_id: Option<&str>,
-        host: Option<&HostInputOperation>,
-    ) -> Result<P::Output> {
-        if ids.is_empty() || ids.len() > MAX_ITEMS {
-            return Err(Error::Limit("invalid staged Agent input delete count"));
-        }
-        let unique = ids.iter().collect::<BTreeSet<_>>();
-        if unique.len() != ids.len() {
-            return Err(Error::Denied("duplicate staged Agent input id"));
-        }
-        let actor_user = self.current_user(actor)?.user_id;
-        let fingerprint = if let Some(host) = host {
-            Some(host.fingerprint().to_owned())
-        } else {
-            request_id
-                .map(|_| {
-                    let mut normalized = ids.to_vec();
-                    normalized.sort();
-                    mutation_fingerprint(
-                        "delete",
-                        canonical_ref,
-                        serde_json::json!({"ids":normalized,"rev":expected_rev}),
-                    )
-                })
-                .transpose()?
-        };
-        if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-            let mut guard = self.connection()?;
-            let connection = db(guard.transaction())?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &connection)?;
-            }
-            let (session, branch, _) = agent_key(
-                &connection,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            if let Some(state) = replay_state_in(
-                &connection,
-                &actor_user,
-                request_id,
-                "delete",
-                fingerprint,
-                &session,
-                &branch,
-            )? {
-                return match state {
-                    AgentInputMutationState::Applied => {
-                        let captured = P::capture(&connection, self, actor, host)?;
-                        drop(connection);
-                        drop(guard);
-                        P::finish(self, actor, canonical_ref, captured)
-                    }
-                    AgentInputMutationState::Prepared | AgentInputMutationState::Unknown | AgentInputMutationState::Rejected => {
-                        Err(Error::Conflict(
-                            "staged Agent input delete request is non-retryable; inspect its mutation receipt",
-                        ))
-                    }
-                };
-            }
-        }
-
-        let mut removed = Vec::new();
-        let captured = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if let Some(host) = host {
-                host.check_in(self, actor, &tx)?;
-            }
-            let (session, branch, _) = agent_key(
-                &tx,
-                actor,
-                canonical_ref,
-                agent_owner::AgentPermission::View,
-            )?;
-            require_open(&tx, &session, &branch)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                if replay_state_in(
-                    &tx,
-                    &actor_user,
-                    request_id,
-                    "delete",
-                    fingerprint,
-                    &session,
-                    &branch,
-                )?
-                .is_some()
-                {
-                    return Err(Error::Conflict(
-                        "staged Agent input delete request was claimed concurrently",
-                    ));
-                }
-            }
-            let current = plan_rev(&tx, &session, &branch)?;
-            require_rev(current, Some(expected_rev))?;
-            let items = load_items(&tx, &session, &branch)?;
-            let by_id = items
-                .iter()
-                .map(|item| (item.id.as_str(), item))
-                .collect::<BTreeMap<_, _>>();
-            let agent = agent_owner::AgentKey::new(&session, &branch);
-            for id in ids {
-                let item = by_id
-                    .get(id.as_str())
-                    .ok_or(Error::Denied("staged input item does not exist"))?;
-                require_item_permission(
-                    &tx,
-                    actor,
-                    agent,
-                    &actor_user,
-                    &item.creator,
-                    &item.intent,
-                )?;
-            }
-            for id in ids {
-                let item = by_id[id.as_str()];
-                removed.push(actor_queue::PreparedQueueCustody {
-                    payload_ref: item.payload_ref.clone(),
-                    payload_sha256: item.payload_sha256.clone(),
-                });
-                db(tx.execute(
-                    "DELETE FROM agent_input_plan_items
-                     WHERE session_id=?1 AND branch_id=?2 AND input_id=?3",
-                    params![session, branch, id],
-                ))?;
-            }
-            let next = next_rev(&tx, &session, &branch, current)?;
-            publish_changed(&tx, actor, &session, &branch, next)?;
-            if let (Some(request_id), Some(fingerprint)) = (request_id, fingerprint.as_deref()) {
-                let result_json =
-                    serde_json::to_string(&serde_json::json!({"ids":ids,"inputs_rev":next}))
-                        .map_err(|_| Error::Storage("cannot encode staged input delete result"))?;
-                if let Some(host) = host {
-                    host.record_in(self, actor, &tx)?;
-                }
-                insert_receipt_in(
-                    &tx,
-                    &MutationReceipt {
-                        actor_user: actor_user.clone(),
-                        request_id: request_id.to_owned(),
-                        operation: "delete".into(),
-                        fingerprint: fingerprint.to_owned(),
-                        session: session.clone(),
-                        branch: branch.clone(),
-                        state: AgentInputMutationState::Applied,
-                        resulting_inputs_rev: Some(next),
-                        result_json,
-                    },
-                    None,
-                )?;
-            }
-            let captured = P::capture(&tx, self, actor, host)?;
-            db(tx.commit())?;
-            captured
-        };
-        for prepared in &removed {
-            let _ = self.discard_prepared_queue_custody(prepared);
-        }
-        P::finish(self, actor, canonical_ref, captured)
     }
 
     pub fn agent_inputs_prepare_send(
@@ -2068,6 +1255,7 @@ impl SessionStore {
                 };
             }
             require_open(&connection, &session, &branch)?;
+            workspace_writer::require_workspace_writer_for_session(&connection, &session)?;
             let current = plan_rev(&connection, &session, &branch)?;
             require_rev(current, Some(expected_rev))?;
             let items = load_items(&connection, &session, &branch)?;
@@ -2653,6 +1841,23 @@ mod tests {
             before: None,
             after: None,
         };
+        // Refuse the entire batch before initializing private custody.
+        let misplaced = AgentInputAdd {
+            before: Some("q:missing".into()),
+            ..first_item.clone()
+        };
+        assert!(matches!(
+            store.agent_inputs_add_host(
+                &actor,
+                &canonical,
+                "input-add-1",
+                &[first_item.clone(), misplaced],
+                Some(1)
+            ),
+            Err(Error::Denied("staged input position anchor does not exist"))
+        ));
+        assert!(!temp.0.join("secrets/master.key").exists());
+        let mut wake = store.event_wake_receiver();
         let first = store
             .agent_inputs_add_host(
                 &actor,
@@ -2662,6 +1867,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(wake.has_changed().unwrap());
+        let _ = wake.borrow_and_update();
         let first_replay = store
             .agent_inputs_add_host(
                 &actor,
@@ -2671,6 +1878,7 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(!wake.has_changed().unwrap());
         assert_eq!(first_replay.inputs_rev, first.inputs_rev);
         assert_eq!(first_replay.items.len(), 1);
         let mut changed_first = first_item.clone();

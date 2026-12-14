@@ -2352,6 +2352,14 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped source recovery (#119, `d5d92d62`):** `job-3914-1500` exited 0; 13/13 locked/offline tests passed. Four Git fixtures covered exact clean/dirty capture (including gitlinks), restoring the captured tree without exposing the synthetic HEAD, and reconciling an interrupted derive without replay. Seven Store tests covered checkpoint capture/restore/restart (4), named construction dependencies, complete-set mutation barriers and exclusive driver maintenance with unresolved custody. Both private stdio fixtures passed: configured construction/retention and, with `sqlite3` and explicit `--ignored`, recovery/abandonment of the original encrypted empty-baseline task. Strict Clippy passed for the Git source driver, Store and CLI stdio test. No production code changed. This qualifies local recovery under the existing approvals, not broader source-bearing/cross-Domain authority, Project retirement grants, Vault dispatch or physical containment.
 - [~] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
       their own high-water and ancestor-fenced tree traversal.
+  - **14 December, draft custody (§§15–17):** Add/Edit/Delete share one
+    writer transaction. Check the whole batch, authority, lifecycle, plan
+    revision, capacity and placement before writing ciphertext. A failed
+    write discards earlier unpublished items; never unlink on an ambiguous
+    commit. Wake readers after publication, not replay. Locked/offline:
+    29 Store and host tests passed, including invalid placement before
+    first key creation and stale edits, close and replay with the vault
+    offline. Strict all-feature Store Clippy and workspace formatting passed.
   - **14 December, close admission (§§17.1, 28.7):** stock stdio and
     `Agents::close_keyed` record the caller's request with the admission
     fence. Only the winner contacts the live owner. Retries observe
