@@ -2,8 +2,9 @@ use crate::ValidationError;
 use serde::Serialize;
 use std::io::{self, Write};
 
-/// Count canonical JSON bytes without retaining a second encoded payload.
-pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> Result<usize, ValidationError> {
+/// Count compact JSON bytes without retaining an encoded copy. Stop on the
+/// first write past the inclusive bound. A serialization failure also refuses.
+pub fn encoded_size(value: &impl Serialize, limit: usize) -> Result<usize, ValidationError> {
     struct Counter {
         len: usize,
         limit: usize,

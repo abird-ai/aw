@@ -4,6 +4,8 @@
 //! transport-neutral JSON value types, with no Store, runtime, or transport.
 #[cfg(feature = "wire")]
 mod bounded_json;
+#[cfg(feature = "wire")]
+pub use bounded_json::encoded_size as bounded_json_size;
 #[cfg(feature = "schema")]
 pub mod catalog;
 #[cfg(feature = "wire")]

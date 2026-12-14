@@ -16,6 +16,7 @@ use aw_agent_kernel::{
     capability::SourceKind,
     hook_contract::{HookFlow, Stage},
 };
+use aw_control::bounded_json_size;
 use aw_process::{ContainmentRequirement, Process, ProtocolStdout, MAX_STDIN_WRITE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -67,7 +68,7 @@ pub use handler::{
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;
 const MAX_FRAME: usize = aw_control::process_extension::MAX_FRAME_BYTES;
-const MAX_MANIFEST: usize = 128 * 1024;
+const MAX_MANIFEST: usize = aw_control::process_extension::MAX_MANIFEST_BYTES;
 const MAX_TOOLS: usize = 32;
 const MAX_TOOL_NAME: usize = 40;
 const MAX_PROMPT_NAME: usize = 48;
@@ -345,12 +346,47 @@ impl Manifest {
     }
 }
 #[derive(Serialize)]
-struct Request<'a> {
+struct Request<'a, P> {
     v: u32,
     id: u64,
     method: &'a str,
-    params: &'a Value,
+    params: &'a P,
 }
+
+// ABI 2 releases only these fields. Encode directly from the original
+// invocation, without building a second JSON tree for a bounded frame.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Params<'a> {
+    Execute {
+        arguments: &'a Value,
+        name: &'a str,
+        turn: u64,
+    },
+    Prompt {
+        prompt: &'a str,
+        turn: u64,
+    },
+    ToolCall {
+        arguments: &'a Value,
+        effect: &'a ToolEffect,
+        id: &'a str,
+        tool: &'a str,
+        turn: u64,
+    },
+    ToolResult {
+        content: &'a str,
+        id: &'a str,
+        is_error: bool,
+        tool: &'a str,
+        turn: u64,
+    },
+    Render {
+        arguments: BTreeMap<&'a str, &'a str>,
+        name: &'a str,
+    },
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response<'a> {
@@ -359,6 +395,13 @@ struct Response<'a> {
     ok: bool,
     #[serde(borrow)]
     result: Option<&'a RawValue>,
+}
+
+// Shared ABI 2/3 JSONL budget includes the terminator.
+fn encode_frame(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = aw_agent_core::limits::bounded_json(value, MAX_FRAME - 1)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 struct Io {
@@ -540,7 +583,7 @@ impl Client {
     async fn call<T>(
         &self,
         method: &str,
-        params: &Value,
+        params: &impl Serialize,
         budget: Duration,
         decode: impl FnOnce(&RawValue) -> Result<T>,
     ) -> Result<T> {
@@ -551,7 +594,7 @@ impl Client {
     async fn call_until<T>(
         &self,
         method: &str,
-        params: &Value,
+        params: &impl Serialize,
         deadline: tokio::time::Instant,
         decode: impl FnOnce(&RawValue) -> Result<T>,
     ) -> Result<T> {
@@ -566,22 +609,18 @@ impl Client {
             // The I/O lock serializes allocation. Preview the ID for encoding;
             // an oversized or expired unsent frame does not consume it.
             let id = self.next_id.load(Ordering::Relaxed);
-            let mut bytes = aw_agent_core::limits::bounded_json(
-                &Request {
-                    v: ABI,
-                    id,
-                    method,
-                    params,
-                },
-                MAX_FRAME - 1,
-            )
+            let bytes = encode_frame(&Request {
+                v: ABI,
+                id,
+                method,
+                params,
+            })
             .map_err(|error| match error.io_error_kind() {
                 Some(std::io::ErrorKind::FileTooLarge) => {
                     Error::Limit("extension request exceeds frame budget")
                 }
                 _ => Error::Protocol("cannot serialize extension request"),
             })?;
-            bytes.push(b'\n');
             let mut sent = self.dispatch(&mut io, id, deadline)?;
             let io = sent
                 .io
@@ -633,9 +672,9 @@ fn decode_manifest(value: &RawValue, spec: &Spec) -> Result<CheckedManifest> {
 }
 
 fn schema(tool: &ToolDescriptor) -> Result<jsonschema::Validator> {
-    let encoded = serde_json::to_vec(&tool.input_schema)
-        .map_err(|_| Error::Protocol("invalid extension JSON Schema"))?;
-    if encoded.len() > 65536 || tool.input_schema["type"] != "object" {
+    if tool.input_schema["type"] != "object"
+        || bounded_json_size(&tool.input_schema, 65536).is_err()
+    {
         return Err(Error::Denied(
             "extension tool requires bounded object schema",
         ));
@@ -713,10 +752,7 @@ impl Tool for RemoteTool {
             return Err(Error::Denied("extension tool unavailable"));
         }
         if !args.is_object()
-            || serde_json::to_vec(args)
-                .map_err(|_| Error::Protocol("invalid extension arguments"))?
-                .len()
-                > MAX_TOOL_ARGUMENT_BYTES
+            || bounded_json_size(args, MAX_TOOL_ARGUMENT_BYTES).is_err()
             || !self.validator.is_valid(args)
         {
             return Err(Error::Denied(
@@ -729,7 +765,11 @@ impl Tool for RemoteTool {
         Box::pin(async move {
             ctx.check_cancellation()?;
             self.validate(args)?;
-            let request = json!({"name":self.name,"arguments":args,"turn":ctx.turn_id});
+            let request = Params::Execute {
+                name: &self.name,
+                arguments: args,
+                turn: ctx.turn_id,
+            };
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => Err(Error::Cancelled),
@@ -765,7 +805,7 @@ struct RemoteHook {
     client: Arc<Client>,
 }
 impl RemoteHook {
-    async fn gate(&self, phase: &str, params: impl FnOnce() -> Value) -> Result<()> {
+    async fn gate<'a>(&self, phase: &str, params: impl FnOnce() -> Params<'a>) -> Result<()> {
         if !self.allowed.contains(phase) {
             return Ok(());
         }
@@ -804,22 +844,31 @@ impl Hook for RemoteHook {
         Box::pin(async move {
             match &event {
                 HookEvent::Prompt { input, .. } => {
-                    self.gate("prompt", || json!({"turn":ctx.turn_id,"prompt":input}))
-                        .await?;
+                    self.gate("prompt", || Params::Prompt {
+                        turn: ctx.turn_id,
+                        prompt: input,
+                    })
+                    .await?;
                 }
                 HookEvent::ToolCall { call, spec } => {
-                    self.gate("tool.call", || {
-                        json!({"turn":ctx.turn_id,"tool":call.name,"id":call.id,
-                        "arguments":call.arguments,"effect":spec.effect})
+                    self.gate("tool.call", || Params::ToolCall {
+                        turn: ctx.turn_id,
+                        tool: &call.name,
+                        id: &call.id,
+                        arguments: &call.arguments,
+                        effect: &spec.effect,
                     })
                     .await?;
                 }
                 HookEvent::ToolResult { call, receipt, .. } => {
                     // Only factual, already-journaled result fields go to this
                     // explicitly selected hook. Private thought never escapes.
-                    self.gate("tool.result", || {
-                        json!({"turn":ctx.turn_id,"tool":call.name,
-                        "id":call.id,"is_error":receipt.is_error,"content":receipt.content})
+                    self.gate("tool.result", || Params::ToolResult {
+                        turn: ctx.turn_id,
+                        tool: &call.name,
+                        id: &call.id,
+                        is_error: receipt.is_error,
+                        content: &receipt.content,
                     })
                     .await?;
                 }
@@ -888,7 +937,7 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
         if !label(name, 64)
             || value.len() > 2048
             || value.contains('\0')
-            || map.insert(name.to_owned(), value.to_owned()).is_some()
+            || map.insert(name, value).is_some()
         {
             return Err(Error::Denied("invalid/duplicate prompt variable"));
         }
@@ -899,7 +948,12 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
         .iter()
         .find(|p| p.name == prompt)
         .ok_or(Error::Denied("prompt not advertised"))?;
-    if map.len() != desc.arguments.len() || map.keys().any(|name| !desc.arguments.contains(name)) {
+    if map.len() != desc.arguments.len()
+        || desc
+            .arguments
+            .iter()
+            .any(|name| !map.contains_key(name.as_str()))
+    {
         return Err(Error::Denied(
             "extension prompt variables must match advertised template",
         ));
@@ -907,7 +961,10 @@ pub async fn render(options: &Options, id: &str, prompt: &str, args: &[String]) 
     client
         .call(
             "prompt.render",
-            &json!({"name":prompt,"arguments":map}),
+            &Params::Render {
+                name: prompt,
+                arguments: map,
+            },
             REQUEST_TIMEOUT,
             decode_text,
         )
@@ -1124,15 +1181,27 @@ mod tests {
         assert_eq!(client.next_id.load(Ordering::Acquire), 2);
         // Span multiple stdin writes and stdout buffers in both directions.
         let payload = json!({"echo": "x".repeat(MAX_STDIN_WRITE * 2)});
+        let execute = Params::Execute {
+            name: "probe",
+            arguments: &payload,
+            turn: 1,
+        };
         let reply = client
-            .call("probe", &payload, HANDSHAKE_TIMEOUT, probe_value)
+            .call("probe", &execute, HANDSHAKE_TIMEOUT, probe_value)
             .await
             .unwrap();
         assert_eq!(
             reply,
-            json!({"v": ABI, "id": 2, "method": "probe", "params": payload})
+            json!({"v": ABI, "id": 2, "method": "probe",
+                "params": {"name":"probe", "arguments":payload,"turn":1}})
         );
-        // Escaping doubles each quote. Count the actual envelope and newline.
+        // Escaping doubles each quote. Respect the Tool limit before
+        // encoding the larger envelope; a refusal leaves the ID untouched.
+        let quotes = (MAX_TOOL_ARGUMENT_BYTES - r#"{"x":""}"#.len()) / 2;
+        let mut args = json!({"x": "\"".repeat(quotes)});
+        tool.validate(&args).unwrap();
+        args["x"] = json!("\"".repeat(quotes + 1));
+        assert!(matches!(tool.validate(&args), Err(Error::Denied(_))));
         let overhead = serde_json::to_vec(&Request {
             v: ABI,
             id: 3,
@@ -1280,11 +1349,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(client.next_id.load(Ordering::Acquire), 2);
+        let params = json!({});
         assert!(matches!(
-            hook.gate("tool.call", || json!({})).await,
+            hook.gate("tool.call", || Params::ToolCall {
+                arguments: &params,
+                effect: &ToolEffect::Read,
+                id: "probe",
+                tool: "read",
+                turn: 1,
+            })
+            .await,
             Err(Error::Denied("external extension hook veto"))
         ));
-        let params = json!({});
         let (bad, next) = tokio::join!(biased;
             client.call("tool.execute", &params, HANDSHAKE_TIMEOUT, |value| {
                 assert!(client.io.try_lock().is_err(), "decode must own the connection");

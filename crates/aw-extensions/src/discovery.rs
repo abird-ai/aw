@@ -1,6 +1,6 @@
 //! One-shot ABI 3 discovery. No registry, callback or invocation scope.
 
-use super::{compile_schema, Error, Io, Options, Result, Spec, HANDSHAKE_TIMEOUT, MAX_FRAME};
+use super::{compile_schema, encode_frame, Error, Io, Options, Result, Spec, HANDSHAKE_TIMEOUT};
 use aw_control::process_extension::{
     self as wire, Answer, Call, HostCall, Manifest, Reply, Request, Token,
 };
@@ -31,10 +31,7 @@ pub(super) fn definition_specs(options: &Options) -> Result<Vec<Spec>> {
 }
 
 pub(super) fn frame<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut bytes = aw_agent_core::limits::bounded_json(value, MAX_FRAME - 1)
-        .map_err(|_| Error::Limit("cannot encode bounded extension frame"))?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    encode_frame(value).map_err(|_| Error::Limit("cannot encode bounded extension frame"))
 }
 
 pub(super) async fn describe(
