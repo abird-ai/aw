@@ -156,10 +156,7 @@ impl Selection {
                 "native source startup requires the exact Session",
             ));
         }
-        let reference = format!(
-            "/d:{}/i:{}/p:{}/a:{}",
-            info.domain_handle, info.identity_handle, info.project_handle, info.agent_handle
-        );
+        let reference = info.canonical_ref();
         let execution = store.agent_execution_binding(manager, &reference)?;
         let writer = store.workspace_writer(manager, None, &session.workspace_id)?;
         store.actor_input_writer_fence(manager, &session.id, writer.writer_epoch)?;

@@ -73,14 +73,7 @@ impl RootAgentClose {
             ));
         }
         let binding = store.agent_binding(&actor, session, branch)?;
-        let expected = format!(
-            "/d:{}/i:{}/p:{}/a:{}",
-            binding.domain_handle,
-            binding.identity_handle,
-            binding.project_handle,
-            binding.agent_handle
-        );
-        if canonical_ref != expected {
+        if canonical_ref != binding.canonical_ref() {
             return Err(Error::Denied(
                 "Agent close canonical ref differs from live owner binding",
             ));

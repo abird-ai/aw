@@ -5,7 +5,8 @@
 //! callers must not infer authority/durability from a backend name.
 
 use aw_agent_core::{
-    CompactionPlan, HistoryState, PrincipalId, Result, SummaryJournal, TurnJournal,
+    AgentExecutionBinding, CompactionPlan, HistoryState, PrincipalId, Result, SummaryJournal,
+    TurnJournal,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -140,6 +141,23 @@ pub struct AgentBindingInfo {
 }
 
 impl AgentBindingInfo {
+    pub fn canonical_ref(&self) -> String {
+        format!(
+            "/d:{}/i:{}/p:{}/a:{}",
+            self.domain_handle, self.identity_handle, self.project_handle, self.agent_handle
+        )
+    }
+
+    /// For an authenticated backend result only. Checks transport shape,
+    /// not the caller's authority to execute.
+    pub fn into_execution_binding(self) -> Result<AgentExecutionBinding> {
+        AgentExecutionBinding::from_trusted_host(
+            self.canonical_ref(),
+            self.session_id,
+            self.branch_id,
+        )
+    }
+
     pub fn is_root_agent(&self) -> bool {
         self.agent_handle == "0"
     }

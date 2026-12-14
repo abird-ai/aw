@@ -280,6 +280,31 @@ fn validate_tool_mode(value: &str) -> Result<()> {
     }
 }
 
+fn constructor_receipt_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    branch: &str,
+    turn: u64,
+    call: &str,
+) -> Result<Option<(String, String)>> {
+    let mut statement = db(c.prepare_cached(
+        "SELECT json_extract(data_json,'$.subagent_id'),
+                json_extract(data_json,'$.fingerprint')
+         FROM audit
+         WHERE session_id=?1 AND action=?2
+           AND json_extract(data_json,'$.parent_branch_id')=?3
+           AND json_extract(data_json,'$.parent_turn_id')=?4
+           AND json_extract(data_json,'$.call_id')=?5
+         ORDER BY seq DESC LIMIT 1",
+    ))?;
+    db(statement
+        .query_row(
+            params![session, AGENT_CONSTRUCTOR_ACTION, branch, turn, call],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())
+}
+
 fn row(c: &rusqlite::Connection, id: &str) -> Result<SubagentInfo> {
     let value = db(c
         .query_row(
@@ -2359,26 +2384,9 @@ impl SessionStore {
             }
         }
         if let Some((call_id, fingerprint)) = constructor_replay {
-            let existing: Option<String> = db(tx
-                .query_row(
-                    "SELECT json_extract(data_json,'$.fingerprint')
-                     FROM audit
-                     WHERE session_id=?1 AND action=?2
-                       AND json_extract(data_json,'$.parent_branch_id')=?3
-                       AND json_extract(data_json,'$.parent_turn_id')=?4
-                       AND json_extract(data_json,'$.call_id')=?5
-                     ORDER BY seq DESC LIMIT 1",
-                    params![
-                        parent_session,
-                        AGENT_CONSTRUCTOR_ACTION,
-                        branch.id,
-                        parent_turn_id,
-                        call_id
-                    ],
-                    |row| row.get(0),
-                )
-                .optional())?;
-            if let Some(existing) = existing {
+            if let Some((_, existing)) =
+                constructor_receipt_in(&tx, parent_session, &branch.id, parent_turn_id, call_id)?
+            {
                 if existing != fingerprint {
                     return Err(Error::Denied(
                         "Agent constructor call identity was reused with changed semantics",
@@ -2765,26 +2773,14 @@ impl SessionStore {
         let c = self.connection()?;
         authorize(&c, parent_session, actor, false)?;
         let branch = branch_in(&c, parent_session, parent_branch)?;
-        let found: Option<(String, String)> = db(c
-            .query_row(
-                "SELECT json_extract(data_json,'$.subagent_id'),
-                        json_extract(data_json,'$.fingerprint')
-                 FROM audit
-                 WHERE session_id=?1 AND action=?2
-                   AND json_extract(data_json,'$.parent_branch_id')=?3
-                   AND json_extract(data_json,'$.parent_turn_id')=?4
-                   AND json_extract(data_json,'$.call_id')=?5
-                 ORDER BY seq DESC LIMIT 1",
-                params![
-                    parent_session,
-                    AGENT_CONSTRUCTOR_ACTION,
-                    branch.id,
-                    parent_turn_id,
-                    call_id
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional())?;
+        crate::agent_owner::authorize_permission(
+            &c,
+            actor,
+            crate::agent_owner::AgentKey::new(parent_session, &branch.id),
+            crate::AgentPermission::View,
+        )?;
+        let found =
+            constructor_receipt_in(&c, parent_session, &branch.id, parent_turn_id, call_id)?;
         let Some((subagent_id, fingerprint)) = found else {
             return Ok(None);
         };

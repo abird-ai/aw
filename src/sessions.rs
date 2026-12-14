@@ -6,13 +6,13 @@ use crate::{
     context::ExecutionContext,
     LocalToolOptions,
 };
-use aw_agent_core::{Agent, AgentExecutionBinding, Error, PrincipalId, Result};
+use aw_agent_core::{Agent, Error, PrincipalId, Result};
 use aw_store::{
     BranchInfo, ContextInfo, SessionBinding, SessionHandle, SessionInfo, SessionStore, SessionView,
 };
+use aw_store_api::SessionBackend;
 #[cfg(feature = "jsonl")]
 use aw_store_api::SessionCursor;
-use aw_store_api::{AgentBindingInfo, SessionBackend};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -100,18 +100,6 @@ pub fn jsonl_store(directory: &Path) -> Result<aw_store_jsonl::JsonlStore> {
         std::fs::create_dir_all(directory)?;
     }
     aw_store_jsonl::JsonlStore::open(directory.join("sessions-jsonl"))
-}
-pub(crate) fn execution_owner(info: AgentBindingInfo) -> Result<AgentExecutionBinding> {
-    let canonical_ref = format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        info.domain_handle, info.identity_handle, info.project_handle, info.agent_handle
-    );
-    AgentExecutionBinding::from_trusted_host(canonical_ref, info.session_id, info.branch_id)
-}
-
-#[cfg(feature = "jsonl")]
-fn bind_execution_owner(agent: &mut Agent, info: AgentBindingInfo) -> Result<()> {
-    agent.bind_execution_owner(execution_owner(info)?)
 }
 
 pub fn destination_fingerprint(profile: &Profile) -> Result<String> {
@@ -235,7 +223,7 @@ impl PersistentSession {
         let binding = self
             .store
             .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
-        let target = execution_owner(binding)?;
+        let target = binding.into_execution_binding()?;
         if agent
             .execution_binding()
             .is_some_and(|current| current != &target)
@@ -442,7 +430,7 @@ impl JsonlPersistentSession {
             .store
             .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
         agent.load_history(view.history, Some(self.cursor.journal()))?;
-        bind_execution_owner(agent, binding)
+        agent.bind_execution_owner(binding.into_execution_binding()?)
     }
 
     pub fn session_id(&self) -> &str {

@@ -80,19 +80,12 @@ struct SourceState {
     pending: Vec<JobEventDelivery>,
 }
 
-fn canonical(binding: &AgentBindingInfo) -> String {
-    format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        binding.domain_handle,
-        binding.identity_handle,
-        binding.project_handle,
-        binding.agent_handle
-    )
-}
-
 fn source_ref(binding: &AgentBindingInfo, turn: Option<u64>) -> String {
-    let root = canonical(binding);
-    turn.map_or(root.clone(), |turn| format!("{root}/t:{turn}"))
+    let root = binding.canonical_ref();
+    match turn {
+        Some(turn) => format!("{root}/t:{turn}"),
+        None => root,
+    }
 }
 
 #[cfg(test)]
@@ -748,7 +741,7 @@ impl SessionStore {
     ) -> Result<Vec<JobEventDelivery>> {
         let connection = self.connection()?;
         let binding = agent_binding_in(&connection, actor, session, branch)?;
-        let root = canonical(&binding);
+        let root = binding.canonical_ref();
         let mut query = db(connection.prepare(
             "SELECT source_ref,pending_deliveries_json
              FROM agent_job_event_sources
@@ -788,7 +781,7 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let binding = agent_binding_in(&tx, actor, session, branch)?;
-        let root = canonical(&binding);
+        let root = binding.canonical_ref();
         if delivery.source_ref != root
             && !delivery
                 .source_ref
@@ -1974,7 +1967,7 @@ mod tests {
                 &recipient_branch.id,
             )
             .unwrap();
-            (canonical(&source), canonical(&recipient))
+            (source.canonical_ref(), recipient.canonical_ref())
         };
         assert_ne!(source_ref, recipient_ref);
 
@@ -2632,7 +2625,7 @@ mod tests {
             let connection = store.connection().unwrap();
             let fresh =
                 agent_binding_in(&connection, &actor, &fresh_session.id, &fresh_branch.id).unwrap();
-            canonical(&fresh)
+            fresh.canonical_ref()
         };
         store
             .events_publish(

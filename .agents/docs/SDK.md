@@ -56,6 +56,8 @@ On a Linux owner with `--server-control --server-control-agent`, attach to the s
 
 For native Jobs and model history-source navigation, `aw::agent_jobs::resolve_agent_reference` resolves `^` to the current Agent’s visible parent, never the parent of another branch in its Session. A history fork alone establishes no parent. Resolution does not authorize a subsequent read or operation; attached clients still use their canonical refs.
 
+The model `agent` constructor binds the parent Turn and ToolCall ID to the **literal** `from` selector. Retrying `from: "."` with the equivalent canonical ref conflicts. Exact replay checks current visibility of the original child without resolving the selector again, selecting an account or starting another Turn. Older fork receipts that recorded only a resolved ref cannot prove the spelling. Inspect the original child instead of submitting a new call.
+
 For native direct-parent controls, `SessionStore::subagent_for_child_branch` checks View on both ends of a delegation, the existing Session access check, and the exact child branch. A readable root without a relation returns `None`; a sibling of a delegated child is refused. The Session-level inventory method is not a control check.
 
 ## Page the bound Agent's Turn history

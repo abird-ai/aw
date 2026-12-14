@@ -5,8 +5,8 @@ use aw::{
     LocalToolOptions, Result, ToolMode,
 };
 use aw_agent_core::{
-    AgentExecutionBinding, ExecutionOwnershipLease, PrincipalId, ProviderAccounts,
-    ProviderSelection, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec,
+    ExecutionOwnershipLease, PrincipalId, ProviderAccounts, ProviderSelection, Tool, ToolContext,
+    ToolEffect, ToolFuture, ToolOutput, ToolSpec,
 };
 #[cfg(feature = "routing")]
 use aw_agent_core::{
@@ -2122,9 +2122,9 @@ impl Service {
     }
 
     fn agent_constructor_fingerprint(
+        &self,
         ctx: &ToolContext,
         args: &AgentSpawnArgs,
-        canonical_from: Option<&str>,
     ) -> Result<String> {
         let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
             "agent constructor requires a bound parent Agent",
@@ -2132,48 +2132,48 @@ impl Service {
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "agent constructor requires a durable parent scope",
         ))?;
-        let mut request = if let Some(canonical_from) = canonical_from {
-            json!({
-                "task": args.task,
-                "title": args.title,
-                "background": args.background,
-                "parent_agent": owner.canonical_ref(),
-                "session": scope.session_id,
-                "branch": scope.branch_id,
-                "turn": ctx.turn_id,
-                "source_kind": ctx.source.kind_label(),
-                "source_id": ctx.source.id,
-                "source_epoch": ctx.source.epoch,
-                "execution_site": ctx.execution_site,
-                "identity": ctx.identity,
-                "from": canonical_from,
-            })
-        } else {
-            // Keep the pre-from request shape byte-for-byte for replay
-            // compatibility with already-committed constructor calls.
-            json!({
-                "task": args.task,
-                "title": args.title,
-                "background": args.background,
-                "parent_agent": owner.canonical_ref(),
-                "session": scope.session_id,
-                "branch": scope.branch_id,
-                "turn": ctx.turn_id,
-                "source_kind": ctx.source.kind_label(),
-                "source_id": ctx.source.id,
-                "source_epoch": ctx.source.epoch,
-                "execution_site": ctx.execution_site,
-                "identity": ctx.identity,
-            })
-        };
+        if ctx.identity.actor != ctx.actor
+            || ctx.source != aw_agent_core::ToolSource::trusted_host()
+            || ctx.effect != ToolEffect::Process
+            || owner.session_id() != scope.session_id
+            || owner.branch_id() != scope.branch_id
+            || self
+                .inner
+                .store
+                .agent_execution_binding(&ctx.actor, owner.canonical_ref())?
+                != *owner
+        {
+            return Err(Error::Denied(
+                "Agent constructor caller or parent binding changed",
+            ));
+        }
+
+        // Keep the original no-fork shape. Historical resolved "from" hashes
+        // cannot prove which selector the caller actually supplied.
+        let mut request = json!({
+            "task": args.task,
+            "title": args.title,
+            "background": args.background,
+            "parent_agent": owner.canonical_ref(),
+            "session": scope.session_id,
+            "branch": scope.branch_id,
+            "turn": ctx.turn_id,
+            "source_kind": ctx.source.kind_label(),
+            "source_id": ctx.source.id,
+            "source_epoch": ctx.source.epoch,
+            "execution_site": ctx.execution_site,
+            "identity": ctx.identity,
+        });
+        if let Some(reference) = &args.from {
+            request["requested_from"] = json!(reference);
+        }
         if let Some(revision) = &args.harness_revision {
             request["harness_revision"] = json!(revision);
         }
-        let encoded = serde_json::to_vec(&request)
-            .map_err(|_| Error::Protocol("cannot encode Agent constructor fingerprint"))?;
         let mut hash = Sha256::new();
         hash.update(b"aw-agent-constructor-request-v1\0");
-        hash.update(encoded);
+        serde_json::to_writer(&mut hash, &request)
+            .map_err(|_| Error::Protocol("cannot encode Agent constructor fingerprint"))?;
         Ok(format!("{:x}", hash.finalize()))
     }
 
@@ -2707,17 +2707,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 inner
                     .store
                     .agent_binding(&resource_owner, &child.id, &child_branch.id)?;
-            agent.bind_execution_owner(AgentExecutionBinding::from_trusted_host(
-                format!(
-                    "/d:{}/i:{}/p:{}/a:{}",
-                    execution.domain_handle,
-                    execution.identity_handle,
-                    execution.project_handle,
-                    execution.agent_handle,
-                ),
-                execution.session_id,
-                execution.branch_id,
-            )?)?;
+            agent.bind_execution_owner(execution.into_execution_binding()?)?;
             if harness_revision.is_some() {
                 aw::agent_lifecycle::install_creation_harness(
                     &inner.store, &resource_owner, &selected, harness_revision.as_ref(),
@@ -2827,14 +2817,12 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             ));
         }
         let store = &self.inner.store;
-        let (binding, initial) = store.agent_constructor_child(&ctx.actor, &relation.id)?;
-        let canonical = format!(
-            "/d:{}/i:{}/p:{}/a:{}",
-            binding.domain_handle,
-            binding.identity_handle,
-            binding.project_handle,
-            binding.agent_handle,
-        );
+        let (binding, initial) = match store.agent_constructor_child(&ctx.actor, &relation.id) {
+            Ok(child) => child,
+            Err(Error::Denied(_)) => return Ok(Some(ToolOutput::text("prior_invocation"))),
+            Err(error) => return Err(error),
+        };
+        let canonical = binding.canonical_ref();
         let revision = self.inner.store.agent_public_revision(
             &ctx.actor,
             &binding.session_id,
@@ -3445,20 +3433,20 @@ impl Tool for AgentConstructor {
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let args = self.service.validate_agent_args(arguments)?;
-            self.service.exact_selection(&ctx)?;
-            let canonical_from = args
-                .from
-                .as_deref()
-                .map(|reference| self.service.resolve_agent_history_from(&ctx, reference))
-                .transpose()?;
-            let fingerprint =
-                Service::agent_constructor_fingerprint(&ctx, &args, canonical_from.as_deref())?;
+            let fingerprint = self.service.agent_constructor_fingerprint(&ctx, &args)?;
             if let Some(replay) =
                 self.service
                     .replay_agent_constructor(&ctx, &args, &fingerprint)?
             {
                 return Ok(replay);
             }
+
+            self.service.exact_selection(&ctx)?;
+            let canonical_from = args
+                .from
+                .as_deref()
+                .map(|reference| self.service.resolve_agent_history_from(&ctx, reference))
+                .transpose()?;
             if let Some(revision) = &args.harness_revision {
                 // Reject unknown or incompatible candidates before routing or allocating a child.
                 let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
@@ -3599,9 +3587,9 @@ mod tests {
     use super::*;
     use aw::config;
     use aw_agent_core::{
-        AccountDescriptor, CompletionFuture, CompletionMeta, DeltaSink, InvocationScope,
-        JournalEntry, Outcome, PrincipalId, Provider, ToolCall, ToolContext, ToolEffect,
-        ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart, Usage,
+        AccountDescriptor, AgentExecutionBinding, CompletionFuture, CompletionMeta, DeltaSink,
+        InvocationScope, JournalEntry, Outcome, PrincipalId, Provider, ToolCall, ToolContext,
+        ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart, Usage,
     };
     use aw_agent_core::{Message, ModelFuture, ModelReply, Role};
     #[cfg(feature = "workspace")]
@@ -3631,11 +3619,13 @@ mod tests {
             let scope = ctx.scope.as_ref().ok_or(Error::Denied(
                 "Agent fixture requires a durable parent scope",
             ))?;
-            ctx.execution_owner = Some(aw_agent_core::AgentExecutionBinding::from_trusted_host(
-                "/d:0/i:0/p:0/a:0",
-                scope.session_id.clone(),
-                scope.branch_id.clone(),
-            )?);
+            ctx.execution_owner = Some(
+                service
+                    .inner
+                    .store
+                    .agent_binding(&ctx.actor, &scope.session_id, &scope.branch_id)?
+                    .into_execution_binding()?,
+            );
         }
         service.agent_tool().execute(ctx, arguments).await
     }
@@ -6470,13 +6460,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_agent_from_current_inherits_only_committed_history_and_replays_canonically() {
-        let directory = std::env::temp_dir().join(format!(
-            "aw-fork-harness-{}-{}",
-            std::process::id(),
-            unix_micros()
-        ));
-        aw_platform::ensure_private_dir(&directory).unwrap();
+    async fn model_agent_replays_the_original_selector_and_committed_history() {
+        let directory = crate::test_support::temp_dir("aw-fork-harness");
         let actor = PrincipalId::new("local:fork-model-agent").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let finish_successor = Arc::new(tokio::sync::Notify::new());
@@ -6539,19 +6524,8 @@ mod tests {
             .unwrap();
 
         let parent_binding = store.agent_binding(&actor, &parent.id, &branch.id).unwrap();
-        let parent_canonical = format!(
-            "/d:{}/i:{}/p:{}/a:{}",
-            parent_binding.domain_handle,
-            parent_binding.identity_handle,
-            parent_binding.project_handle,
-            parent_binding.agent_handle,
-        );
-        let parent_owner = AgentExecutionBinding::from_trusted_host(
-            parent_canonical.clone(),
-            parent_binding.session_id.clone(),
-            parent_binding.branch_id.clone(),
-        )
-        .unwrap();
+        let parent_canonical = parent_binding.canonical_ref();
+        let parent_owner = parent_binding.into_execution_binding().unwrap();
         let mut components = aw::agent_lifecycle::fixed_creation_components();
         components[3].component.revision = "none-v1".into();
         let candidate = store
@@ -6672,6 +6646,19 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut wrong_parent = ctx.clone();
+        wrong_parent
+            .scope
+            .as_mut()
+            .unwrap()
+            .branch_id
+            .push_str("-other");
+        assert!(matches!(
+            constructor.execute(wrong_parent, &args).await,
+            Err(Error::Denied(
+                "Agent constructor caller or parent binding changed"
+            ))
+        ));
         let output = constructor.execute(ctx.clone(), &args).await.unwrap();
         assert!(!output.is_error, "{}", output.content);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -6726,20 +6713,16 @@ mod tests {
         );
         assert_eq!((root.input_tokens_known, root.output_tokens_known), (5, 2));
 
-        let replay_args = json!({
-            "task":"fork child task",
-            "title":"Forked child",
-            "background":false,
-            "from":parent_canonical,
-            "harness_revision":candidate.revision,
-        });
-        let turn_ref = format!(
-            "/d:{}/i:{}/p:{}/a:{}/t:2",
-            child_binding.domain_handle,
-            child_binding.identity_handle,
-            child_binding.project_handle,
-            child_binding.agent_handle
-        );
+        let mut changed = args.clone();
+        changed["from"] = json!(parent_canonical);
+        assert!(matches!(
+            constructor.execute(ctx.clone(), &changed).await,
+            Err(Error::Denied(
+                "Agent constructor call identity was reused with changed semantics"
+            ))
+        ));
+        let replay_args = args;
+        let turn_ref = format!("{}/t:2", child_binding.canonical_ref());
         assert_eq!(
             store
                 .host_harness_for_turn(&actor, &parent_canonical, &turn_ref)
@@ -6816,6 +6799,16 @@ mod tests {
         })
         .await
         .unwrap();
+        // A new call needs the account. Observing the original result does not.
+        service.inner.accounts.revoke("fixture-account").unwrap();
+        let mut fresh = ctx.clone();
+        fresh.call_id = "another-fork".into();
+        assert!(matches!(
+            constructor.execute(fresh, &replay_args).await,
+            Err(Error::Denied(
+                "provider account or model not permitted; no fallback was used"
+            ))
+        ));
         let idle = constructor.execute(ctx, &replay_args).await.unwrap();
         assert!(idle.content.contains(" agent idle "), "{}", idle.content);
         assert!(
@@ -6885,18 +6878,7 @@ mod tests {
             .unwrap();
 
         let parent_binding = store.agent_binding(&actor, &parent.id, &branch.id).unwrap();
-        let parent_owner = AgentExecutionBinding::from_trusted_host(
-            format!(
-                "/d:{}/i:{}/p:{}/a:{}",
-                parent_binding.domain_handle,
-                parent_binding.identity_handle,
-                parent_binding.project_handle,
-                parent_binding.agent_handle,
-            ),
-            parent_binding.session_id.clone(),
-            parent_binding.branch_id.clone(),
-        )
-        .unwrap();
+        let parent_owner = parent_binding.into_execution_binding().unwrap();
 
         let service = Service::new(
             store.clone(),
@@ -7625,18 +7607,7 @@ mod tests {
             .await
             .unwrap();
         let parent_binding = store.agent_binding(&actor, &parent.id, &branch.id).unwrap();
-        let parent_owner = AgentExecutionBinding::from_trusted_host(
-            format!(
-                "/d:{}/i:{}/p:{}/a:{}",
-                parent_binding.domain_handle,
-                parent_binding.identity_handle,
-                parent_binding.project_handle,
-                parent_binding.agent_handle,
-            ),
-            parent_binding.session_id,
-            parent_binding.branch_id,
-        )
-        .unwrap();
+        let parent_owner = parent_binding.into_execution_binding().unwrap();
 
         let service = Service::new(
             store.clone(),
@@ -7846,7 +7817,7 @@ mod tests {
                 turn_id: 1,
                 call_id: "host-direct".into(),
                 source: aw_agent_core::ToolSource::trusted_host(),
-                effect: aw_agent_core::ToolEffect::Unknown,
+                effect: ToolEffect::Process,
                 execution_site: "local".into(),
                 cancellation: CancellationToken::new(),
                 result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
@@ -8007,7 +7978,7 @@ mod tests {
                 turn_id: 1,
                 call_id: "host-direct".into(),
                 source: aw_agent_core::ToolSource::trusted_host(),
-                effect: aw_agent_core::ToolEffect::Unknown,
+                effect: ToolEffect::Process,
                 execution_site: "local".into(),
                 cancellation: CancellationToken::new(),
                 result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
@@ -8168,7 +8139,7 @@ mod tests {
                 turn_id: 1,
                 call_id: "host-direct".into(),
                 source: aw_agent_core::ToolSource::trusted_host(),
-                effect: aw_agent_core::ToolEffect::Unknown,
+                effect: ToolEffect::Process,
                 execution_site: "local".into(),
                 cancellation: CancellationToken::new(),
                 result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,

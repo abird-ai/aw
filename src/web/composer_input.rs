@@ -184,11 +184,9 @@ fn execute_for_receipt(
     if receipt.input_id.is_none() || store.session(actor, &receipt.session_id)?.owner != *actor {
         return Err(Error::Denied("an owned Actor Input is required"));
     }
-    let binding = sessions::execution_owner(store.agent_binding(
-        actor,
-        &receipt.session_id,
-        &receipt.branch_id,
-    )?)?;
+    let binding = store
+        .agent_binding(actor, &receipt.session_id, &receipt.branch_id)?
+        .into_execution_binding()?;
     let canonical = binding.canonical_ref();
 
     match command {

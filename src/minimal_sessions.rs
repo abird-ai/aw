@@ -7,27 +7,15 @@
 use aw::{
     config::{self, Settings},
     context::ExecutionContext,
-    Agent, AgentExecutionBinding, Error, LocalToolOptions, PrincipalId, Result,
+    Agent, Error, LocalToolOptions, PrincipalId, Result,
 };
 use aw_agent_core::CompactionPolicy;
-use aw_store_api::{AgentBindingInfo, SessionBackend, SessionBinding, SessionCursor, SessionInfo};
+use aw_store_api::{SessionBackend, SessionBinding, SessionCursor, SessionInfo};
 use aw_store_jsonl::JsonlStore;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-fn bind_execution_owner(agent: &mut Agent, info: AgentBindingInfo) -> Result<()> {
-    let canonical_ref = format!(
-        "/d:{}/i:{}/p:{}/a:{}",
-        info.domain_handle, info.identity_handle, info.project_handle, info.agent_handle
-    );
-    agent.bind_execution_owner(AgentExecutionBinding::from_trusted_host(
-        canonical_ref,
-        info.session_id,
-        info.branch_id,
-    )?)
-}
 
 pub enum Selection<'a> {
     New,
@@ -185,7 +173,7 @@ impl Sessions {
             .store
             .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
         agent.load_history(view.history, Some(cursor.journal()))?;
-        bind_execution_owner(agent, execution)?;
+        agent.bind_execution_owner(execution.into_execution_binding()?)?;
         self.current = Some(cursor);
         Ok(id)
     }
@@ -207,7 +195,7 @@ impl Sessions {
                 self.store
                     .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
             agent.load_history(view.history, Some(cursor.journal()))?;
-            bind_execution_owner(agent, execution)?;
+            agent.bind_execution_owner(execution.into_execution_binding()?)?;
         }
         Ok(())
     }

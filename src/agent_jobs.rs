@@ -961,10 +961,7 @@ impl Router {
     }
 
     fn canonical(info: &AgentBindingInfo) -> String {
-        format!(
-            "/d:{}/i:{}/p:{}/a:{}",
-            info.domain_handle, info.identity_handle, info.project_handle, info.agent_handle
-        )
+        info.canonical_ref()
     }
 
     fn binding_for_agent_ref(&self, agent: &AgentRef) -> Result<AgentBindingInfo> {
