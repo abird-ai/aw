@@ -75,11 +75,29 @@ pub struct SigningVaultProvider<S = LocalSecretStore> {
     state: RwLock<State>,
 }
 
-struct Authority<'a> {
+struct Authority<'a, S> {
+    keys: &'a S,
     entry: &'a Entry,
 }
 
-impl VaultGrantAuthority for Authority<'_> {
+impl<S: SecretStore> Authority<'_, S> {
+    // Reusing a backend ref cannot silently rotate an authorized signing key.
+    fn checked_key(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let key = self.keys.get(&self.entry.key_ref)?;
+        let digest: [u8; 32] = Sha256::digest(&key).into();
+        if digest != self.entry.key_digest {
+            return Err(Error::Denied("Vault signing key version changed"));
+        }
+        Ok(key)
+    }
+
+    fn mac(&self) -> Result<hmac::Context> {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.checked_key()?);
+        Ok(hmac::Context::with_key(&key))
+    }
+}
+
+impl<S: SecretStore> VaultGrantAuthority for Authority<'_, S> {
     fn policy(&self) -> &VaultGrantPolicy {
         &self.entry.policy
     }
@@ -87,7 +105,7 @@ impl VaultGrantAuthority for Authority<'_> {
         if &self.entry.manager != manager || self.entry.manager_user != manager_user {
             return Err(Error::Denied("Vault provider attach authority unavailable"));
         }
-        Ok(())
+        self.checked_key().map(drop)
     }
     fn authorize_use(&self) -> Result<()> {
         // Entry borrowed under the provider's read guard. Withdrawal and
@@ -240,23 +258,9 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
                     "signing broker requires the exact configured Agent and actor",
                 ));
             }
-            let agent = store.agent_get(actor, reference)?;
-            if !agent.caller_permissions.submit
-                || agent.lifecycle != crate::AgentLifecycle::Open
-                || agent.admission != crate::AgentAdmission::Open
-                || store.vault_policy(
-                    target.clone(),
-                    policy.authority_ref.clone(),
-                    policy.authority_generation,
-                )? != *policy
-            {
-                return Err(Error::Denied(
-                    "signing broker subject or Store scope changed",
-                ));
-            }
-            let binding = store.agent_execution_binding(actor, reference)?;
-            store.actor_input_writer_fence(actor, binding.session_id(), writer_epoch)?;
-            self.signing_key(authority.entry)?;
+            store.check_vault_broker_selection(policy, writer_epoch, || {
+                authority.checked_key().map(drop)
+            })?;
             Ok(policy.clone())
         })
     }
@@ -292,17 +296,6 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
             key_digest: Sha256::digest(key).into(),
             disclose_entry_ref: false,
         })
-    }
-
-    // The provider owns this exact version. A deleted/reused backend ref may
-    // not silently rotate an already authorized signing key.
-    fn signing_key(&self, entry: &Entry) -> Result<hmac::Key> {
-        let key = self.keys.get(&entry.key_ref)?;
-        let digest: [u8; 32] = Sha256::digest(&key).into();
-        if digest != entry.key_digest {
-            return Err(Error::Denied("Vault signing key version changed"));
-        }
-        Ok(hmac::Key::new(hmac::HMAC_SHA256, &key))
     }
 
     /// Install or rotate a dedicated signing key and exact grant ceiling.
@@ -367,7 +360,11 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
         Ok(())
     }
 
-    fn with_entry<R>(&self, entry: &str, f: impl FnOnce(Authority<'_>) -> Result<R>) -> Result<R> {
+    fn with_entry<R>(
+        &self,
+        entry: &str,
+        f: impl FnOnce(Authority<'_, S>) -> Result<R>,
+    ) -> Result<R> {
         let state = self
             .state
             .read()
@@ -378,7 +375,10 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
             .ok_or(Error::Denied("Vault entry unavailable"))?;
         // Actual provider guard retained until the Store transaction and
         // operation return, not a cloned decision detached from authority.
-        f(Authority { entry })
+        f(Authority {
+            keys: &self.keys,
+            entry,
+        })
     }
 }
 
@@ -513,7 +513,7 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
                 &authority,
                 selection.grant_rev,
                 projection,
-                || project(&provider.process_proof(&authority, &selection, &effect, domain)?),
+                || project(&authority.process_proof(&selection, &effect, domain)?),
             )
         })
     }
@@ -552,8 +552,7 @@ impl<S: SecretStore + 'static> SigningProcessBroker<S> {
                 &authority,
                 self.selection.grant_rev,
                 || {
-                    publish(&provider.process_proof(
-                        &authority,
+                    publish(&authority.process_proof(
                         &self.selection,
                         self.effect.effect_id(),
                         b"aw-vault-live-process-broker-v1\0",
@@ -564,18 +563,16 @@ impl<S: SecretStore + 'static> SigningProcessBroker<S> {
     }
 }
 
-impl<S: SecretStore + 'static> SigningVaultProvider<S> {
+impl<S: SecretStore> Authority<'_, S> {
     fn process_proof(
         &self,
-        authority: &Authority<'_>,
         selection: &SigningProcessProof,
         effect: &str,
         domain: &[u8],
     ) -> Result<[u8; 32]> {
-        let policy = authority.policy();
+        let policy = self.policy();
         let target = &policy.target;
-        let signing_key = self.signing_key(authority.entry)?;
-        let mut mac = hmac::Context::with_key(&signing_key);
+        let mut mac = self.mac()?;
         mac.update(domain);
         for part in [
             policy.store_id().as_bytes(),
@@ -598,7 +595,9 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
             .try_into()
             .expect("HMAC-SHA256 tag length"))
     }
+}
 
+impl<S: SecretStore + 'static> SigningVaultProvider<S> {
     /// Open one live Broker projection through the original fenced launch.
     /// No child-selected entry, scope, challenge, revision or target.
     pub fn with_process_broker<R>(
@@ -625,14 +624,14 @@ impl<S: SecretStore + 'static> SigningVaultProvider<S> {
             {
                 return Err(Error::Denied("original Process broker selection changed"));
             }
-            // Validate key version at launch as well as every use.
-            provider.signing_key(authority.entry)?;
             launch.with_vault_broker_launch(
                 source,
                 &reader,
                 &authority,
                 selection.grant_rev,
                 |effect| {
+                    // Check only inside the original launch fence and again at use.
+                    authority.checked_key()?;
                     project(SigningProcessBroker {
                         registry,
                         handle,
@@ -692,10 +691,9 @@ impl<S: SecretStore + 'static> SigningBroker<S> {
             if authority.policy() != &self.selected {
                 return Err(Error::Denied("selected signing broker authority changed"));
             }
-            provider.sign_broker(
+            authority.sign_broker(
                 &self.store,
                 &registry,
-                &authority,
                 grant_rev,
                 Some(self.writer_epoch),
                 message,
@@ -711,26 +709,24 @@ fn require_signing_message(message: &[u8]) -> Result<()> {
     Ok(())
 }
 
-impl<S: SecretStore + 'static> SigningVaultProvider<S> {
+impl<S: SecretStore> Authority<'_, S> {
     fn sign_broker(
         &self,
         store: &SessionStore,
         registry: &VaultProviderRegistryReader,
-        authority: &Authority<'_>,
         grant_rev: u64,
         writer_epoch: Option<u64>,
         message: &[u8],
     ) -> Result<[u8; 32]> {
-        let target = &authority.policy().target;
+        let target = &self.policy().target;
         store.with_vault_broker_at_epoch(
             &target.actor,
             registry,
-            authority,
+            self,
             grant_rev,
             writer_epoch,
             || {
-                let signing_key = self.signing_key(authority.entry)?;
-                let mut mac = hmac::Context::with_key(&signing_key);
+                let mut mac = self.mac()?;
                 mac.update(b"aw-vault-signing-broker-v1\0");
                 mac.update(&(target.scope.len() as u64).to_be_bytes());
                 mac.update(target.scope.as_bytes());
@@ -809,7 +805,6 @@ impl SessionStore {
     ) -> Result<u64> {
         let provider = registry.get(handle)?;
         provider.with_entry(entry, |authority| {
-            provider.signing_key(authority.entry)?;
             self.agent_vault_set(
                 manager,
                 reference,
@@ -860,7 +855,6 @@ impl SessionStore {
                     "Vault provider decision differs from requested binding",
                 ));
             }
-            provider.signing_key(authority.entry)?;
             operation.apply(self, Some((registry, &authority)))
         })
     }
@@ -893,14 +887,7 @@ impl SessionStore {
             {
                 return Err(Error::Denied("Vault signing scope or subject changed"));
             }
-            provider.sign_broker(
-                self,
-                registry,
-                &authority,
-                expected_grant_rev,
-                None,
-                message,
-            )
+            authority.sign_broker(self, registry, expected_grant_rev, None, message)
         })
     }
 }
@@ -1024,7 +1011,12 @@ mod tests {
         };
         let original_rev = store.agent_get(&actor, &reference).unwrap().rev;
         assert!(sign(&store, &reader, &handle, original_rev).is_err());
+        let mut wake = store.event_wake_receiver();
         let rev = attach(&store, &reader, &handle, original_rev).unwrap();
+        assert!(wake.has_changed().unwrap());
+        let _ = wake.borrow_and_update();
+        assert_eq!(attach(&store, &reader, &handle, rev).unwrap(), rev);
+        assert!(!wake.has_changed().unwrap());
         let proof = sign(&store, &reader, &handle, rev).unwrap();
         let metadata = |store: &SessionStore,
                         manager: &PrincipalId,
@@ -1119,11 +1111,40 @@ mod tests {
         let rev = attach(&store, &reader, &handle, rev).unwrap();
         let provider = reader.get(&handle).unwrap();
 
-        // The original version cannot be silently replaced under a live grant.
+        let request = VaultSetRequest {
+            reference: ".".into(),
+            name: name.clone(),
+            binding: Some(crate::VaultBindingSelection {
+                entry: VaultEntryRef {
+                    provider: provider_key.clone(),
+                    entry: entry.into(),
+                },
+                projection: VaultProjection::Broker,
+            }),
+            rev,
+        };
+        let set = |id| {
+            store.agent_vault_set_signing_host(&actor, &reference, &request, id, &reader, &handle)
+        };
+        assert_eq!(set("unchanged").unwrap(), VaultSetOutcome::Applied { rev });
+
+        // Replay is factual. Even a fresh no-op must check the live version.
         keys.delete(&key_ref).unwrap();
         keys.put(&key_ref, &[73; 32]).unwrap();
+        assert_eq!(set("unchanged").unwrap(), VaultSetOutcome::Applied { rev });
+        assert!(matches!(
+            set("fresh"),
+            Err(Error::Denied("Vault signing key version changed"))
+        ));
         assert!(sign(&store, &reader, &handle, rev).is_err());
-        assert!(attach(&store, &reader, &handle, rev).is_err());
+        assert!(matches!(
+            attach(&store, &reader, &handle, original_rev),
+            Err(Error::Conflict("stale Agent revision"))
+        ));
+        assert!(matches!(
+            attach(&store, &reader, &handle, rev),
+            Err(Error::Denied("Vault signing key version changed"))
+        ));
         assert_eq!(store.agent_get(&actor, &reference).unwrap().rev, rev);
         provider.revoke(entry).unwrap();
         assert_eq!(keys.get(&key_ref).unwrap().as_slice(), &[73; 32]);

@@ -2251,6 +2251,15 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       Last independently verified published AW main `0f9807f4`, dotlink main
       `85ceccc1`; this next local checkpoint not yet published.
   - **2026-12-11, Project retention authority decision (open):** §18.7 permits an *explicit* Project retention/admin capability as an alternative to source-Agent Manage. `authorize_project_create` checks a Project principal, membership and writer for creation; Domain owner/admin checks govern distinct operations such as Workspace archive. Neither issues or revokes a Project checkpoint-retirement grant. The stdio `--agent-checkpoint-delete` selector enables the port, not an ACL override. Do not use source-metadata or physical cleanup approval as a substitute. The original Store restart fixture passed 1/1: View alone could not retire, Manage could, and replay after revocation returned only `prior_invocation`. Remaining decision: who may issue/withdraw the Project capability, how it is bound to the Store/Project/principal, and whether it may cover more than one checkpoint. No new permission or deletion route was inferred.
+  - **14 December, signing Vault (§§25.5, 28.10):** check the manager,
+    Agent, writer, recipient, projection and capacity before reading a
+    key on attach. Broker selection and Process launch validate the key
+    inside their original authority checks. Wake on committed revision
+    changes only. A replaced key blocked a fresh no-op; the settled ID
+    still replayed without regrant. Locked/offline: 14 Store, Host and
+    CLI tests passed, including live Process revocation and configured
+    stdio. Strict Clippy, format and durable CLI passed (two existing
+    warnings). No new projection or launch authority.
   - **14 December, Sandbox close and source reads (§§17.1, 25):** stock
     stdio binds close to the caller, ID, canonical Sandbox and optional
     revision in the existing commit log. Replay after separate Git cleanup

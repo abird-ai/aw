@@ -134,7 +134,7 @@ impl VaultGrantPolicy {
         Ok(())
     }
 
-    fn require_scope(&self, c: &Connection) -> Result<()> {
+    fn actor_generation_in(&self, c: &Connection, key: AgentKey<'_>) -> Result<[u8; 32]> {
         let scope = StoreScope::load(c)?;
         if self.store_id != scope.id().as_str()
             || self.restore_generation != scope.restore_generation()
@@ -144,7 +144,9 @@ impl VaultGrantPolicy {
                 "Vault authority subject or Store scope changed",
             ));
         }
-        Ok(())
+        let access =
+            agent_owner::authorize_permission(c, &self.target.actor, key, AgentPermission::Submit)?;
+        Ok(access.access_generation)
     }
 }
 
@@ -277,14 +279,7 @@ fn grant_in(
 
 impl Grant {
     fn require_current(&self, c: &Connection, key: AgentKey<'_>) -> Result<()> {
-        self.policy.require_scope(c)?;
-        let current = agent_owner::authorize_permission(
-            c,
-            &self.policy.target.actor,
-            key,
-            AgentPermission::Submit,
-        )?;
-        if current.access_generation != self.access_generation {
+        if self.policy.actor_generation_in(c, key)? != self.access_generation {
             return Err(Error::Denied("Vault grant access generation changed"));
         }
         Ok(())
@@ -351,27 +346,11 @@ fn set_in(
         }
         let policy = authority.policy();
         policy.validate()?;
-        policy.require_scope(tx)?;
         registry.require_projection(&policy.target.entry, policy.target.projection)?;
         if policy.target.agent_ref != reference || &policy.target.name != name {
             return Err(Error::Denied("Vault approval belongs to another binding"));
         }
-        let manager_user =
-            user_for_principal(tx, manager)?.ok_or(Error::Denied("Vault manager unavailable"))?;
-        authority.authorize_attach(manager, &manager_user)?;
-        let access = agent_owner::authorize_permission(
-            tx,
-            &policy.target.actor,
-            key,
-            AgentPermission::Submit,
-        )?;
-        let generation = access.access_generation;
-        if current
-            .as_ref()
-            .is_some_and(|g| g.policy == *policy && g.access_generation == generation)
-        {
-            return Ok(before);
-        }
+        let generation = policy.actor_generation_in(tx, key)?;
         if current.is_none() {
             let count: usize = db(tx.query_row(
                 "SELECT count(*) FROM agent_vault_grants_current WHERE session_id=?1 AND branch_id=?2",
@@ -379,6 +358,17 @@ fn set_in(
             if count >= MAX_GRANTS {
                 return Err(Error::Limit("too many Agent Vault grants"));
             }
+        }
+        // The provider may need private key custody. Check the complete
+        // Store decision first, even for an unchanged attachment.
+        let manager_user =
+            user_for_principal(tx, manager)?.ok_or(Error::Denied("Vault manager unavailable"))?;
+        authority.authorize_attach(manager, &manager_user)?;
+        if current
+            .as_ref()
+            .is_some_and(|g| g.policy == *policy && g.access_generation == generation)
+        {
+            return Ok(before);
         }
         let target = &policy.target;
         db(tx.execute(
@@ -607,6 +597,9 @@ impl HostVaultSet<'_> {
             serde_json::json!({"sync_scope":"local", "fingerprint":fingerprint, "reference":self.current_ref, "rev":rev}),
         )?;
         db(tx.commit())?;
+        if rev != request.rev {
+            store.signal_event_wake();
+        }
         Ok(VaultSetOutcome::Applied { rev })
     }
 }
@@ -668,6 +661,9 @@ impl SessionStore {
             authority,
         )?;
         db(tx.commit())?;
+        if rev != expected_rev {
+            self.signal_event_wake();
+        }
         Ok(rev)
     }
 
@@ -784,6 +780,35 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// Selection precedes a grant. Fence the subject and writer through
+    /// the local key check, without granting any signing operation.
+    pub(crate) fn check_vault_broker_selection(
+        &self,
+        policy: &VaultGrantPolicy,
+        writer_epoch: u64,
+        check_key: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.inner.mode != StoreMode::OwnerLock {
+            return Err(Error::Denied(
+                "Vault broker requires the exclusive Store owner",
+            ));
+        }
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (session, branch) = exact_key(&tx, &policy.target.agent_ref)?;
+        let key = AgentKey::new(&session, &branch);
+        policy.actor_generation_in(&tx, key)?;
+        agent_owner::require_open_admission(&tx, key)?;
+        crate::actor_admission::require_owner_epoch_in(
+            &tx,
+            &policy.target.actor,
+            &session,
+            writer_epoch,
+        )?;
+        check_key()?;
+        db(tx.commit())
+    }
+
     /// One synchronous local broker operation. The provider guard stays live
     /// and the original Store writer transaction excludes ACL/grant changes
     /// through use. No network wait, Process spawn, model call or durable
@@ -836,7 +861,7 @@ impl SessionStore {
         let key = AgentKey::new(&session, &branch);
         agent_owner::require_future_admission(&tx, key)?;
         if let Some(epoch) = writer_epoch {
-            workspace_writer::verify_writer_epoch_for_session(&tx, &session, epoch)?;
+            crate::actor_admission::require_owner_epoch_in(&tx, actor, &session, epoch)?;
         } else {
             workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
         }

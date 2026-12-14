@@ -1123,9 +1123,15 @@ For a new signing provider and a preselected stdio broker, use
 `provider.register_with_broker(&root.vault_providers(), store.clone(),
 &actor, agent_ref, entry, writer_epoch)?`. Selection failure publishes
 nothing. With an already registered provider, use `SigningBroker::select`.
-Neither creates an Agent grant. Each signature requires the original
-provider decision and a current grant and writer. Reopening the configured
-provider creates a new authority; old grants do not revive.
+Neither creates an Agent grant. Selection checks the owner and writer
+through key validation. A fresh attachment, even an unchanged one,
+checks the current grant conditions before reading the key. Replaying
+a settled request reads its receipt, not the key.
+
+Process broker launch checks the key inside the original launch fence.
+Each signature requires the original provider decision and a current
+grant and writer. Reopening the configured provider creates a new
+authority; old grants do not revive.
 
 For a checked harness dependency, supply the native implementation revision and
 interface version at registration. For example, inside `root.register("example", …)`:
