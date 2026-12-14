@@ -405,6 +405,22 @@ prove a live worker or a completed Turn. Use `create_keyed` for a Control
 operation receipt. Older taskless calls that recorded no ID cannot be
 recovered this way; inspect the original Agent list before retrying.
 
+## Retry an Agent state change
+
+For `agent_edit`, `agent_admission` and `agent_access_set` on stock
+stdio, retain the request ID, origin Agent and literal arguments.
+In Rust, use `service.agents().change_keyed(context, id, reference, change)`
+with `aw_host::service::AgentStateChange`. Each operation binds its ID
+for the authenticated caller, including when nothing changed. Do not
+switch between `.` and an explicit ref or add a revision on retry.
+
+A replay returns the current authorized snapshot, not the old requested
+state. A lost hold cannot undo a later open. If access has been withdrawn,
+`None` (stdio `prior_invocation`) acknowledges the change without details.
+This is not a Control operation key. Unkeyed native methods and Control
+CAS requests do not gain replay receipts; reread before making another
+change.
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.

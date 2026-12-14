@@ -4860,6 +4860,14 @@ fn agent_access_snapshot_value(snapshot: &aw_store::AgentAccessSnapshot) -> serd
 }
 
 impl StdioAgentStatePort {
+    fn context(&self) -> Result<aw_host::CallContext<'_>> {
+        aw_host::CallContext::from_trusted_host(
+            &self.caller,
+            &self.current_agent_ref,
+            &self.current_project_ref,
+        )
+    }
+
     fn current_or_canonical_ref(
         &self,
         params: &serde_json::Value,
@@ -4873,11 +4881,7 @@ impl StdioAgentStatePort {
 impl aw::headless::AgentStatePort for StdioAgentStatePort {
     fn apply(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         let service = aw_host::Service::from_store(self.store.clone());
-        let context = aw_host::CallContext::from_trusted_host(
-            &self.caller,
-            &self.current_agent_ref,
-            &self.current_project_ref,
-        )?;
+        let context = self.context()?;
         let agents = service.agents();
         match method {
             "agent_list" => {
@@ -4928,19 +4932,37 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 let snapshot = agents.get(&context, reference)?;
                 view_projection::append_agent(agent_snapshot_value(&snapshot), &names)
             }
+            "agent_access_list" => {
+                let reference = agent_ref_text(&params, "ref", false)?.unwrap_or(".");
+                let snapshot = agents.access_list(&context, reference)?;
+                Ok(agent_access_snapshot_value(&snapshot))
+            }
+            _ => Err(Error::Protocol("unknown Agent state RPC method")),
+        }
+    }
+
+    fn change(
+        &self,
+        request_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        use aw_store::AgentStateChange;
+        let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
+        let change = match method {
             "agent_edit" => {
-                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let expected_rev = agent_expected_rev(&params, true)?
                     .ok_or(Error::Protocol("agent_edit rev is required"))?;
                 let title = params
                     .get("title")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(Error::Protocol("agent_edit title must be a string"))?;
-                let snapshot = agents.edit(&context, reference, expected_rev, title)?;
-                Ok(agent_snapshot_value(&snapshot))
+                AgentStateChange::Edit {
+                    title,
+                    rev: expected_rev,
+                }
             }
             "agent_admission" => {
-                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let state = match params.get("state").and_then(serde_json::Value::as_str) {
                     Some("open") => aw_store::AgentAdmission::Open,
                     Some("held") => aw_store::AgentAdmission::Held,
@@ -4951,16 +4973,12 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                     }
                 };
                 let expected_rev = agent_expected_rev(&params, false)?;
-                let snapshot = agents.admission(&context, reference, state, expected_rev)?;
-                Ok(agent_snapshot_value(&snapshot))
-            }
-            "agent_access_list" => {
-                let reference = agent_ref_text(&params, "ref", false)?.unwrap_or(".");
-                let snapshot = agents.access_list(&context, reference)?;
-                Ok(agent_access_snapshot_value(&snapshot))
+                AgentStateChange::Admission {
+                    state,
+                    rev: expected_rev,
+                }
             }
             "agent_access_set" => {
-                let reference = agent_ref_text(&params, "ref", true)?.unwrap_or(".");
                 let principal = params
                     .get("principal")
                     .and_then(serde_json::Value::as_str)
@@ -4983,11 +5001,22 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 };
                 let expected_rev = agent_expected_rev(&params, true)?
                     .ok_or(Error::Protocol("agent_access_set rev is required"))?;
-                let snapshot =
-                    agents.access_set(&context, reference, principal, permissions, expected_rev)?;
-                Ok(agent_snapshot_value(&snapshot))
+                AgentStateChange::AccessSet {
+                    principal,
+                    permissions,
+                    rev: expected_rev,
+                }
             }
-            _ => Err(Error::Protocol("unknown Agent state RPC method")),
+            _ => return Err(Error::Protocol("unknown Agent state mutation")),
+        };
+        let service = aw_host::Service::from_store(self.store.clone());
+        let request_id = format!("rpc:stdio:{request_id}");
+        match service
+            .agents()
+            .change_keyed(&self.context()?, &request_id, reference, change)?
+        {
+            Some(snapshot) => Ok(agent_snapshot_value(&snapshot)),
+            None => Ok(serde_json::json!({"status":"prior_invocation"})),
         }
     }
 }
@@ -9733,19 +9762,16 @@ mod phase54_cli_tests {
         assert!(value["caller_permissions"].is_array());
         assert!(value.get("canonical_ref").is_none());
 
-        let edited = port
-            .apply(
-                "agent_edit",
-                json!({"ref":".", "rev":original.rev, "title":"edited over RPC"}),
-            )
-            .unwrap();
+        let edit = json!({"ref":".", "rev":original.rev, "title":"edited over RPC"});
+        let edited = port.change("edit", "agent_edit", edit.clone()).unwrap();
         assert_eq!(edited["title"], "edited over RPC");
         assert_eq!(
             edited,
             agent_snapshot_value(&agents.get(&context, ".").unwrap()),
         );
         assert!(matches!(
-            port.apply(
+            port.change(
+                "fresh",
                 "agent_edit",
                 json!({"ref":".", "rev":original.rev, "title":"stale"}),
             ),
@@ -9761,17 +9787,41 @@ mod phase54_cli_tests {
                 .unwrap(),
             listed,
         );
-        let held = port
-            .apply(
-                "agent_admission",
-                json!({"ref":".", "state":"held", "rev":edited["rev"]}),
-            )
-            .unwrap();
+        let hold = |id| port.change(id, "agent_admission", json!({"ref":".","state":"held"}));
+        let held = hold("hold").unwrap();
         assert_eq!(held["admission"], "held");
         assert_eq!(
             agents.get(&context, ".").unwrap().admission,
             aw_store::AgentAdmission::Held,
         );
+        // A lost unconditional hold (including a no-op) must not hold
+        // the Agent again after a later, independently authorized open.
+        assert_eq!(hold("already-held").unwrap(), held);
+        let open = agents
+            .admission(&context, ".", aw_store::AgentAdmission::Open, None)
+            .unwrap();
+        for id in ["hold", "already-held"] {
+            assert_eq!(hold(id).unwrap(), agent_snapshot_value(&open));
+        }
+        assert!(port
+            .change(
+                "hold",
+                "agent_admission",
+                json!({"ref":reference,"state":"held"})
+            )
+            .is_err());
+        assert!(port
+            .change(
+                "hold",
+                "agent_admission",
+                json!({"ref":".","state":"held","rev":open.rev})
+            )
+            .is_err());
+        assert_eq!(
+            port.change("edit", "agent_edit", edit).unwrap(),
+            agent_snapshot_value(&open)
+        );
+        assert_eq!(agents.get(&context, ".").unwrap(), open);
         let access = agents.access_list(&context, ".").unwrap();
         assert_eq!(
             port.apply("agent_access_list", json!({})).unwrap(),

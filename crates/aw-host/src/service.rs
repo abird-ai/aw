@@ -38,8 +38,8 @@ pub use aw_store::{
     AgentCancelReceipt, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateRequest,
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot,
     AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
-    PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SendReceiptMetadata,
-    SessionBinding,
+    AgentStateChange, PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget,
+    SendReceiptMetadata, SessionBinding,
 };
 pub use aw_store::{
     AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
@@ -216,6 +216,29 @@ impl Agents<'_> {
                 context.resolve_agent(reference)?,
             )
         })
+    }
+
+    /// Replay-safe state change for a host with stable authenticated IDs.
+    /// None acknowledges a settled change without disclosing protected state.
+    /// The ordinary methods and Control CAS requests remain unkeyed.
+    pub fn change_keyed<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request_id: &str,
+        reference: &str,
+        change: AgentStateChange<'_>,
+    ) -> Result<Option<AgentSnapshot>> {
+        let context = context.into().enter()?.origin;
+        if reference != "." {
+            canonical_agent_ref(reference)?;
+        }
+        self.store.host_agent_change_keyed(
+            context.caller,
+            context.current_agent_ref,
+            reference,
+            change,
+            request_id,
+        )
     }
 
     /// Edit a title using the original Agent revision comparison.

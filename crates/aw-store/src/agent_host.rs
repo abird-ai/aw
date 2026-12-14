@@ -699,6 +699,65 @@ fn install_initial_custom_access(
     Ok(())
 }
 
+/// One borrowed change to an Agent's own state. No grant, admission
+/// to execution or authority to change another Agent is implied.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStateChange<'a> {
+    Edit {
+        title: &'a str,
+        rev: u64,
+    },
+    Admission {
+        state: AgentAdmission,
+        rev: Option<u64>,
+    },
+    AccessSet {
+        principal: &'a str,
+        permissions: Option<AgentPermissions>,
+        rev: u64,
+    },
+}
+
+impl AgentStateChange<'_> {
+    fn apply_in(
+        self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        target: &str,
+        source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
+    ) -> Result<u64> {
+        let (session, branch) = agent_owner::key_for_ref(tx, target)?;
+        let agent = agent_owner::AgentKey::new(&session, &branch);
+        match self {
+            Self::Edit { title, rev } => {
+                SessionStore::set_agent_title_in(tx, actor, agent, rev, title)
+            }
+            Self::AccessSet {
+                principal,
+                permissions,
+                rev,
+            } => SessionStore::agent_access_set_in(tx, actor, agent, principal, permissions, rev),
+            Self::Admission { state, rev } => {
+                agent_owner::authorize_permission(tx, actor, agent, AgentPermission::Manage)?;
+                workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+                let (next, changed) =
+                    agent_owner::set_admission(tx, agent, rev, state.as_str(), source)?;
+                if changed {
+                    audit(
+                        tx,
+                        &session,
+                        actor,
+                        "agent.admission.changed",
+                        serde_json::json!({"branch_id":branch,"state":state,"rev":next}),
+                    )?;
+                }
+                Ok(next)
+            }
+        }
+    }
+}
+
 fn authorize_host_origin_in(
     connection: &Connection,
     actor: &PrincipalId,
@@ -771,7 +830,16 @@ impl SessionStore {
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
-        self.agent_edit_in(actor, Some(origin_ref), canonical_ref, expected_rev, title)
+        self.change_agent(
+            actor,
+            Some(origin_ref),
+            canonical_ref,
+            AgentStateChange::Edit {
+                title,
+                rev: expected_rev,
+            },
+            None,
+        )
     }
 
     pub fn host_agent_admission(
@@ -782,13 +850,15 @@ impl SessionStore {
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.agent_admission_in(
+        self.change_agent(
             actor,
-            canonical_ref,
-            state,
-            expected_rev,
-            None,
             Some(origin_ref),
+            canonical_ref,
+            AgentStateChange::Admission {
+                state,
+                rev: expected_rev,
+            },
+            None,
         )
     }
 
@@ -840,13 +910,16 @@ impl SessionStore {
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<AgentSnapshot> {
-        self.agent_access_set_ref_in(
+        self.change_agent(
             actor,
             Some(origin_ref),
             canonical_ref,
-            principal_ref,
-            permissions,
-            expected_rev,
+            AgentStateChange::AccessSet {
+                principal: principal_ref,
+                permissions,
+                rev: expected_rev,
+            },
+            None,
         )
     }
 
@@ -1658,33 +1731,131 @@ impl SessionStore {
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
-        self.agent_edit_in(actor, None, canonical_ref, expected_rev, title)
+        self.change_agent(
+            actor,
+            None,
+            canonical_ref,
+            AgentStateChange::Edit {
+                title,
+                rev: expected_rev,
+            },
+            None,
+        )
     }
 
-    fn agent_edit_in(
+    fn change_agent(
         &self,
         actor: &PrincipalId,
-        origin_ref: Option<&str>,
-        canonical_ref: &str,
-        expected_rev: u64,
-        title: &str,
+        origin: Option<&str>,
+        target: &str,
+        change: AgentStateChange<'_>,
+        source: Option<&crate::SandboxExecution>,
     ) -> Result<AgentSnapshot> {
+        let guard = crate::sandbox_owner::execution::read(source, self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(origin_ref) = origin_ref {
-            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        if let Some(origin) = origin {
+            authorize_host_origin_in(&tx, actor, origin)?;
         }
-        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
-        Self::set_agent_title_in(
-            &tx,
-            actor,
-            agent_owner::AgentKey::new(&session, &branch),
-            expected_rev,
-            title,
-        )?;
+        change.apply_in(&tx, actor, target, guard.as_ref())?;
         db(tx.commit())?;
         self.signal_event_wake();
-        snapshot_in(&connection, actor, canonical_ref)
+        snapshot_in(&connection, actor, target)
+    }
+
+    /// Bind a host change to its existing authenticated envelope. A successful
+    /// no-op consumes the same identity as a change. None is an opaque
+    /// acknowledgement, never permission to repeat a hidden mutation.
+    pub fn host_agent_change_keyed(
+        &self,
+        actor: &PrincipalId,
+        origin: &str,
+        reference: &str,
+        change: AgentStateChange<'_>,
+        request_id: &str,
+    ) -> Result<Option<AgentSnapshot>> {
+        crate::label(request_id, 256)?;
+        crate::label(origin, 2048)?;
+        crate::label(reference, 2048)?;
+        let operation = match change {
+            AgentStateChange::Edit { title, .. } => {
+                crate::label(title, 160)?;
+                "agent-edit"
+            }
+            AgentStateChange::Admission { .. } => "agent-admission",
+            AgentStateChange::AccessSet { principal, .. } => {
+                crate::label(principal, 2048)?;
+                "agent-access-set"
+            }
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"aw-agent-change-semantics-v1\0");
+        serde_json::to_writer(&mut hash, &(origin, reference, change))
+            .map_err(|_| Error::Storage("cannot encode Agent state change"))?;
+        let fingerprint = format!("{:x}", hash.finalize());
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let user =
+            user_for_principal(&tx, actor)?.ok_or(Error::Denied("Agent manager unavailable"))?;
+        let event = crate::durability::request_event_id(
+            operation,
+            b"aw-agent-change-request-v1\0",
+            &user,
+            request_id,
+        )?;
+        let prior: Option<(String, String, u64)> = db(tx
+            .query_row(
+                "SELECT CASE WHEN entity_type='agent' AND kind='agent.state.applied'
+                    THEN entity_id END, json_extract(payload_json,'$.fingerprint'),
+                    json_extract(payload_json,'$.rev')
+             FROM commit_log WHERE event_id=?1",
+                [&event],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional())?;
+        let target = if reference == "." { origin } else { reference };
+        let fresh = prior.is_none();
+        let rev = if let Some((recorded, original, rev)) = prior {
+            if original != fingerprint {
+                return Err(Error::Conflict(
+                    "Agent request ID reused with different semantics",
+                ));
+            }
+            if recorded != target || rev == 0 {
+                return Err(Error::Storage(
+                    "Agent change receipt target or revision changed",
+                ));
+            }
+            rev
+        } else {
+            authorize_host_origin_in(&tx, actor, origin)?;
+            let rev = change.apply_in(&tx, actor, target, None)?;
+            crate::durability::commit_event_position_with_id(
+                &tx,
+                &event,
+                &crate::durability::tx_id()?,
+                "agent.state.applied",
+                "agent",
+                target,
+                Some(actor),
+                serde_json::json!({"sync_scope":"local","fingerprint":fingerprint,"rev":rev}),
+            )?;
+            rev
+        };
+        // Disclose from this same cut. An ACL change may revoke the
+        // caller's own View; commit the change even if the read fails.
+        let visible = authorize_host_origin_in(&tx, actor, origin)
+            .and_then(|()| snapshot_in(&tx, actor, target));
+        db(tx.commit())?;
+        if fresh {
+            self.signal_event_wake();
+        }
+        match visible {
+            Ok(snapshot) if snapshot.rev >= rev => Ok(Some(snapshot)),
+            Ok(_) => Err(Error::Storage("Agent mutation revision regressed")),
+            Err(Error::Denied(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn agent_admission(
@@ -1694,7 +1865,16 @@ impl SessionStore {
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.agent_admission_in(actor, canonical_ref, state, expected_rev, None, None)
+        self.change_agent(
+            actor,
+            None,
+            canonical_ref,
+            AgentStateChange::Admission {
+                state,
+                rev: expected_rev,
+            },
+            None,
+        )
     }
 
     /// Explicit Manage operation under the actual live source execution
@@ -1705,58 +1885,16 @@ impl SessionStore {
         expected_rev: u64,
         source: &crate::SandboxExecution,
     ) -> Result<AgentSnapshot> {
-        self.agent_admission_in(
+        self.change_agent(
             manager,
-            source.agent().canonical_ref(),
-            AgentAdmission::Open,
-            Some(expected_rev),
-            Some(source),
             None,
+            source.agent().canonical_ref(),
+            AgentStateChange::Admission {
+                state: AgentAdmission::Open,
+                rev: Some(expected_rev),
+            },
+            Some(source),
         )
-    }
-
-    fn agent_admission_in(
-        &self,
-        actor: &PrincipalId,
-        canonical_ref: &str,
-        state: AgentAdmission,
-        expected_rev: Option<u64>,
-        source: Option<&crate::SandboxExecution>,
-        origin_ref: Option<&str>,
-    ) -> Result<AgentSnapshot> {
-        let guard = crate::sandbox_owner::execution::read(source, self)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(origin_ref) = origin_ref {
-            authorize_host_origin_in(&tx, actor, origin_ref)?;
-        }
-        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
-        let agent = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Manage)?;
-        let (rev, changed) = agent_owner::set_admission(
-            &tx,
-            agent,
-            expected_rev,
-            state.as_str(),
-            guard.as_ref(),
-            source.map_or(actor, |source| source.actor()),
-        )?;
-        if changed {
-            audit(
-                &tx,
-                &session,
-                actor,
-                "agent.admission.changed",
-                serde_json::json!({
-                    "branch_id":branch,
-                    "state":state,
-                    "rev":rev,
-                }),
-            )?;
-        }
-        db(tx.commit())?;
-        self.signal_event_wake();
-        snapshot_in(&connection, actor, canonical_ref)
     }
 
     /// Read-only host close preflight. This prevents live-runtime topology from
@@ -1939,42 +2077,17 @@ impl SessionStore {
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
     ) -> Result<AgentSnapshot> {
-        self.agent_access_set_ref_in(
+        self.change_agent(
             actor,
             None,
             canonical_ref,
-            principal_ref,
-            permissions,
-            expected_rev,
+            AgentStateChange::AccessSet {
+                principal: principal_ref,
+                permissions,
+                rev: expected_rev,
+            },
+            None,
         )
-    }
-
-    fn agent_access_set_ref_in(
-        &self,
-        actor: &PrincipalId,
-        origin_ref: Option<&str>,
-        canonical_ref: &str,
-        principal_ref: &str,
-        permissions: Option<AgentPermissions>,
-        expected_rev: u64,
-    ) -> Result<AgentSnapshot> {
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(origin_ref) = origin_ref {
-            authorize_host_origin_in(&tx, actor, origin_ref)?;
-        }
-        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
-        Self::agent_access_set_in(
-            &tx,
-            actor,
-            agent_owner::AgentKey::new(&session, &branch),
-            principal_ref,
-            permissions,
-            expected_rev,
-        )?;
-        db(tx.commit())?;
-        self.signal_event_wake();
-        snapshot_in(&connection, actor, canonical_ref)
     }
 }
 
@@ -2408,15 +2521,38 @@ mod tests {
             .unwrap();
         assert_eq!(replay.rev, closed.rev);
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);
-        store
+        let manager = store
             .agent_access_set_ref(
                 &actor,
                 close_origin,
                 &group.reference,
-                None,
+                Some(AgentPermissions {
+                    view: true,
+                    manage: true,
+                    ..Default::default()
+                }),
                 origin_restored.rev,
             )
             .unwrap();
+        let relinquish = || {
+            store.host_agent_change_keyed(
+                &collaborator,
+                close_origin,
+                ".",
+                AgentStateChange::AccessSet {
+                    principal: &group.reference,
+                    permissions: None,
+                    rev: manager.rev,
+                },
+                "remove-own-access",
+            )
+        };
+        assert!(relinquish().unwrap().is_none());
+        assert!(relinquish().unwrap().is_none());
+        assert_eq!(
+            store.agent_get(&actor, close_origin).unwrap().rev,
+            manager.rev + 1
+        );
         assert!(matches!(
             store.host_agent_get(&collaborator, close_origin, &created.canonical_ref),
             Err(Error::Denied(_))
@@ -2609,16 +2745,40 @@ mod tests {
         let published = store
             .agent_create(&actor, &idle_context, idle.clone())
             .unwrap();
-        let latest = store
-            .agent_edit(
+        let edit = |store: &SessionStore| {
+            store.host_agent_change_keyed(
                 &actor,
+                &root_ref,
                 &published.canonical_ref,
-                published.rev,
-                "edited idle child",
+                AgentStateChange::Edit {
+                    title: "edited idle child",
+                    rev: published.rev,
+                },
+                "host-idle-edit",
             )
-            .unwrap();
+        };
+        let latest = edit(&store).unwrap().unwrap();
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
+        // Replay only discloses the current snapshot; a fresh CAS needs
+        // the local writer even when its public revision is current.
+        let writer = |state: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE workspace_writer_state SET state=?1 WHERE workspace_id=?2",
+                    params![state, root_binding.project_handle],
+                )
+                .unwrap()
+        };
+        assert_eq!(writer("read_only"), 1);
+        assert_eq!(edit(&store).unwrap().as_ref(), Some(&latest));
+        assert!(matches!(
+            store.agent_edit(&actor, &latest.canonical_ref, latest.rev, "not accepted"),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(writer("active"), 1);
         assert_eq!(
             store
                 .agent_create(&actor, &idle_context, idle.clone())

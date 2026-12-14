@@ -1122,7 +1122,6 @@ pub(crate) fn set_admission(
     expected_rev: Option<u64>,
     state: &str,
     source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
-    source_actor: &PrincipalId,
 ) -> Result<(u64, bool)> {
     validate(agent)?;
     if !matches!(state, "open" | "held") {
@@ -1144,9 +1143,13 @@ pub(crate) fn set_admission(
     }
     if state == "open" {
         match source {
-            Some(source) => {
-                source.require_in(connection, source_actor, agent.session, agent.branch, true)?
-            }
+            Some(source) => source.require_in(
+                connection,
+                source.actor(),
+                agent.session,
+                agent.branch,
+                true,
+            )?,
             None => crate::sandbox_owner::require_execution_in(connection, agent.session)?,
         }
     }

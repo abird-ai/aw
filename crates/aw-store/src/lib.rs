@@ -118,7 +118,7 @@ pub use actor_queue::{
 };
 pub use agent_host::{
     AgentAdmission, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext,
-    AgentCreateRequest, AgentLifecycle, AgentSandboxSelection, AgentSnapshot,
+    AgentCreateRequest, AgentLifecycle, AgentSandboxSelection, AgentSnapshot, AgentStateChange,
 };
 pub use agent_input_plan::{
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputMutationOperation,
@@ -1769,6 +1769,7 @@ impl SessionStore {
     ) -> Result<u64> {
         let permissions = permissions.unwrap_or_default().validate()?;
         agent_owner::authorize_permission(connection, requestor, agent, AgentPermission::Manage)?;
+        workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
         if agent_owner::revision(connection, agent)? != expected_rev {
             return Err(Error::Conflict("stale Agent revision"));
         }
@@ -1939,6 +1940,7 @@ impl SessionStore {
             agent,
             SessionParticipationAction::Manage,
         )?;
+        workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
         let next = agent_owner::set_title(connection, agent, expected_rev, title)?;
         audit(
             connection,

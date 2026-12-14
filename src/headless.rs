@@ -123,6 +123,12 @@ pub trait AgentCreatePort: Send + Sync {
 /// Agent state, ACLs and revision semantics remain owned by SessionStore.
 pub trait AgentStatePort: Send + Sync {
     fn apply(&self, method: &str, params: Value) -> Result<Value>;
+
+    /// Stable replay identity for edits, admission and ACL changes.
+    /// Legacy unkeyed implementations provide no replay guarantee.
+    fn change(&self, _request_id: &str, method: &str, params: Value) -> Result<Value> {
+        self.apply(method, params)
+    }
 }
 
 /// Concurrent host staged-input surface. The transport request ID is the
@@ -1058,7 +1064,14 @@ fn stdin_reader<R: Read + Send + 'static>(
                 if let Some(port) = &ports.agent_state {
                     let outcome = (|| -> Result<Value> {
                         validate_method_params(&request.method, &request.params)?;
-                        port.apply(&request.method, request.params.clone())
+                        if matches!(
+                            request.method.as_str(),
+                            "agent_edit" | "agent_admission" | "agent_access_set"
+                        ) {
+                            port.change(&request.id, &request.method, request.params.clone())
+                        } else {
+                            port.apply(&request.method, request.params.clone())
+                        }
                     })();
                     parsed =
                         Inbound::LiveResult(request.clone(), outcome.map_err(|e| error_code(&e)));
@@ -1948,6 +1961,9 @@ mod aw_p6_9c_protocol_tests {
             self.calls.lock().unwrap().push((method.to_owned(), params));
             Ok(json!({"ref":"/d:d/i:i/p:p/a:a","rev":1}))
         }
+        fn change(&self, request_id: &str, method: &str, params: Value) -> Result<Value> {
+            self.apply(&format!("{method}:{request_id}"), params)
+        }
     }
 
     #[derive(Default)]
@@ -2266,10 +2282,10 @@ mod aw_p6_9c_protocol_tests {
             [
                 "agent_list",
                 "agent_get",
-                "agent_edit",
-                "agent_admission",
+                "agent_edit:agent-edit",
+                "agent_admission:agent-admission",
                 "agent_access_list",
-                "agent_access_set",
+                "agent_access_set:agent-grant",
             ]
         );
         let input_calls = inputs.calls.lock().unwrap();

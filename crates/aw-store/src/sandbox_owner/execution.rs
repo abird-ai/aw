@@ -195,6 +195,10 @@ pub(crate) struct SandboxExecutionGuard<'a> {
 }
 
 impl SandboxExecutionGuard<'_> {
+    pub(crate) fn actor(&self) -> &PrincipalId {
+        self.execution.actor()
+    }
+
     /// Verify exact Store/actor/Agent/writer, immutable complete named
     /// layout and independent current policy in the ORIGINAL transaction.
     /// Held admission permits current factual settlement but not a new
