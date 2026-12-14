@@ -2661,6 +2661,18 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document
       deduplication is an R6 design gate, not deferred runtime work.
+  - **14 December, integrated replay gate at `8b09472e`:**
+    `cargo fmt --all -- --check` and serialized
+    `cargo test --workspace --locked --offline --no-fail-fast` passed:
+    3,208 non-doc tests and 12 doctests, 0 failures, 20 ignored, 41
+    rustdoc targets. Verified the keyed setter, Git capture/recovery,
+    taskless publication and activation, disk cutover and actual local
+    dotlink peer. Python release checks (8), product Node suites (171),
+    offline Deno and Process SDK Node tests (16) passed. Separate
+    locked/offline opt-ins passed: 5 CLI (setting, journaled Read,
+    Process stop, lost-ACK copy, baseline custody) and 12 all-feature
+    Process adapter tests. Not all ignored tests were selected.
+    Packaging prerequisites below remain unresolved.
   - **14 December, Linux product gate at `d9c2d706`:**
     `cargo fmt --all -- --check` and serialized
     `cargo test --workspace --locked --offline --no-fail-fast` passed

@@ -18,7 +18,14 @@
   is not generic Tool execution. [Stop](SDK.md#request-one-host-approved-process-stop)
   requests one running Process root, not launch or exit. Keep original
   dispatch deadlines, Handler attachment fences and explicit supervision.
-- Linux at `d9c2d706`: 3,220 workspace tests passed, 20 ignored.
+- Reconnect with the original IDs. [Sandbox source changes](CLI.md#change-a-managed-git-source)
+  use one ID namespace: never reuse an attach, replace or remove ID for
+  another change. [Git capture](CLI.md#capture-a-git-checkpoint)
+  replays the literal selector, but offline recovery needs the original
+  canonical Agent. Bound taskless Agent creation now retains publication
+  through activation failure; older calls without recorded IDs cannot be inferred.
+- Linux at `8b09472e`: 3,220 workspace tests passed, 20 ignored.
+  Separately, all 17 selected opt-in tests passed.
   See the [product gate](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
   for separate opt-ins and package prerequisites. Native Nix stopped
   before AW on a bootstrap archive hash mismatch; portable is unverified.
