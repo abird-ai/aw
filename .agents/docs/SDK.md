@@ -421,6 +421,15 @@ This is not a Control operation key. Unkeyed native methods and Control
 CAS requests do not gain replay receipts; reread before making another
 change.
 
+For stock stdio `agent_close` or Rust `Agents::close_keyed`, keep the
+same ID, origin, literal target and optional revision. The receipt records
+**admission**, not cancellation or settlement. A retry can report
+`closing` without contacting the controller, even if the first call lost
+its reply or failed after admission. Inspect the original owner and
+outstanding work before asking it to finish. Only `closed` is terminal.
+A Rust runtime must opt in via `AgentCloseRuntime::supports_keyed_close`
+for the same Store. Existing unkeyed ports provide no replay guarantee.
+
 ## Select a new Agent’s first revision
 
 A native embedding can call `service.harnesses().prepare_native(context, key, definition, &inventory)` to publish and resolve one exact candidate. `prepared()` is local custody only. `portable_receipt()` reports the original publication and current missing pins or readiness; it cannot be used to install code. Attached/MCP `harnesses.prepare` remains a metadata-only operation.

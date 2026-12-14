@@ -110,6 +110,16 @@ pub trait LiveSourceWithdrawalPort: Send + Sync {
 /// remain fixed by the already-bound host.
 pub trait AgentClosePort: Send + Sync {
     fn apply(&self, reference: &str, expected_rev: Option<u64>) -> Result<Value>;
+
+    /// Legacy unkeyed ports cannot guarantee replay after a lost response.
+    fn apply_keyed(
+        &self,
+        _request_id: &str,
+        reference: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<Value> {
+        self.apply(reference, expected_rev)
+    }
 }
 
 /// Concurrent owner-bound Agent constructor. The transport supplies only the
@@ -1047,7 +1057,7 @@ fn stdin_reader<R: Read + Send + 'static>(
                                 ))
                             })
                             .transpose()?;
-                        port.apply(reference, expected_rev)
+                        port.apply_keyed(&request.id, reference, expected_rev)
                     })();
                     parsed =
                         Inbound::LiveResult(request.clone(), outcome.map_err(|e| error_code(&e)));
@@ -1962,7 +1972,18 @@ mod aw_p6_9c_protocol_tests {
             Ok(json!({"ref":"/d:d/i:i/p:p/a:a","rev":1}))
         }
         fn change(&self, request_id: &str, method: &str, params: Value) -> Result<Value> {
-            self.apply(&format!("{method}:{request_id}"), params)
+            AgentStatePort::apply(self, &format!("{method}:{request_id}"), params)
+        }
+    }
+
+    impl AgentClosePort for FakeAgentStatePort {
+        fn apply(&self, _: &str, _: Option<u64>) -> Result<Value> {
+            panic!("close must retain the request ID")
+        }
+
+        fn apply_keyed(&self, id: &str, reference: &str, rev: Option<u64>) -> Result<Value> {
+            assert_eq!((reference, rev), (".", Some(2)));
+            AgentStatePort::change(self, id, "agent_close", json!({}))
         }
     }
 
@@ -2054,6 +2075,9 @@ mod aw_p6_9c_protocol_tests {
         }
         fn agent_create_port(&self) -> Option<Arc<dyn AgentCreatePort>> {
             Some(self.create.clone())
+        }
+        fn agent_close_port(&self) -> Option<Arc<dyn AgentClosePort>> {
+            Some(self.state.clone())
         }
         fn agent_state_port(&self) -> Option<Arc<dyn AgentStatePort>> {
             Some(self.state.clone())
@@ -2171,6 +2195,7 @@ mod aw_p6_9c_protocol_tests {
             r#"{"v":1,"id":"agent-admission","method":"agent_admission","params":{"ref":".","state":"held","rev":1}}"#,
             r#"{"v":1,"id":"agent-access","method":"agent_access_list","params":{"ref":"."}}"#,
             r#"{"v":1,"id":"agent-grant","method":"agent_access_set","params":{"ref":".","principal":"/d:d/i:other","permissions":["view"],"rev":1}}"#,
+            r#"{"v":1,"id":"agent-end","method":"agent_close","params":{"rev":2}}"#,
             r#"{"v":1,"id":"agent-provider","method":"agent_get","params":{"ref":".","provider":"evil"}}"#,
             r#"{"v":1,"id":"agent-sandbox","method":"agent_edit","params":{"ref":".","title":"x","rev":1,"sandbox":"/d:d/i:i/p:p/s:0"}}"#,
             r#"{"v":1,"id":"agent-owner","method":"agent_access_set","params":{"ref":".","principal":"/d:d/i:other","permissions":["view"],"rev":1,"owner":"/d:d/i:evil"}}"#,
@@ -2273,7 +2298,7 @@ mod aw_p6_9c_protocol_tests {
         assert_eq!(create_calls[0].0, "create");
         assert_eq!(create_calls[0].1["task"], "work");
         let state_calls = state.calls.lock().unwrap();
-        assert_eq!(state_calls.len(), 6);
+        assert_eq!(state_calls.len(), 7);
         assert_eq!(
             state_calls
                 .iter()
@@ -2286,6 +2311,7 @@ mod aw_p6_9c_protocol_tests {
                 "agent_admission:agent-admission",
                 "agent_access_list",
                 "agent_access_set:agent-grant",
+                "agent_close:agent-end",
             ]
         );
         let input_calls = inputs.calls.lock().unwrap();

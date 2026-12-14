@@ -758,6 +758,130 @@ impl AgentStateChange<'_> {
     }
 }
 
+/// Only freshly accepted close may enter the live owner. A replay observes
+/// the current lifecycle, never proof of cancellation or settlement.
+pub enum AgentCloseAdmission {
+    Accepted(AgentSnapshot),
+    Replay(Option<AgentSnapshot>),
+}
+
+struct ChangeKey<'a> {
+    actor: &'a PrincipalId,
+    origin: &'a str,
+    target: &'a str,
+    operation: &'static str,
+    request_id: &'a str,
+    fingerprint: String,
+}
+
+impl<'a> ChangeKey<'a> {
+    fn new(
+        actor: &'a PrincipalId,
+        origin: &'a str,
+        reference: &'a str,
+        operation: &'static str,
+        request_id: &'a str,
+        change: impl Serialize,
+    ) -> Result<Self> {
+        crate::label(request_id, 256)?;
+        crate::label(origin, 2048)?;
+        crate::label(reference, 2048)?;
+        let mut hash = Sha256::new();
+        hash.update(b"aw-agent-change-semantics-v1\0");
+        serde_json::to_writer(&mut hash, &(origin, reference, change))
+            .map_err(|_| Error::Storage("cannot encode Agent state change"))?;
+        let fingerprint = format!("{:x}", hash.finalize());
+        Ok(Self {
+            actor,
+            origin,
+            target: if reference == "." { origin } else { reference },
+            operation,
+            request_id,
+            fingerprint,
+        })
+    }
+
+    fn lookup_in(&self, tx: &Connection) -> Result<(String, Option<u64>)> {
+        let user = user_for_principal(tx, self.actor)?
+            .ok_or(Error::Denied("Agent manager unavailable"))?;
+        let event = crate::durability::request_event_id(
+            self.operation,
+            b"aw-agent-change-request-v1\0",
+            &user,
+            self.request_id,
+        )?;
+        let prior: Option<(String, String, u64)> = db(tx
+            .query_row(
+                "SELECT CASE WHEN entity_type='agent' AND kind='agent.state.applied'
+                    THEN entity_id END, json_extract(payload_json,'$.fingerprint'),
+                    json_extract(payload_json,'$.rev')
+             FROM commit_log WHERE event_id=?1",
+                [&event],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional())?;
+        let Some((recorded, original, rev)) = prior else {
+            return Ok((event, None));
+        };
+        if original != self.fingerprint {
+            return Err(Error::Conflict(
+                "Agent request ID reused with different semantics",
+            ));
+        }
+        if recorded != self.target || rev == 0 {
+            return Err(Error::Storage(
+                "Agent change receipt target or revision changed",
+            ));
+        }
+        Ok((event, Some(rev)))
+    }
+
+    fn observe_in(&self, tx: &Connection, rev: u64) -> Result<Option<AgentSnapshot>> {
+        match authorize_host_origin_in(tx, self.actor, self.origin)
+            .and_then(|()| snapshot_in(tx, self.actor, self.target))
+        {
+            Ok(snapshot) if snapshot.rev >= rev => Ok(Some(snapshot)),
+            Ok(_) => Err(Error::Storage("Agent mutation revision regressed")),
+            Err(Error::Denied(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn commit(
+        &self,
+        store: &SessionStore,
+        apply: impl FnOnce(&Connection, &str) -> Result<u64>,
+    ) -> Result<(bool, Option<AgentSnapshot>)> {
+        let mut connection = store.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (event, prior) = self.lookup_in(&tx)?;
+        let rev = if let Some(rev) = prior {
+            rev
+        } else {
+            authorize_host_origin_in(&tx, self.actor, self.origin)?;
+            let rev = apply(&tx, self.target)?;
+            crate::durability::commit_event_position_with_id(
+                &tx,
+                &event,
+                &crate::durability::tx_id()?,
+                "agent.state.applied",
+                "agent",
+                self.target,
+                Some(self.actor),
+                serde_json::json!({"sync_scope":"local","fingerprint":self.fingerprint,"rev":rev}),
+            )?;
+            rev
+        };
+        // Same cut, but commit even if an ACL change revoked the caller's View.
+        let visible = self.observe_in(&tx, rev);
+        db(tx.commit())?;
+        if prior.is_none() {
+            store.signal_event_wake();
+        }
+        Ok((prior.is_none(), visible?))
+    }
+}
+
 fn authorize_host_origin_in(
     connection: &Connection,
     actor: &PrincipalId,
@@ -1774,9 +1898,6 @@ impl SessionStore {
         change: AgentStateChange<'_>,
         request_id: &str,
     ) -> Result<Option<AgentSnapshot>> {
-        crate::label(request_id, 256)?;
-        crate::label(origin, 2048)?;
-        crate::label(reference, 2048)?;
         let operation = match change {
             AgentStateChange::Edit { title, .. } => {
                 crate::label(title, 160)?;
@@ -1788,73 +1909,50 @@ impl SessionStore {
                 "agent-access-set"
             }
         };
-        let mut hash = Sha256::new();
-        hash.update(b"aw-agent-change-semantics-v1\0");
-        serde_json::to_writer(&mut hash, &(origin, reference, change))
-            .map_err(|_| Error::Storage("cannot encode Agent state change"))?;
-        let fingerprint = format!("{:x}", hash.finalize());
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let user =
-            user_for_principal(&tx, actor)?.ok_or(Error::Denied("Agent manager unavailable"))?;
-        let event = crate::durability::request_event_id(
-            operation,
-            b"aw-agent-change-request-v1\0",
-            &user,
+        let key = ChangeKey::new(actor, origin, reference, operation, request_id, change)?;
+        let (_, snapshot) =
+            key.commit(self, |tx, target| change.apply_in(tx, actor, target, None))?;
+        Ok(snapshot)
+    }
+
+    /// Admit close once, separately from cancellation and terminal settlement.
+    /// Check the host route only after Control and CAS, outside the Store lock.
+    pub fn host_agent_request_close_keyed(
+        &self,
+        actor: &PrincipalId,
+        origin: &str,
+        reference: &str,
+        expected_rev: Option<u64>,
+        request_id: &str,
+        check_route: impl FnOnce(&AgentSnapshot) -> Result<()>,
+    ) -> Result<AgentCloseAdmission> {
+        let key = ChangeKey::new(
+            actor,
+            origin,
+            reference,
+            "agent-close",
             request_id,
+            expected_rev,
         )?;
-        let prior: Option<(String, String, u64)> = db(tx
-            .query_row(
-                "SELECT CASE WHEN entity_type='agent' AND kind='agent.state.applied'
-                    THEN entity_id END, json_extract(payload_json,'$.fingerprint'),
-                    json_extract(payload_json,'$.rev')
-             FROM commit_log WHERE event_id=?1",
-                [&event],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional())?;
-        let target = if reference == "." { origin } else { reference };
-        let fresh = prior.is_none();
-        let rev = if let Some((recorded, original, rev)) = prior {
-            if original != fingerprint {
-                return Err(Error::Conflict(
-                    "Agent request ID reused with different semantics",
-                ));
+        let current = {
+            let mut connection = self.connection()?;
+            let tx = db(connection.transaction())?;
+            if let (_, Some(rev)) = key.lookup_in(&tx)? {
+                return key.observe_in(&tx, rev).map(AgentCloseAdmission::Replay);
             }
-            if recorded != target || rev == 0 {
-                return Err(Error::Storage(
-                    "Agent change receipt target or revision changed",
-                ));
-            }
-            rev
-        } else {
             authorize_host_origin_in(&tx, actor, origin)?;
-            let rev = change.apply_in(&tx, actor, target, None)?;
-            crate::durability::commit_event_position_with_id(
-                &tx,
-                &event,
-                &crate::durability::tx_id()?,
-                "agent.state.applied",
-                "agent",
-                target,
-                Some(actor),
-                serde_json::json!({"sync_scope":"local","fingerprint":fingerprint,"rev":rev}),
-            )?;
-            rev
+            Self::agent_close_preflight_in(&tx, actor, key.target, expected_rev)?
         };
-        // Disclose from this same cut. An ACL change may revoke the
-        // caller's own View; commit the change even if the read fails.
-        let visible = authorize_host_origin_in(&tx, actor, origin)
-            .and_then(|()| snapshot_in(&tx, actor, target));
-        db(tx.commit())?;
-        if fresh {
-            self.signal_event_wake();
-        }
-        match visible {
-            Ok(snapshot) if snapshot.rev >= rev => Ok(Some(snapshot)),
-            Ok(_) => Err(Error::Storage("Agent mutation revision regressed")),
-            Err(Error::Denied(_)) => Ok(None),
-            Err(error) => Err(error),
+        let ready = check_route(&current);
+        // A racing admission wins even if its live route has just disappeared.
+        let (fresh, snapshot) = key.commit(self, |tx, target| {
+            ready?;
+            Self::request_close_in(tx, actor, target, expected_rev).map(|(rev, _)| rev)
+        })?;
+        match (fresh, snapshot) {
+            (false, prior) => Ok(AgentCloseAdmission::Replay(prior)),
+            (true, Some(admitted)) => Ok(AgentCloseAdmission::Accepted(admitted)),
+            (true, None) => Err(Error::Storage("Agent close admission lost View")),
         }
     }
 
@@ -1953,38 +2051,47 @@ impl SessionStore {
         if let Some(origin_ref) = origin_ref {
             authorize_host_origin_in(&tx, actor, origin_ref)?;
         }
-        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
+        let (_, changed) = Self::request_close_in(&tx, actor, canonical_ref, expected_rev)?;
+        let admitted = snapshot_in(&tx, actor, canonical_ref)?;
+        db(tx.commit())?;
+        if changed {
+            self.signal_event_wake();
+        }
+        Ok(admitted)
+    }
+
+    fn request_close_in(
+        tx: &Connection,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<(u64, bool)> {
+        let (session, branch) = agent_owner::key_for_ref(tx, canonical_ref)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Control)?;
-        let before = agent_owner::revision(&tx, agent)?;
+        agent_owner::authorize_permission(tx, actor, agent, AgentPermission::Control)?;
+        workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+        let before = agent_owner::revision(tx, agent)?;
         if expected_rev.is_some_and(|expected| expected != before) {
             return Err(Error::Conflict("stale Agent revision"));
         }
-        let (lifecycle, _) = agent_owner::lifecycle(&tx, agent)?;
-        agent_owner::request_close(&tx, agent)?;
-        crate::agent_job_events::retire_recipient_in(&tx, canonical_ref)?;
-        crate::event_subscription::disable_recipient_in(&tx, canonical_ref)?;
-        if lifecycle == "open" {
-            audit(
-                &tx,
-                &session,
-                actor,
-                "agent.close_requested",
-                serde_json::json!({
-                    "branch_id":branch,
-                    "rev":before.saturating_add(1),
-                }),
-            )?;
+        let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
+        if lifecycle != "open" {
+            return Ok((before, false));
         }
-        let admitted = origin_ref
-            .map(|_| snapshot_in(&tx, actor, canonical_ref))
-            .transpose()?;
-        db(tx.commit())?;
-        self.signal_event_wake();
-        match admitted {
-            Some(snapshot) => Ok(snapshot),
-            None => snapshot_in(&connection, actor, canonical_ref),
+        if !agent_owner::request_close(tx, agent)? {
+            return Err(Error::Limit("Agent revision exhausted"));
         }
+        crate::agent_job_events::retire_recipient_in(tx, canonical_ref)?;
+        crate::event_subscription::disable_recipient_in(tx, canonical_ref)?;
+        let rev = before + 1;
+        audit(
+            tx,
+            &session,
+            actor,
+            "agent.close_requested",
+            serde_json::json!({"branch_id":branch, "rev":rev}),
+        )?;
+        Ok((rev, true))
     }
 
     /// Lower terminal-close seam for the live host.
@@ -2013,6 +2120,7 @@ impl SessionStore {
                 "Agent terminal close requires an existing close request",
             ));
         }
+        workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
         let active: bool = db(tx.query_row(
             "SELECT EXISTS(
                 SELECT 1
@@ -2466,14 +2574,28 @@ mod tests {
             )
             .unwrap();
         let mut wake = store.event_wake_receiver();
-        let closing = store
-            .host_agent_request_close(
+        let admit = |check: &dyn Fn(&AgentSnapshot) -> Result<()>| {
+            store.host_agent_request_close_keyed(
                 &collaborator,
                 close_origin,
                 &created.canonical_ref,
                 Some(granted.rev),
+                "close-child",
+                check,
             )
-            .unwrap();
+        };
+        // A competing connection wins between preflight and admission,
+        // and its controller disappears before the first lookup returns.
+        let AgentCloseAdmission::Replay(Some(closing)) = admit(&|_| {
+            assert!(matches!(
+                admit(&|_| Ok(()))?,
+                AgentCloseAdmission::Accepted(_)
+            ));
+            Err(Error::Conflict("controller already gone"))
+        })
+        .unwrap() else {
+            panic!("only the winner may signal the controller");
+        };
         assert!(wake.has_changed().unwrap());
         let _ = wake.borrow_and_update();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
@@ -2549,6 +2671,10 @@ mod tests {
         };
         assert!(relinquish().unwrap().is_none());
         assert!(relinquish().unwrap().is_none());
+        assert!(matches!(
+            admit(&|_| panic!("replay must not look up a controller")).unwrap(),
+            AgentCloseAdmission::Replay(None)
+        ));
         assert_eq!(
             store.agent_get(&actor, close_origin).unwrap().rev,
             manager.rev + 1
@@ -2776,6 +2902,10 @@ mod tests {
         assert_eq!(edit(&store).unwrap().as_ref(), Some(&latest));
         assert!(matches!(
             store.agent_edit(&actor, &latest.canonical_ref, latest.rev, "not accepted"),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.agent_request_close(&actor, &published.canonical_ref, Some(latest.rev)),
             Err(Error::Denied(_))
         ));
         assert_eq!(writer("active"), 1);

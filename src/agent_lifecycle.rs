@@ -64,6 +64,9 @@ impl RootAgentClose {
     ) -> Result<Self> {
         let canonical_ref = canonical_ref.into();
         let (bound_actor, session, branch, _, _) = owner.bound_peer_scope();
+        if !owner.shares_store(&store) || !store.shares_owner(router.event_store()) {
+            return Err(Error::Denied("Agent close owner belongs to another Store"));
+        }
         if bound_actor != &actor {
             return Err(Error::Denied(
                 "Agent close owner principal differs from durable Agent owner",
@@ -177,6 +180,11 @@ impl HostAgentClose {
         root: Arc<RootAgentClose>,
         router: Arc<agent_jobs::Router>,
     ) -> Result<Self> {
+        if !root.store.shares_owner(&store) || !Arc::ptr_eq(&root.router, &router) {
+            return Err(Error::Denied(
+                "host Agent close route differs from root owner",
+            ));
+        }
         if root.actor != actor {
             return Err(Error::Denied(
                 "host Agent close principal differs from root lifecycle owner",
@@ -214,28 +222,7 @@ impl HostAgentClose {
         BoundAgentDriver::start_with_harness_resolver(agent, selection, self.root.clone(), resolver)
     }
 
-    fn canonical_ref<'a>(&'a self, reference: &'a str) -> Result<&'a str> {
-        if reference == "." {
-            return Ok(self.root.canonical_ref());
-        }
-        let parsed =
-            ExecutionRef::parse(reference).map_err(|_| Error::Denied("invalid Agent close ref"))?;
-        if !parsed.is_canonical() {
-            return Err(Error::Denied(
-                "non-current Agent close requires a canonical Agent ref",
-            ));
-        }
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid Agent close ref"))?;
-        if !resolved.suffix().is_empty() {
-            return Err(Error::Denied("Agent close requires an Agent root ref"));
-        }
-        Ok(reference)
-    }
-
-    pub async fn close(&self, reference: &str, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
-        let canonical = self.canonical_ref(reference)?;
+    fn context(&self) -> Result<aw_host::CallContext<'_>> {
         let project = self
             .root_ref()
             .rsplit_once("/a:")
@@ -243,11 +230,25 @@ impl HostAgentClose {
                 "host Agent close requires a canonical current Agent",
             ))?
             .0;
-        let context =
-            aw_host::CallContext::from_trusted_host(&self.actor, self.root_ref(), project)?;
+        aw_host::CallContext::from_trusted_host(&self.actor, self.root_ref(), project)
+    }
+
+    pub async fn close(&self, reference: &str, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
         self.service
             .agents()
-            .close(&context, canonical, expected_rev, self)
+            .close(&self.context()?, reference, expected_rev, self)
+            .await
+    }
+
+    pub async fn close_keyed(
+        &self,
+        request_id: &str,
+        reference: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<Option<AgentSnapshot>> {
+        self.service
+            .agents()
+            .close_keyed(&self.context()?, request_id, reference, expected_rev, self)
             .await
     }
 }
@@ -259,6 +260,10 @@ impl aw_host::service::AgentCloseRuntime for HostAgentClose {
 
     fn current_agent_ref(&self) -> &str {
         self.root_ref()
+    }
+
+    fn supports_keyed_close(&self, store: &SessionStore) -> bool {
+        self.root.store.shares_owner(store)
     }
 
     async fn close_current(&self, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
@@ -4195,7 +4200,7 @@ mod tests {
         let before_close = store.agent_get(&actor, &canonical).unwrap();
         let refused = tokio::time::timeout(
             Duration::from_secs(3),
-            agents.close(&context, ".", Some(before_close.rev), &close),
+            agents.close_keyed(&context, "parked", ".", Some(before_close.rev), &close),
         )
         .await
         .expect("residual Hook custody must refuse rather than wait for an unowned wake");
@@ -4247,6 +4252,21 @@ mod tests {
             Delivery::Consumed
         ));
         assert_eq!(owner.hook_custody().unwrap(), HookCustody::default());
+        // The original close was admitted but could not settle. Even now
+        // that the gate is clear, replay must not drive the owner again.
+        assert_eq!(
+            close
+                .close_keyed("parked", ".", Some(before_close.rev))
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            AgentLifecycle::Closing
+        );
+        assert!(matches!(
+            close.close_keyed("parked", ".", Some(closing.rev)).await,
+            Err(Error::Conflict(_))
+        ));
         assert!(runtime
             .lock()
             .unwrap()
@@ -4277,7 +4297,11 @@ mod tests {
         assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
         assert!(!router.has_live_owner(&canonical).unwrap());
 
-        let replay = close.close(".", None).await.unwrap();
+        let replay = close
+            .close_keyed("parked", ".", Some(before_close.rev))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);
         assert_eq!(replay.rev, closed.rev);
     }
@@ -4768,13 +4792,15 @@ mod tests {
             HostAgentClose::new(store.clone(), actor.clone(), root_close, router.clone()).unwrap();
         let closing = service
             .agents()
-            .close(
+            .close_keyed(
                 &context,
+                "child-close",
                 &created.canonical_ref,
                 Some(followup_settled.rev),
                 &host_close,
             )
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
         assert_eq!(closing.admission, aw_store::AgentAdmission::Held);
@@ -4792,9 +4818,22 @@ mod tests {
         .expect("activated host Agent close must reach authoritative terminal state");
         assert_eq!(closed.admission, aw_store::AgentAdmission::Held);
         let close_replay = host_close
-            .close(&created.canonical_ref, None)
+            .close_keyed(
+                "child-close",
+                &created.canonical_ref,
+                Some(followup_settled.rev),
+            )
             .await
+            .unwrap()
             .unwrap();
+        assert!(matches!(
+            host_close
+                .close_keyed("child-close", ".", Some(followup_settled.rev))
+                .await,
+            Err(Error::Conflict(
+                "Agent request ID reused with different semantics"
+            ))
+        ));
         assert_eq!(close_replay.lifecycle, AgentLifecycle::Closed);
         assert_eq!(close_replay.rev, closed.rev);
         assert_eq!(calls.load(Ordering::SeqCst), 2);

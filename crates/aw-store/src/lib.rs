@@ -117,8 +117,9 @@ pub use actor_queue::{
     QueueClaim, QueueDriverInput, QueueState, QueueTarget,
 };
 pub use agent_host::{
-    AgentAdmission, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext,
-    AgentCreateRequest, AgentLifecycle, AgentSandboxSelection, AgentSnapshot, AgentStateChange,
+    AgentAdmission, AgentCloseAdmission, AgentCreateAccess, AgentCreateAccessGrant,
+    AgentCreateContext, AgentCreateRequest, AgentLifecycle, AgentSandboxSelection, AgentSnapshot,
+    AgentStateChange,
 };
 pub use agent_input_plan::{
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputMutationOperation,

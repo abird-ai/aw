@@ -119,6 +119,12 @@ pub trait AgentCloseRuntime {
 
     fn current_agent_ref(&self) -> &str;
 
+    /// Keyed admission requires the runtime bound to this exact Store.
+    /// Older runtimes can still own unkeyed close.
+    fn supports_keyed_close(&self, _store: &aw_store::SessionStore) -> bool {
+        false
+    }
+
     fn close_current(
         &self,
         expected_rev: Option<u64>,
@@ -262,60 +268,115 @@ impl Agents<'_> {
         expected_rev: Option<u64>,
         runtime: &R,
     ) -> Result<AgentSnapshot> {
-        let call = context.into().enter()?;
+        self.close_inner(context.into(), reference, expected_rev, runtime, None)
+            .await?
+            .ok_or(Error::Denied("Agent close result is not visible"))
+    }
+
+    /// Admit one authenticated close. Replay observes the original target
+    /// without signalling a controller or retrying cancellation. None is an
+    /// opaque acknowledgement when the snapshot is no longer visible.
+    pub async fn close_keyed<'c, R: AgentCloseRuntime + ?Sized>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request_id: &str,
+        reference: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+    ) -> Result<Option<AgentSnapshot>> {
+        self.close_inner(
+            context.into(),
+            reference,
+            expected_rev,
+            runtime,
+            Some(request_id),
+        )
+        .await
+    }
+
+    async fn close_inner<R: AgentCloseRuntime + ?Sized>(
+        &self,
+        call: ScopedCall<'_>,
+        reference: &str,
+        expected_rev: Option<u64>,
+        runtime: &R,
+        request_id: Option<&str>,
+    ) -> Result<Option<AgentSnapshot>> {
+        let call = call.enter()?;
         let context = call.origin;
-        if runtime.caller() != context.caller
-            || runtime.current_agent_ref() != context.current_agent_ref
-        {
+        let actor = context.caller;
+        let origin = context.current_agent_ref;
+        if runtime.caller() != actor || runtime.current_agent_ref() != origin {
             return Err(Error::Denied(
                 "host Agent close binding differs from the call context",
             ));
         }
-        let canonical = context.resolve_agent(reference)?;
-        // Both current and routed close are authorized before runtime lookup.
-        // Admission still rechecks authority and CAS in the original owner.
-        let current = self.store.host_agent_close_preflight(
-            context.caller,
-            context.current_agent_ref,
-            canonical,
-            expected_rev,
-        )?;
-        let observe = || {
-            self.store
-                .host_agent_get(context.caller, context.current_agent_ref, canonical)
-        };
-        if canonical == runtime.current_agent_ref() {
-            // Origin is this same Agent. Its original runtime admits close and
-            // composes settlement; do not consume the CAS revision beforehand.
+        let target = context.resolve_agent(reference)?;
+        let check_route = |current: &AgentSnapshot| {
             call.check()?;
-            runtime.close_current(expected_rev).await?;
-            return observe();
-        }
-
-        // Already-closed routed Agents require no surviving controller.
-        call.check()?;
+            if target != origin
+                && current.lifecycle != AgentLifecycle::Closed
+                && !runtime.has_close_controller(target)?
+            {
+                return Err(Error::Conflict(
+                    "non-current Agent has no live close controller",
+                ));
+            }
+            call.check()
+        };
+        let observe = || self.store.host_agent_get(actor, origin, target);
+        let current = if let Some(id) = request_id {
+            use aw_store::AgentCloseAdmission;
+            let admitted = self.store.host_agent_request_close_keyed(
+                actor,
+                origin,
+                reference,
+                expected_rev,
+                id,
+                |current| {
+                    if !runtime.supports_keyed_close(self.store) {
+                        return Err(Error::Denied(
+                            "Agent close runtime is not bound to this Store",
+                        ));
+                    }
+                    check_route(current)
+                },
+            )?;
+            match admitted {
+                AgentCloseAdmission::Replay(snapshot) => return Ok(snapshot),
+                AgentCloseAdmission::Accepted(snapshot) => snapshot,
+            }
+        } else {
+            let current =
+                self.store
+                    .host_agent_close_preflight(actor, origin, target, expected_rev)?;
+            check_route(&current)?;
+            current
+        };
         if current.lifecycle == AgentLifecycle::Closed {
-            return Ok(current);
+            return Ok(Some(current));
         }
-        if !runtime.has_close_controller(canonical)? {
-            return Err(Error::Conflict(
-                "non-current Agent has no live close controller",
-            ));
+        if target == origin {
+            // For keyed calls the CAS has already been consumed. Recheck
+            // the admitted revision before the original owner settles.
+            let revision = if request_id.is_some() {
+                Some(current.rev)
+            } else {
+                expected_rev
+            };
+            runtime.close_current(revision).await?;
+            return observe().map(Some);
         }
-
-        call.check()?;
-        self.store.host_agent_request_close(
-            context.caller,
-            context.current_agent_ref,
-            canonical,
-            expected_rev,
-        )?;
-        match runtime.request_close(canonical) {
-            Ok(()) => observe(),
+        if request_id.is_none() {
+            self.store
+                .host_agent_request_close(actor, origin, target, expected_rev)?;
+        }
+        match runtime.request_close(target) {
+            Ok(()) => observe().map(Some),
             Err(error) => {
                 let observed = observe()?;
                 if observed.lifecycle == AgentLifecycle::Closed {
-                    Ok(observed)
+                    Ok(Some(observed))
                 } else {
                     Err(match error {
                         Error::Conflict(_) | Error::Denied(_) => Error::Conflict(

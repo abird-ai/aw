@@ -5730,19 +5730,50 @@ impl aw::headless::AgentInputsPort for StdioAgentInputsPort {
     }
 }
 
-impl aw::headless::AgentClosePort for StdioAgentClosePort {
-    fn apply(&self, reference: &str, expected_rev: Option<u64>) -> Result<serde_json::Value> {
+impl StdioAgentClosePort {
+    fn close(
+        &self,
+        id: Option<&str>,
+        reference: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<serde_json::Value> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(2)
             .build()?;
-        let closed = runtime.block_on(self.inner.close(reference, expected_rev))?;
+        let closed = match id {
+            Some(id) => {
+                let id = format!("rpc:stdio:{id}");
+                let Some(snapshot) =
+                    runtime.block_on(self.inner.close_keyed(&id, reference, expected_rev))?
+                else {
+                    return Ok(serde_json::json!({"status":"prior_invocation"}));
+                };
+                snapshot
+            }
+            None => runtime.block_on(self.inner.close(reference, expected_rev))?,
+        };
         Ok(serde_json::json!({
             "ref":closed.canonical_ref,
             "rev":closed.rev,
             "lifecycle":closed.lifecycle,
             "admission":closed.admission,
         }))
+    }
+}
+
+impl aw::headless::AgentClosePort for StdioAgentClosePort {
+    fn apply(&self, reference: &str, expected_rev: Option<u64>) -> Result<serde_json::Value> {
+        self.close(None, reference, expected_rev)
+    }
+
+    fn apply_keyed(
+        &self,
+        id: &str,
+        reference: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<serde_json::Value> {
+        self.close(Some(id), reference, expected_rev)
     }
 }
 
