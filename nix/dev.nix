@@ -2,6 +2,7 @@
 { native }:
 let
   inherit (native) pkgs rustToolchain;
+  worktree = import ./worktree { inherit pkgs; };
   # Rust/full validation links and executes the no_std consumers. Keep their
   # target and matching linker in development, separate from release compilers.
   validationToolchain = rustToolchain.override (previous: {
@@ -17,7 +18,9 @@ let
 in
 {
   shell = pkgs.mkShell {
+    shellHook = worktree.shellHook;
     packages = [
+      worktree
       validationToolchain
       wasmLinker
       pkgs.rust-analyzer
