@@ -3,7 +3,8 @@
 use super::callback::Callback;
 use aw_agent_core::{
     extension_registry::authoring::ResourceHandle, ComponentVersion, Error, EventKey, EventPayload,
-    ExtensionRegistration, NativeStateKey, Result, StateContract, StateScope,
+    ExtensionRegistration, ExtensionRegistrySnapshot, NativeStateKey, Result, StateContract,
+    StateScope,
 };
 use aw_control::process_extension::{Declaration, Role};
 use std::sync::Arc;
@@ -46,11 +47,50 @@ pub(super) fn validate_selection(definitions: &[Declaration]) -> Result<()> {
     Ok(())
 }
 
+type BindInert<'a> = Box<dyn FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<()> + Send + 'a>;
+
+/// Host-owned declarations staged once alongside a restartable executable
+/// offer. Only use returned keys after successful publication. UI renderers
+/// are executable and selected separately with `install_with_status`.
+pub struct SelectedInertDefinitions<'a> {
+    pub(super) declarations: &'a [Declaration],
+    pub(super) bind: BindInert<'a>,
+}
+
+impl<'a> SelectedInertDefinitions<'a> {
+    pub fn new(
+        declarations: &'a [Declaration],
+        bind: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<()> + Send + 'a,
+    ) -> Self {
+        Self {
+            declarations,
+            bind: Box::new(bind),
+        }
+    }
+}
+
+// Type erasure ends at the original leaf's exact typed lookup. No registry,
+// implementation, mutable value or activation is held by the installation.
+type Check = Box<dyn Fn(&ExtensionRegistrySnapshot) -> Result<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct InertKeys(Arc<[Check]>);
+
+impl InertKeys {
+    pub(super) fn require(&self, snapshot: &ExtensionRegistrySnapshot, count: usize) -> Result<()> {
+        if self.0.len() != count {
+            return Err(Error::Denied("incomplete retained Process definitions"));
+        }
+        self.0.iter().try_for_each(|check| check(snapshot))
+    }
+}
+
 /// One publication stage. Host-selected schemas must match the supplied
 /// Rust types. As with native registration, do not perform effects here.
 pub struct ProcessDefinitions<'a, 'stage> {
     stage: &'a mut ExtensionRegistration<'stage>,
     pending: Vec<Callback>,
+    retained: Option<Vec<Check>>,
     failed: bool,
 }
 
@@ -59,9 +99,11 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         stage: &'a mut ExtensionRegistration<'stage>,
         pending: Vec<Callback>,
         register: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
+        retain: bool,
+    ) -> Result<(T, Option<InertKeys>)> {
         let mut defs = Self {
             stage,
+            retained: retain.then(|| Vec::with_capacity(pending.len())),
             pending,
             failed: false,
         };
@@ -69,7 +111,19 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         if defs.failed || !defs.pending.is_empty() {
             return Err(Error::Denied("incomplete Process definition binding"));
         }
-        Ok(result)
+        Ok((result, defs.retained.map(|checks| InertKeys(checks.into()))))
+    }
+
+    fn retain<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        key: T,
+        check: impl Fn(&ExtensionRegistrySnapshot, &T) -> Result<()> + Send + Sync + 'static,
+    ) -> T {
+        if let Some(checks) = &mut self.retained {
+            let key = key.clone();
+            checks.push(Box::new(move |snapshot| check(snapshot, &key)));
+        }
+        key
     }
 
     fn bind<T>(
@@ -100,9 +154,10 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
 
     /// Event schema only; no publication, subscription or Handler activation.
     pub fn event_type<T: EventPayload>(&mut self, id: &str) -> Result<EventKey<T>> {
-        self.bind(Role::Event, id, |stage, _, version| {
+        let key = self.bind(Role::Event, id, |stage, _, version| {
             stage.event_type(id, version)
-        })
+        })?;
+        Ok(self.retain(key, |s, key| s.event_type(key).map(drop)))
     }
 
     /// Host-owned inert content or reference, not Project approval.
@@ -111,9 +166,10 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         id: &str,
         content: Arc<T>,
     ) -> Result<ResourceHandle<T>> {
-        self.bind(Role::Resource, id, |stage, _, version| {
+        let key = self.bind(Role::Resource, id, |stage, _, version| {
             stage.resource(id, version, content)
-        })
+        })?;
+        Ok(self.retain(key, |s, key| s.resource(key).map(drop)))
     }
 
     /// Original host owner; no mutable value, access, persistence or CAS here.
@@ -122,7 +178,7 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         id: &str,
         owner: Arc<T>,
     ) -> Result<NativeStateKey<T>> {
-        self.bind(Role::State, id, |stage, member, version| {
+        let key = self.bind(Role::State, id, |stage, member, version| {
             let decl = member.declaration();
             let state = decl
                 .state
@@ -142,7 +198,8 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
                 },
                 owner,
             )
-        })
+        })?;
+        Ok(self.retain(key, |s, key| s.state_descriptor(key).map(drop)))
     }
 
     /// One presentation-only renderer, in a host-selected status slot.
@@ -155,13 +212,19 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
 
     /// The host supplies the exact ordinary definition; never a secret.
     #[cfg(feature = "native-ui")]
-    pub fn setting<T: OrdinarySetting>(
+    pub fn setting<T: OrdinarySetting + Clone + 'static>(
         &mut self,
         definition: SettingDefinition,
     ) -> Result<PinnedSetting<T>> {
         let name = definition.name.clone();
-        self.bind(Role::Setting, &name, |stage, _, version| {
+        let key = self.bind(Role::Setting, &name, |stage, _, version| {
             stage.setting(version, definition)
-        })
+        })?;
+        Ok(self.retain(key, |s, key| {
+            s.settings()
+                .retain_definition(key.key())
+                .map(drop)
+                .map_err(|_| Error::Unavailable("Process setting not in snapshot"))
+        }))
     }
 }

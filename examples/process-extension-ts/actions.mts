@@ -4,6 +4,7 @@ import {
   type CallbackPort,
   collectCallbacks,
   defineCallback,
+  type ResultAction,
   serveCallbacks,
   type TypedCallback,
 } from "./callbacks.mts";
@@ -20,11 +21,16 @@ type TextAction = {
 export type TextActions = { name: string; revision: string; actions: readonly TextAction[] };
 export type ActionMember = TextAction | ReturnType<typeof defineAction>;
 
-export function defineAction<T>(action: TypedCallback<T>) {
+type PreparedAction = ReturnType<typeof defineCallback<"action", unknown>>;
+export function defineAction<T, Output>(action: ResultAction<T, Output>): PreparedAction;
+export function defineAction<T>(
+  action: TypedCallback<T> & { result_schema?: never; parseResult?: never },
+): PreparedAction;
+export function defineAction<T, Output>(action: TypedCallback<T> | ResultAction<T, Output>) {
   return defineCallback("action", action);
 }
 
-/** Each Action keeps its typed parser. All results are bounded text. */
+/** Each Action keeps its own parsers. Without a result contract it returns text. */
 export async function serveActions(
   offer: { name: string; revision: string; actions: readonly ReturnType<typeof defineAction>[] },
 ) {

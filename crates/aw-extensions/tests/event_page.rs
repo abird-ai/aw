@@ -445,15 +445,62 @@ async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_pag
     let report: Value = serde_json::from_str(body.get().as_str().unwrap()).unwrap();
     assert_eq!(report["ids"], json!([rows[0]["id"], rows[1]["id"]]));
     assert_eq!(report["total"], 1);
-    assert_eq!(
-        read(
-            EventReadAfter::Checkpoint(report["cursor"].as_str().unwrap().into()),
-            1
-        )
-        .events[0]
-            .data["n"],
-        2
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Summary {
+        cursor: String,
+        ids: Vec<String>,
+        total: i64,
+    }
+    let schema = Body::new(json!({
+        "type":"object", "additionalProperties":false, "required":["cursor","ids","total"],
+        "properties":{
+            "cursor":{"type":"string"},
+            "ids":{"type":"array","items":{"type":"string"},"maxItems":2},
+            "total":{"type":"integer"}
+        }
+    }))
+    .unwrap();
+    // The original text contract is not an object contract, even if its text contains JSON.
+    assert!(matches!(
+        total
+            .invoke_typed::<Summary>(ctx(2), after(), &schema)
+            .await,
+        Err(aw_agent_core::Error::Denied(
+            "Action result schema differs from selection"
+        ))
+    ));
+    assert!(total.is_available());
+
+    let options = node_offer(
+        "counts",
+        "demo.6",
+        "event-counts.mts",
+        Some("--typed-total"),
     );
+    let keys = install_process_actions(&registry, registry.revision().unwrap(), &options)
+        .await
+        .unwrap();
+    let summary = registry.snapshot().unwrap().action(&keys[0]).unwrap();
+    assert!(matches!(
+        summary
+            .invoke_typed::<Summary>(ctx(1), after(), &schema)
+            .await,
+        Ok(Err(Fault::PermissionDenied))
+    ));
+    let typed: Summary = summary
+        .invoke_typed(ctx(2), after(), &schema)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["ids"], json!(typed.ids));
+    assert_eq!(report["total"], typed.total);
+    // Separate reads salt their opaque checkpoints independently.
+    let next = |cursor| read(EventReadAfter::Checkpoint(cursor), 1).events.remove(0);
+    let third = next(typed.cursor);
+    assert_eq!(third.data["n"], 2);
+    assert_eq!(third.id, next(report["cursor"].as_str().unwrap().into()).id);
 }
 
 #[tokio::test]

@@ -75,6 +75,9 @@ pub(super) async fn describe(
     let frame = timeout_at(deadline, io.exchange(&bytes, deadline))
         .await
         .map_err(|_| Error::Timeout)??;
+    if !io.reader.buffer().is_empty() {
+        return Err(Error::Protocol("unsolicited extension output"));
+    }
     let Answer::Manifest(manifest) = Reply::decode_for(&request, &frame)
         .map_err(|_| Error::Protocol("invalid ABI 3 describe reply"))?
     else {
@@ -120,7 +123,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_describe_checks_the_whole_offer_without_enabling_callbacks() {
         // The child only answers the selected ABI, first host ID and extension.
-        let program = r#"IFS= read -r req && test "$req" = '{"v":3,"id":"h:1","method":"describe","params":{"extension":"review"}}' && printf '%s\n' "$1""#;
+        let program = r#"IFS= read -r req && test "$req" = '{"v":3,"id":"h:1","method":"describe","params":{"extension":"review"}}' && printf '%s\n%s' "$1" "$2""#;
         let options = |frame: &Value| Options {
             abi: Some(DEFINITION_ABI),
             processes: vec!["review=/bin/sh".into()],
@@ -143,6 +146,12 @@ mod tests {
             selected.parsed().is_err(),
             "not eligible for ABI 2 attachment"
         );
+        let mut unsolicited = selected.clone();
+        unsolicited.child_args.push("review={".into());
+        assert!(matches!(
+            inspect_definitions(&unsolicited).await,
+            Err(Error::Protocol("unsolicited extension output"))
+        ));
         let mut with_grant = selected;
         with_grant.extension_tool_allow.push("review:echo".into());
         assert!(matches!(

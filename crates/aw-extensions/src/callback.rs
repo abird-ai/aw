@@ -93,10 +93,17 @@ pub(super) fn fault_frame(id: Token, error: Fault) -> Result<Vec<u8>> {
 }
 
 pub(super) struct Callback {
-    client: Arc<Client>,
+    pub(super) client: Arc<Client>,
     declaration: Declaration,
     input: jsonschema::Validator,
     result: jsonschema::Validator,
+}
+
+/// Selected namespace and any host-only registration work for this
+/// publication. A fresh handshake never supplies native definitions.
+pub(super) struct Package<'a> {
+    pub(super) id: String,
+    pub(super) inert: Option<super::SelectedInertDefinitions<'a>>,
 }
 
 pub(super) async fn prepare_callbacks(
@@ -105,7 +112,7 @@ pub(super) async fn prepare_callbacks(
     options: &Options,
     selected_owner: Option<&Token>,
     definitions: &[Declaration],
-) -> Result<(String, Vec<Callback>)> {
+) -> Result<(Package<'static>, Vec<Callback>)> {
     let mut specs = discovery::definition_specs(options)?;
     if specs.len() != 1 {
         return Err(Error::Denied("select one pinned callback process"));
@@ -140,7 +147,13 @@ pub(super) async fn prepare_callbacks(
             result,
         })
         .collect();
-    Ok((spec.id, callbacks))
+    Ok((
+        Package {
+            id: spec.id,
+            inert: None,
+        },
+        callbacks,
+    ))
 }
 
 impl Callback {
@@ -174,15 +187,16 @@ impl Callback {
         call: ScopedProcessInvocation<'_>,
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
-        self.invoke_inner(call, input, None).await
+        self.invoke_inner(call, input, None, Ok).await
     }
 
-    pub(super) async fn invoke_inner(
+    pub(super) async fn invoke_inner<T>(
         &self,
         mut call: ScopedProcessInvocation<'_>,
         input: Body,
         read: Option<Box<super::tool_call::ReadCall<'_, '_>>>,
-    ) -> Result<std::result::Result<Body, Fault>> {
+        decode: impl FnOnce(Body) -> Result<T>,
+    ) -> Result<std::result::Result<T, Fault>> {
         let ctx = &mut call.base;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -251,16 +265,17 @@ impl Callback {
         let bytes = discovery::frame(&request)?;
         frame.available()?;
         let mut sent = self.client.dispatch(&mut slot, id, ctx.deadline)?;
-        let io = sent
-            .io
-            .as_mut()
-            .ok_or(Error::Unavailable("callback process unavailable"))?;
+        let io = sent.connection()?;
         let deadline = ctx.deadline;
         let cancel = ctx.cancellation;
         let drive = frame.run(self.drive(io, call, &request, bytes, read));
         let answer = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             answer = timeout_at(deadline, drive) => answer.map_err(|_| Error::Timeout)??,
+        };
+        let answer = match answer {
+            Ok(body) => Ok(decode(body)?),
+            Err(fault) => Err(fault),
         };
         frame.available()?;
         // Preserve a correlated unknown outcome for inspection, but do not

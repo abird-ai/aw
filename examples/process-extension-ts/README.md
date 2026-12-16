@@ -47,8 +47,8 @@ aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
 [`agent.mts`](agent.mts) combines `defineAgentTool`, `defineAgentGate` and a
 same-ID Action in one `serveMembers` offer. Use a synchronous parser before
 `run`. A Tool takes an object and returns bounded text. A gate returns exactly
-`"allow"` or `"veto"`. No ports are available to either. The Action is a
-separate host callback, not an implicit model Tool.
+`"allow"` or `"veto"`. These two helpers request no ports. The Action
+is a separate host callback, not an implicit model Tool.
 
 `run(value, clock)` can consult `clock.remainingMs()` on a Tool, gate,
 View or status renderer. Actions and Handlers expose the same method on
@@ -62,6 +62,13 @@ limits come from the Agent and cannot extend the enclosing Turn.
   local ID. Parse exactly `{title, lifecycle, admission}` from an authorized
   host read. Return presentation text (≤32 KiB encoded), with no ports or
   effect. A View failure does not hide the Agent snapshot.
+- `--with-tool-gates` (`scribe@demo.3`) uses `defineToolGate` on proposals
+  and results. Ask once for the host-selected view via `tools.registered()`,
+  `tools.callable()` or `tools.visible()`. The example asks for visible pins.
+  Its `definePromptFilter` gets only `visible()` and `setVisible(pins)`.
+  For `quiet`, it hides the scoped Tool for one Prompt without revoking it.
+  These callbacks need [explicit Agent bindings](../../.agents/docs/SDK.md#bind-abi-3-tools-agent-gates-and-views-from-a-rust-host).
+  Neither helper can call Tools.
 - The [host](../../crates/aw-extensions/tests/agent_members.rs) selects the
   whole offer, then binds gates and grants the qualified Tool independently.
   A Prompt veto precedes inference. A result veto cannot undo execution.
@@ -76,6 +83,24 @@ callback nested in another Process gets a fresh invocation, not the
 outer ports. Its requests count against all enclosing budgets. The SDK
 does not let the peer select another Action or retry on loss.
 
+Keep stdout open and write only protocol frames. The host treats EOF or
+unsolicited bytes between calls as loss of the connection for **all**
+members, even if the Process stays alive. A valid prior reply still stands.
+Await each `ctx.*` request before starting another or returning.
+A synchronous return closes the context before queued microtasks run.
+The SDK numbers child requests across the connection, not per callback:
+fault replies echo only the ID, so a duplicate from an earlier callback
+cannot settle a later request.
+
+Do not cache a port Promise across callbacks. Only the current request's
+refusal can be returned as that refusal. Throwing an earlier rejection
+returns `unknown_outcome` and ends dispatch, including queued work.
+The [Rust host](../../.agents/docs/SDK.md#restart-one-retired-abi-3-member-set)
+can explicitly restart a retired executable offer; the new connection
+describes every member again and inherits no invocation or grant.
+A `defineStatus` renderer can restart with executable siblings in the
+original host-selected slot. The host must bind Actions separately.
+
 [`greet.mts`](greet.mts) uses [`defineTextAction`](actions.mts) with [`serveMembers`](callbacks.mts). Its `hello` Action accepts and returns text. During a callback it may ask `ctx.settings.get("greeting")`; the author cannot choose the invocation scope, expand the budget, or read host configuration. The Rust host must install the pinned offer and explicitly release the key and value for this call. Without that release the host returns `permission_denied`; no automatic retry. A thrown callback with uncertain effects ends the connection. Stock `aw extension` only describes this peer.
 
 Pass `--definitions` (`greeter=demo.2`) for the same Action alongside
@@ -86,6 +111,10 @@ full UI context. Return one plain line (≤4096 UTF-8 bytes, no controls or
 bidi overrides). The host chooses the slot and supplies the Resource,
 Event codec, ordinary Setting definition and Agent-local State owner.
 The same local ID for the UI and Action does not bind or run the Action.
+The Rust fixture uses `SelectedInertDefinitions` to keep the four host
+registrations across restart. The new Action and renderer need a new
+binding. An identical Event reinstalled by the host is a different key
+and prevents the next restart.
 
 ```sh
 AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --features native-ui \
@@ -163,7 +192,21 @@ a read port, checkpoint or Handler receipt cannot authorize it.
 After a lost result, inspect the original host operation rather than
 running the Action again.
 
-For typed Action input, use `defineAction({ id, revision, contract_version, requested_ports, input_schema, parse, run })` and pass the definitions to `serveActions`. Each `run` receives its own parser’s result. The host checks the advertised schema before dispatch; the SDK requires the author’s parser to finish synchronously before `run`. Results are still text.
+For typed Action input, use `defineAction({ id, revision, contract_version, requested_ports, input_schema, parse, run })` and pass the definitions to `serveActions`. Each `run` receives its own parser’s result. The host checks the advertised schema before dispatch; the SDK requires the author’s parser to finish synchronously before `run`. Results default to text.
+
+For typed output, see [`event-counts.mts --typed-total`](event-counts.mts)
+(`counts=demo.6`). The `summary` Action returns `{cursor, ids, total}`
+directly, not JSON inside a string. Pair `result_schema` with a synchronous
+`parseResult(value)` that validates and returns plain JSON. Its return
+type sets what `run` must produce. JavaScript uses the same runtime
+parser. The trusted Rust host can [select the schema and decode a
+struct](../../.agents/docs/SDK.md#invoke-a-pinned-abi-3-action).
+
+The SDK closes the ports before checking output. Use finite numbers,
+safe integers and bounded JSON (128 KiB encoded, depth 32, 4096 values).
+A failed or pending result parser means `unknown_outcome`, not an input
+error. The peer stops without running queued work. A valid summary still
+requires an explicit Event page release; its cursor grants no more reads.
 
 `event-counts.mts --page-size` (`counts=demo.2`) serves both `read(checkpoint)` and `page({after, limit})`. The latter requests at most 256 rows, but the host’s release may allow fewer. A request above that release gets `permission_denied`; a page too large for the wire gets `limit_exceeded`, not a partial page. To read fewer rows after a refusal, the host must explicitly release the starting checkpoint again.
 

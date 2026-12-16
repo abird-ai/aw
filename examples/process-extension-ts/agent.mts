@@ -1,5 +1,13 @@
 // Trusted ABI 3 peer. One Tool, three independent gate selections and a host-only Action.
-import { defineAgentGate, defineAgentTool, defineAgentView, serveMembers } from "./callbacks.mts";
+import {
+  defineAgentGate,
+  defineAgentTool,
+  defineAgentView,
+  definePromptFilter,
+  defineToolGate,
+  serveMembers,
+} from "./callbacks.mts";
+import type { DefinitionPin } from "./discovery.mts";
 import { defineTextAction } from "./actions.mts";
 import { check, fields } from "./stdio.mts";
 
@@ -21,29 +29,61 @@ const views = process.argv.includes("--with-view")
   })]
   : [];
 
+const scoped = process.argv.includes("--with-tool-gates");
+const prompt = {
+  ...version,
+  id: "prompt",
+  input_schema: object,
+  parse(value: unknown) {
+    const { prompt } = fields(value, "prompt");
+    check(typeof prompt === "string");
+    return prompt;
+  },
+};
+const proposal = {
+  ...version,
+  id: "proposal",
+  input_schema: object,
+  parse: (value: unknown) => fields(value, "tool", "id"),
+};
+const result = {
+  ...version,
+  id: "result",
+  input_schema: object,
+  parse: (value: unknown) => fields(value, "tool", "id", "is_error", "truncated"),
+};
+const count = (pin: DefinitionPin<"tool">) =>
+  pin.owner === "scribe" && pin.id === "count" && pin.revision === "r1" && pin.contract_version === 1;
+
 await serveMembers({
   name: "scribe",
-  revision: views.length ? "demo.2" : "demo.1",
+  revision: scoped ? "demo.3" : views.length ? "demo.2" : "demo.1",
   members: [
     ...views,
-    defineAgentGate("prompt_hook", {
-      ...version,
-      id: "prompt",
-      input_schema: object,
-      parse(value) {
-        const { prompt } = fields(value, "prompt");
-        check(typeof prompt === "string");
-        return prompt;
-      },
-      run: (prompt) => prompt === "block" ? "veto" : "allow",
-    }),
-    defineAgentGate("tool_call_hook", {
-      ...version,
-      id: "proposal",
-      input_schema: object,
-      parse: (value) => fields(value, "tool", "id"),
-      run: ({ tool, id }) => tool === "ext__scribe__count" && id !== "decline" ? "allow" : "veto",
-    }),
+    scoped
+      ? definePromptFilter({
+        ...prompt,
+        async run(input, { tools }) {
+          if (!(await tools.visible()).some(count)) return "veto";
+          if (input === "quiet") await tools.setVisible([]);
+          return "allow";
+        },
+      })
+      : defineAgentGate("prompt_hook", {
+        ...prompt,
+        run: (input) => input === "block" ? "veto" : "allow",
+      }),
+    scoped
+      ? defineToolGate("tool_call_hook", {
+        ...proposal,
+        async run({ tool }, { tools }) {
+          return tool === "ext__scribe__count" && (await tools.visible()).some(count) ? "allow" : "veto";
+        },
+      })
+      : defineAgentGate("tool_call_hook", {
+        ...proposal,
+        run: ({ tool, id }) => tool === "ext__scribe__count" && id !== "decline" ? "allow" : "veto",
+      }),
     defineAgentTool({
       ...version,
       id: "count",
@@ -63,16 +103,22 @@ await serveMembers({
         return String(Array.from(text).length);
       },
     }),
-    defineAgentGate("tool_result_hook", {
-      ...version,
-      id: "result",
-      input_schema: object,
-      parse: (value) => fields(value, "tool", "id", "is_error", "truncated"),
-      run({ is_error, truncated }) {
-        if (!is_error && !truncated) completed++;
-        return "allow";
-      },
-    }),
+    scoped
+      ? defineToolGate("tool_result_hook", {
+        ...result,
+        async run({ is_error, truncated }, { tools }) {
+          if (!(await tools.visible()).some(count)) return "veto";
+          if (!is_error && !truncated) completed++;
+          return "allow";
+        },
+      })
+      : defineAgentGate("tool_result_hook", {
+        ...result,
+        run({ is_error, truncated }) {
+          if (!is_error && !truncated) completed++;
+          return "allow";
+        },
+      }),
     defineTextAction({
       ...version,
       id: "count",

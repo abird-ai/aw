@@ -12,6 +12,10 @@ while IFS= read -r root; do
     key=tone
     reqid=c:1
     case $root in
+        *'"input":"trailing-output"'*)
+            # Only the first result belongs to an actual callback.
+            printf '{"v":3,"id":"%s","ok":true,"result":"original"}\n{"v":3,"id":"h:3","ok":true,"result":"unsolicited"}\n' "$host"
+            continue;;
         *'"input":"exit-without-reply"'*) exit 0;;
         *'"input":"wait"'*) IFS= read -r ignored; exit 1;;
         *'"input":"stale"'*) scope=$previous;;

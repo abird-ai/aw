@@ -35,7 +35,7 @@ pub async fn install_process_actions(
             "Action installation needs an Action-only offer",
         ));
     }
-    registry.register(&owner, Some(expected_revision), |stage| {
+    registry.register(&owner.id, Some(expected_revision), |stage| {
         callbacks
             .into_iter()
             .map(|callback| stage_action(stage, callback))
@@ -76,6 +76,26 @@ impl ProcessAction {
         input: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
         self.0.invoke(ctx.into(), input).await
+    }
+
+    /// Require the host's exact result schema before releasing input. Decode
+    /// the validated return before this Process can accept another call. A
+    /// codec mismatch retires the connection; inspect any effects, never retry.
+    pub async fn invoke_typed<'a, T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: impl Into<ScopedProcessInvocation<'a>>,
+        input: Body,
+        result_schema: &Body,
+    ) -> Result<std::result::Result<T, Fault>> {
+        if self.0.declaration().result_schema != *result_schema {
+            return Err(Error::Denied("Action result schema differs from selection"));
+        }
+        self.0
+            .invoke_inner(ctx.into(), input, None, |body| {
+                serde_json::from_value(body.into_value())
+                    .map_err(|_| Error::Protocol("Action result fails host decoding"))
+            })
+            .await
     }
 
     /// Lend one lazy stop request to this standalone Action. The trusted
@@ -129,7 +149,9 @@ impl ProcessAction {
         });
         call.bind_caller(&port.context().actor)?;
         let (read, input) = super::tool_call::ReadCall::prepare(port, request).await?;
-        self.0.invoke_inner(call, input, Some(Box::new(read))).await
+        self.0
+            .invoke_inner(call, input, Some(Box::new(read)), Ok)
+            .await
     }
 
     /// Release one target model name as Action input and authorize one
@@ -172,13 +194,10 @@ impl ProcessAction {
         visibility: aw_agent_core::NativeToolVisibility<'a>,
     ) -> Result<std::result::Result<Body, Fault>> {
         let ports = &self.0.declaration().requested_ports;
-        if ctx.setting.is_some()
-            || ctx.nested_calls == 0
-            || !ports.contains(&Port::ToolsSetVisible)
-            || !visibility.matches_inspection(inspection)
+        if ctx.setting.is_some() || ctx.nested_calls == 0 || !ports.contains(&Port::ToolsSetVisible)
         {
             return Err(Error::Denied(
-                "Tool visibility requires matching Prompt scopes and Action port",
+                "Tool visibility requires an Action port and call credit without settings",
             ));
         }
         let mut call = ScopedProcessInvocation::from(ctx);

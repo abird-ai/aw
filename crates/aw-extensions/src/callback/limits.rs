@@ -50,13 +50,14 @@ impl Frame {
     }
 
     pub(super) fn available(&self) -> Result<u16> {
+        let now = Instant::now();
         let mut available = u16::MAX;
         let mut next = Some(self);
         while let Some(frame) = next {
             if frame.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if Instant::now() >= frame.deadline {
+            if now >= frame.deadline {
                 return Err(Error::Timeout);
             }
             available = available.min(frame.remaining.load(Ordering::Relaxed));
@@ -104,6 +105,9 @@ impl Frame {
             if !original {
                 return Poll::Ready(Err(Error::Denied("callback parent expired")));
             }
+            // timeout_at polls work first. Do not resume a suspended host
+            // call or transport exchange when its scope has already expired.
+            self.available()?;
             work.as_mut().poll(cx)
         })
         .await

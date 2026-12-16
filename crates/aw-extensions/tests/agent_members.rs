@@ -35,9 +35,15 @@ impl Provider for Propose {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            let mut reply = ModelReply::default();
+            if messages.last().unwrap().content == "quiet" {
+                assert!(tools.is_empty());
+                sink("quiet")?;
+                reply.meta.finish_reason = "stop".into();
+                return Ok(reply);
+            }
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, NAME);
-            let mut reply = ModelReply::default();
             if messages.last().unwrap().role == Role::Tool {
                 sink("done")?;
                 reply.meta.finish_reason = "stop".into();
@@ -132,11 +138,199 @@ async fn process_budgets_follow_each_agents_hook_tool_and_turn_limits() -> Resul
 
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
-async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() -> Result<()> {
+async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member() -> Result<()> {
+    use aw_control::process_extension::{Fault, PublicSetting};
+    use aw_extensions::{ProcessInstallation, ReleasedSetting};
+
     let opts = Options {
         abi: Some(3),
         processes: vec![format!("scribe={}", std::env::var("AW_NODE").unwrap())],
-        pins: vec!["scribe=demo.2".into()],
+        pins: vec!["scribe=restart".into()],
+        child_args: vec![
+            concat!(
+                "scribe=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/process-extension-ts/sdk.test.mjs"
+            )
+            .into(),
+            "scribe=restart-probe".into(),
+            #[cfg(feature = "native-ui")]
+            "scribe=--status".into(),
+        ],
+        ..Default::default()
+    };
+    let epoch = |n: u64| std::num::NonZeroU64::new(n);
+    let mut root = ExtensionRegistry::new();
+    let tools = [pin(Member::Tool, "count")];
+    let selection = SelectedProcessMembers {
+        tools: Some((epoch(7).unwrap(), &tools)),
+        hooks: &[pin(Member::PromptHook, "prompt")],
+        actions: &[pin(Member::Action, "count")],
+        agent_views: &[pin(Member::View, "count")],
+        ..Default::default()
+    };
+    #[cfg(not(feature = "native-ui"))]
+    let original = ProcessInstallation::install(&root, 0, &opts, selection).await?;
+    #[cfg(feature = "native-ui")]
+    use aw_agent_core::extension_registry::authoring::ui::Slot;
+    #[cfg(feature = "native-ui")]
+    let (original, binding) = {
+        let status = aw_control::process_extension::Declaration {
+            definition: pin(Member::Ui, "count"),
+            input_schema: Body::new(json!({"type":"object"})).unwrap(),
+            result_schema: Body::new(json!({"type":"string"})).unwrap(),
+            requested_ports: vec![],
+            state: None,
+        };
+        let original = ProcessInstallation::install_with_status(
+            &root,
+            0,
+            &opts,
+            selection,
+            &status,
+            Slot::RightStatus,
+        )
+        .await?;
+        let binding = root.snapshot()?.bind_ui_action(
+            original.status().unwrap().key(),
+            &original.members().callbacks.actions[0],
+        )?;
+        (original, binding)
+    };
+    let old = original.members();
+    let make = || Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build();
+    let mut agent = make()?;
+    root.bind_agent_set(&mut agent, &old.tools, &old.hooks)?;
+    assert!(matches!(
+        original.restart(&mut root, 1, &opts, epoch(8)).await,
+        Err(Error::Conflict(_))
+    ));
+    let token = CancellationToken::new();
+    let invoke = |setting| ProcessInvocation {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation: &token,
+        nested_calls: 1,
+        setting,
+    };
+    let input = || Body::new(json!("")).unwrap();
+    let action = root.snapshot()?.action(&old.callbacks.actions[0])?;
+    assert_eq!(
+        action.invoke(invoke(None), input()).await?.unwrap_err(),
+        Fault::PermissionDenied
+    );
+    assert!(!original.retired()?);
+    // Reusing the previous rejection is not a refusal of the new invocation.
+    assert_eq!(
+        action.invoke(invoke(None), input()).await?.unwrap_err(),
+        Fault::UnknownOutcome
+    );
+    assert!(original.retired()?);
+    drop(action);
+    assert!(matches!(
+        original.restart(&mut root, 1, &opts, epoch(7)).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        original.restart(&mut root, 1, &opts, epoch(8)).await,
+        Err(Error::Conflict(_))
+    ));
+    drop(agent);
+    let mut changed = opts.clone();
+    changed.child_args.push("scribe=--changed".into());
+    assert!(matches!(
+        original.restart(&mut root, 1, &changed, epoch(8)).await,
+        Err(Error::Denied(
+            "Process declaration differs from host contract"
+        ))
+    ));
+    #[cfg(feature = "native-ui")]
+    {
+        let mut missing = opts.clone();
+        missing.child_args.retain(|a| a != "scribe=--status");
+        assert!(matches!(
+            original.restart(&mut root, 1, &missing, epoch(8)).await,
+            Err(Error::Denied("selected Process declaration missing"))
+        ));
+        root.snapshot()?.bound_action(&binding)?;
+    }
+    let neighbor = root.register("other", Some(1), |r| r.event_type::<u8>("note", 1))?;
+    assert!(matches!(
+        original.restart(&mut root, 1, &opts, epoch(8)).await,
+        Err(Error::Conflict(_))
+    ));
+    let mut reordered = opts.clone();
+    reordered.child_args.push("scribe=--reverse".into());
+    let fresh = original.restart(&mut root, 2, &reordered, epoch(8)).await?;
+    let current = root.snapshot()?;
+    assert_eq!(current.revision(), 3);
+    current.event_type(&neighbor)?;
+    assert!(current.tool_spec(&old.tools[0]).is_err());
+    assert!(current.hook(&old.hooks[0]).is_err());
+    assert!(current.view(&old.agent_views[0]).is_err());
+    assert!(current.action(&old.callbacks.actions[0]).is_err());
+    let members = fresh.members();
+    #[cfg(feature = "native-ui")]
+    {
+        assert!(current
+            .require_ui(original.status().unwrap().key())
+            .is_err());
+        assert!(current.bound_action(&binding).is_err());
+        let status = fresh.status().unwrap();
+        let request = || aw_extensions::ProcessStatusRequest {
+            status: "fresh".into(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: token.clone(),
+        };
+        assert!(root
+            .project_status(status, Slot::LeftStatus, request())
+            .await
+            .is_err());
+        let line = root
+            .project_status(status, Slot::RightStatus, request())
+            .await?;
+        assert_eq!(line.spans[0].text, "right-status: fresh");
+    }
+    current.view(&members.agent_views[0])?;
+    let tone = ReleasedSetting {
+        key: Token::new("tone").unwrap(),
+        value: Some(PublicSetting::Text("brief".into())),
+    };
+    let action = current.action(&members.callbacks.actions[0])?;
+    assert_eq!(
+        action
+            .invoke(invoke(Some(&tone)), input())
+            .await?
+            .unwrap()
+            .get(),
+        "brief"
+    );
+    let mut agent = make()?;
+    root.bind_agent_set(&mut agent, &members.tools, &members.hooks)?;
+    assert!(agent.tool_specs().is_empty());
+    let source = |n| ToolSource::new(SourceKind::Extension, "scribe", n);
+    assert!(agent
+        .permit_registered_source_tool(agent.actor().clone(), NAME, &source(7)?)
+        .is_err());
+    agent.permit_registered_source_tool(agent.actor().clone(), NAME, &source(8)?)?;
+    assert_eq!(
+        agent
+            .prompt("measure", pending(), |_| Ok(()))
+            .await?
+            .tool_records[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .content,
+        "fresh"
+    );
+    Ok(())
+}
+
+fn scribe(revision: &str, option: &str) -> Options {
+    Options {
+        abi: Some(3),
+        processes: vec![format!("scribe={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec![format!("scribe={revision}")],
         child_args: vec![
             concat!(
                 "scribe=",
@@ -144,10 +338,111 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
                 "/../../examples/process-extension-ts/agent.mts"
             )
             .into(),
-            "scribe=--with-view".into(),
+            format!("scribe={option}"),
         ],
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn tool_gates_require_explicit_scopes_and_narrow_only_the_current_prompt() -> Result<()> {
+    use aw_control::process_extension::ToolView;
+
+    let root = ExtensionRegistry::new();
+    let set = install_process_members(
+        &root,
+        0,
+        &scribe("demo.3", "--with-tool-gates"),
+        SelectedProcessMembers {
+            tools: Some((7.try_into().unwrap(), &[pin(Member::Tool, "count")])),
+            hooks: &[
+                pin(Member::PromptHook, "prompt"),
+                pin(Member::ToolCallHook, "proposal"),
+                pin(Member::ToolResultHook, "result"),
+            ],
+            actions: &[pin(Member::Action, "count")],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let make = || Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build();
+    let mut bare = make()?;
+    root.bind_agent_set(&mut bare, &set.tools, &set.hooks)?;
+    assert!(matches!(
+        bare.prompt("measure", pending(), |_| Ok(())).await,
+        Err(Error::Denied("Process gate requires explicit Tool binding"))
+    ));
+
+    let mut agent = make()?;
+    root.bind_tool(&set.tools[0], &mut agent)?;
+    let authority = agent.tool_binding_authority();
+    let inspect = || authority.select_tools(&[NAME]);
+    let restrict = || authority.authorize_tool_visibility(&[NAME]).map(Some);
+    let root_view = root.snapshot()?;
+    let prompt = root_view.hook(&set.hooks[0])?;
+    let visible = ToolView::Visible;
+    // Same Actor, names, registrations and Process; different Agent owner.
+    let foreign = bare
+        .tool_binding_authority()
+        .authorize_tool_visibility(&[NAME])?;
+    assert!(prompt
+        .bind_tools(&mut agent, inspect()?, visible, Some(foreign))
+        .is_err());
+    assert!(prompt
+        .bind_tools(&mut agent, inspect()?, visible, None)
+        .is_err());
+    assert!(prompt
+        .bind_tools(&mut agent, inspect()?, ToolView::Callable, restrict()?)
+        .is_err());
+    prompt.bind_tools(&mut agent, inspect()?, visible, restrict()?)?;
+    for key in &set.hooks[1..] {
+        let gate = root_view.hook(key)?;
+        assert!(gate
+            .bind_tools(&mut agent, inspect()?, visible, restrict()?)
+            .is_err());
+        gate.bind_tools(&mut agent, inspect()?, visible, None)?;
+    }
+    let actor = agent.actor().clone();
+    let source = ToolSource::new(SourceKind::Extension, "scribe", 7)?;
+    assert!(matches!(
+        agent.prompt("measure", pending(), |_| Ok(())).await,
+        Err(Error::Denied("Process Agent Hook veto"))
+    ));
+    agent.permit_registered_source_tool(actor.clone(), NAME, &source)?;
+    let quiet = agent.prompt("quiet", pending(), |_| Ok(())).await?;
+    assert_eq!(quiet.answer, "quiet");
+    assert!(quiet.tool_records.is_empty());
+    assert_eq!(agent.tool_specs().len(), 1);
+    let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.answer, "done");
+    assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
+    agent.revoke_registered_source_tool(&actor, NAME, &source)?;
+    assert!(matches!(
+        agent.prompt("measure", pending(), |_| Ok(())).await,
+        Err(Error::Denied("Process Agent Hook veto"))
+    ));
+    let action = root_view.action(&set.callbacks.actions[0])?;
+    let token = CancellationToken::new();
+    let counts = action
+        .invoke(
+            ProcessInvocation {
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancellation: &token,
+                nested_calls: 0,
+                setting: None,
+            },
+            Body::new(json!("")).unwrap(),
+        )
+        .await?;
+    assert_eq!(counts.unwrap().get(), "1/1");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
+async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() -> Result<()> {
+    let opts = scribe("demo.2", "--with-view");
     let mut root = ExtensionRegistry::new();
     let views = [pin(Member::View, "count")];
     let tools = [pin(Member::Tool, "count")];

@@ -1,4 +1,4 @@
-// ABI 3 callbacks with bounded text results. Not an Event reader, receipt store or ACK port.
+// ABI 3 callbacks with bounded results. Not an Event reader, receipt store or ACK port.
 import { Buffer } from "node:buffer";
 import {
   answerDescribe,
@@ -7,6 +7,7 @@ import {
   type DefinitionPin,
   hostId,
   type InertDefinition,
+  MAX_REQUEST_ID,
   prepareOffer,
   readPin,
   token,
@@ -19,6 +20,7 @@ import {
   object,
   type ObjectValue,
   parsedSync,
+  resultBody,
   writeFrame,
 } from "./stdio.mts";
 
@@ -39,8 +41,17 @@ const actionPorts = [
   "process_control",
 ] as const;
 export type CallbackPort = CallbackReadPort | typeof actionPorts[number];
-function supports(role: string, port: unknown): port is CallbackPort {
-  return supportedReadPort(port) || (role === "action" && actionPorts.some((p) => p === port));
+function supports(role: string, ports: readonly unknown[]): boolean {
+  if (role === "tool" || role === "view" || role === "ui") return ports.length === 0;
+  if (gate(role)) {
+    return ports.length === 0 ||
+      (ports.includes("tools_inspect") &&
+        ports.every((p) => p === "tools_inspect" || (role === "prompt_hook" && p === "tools_set_visible")));
+  }
+  return (role === "action" || role === "event_handler") &&
+    ports.every((port) =>
+      supportedReadPort(port) || (role === "action" && actionPorts.some((p) => p === port))
+    );
 }
 function uiText(value: string): string {
   check(
@@ -107,18 +118,24 @@ function scalar(value: unknown): Scalar {
   return value;
 }
 
-type Run = (ctx: CallbackContext) => string | Promise<string>;
+type Run = ((ctx: CallbackContext) => unknown) & { parseResult?: (output: unknown) => unknown };
 export type Prepare = (id: string, input: unknown) => Run;
 
 /** A pure synchronous parser checks the released input before run can use any ports. */
-export type TypedCallback<T> = {
+export type TypedCallback<T, Output = string> = {
   id: string;
   revision: string;
   contract_version: number;
   requested_ports: readonly CallbackPort[];
   input_schema: ObjectValue | boolean;
   parse: (released: unknown) => T;
-  run: (input: T, ctx: CallbackContext) => string | Promise<string>;
+  run: (input: T, ctx: CallbackContext) => Output | Promise<Output>;
+};
+
+/** Only Actions can opt out of the fixed result contract for their role. */
+export type ResultAction<T, Output> = TypedCallback<T, NoInfer<Output>> & {
+  result_schema: ObjectValue | boolean;
+  parseResult: (output: unknown) => Output;
 };
 
 type Gate = "prompt_hook" | "tool_call_hook" | "tool_result_hook";
@@ -128,12 +145,28 @@ function gate(role: string): role is Gate {
   return role === "prompt_hook" || role === "tool_call_hook" || role === "tool_result_hook";
 }
 
-export function defineCallback<R extends CallbackRole, T>(role: R, callback: TypedCallback<T>) {
-  fields(callback, "id", "revision", "contract_version", "requested_ports", "input_schema", "parse", "run");
+export function defineCallback<R extends CallbackRole, T, Output = string>(
+  role: R,
+  callback: TypedCallback<T> | ResultAction<T, Output>,
+) {
+  const typed = "result_schema" in callback;
+  fields(
+    callback,
+    "id",
+    "revision",
+    "contract_version",
+    "requested_ports",
+    "input_schema",
+    "parse",
+    "run",
+    ...typed ? ["result_schema", "parseResult"] : [],
+  );
+  const parseResult = typed ? callback.parseResult : undefined;
+  if (typed) check(role === "action" && typeof parseResult === "function");
   const { id, revision, contract_version, requested_ports, input_schema, parse, run } = callback;
   check(
     typeof parse === "function" && typeof run === "function" && Array.isArray(requested_ports) &&
-      requested_ports.every((port) => supports(role, port)),
+      supports(role, requested_ports),
   );
   const definition = {
     role,
@@ -142,11 +175,17 @@ export function defineCallback<R extends CallbackRole, T>(role: R, callback: Typ
     contract_version,
     requested_ports,
     input_schema,
-    result_schema: gate(role) ? { enum: ["allow", "veto"] } : { type: "string" },
+    result_schema: typed
+      ? callback.result_schema
+      : gate(role)
+      ? { enum: ["allow", "veto"] }
+      : { type: "string" },
   };
   const prepare: Prepare = (_id, released) => {
     const value = parsedSync(parse(released));
-    return (ctx) => run(value, ctx);
+    const invoke: Run = (ctx) => run(value, ctx);
+    if (parseResult) invoke.parseResult = parseResult;
+    return invoke;
   };
   return { definition, prepare };
 }
@@ -177,7 +216,7 @@ export async function serveCallbacks(offer: DefinitionOffer, prepare: Prepare, p
     manifest.definitions.length > 0 &&
       manifest.definitions.every((d) =>
         (d.definition.role === "action" || d.definition.role === "event_handler") &&
-        d.requested_ports.every((port) => supports(d.definition.role, port))
+        supports(d.definition.role, d.requested_ports)
       ),
   );
   check(
@@ -223,7 +262,44 @@ export function defineAgentGate<T>(role: Gate, member: PortlessMember<T, "allow"
   return portless(role, member);
 }
 
-/** One Process, exact role-local routes. No ports on Agent Tools, Views, status or gates. */
+type GateWithTools<T, Methods extends keyof CallbackContext["tools"]> =
+  & Omit<TypedCallback<T>, "requested_ports" | "run">
+  & {
+    run: (
+      input: T,
+      ctx: CallbackClock & { tools: Pick<CallbackContext["tools"], Methods> },
+    ) => "allow" | "veto" | Promise<"allow" | "veto">;
+  };
+
+/** One host-selected inspection view, no Tool invocation or visibility change. */
+export function defineToolGate<T>(role: Gate, member: GateWithTools<T, ToolView>) {
+  fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
+  const { run } = member;
+  check(gate(role) && typeof run === "function");
+  return defineCallback(role, {
+    ...member,
+    requested_ports: ["tools_inspect"],
+    run(value, { remainingMs, tools: { registered, callable, visible } }) {
+      return run(value, { remainingMs, tools: { registered, callable, visible } });
+    },
+  });
+}
+
+/** One Prompt's visible pins and a separate, one-use narrowing request. */
+export function definePromptFilter<T>(member: GateWithTools<T, "visible" | "setVisible">) {
+  fields(member, "id", "revision", "contract_version", "input_schema", "parse", "run");
+  const { run } = member;
+  check(typeof run === "function");
+  return defineCallback("prompt_hook", {
+    ...member,
+    requested_ports: ["tools_inspect", "tools_set_visible"],
+    run(value, { remainingMs, tools: { visible, setVisible } }) {
+      return run(value, { remainingMs, tools: { visible, setVisible } });
+    },
+  });
+}
+
+/** One Process, exact role-local routes. No ports on Agent Tools, Views or status. */
 export async function serveMembers(offer: {
   name: string;
   revision: string;
@@ -241,12 +317,7 @@ export async function serveMembers(offer: {
     const { definition, prepare } = member;
     const { role, id, requested_ports } = definition;
     check(typeof prepare === "function" && Array.isArray(requested_ports));
-    check(
-      role === "tool" || role === "view" || role === "ui" || gate(role)
-        ? requested_ports.length === 0
-        : (role === "action" || role === "event_handler") &&
-          requested_ports.every((port) => supports(role, port)),
-    );
+    check(supports(role, requested_ports));
     routes.set(`${role}/${id}`, prepare);
     return definition;
   });
@@ -271,6 +342,8 @@ async function drive(
   check(!first.done);
   let last = await answerDescribe(first.value, manifest);
   if (last === undefined) return;
+  // Fault replies carry only the request ID, not the invocation.
+  let childId = 0n;
   for (;;) {
     const next = await reader.next();
     if (next.done) return;
@@ -298,7 +371,7 @@ async function drive(
         typeof budget.depth === "number" && Number.isInteger(budget.depth) && budget.depth >= 0 &&
         budget.depth <= 8,
     );
-    const end = performance.now() + time, credit = calls;
+    const end = performance.now() + time;
     let run: Run;
     try {
       checkValue(p.input, 64 * 1024, 32);
@@ -312,7 +385,9 @@ async function drive(
       await writeFrame({ v: 3, id: req.id, ok: false, error: "limit_exceeded" });
       return;
     }
-    let live = true, pending = false, broken = false, used = 0;
+    let live = true, pending = false, broken = false, credit = calls;
+    // A cached rejection is not evidence about a later request or callback.
+    let refusal: PortRefusal | undefined;
     const request = async <T,>(
       port: CallbackPort,
       method: string,
@@ -320,9 +395,12 @@ async function drive(
       decode: (value: unknown) => T,
     ): Promise<T> => {
       check(
-        live && !pending && !broken && used < credit && performance.now() < end && ports.includes(port),
+        live && !pending && !broken && credit > 0 && performance.now() < end && ports.includes(port),
       );
-      const id = `c:${++used}`;
+      check(childId < MAX_REQUEST_ID);
+      credit--;
+      const id = `c:${++childId}`;
+      refusal = undefined;
       pending = true;
       try {
         await writeFrame({ v: 3, id, method, params: { invocation, ...params } });
@@ -336,13 +414,14 @@ async function drive(
             r.error === "permission_denied" || r.error === "unavailable" ||
               ((port === "events_read" || port === "tools_call") && r.error === "limit_exceeded"),
           );
-          throw new PortRefusal(r.error);
+          refusal = Object.freeze(new PortRefusal(r.error));
+          throw refusal;
         }
         fields(r, "v", "id", "ok", "result");
         check(r.ok === true && object(r.result).invocation === invocation);
         return decode(r.result);
       } catch (error) {
-        if (!(error instanceof PortRefusal)) broken = true;
+        if (!refusal || error !== refusal) broken = true;
         throw error;
       } finally {
         pending = false;
@@ -468,14 +547,26 @@ async function drive(
         },
       },
     };
-    let output: string;
+    let output: unknown;
     try {
-      output = text(await run(ctx), (decl.definition.role === "view" ? 32 : 128) * 1024);
+      // Close before output parsing or a synchronous callback's queued microtasks.
+      const result = run(ctx);
+      const value = result instanceof Promise ? await result : result;
+      live = false;
+      if (run.parseResult) {
+        check(decl.definition.role === "action");
+        const parseResult = run.parseResult;
+        output = resultBody(parsedSync(parseResult(value)));
+      } else {
+        output = text(value, (decl.definition.role === "view" ? 32 : 128) * 1024);
+      }
       if (gate(decl.definition.role)) check(output === "allow" || output === "veto");
       check(!pending && !broken && performance.now() < end);
     } catch (error) {
+      const fault = live && !pending && !broken && refusal && error === refusal
+        ? refusal.code
+        : "unknown_outcome";
       live = false;
-      const fault = !pending && !broken && error instanceof PortRefusal ? error.code : "unknown_outcome";
       await writeFrame({
         v: 3,
         id: req.id,
@@ -485,7 +576,6 @@ async function drive(
       if (fault === "unknown_outcome") return;
       continue;
     }
-    live = false;
     await writeFrame({ v: 3, id: req.id, ok: true, result: output });
   }
 }

@@ -5,10 +5,13 @@ use aw_agent_core::{
     extension::{Hook, HookContext, HookEvent, HookFuture},
     extension_registry::authoring::PreparedExtensionTool,
     tool::{ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec},
-    AsyncView, CancellationToken, ComponentVersion, Error, Result, Tool, ViewFailure,
+    Agent, AsyncView, CancellationToken, ComponentVersion, Error, PrincipalId, Result, Tool,
+    ToolSelection, ToolVisibilityScope, ViewFailure,
 };
 use aw_agent_kernel::hook_contract::{HookFlow, Stage};
-use aw_control::process_extension::{Body, Declaration, DefinitionRef, Fault, Role};
+use aw_control::process_extension::{
+    Body, Declaration, DefinitionRef, Fault, Port, Role, ToolView,
+};
 use serde_json::{json, Value};
 use std::{num::NonZeroU64, sync::Arc};
 use tokio::time::Instant;
@@ -250,16 +253,102 @@ impl Tool for ProcessTool {
 impl ProcessAgentHook {
     pub(super) fn new(callback: Callback) -> Result<Self> {
         let decl = callback.declaration();
-        if !decl.requested_ports.is_empty()
-            || decl.result_schema.get() != &json!({"enum":["allow","veto"]})
-        {
-            return Err(Error::Denied(
-                "Agent Hook requires a gate verdict and no ports",
-            ));
+        let valid = match decl.requested_ports.as_slice() {
+            [] | [Port::ToolsInspect] => true,
+            [Port::ToolsInspect, Port::ToolsSetVisible]
+            | [Port::ToolsSetVisible, Port::ToolsInspect] => {
+                decl.definition.role == Role::PromptHook
+            }
+            _ => false,
+        };
+        if !valid || decl.result_schema.get() != &json!({"enum":["allow","veto"]}) {
+            return Err(Error::Denied("unsupported Process Agent gate contract"));
         }
         let pin = &decl.definition;
         let name = format!("ext.{}.{}", pin.owner.as_str(), pin.id.as_str());
         Ok(Self { callback, name })
+    }
+
+    /// Activate this exact gate for the Agent's Actor. Authorize disclosure
+    /// of one Tool view on each matching callback. Only a Prompt gate may
+    /// also receive a matching, independently authorized visibility scope.
+    pub fn bind_tools(
+        self: &Arc<Self>,
+        agent: &mut Agent,
+        scope: ToolSelection,
+        view: ToolView,
+        visibility: Option<ToolVisibilityScope>,
+    ) -> Result<()> {
+        let ports = &self.callback.declaration().requested_ports;
+        if !ports.contains(&Port::ToolsInspect)
+            || ports.contains(&Port::ToolsSetVisible) != visibility.is_some()
+            || visibility.as_ref().is_some_and(|permit| {
+                view != ToolView::Visible || !permit.matches_selection(&scope)
+            })
+        {
+            return Err(Error::Denied(
+                "Process gate requires matching Tool releases",
+            ));
+        }
+        let pins = super::tool_inspect::pins(&scope, scope.names())?;
+        agent.register_host_hook(Arc::new(ToolGate {
+            gate: self.clone(),
+            actor: agent.actor().clone(),
+            scope,
+            pins,
+            view,
+            visibility,
+        }))
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        event: HookEvent,
+        release: Option<(&'a ToolGate, HookContext<'a>)>,
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            // No transcript, account, signed evidence, arguments or result body.
+            let data = match (self.callback.definition().role, &event) {
+                (Role::PromptHook, HookEvent::Prompt { input, .. }) => json!({"prompt":input}),
+                (Role::ToolCallHook, HookEvent::ToolCall { call, .. }) => {
+                    json!({"tool":call.name,"id":call.id})
+                }
+                (Role::ToolResultHook, HookEvent::ToolResult { call, receipt, .. }) => {
+                    json!({"tool":call.name,"id":call.id,"is_error":receipt.is_error,"truncated":receipt.truncated})
+                }
+                _ => return Ok(HookFlow::Next(Some(event))),
+            };
+            let input = Body::new(data).map_err(|_| Error::Limit("invalid Process Hook input"))?;
+            let cancellation = CancellationToken::new();
+            let mut call =
+                super::ScopedProcessInvocation::from(invocation(agent_deadline()?, &cancellation));
+            if let Some((binding, ctx)) = release {
+                let inspection = ctx
+                    .tools
+                    .ok_or(Error::Denied("Process gate requires live Tool inspection"))?;
+                if inspection.actor() != &binding.actor
+                    || !std::ptr::eq(inspection.selection(), &binding.scope)
+                    || ctx.tool_visibility.is_some() != binding.visibility.is_some()
+                {
+                    return Err(Error::Denied("Process gate Tool scope changed"));
+                }
+                call.bind_caller(inspection.actor())?;
+                call.base.nested_calls = if binding.visibility.is_some() { 2 } else { 1 };
+                call.tools = Some(super::tool_inspect::ToolRead::from_pins(
+                    inspection,
+                    binding.view,
+                    ctx.tool_visibility,
+                    binding.pins.as_slice().into(),
+                )?);
+            } else if !self.callback.declaration().requested_ports.is_empty() {
+                return Err(Error::Denied("Process gate requires explicit Tool binding"));
+            }
+            let verdict = self.callback.invoke(call, input).await?.map_err(fault)?;
+            if verdict.get() != "allow" {
+                return Err(Error::Denied("Process Agent Hook veto"));
+            }
+            Ok(HookFlow::Next(Some(event)))
+        })
     }
 }
 
@@ -275,29 +364,34 @@ impl Hook for ProcessAgentHook {
         )
     }
     fn on_hook<'a>(&'a self, _: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
-        Box::pin(async move {
-            // No transcript, account, signed evidence, arguments or result body.
-            let data = match (self.callback.definition().role, &event) {
-                (Role::PromptHook, HookEvent::Prompt { input, .. }) => json!({"prompt":input}),
-                (Role::ToolCallHook, HookEvent::ToolCall { call, .. }) => {
-                    json!({"tool":call.name,"id":call.id})
-                }
-                (Role::ToolResultHook, HookEvent::ToolResult { call, receipt, .. }) => {
-                    json!({"tool":call.name,"id":call.id,"is_error":receipt.is_error,"truncated":receipt.truncated})
-                }
-                _ => return Ok(HookFlow::Next(Some(event))),
-            };
-            let input = Body::new(data).map_err(|_| Error::Limit("invalid Process Hook input"))?;
-            let cancellation = CancellationToken::new();
-            let verdict = self
-                .callback
-                .invoke(invocation(agent_deadline()?, &cancellation).into(), input)
-                .await?
-                .map_err(fault)?;
-            if verdict.get() != "allow" {
-                return Err(Error::Denied("Process Agent Hook veto"));
-            }
-            Ok(HookFlow::Next(Some(event)))
-        })
+        self.dispatch(event, None)
+    }
+}
+
+// Pin the registered implementation, never the registry or a live grant.
+struct ToolGate {
+    gate: Arc<ProcessAgentHook>,
+    actor: PrincipalId,
+    scope: ToolSelection,
+    pins: Vec<DefinitionRef>,
+    view: ToolView,
+    visibility: Option<ToolVisibilityScope>,
+}
+
+impl Hook for ToolGate {
+    fn name(&self) -> &str {
+        self.gate.name()
+    }
+    fn wants_stage(&self, stage: Stage) -> bool {
+        self.gate.wants_stage(stage)
+    }
+    fn tool_scope(&self) -> Option<&ToolSelection> {
+        Some(&self.scope)
+    }
+    fn tool_visibility_scope(&self) -> Option<&ToolVisibilityScope> {
+        self.visibility.as_ref()
+    }
+    fn on_hook<'a>(&'a self, ctx: HookContext<'a>, event: HookEvent) -> HookFuture<'a> {
+        self.gate.dispatch(event, Some((self, ctx)))
     }
 }

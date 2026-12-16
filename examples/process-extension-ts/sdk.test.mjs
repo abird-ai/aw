@@ -3,9 +3,18 @@ import { spawnSync } from "node:child_process";
 import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { defineAgentGate, defineAgentTool, serveMembers } from "./callbacks.mts";
+import {
+  defineAgentGate,
+  defineAgentTool,
+  defineAgentView,
+  defineCallback,
+  definePromptFilter,
+  defineStatus,
+  defineToolGate,
+  serveMembers,
+} from "./callbacks.mts";
 import { defineTool, serveExtension } from "./sdk.mts";
-import { defineAction, serveActions, serveTextActions } from "./actions.mts";
+import { defineAction, defineTextAction, serveActions, serveTextActions } from "./actions.mts";
 import { defineEventReader, eventRead } from "./event-read.mts";
 import { serveEventHandler } from "./handlers.mts";
 import { serveDefinitionOffer, serveViewOffer } from "./discovery.mts";
@@ -85,6 +94,35 @@ if (process.argv[2] === "plain-child") {
       }),
     ],
   });
+} else if (process.argv[2] === "restart-probe") {
+  const version = { revision: "r1", contract_version: 1 };
+  const member = { ...version, id: "count", input_schema: { type: "object" }, parse: (value) => value };
+  let saved;
+  const members = [
+    defineAgentTool({ ...member, run: () => "fresh" }),
+    defineAgentGate("prompt_hook", { ...member, id: "prompt", run: () => "allow" }),
+    defineAgentView({ ...member, run: () => "ready" }),
+    defineTextAction({
+      ...version, id: "count",
+      requested_ports: process.argv.includes("--changed") ? [] : ["settings_get"],
+      run(input, ctx) {
+        if (input === "late") {
+          queueMicrotask(() => {
+            ctx.settings.get("tone").catch(() => writeSync(3, `expired:${ctx.remainingMs()}\n`));
+          });
+          return "done";
+        }
+        // Simulate an author accidentally reusing a rejected Promise.
+        saved ??= ctx.settings.get("tone");
+        return saved;
+      },
+    }),
+  ];
+  if (process.argv.includes("--status")) {
+    members.push(defineStatus({ ...member, run: ({ slot, status }) => `${slot}: ${status}` }));
+  }
+  if (process.argv.includes("--reverse")) members.reverse();
+  await serveMembers({ name: "scribe", revision: "restart", members });
 } else if (process.argv[2] === "stop-probe") {
   let attempt = 0;
   await serveTextActions({
@@ -182,6 +220,29 @@ if (process.argv[2] === "plain-child") {
       run(count) {
         writeSync(3, "entered\n");
         return String(count);
+      },
+    }), defineAction({
+      id: "summary",
+      revision: "v1",
+      contract_version: 1,
+      requested_ports: ["settings_get"],
+      input_schema: { type: "string" },
+      parse: (input) => input,
+      result_schema: { type: "object", required: ["label"], properties: { label: { type: "string" } } },
+      parseResult(value) {
+        if (value.label === "pending") return Promise.reject(Error("private output diagnostic"));
+        if (typeof value.label !== "string") throw Error("private output diagnostic");
+        return value;
+      },
+      run(mode, ctx) {
+        writeSync(3, "entered\n");
+        if (mode === "late") {
+          queueMicrotask(() => ctx.settings.get("tone").catch(() => writeSync(3, "expired\n")));
+        }
+        if (mode === "invalid") return { label: false };
+        if (mode === "lossy") return { label: mode, count: Number.MAX_SAFE_INTEGER + 1 };
+        if (mode === "oversize") return { label: "\n".repeat(65536) };
+        return { label: mode };
       },
     })],
   });
@@ -341,7 +402,7 @@ if (process.argv[2] === "plain-child") {
     const invoke = (id, revision = "r1", depth = 0) =>
       req(id, "invoke", {
         definition: { ...definition, revision },
-        invocation: "scope-1",
+        invocation: `scope-${id}`,
         budget: { remaining_ms: 2000, depth, nested_calls: 1 },
         input: "Ada",
       });
@@ -355,11 +416,19 @@ if (process.argv[2] === "plain-child") {
     const tooDeep = run(hello + invoke("h:2", "r1", 9), child);
     assert.notEqual(tooDeep.status, 0);
     assert.equal(tooDeep.replies.length, 1);
-    const read = run(hello + invoke("h:2", "r1", 8) + reply("scope-1"), child);
+    const read = run(hello + invoke("h:2", "r1", 8) + reply("scope-h:2"), child);
     assert.equal(read.status, 0);
     assert.deepEqual(read.replies.slice(1), [
-      { v: 3, id: "c:1", method: "ctx.settings.get", params: { invocation: "scope-1", key: "greeting" } },
+      { v: 3, id: "c:1", method: "ctx.settings.get", params: { invocation: "scope-h:2", key: "greeting" } },
       { v: 3, id: "h:2", ok: true, result: "Welcome, Ada!" },
+    ]);
+    // Faults echo only the child ID. A delayed duplicate cannot settle a new request.
+    const denied = JSON.stringify({ v: 3, id: "c:1", ok: false, error: "permission_denied" }) + "\n";
+    const stale = run(hello + invoke("h:2") + denied + invoke("h:3") + denied + invoke("h:4"), child);
+    assert.deepEqual(stale.replies.slice(2), [
+      { v: 3, id: "h:2", ok: false, error: "permission_denied" },
+      { v: 3, id: "c:2", method: "ctx.settings.get", params: { invocation: "scope-h:3", key: "greeting" } },
+      { v: 3, id: "h:3", ok: false, error: "unknown_outcome" },
     ]);
     const broken = run(hello + invoke("h:2") + reply("wrong-scope") + invoke("h:3"), child);
     assert.equal(broken.replies.length, 3);
@@ -367,6 +436,30 @@ if (process.argv[2] === "plain-child") {
     const wrong = run(hello + invoke("h:2", "old"), child);
     assert.notEqual(wrong.status, 0);
     assert.equal(wrong.replies.length, 1);
+  });
+
+  test("a returned Action cannot issue a late call or reuse a cached refusal", () => {
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "scribe" });
+    const invoke = (id, input = "") =>
+      req(id, "invoke", {
+        definition: { owner: "scribe", role: "action", id: "count", revision: "r1", contract_version: 1 },
+        invocation: `scope-${id}`,
+        budget: { remaining_ms: 2000, depth: 0, nested_calls: 1 },
+        input,
+      });
+    const late = run(hello + invoke("h:2", "late"), [fixture, "restart-probe"]);
+    assert.deepEqual(late.replies.slice(1), [{ v: 3, id: "h:2", ok: true, result: "done" }]);
+    assert.equal(late.effects, "expired:0\n");
+    const denied = JSON.stringify({ v: 3, id: "c:1", ok: false, error: "permission_denied" }) + "\n";
+    const { replies } = run(hello + invoke("h:2") + denied + invoke("h:3") + invoke("h:4"), [
+      fixture,
+      "restart-probe",
+    ]);
+    assert.deepEqual(replies.slice(2), [
+      { v: 3, id: "h:2", ok: false, error: "permission_denied" },
+      { v: 3, id: "h:3", ok: false, error: "unknown_outcome" },
+    ]);
   });
 
   test("typed Action refuses invalid or pending parses before run", () => {
@@ -389,6 +482,29 @@ if (process.argv[2] === "plain-child") {
     const good = run(hello + invoke("h:2", { count: 7 }), child);
     assert.equal(good.effects, "entered\n");
     assert.deepEqual(good.replies.slice(1), [{ v: 3, id: "h:2", ok: true, result: "7" }]);
+  });
+
+  test("typed results close the scope and stop on post-run uncertainty", () => {
+    const child = [fixture, "plain-action"];
+    const req = (id, method, params) => JSON.stringify({ v: 3, id, method, params }) + "\n";
+    const hello = req("h:1", "describe", { extension: "plain" });
+    const invoke = (id, input) =>
+      req(id, "invoke", {
+        definition: { owner: "plain", role: "action", id: "summary", revision: "v1", contract_version: 1 },
+        invocation: `scope-${id}`,
+        budget: { remaining_ms: 2000, nested_calls: 1, depth: 0 },
+        input,
+      });
+    const good = run(hello + invoke("h:2", "late"), child);
+    assert.equal(good.effects, "entered\nexpired\n");
+    assert.deepEqual(good.replies[0].result.definitions.map((d) => d.result_schema.type), ["string", "object"]);
+    assert.deepEqual(good.replies.slice(1), [{ v: 3, id: "h:2", ok: true, result: { label: "late" } }]);
+    for (const mode of ["invalid", "pending", "lossy", "oversize"]) {
+      const bad = run(hello + invoke("h:2", mode) + invoke("h:3", "later"), child);
+      assert.equal(bad.status, 0);
+      assert.equal(bad.effects, "entered\n");
+      assert.deepEqual(bad.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "unknown_outcome" }]);
+    }
   });
 
   test("ABI 3 Handler validates released input and never runs a queued delivery after an uncertain callback", () => {
@@ -465,6 +581,21 @@ if (process.argv[2] === "plain-child") {
       assert.equal(outcome.status, 0);
       assert.deepEqual(outcome.replies.slice(1), [{ v: 3, id: "h:2", ok: false, error: "invalid_argument" }]);
     }
+  });
+
+  test("Agent gate helpers expose only their selected Tool methods and reject wider offers", () => {
+    const member = {
+      id: "check", revision: "r1", contract_version: 1, input_schema: true, parse: (v) => v,
+      run: (_, ctx) => Object.keys(ctx.tools),
+    };
+    const ctx = { tools: { visible() {}, setVisible() {}, callable() {}, registered() {}, call() {} } };
+    const gate = defineToolGate("tool_result_hook", member);
+    assert.deepEqual(gate.prepare("check", {})(ctx), ["registered", "callable", "visible"]);
+    assert.deepEqual(definePromptFilter(member).prepare("check", {})(ctx), ["visible", "setVisible"]);
+    for (const requested_ports of [["tools_call"], ["tools_inspect", "tools_set_visible"], ["models_read"]]) {
+      assert.throws(() => defineCallback("tool_call_hook", { ...member, requested_ports }));
+    }
+    assert.throws(() => defineToolGate("tool", member));
   });
 
   test("mixed ABI 3 offer keeps State schema and requested Handler ports separate", () => {

@@ -25,8 +25,9 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
+    task::{Wake, Waker},
     time::Duration,
 };
 use tokio::{
@@ -54,15 +55,15 @@ pub use agent_members::{ProcessAgentHook, ProcessAgentView, ProcessTool, Process
 #[cfg(feature = "native-ui")]
 pub use agent_members::{ProcessStatus, ProcessStatusRequest};
 pub use callback::{ProcessInvocation, ReleasedSetting, ScopedProcessInvocation};
-pub use definitions::ProcessDefinitions;
+pub use definitions::{ProcessDefinitions, SelectedInertDefinitions};
 pub use discovery::{inspect_definitions, DEFINITION_ABI};
 #[cfg(feature = "store-events")]
 pub use event_page::ReleasedEventPage;
 pub use handler::{
     install_process_callback_set, install_process_callbacks, install_process_handler,
     install_process_members, install_process_offer, InstalledProcessCallbackSet,
-    InstalledProcessCallbacks, InstalledProcessMembers, ProcessHandler, SelectedProcessHandler,
-    SelectedProcessMembers,
+    InstalledProcessCallbacks, InstalledProcessMembers, ProcessHandler, ProcessInstallation,
+    SelectedProcessHandler, SelectedProcessMembers,
 };
 
 const ABI: u32 = 2;
@@ -404,6 +405,17 @@ fn encode_frame(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// The protocol reader has one waker slot. Share its idle readiness hint
+// across Handler waiters without retaining a task or reading concurrently.
+#[derive(Default)]
+struct IdleWake(tokio::sync::Notify);
+
+impl Wake for IdleWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_waiters();
+    }
+}
+
 struct Io {
     process: Process,
     reader: BufReader<ProtocolStdout>,
@@ -449,6 +461,32 @@ impl Io {
         Ok(frame)
     }
 
+    // Probe once under the I/O lock, between top-level requests only. The
+    // protocol reader has no concurrent waiter. Never consume idle output
+    // as the reply to a request we have not yet written.
+    fn require_idle(&mut self, idle: Option<&Arc<IdleWake>>) -> Result<()> {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::AsyncBufRead;
+
+        let wake = idle.cloned().map(Waker::from);
+        let mut cx = Context::from_waker(wake.as_ref().unwrap_or(Waker::noop()));
+        match Pin::new(&mut self.reader).poll_fill_buf(&mut cx) {
+            Poll::Pending => Ok(()),
+            Poll::Ready(Ok([])) => Err(Error::Transport("extension response stream closed")),
+            Poll::Ready(Ok(_)) => Err(Error::Protocol("unsolicited extension output")),
+            Poll::Ready(Err(error)) => Err(error.into()),
+        }
+    }
+
+    // A closed or malformed response stream poisons the connection even
+    // with a live leader. Failure to observe the leader is not proof of loss.
+    fn usable(&mut self, idle: Option<&Arc<IdleWake>>) -> Result<bool> {
+        Ok(self.accepts_request()? && self.require_idle(idle).is_ok())
+    }
+
     // The ABI adapter never requests a stop and keeps the original Process
     // until retirement. This non-consuming check observes the selected leader,
     // not pipe EOF or descendant-group emptiness.
@@ -462,17 +500,33 @@ struct Client {
     io: Mutex<Option<Io>>,
     next_id: AtomicU64,
     dead: CancellationToken,
+    idle: OnceLock<Arc<IdleWake>>,
 }
 /// Armed before the first possible frame write. Drop the original Process
 /// under the I/O lock; only its Scope owns termination and pipe cleanup.
 struct InFlight<'a> {
     dead: &'a CancellationToken,
+    idle: Option<&'a Arc<IdleWake>>,
     io: &'a mut Option<Io>,
     finished: bool,
 }
+impl InFlight<'_> {
+    fn connection(&mut self) -> Result<&mut Io> {
+        self.io
+            .as_mut()
+            .ok_or(Error::Denied("extension process unavailable"))
+    }
+}
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if !self.finished {
+        // Keep a valid answer. The exchange replaced any idle waker, so
+        // rearm it before unlocking when a supervisor is watching.
+        if !self.finished
+            || self.io.as_mut().is_some_and(|io| {
+                !io.reader.buffer().is_empty()
+                    || (self.idle.is_some() && io.require_idle(self.idle).is_err())
+            })
+        {
             self.dead.cancel();
             self.io.take();
         }
@@ -484,6 +538,7 @@ impl Client {
             io: Mutex::new(Some(io)),
             next_id: AtomicU64::new(next),
             dead: CancellationToken::new(),
+            idle: OnceLock::new(),
         }
     }
 
@@ -513,16 +568,18 @@ impl Client {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
-        self.next_id.store(
-            id.checked_add(1)
-                .ok_or(Error::Limit("extension request ID exhausted"))?,
-            Ordering::Release,
-        );
-        Ok(InFlight {
+        let next = id
+            .checked_add(1)
+            .ok_or(Error::Limit("extension request ID exhausted"))?;
+        let mut sent = InFlight {
             dead: &self.dead,
+            idle: self.idle.get(),
             io,
             finished: false,
-        })
+        };
+        sent.connection()?.require_idle(None)?;
+        self.next_id.store(next, Ordering::Release);
+        Ok(sent)
     }
 
     // Unlike a negative availability projection, loss must be established:
@@ -538,11 +595,14 @@ impl Client {
     }
 
     fn observe_retirement(&self, slot: &mut Option<Io>) -> Result<bool> {
-        match self.check_live(slot) {
-            Ok(()) => Ok(false),
-            Err(_) if self.dead.is_cancelled() => Ok(true),
-            Err(error) => Err(error),
+        if let Some(io) = slot {
+            if io.usable(self.idle.get())? {
+                return Ok(false);
+            }
+            self.dead.cancel();
+            slot.take();
         }
+        Ok(true)
     }
 
     async fn wait_retired(&self) -> Result<()> {
@@ -550,7 +610,10 @@ impl Client {
             return Ok(());
         }
         let mut changes = aw_process::ChildChanges::subscribe()?;
+        let idle = self.idle.get_or_init(Arc::default);
         loop {
+            // Subscribe before the probe. A wake only prompts a recheck.
+            let output = idle.0.notified();
             // Let a busy invocation finish decoding its final reply first.
             // Never park with the protocol lock, even on unrelated child exits.
             {
@@ -561,6 +624,7 @@ impl Client {
             }
             tokio::select! {
                 () = self.dead.cancelled() => return Ok(()),
+                () = output => (),
                 result = changes.changed() => result?,
             }
         }
@@ -571,9 +635,9 @@ impl Client {
             return false;
         }
         match self.io.try_lock() {
-            Ok(io) => io
-                .as_ref()
-                .is_some_and(|io| io.accepts_request().unwrap_or(false)),
+            Ok(mut slot) => slot
+                .as_mut()
+                .is_some_and(|io| io.usable(self.idle.get()).unwrap_or(false)),
             // A busy callback isn't a withdrawal. The next dispatch rechecks
             // under this lock; projection is neither authority nor a lease.
             Err(_) => !self.dead.is_cancelled(),
@@ -622,11 +686,7 @@ impl Client {
                 _ => Error::Protocol("cannot serialize extension request"),
             })?;
             let mut sent = self.dispatch(&mut io, id, deadline)?;
-            let io = sent
-                .io
-                .as_mut()
-                .ok_or(Error::Denied("extension process unavailable"))?;
-            let frame = io.exchange(&bytes, deadline).await?;
+            let frame = sent.connection()?.exchange(&bytes, deadline).await?;
             let response: Response<'_> = serde_json::from_slice(&frame)
                 .map_err(|_| Error::Protocol("malformed extension response"))?;
             if response.v != ABI || response.id != id || !response.ok || response.result.is_none() {
@@ -1089,6 +1149,39 @@ mod tests {
     #[cfg(unix)]
     fn probe_value(raw: &RawValue) -> Result<Value> {
         serde_json::from_str(raw.get()).map_err(|_| Error::Protocol("invalid fixture value"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_output_retires_the_connection_before_allocating_a_request_id() {
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let spec = Spec {
+            id: "probe".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'x'; IFS= read -r line".into()],
+            required_revision: None,
+        };
+        let mut io = Io::spawn(&spec, deadline).await.unwrap();
+        // Synchronize on the unsolicited partial frame, not a scheduling delay.
+        let bytes = tokio::time::timeout_at(deadline, io.reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"x");
+        let client = Client::new(io, 2);
+        assert!(
+            !client.available(),
+            "idle bytes cannot advertise a usable peer"
+        );
+        assert!(matches!(
+            client
+                .call("probe", &json!({}), HANDSHAKE_TIMEOUT, probe_value)
+                .await,
+            Err(Error::Protocol("unsolicited extension output"))
+        ));
+        assert_eq!(client.next_id.load(Ordering::Acquire), 2);
+        assert!(client.retired().unwrap());
+        assert!(client.io.lock().await.is_none());
     }
 
     #[cfg(unix)]

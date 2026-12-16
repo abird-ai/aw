@@ -144,8 +144,11 @@ async fn typed_declarations_and_executable_members_share_one_publication(
     };
     use aw_agent_core::extension_registry::authoring::ui::{Context, Slot};
     use aw_control::process_extension::{Declaration, DefinitionRef, Role};
-    use aw_extensions::{install_process_offer, ProcessStatusRequest, SelectedProcessMembers};
-    #[derive(serde::Serialize, serde::Deserialize)]
+    use aw_extensions::{
+        install_process_offer, ProcessInstallation, ProcessStatusRequest, SelectedInertDefinitions,
+        SelectedProcessMembers,
+    };
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
     struct Greeted {}
     let opts = Options {
         abi: Some(3),
@@ -217,23 +220,37 @@ async fn typed_declarations_and_executable_members_share_one_publication(
     assert_eq!(registry.revision()?, 0);
     defs.reverse(); // Member identity, not describe order, selects validators.
     let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
-    let (set, (resource, event, setting, state, ui)) =
-        install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
-            Ok((
-                stage.resource("welcome", Arc::new("Welcome".to_owned()))?,
-                stage.event_type::<Greeted>("greeted")?,
-                stage.setting::<String>(SettingDefinition {
-                    extension: "greeter".into(),
-                    name: "greeting".into(),
-                    kind: SettingKind::Text { max_bytes: 32 },
-                    default: None,
-                    description: "Greeting".into(),
-                })?,
-                stage.state("count", owner.clone())?,
-                stage.status("hello", Slot::LeftStatus)?,
-            ))
-        })
-        .await?;
+    let mut keys = None;
+    let inert = SelectedInertDefinitions::new(&defs[1..], |stage| {
+        keys = Some((
+            stage.resource("welcome", Arc::new("Welcome".to_owned()))?,
+            stage.event_type::<Greeted>("greeted")?,
+            stage.setting::<String>(SettingDefinition {
+                extension: "greeter".into(),
+                name: "greeting".into(),
+                kind: SettingKind::Text { max_bytes: 32 },
+                default: None,
+                description: "Greeting".into(),
+            })?,
+            stage.state("count", owner.clone())?,
+        ));
+        Ok(())
+    });
+    let original = ProcessInstallation::install_with_status(
+        &registry,
+        0,
+        &opts,
+        SelectedProcessMembers {
+            inert: Some(inert),
+            ..members()
+        },
+        &defs[0],
+        Slot::LeftStatus,
+    )
+    .await?;
+    let (resource, event, setting, state) = keys.unwrap();
+    let set = original.members();
+    let ui = original.status().unwrap();
     let snapshot = registry.snapshot()?;
     assert_eq!(snapshot.revision(), 1);
     assert_eq!(snapshot.event_type(&event)?.event, "#greeter_greeted");
@@ -243,6 +260,9 @@ async fn typed_declarations_and_executable_members_share_one_publication(
     assert_eq!(state.contract().schema_version, 2);
     assert_eq!(state.contract().scope, aw_agent_core::StateScope::Agent);
     let binding = snapshot.bind_ui_action(ui.key(), &set.callbacks.actions[0])?;
+    let help = snapshot.bound_action_help(&binding)?;
+    assert_eq!(help.descriptor().title, "hello");
+    assert!(help.descriptor().completions("").next().is_none());
     assert!(snapshot
         .project_ui(ui.key(), Slot::LeftStatus, &Context::default())
         .is_err());
@@ -254,28 +274,86 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         cancellation: cancel.clone(),
     };
     assert!(registry
-        .project_status(&ui, Slot::RightStatus, status("hidden"))
+        .project_status(ui, Slot::RightStatus, status("hidden"))
         .await
         .is_err());
     assert!(registry
-        .project_status(&ui, Slot::LeftStatus, status("bad\u{202e}"))
+        .project_status(ui, Slot::LeftStatus, status("bad\u{202e}"))
         .await
         .is_err());
     let line = registry
-        .project_status(&ui, Slot::LeftStatus, status("ready"))
+        .project_status(ui, Slot::LeftStatus, status("ready"))
         .await?;
     assert_eq!(line.spans[0].text, "Hello: ready");
+    // Zero credit retires this peer when its Action attempts a settings
+    // request. No callback is retried by the restart operation.
+    let retire = || ActionInvocation {
+        nested_calls: 0,
+        ..ctx(&cancel, None)
+    };
     let action = registry.snapshot()?.bound_action(&binding)?;
-    assert_eq!(registry.remove_ui(ui.key(), Some(1))?, 2);
-    assert!(registry
-        .project_status(&ui, Slot::LeftStatus, status("hidden"))
-        .await
-        .is_err());
-    assert!(registry.snapshot()?.bound_action(&binding).is_err());
+    assert_eq!(
+        action.run(retire(), input("Ada")).await?,
+        Err(Fault::UnknownOutcome)
+    );
+    assert!(original.retired()?);
     assert!(matches!(
+        original.restart(&mut registry, 1, &opts, None).await,
+        Err(Error::Conflict(_))
+    ));
+    drop(action);
+    assert_eq!(registry.revision()?, 1);
+    let neighbor = registry.register("neighbor", Some(1), |stage| {
+        stage.event_type::<u8>("ping", 1)
+    })?;
+    let fresh = original.restart(&mut registry, 2, &opts, None).await?;
+    let current = registry.snapshot()?;
+    assert_eq!(current.revision(), 3);
+    current.event_type(&neighbor)?;
+    current.event_type(&event)?;
+    current.settings().retain_definition(setting.key()).unwrap();
+    assert_eq!(current.resource(&resource)?.as_str(), "Welcome");
+    assert!(Arc::ptr_eq(&current.state(&state)?, &owner));
+    assert!(current.bound_action(&binding).is_err());
+    assert!(current.bound_action_help(&binding).is_err());
+    assert!(current.action(&set.callbacks.actions[0]).is_err());
+    assert!(current.require_ui(ui.key()).is_err());
+    let next_ui = fresh.status().unwrap();
+    let next = current.bind_ui_action(next_ui.key(), &fresh.members().callbacks.actions[0])?;
+    let action = current.bound_action(&next)?;
+    drop(current);
+    assert_eq!(
         action.run(ctx(&cancel, None), input("Ada")).await?,
         Err(Fault::PermissionDenied)
+    );
+    assert_eq!(
+        action.run(retire(), input("Ada")).await?,
+        Err(Fault::UnknownOutcome)
+    );
+    drop(action);
+    // Identical name, version and schema cannot substitute a new host registration.
+    let (revision, replacement) = registry.update("greeter", 3, |edit| {
+        edit.remove_event_type(&event)?;
+        edit.registration()
+            .event_type::<Greeted>("greeted", event.component_version().unwrap().clone())
+    })?;
+    assert_ne!(event, replacement);
+    assert!(matches!(
+        fresh.restart(&mut registry, revision, &opts, None).await,
+        Err(Error::Denied("EventType handle is stale"))
     ));
+    assert_eq!(registry.revision()?, revision);
+    registry.snapshot()?.event_type(&replacement)?;
+    registry.snapshot()?.bound_action(&next)?;
+    assert_eq!(
+        registry.remove_ui(next_ui.key(), Some(revision))?,
+        revision + 1
+    );
+    assert!(registry
+        .project_status(next_ui, Slot::LeftStatus, status("hidden"))
+        .await
+        .is_err());
+    assert!(registry.snapshot()?.bound_action(&next).is_err());
     assert_eq!(owner.load(std::sync::atomic::Ordering::SeqCst), 7);
     Ok(())
 }
@@ -405,6 +483,39 @@ async fn synchronous_callbacks_share_root_limits_but_not_releases() {
             .get(),
         "brief"
     );
+}
+
+#[cfg(feature = "native-ui")]
+#[tokio::test]
+async fn expired_callback_cannot_resume_a_parked_host_interaction() {
+    use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
+    let peers = actions().await;
+    let cancel = CancellationToken::new();
+    let actor = PrincipalId::new("alice").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let call = ActionInvocation {
+        deadline,
+        ..ctx(&cancel, None)
+    };
+    let mut entered = false;
+    let mut displayed = false;
+    let release = Interaction::Notify {
+        text: "Ready",
+        receipt: Box::pin(async {
+            entered = true;
+            // The surface and the callback timer become ready together.
+            tokio::time::sleep_until(deadline).await;
+            displayed = true;
+            Ok("displayed".into())
+        }),
+    };
+    let result = peers[0]
+        .invoke_with_ui(&actor, call, input("nest"), release)
+        .await;
+    assert!(matches!(result, Err(Error::Timeout)));
+    assert!(entered, "the peer requested the authorized interaction");
+    assert!(!displayed, "expired callback resumed the host effect");
+    assert!(!peers[1].is_available());
 }
 
 #[cfg(feature = "native-ui")]
@@ -558,6 +669,24 @@ async fn exact_action_only_selection_compares_every_member_before_publication() 
 }
 
 #[tokio::test]
+async fn unsolicited_output_cannot_answer_the_next_member_or_erase_the_original_reply() {
+    let peers = actions().await;
+    let cancel = CancellationToken::new();
+    let first = peers[0]
+        .run(ctx(&cancel, None), input("trailing-output"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.get(), "original");
+    let next = peers[1].run(ctx(&cancel, None), input("read")).await;
+    assert!(
+        matches!(next, Err(Error::Denied(_) | Error::Protocol(_))),
+        "{next:?}"
+    );
+    assert!(peers.iter().all(|peer| !peer.is_available()));
+}
+
+#[tokio::test]
 async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the_original_process()
 {
     let uncertain = actions().await;
@@ -568,6 +697,22 @@ async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the
         Ok(Err(Fault::UnknownOutcome))
     ));
     assert!(!uncertain[1].is_available());
+    // Schema-valid text, incompatible with the host's selected Rust type.
+    // Fail while the original dispatch still fences the sibling.
+    let mismatch = actions().await;
+    let cancel = CancellationToken::new();
+    let released = tone();
+    assert!(matches!(
+        mismatch[0]
+            .invoke_typed::<u64>(
+                ctx(&cancel, Some(&released)),
+                input("read"),
+                &input(json!({"type":"string"}))
+            )
+            .await,
+        Err(Error::Protocol("Action result fails host decoding"))
+    ));
+    assert!(!mismatch[1].is_available());
     for (mode, limit) in [
         ("duplicate", false),
         ("over-budget", true),

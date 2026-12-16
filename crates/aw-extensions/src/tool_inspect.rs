@@ -88,7 +88,7 @@ pub(super) fn tool_pin(
     })
 }
 
-fn pins<'a>(
+pub(super) fn pins<'a>(
     selection: &ToolSelection,
     names: impl ExactSizeIterator<Item = &'a str>,
 ) -> Result<Vec<DefinitionRef>> {
@@ -123,7 +123,7 @@ pub(super) enum ToolRead<'a> {
     Native {
         inspection: NativeToolInspection<'a>,
         view: ToolView,
-        tools: Vec<DefinitionRef>,
+        tools: std::borrow::Cow<'a, [DefinitionRef]>,
         visibility: Option<NativeToolVisibility<'a>>,
     },
 }
@@ -135,10 +135,31 @@ impl<'a> ToolRead<'a> {
         visibility: Option<NativeToolVisibility<'a>>,
     ) -> Result<Self> {
         let scope = inspection.selection();
+        Self::from_pins(
+            inspection,
+            view,
+            visibility,
+            pins(scope, scope.names())?.into(),
+        )
+    }
+
+    pub(super) fn from_pins(
+        inspection: NativeToolInspection<'a>,
+        view: ToolView,
+        visibility: Option<NativeToolVisibility<'a>>,
+        tools: std::borrow::Cow<'a, [DefinitionRef]>,
+    ) -> Result<Self> {
+        if visibility.is_some_and(|permit| {
+            view != ToolView::Visible || !permit.matches_inspection(inspection)
+        }) {
+            return Err(Error::Denied(
+                "Tool visibility requires matching Prompt scopes",
+            ));
+        }
         Ok(Self::Native {
             inspection,
             view,
-            tools: pins(scope, scope.names())?,
+            tools,
             visibility,
         })
     }
@@ -207,7 +228,7 @@ impl<'a> ToolRead<'a> {
                 inspection, tools, ..
             } => selection
                 .names()
-                .zip(tools)
+                .zip(tools.iter())
                 .filter(|(name, _)| match view {
                     ToolView::Registered => true,
                     ToolView::Callable => inspection.is_callable(name),

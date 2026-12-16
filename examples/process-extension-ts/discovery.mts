@@ -146,10 +146,12 @@ export function prepareOffer(offer: DefinitionOffer) {
   return manifest;
 }
 
+export const MAX_REQUEST_ID = 0xffff_ffff_ffff_ffffn;
+
 export function hostId(id: unknown): bigint {
   check(typeof id === "string" && /^h:[1-9][0-9]{0,19}$/u.test(id));
   const n = BigInt(id.slice(2));
-  check(n <= 0xffff_ffff_ffff_ffffn);
+  check(n <= MAX_REQUEST_ID);
   return n;
 }
 

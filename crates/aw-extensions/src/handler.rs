@@ -1,8 +1,12 @@
 //! Executable Handler publication, not selector authority, durable activation or ACK.
+mod restart;
+pub use restart::ProcessInstallation;
+
 use super::{
     action::stage_action,
     agent_members::{model_name, ProcessAgentHook, ProcessAgentView, ProcessTool},
-    callback::{prepare_callbacks, Callback},
+    callback::{prepare_callbacks, Callback, Package},
+    definitions::InertKeys,
     Error, Options, ProcessAction, ProcessDefinitions, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
@@ -10,7 +14,8 @@ use aw_agent_core::{
         authoring::{ActionHandle, ExtensionToolKey},
         validate_local_id,
     },
-    ComponentVersion, EventHandlerKey, ExtensionRegistry, HookKey, ViewHandle,
+    ComponentVersion, EventHandlerKey, ExtensionRegistration, ExtensionRegistry, HookKey,
+    ViewHandle,
 };
 use aw_control::{
     event_subject::EventPattern,
@@ -119,6 +124,8 @@ pub struct SelectedProcessMembers<'a> {
     pub agent_views: &'a [DefinitionRef],
     pub actions: &'a [DefinitionRef],
     pub handlers: &'a [SelectedProcessHandler<'a>],
+    /// Optional host registrations for a restartable mixed installation.
+    pub inert: Option<super::SelectedInertDefinitions<'a>>,
 }
 
 #[derive(Default)]
@@ -127,6 +134,7 @@ pub struct InstalledProcessMembers {
     pub hooks: Vec<HookKey<ProcessAgentHook>>,
     pub agent_views: Vec<ViewHandle<ProcessAgentView>>,
     pub callbacks: InstalledProcessCallbackSet,
+    inert: Option<InertKeys>,
 }
 
 /// Publish a whole pinned Tool/Hook/View/Action/Handler set in one root generation.
@@ -155,13 +163,38 @@ pub async fn install_process_offer<T>(
     definitions: &[Declaration],
     register: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<T>,
 ) -> Result<(InstalledProcessMembers, T)> {
+    let handlers = selection.handlers;
+    select_offer(registry, expected_revision, options, selection, definitions)
+        .await?
+        .publish(
+            Target::Install(registry, handlers),
+            expected_revision,
+            register,
+        )
+}
+
+struct Offer<'a> {
+    extension: Package<'a>,
+    callbacks: Vec<Callback>,
+    epoch: Option<NonZeroU64>,
+}
+
+async fn select_offer<'a>(
+    registry: &ExtensionRegistry,
+    expected_revision: u64,
+    options: &Options,
+    selection: SelectedProcessMembers<'a>,
+    definitions: &[Declaration],
+) -> Result<Offer<'a>> {
     let SelectedProcessMembers {
         tools,
         hooks,
         agent_views,
         actions,
         handlers,
+        inert,
     } = selection;
+    let retained = inert.as_ref().map_or(&[][..], |plan| plan.declarations);
     let pins = tools.map_or(&[][..], |(_, pins)| pins);
     if pins.len() > super::MAX_TOOLS
         || hooks.len() > super::MAX_HOOKS
@@ -170,10 +203,41 @@ pub async fn install_process_offer<T>(
             .saturating_add(actions.len())
             .saturating_add(handlers.len())
             .saturating_add(definitions.len())
+            .saturating_add(retained.len())
             > MAX_DEFINITIONS
     {
         return Err(Error::Limit("too many selected callbacks"));
     }
+    let combined;
+    let definitions = if inert.is_some() {
+        if retained.is_empty()
+            || retained.iter().any(|d| d.definition.role.callable())
+            || definitions.iter().any(|d| d.definition.role != Role::Ui)
+            || (pins.is_empty()
+                && hooks.is_empty()
+                && agent_views.is_empty()
+                && actions.is_empty()
+                && handlers.is_empty()
+                && definitions.is_empty())
+        {
+            return Err(Error::Denied(
+                "expected inert definitions alongside executable members",
+            ));
+        }
+        if definitions.is_empty() {
+            retained
+        } else {
+            aw_control::bounded_json_size(
+                &(retained, definitions),
+                aw_control::process_extension::MAX_MANIFEST_BYTES,
+            )
+            .map_err(|_| Error::Limit("selected definitions exceed manifest bound"))?;
+            combined = [retained, definitions].concat();
+            &combined
+        }
+    } else {
+        definitions
+    };
     super::definitions::validate_selection(definitions)?;
     let mut wanted = BTreeMap::new();
     let mut hook_ids = std::collections::BTreeSet::new();
@@ -233,87 +297,213 @@ pub async fn install_process_offer<T>(
         return Err(mismatch());
     }
 
-    let mut pending = Vec::with_capacity(definitions.len());
-    let mut prepared = Vec::with_capacity(pins.len());
-    let mut selected_hooks = Vec::with_capacity(hooks.len());
-    let mut selected_views = Vec::with_capacity(agent_views.len());
-    let mut selected_actions = Vec::with_capacity(actions.len());
-    let mut selected_handlers = Vec::with_capacity(handlers.len());
-    for callback in callbacks {
-        let role = callback.definition().role;
-        if role.callable() {
-            callback.require_available()?;
-        }
-        if !role.callable() || role == Role::Ui {
-            pending.push(callback);
-            continue;
-        }
-        let def = callback.definition();
-        match def.role {
-            Role::Tool => prepared.push(ProcessTool::prepare(
-                callback,
-                tools.ok_or_else(mismatch)?.0,
-            )?),
-            Role::PromptHook | Role::ToolCallHook | Role::ToolResultHook => {
-                selected_hooks.push((def.clone(), ProcessAgentHook::new(callback)?));
-            }
-            Role::View => selected_views.push((def.clone(), ProcessAgentView::new(callback)?)),
-            Role::Action => selected_actions.push(callback),
-            Role::EventHandler => {
-                let h = handlers
-                    .iter()
-                    .find(|h| h.definition == def)
-                    .ok_or_else(mismatch)?;
-                selected_handlers.push((callback, h));
-            }
-            _ => return Err(mismatch()),
-        }
-    }
-    registry.register(&extension, Some(expected_revision), |stage| {
-        let mut installed = InstalledProcessMembers::default();
-        for tool in prepared {
-            installed.tools.push(stage.tool(tool)?);
-        }
-        for (pin, hook) in selected_hooks {
-            installed.hooks.push(stage.hook(
-                pin.id.as_str(),
-                pin.revision.as_str(),
-                pin.contract_version.get(),
-                hook,
-            )?);
-        }
-        for (pin, view) in selected_views {
-            installed.agent_views.push(stage.view(
-                pin.id.as_str(),
-                ComponentVersion::new(pin.revision.as_str(), pin.contract_version.get())?,
-                view,
-            )?);
-        }
-        for callback in selected_actions {
-            installed
-                .callbacks
-                .actions
-                .push(stage_action(stage, callback)?);
-        }
-        for (c, h) in selected_handlers {
-            c.require_available()?;
-            installed
+    Ok(Offer {
+        extension: Package {
+            id: extension.id,
+            inert,
+        },
+        callbacks,
+        epoch: tools
+            .filter(|(_, pins)| !pins.is_empty())
+            .map(|(epoch, _)| epoch),
+    })
+}
+
+enum Target<'a> {
+    Install(&'a ExtensionRegistry, &'a [SelectedProcessHandler<'a>]),
+    Restart(&'a mut ExtensionRegistry, &'a ProcessInstallation),
+}
+
+impl<'a> Target<'a> {
+    fn handler(&self, pin: &DefinitionRef) -> Result<(&'a str, NonZeroU32)> {
+        match self {
+            Self::Install(_, handlers) => handlers
+                .iter()
+                .find(|h| h.definition == pin)
+                .map(|h| (h.selector.as_str(), h.delivery_schema)),
+            Self::Restart(_, previous) => previous
+                .members()
                 .callbacks
                 .handlers
-                .push(stage.pinned_event_handler(
-                    h.definition.id.as_str(),
-                    h.selector.as_str(),
-                    h.delivery_schema,
-                    ComponentVersion::new(
-                        h.definition.revision.as_str(),
-                        h.definition.contract_version.get(),
-                    )?,
-                    ProcessHandler(c),
-                )?);
+                .iter()
+                .find(|h| h.id() == pin.id.as_str())
+                .map(|h| {
+                    (
+                        h.pattern(),
+                        NonZeroU32::new(h.schema_version()).expect("registered Handler schema"),
+                    )
+                }),
         }
-        let keys = ProcessDefinitions::publish(stage, pending, register)?;
-        Ok((installed, keys))
-    })
+        .ok_or(Error::Denied("missing selected Process Handler"))
+    }
+}
+
+impl Offer<'_> {
+    fn publish<T>(
+        self,
+        target: Target<'_>,
+        expected_revision: u64,
+        register: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<T>,
+    ) -> Result<(InstalledProcessMembers, T)> {
+        let Self {
+            extension: Package {
+                id: extension,
+                inert,
+            },
+            callbacks,
+            epoch,
+        } = self;
+        // Restart already verified the entire original declaration set.
+        // Keep the exact host keys, not just equal schemas or local IDs.
+        // The root CAS below fences this snapshot through publication.
+        let retained = match &target {
+            Target::Restart(registry, original) => original
+                .members()
+                .inert
+                .as_ref()
+                .map(|keys| {
+                    let count = callbacks
+                        .iter()
+                        .filter(|c| !c.definition().role.callable())
+                        .count();
+                    keys.require(&registry.snapshot()?, count)?;
+                    Ok::<_, Error>(keys.clone())
+                })
+                .transpose()?,
+            Target::Install(..) => None,
+        };
+        let mut pending = Vec::new();
+        let mut host = Vec::new();
+        let mut prepared = Vec::new();
+        let mut selected_hooks = Vec::new();
+        let mut selected_views = Vec::new();
+        let mut selected_actions = Vec::new();
+        let mut selected_handlers = Vec::new();
+        for callback in callbacks {
+            let role = callback.definition().role;
+            if !role.callable() {
+                if inert.is_some() {
+                    host.push(callback);
+                } else if retained.is_none() {
+                    pending.push(callback);
+                }
+                continue;
+            }
+            callback.require_available()?;
+            let def = callback.definition();
+            match def.role {
+                Role::Tool => {
+                    let epoch = epoch.ok_or(Error::Denied("missing Process Tool epoch"))?;
+                    prepared.push((def.clone(), ProcessTool::prepare(callback, epoch)?));
+                }
+                Role::PromptHook | Role::ToolCallHook | Role::ToolResultHook => {
+                    selected_hooks.push((def.clone(), ProcessAgentHook::new(callback)?));
+                }
+                Role::View => selected_views.push((def.clone(), ProcessAgentView::new(callback)?)),
+                Role::Action => selected_actions.push(callback),
+                Role::EventHandler => {
+                    let (pattern, schema) = target.handler(def)?;
+                    selected_handlers.push((callback, pattern, schema));
+                }
+                Role::Ui => pending.push(callback),
+                _ => return Err(Error::Denied("unexpected executable Process role")),
+            }
+        }
+        let publish = |stage: &mut ExtensionRegistration<'_>, tools| {
+            let mut installed = InstalledProcessMembers {
+                tools,
+                ..Default::default()
+            };
+            for (pin, hook) in selected_hooks {
+                installed.hooks.push(stage.hook(
+                    pin.id.as_str(),
+                    pin.revision.as_str(),
+                    pin.contract_version.get(),
+                    hook,
+                )?);
+            }
+            for (pin, view) in selected_views {
+                installed.agent_views.push(stage.view(
+                    pin.id.as_str(),
+                    ComponentVersion::new(pin.revision.as_str(), pin.contract_version.get())?,
+                    view,
+                )?);
+            }
+            for callback in selected_actions {
+                installed
+                    .callbacks
+                    .actions
+                    .push(stage_action(stage, callback)?);
+            }
+            for (c, pattern, schema) in selected_handlers {
+                c.require_available()?;
+                let pin = c.definition().clone();
+                installed
+                    .callbacks
+                    .handlers
+                    .push(stage.pinned_event_handler(
+                        pin.id.as_str(),
+                        pattern,
+                        schema,
+                        ComponentVersion::new(pin.revision.as_str(), pin.contract_version.get())?,
+                        ProcessHandler(c),
+                    )?);
+            }
+            installed.inert = if let Some(plan) = inert {
+                let ((), keys) = ProcessDefinitions::publish(stage, host, plan.bind, true)?;
+                keys
+            } else {
+                retained
+            };
+            let (keys, _) = ProcessDefinitions::publish(stage, pending, register, false)?;
+            Ok((installed, keys))
+        };
+        match target {
+            Target::Install(registry, _) => {
+                registry.register(&extension, Some(expected_revision), |stage| {
+                    let tools = prepared
+                        .into_iter()
+                        .map(|(_, tool)| stage.tool(tool))
+                        .collect::<Result<_>>()?;
+                    publish(stage, tools)
+                })
+            }
+            Target::Restart(registry, original) => registry
+                .update(&extension, expected_revision, |edit| {
+                    #[cfg(feature = "native-ui")]
+                    if let Some(status) = original.status() {
+                        edit.remove_ui(status.key())?;
+                    }
+                    let previous = original.members();
+                    for key in &previous.hooks {
+                        edit.remove_hook(key)?;
+                    }
+                    for key in &previous.agent_views {
+                        edit.remove_view(key)?;
+                    }
+                    for key in &previous.callbacks.actions {
+                        edit.remove_action(key)?;
+                    }
+                    for key in &previous.callbacks.handlers {
+                        edit.remove_event_handler(key)?;
+                    }
+                    let tools = prepared
+                        .into_iter()
+                        .map(|(pin, tool)| {
+                            let name = model_name(&pin)?;
+                            let key = previous
+                                .tools
+                                .iter()
+                                .find(|key| key.name() == name)
+                                .ok_or(Error::Denied("missing original Process Tool"))?;
+                            edit.replace_tool(key, tool)
+                        })
+                        .collect::<Result<_>>()?;
+                    publish(edit.registration(), tools)
+                })
+                .map(|(_, result)| result),
+        }
+    }
 }
 
 impl ProcessHandler {
