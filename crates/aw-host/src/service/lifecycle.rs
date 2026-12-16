@@ -42,6 +42,16 @@ pub trait AgentActivator {
 
     /// Activate an already-published canonical Agent through its original route.
     fn activate(&self, canonical_ref: &str) -> Result<()>;
+
+    /// Admitted by the service immediately before dispatch. Routes that build
+    /// an Actor must recheck its attached epoch before publishing the worker.
+    fn activate_created(
+        &self,
+        canonical_ref: &str,
+        _recheck: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<()> {
+        self.activate(canonical_ref)
+    }
 }
 
 /// Live workers owned by one creation binding. Retirement stops new admissions
@@ -83,6 +93,11 @@ pub trait AgentCreator: Send + Sync {
 
     fn current_agent_ref(&self) -> &str;
 
+    /// Immutable origin binding for Actor-backed creators.
+    fn origin_writer_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Present when this creator retains its workers for binding-scoped retirement.
     fn child_worker_owner(&self) -> Option<&dyn ChildWorkerOwner> {
         None
@@ -119,6 +134,13 @@ pub trait AgentCloseRuntime {
 
     fn current_agent_ref(&self) -> &str;
 
+    /// Original writer of the current Agent. An Actor-backed runtime must
+    /// return its immutable binding and recheck it in `close_current`.
+    /// Unbound native runtimes do not supply a writer epoch.
+    fn origin_writer_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Keyed admission requires the runtime bound to this exact Store.
     /// Older runtimes can still own unkeyed close.
     fn supports_keyed_close(&self, _store: &aw_store::SessionStore) -> bool {
@@ -134,6 +156,20 @@ pub trait AgentCloseRuntime {
 
     /// Signal the original routed controller after durable close admission.
     fn request_close(&self, canonical_ref: &str) -> Result<()>;
+
+    /// Mutable routers must capture the original registration, not look up
+    /// a replacement by name after close admission.
+    fn select_close_controller<'a>(
+        &self,
+        canonical_ref: &'a str,
+    ) -> Result<impl FnOnce(&Self) -> Result<()> + Send + 'a> {
+        if !self.has_close_controller(canonical_ref)? {
+            return Err(Error::Conflict(
+                "non-current Agent has no live close controller",
+            ));
+        }
+        Ok(move |runtime: &Self| runtime.request_close(canonical_ref))
+    }
 }
 
 impl Agents<'_> {
@@ -160,12 +196,14 @@ impl Agents<'_> {
         let creation =
             self.create_context(&call.origin, Some(request_id), config, activation.actor())?;
         call.check()?;
-        let snapshot = self
-            .store
-            .agent_create(call.origin.caller, &creation, request)?;
-        if snapshot.lifecycle == AgentLifecycle::Open {
-            activation.activate(&snapshot.canonical_ref)?;
-        }
+        let snapshot = self.store.host_agent_create(
+            call.origin.caller,
+            call.origin.state_origin(),
+            None,
+            &creation,
+            request,
+        )?;
+        self.activate_created(call.origin, &snapshot, activation)?;
         Ok(snapshot)
     }
 
@@ -187,10 +225,7 @@ impl Agents<'_> {
         require_activation_profile(&request, activation)?;
         let snapshot =
             self.publish_keyed(call, operation_key, request, config, activation.actor())?;
-        // A factual creation replay cannot reopen a closing or closed Agent.
-        if snapshot.lifecycle == AgentLifecycle::Open {
-            activation.activate(&snapshot.canonical_ref)?;
-        }
+        self.activate_created(call.origin, &snapshot, activation)?;
         Ok(snapshot)
     }
 
@@ -211,11 +246,40 @@ impl Agents<'_> {
         call.check()?;
         self.store.host_agent_create(
             call.origin.caller,
-            call.origin.current_agent_ref,
+            call.origin.state_origin(),
             operation_key,
             &creation,
             request,
         )
+    }
+
+    fn activate_created<A: AgentActivator + ?Sized>(
+        &self,
+        context: CallContext<'_>,
+        snapshot: &AgentSnapshot,
+        activation: &A,
+    ) -> Result<()> {
+        if snapshot.lifecycle != AgentLifecycle::Open {
+            return Ok(());
+        }
+        // An Applied receipt discloses publication, not permission to start work.
+        let reference = &snapshot.canonical_ref;
+        let authorize = || {
+            self.store.host_agent_activation_writer(
+                context.caller,
+                context.state_origin(),
+                reference,
+            )
+        };
+        let destination = authorize()?;
+        activation.activate_created(reference, &|attached| {
+            if attached != destination || authorize()? != destination {
+                return Err(Error::Conflict(
+                    "child Agent writer changed during activation",
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn create_context(
@@ -312,46 +376,47 @@ impl Agents<'_> {
             ));
         }
         let target = context.resolve_agent(reference)?;
-        let check_route = |current: &AgentSnapshot| {
+        let epoch = runtime.origin_writer_epoch();
+        let state_origin =
+            aw_store::AgentStateOrigin::new(origin, context.state_writer_epoch.or(epoch));
+        let mut controller = None;
+        let mut check_route = |current: &AgentSnapshot| {
             call.check()?;
-            if target != origin
-                && current.lifecycle != AgentLifecycle::Closed
-                && !runtime.has_close_controller(target)?
-            {
-                return Err(Error::Conflict(
-                    "non-current Agent has no live close controller",
+            if context.state_writer_epoch.is_some() && context.state_writer_epoch != epoch {
+                return Err(Error::Denied(
+                    "Agent close runtime has a different writer binding",
                 ));
+            }
+            if request_id.is_some() && !runtime.supports_keyed_close(self.store) {
+                return Err(Error::Denied(
+                    "Agent close runtime is not bound to this Store",
+                ));
+            }
+            if target != origin && current.lifecycle != AgentLifecycle::Closed {
+                controller = Some(runtime.select_close_controller(target)?);
             }
             call.check()
         };
         let observe = || self.store.host_agent_get(actor, origin, target);
-        let current = if let Some(id) = request_id {
+        let current = if request_id.is_none() && target == origin {
+            let current =
+                self.store
+                    .host_agent_close_preflight(actor, state_origin, target, expected_rev)?;
+            check_route(&current)?;
+            current
+        } else {
             use aw_store::AgentCloseAdmission;
-            let admitted = self.store.host_agent_request_close_keyed(
+            match self.store.host_agent_admit_close(
                 actor,
-                origin,
+                state_origin,
                 reference,
                 expected_rev,
-                id,
-                |current| {
-                    if !runtime.supports_keyed_close(self.store) {
-                        return Err(Error::Denied(
-                            "Agent close runtime is not bound to this Store",
-                        ));
-                    }
-                    check_route(current)
-                },
-            )?;
-            match admitted {
+                request_id,
+                check_route,
+            )? {
                 AgentCloseAdmission::Replay(snapshot) => return Ok(snapshot),
                 AgentCloseAdmission::Accepted(snapshot) => snapshot,
             }
-        } else {
-            let current =
-                self.store
-                    .host_agent_close_preflight(actor, origin, target, expected_rev)?;
-            check_route(&current)?;
-            current
         };
         if current.lifecycle == AgentLifecycle::Closed {
             return Ok(Some(current));
@@ -367,11 +432,8 @@ impl Agents<'_> {
             runtime.close_current(revision).await?;
             return observe().map(Some);
         }
-        if request_id.is_none() {
-            self.store
-                .host_agent_request_close(actor, origin, target, expected_rev)?;
-        }
-        match runtime.request_close(target) {
+        let controller = controller.ok_or(Error::Conflict("Agent close controller unavailable"))?;
+        match controller(runtime) {
             Ok(()) => observe().map(Some),
             Err(error) => {
                 let observed = observe()?;

@@ -30,7 +30,7 @@ where
         let call = self.scoped_context().enter()?;
         let start = self.service.store.paired_send_prepare(
             call.origin.caller,
-            call.origin.current_agent_ref,
+            call.origin.state_origin(),
             target.as_str(),
             text,
             run,
@@ -119,7 +119,7 @@ where
             .store
             .agent_cancel_prepare_for_input_at_member_scope(
                 ctx.caller,
-                ctx.current_agent_ref,
+                ctx.state_origin(),
                 &execution,
                 cancel_key.as_str(),
                 &receipt.request_id,

@@ -12,6 +12,7 @@ fn snapshot(live_bytes: usize, sessions: usize) -> Snapshot {
         session: Some("invented-session".into()),
         branch_id: Some("invented-branch".into()),
         session_title: Some("Fixture".into()),
+        title_target: None,
         branch: "main".into(),
         model: "fixture".into(),
         profile: "fixture".into(),

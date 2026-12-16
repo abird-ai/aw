@@ -117,16 +117,17 @@ pub use actor_queue::{
     QueueClaim, QueueDriverInput, QueueState, QueueTarget,
 };
 pub use agent_host::{
-    AgentAdmission, AgentCloseAdmission, AgentCreateAccess, AgentCreateAccessGrant,
-    AgentCreateContext, AgentCreateRequest, AgentLifecycle, AgentSandboxSelection, AgentSnapshot,
-    AgentStateChange,
+    AgentAccessInspection, AgentAdmission, AgentAudienceSummary, AgentCloseAdmission,
+    AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext, AgentCreateRequest,
+    AgentInspection, AgentLifecycle, AgentSandboxSelection, AgentSnapshot, AgentStateChange,
+    AgentStateOrigin, LocalAgentStartup,
 };
 pub use agent_input_plan::{
     AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputMutationOperation,
     AgentInputMutationReceipt, AgentInputMutationState, AgentInputPlanItem, AgentInputPlanSnapshot,
-    AgentInputPlanView, AgentInputSendControl, AgentInputSendStart, AgentInputSummary,
-    AgentInputTarget, AgentInputText, HostAgentInputSendStart, InputOwnerBinding,
-    PreparedAgentInputSend,
+    AgentInputPlanSummary, AgentInputPlanView, AgentInputSendControl, AgentInputSendStart,
+    AgentInputSummary, AgentInputTarget, AgentInputText, HostAgentInputSendStart,
+    InputOwnerBinding, PreparedAgentInputSend,
 };
 pub use agent_job_events::AgentJobWakeAdmission;
 pub use agent_owner::{
@@ -153,9 +154,9 @@ pub use aw_control::sources::{SourceCondition, SourceJobRegistration};
 pub use checkpoint_owner::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, CheckpointCreateScope,
     CheckpointDeleteOutcome, CheckpointLifecycle, CheckpointRestoreLayout,
-    CheckpointRestoreRequest, CheckpointRestoreResult, CheckpointSnapshot, CheckpointSourceSummary,
-    EmptyBaselineScope, InspectedCheckpointCapture, InspectedCheckpointRestore,
-    PreparedCheckpointCapture, PreparedCheckpointRestore,
+    CheckpointRestoreRequest, CheckpointRestoreResult, CheckpointRetention, CheckpointSnapshot,
+    CheckpointSourceSummary, EmptyBaselineScope, InspectedCheckpointCapture,
+    InspectedCheckpointRestore, PreparedCheckpointCapture, PreparedCheckpointRestore,
 };
 pub use context::{
     ApplyContext, ApplyMode, ContextApplied, ContextJournal, ContextNode, ContextPlan,
@@ -174,10 +175,13 @@ pub use durability::{
 pub use event_cutover::LegacyEventInputWake;
 pub use event_handler::{
     EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerDelivery,
-    EventHandlerPoll, EventHandlerStart, EventHandlerState, EventHandlerSuspension,
+    EventHandlerExecutor, EventHandlerPoll, EventHandlerStart, EventHandlerState,
+    EventHandlerSuspension,
 };
 pub use event_publish::{EventPublishOutcome, EventPublished};
-pub use event_read::{EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage, TypedEvent};
+pub use event_read::{
+    EventReadAfter, EventReadEvent, EventReadOutcome, EventReadPage, TypedEvent, TypedEventCaller,
+};
 pub use event_subscription::{
     EventReadyInput, EventSubscriptionDeliveryRun, EventSubscriptionState, EventSubscriptionUpdate,
     EventSubscriptionView,
@@ -194,7 +198,7 @@ pub(crate) use host_operation::sources::{source_job_read_in, source_wake_matches
 pub use host_operation::sources::{SourceJob, SourceJobState};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
-    FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
+    EventWake, FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
     FiniteSendClaim, FiniteSendEnqueue, HostControlStart, HostOperationReceipt, PairedMember,
     PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend,
     PreparedEventPublication, PreparedFiniteAck, PreparedFiniteCancel, PreparedFiniteSend,
@@ -233,15 +237,16 @@ pub use remote_start::RemoteStartPolicyAdmission;
 pub use remote_view::*;
 pub use resources::sponsored_fork;
 pub use resources::{
-    AwNetPeerInfo, DomainFederationInfo, DomainInfo, FederationLeaseInfo, FleetInfo,
+    AwNetPeerInfo, DomainFederationInfo, DomainInfo, DomainSummary, FederationLeaseInfo, FleetInfo,
     FleetMemberInfo, FleetOperationInfo, FleetOperationMemberInfo, FleetOperationSnapshot,
-    MachineInfo, PeerSessionPlacement, RemoteSessionExecutionInfo, RemoteSessionRef,
-    SessionExecutionTarget, WorkspaceInfo, WorkspaceKind,
+    MachineInfo, MetadataCaller, PeerSessionPlacement, ProjectScope, ProjectSummary,
+    RemoteSessionExecutionInfo, RemoteSessionRef, SessionExecutionTarget, WorkspaceInfo,
+    WorkspaceKind,
 };
 #[cfg(feature = "routing")]
 pub use routing::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-pub use sandbox_owner::source_bindings::VersionedSourceBinding;
+pub use sandbox_owner::source_bindings::{SandboxAttachmentIntent, VersionedSourceBinding};
 pub use sandbox_owner::{
     EffectiveSourceBinding, InspectedSandboxAttachment, InspectedSandboxCreate,
     NativeTurnReconciliation, PreparedSandboxAttachment, PreparedSandboxCreate,
@@ -266,8 +271,8 @@ use sha2::{Digest, Sha256};
 pub use source_barrier::{SourceMutationBarrier, SourceMutationOutcome, SourceMutationSet};
 pub use source_compatibility::{SourceCompatibility, SourceDependencyKind, SourceDriverDependency};
 pub use source_metadata::{
-    SourceMetadataApproval, SourceMetadataRef, SourceMetadataSelection, SourceMetadataSpec,
-    SourceMetadataView,
+    CheckpointMetadata, SandboxMetadata, SourceDescription, SourceMetadataApproval,
+    SourceMetadataRef, SourceMetadataSelection, SourceMetadataSpec, SourceMetadataView,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -295,7 +300,7 @@ pub use vault_signing::{
 };
 pub use workflow_history::*;
 pub use workspace_replica::*;
-pub use workspace_writer::{WorkspaceWriterEventInfo, WorkspaceWriterInfo};
+pub use workspace_writer::{SourceCaller, WorkspaceWriterEventInfo, WorkspaceWriterInfo};
 
 pub const SCHEMA: &str = include_str!("../migrations/001_initial.sql");
 pub const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -470,6 +475,15 @@ pub struct SessionStore {
 /// Non-owning reference to this open Store. Cannot reopen it or select a successor.
 #[derive(Clone)]
 pub struct WeakSessionStore(std::sync::Weak<Inner>);
+
+// Compare the original open owners, not their durable Store IDs or liveness.
+impl PartialEq for WeakSessionStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for WeakSessionStore {}
 
 impl WeakSessionStore {
     pub fn upgrade(&self) -> Option<SessionStore> {
@@ -1731,9 +1745,10 @@ impl SessionStore {
         session: &str,
         branch: &str,
     ) -> Result<AgentAccessSnapshot> {
-        let c = self.connection()?;
-        let branch = branch_in(&c, session, branch)?;
-        agent_owner::access_snapshot(&c, actor, agent_owner::AgentKey::new(session, &branch.id))
+        self.read_agent_snapshot(|tx| {
+            let branch = branch_in(tx, session, branch)?;
+            agent_owner::access_snapshot(tx, actor, agent_owner::AgentKey::new(session, &branch.id))
+        })
     }
 
     pub fn agent_access_set(
@@ -1755,9 +1770,9 @@ impl SessionStore {
             principal_ref,
             permissions,
             expected_rev,
+            principal_groups::PrincipalLookup::RegisterKnownUser,
         )?;
-        db(tx.commit())?;
-        self.signal_event_wake();
+        self.commit_and_wake(tx)?;
         Ok(next)
     }
 
@@ -1768,6 +1783,7 @@ impl SessionStore {
         principal_ref: &str,
         permissions: Option<AgentPermissions>,
         expected_rev: u64,
+        lookup: principal_groups::PrincipalLookup,
     ) -> Result<u64> {
         let permissions = permissions.unwrap_or_default().validate()?;
         agent_owner::authorize_permission(connection, requestor, agent, AgentPermission::Manage)?;
@@ -1783,7 +1799,7 @@ impl SessionStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ))?;
         let (principal_kind, principal_handle) =
-            principal_groups::resolve_principal_ref(connection, &domain, principal_ref)?;
+            principal_groups::resolve_principal_ref(connection, &domain, principal_ref, lookup)?;
         if principal_kind == owner_kind && principal_handle == owner_handle {
             return Err(Error::Denied("Agent owner access is implicit"));
         }
@@ -1824,6 +1840,7 @@ impl SessionStore {
                     "rev":next,
                 }),
             )?;
+            agent.emit_change(connection, requestor, agent_owner::Change::Access)?;
         }
         Ok(next)
     }
@@ -1876,7 +1893,7 @@ impl SessionStore {
             permissions,
             expected_rev,
         )?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(next)
     }
 
@@ -1903,6 +1920,7 @@ impl SessionStore {
             &format!("/d:{domain}/i:{user}"),
             Some(permissions.into()),
             expected_rev,
+            principal_groups::PrincipalLookup::Existing,
         )
     }
     pub fn set_agent_title(
@@ -1923,9 +1941,17 @@ impl SessionStore {
             expected_rev,
             title,
         )?;
-        db(tx.commit())?;
-        self.signal_event_wake();
+        self.commit_and_wake(tx)?;
         Ok(next)
+    }
+
+    fn require_title_editor_in(
+        connection: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+    ) -> Result<WorkspaceWriterInfo> {
+        agent_owner::authorize_permission(connection, actor, agent, AgentPermission::Manage)?;
+        workspace_writer::require_workspace_writer_for_session(connection, agent.session)
     }
 
     fn set_agent_title_in(
@@ -1936,27 +1962,21 @@ impl SessionStore {
         title: &str,
     ) -> Result<u64> {
         label(title, 160)?;
-        agent_owner::authorize_access(
-            connection,
-            actor,
-            agent,
-            SessionParticipationAction::Manage,
-        )?;
-        workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
+        Self::require_title_editor_in(connection, actor, agent)?;
         let next = agent_owner::set_title(connection, agent, expected_rev, title)?;
         audit(
             connection,
             agent.session,
             actor,
             "agent.title.changed",
-            serde_json::json!({"branch_id":agent.branch,"title":title,"rev":next}),
+            serde_json::json!({"branch_id":agent.branch,"rev":next}),
         )?;
+        agent.emit_change(connection, actor, agent_owner::Change::Title)?;
         Ok(next)
     }
     /// Legacy Session-scoped title compatibility state. Several public Agents
     /// may share one backing Session, so this must not be treated as an exact
-    /// Agent mutation. DL-200 `agent.edit(title=...)` moves to the branch-bound
-    /// Agent owner at the exclusive cutover; this API remains backing metadata.
+    /// Agent mutation. Use `agent_edit` for the selected Agent instead.
     pub fn set_title(
         &self,
         actor: &PrincipalId,
@@ -2026,34 +2046,7 @@ impl SessionStore {
         let mut changed = Vec::new();
         for session in unique {
             context::authorize_tree(&tx, session, actor)?;
-            let current: Option<i64> = db(tx
-                .query_row(
-                    "SELECT CAST(json_extract(payload_json,'$.archived') AS INTEGER)
-                     FROM commit_log
-                     WHERE kind='session.view.changed' AND entity_type='session'
-                       AND entity_id=?1
-                       AND json_extract(payload_json,'$.viewer')=?2
-                     ORDER BY seq DESC LIMIT 1",
-                    params![session, viewer],
-                    |row| row.get(0),
-                )
-                .optional())?;
-            let current = if let Some(value) = current {
-                value != 0
-            } else if principal_is_session_owner(&tx, session, actor)? {
-                let legacy: Option<String> = db(tx
-                    .query_row(
-                        "SELECT action FROM audit WHERE session_id=?1
-                         AND action IN ('session.hidden','session.restored')
-                         ORDER BY seq DESC LIMIT 1",
-                        [session],
-                        |row| row.get(0),
-                    )
-                    .optional())?;
-                legacy.as_deref() == Some("session.hidden")
-            } else {
-                false
-            };
+            let current = session_archived_in(&tx, actor, session, &viewer)?;
             if current != archived {
                 changed.push(session.to_owned());
             }
@@ -2279,7 +2272,45 @@ impl SessionStore {
         session: &str,
         branch: &str,
     ) -> Result<(SessionView, SessionHandle)> {
-        self.activate_in(actor, session, branch, None)
+        self.activate_in(actor, session, branch, None, None)
+    }
+
+    /// Recheck stock startup under the pinned writer without acquiring a
+    /// journal handle or attaching a runtime. Return only the saved binding.
+    pub fn local_agent_startup_binding(
+        &self,
+        actor: &PrincipalId,
+        startup: &LocalAgentStartup,
+    ) -> Result<SessionBinding> {
+        let binding = startup.binding();
+        self.read_agent_snapshot(|c| {
+            let view = read_startup_view_in(
+                c,
+                actor,
+                binding.session_id(),
+                binding.branch_id(),
+                None,
+                Some(startup),
+            )?;
+            Ok(view.session.binding)
+        })
+    }
+
+    /// Activate the exact branch under the original local writer. Source-
+    /// backed Agents still require their independently approved execution.
+    pub fn activate_local_agent(
+        &self,
+        actor: &PrincipalId,
+        startup: &LocalAgentStartup,
+    ) -> Result<(SessionView, SessionHandle)> {
+        let binding = startup.binding();
+        self.activate_in(
+            actor,
+            binding.session_id(),
+            binding.branch_id(),
+            None,
+            Some(startup),
+        )
     }
 
     /// Explicit exact native owner activation. Source-unaware callers
@@ -2293,6 +2324,7 @@ impl SessionStore {
             source.agent().session_id(),
             source.agent().branch_id(),
             Some(source),
+            None,
         )
     }
 
@@ -2302,20 +2334,13 @@ impl SessionStore {
         session: &str,
         branch: &str,
         source: Option<&SandboxExecution>,
+        startup: Option<&LocalAgentStartup>,
     ) -> Result<(SessionView, SessionHandle)> {
         let guard = sandbox_owner::execution::read(source, self)?;
-        let c = self.connection()?;
-        // Legacy selection preserves ID-or-name; native activation exact.
-        let view = read_branch_view_in(&c, actor, session, branch, source.is_some())?;
-        match guard.as_ref() {
-            Some(guard) => sandbox_owner::execution::require_future_in(
-                &c,
-                actor,
-                agent_owner::AgentKey::new(&view.session.id, &view.branch.id),
-                Some(guard),
-            )?,
-            None => sandbox_owner::require_execution_in(&c, &view.session.id)?,
-        }
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        let view = read_startup_view_in(&tx, actor, session, branch, guard.as_ref(), startup)?;
+        db(tx.commit())?;
         let handle = SessionHandle::new(
             self.clone(),
             actor.clone(),
@@ -4989,6 +5014,42 @@ pub(crate) fn create_in(
     let (_, workspace) = resources::ensure_default_domain_workspace(c, &user, &realm)?;
     resources::create_in_workspace_tx(c, owner, title, b, &workspace, None)
 }
+fn session_archived_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    viewer: &str,
+) -> Result<bool> {
+    let current: Option<i64> = db(connection
+        .query_row(
+            "SELECT CAST(json_extract(payload_json,'$.archived') AS INTEGER)
+                     FROM commit_log
+                     WHERE kind='session.view.changed' AND entity_type='session'
+                       AND entity_id=?1
+                       AND json_extract(payload_json,'$.viewer')=?2
+                     ORDER BY seq DESC LIMIT 1",
+            params![session, viewer],
+            |row| row.get(0),
+        )
+        .optional())?;
+    Ok(if let Some(value) = current {
+        value != 0
+    } else if principal_is_session_owner(connection, session, actor)? {
+        let legacy: Option<String> = db(connection
+            .query_row(
+                "SELECT action FROM audit WHERE session_id=?1
+                         AND action IN ('session.hidden','session.restored')
+                         ORDER BY seq DESC LIMIT 1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional())?;
+        legacy.as_deref() == Some("session.hidden")
+    } else {
+        false
+    })
+}
+
 pub(crate) fn session_in(c: &Connection, id: &str) -> Result<SessionInfo> {
     let row=db(c.query_row("SELECT owner,title,binding_json,root_node,next_turn,created_at,updated_at,workspace_id FROM sessions WHERE id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,u64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional())?;
     let Some((owner, title, binding, root_node, next_turn, created_at, updated_at, workspace_id)) =
@@ -5040,14 +5101,23 @@ pub(crate) fn agent_binding_in(
     session: &str,
     branch: &str,
 ) -> Result<AgentBindingInfo> {
+    agent_binding_view_in(c, actor, session, branch).map(|(binding, _)| binding)
+}
+
+fn agent_binding_view_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    branch: &str,
+) -> Result<(AgentBindingInfo, [u8; 32])> {
     let binding = agent_binding_unchecked(c, session, branch)?;
-    agent_owner::authorize_access(
+    let access = agent_owner::authorize_access(
         c,
         actor,
         agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id),
         SessionParticipationAction::View,
     )?;
-    Ok(binding)
+    Ok((binding, access.access_generation))
 }
 
 pub(crate) fn agent_binding_unchecked(
@@ -5232,7 +5302,9 @@ fn project_agent_view_in(
     branch: BranchInfo,
     project: impl FnOnce(&Connection, &SessionInfo, &BranchInfo) -> Result<HistoryState>,
 ) -> Result<SessionView> {
-    let session = session_in(c, session_id)?;
+    let mut session = session_in(c, session_id)?;
+    // Overlay only the authorized Agent view, never the backing history.
+    session.title = agent_owner::title(c, agent_owner::AgentKey::new(session_id, &branch.id))?;
     let history = project(c, &session, &branch)?;
     Conversation::validate_history(&session.binding.system_prompt, &history)?;
     Ok(SessionView {
@@ -5264,6 +5336,42 @@ fn idle_agent_branch_in(
         ));
     }
     Ok(branch)
+}
+
+fn read_startup_view_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    branch: &str,
+    source: Option<&sandbox_owner::execution::SandboxExecutionGuard<'_>>,
+    startup: Option<&LocalAgentStartup>,
+) -> Result<SessionView> {
+    if let Some(startup) = startup {
+        startup.require_current_in(c, actor)?;
+    }
+    // Only private legacy selection accepts a branch name.
+    let view = read_branch_view_in(
+        c,
+        actor,
+        session,
+        branch,
+        source.is_some() || startup.is_some(),
+    )?;
+    if startup.is_some() && view.history.needs_reconciliation {
+        return Err(Error::Denied(
+            "Agent history requires reconciliation before startup",
+        ));
+    }
+    match source {
+        Some(guard) => sandbox_owner::execution::require_future_in(
+            c,
+            actor,
+            agent_owner::AgentKey::new(&view.session.id, &view.branch.id),
+            Some(guard),
+        )?,
+        None => sandbox_owner::require_execution_in(c, &view.session.id)?,
+    }
+    Ok(view)
 }
 
 fn read_branch_view_in(

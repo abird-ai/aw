@@ -154,6 +154,14 @@ fn validate_git_artifact_state(repos: &[Repository], state_root: &Path) -> Resul
     )
 }
 
+/// Keeps the approved checkout and Git administration identities and the
+/// independent host fence alive through original Process settlement.
+#[must_use = "return these pins alongside the driver's quiescence proof"]
+pub struct GitProcessRecoveryPins<F> {
+    _repositories: Vec<Repository>,
+    _fence: F,
+}
+
 /// Reuse the driver actually registered in the Store. No additional
 /// registry, provider lookup, credential owner or host policy publication.
 pub struct GitNativeSourceResolver {
@@ -664,6 +672,84 @@ impl GitNativeSourceResolver {
         )
     }
 
+    /// For the physical inspector in recover_source_process or
+    /// recover_source_process_graph_node. The caller independently excludes
+    /// other writers and proves permanent Process quiescence. Neither these
+    /// pins nor a terminal record provide that proof. No new execution grant.
+    pub fn pin_process_recovery<F: crate::source_checkpoint::GitSourceFence>(
+        &self,
+        manager: &PrincipalId,
+        recovery: &SandboxToolRecovery,
+        process: &impl crate::source_process::SourceProcessDriver,
+        fence: F,
+    ) -> Result<GitProcessRecoveryPins<F>> {
+        if recovery.effect() != ToolEffect::Process
+            || recovery.tool_name() != process.operation().model_name()
+        {
+            return Err(Error::Denied(
+                "Git recovery differs from original Process route",
+            ));
+        }
+        let (_, repositories) = Self::pin_recovery_layout(
+            &self.store,
+            manager,
+            &self.driver,
+            recovery,
+            fence.locations(),
+        )?;
+        git_layout_exclusions(&repositories)?;
+        Ok(GitProcessRecoveryPins {
+            _repositories: repositories,
+            _fence: fence,
+        })
+    }
+
+    fn pin_recovery_layout(
+        store: &SessionStore,
+        manager: &PrincipalId,
+        git: &SourceDriverHandle<GitSourceDriver>,
+        recovery: &SandboxToolRecovery,
+        locations: &[GitSourceLocation],
+    ) -> Result<(PathBuf, Vec<Repository>)> {
+        if locations.is_empty() || locations.len() != recovery.sources.len() {
+            return Err(Error::Conflict(
+                "Git recovery requires the exact original source set",
+            ));
+        }
+        let sandbox = store.sandbox_get(manager, &recovery.sandbox_ref)?;
+        // A Process sees the complete layout. A native selection may be
+        // narrower, but a single child never grants the common parent.
+        if (recovery.effect() == ToolEffect::Process
+            || (locations.len() == 1 && locations[0].repository == sandbox.tool_root))
+            && locations.len() != sandbox.sources.len()
+        {
+            return Err(Error::Denied("incomplete Git recovery layout"));
+        }
+        for (source, location) in recovery.sources.iter().zip(locations) {
+            if source.binding.binding.name != location.name
+                || &source.binding.binding.driver != git.driver()
+            {
+                return Err(Error::Conflict("Git recovery source selection changed"));
+            }
+            crate::source_filesystem::require_named_root(
+                &sandbox.tool_root,
+                &location.name,
+                &location.repository,
+                locations.len(),
+            )?;
+        }
+        let driver = store.source_driver(git)?;
+        let mut repos = Vec::with_capacity(locations.len());
+        for (source, location) in recovery.sources.iter().zip(locations) {
+            repos.push(driver.verify_materialization(
+                &source.binding.binding,
+                &location.repository,
+                location.repository_identity,
+            )?);
+        }
+        Ok((sandbox.tool_root, repos))
+    }
+
     fn recover_in<F: crate::source_checkpoint::GitSourceFence>(
         store: &SessionStore,
         manager: &PrincipalId,
@@ -702,43 +788,8 @@ impl GitNativeSourceResolver {
                 .as_ref()
                 .expect("live native recovery fence")
                 .locations();
-            if locations.len() != recovery.sources.len() || locations.is_empty() {
-                return Err(Error::Conflict(
-                    "native recovery requires exact original source set",
-                ));
-            }
-            let sandbox = store.sandbox_get(manager, &recovery.sandbox_ref)?;
-            if locations.len() == 1
-                && locations[0].repository == sandbox.tool_root
-                && sandbox.sources.len() != 1
-            {
-                return Err(Error::Denied(
-                    "native recovery cannot grant a multi-source parent",
-                ));
-            }
-            let driver = store.source_driver(&git)?;
-            let mut repos = Vec::with_capacity(locations.len());
-            for (source, location) in recovery.sources.iter().zip(locations) {
-                if source.binding.binding.name != location.name {
-                    return Err(Error::Conflict("native recovery source selection changed"));
-                }
-                crate::source_filesystem::require_named_root(
-                    &sandbox.tool_root,
-                    &location.name,
-                    &location.repository,
-                    locations.len(),
-                )?;
-                if &source.binding.binding.driver != git.driver() {
-                    return Err(Error::Denied(
-                        "Git source identity differs from registered driver",
-                    ));
-                }
-                repos.push(driver.verify_materialization(
-                    &source.binding.binding,
-                    &location.repository,
-                    location.repository_identity,
-                )?);
-            }
+            let (base, repos) =
+                Self::pin_recovery_layout(store, manager, &git, recovery, locations)?;
             let exclusions = git_layout_exclusions(&repos)?;
             validate_git_artifact_state(&repos, &state_root)?;
             let mut roots = Vec::with_capacity(locations.len());
@@ -755,7 +806,7 @@ impl GitNativeSourceResolver {
                     private_artifacts: reopen_source_artifacts(&location.repository, &state_root)?,
                 });
             }
-            let layout = Self::pin_verified_layout(&sandbox.tool_root, roots, exclusions, true)?;
+            let layout = Self::pin_verified_layout(&base, roots, exclusions, true)?;
             // Retain the original driver's checkout and administration
             // identities alongside the capability through settlement.
             physical = Some((layout, repos));
@@ -1040,8 +1091,8 @@ impl GitNativeSourceHost {
         Ok((agent, source, jobs))
     }
 
-    /// Compose the fixed native route and one registered foreground Process
-    /// driver with the same independent Git approval and exact Agent scope.
+    /// One registered foreground Process, alone or with fixed native peers,
+    /// under the same independent Git approval and exact Agent scope.
     /// No ambient shell, native root, or additional Graph grant.
     pub fn build_execution_with_process<D: crate::source_process::SourceProcessDriver>(
         &self,
@@ -1133,8 +1184,15 @@ impl GitNativeSourceHost {
         native_options
             .selected_tools
             .retain(|name| FsTool::from_name(name).is_some());
-        self.preflight(store, &actor, &execution, &native_options)?;
-        let native = self.native_route(store, execution.clone(), &builder, options)?;
+        let native = if native_options.selected_tools.is_empty() && signing.is_none() {
+            // The fixed Process adapter checks the exact driver operation.
+            // Even without native peers, retain the full Git execution fence.
+            self.approval.preflight(store, &actor, &execution)?;
+            None
+        } else {
+            self.preflight(store, &actor, &execution, &native_options)?;
+            Some(self.native_route(store, execution.clone(), &builder, options)?)
+        };
         let base = self.approval.read()?.base().to_owned();
         if base != options.root {
             return Err(Error::Denied(
@@ -1152,14 +1210,17 @@ impl GitNativeSourceHost {
             Some(signing) => process.with_signing_projection(signing),
             None => process,
         };
-        process.build_with_native(
-            store,
-            actor,
-            execution,
-            builder.shared_hook(native.clone()),
-            options,
-            Some(native),
-        )
+        match native {
+            Some(native) => process.build_with_native(
+                store,
+                actor,
+                execution,
+                builder.shared_hook(native.clone()),
+                options,
+                Some(native),
+            ),
+            None => process.build_execution(store, actor, execution, builder, options),
+        }
     }
 
     /// Construct the actual root-free tool route on the original builder.

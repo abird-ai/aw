@@ -123,14 +123,6 @@ impl Ui {
                     accepted = false;
                 }
             }
-            "title-generate" => {
-                if !rest.is_empty() {
-                    self.notice = "/title-generate takes no arguments".into();
-                    accepted = false;
-                } else {
-                    accepted = self.owner(worker, Command::GenerateTitle, false);
-                }
-            }
             "btw" => {
                 if rest.is_empty() {
                     self.notice = "/btw QUESTION".into();
@@ -150,16 +142,23 @@ impl Ui {
                     self.snapshot.tools
                 );
             }
-            "title" => {
-                if rest.is_empty() {
-                    self.notice = self
-                        .snapshot
-                        .session_title
-                        .as_deref()
-                        .map(|title| format!("Agent: {title}"))
-                        .unwrap_or_else(|| "Current Agent is not durable yet".into());
+            "title" | "title-generate" => {
+                let Some(target) = self.snapshot.title_target.clone() else {
+                    self.notice = "Select a readable saved Agent first".into();
+                    return false;
+                };
+                if verb == "title" && rest.is_empty() {
+                    self.notice = format!("Agent: {}", crate::terminal::safe_text(&target.title));
                 } else {
-                    accepted = self.owner(worker, Command::Title(rest.into()), false);
+                    let edit = match (verb, rest) {
+                        ("title", text) => crate::TitleEdit::Set(text.into()),
+                        ("title-generate", "") => crate::TitleEdit::Generate,
+                        _ => {
+                            self.notice = "/title-generate takes no arguments".into();
+                            return false;
+                        }
+                    };
+                    accepted = self.owner(worker, Command::Title(target, edit), false);
                 }
             }
             "open-agent-view" => self.open_selected_agent_view(),

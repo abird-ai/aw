@@ -1,15 +1,15 @@
-//! Host-driven suspension for one explicitly selected durable Handler executor.
+//! Host-driven delivery and suspension for one selected durable Handler executor.
 use aw_agent_core::{Error, EventHandlerKey, ExtensionRegistry, Result};
 use aw_extensions::ProcessHandler;
 use aw_store::{
-    EventHandlerActivation, EventHandlerAuthority, EventHandlerStart, EventHandlerSuspension,
-    SessionStore,
+    EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerExecutor,
+    EventHandlerPoll, EventHandlerStart, SessionStore,
 };
 use std::sync::Arc;
 
 pub struct ProcessHandlerBinding {
     handler: Arc<ProcessHandler>,
-    target: Option<EventHandlerSuspension>,
+    target: Option<EventHandlerExecutor>,
 }
 
 impl ProcessHandlerBinding {
@@ -41,6 +41,30 @@ impl ProcessHandlerBinding {
     /// No receipt or disclosure authority. Poll and release the input separately.
     pub fn handler(&self) -> &ProcessHandler {
         &self.handler
+    }
+
+    // A liveness observation is not a lease through dispatch. Never hold
+    // the Process connection while entering the Store.
+    fn executor(&self) -> Result<&EventHandlerExecutor> {
+        let executor = self
+            .target
+            .as_ref()
+            .ok_or(Error::Unavailable("EventHandler attachment consumed"))?;
+        if self.handler.retired()? {
+            return Err(Error::Unavailable("selected EventHandler process retired"));
+        }
+        Ok(executor)
+    }
+
+    /// Poll as the service, not the Process. Release callback data separately.
+    pub fn poll(&self, authority: &EventHandlerAuthority) -> Result<EventHandlerPoll> {
+        self.executor()?.poll(authority)
+    }
+
+    /// A callback reply is not acceptance. ACK only the independently
+    /// accepted receipt, without invoking the Process.
+    pub fn ack(&self, authority: &EventHandlerAuthority, receipt: &str) -> Result<EventHandlerAck> {
+        self.executor()?.ack(authority, receipt)
     }
 
     /// Explicitly stop durable delivery to this attachment, even if its Process is live.

@@ -26,16 +26,49 @@ pub(super) fn running_turn_in(
     branch: &str,
     run: Option<&str>,
 ) -> Result<Option<u64>> {
+    Ok(running_turn_with_epoch_in(c, session, branch, run)?.map(|(turn, _)| turn))
+}
+
+pub(super) fn running_turn_with_epoch_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+    run: Option<&str>,
+) -> Result<Option<(u64, u64)>> {
     let Some(run) = run else {
         return Ok(None);
     };
     db(c.query_row(
-        "SELECT turn_id FROM runs
+        "SELECT turn_id,produced_from_writer_epoch FROM runs
          WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
         params![run, session, branch],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional())
+}
+
+/// Fresh model effects must still belong to the original running Turn and writer.
+pub(crate) fn running_actor_in(
+    c: &Connection,
+    agent: agent_owner::AgentKey<'_>,
+    turn: u64,
+) -> Result<PrincipalId> {
+    let active: Option<(String, u64)> = db(c
+        .query_row(
+            "SELECT r.identity_json,r.produced_from_writer_epoch
+         FROM runs r JOIN branches b ON b.active_run=r.id
+         WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
+           AND r.status='running' AND b.session_id=?1 AND b.id=?2",
+            params![agent.session, agent.branch, turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?;
+    let (identity, epoch) = active.ok_or(Error::Denied(
+        "model effect requires the currently running original Turn",
+    ))?;
+    let identity: aw_agent_core::InvocationIdentity = crate::decode(&identity)?;
+    crate::workspace_writer::verify_writer_epoch_for_session(c, agent.session, epoch)?;
+    Ok(identity.actor)
 }
 
 /// Original durable run status, independent of attachment or provider uncertainty.
@@ -184,20 +217,13 @@ pub(crate) fn authorize_read_in(
     agent_ref: &str,
 ) -> Result<ReadAuthority> {
     host_operation::canonical_target(origin_ref, false)?;
-    let (origin_session, origin_branch) = agent_owner::key_for_ref(connection, origin_ref)?;
-    let origin = agent_owner::authorize_permission(
-        connection,
-        caller,
-        agent_owner::AgentKey::new(&origin_session, &origin_branch),
-        AgentPermission::View,
-    )?;
-    let (session, branch) = agent_owner::key_for_ref(connection, agent_ref)?;
-    let target = agent_owner::authorize_permission(
-        connection,
-        caller,
-        agent_owner::AgentKey::new(&session, &branch),
-        AgentPermission::View,
-    )?;
+    let view = |reference| agent_owner::view_for_ref(connection, caller, reference);
+    let (origin_session, origin_branch, origin) = view(origin_ref)?;
+    let (session, branch, target) = if origin_ref == agent_ref {
+        (origin_session.clone(), origin_branch, origin)
+    } else {
+        view(agent_ref)?
+    };
     Ok(ReadAuthority {
         origin_session,
         origin,

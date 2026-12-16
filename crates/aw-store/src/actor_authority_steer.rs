@@ -10,6 +10,7 @@ use crate::{
     ParticipantInputAdmission, PrincipalId, Result, SecretStore, SessionParticipationAction,
     SessionStore,
 };
+use aw_agent_core::{AuthorityBoundaryKind, AuthoritySegment};
 use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ impl AuthoritySteerRequest {
     /// Preparation does not reserve the running Turn for later acceptance.
     fn active_target_in(&self, c: &rusqlite::Connection) -> Result<crate::BranchInfo> {
         let branch = branch_in(c, &self.session_id, &self.branch_id)?;
-        let turn = crate::turn_observation::running_turn_in(
+        let (turn, admitted_epoch) = crate::turn_observation::running_turn_with_epoch_in(
             c,
             &self.session_id,
             &self.branch_id,
@@ -62,6 +63,7 @@ impl AuthoritySteerRequest {
                 "AuthoritySteer targets a different active Turn",
             ));
         }
+        workspace_writer::require_epoch(admitted_epoch, self.writer_epoch)?;
         let key = crate::agent_owner::AgentKey::new(&self.session_id, &self.branch_id);
         // A hold permits same-Turn input; closing forbids new custody and acceptance.
         if crate::agent_owner::lifecycle(c, key)?.0 != "open" {
@@ -114,6 +116,79 @@ pub struct AuthoritySteerFact {
     pub note: Option<String>,
 }
 
+impl AuthoritySteerFact {
+    pub(crate) fn matches_segment(&self, segment: &AuthoritySegment) -> Result<bool> {
+        if segment.boundary == AuthorityBoundaryKind::Input
+            || segment.boundary_id != self.request.request_id
+            || self.segment_ordinal != Some(segment.ordinal)
+            || self.segment_fingerprint != Some(segment.fingerprint)
+        {
+            return Ok(false);
+        }
+        let expected = self
+            .request
+            .participant
+            .as_ref()
+            .map(ParticipantInputAdmission::authority_segment_evidence)
+            .transpose()?;
+        Ok(segment.evidence.as_deref() == expected.as_ref())
+    }
+}
+
+/// One immutable Run per (Session, Turn). The current writer authorizes
+/// recovery; it never replaces the writer recorded on the Run or request.
+struct SteeringProof {
+    target: String,
+    epoch: u64,
+    segments: Vec<AuthoritySegment>,
+}
+
+impl SteeringProof {
+    fn load(
+        c: &rusqlite::Connection,
+        session: &str,
+        branch: &str,
+        turn: u64,
+        require_terminal: bool,
+    ) -> Result<Self> {
+        let (run, epoch, running): (String, u64, bool) = db(c
+            .query_row(
+                "SELECT id,produced_from_writer_epoch,status='running' FROM runs
+             WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3",
+                params![session, branch, turn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional())?
+        .ok_or(Error::Conflict(
+            "AuthoritySteer cannot find original Turn journal",
+        ))?;
+        if require_terminal && running {
+            return Err(Error::Conflict("AuthoritySteer Turn is still running"));
+        }
+        let agent = crate::agent_owner::AgentKey::new(session, branch);
+        Ok(Self {
+            target: format!("{}/t:{turn}", crate::agent_owner::canonical_ref(c, agent)?),
+            epoch,
+            segments: crate::journal::original_run_receipts(c, &run)?.authority_segments,
+        })
+    }
+
+    fn boundary(&self, fact: &AuthoritySteerFact) -> Result<Option<AuthorityBoundaryKind>> {
+        if fact.request.writer_epoch != self.epoch || fact.request.canonical_target != self.target {
+            return Ok(None);
+        }
+        // The journal requires consecutive, one-based ordinals.
+        let Some(segment) = fact
+            .segment_ordinal
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|index| self.segments.get(index as usize))
+        else {
+            return Ok(None);
+        };
+        Ok(fact.matches_segment(segment)?.then_some(segment.boundary))
+    }
+}
+
 pub struct ClaimedAuthoritySteer {
     pub fact: AuthoritySteerFact,
     pub payload: Zeroizing<String>,
@@ -159,6 +234,28 @@ fn latest<'a>(
         .iter()
         .rev()
         .find(|fact| fact.request.request_id == request_id)
+}
+
+/// An accepted update can outlive the Input that carried its Turn. Only
+/// the original disposition paths may close custody. Unknown remains an
+/// immutable uncertainty, never evidence of a successful delivery.
+pub(crate) fn require_close_boundary_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+) -> Result<()> {
+    let all = events(c, agent.session)?;
+    if crate::current_facts(&all, |f| &f.request.request_id).any(|fact| {
+        fact.request.branch_id == agent.branch
+            && matches!(
+                fact.state,
+                AuthoritySteerState::Prepared | AuthoritySteerState::Accepted
+            )
+    }) {
+        return Err(Error::Conflict(
+            "Agent still has outstanding steering custody",
+        ));
+    }
+    Ok(())
 }
 
 fn writer(c: &rusqlite::Connection, owner: &PrincipalId, session: &str, epoch: u64) -> Result<()> {
@@ -218,11 +315,9 @@ fn accept_in(
         ));
     }
     if segment.boundary_id != prepared.request.request_id
-        || !matches!(
-            segment.boundary,
-            aw_agent_core::AuthorityBoundaryKind::Steer
-                | aw_agent_core::AuthorityBoundaryKind::Interrupt
-        )
+        || segment.ordinal < 2
+        || segment.boundary == AuthorityBoundaryKind::Input
+        || segment.evidence.is_some() != prepared.request.participant.is_some()
     {
         return Err(Error::Denied(
             "AuthoritySteer segment targets a different boundary",
@@ -251,7 +346,18 @@ fn accept_in(
         prepared.request.writer_epoch,
     )?;
     require_prepared_in(connection, prepared)?;
-    prepared.request.active_target_in(connection)?;
+    let branch = prepared.request.active_target_in(connection)?;
+    let run = branch
+        .active_run
+        .as_deref()
+        .ok_or(Error::Conflict("AuthoritySteer lost its active Run"))?;
+    if crate::journal::latest_segment_in(connection, run)?
+        .is_some_and(|prior| prior.ordinal >= segment.ordinal)
+    {
+        return Err(Error::Conflict(
+            "AuthoritySteer segment ordinal already journaled",
+        ));
+    }
     let mut next = prepared.clone();
     next.state = AuthoritySteerState::Accepted;
     next.revision = next
@@ -264,35 +370,36 @@ fn accept_in(
     Ok(next)
 }
 
-/// A participant Control segment must have been accepted by the existing
-/// encrypted receipt owner before it can enter the original TurnJournal.
+/// Staged and participant controls require durable acceptance before
+/// journal admission. A provisional Runtime update is not sufficient.
 pub(crate) fn require_accepted_segment_in(
     c: &rusqlite::Connection,
     session: &str,
     branch: &str,
     turn: u64,
-    segment: &aw_agent_core::AuthoritySegment,
+    admitted_epoch: u64,
+    segment: &AuthoritySegment,
 ) -> Result<()> {
     let all = events(c, session)?;
-    let fact = latest(&all, &segment.boundary_id).ok_or(Error::Denied(
-        "participant Control lacks its exact accepted receipt",
-    ))?;
-    if fact.state != AuthoritySteerState::Accepted
-        || fact.request.branch_id != branch
-        || fact.request.turn_id != turn
-        || fact.segment_ordinal != Some(segment.ordinal)
-        || fact.segment_fingerprint != Some(segment.fingerprint)
-    {
-        return Err(Error::Denied(
-            "participant Control receipt differs from journal segment",
-        ));
-    }
-    if let Some(participant) = &fact.request.participant {
-        if segment.evidence.as_deref() != Some(&participant.authority_segment_evidence()?) {
+    let Some(fact) = latest(&all, &segment.boundary_id) else {
+        if segment.evidence.is_some() {
             return Err(Error::Denied(
-                "participant Control evidence differs from accepted receipt",
+                "participant Control lacks its exact accepted receipt",
             ));
         }
+        // Direct, same-actor native segments predate staged Input custody.
+        return Ok(());
+    };
+    if fact.state != AuthoritySteerState::Accepted
+        || fact.request.session_id != session
+        || fact.request.branch_id != branch
+        || fact.request.turn_id != turn
+        || fact.request.writer_epoch != admitted_epoch
+        || !fact.matches_segment(segment)?
+    {
+        return Err(Error::Denied(
+            "steering receipt differs from journal segment",
+        ));
     }
     Ok(())
 }
@@ -304,7 +411,17 @@ impl SessionStore {
         request: AuthoritySteerRequest,
         payload: &str,
     ) -> Result<AuthoritySteerFact> {
-        self.prepare_steer_bounded(owner, request, payload, MAX_EVENTS)
+        self.authority_steer_prepare_checked(owner, request, payload, |_| Ok(()))
+    }
+
+    pub(crate) fn authority_steer_prepare_checked(
+        &self,
+        owner: &PrincipalId,
+        request: AuthoritySteerRequest,
+        payload: &str,
+        check: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+    ) -> Result<AuthoritySteerFact> {
+        self.prepare_steer_bounded(owner, request, payload, MAX_EVENTS, check)
     }
 
     fn prepare_steer_bounded(
@@ -313,6 +430,7 @@ impl SessionStore {
         request: AuthoritySteerRequest,
         payload: &str,
         audit_limit: usize,
+        check: impl FnOnce(&rusqlite::Connection) -> Result<()>,
     ) -> Result<AuthoritySteerFact> {
         request.validate()?;
         if payload.is_empty() || payload.len() > MAX_BODY || payload.contains('\0') {
@@ -323,6 +441,7 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, &request.session_id, request.writer_epoch)?;
+        check(&tx)?;
         let branch = request.active_target_in(&tx)?;
         if let Some(participant) = &request.participant {
             if participant.actor == *owner {
@@ -401,6 +520,63 @@ impl SessionStore {
         latest(&all, request_id)
             .cloned()
             .ok_or(Error::Denied("AuthoritySteer fact unavailable"))
+    }
+
+    /// Recover a participant submission without publishing another Runtime
+    /// update. The receipt alone cannot distinguish steer from interrupt.
+    pub fn participant_control_replay(
+        &self,
+        owner: &PrincipalId,
+        request: &AuthoritySteerRequest,
+        boundary: AuthorityBoundaryKind,
+        text: &str,
+    ) -> Result<Option<AuthoritySteerFact>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        if request.participant.is_none()
+            || text.len() > MAX_BODY
+            || !principal_is_session_owner(&tx, &request.session_id, owner)?
+        {
+            return Err(Error::Denied("invalid participant Control replay or owner"));
+        }
+        let all = events(&tx, &request.session_id)?;
+        let Some(existing) = latest(&all, &request.request_id) else {
+            return Ok(None);
+        };
+        let original = &existing.request;
+        if original.session_id != request.session_id
+            || original.branch_id != request.branch_id
+            || original.turn_id != request.turn_id
+            || original.canonical_target != request.canonical_target
+            || original.participant != request.participant
+            || existing.payload_sha256 != hash_payload(text.as_bytes())
+        {
+            return Err(Error::Denied(
+                "participant Control replay identity reused with changed semantics",
+            ));
+        }
+        if !matches!(
+            existing.state,
+            AuthoritySteerState::Accepted | AuthoritySteerState::Applied
+        ) {
+            return Err(Error::Conflict(
+                "participant Control already recorded; inspect, do not replay",
+            ));
+        }
+        let proof = SteeringProof::load(
+            &tx,
+            &original.session_id,
+            &original.branch_id,
+            original.turn_id,
+            false,
+        )?;
+        match proof.boundary(existing)? {
+            Some(kind) if kind == boundary => Ok(Some(existing.clone())),
+            Some(_) => Err(Error::Denied("participant Control boundary changed")),
+            None => Err(Error::Conflict(
+                "participant Control boundary unconfirmed; inspect, do not replay",
+            )),
+        }
     }
 
     pub fn authority_steer_accept(
@@ -509,6 +685,8 @@ impl SessionStore {
     /// Close an accepted steer only if the original immutable TurnJournal
     /// actually contains the matching AuthoritySegment. This never replays the
     /// encrypted payload or infers application from Runtime memory.
+    /// Proven applications commit even if a sibling lacks evidence. Inspect
+    /// that original receipt after a conflict; do not repeat the Send.
     pub fn authority_steer_finalize_turn(
         &self,
         owner: &PrincipalId,
@@ -523,7 +701,8 @@ impl SessionStore {
         let all = events(&tx, session)?;
         let accepted = crate::current_facts(&all, |fact| &fact.request.request_id)
             .filter(|fact| {
-                fact.request.branch_id == branch
+                fact.request.session_id == session
+                    && fact.request.branch_id == branch
                     && fact.request.turn_id == turn_id
                     && fact.state == AuthoritySteerState::Accepted
             })
@@ -532,48 +711,18 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(());
         }
-        let run: Option<String> = db(tx
-            .query_row(
-                "SELECT id FROM runs WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3
-                 ORDER BY started_at DESC LIMIT 1",
-                params![session, branch, turn_id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        let run = run.ok_or(Error::Conflict(
-            "AuthoritySteer finalize cannot find original Turn journal",
-        ))?;
-        let encoded = {
-            let mut query = db(
-                tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513")
-            )?;
-            let rows = db(query.query_map([&run], |row| row.get::<_, String>(0)))?;
-            db(rows.collect::<rusqlite::Result<Vec<_>>>())?
-        };
-        if encoded.len() > 512 {
-            return Err(Error::Limit(
-                "AuthoritySteer journal inspection exceeds bound",
-            ));
+        // Every Accepted receipt reserves one terminal record. Don't
+        // overflow an already overcommitted historical audit.
+        if all.len() + accepted.len() > MAX_EVENTS {
+            return Err(Error::Limit("AuthoritySteer audit requires inspection"));
         }
-        let journal = encoded
-            .into_iter()
-            .map(|value| crate::decode::<aw_agent_core::JournalEntry>(&value))
-            .collect::<Result<Vec<_>>>()?;
+        let proof = SteeringProof::load(&tx, session, branch, turn_id, true)?;
+        let mut unmatched = false;
         // Keep the original chronological order of Applied audit entries.
         for fact in accepted.into_iter().rev() {
-            let applied = journal.iter().any(|entry| {
-                matches!(
-                    entry,
-                    aw_agent_core::JournalEntry::AuthoritySegmentStarted { segment }
-                        if Some(segment.ordinal) == fact.segment_ordinal
-                            && Some(segment.fingerprint) == fact.segment_fingerprint
-                            && segment.boundary_id == fact.request.request_id
-                )
-            });
-            if !applied {
-                return Err(Error::Conflict(
-                    "accepted AuthoritySteer lacks matching TurnJournal segment",
-                ));
+            if proof.boundary(fact)?.is_none() {
+                unmatched = true;
+                continue;
             }
             let mut next = fact.clone();
             next.state = AuthoritySteerState::Applied;
@@ -584,6 +733,11 @@ impl SessionStore {
             audit_fact(&tx, owner, &next)?;
         }
         db(tx.commit())?;
+        if unmatched {
+            return Err(Error::Conflict(
+                "accepted AuthoritySteer lacks matching TurnJournal segment",
+            ));
+        }
         Ok(())
     }
 
@@ -736,6 +890,7 @@ mod tests {
                 },
                 "private update",
                 8,
+                |_| Ok(()),
             )
         };
         let accept = |fact: &AuthoritySteerFact, ordinal: u32| {

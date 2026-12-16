@@ -3,14 +3,15 @@
 use super::*;
 
 /// Full bounded plan order and intent, without decrypting draft bodies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentInputPlanView {
     pub agent_ref: String,
+    #[serde(rename = "inputs_rev")]
     pub revision: u64,
     pub items: Vec<AgentInputSummary>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentInputSummary {
     pub id: String,
     pub intent: AgentInputIntent,
@@ -145,18 +146,7 @@ impl SessionStore {
         // initialize a replacement master key after incomplete restoration.
         let vault = self.existing_local_secret_store()?;
         let bytes = vault.get(&payload_ref)?;
-        if bytes.is_empty() || bytes.len() > 64 * 1024 {
-            return Err(Error::Storage(
-                "staged Agent input payload exceeds its bound",
-            ));
-        }
-        if format!("{:x}", Sha256::digest(bytes.as_slice())) != payload_sha256 {
-            return Err(Error::Storage(
-                "staged Agent input payload digest no longer matches",
-            ));
-        }
-        let text = std::str::from_utf8(bytes.as_slice())
-            .map_err(|_| Error::Storage("staged Agent input payload is not UTF-8"))?;
+        let text = staged_text(&bytes, &payload_sha256)?;
         let start = offset as usize;
         if start > text.len() || !text.is_char_boundary(start) {
             return Err(Error::Protocol(

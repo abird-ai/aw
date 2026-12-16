@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use aw::{
-    actor_owner::{public_operation, ActorOperation, ActorOperationResult, Service},
+    actor_owner::{public_operation, ActorMetadata, ActorOperationResult, Service},
     Agent, PrincipalId,
 };
 use aw_agent_core::CancellationToken;
@@ -82,7 +82,8 @@ impl ActorRemoteRequest {
             Self::NoticeRead { .. } => ActorPeerPermission::NoticeRead,
         }
     }
-    fn validate(&self) -> Result<()> {
+    // Return the parsed metadata request so dispatch cannot reinterpret its family.
+    fn validate(&self) -> Result<Option<ActorMetadata>> {
         let token = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
@@ -94,7 +95,12 @@ impl ActorRemoteRequest {
                 if serde_json::to_vec(operation).map_or(true, |v| v.len() > 16 * 1024) {
                     return Err(Error::Limit("Actor remote operation metadata too large"));
                 }
-                ActorOperation::from_rpc_value(operation.clone())?;
+                let request = if matches!(self, Self::Query { .. }) {
+                    ActorMetadata::query(operation)?
+                } else {
+                    ActorMetadata::disposition(operation)?
+                };
+                return Ok(Some(request));
             }
             Self::Enqueue {
                 request_id,
@@ -124,7 +130,7 @@ impl ActorRemoteRequest {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -428,41 +434,11 @@ impl ActorExecution {
         }
         self.scope.authorize(request.permission())?;
         self.service.verify_rpc_state()?;
-        request.validate()?;
+        let metadata = request.validate()?;
         match request {
-            ActorRemoteRequest::Query { operation } => {
-                let op = ActorOperation::from_rpc_value(operation)?;
-                if !matches!(
-                    op,
-                    ActorOperation::QueryInput { .. }
-                        | ActorOperation::QueryControl { .. }
-                        | ActorOperation::ListControls
-                        | ActorOperation::QueryQueue { .. }
-                        | ActorOperation::ListQueue
-                        | ActorOperation::QueryNotice { .. }
-                        | ActorOperation::ListNotices
-                ) {
-                    return Err(Error::Denied("remote Actor query cannot mutate state"));
-                }
-                Ok(public_operation(self.service.operate_bound(op)?))
-            }
-            ActorRemoteRequest::Inspect { operation } => {
-                let op = ActorOperation::from_rpc_value(operation)?;
-                if !matches!(
-                    op,
-                    ActorOperation::InspectInput { .. }
-                        | ActorOperation::InspectControl { .. }
-                        | ActorOperation::DeleteQueue { .. }
-                        | ActorOperation::InspectQueue { .. }
-                        | ActorOperation::AckNotice { .. }
-                        | ActorOperation::InspectNotice { .. }
-                ) {
-                    return Err(Error::Denied(
-                        "remote Actor operation must be an explicit disposition",
-                    ));
-                }
-                Ok(public_operation(self.service.operate_bound(op)?))
-            }
+            ActorRemoteRequest::Query { .. } | ActorRemoteRequest::Inspect { .. } => metadata
+                .ok_or(Error::Protocol("missing Actor metadata operation"))?
+                .apply(&self.service),
             ActorRemoteRequest::Enqueue {
                 request_id,
                 message_id,
@@ -475,10 +451,15 @@ impl ActorExecution {
                     .try_lock()
                     .map_err(|_| Error::Conflict("original Agent is already dispatching"))?;
                 let target = target_turn.map_or(QueueTarget::Auto, QueueTarget::Exact);
-                Ok(
-                    json!({"kind":"queue","fact":self.service.enqueue_bound_text(&agent,
-                    &request_id,message_id,target,priority,&text)?}),
-                )
+                let fact = self.service.enqueue_bound_text(
+                    &agent,
+                    &request_id,
+                    message_id,
+                    target,
+                    priority,
+                    &text,
+                )?;
+                Ok(public_operation(ActorOperationResult::Queue { fact }))
             }
             ActorRemoteRequest::Step {} => {
                 let mut agent = self
@@ -817,6 +798,23 @@ mod tests {
             assert_eq!(request.capability(), capability);
             request.validate().unwrap();
         }
+        let deletion = json!({"op":"delete_queue","request_id":"one"});
+        assert!(ActorRemoteRequest::Query {
+            operation: deletion.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(ActorRemoteRequest::Inspect {
+            operation: deletion
+        }
+        .validate()
+        .unwrap()
+        .is_some());
+        assert!(ActorRemoteRequest::Inspect {
+            operation: json!({"op":"list_queue"})
+        }
+        .validate()
+        .is_err());
         assert!(!is_actor_capability(MachineCapability::FileRead));
         assert_eq!(
             MachineCapability::parse("actor-step").unwrap(),

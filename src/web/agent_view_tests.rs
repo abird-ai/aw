@@ -290,6 +290,37 @@ async fn pairing_never_grants_cli_history_and_unchanged_head_revoke_is_effective
         .store
         .grant(&owner, &session.id, &active.actor, Some(false))
         .unwrap();
+    assert_eq!(
+        json_response(
+            &router,
+            "POST",
+            "/api/agent-view",
+            body.clone(),
+            Some(&cookie)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let selected = active
+        .store
+        .branch_agent_snapshot(&owner, &session.id, &branch.id)
+        .unwrap();
+    let rev = active
+        .store
+        .set_agent_collaboration_access(
+            &owner,
+            &session.id,
+            &branch.id,
+            &active.actor,
+            aw_store::SessionParticipationPermissions::VIEW_ONLY,
+            selected.rev,
+        )
+        .unwrap();
+    active
+        .store
+        .agent_edit(&owner, &selected.canonical_ref, rev, "Exact Agent")
+        .unwrap();
     let (status, before, _) = json_response(
         &router,
         "POST",
@@ -299,6 +330,7 @@ async fn pairing_never_grants_cli_history_and_unchanged_head_revoke_is_effective
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["title"], "Exact Agent");
     active
         .store
         .grant(&owner, &session.id, &active.actor, None)

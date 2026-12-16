@@ -23,8 +23,8 @@ pub use restore::{
     CheckpointRestoreLayout, CheckpointRestoreRequest, CheckpointRestoreResult, EmptyBaselineScope,
     InspectedCheckpointRestore, PreparedCheckpointRestore,
 };
-pub use retirement::CheckpointDeleteOutcome;
 pub(crate) use retirement::{check_retired_hazards_in, RETENTION_CLEANUP_PREFIX};
+pub use retirement::{CheckpointDeleteOutcome, CheckpointRetention};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,16 +271,20 @@ fn snapshot_in(
     actor: &PrincipalId,
     checkpoint: &str,
 ) -> Result<CheckpointSnapshot> {
-    Ok(snapshot_projected_in(connection, actor, checkpoint, None)?.snapshot)
+    Ok(snapshot_projected_in(connection, actor, checkpoint, None, None)?.snapshot)
 }
 
 fn snapshot_projected_in(
     connection: &Connection,
     actor: &PrincipalId,
     checkpoint: &str,
+    project: Option<&str>,
     approval: Option<&crate::SourceMetadataApproval>,
 ) -> Result<crate::SourceMetadataView<CheckpointSnapshot>> {
     let mut row = row_in(connection, checkpoint)?;
+    if let Some(project) = project {
+        require_checkpoint_project(project, &row.snapshot.source_agent_ref)?;
+    }
     let mut disclosed = Vec::new();
     let key = AgentKey::new(&row.session, &row.branch);
     agent_owner::authorize_permission(connection, actor, key, AgentPermission::View)?;
@@ -416,6 +420,13 @@ fn publish_in(
     Ok(())
 }
 
+fn replay_error(error: Error) -> Error {
+    match error {
+        Error::Denied(_) => Error::Denied("prior invocation is non-retryable; result unavailable"),
+        other => other,
+    }
+}
+
 /// Stable replay across the history-only and source-bearing constructors.
 fn replay_in(
     connection: &Connection,
@@ -438,13 +449,9 @@ fn replay_in(
                 "checkpoint request identity reused with different semantics",
             ));
         }
-        return match snapshot_in(connection, actor, &checkpoint) {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(Error::Denied(_)) => Err(Error::Denied(
-                "prior invocation is non-retryable; result unavailable",
-            )),
-            Err(error) => Err(error),
-        };
+        return snapshot_in(connection, actor, &checkpoint)
+            .map(Some)
+            .map_err(replay_error);
     }
     if let Some(receipt) = crate::construction_receipt::lookup_in(
         connection,
@@ -491,15 +498,46 @@ impl CheckpointCreateScope<'_> {
         Ok(reference)
     }
 
-    /// Check the original Agent, not the current alias, on Applied replay.
-    pub fn require_project(&self, reference: &str) -> Result<()> {
-        if reference.rsplit_once("/a:").map(|(project, _)| project)
-            != Some(self.current_project_ref)
-        {
-            return Err(Error::Denied("cross-Project checkpoint access unavailable"));
+    // The source read already checks View when source and origin coincide.
+    fn authorize_origin_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        source: &str,
+    ) -> Result<()> {
+        if source != self.current_agent_ref {
+            crate::ProjectScope::bound(self.current_project_ref, self.current_agent_ref)
+                .authorize_origin_in(tx, actor)?;
         }
         Ok(())
     }
+
+    /// Check the original Agent, not the current alias, on Applied replay.
+    pub fn require_project(&self, reference: &str) -> Result<()> {
+        require_checkpoint_project(self.current_project_ref, reference)
+    }
+}
+
+fn require_checkpoint_project(project: &str, reference: &str) -> Result<()> {
+    if reference.rsplit_once("/a:").map(|(p, _)| p) != Some(project) {
+        return Err(Error::Denied("cross-Project checkpoint access unavailable"));
+    }
+    Ok(())
+}
+
+fn checkpoint_writer(
+    connection: &Connection,
+    caller: crate::SourceCaller<'_>,
+    session: &str,
+    reference: &str,
+) -> Result<u64> {
+    let (project, _) = reference
+        .rsplit_once("/a:")
+        .ok_or(Error::Denied("checkpoint requires an exact Agent"))?;
+    let writer =
+        crate::workspace_writer::require_workspace_writer_for_session(connection, session)?;
+    caller.check_writer(project, writer.writer_epoch)?;
+    Ok(writer.writer_epoch)
 }
 
 impl SessionStore {
@@ -515,7 +553,7 @@ impl SessionStore {
         request_id: &str,
     ) -> Result<CheckpointSnapshot> {
         self.checkpoint_create_without_sources(
-            actor,
+            actor.into(),
             reference,
             note,
             request_id,
@@ -535,7 +573,7 @@ impl SessionStore {
         request_id: &str,
     ) -> Result<CheckpointSnapshot> {
         self.checkpoint_create_without_sources(
-            actor,
+            actor.into(),
             reference,
             note,
             request_id,
@@ -547,9 +585,9 @@ impl SessionStore {
     /// Host-admitted history-only or empty Auto checkpoint. Preserve the
     /// literal request fingerprint and replay before resolving `.`. The
     /// caller owns the authenticated request namespace and capability.
-    pub fn checkpoint_create_history_host(
+    pub fn checkpoint_create_history_host<'p>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<crate::SourceCaller<'p>>,
         scope: CheckpointCreateScope<'_>,
         reference: &str,
         note: Option<&str>,
@@ -557,7 +595,7 @@ impl SessionStore {
         coverage: SourceCoverage,
     ) -> Result<CheckpointSnapshot> {
         self.checkpoint_create_without_sources(
-            actor,
+            actor.into(),
             reference,
             note,
             request_id,
@@ -568,13 +606,14 @@ impl SessionStore {
 
     fn checkpoint_create_without_sources(
         &self,
-        actor: &PrincipalId,
+        caller: crate::SourceCaller<'_>,
         reference: &str,
         note: Option<&str>,
         request_id: &str,
         coverage: SourceCoverage,
         scope: Option<CheckpointCreateScope<'_>>,
     ) -> Result<CheckpointSnapshot> {
+        let actor = caller.actor();
         label(request_id, 256)?;
         label(reference, 2048)?;
         if let Some(note) = note {
@@ -596,20 +635,29 @@ impl SessionStore {
         // Replay lookup precedes target resolution and current admission.
         if let Some(snapshot) = replay_in(&tx, actor, &creator, request_id, &fingerprint)? {
             if let Some(scope) = &scope {
-                scope.require_project(&snapshot.source_agent_ref)?;
+                scope
+                    .require_project(&snapshot.source_agent_ref)
+                    .and_then(|()| {
+                        scope.authorize_origin_in(&tx, actor, &snapshot.source_agent_ref)
+                    })
+                    .map_err(replay_error)?;
             }
             return Ok(snapshot);
         }
         let reference = if let Some(scope) = &scope {
-            scope.resolve(reference)?
+            let source = scope.resolve(reference)?;
+            scope.authorize_origin_in(&tx, actor, source)?;
+            source
         } else {
             reference
         };
-        let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
+        let (session, branch, _) = agent_owner::view_for_ref(&tx, actor, reference)?;
         let source = AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&tx, actor, source, AgentPermission::View)?;
+        checkpoint_writer(&tx, caller, &session, reference)?;
         if coverage == SourceCoverage::AutoAllRequired {
             capture::require_empty_auto_in(&tx, source)?;
+        } else {
+            crate::resources::project::require_active_agent_project(&tx, source)?;
         }
         let history = history_owner::seal_latest_committed_in(&tx, &session, &branch)?;
         let checkpoint = id("cp")?;
@@ -640,34 +688,40 @@ impl SessionStore {
 
     /// Current Agent view authority is required even for immutable
     /// checkpoint metadata. Source identities and materialization are withheld.
-    pub fn checkpoint_get_metadata(
+    pub fn checkpoint_get_metadata<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         checkpoint: &str,
     ) -> Result<CheckpointSnapshot> {
-        label(checkpoint, 128)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        let snapshot = snapshot_in(&tx, actor, checkpoint)?;
-        db(tx.commit())?;
-        Ok(snapshot)
+        Ok(self
+            .checkpoint_read(caller.into(), checkpoint, None)?
+            .snapshot)
     }
 
     /// Current history view and independent exact anchor disclosure in the
     /// same SQLite read transaction. Never fetch or resolve backing data.
-    pub fn checkpoint_get_with_source_metadata(
+    pub fn checkpoint_get_with_source_metadata<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         checkpoint: &str,
         approval: &crate::SourceMetadataApproval,
     ) -> Result<crate::SourceMetadataView<CheckpointSnapshot>> {
+        self.checkpoint_read(caller.into(), checkpoint, Some(approval))
+    }
+
+    fn checkpoint_read(
+        &self,
+        caller: crate::MetadataCaller<'_>,
+        checkpoint: &str,
+        approval: Option<&crate::SourceMetadataApproval>,
+    ) -> Result<crate::SourceMetadataView<CheckpointSnapshot>> {
         label(checkpoint, 128)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        approval.require_scope_in(&tx, actor)?;
-        let view = snapshot_projected_in(&tx, actor, checkpoint, Some(approval))?;
-        db(tx.commit())?;
-        Ok(view)
+        caller.read_in_project(self, |tx, actor, project| {
+            if let Some(approval) = approval {
+                approval.require_scope_in(tx, actor)?;
+            }
+            snapshot_projected_in(tx, actor, checkpoint, project, approval)
+        })
     }
 }
 
@@ -1278,15 +1332,27 @@ mod tests {
                 "shared live retention must remain pinned"
             ))
             .is_err());
-        store.checkpoint_delete(&actor, second).unwrap();
-        assert_eq!(store.agent_get(&actor, &reference).unwrap(), before);
-        let mutations = crate::SourceMutationSet::from_anchors(&cleanup_set.anchors).unwrap();
-        // This isolated Store fixture controls its Workspace writer.
+        // A new acknowledgement is also a write. Only the original
+        // keyed decision remains available after writer withdrawal.
         store
             .connection()
             .unwrap()
             .execute("UPDATE workspace_writer_state SET state='read_only'", [])
             .unwrap();
+        assert_eq!(
+            store
+                .checkpoint_delete_host(&actor, project, first, "host:retire-sources")
+                .unwrap(),
+            CheckpointDeleteOutcome::Retired
+        );
+        assert!(matches!(
+            store.checkpoint_delete_host(&actor, project, first, "host:new-ack"),
+            Err(Error::Denied("Workspace mutable refs are read-only"))
+        ));
+        assert!(matches!(
+            store.checkpoint_delete(&actor, second),
+            Err(Error::Denied("Workspace mutable refs are read-only"))
+        ));
         assert!(matches!(
             store.checkpoint_reconcile_retired_sources_fenced::<()>(
                 &actor,
@@ -1301,6 +1367,9 @@ mod tests {
             .unwrap()
             .execute("UPDATE workspace_writer_state SET state='active'", [])
             .unwrap();
+        store.checkpoint_delete(&actor, second).unwrap();
+        assert_eq!(store.agent_get(&actor, &reference).unwrap(), before);
+        let mutations = crate::SourceMutationSet::from_anchors(&cleanup_set.anchors).unwrap();
         assert!(matches!(store.checkpoint_reconcile_retired_sources_fenced(
             &actor, first,
             |_| {

@@ -308,6 +308,12 @@ fn review(
     parent: &str,
     request_id: &str,
 ) -> Result<serde_json::Value> {
+    if store
+        .sandbox_replay_create(actor, project(parent)?, Some(parent), request_id)?
+        .is_some()
+    {
+        return Err(Error::Conflict("Sandbox derivation already published"));
+    }
     let approval = Approval::open(store, actor, parent, approval)?;
     let (plans, fence) = approval.review_plans(store, actor, request_id)?;
     let mut remaining = aw_git::MAX_PATCH_BYTES;
@@ -344,9 +350,9 @@ fn review(
     }))
 }
 
-pub(crate) fn derive(
+pub(crate) fn derive<'p>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    actor: impl Into<aw_store::SourceCaller<'p>>,
     approval: &Path,
     parent: &str,
     request_id: &str,
@@ -355,24 +361,27 @@ pub(crate) fn derive(
     derive_with_review(store, actor, approval, parent, request_id, recover, None)
 }
 
-fn derive_with_review(
+fn derive_with_review<'p>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    caller: impl Into<aw_store::SourceCaller<'p>>,
     approval: &Path,
     parent: &str,
     request_id: &str,
     recover: bool,
     review_digest: Option<&str>,
 ) -> Result<SandboxSnapshot> {
+    let caller = caller.into();
+    let actor = caller.actor();
     let project = project(parent)?;
     // Semantic replay is the original project/from/request identity. The
     // layout and parent revision are independently selected host inputs.
-    match store.sandbox_replay_create(actor, project, Some(parent), request_id) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) if recover => return Err(Error::Denied("original prepared derive unavailable")),
-        Ok(None) => (),
-        Err(Error::Conflict(_)) if recover => (),
-        Err(error) => return Err(error),
+    let replay = if recover {
+        store.sandbox_replay_recovered_create(actor, project, Some(parent), request_id)?
+    } else {
+        store.sandbox_replay_create(caller, project, Some(parent), request_id)?
+    };
+    if let Some(result) = replay {
+        return Ok(result);
     }
     let approval = Approval::open(store, actor, parent, approval)?;
     let c = &approval.config;
@@ -397,7 +406,7 @@ fn derive_with_review(
             return Err(Error::Conflict("Git review changed; review again"));
         }
         host.derive_reviewed_sandbox_exact(
-            actor,
+            caller,
             project,
             parent,
             request_id,
@@ -413,7 +422,7 @@ fn derive_with_review(
             ));
         }
         host.derive_sandbox_exact(
-            actor,
+            caller,
             project,
             parent,
             request_id,

@@ -191,6 +191,24 @@ impl PersistentSession {
             allow_transfer: false,
         })
     }
+    /// Canonical startup never permits a binding transfer or a branch-name fallback.
+    pub fn open_local_agent(
+        store: SessionStore,
+        actor: PrincipalId,
+        binding: SessionBinding,
+        startup: &aw_store::LocalAgentStartup,
+    ) -> Result<Self> {
+        let (view, handle) = store.activate_local_agent(&actor, startup)?;
+        check_binding(&binding, &view.session.binding, false)?;
+        Ok(Self {
+            store,
+            actor,
+            handle,
+            binding,
+            allow_transfer: false,
+        })
+    }
+
     pub fn open(
         store: SessionStore,
         actor: PrincipalId,
@@ -342,9 +360,13 @@ impl PersistentSession {
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
         self.store.list(&self.actor)
     }
-    pub fn set_title(&self, title: &str) -> Result<SessionInfo> {
-        self.store
-            .set_title(&self.actor, self.handle.session_id(), title)
+    /// Selected Agent presentation, not the shared backing history label.
+    pub fn agent_snapshot(&self) -> Result<aw_store::AgentSnapshot> {
+        self.store.branch_agent_snapshot(
+            &self.actor,
+            self.handle.session_id(),
+            &self.handle.branch()?.id,
+        )
     }
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
         self.store.branches(&self.actor, self.handle.session_id())

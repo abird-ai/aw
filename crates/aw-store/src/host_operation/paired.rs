@@ -331,10 +331,10 @@ impl SessionStore {
 
     /// Preflight the original direct send, not a separate trial submission.
     #[allow(clippy::too_many_arguments)]
-    pub fn paired_send_prepare(
+    pub fn paired_send_prepare<'a>(
         &self,
         caller: &PrincipalId,
-        origin: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         target: &str,
         text: &str,
         run: &ExperimentRef,
@@ -343,8 +343,9 @@ impl SessionStore {
         arm: Arm,
         repetition: u8,
     ) -> Result<AgentSendStart> {
-        self.require_paired_origin(origin, run)?;
-        if origin == target {
+        let origin = origin.into();
+        self.require_paired_origin(origin.reference, run)?;
+        if origin.reference == target {
             return Err(Error::Conflict(
                 "paired send requires a distinct trial target",
             ));
@@ -376,6 +377,7 @@ impl SessionStore {
             target,
             send_key.as_str(),
             text,
+            None,
             None,
             membership,
         )

@@ -5,7 +5,7 @@ use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
     db, durability, label,
     store_scope::StoreScope,
-    EffectiveSourceBinding, Error, Result, SessionStore,
+    EffectiveSourceBinding, Error, Result, SessionStore, VersionedSourceBinding,
 };
 use aw_agent_core::{
     tool::ToolBindingSnapshot, DriverKey, InvocationIdentity, JournalEntry, NamedSourceAccess,
@@ -294,11 +294,13 @@ struct Claim {
     vault_projection: Option<crate::VaultProcessProjectionClaim>,
 }
 
-fn bindings_digest(sources: &[EffectiveSourceBinding]) -> Result<[u8; 32]> {
+fn bindings_digest<'a>(
+    sources: impl Iterator<Item = (&'a VersionedSourceBinding, SourceAccess)>,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"aw-source-effect-bindings-v1\0");
     for source in sources {
-        let encoded = crate::json(&(&source.binding, source.access))?;
+        let encoded = crate::json(&source)?;
         hash.update((encoded.len() as u64).to_be_bytes());
         hash.update(encoded.as_bytes());
     }
@@ -393,7 +395,9 @@ pub(super) fn claim_effect_in(
                 access: source.access,
             })
             .collect(),
-        bindings_digest: bindings_digest(&plan.grant.sources)?,
+        bindings_digest: bindings_digest(
+            plan.grant.sources.iter().map(|s| (&s.binding, s.access)),
+        )?,
         disclosure_manifest: None,
         vault_projection,
     };
@@ -420,6 +424,28 @@ pub(super) fn claim_effect_in(
         facts,
     )?);
     append_fact(tx, &plan.effect_id, CLAIMED, &intent.actor, &claim)
+}
+
+/// A terminal Run does not release direct Tool or Graph node custody.
+pub(crate) fn require_released_in(c: &Connection, agent: AgentKey<'_>) -> Result<()> {
+    let pending: bool = db(c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id AND e.kind='tool_started'
+            JOIN commit_log claim ON claim.entity_type=?3 AND claim.kind=?4
+              AND (claim.entity_id=('source-tool:'||e.seq)
+                OR (claim.entity_id>=('source-tool:'||e.seq||':')
+                    AND claim.entity_id<('source-tool:'||e.seq||';')))
+            WHERE r.session_id=?1 AND r.branch_id=?2
+              AND NOT EXISTS(SELECT 1 FROM commit_log release
+                WHERE release.entity_type=?3 AND release.entity_id=claim.entity_id AND release.kind=?5)
+         )", params![agent.session,agent.branch,ENTITY,CLAIMED,RELEASED], |row| row.get(0),
+    ))?;
+    if pending {
+        return Err(Error::Conflict(
+            "Agent source effects require original release",
+        ));
+    }
+    Ok(())
 }
 
 /// Original claim manifests on this exact history ancestry. The original
@@ -667,17 +693,7 @@ pub struct SandboxGraphNodeRecovery {
 
 impl SandboxGraphNodeRecovery {
     pub fn effect(&self) -> ToolEffect {
-        if self.tool.is_shell() {
-            ToolEffect::Process
-        } else if self
-            .tool
-            .native()
-            .is_some_and(|tool| tool.action() == aw_tools::filesystem::access::Action::Read)
-        {
-            ToolEffect::Read
-        } else {
-            ToolEffect::Write
-        }
+        node::effect_route(self.tool).0
     }
 }
 
@@ -726,13 +742,26 @@ pub struct SandboxToolRecoverySelection<'a> {
     pub execution_site: Option<&'a str>,
 }
 
-fn authorize_recovery_in(
+enum EffectRecovery<'a, I> {
+    Inspect(Option<SandboxToolRecoverySelection<'a>>, I),
+    GraphNode,
+    Process {
+        driver: &'a DriverKey,
+        sandbox: &'a str,
+        process_id: &'a str,
+    },
+}
+
+type Recorded<'a> = EffectRecovery<'a, fn(&SandboxToolRecovery) -> Result<SandboxEffectOutcome>>;
+
+fn authorize_recovery_in<I>(
     tx: &Transaction<'_>,
     manager: &PrincipalId,
     agent_ref: &str,
     turn_id: u64,
     call_id: &str,
     coordinate: Option<usize>,
+    mode: &EffectRecovery<'_, I>,
 ) -> Result<(Observation, Claim, Option<SandboxGraphNodeRecovery>)> {
     let (session, branch) = agent_owner::key_for_ref(tx, agent_ref)?;
     let key = AgentKey::new(&session, &branch);
@@ -752,9 +781,44 @@ fn authorize_recovery_in(
             (require_claim(tx, &observed.intent)?, None)
         }
     };
-    let project = super::super::parse_sandbox_ref(&claim.sandbox_ref)?.project;
-    super::super::authorize_project(tx, manager, &project, true)?;
-    require_current_sandbox_in(tx, key, &claim)?;
+    if let EffectRecovery::Process {
+        driver,
+        sandbox,
+        process_id,
+    } = mode
+    {
+        let (closed, current) = run_recovery::authorize_closed_run_in(
+            tx, manager, key, agent_ref, turn_id, process_id,
+        )?;
+        if closed.run != observed.intent.run_id || closed.original.actor != observed.intent.actor {
+            return Err(Error::Denied("Process differs from original owner Run"));
+        }
+        crate::actor_admission::writer_guard(tx, manager, &closed.original.input, false)?;
+        // The Graph decoder already requires the marked Process constructor
+        // for a shell node. Direct calls need the same check as Run recovery.
+        let process = match &node {
+            Some(node) => node.effect() == ToolEffect::Process,
+            None => matches!(
+                run_recovery::IntentRoute::from_observed(&observed)?,
+                run_recovery::IntentRoute::Process(_)
+            ),
+        };
+        if !process
+            || !observed.source.is_trusted_host()
+            || observed.record.execution_site != "local"
+            || &claim.driver != *driver
+            || claim.sandbox_ref != *sandbox
+        {
+            return Err(Error::Denied(
+                "recorded Process differs from original source route",
+            ));
+        }
+        claim.verify_complete_in(tx, &current)?;
+    } else {
+        let project = super::super::parse_sandbox_ref(&claim.sandbox_ref)?.project;
+        super::super::authorize_project(tx, manager, &project, true)?;
+        require_current_sandbox_in(tx, key, &claim)?;
+    }
     Ok((observed, claim, node))
 }
 
@@ -799,7 +863,7 @@ pub(crate) fn independent_effect_mutation_in(
     {
         return Ok(None);
     }
-    let sources = verify_claim_bindings(&claim, bindings)?;
+    let sources = claim.effective_sources(bindings)?;
     crate::SourceMutationSet::from_effective(&sources).map(Some)
 }
 
@@ -1127,38 +1191,51 @@ fn recovery_sources_in(
         SourceSetLimit::default(),
         &store.inner.source_drivers.reader()?,
     )?;
-    verify_claim_bindings(claim, bindings)
+    claim.effective_sources(bindings)
 }
 
-fn verify_claim_bindings(
-    claim: &Claim,
-    bindings: Vec<crate::VersionedSourceBinding>,
-) -> Result<Vec<EffectiveSourceBinding>> {
-    if bindings.len() != claim.sources.len() || bindings.is_empty() {
-        return Err(Error::Conflict(
-            "original source effect binding set changed",
-        ));
+impl Claim {
+    fn verify_complete_in(&self, c: &Connection, sandbox: &crate::SandboxSnapshot) -> Result<()> {
+        if self.sandbox_ref != sandbox.canonical_ref || self.sources.len() != sandbox.sources.len()
+        {
+            return Err(Error::Conflict("source set differs from original Sandbox"));
+        }
+        self.verify_bindings(&super::super::source_bindings::versioned_bindings_in(
+            c,
+            &sandbox.canonical_ref,
+        )?)
     }
-    let sources = bindings
-        .into_iter()
-        .zip(&claim.sources)
-        .map(|(binding, mode)| {
-            if binding.binding.name != mode.name || !binding.binding.access.permits(mode.access) {
-                return Err(Error::Conflict("original source effect binding changed"));
-            }
-            Ok(EffectiveSourceBinding {
+
+    fn verify_bindings(&self, bindings: &[VersionedSourceBinding]) -> Result<()> {
+        let pairs = bindings.iter().zip(&self.sources);
+        if bindings.len() != self.sources.len()
+            || bindings.is_empty()
+            || pairs.clone().any(|(b, mode)| {
+                b.binding.name != mode.name || !b.binding.access.permits(mode.access)
+            })
+            || bindings_digest(pairs.map(|(b, mode)| (b, mode.access)))? != self.bindings_digest
+        {
+            return Err(Error::Conflict(
+                "original source effect binding set changed",
+            ));
+        }
+        self.driver.validate()
+    }
+
+    fn effective_sources(
+        &self,
+        bindings: Vec<VersionedSourceBinding>,
+    ) -> Result<Vec<EffectiveSourceBinding>> {
+        self.verify_bindings(&bindings)?;
+        Ok(bindings
+            .into_iter()
+            .zip(&self.sources)
+            .map(|(binding, mode)| EffectiveSourceBinding {
                 binding,
                 access: mode.access,
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if bindings_digest(&sources)? != claim.bindings_digest {
-        return Err(Error::Conflict(
-            "original source effect binding set changed",
-        ));
+            .collect())
     }
-    claim.driver.validate()?;
-    Ok(sources)
 }
 
 fn released_in(
@@ -1252,8 +1329,8 @@ impl SessionStore {
         require_current_sandbox_in(&tx, AgentKey::new(&session, &branch), &claim)?;
         let sources = recovery_sources_in(self, &tx, &claim)?;
         let lease = reclaim_in(self, &tx, actor, observed.intent, &claim, &sources)?;
-        lease.settle_in(&tx, outcome, false)?;
-        db(tx.commit())?;
+        let changed = lease.settle_in(&tx, outcome, false)?;
+        self.commit_sandbox(tx, changed)?;
         Ok(Some(outcome))
     }
 
@@ -1279,8 +1356,7 @@ impl SessionStore {
             turn_id,
             call_id,
             None,
-            None,
-            Some(inspect),
+            EffectRecovery::Inspect(None, inspect),
         )
     }
 
@@ -1299,8 +1375,7 @@ impl SessionStore {
             turn_id,
             call_id,
             None,
-            Some(selection),
-            Some(inspect),
+            EffectRecovery::Inspect(Some(selection), inspect),
         )
     }
 
@@ -1324,8 +1399,7 @@ impl SessionStore {
             turn_id,
             call_id,
             Some(coordinate),
-            Some(selection),
-            Some(inspect),
+            EffectRecovery::Inspect(Some(selection), inspect),
         )
     }
 
@@ -1345,8 +1419,38 @@ impl SessionStore {
             turn_id,
             call_id,
             Some(coordinate),
-            None,
-            None::<fn(&SandboxToolRecovery) -> Result<SandboxEffectOutcome>>,
+            Recorded::GraphNode,
+        )
+    }
+
+    /// Release one fixed foreground Process from a prior exclusive owner
+    /// using only its recorded proof, or read its exact release. For a Graph,
+    /// name the constructor call and one-based node. No inspection, launch,
+    /// or Run disposition. The durable driver key is a selector, not a grant.
+    pub fn sandbox_recover_recorded_process(
+        &self,
+        manager: &PrincipalId,
+        agent_ref: &str,
+        turn_id: u64,
+        call_id: &str,
+        coordinate: Option<usize>,
+        sandbox: &str,
+        driver: &DriverKey,
+    ) -> Result<SandboxEffectOutcome> {
+        let process = self
+            .process_identity()?
+            .ok_or(Error::Denied("missing current Store owner"))?;
+        self.recover_tool_source_effect_in(
+            manager,
+            agent_ref,
+            turn_id,
+            call_id,
+            coordinate,
+            Recorded::Process {
+                driver,
+                sandbox,
+                process_id: &process.process_id,
+            },
         )
     }
 
@@ -1357,26 +1461,26 @@ impl SessionStore {
         turn_id: u64,
         call_id: &str,
         coordinate: Option<usize>,
-        selection: Option<SandboxToolRecoverySelection<'_>>,
-        inspect: Option<impl FnOnce(&SandboxToolRecovery) -> Result<SandboxEffectOutcome>>,
+        mode: EffectRecovery<'_, impl FnOnce(&SandboxToolRecovery) -> Result<SandboxEffectOutcome>>,
     ) -> Result<SandboxEffectOutcome> {
         if self.inner.mode != crate::StoreMode::OwnerLock {
             return Err(Error::Denied(
                 "source effect recovery requires the exclusive Store owner",
             ));
         }
-        let (lease, recovery) = {
+        let (lease, recovery, inspect) = {
             let mut connection = self.connection()?;
             let tx =
                 db(connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
-            let (observed, claim, node) =
-                authorize_recovery_in(&tx, manager, agent_ref, turn_id, call_id, coordinate)?;
-            let effect = node.as_ref().map_or_else(
-                || observed.record.effect.clone(),
-                SandboxGraphNodeRecovery::effect,
-            );
-            if selection.is_some_and(|selection| {
-                &claim.driver != selection.driver
+            let (observed, claim, node) = authorize_recovery_in(
+                &tx, manager, agent_ref, turn_id, call_id, coordinate, &mode,
+            )?;
+            if let EffectRecovery::Inspect(Some(selection), _) = &mode {
+                let effect = node.as_ref().map_or_else(
+                    || observed.record.effect.clone(),
+                    SandboxGraphNodeRecovery::effect,
+                );
+                if &claim.driver != selection.driver
                     || selection
                         .sandbox_ref
                         .is_some_and(|reference| reference != claim.sandbox_ref)
@@ -1385,10 +1489,11 @@ impl SessionStore {
                     || selection
                         .execution_site
                         .is_some_and(|site| site != observed.record.execution_site)
-            }) {
-                return Err(Error::Denied(
-                    "source effect recovery differs from original driver, Sandbox or tool route",
-                ));
+                {
+                    return Err(Error::Denied(
+                        "source effect recovery differs from original driver, Sandbox or tool route",
+                    ));
+                }
             }
             if node.is_some() {
                 if let Some(outcome) = node::released(&tx, &observed, &claim)? {
@@ -1399,8 +1504,11 @@ impl SessionStore {
                         "Graph source recovery requires closed original Run",
                     ));
                 }
-                let sandbox = crate::sandbox_owner::snapshot_with_sources(&tx, &claim.sandbox_ref)?;
-                node::verify_complete_claim(&tx, &claim, &sandbox)?;
+                if !matches!(mode, EffectRecovery::Process { .. }) {
+                    let sandbox =
+                        crate::sandbox_owner::snapshot_with_sources(&tx, &claim.sandbox_ref)?;
+                    claim.verify_complete_in(&tx, &sandbox)?;
+                }
             }
             let (terminal_ref, terminal) = terminal_in(&tx, &observed)?;
             if node.is_none() {
@@ -1410,22 +1518,27 @@ impl SessionStore {
             }
             let recorded =
                 fact_in::<SandboxEffectOutcome>(&tx, &claim.intent.effect_id(), QUIESCENT)?;
-            if recorded.is_none() && inspect.is_none() {
-                return Err(Error::Conflict(
-                    "Graph node requires independent physical recovery",
-                ));
-            }
-            let intent = claim.intent.clone();
-            let sources = recovery_sources_in(self, &tx, &claim)?;
-            let lease = reclaim_in(self, &tx, manager, intent.clone(), &claim, &sources)?;
+            let reclaim = || -> Result<_> {
+                let sources = recovery_sources_in(self, &tx, &claim)?;
+                let lease = reclaim_in(self, &tx, manager, claim.intent.clone(), &claim, &sources)?;
+                Ok((lease, sources))
+            };
             if let Some(outcome) = recorded {
                 if outcome == SandboxEffectOutcome::Unknown {
                     return Err(Error::Storage("invalid source quiescence fact"));
                 }
-                lease.settle_in(&tx, outcome, true)?;
-                db(tx.commit())?;
+                let (lease, _) = reclaim()?;
+                let changed = lease.settle_in(&tx, outcome, true)?;
+                self.commit_sandbox(tx, changed)?;
                 return Ok(outcome);
             }
+            let EffectRecovery::Inspect(_, inspect) = mode else {
+                return Err(Error::Conflict(
+                    "original source effect requires independent physical recovery",
+                ));
+            };
+            let (lease, sources) = reclaim()?;
+            let intent = claim.intent;
             let recovery = SandboxToolRecovery {
                 effect_id: intent.effect_id(),
                 agent_ref: intent.agent_ref,
@@ -1441,11 +1554,8 @@ impl SessionStore {
                 node,
             };
             db(tx.commit())?;
-            (lease, recovery)
+            (lease, recovery, inspect)
         };
-        let inspect = inspect.ok_or(Error::Conflict(
-            "original source effect requires independent physical recovery",
-        ))?;
         match inspect(&recovery) {
             Ok(outcome) => {
                 lease.settle_recovered(outcome)?;

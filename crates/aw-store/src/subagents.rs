@@ -29,6 +29,100 @@ const CONTINUATION_ACTION: &str = "delegation.continuation";
 const AGENT_CLOSE_ACTION: &str = "agent.close_requested";
 const AGENT_CONSTRUCTOR_ACTION: &str = "agent.constructor";
 
+// The first close request owns causality, even if a later request or
+// restart finishes the work. Without a request, the delegated execution
+// descends from its constructor. Never borrow the child's active Turn.
+fn lifecycle_scope(
+    c: &rusqlite::Connection,
+    child: crate::agent_owner::AgentKey<'_>,
+    actor: Option<&PrincipalId>,
+) -> Result<crate::event_causal::DescendantEventScope> {
+    let origin: Option<(String, String, Option<u64>)> = db(c
+        .query_row(
+            "SELECT s.parent_session_id,s.parent_branch_id,
+                CASE WHEN a.seq IS NULL THEN s.parent_turn_id
+                     ELSE json_extract(a.data_json,'$.closing_parent_turn') END
+         FROM subagent_sessions s
+         LEFT JOIN audit a ON a.session_id=s.child_session_id AND a.action=?3
+           AND (json_extract(a.data_json,'$.subagent_id')=s.id
+                OR json_extract(a.data_json,'$.branch_id')=?2)
+         WHERE s.child_session_id=?1
+         ORDER BY a.seq LIMIT 1",
+            params![child.session, child.branch, AGENT_CLOSE_ACTION],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional())?;
+    if let Some((session, branch, Some(turn))) = origin {
+        let parent = crate::agent_owner::AgentKey::new(&session, &branch);
+        if crate::agent_owner::delegated_child_branch(c, child.session, parent)? == child.branch {
+            return crate::event_causal::descendant_from_turn(c, &session, &branch, turn, actor);
+        }
+    }
+    Ok(crate::event_causal::DescendantEventScope::Fresh)
+}
+
+/// A live delegation must settle its relation, allocation and Agent together.
+pub(crate) fn require_detached_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+) -> Result<()> {
+    let parent: Option<(String, String)> = db(c
+        .query_row(
+            "SELECT parent_session_id,parent_branch_id FROM subagent_sessions
+         WHERE child_session_id=?1 AND state IN ('admitted','running')",
+            [agent.session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional())?;
+    if let Some((session, branch)) = parent {
+        let parent = crate::agent_owner::AgentKey::new(&session, &branch);
+        if crate::agent_owner::delegated_child_branch(c, agent.session, parent)? == agent.branch {
+            return Err(Error::Conflict(
+                "delegated Agent requires its original settlement owner",
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum ChildClose<'a> {
+    Owner(&'a PrincipalId),
+    Job(&'a PrincipalId),
+}
+
+fn close_child_in(
+    c: &rusqlite::Connection,
+    child: crate::agent_owner::AgentKey<'_>,
+    close: ChildClose<'_>,
+) -> Result<()> {
+    let child_ref = crate::agent_owner::canonical_ref(c, child)?;
+    let (ChildClose::Owner(actor) | ChildClose::Job(actor)) = close;
+    let changed = crate::agent_owner::close(c, child, actor)?;
+    let actor = Some(actor);
+    if let ChildClose::Job(owner) = close {
+        let scope = lifecycle_scope(c, child, actor)?;
+        crate::agent_job_events::commit_agent_settled_in(c, child, owner, scope, changed)?;
+    } else if changed {
+        emit_lifecycle_in(c, &child_ref, child, actor)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_lifecycle_in(
+    c: &rusqlite::Connection,
+    reference: &str,
+    child: crate::agent_owner::AgentKey<'_>,
+    actor: Option<&PrincipalId>,
+) -> Result<()> {
+    let scope = lifecycle_scope(c, child, actor)?;
+    crate::event_source::emit_changed(
+        c,
+        reference,
+        crate::event_source::SystemOrigin::Scoped(actor, scope),
+        &crate::agent_owner::Change::Lifecycle.data(),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentMode {
@@ -2085,17 +2179,15 @@ impl SessionStore {
             ));
         }
         if let Some(child_session) = info.child_session_id.as_deref() {
-            let relation_state: Option<String> = db(tx
-                .query_row(
-                    "SELECT state FROM subagent_sessions WHERE child_session_id=?1",
-                    [child_session],
-                    |r| r.get(0),
-                )
-                .optional())?;
-            if relation_state
-                .as_deref()
-                .is_some_and(|state| matches!(state, "admitted" | "running"))
-            {
+            let live: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM subagent_sessions
+                  WHERE child_session_id=?1 AND state IN ('admitted','running'))
+                 OR EXISTS(SELECT 1 FROM agent_state_current
+                  WHERE session_id=?1 AND lifecycle<>'closed')",
+                [child_session],
+                |r| r.get(0),
+            ))?;
+            if live {
                 return Err(Error::Conflict("cannot clean a running subagent worktree"));
             }
         }
@@ -3260,6 +3352,60 @@ impl SessionStore {
         child_branch: &str,
         request_id: &str,
     ) -> Result<()> {
+        self.request_subagent_close_in(actor, child_session, child_branch, request_id, None, None)
+            .map(|_| ())
+    }
+
+    /// Close from the direct parent's exact active Tool Turn. The Turn is
+    /// provenance, not authority or a replacement for the request identity.
+    pub fn request_subagent_close_for_turn(
+        &self,
+        actor: &PrincipalId,
+        child_session: &str,
+        child_branch: &str,
+        request_id: &str,
+        parent_turn: u64,
+    ) -> Result<()> {
+        self.admit_subagent_close_for_turn(
+            actor,
+            child_session,
+            child_branch,
+            request_id,
+            parent_turn,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// True only for a new request. A recovered ToolCall cannot signal again.
+    pub fn admit_subagent_close_for_turn(
+        &self,
+        actor: &PrincipalId,
+        child_session: &str,
+        child_branch: &str,
+        request_id: &str,
+        parent_turn: u64,
+        expected_rev: Option<u64>,
+    ) -> Result<bool> {
+        self.request_subagent_close_in(
+            actor,
+            child_session,
+            child_branch,
+            request_id,
+            Some(parent_turn),
+            expected_rev,
+        )
+    }
+
+    fn request_subagent_close_in(
+        &self,
+        actor: &PrincipalId,
+        child_session: &str,
+        child_branch: &str,
+        request_id: &str,
+        parent_turn: Option<u64>,
+        expected_rev: Option<u64>,
+    ) -> Result<bool> {
         if request_id.len() != 67
             || !request_id.starts_with("ac_")
             || !request_id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -3283,44 +3429,98 @@ impl SessionStore {
         let branch = relation.lifecycle_branch(&tx, Some(&selected.id))?;
         let child = crate::agent_owner::AgentKey::new(child_session, &branch);
         let child_ref = crate::agent_owner::canonical_ref(&tx, child)?;
-        let existing: bool = db(tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM audit
-                WHERE session_id=?1 AND action=?2
-                  AND json_extract(data_json,'$.request_id')=?3
-            )",
-            params![child_session, AGENT_CLOSE_ACTION, request_id],
-            |row| row.get(0),
-        ))?;
-        if existing {
-            let changed = crate::agent_job_events::retire_recipient_in(&tx, &child_ref)?;
-            return if changed > 0 {
-                self.commit_and_wake(tx)
-            } else {
-                db(tx.commit())
-            };
+        let prior: Option<Option<u64>> = db(tx
+            .query_row(
+                "SELECT json_extract(data_json,'$.closing_parent_turn') FROM audit
+             WHERE session_id=?1 AND action=?2 AND json_extract(data_json,'$.request_id')=?3",
+                params![child_session, AGENT_CLOSE_ACTION, request_id],
+                |row| row.get(0),
+            )
+            .optional())?;
+        if let Some(turn) = prior {
+            if turn != parent_turn {
+                return Err(Error::Conflict(
+                    "Agent close request changed its parent Turn",
+                ));
+            }
+            return Ok(false);
         }
         if relation.state != "running" {
-            return Err(Error::Conflict("Agent is already closed"));
+            return Err(Error::Conflict("Agent delegation is no longer running"));
         }
-        audit(
+        let control = |c: &rusqlite::Connection| {
+            crate::agent_owner::authorize_permission(
+                c,
+                actor,
+                child,
+                crate::AgentPermission::Control,
+            )
+        };
+        let generation = control(&tx)?.access_generation;
+        let writer =
+            crate::workspace_writer::require_workspace_writer_for_session(&tx, child_session)?;
+        if let Some(rev) = expected_rev {
+            if rev != crate::agent_owner::revision(&tx, child)? {
+                return Err(Error::Conflict("stale Agent revision"));
+            }
+        }
+        let mut data = serde_json::json!({
+            "request_id": request_id,
+            "subagent_id": relation.id,
+            "parent_session_id": relation.parent_session_id,
+            "parent_branch_id": relation.parent_branch_id,
+        });
+        let mut security_metadata = None;
+        let check_parent = |c: &rusqlite::Connection| -> Result<()> {
+            if let Some(turn) = parent_turn {
+                let session = &relation.parent_session_id;
+                let branch = &relation.parent_branch_id;
+                let active = branch_in(c, session, branch)?.active_run;
+                let (_, epoch) = crate::turn_observation::running_turn_with_epoch_in(
+                    c,
+                    session,
+                    branch,
+                    active.as_deref(),
+                )?
+                .filter(|(current, _)| *current == turn)
+                .ok_or(Error::Conflict(
+                    "Agent close requires the active parent Turn",
+                ))?;
+                crate::workspace_writer::verify_writer_epoch_for_session(c, session, epoch)?;
+            }
+            Ok(())
+        };
+        check_parent(&tx)?;
+        if let Some(turn) = parent_turn {
+            security_metadata = Some(data.clone());
+            data["closing_parent_turn"] = turn.into();
+        }
+        crate::audit_with_security_metadata(
             &tx,
             child_session,
             actor,
             AGENT_CLOSE_ACTION,
-            serde_json::json!({
-                "request_id": request_id,
-                "subagent_id": relation.id,
-                "parent_session_id": relation.parent_session_id,
-                "parent_branch_id": relation.parent_branch_id,
-            }),
+            data,
+            security_metadata,
         )?;
-        if !crate::agent_owner::request_close(&tx, child)? {
-            return Err(Error::Conflict("Agent close did not apply"));
+        if crate::agent_owner::request_close(&tx, child, Some(actor))? {
+            emit_lifecycle_in(&tx, &child_ref, child, Some(actor))?;
         }
-        crate::agent_job_events::retire_recipient_in(&tx, &child_ref)?;
-        crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
-        self.commit_and_wake(tx)
+        self.commit_and_wake(tx)?;
+        // The durable request survives even if the live handoff now fails.
+        let tx = db(c.transaction())?;
+        check_parent(&tx)?;
+        crate::workspace_writer::verify_writer_epoch_for_session(
+            &tx,
+            child_session,
+            writer.writer_epoch,
+        )?;
+        if control(&tx)?.access_generation != generation {
+            return Err(Error::Conflict(
+                "Agent close Control changed during handoff",
+            ));
+        }
+        Ok(true)
     }
 
     pub fn subagent_close_requested(
@@ -3514,7 +3714,11 @@ impl SessionStore {
                 }),
             )?;
         }
-        db(tx.commit())?;
+        if self_pay_domain.is_some() {
+            self.commit_and_wake(tx)?;
+        } else {
+            db(tx.commit())?;
+        }
         row(&c, id)
     }
 
@@ -3557,11 +3761,7 @@ impl SessionStore {
         }
         let child_branch = info.lifecycle_branch(&tx, None)?;
         let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &child_branch);
-        let child_ref = crate::agent_owner::canonical_ref(&tx, child_key)?;
-        if !crate::agent_owner::close(&tx, child_key)? {
-            return Err(Error::Conflict("Agent terminal close did not apply"));
-        }
-        crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
+        close_child_in(&tx, child_key, ChildClose::Owner(actor))?;
         self.commit_and_wake(tx)?;
         row(&c, id)
     }
@@ -3587,7 +3787,20 @@ impl SessionStore {
         state: &str,
         error: Option<&str>,
     ) -> Result<SubagentInfo> {
-        self.settle_subagent_inner(actor, id, state, error, Some(child_branch))
+        self.settle_subagent_inner(actor, id, state, error, Some((child_branch, None)))
+    }
+
+    /// A live stable worker cannot publish through its replacement's writer.
+    pub fn settle_agent_job_at_epoch(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+        child_branch: &str,
+        epoch: u64,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<SubagentInfo> {
+        self.settle_subagent_inner(actor, id, state, error, Some((child_branch, Some(epoch))))
     }
 
     fn settle_subagent_inner(
@@ -3596,7 +3809,7 @@ impl SessionStore {
         id: &str,
         state: &str,
         error: Option<&str>,
-        child_branch: Option<&str>,
+        child_branch: Option<(&str, Option<u64>)>,
     ) -> Result<SubagentInfo> {
         if !matches!(state, "completed" | "failed" | "cancelled" | "interrupted") {
             return Err(Error::Config("invalid terminal subagent state".into()));
@@ -3610,7 +3823,14 @@ impl SessionStore {
         if !principal_is_session_owner(&tx, &info.parent_session_id, actor)? {
             return Err(Error::Denied("subagent lifecycle belongs to another owner"));
         }
-        let owned_branch = info.lifecycle_branch(&tx, child_branch)?;
+        let owned_branch = info.lifecycle_branch(&tx, child_branch.map(|(branch, _)| branch))?;
+        if let Some((_, Some(epoch))) = child_branch {
+            crate::workspace_writer::verify_writer_epoch_for_session(
+                &tx,
+                &info.child_session_id,
+                epoch,
+            )?;
+        }
         let at = now();
         let changed = db(tx.execute(
             "UPDATE subagent_sessions
@@ -3653,14 +3873,16 @@ impl SessionStore {
             "agent.closed",
             serde_json::json!({"subagent_id":id,"state":state}),
         )?;
-        if let Some(child_branch) = child_branch {
-            crate::agent_job_events::commit_agent_settled_in(
-                &tx,
-                &info.child_session_id,
-                child_branch,
-                actor,
-            )?;
-        }
+        let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &owned_branch);
+        close_child_in(
+            &tx,
+            child_key,
+            if child_branch.is_some() {
+                ChildClose::Job(actor)
+            } else {
+                ChildClose::Owner(actor)
+            },
+        )?;
         let txid = durability::tx_id()?;
         durability::commit_event(
             &tx,
@@ -3671,12 +3893,6 @@ impl SessionStore {
             Some(actor),
             serde_json::json!({"state":state}),
         )?;
-        let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &owned_branch);
-        let child_ref = crate::agent_owner::canonical_ref(&tx, child_key)?;
-        if !crate::agent_owner::close(&tx, child_key)? {
-            return Err(Error::Conflict("Agent terminal close did not apply"));
-        }
-        crate::event_subscription::disable_recipient_in(&tx, &child_ref)?;
         self.commit_and_wake(tx)?;
         row(&c, id)
     }
@@ -3780,9 +3996,12 @@ impl SessionStore {
                 crate::agent_owner::AgentKey::new(&parent_session, &parent_branch),
             )?;
             let child_key = crate::agent_owner::AgentKey::new(&child_session, &child_branch);
+            // Interruption ends the delegation attempt, not its execution
+            // custody. Never publish terminal settlement on controller loss.
             let child_ref = crate::agent_owner::canonical_ref(c, child_key)?;
-            crate::agent_owner::close(c, child_key)?;
-            crate::event_subscription::disable_recipient_in(c, &child_ref)?;
+            if crate::agent_owner::request_close(c, child_key, None)? {
+                emit_lifecycle_in(c, &child_ref, child_key, None)?;
+            }
         }
         Ok(())
     }

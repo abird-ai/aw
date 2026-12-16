@@ -5,7 +5,10 @@
 //! separate from model-visible constructor arguments.
 
 use crate::{
-    actor_queue, agent_owner, audit, db, history_owner, principal_groups, resources,
+    actor_queue, agent_owner, audit, db, history_owner,
+    principal_groups::{self, PrincipalLookup},
+    resources,
+    resources::project::{authorize_project_create, parse_project_ref, ProjectRef},
     stable_user_principal, user_for_principal, workspace_writer, AgentAccessSnapshot,
     AgentHistoryForkAccess, AgentPermission, AgentPermissions, Error, PrincipalId, Result,
     SessionBinding, SessionStore,
@@ -67,6 +70,31 @@ impl AgentAdmission {
             Self::Held => "held",
         }
     }
+}
+
+/// Distinct owner and View principals, with an optional, fully authorized
+/// count of active users. A group is one principal, regardless of its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentAudienceSummary {
+    pub principals: usize,
+    pub active_viewers: Option<usize>,
+}
+
+/// Exact Manage-only read. Not a disclosure grant or a wire receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAccessInspection {
+    pub canonical_ref: String,
+    pub access: AgentAccessSnapshot,
+    pub audience: AgentAudienceSummary,
+}
+
+/// Caller-relative detail on exact reads only. Never a list row or mutation receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInspection {
+    pub agent: AgentSnapshot,
+    pub inputs: crate::AgentInputPlanSummary,
+    /// Absent when the caller cannot see the original work, not an empty Queue.
+    pub work: Option<aw_control::AgentJobActivity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,49 +181,6 @@ pub struct AgentCreateContext {
     /// Trusted logical execution site selected by the host. Never accepted
     /// from model-visible Agent constructor arguments.
     pub execution_site: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProjectRef {
-    pub(crate) domain: String,
-    pub(crate) identity: String,
-    pub(crate) project: String,
-}
-
-impl ProjectRef {
-    pub(crate) fn canonical(&self) -> String {
-        format!("/d:{}/i:{}/p:{}", self.domain, self.identity, self.project)
-    }
-}
-
-pub(crate) fn parse_project_ref(value: &str) -> Result<ProjectRef> {
-    let Some(body) = value.strip_prefix('/') else {
-        return Err(Error::Denied("Project ref must be canonical"));
-    };
-    let mut parts = body.split('/');
-    let domain = parts
-        .next()
-        .and_then(|value| value.strip_prefix("d:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    let identity = parts
-        .next()
-        .and_then(|value| value.strip_prefix("i:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    let project = parts
-        .next()
-        .and_then(|value| value.strip_prefix("p:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    if parts.next().is_some() {
-        return Err(Error::Denied("invalid canonical Project ref"));
-    }
-    for value in [domain, identity, project] {
-        crate::validate_agent_handle_component(value)?;
-    }
-    Ok(ProjectRef {
-        domain: domain.to_owned(),
-        identity: identity.to_owned(),
-        project: project.to_owned(),
-    })
 }
 
 fn canonical_agent_ref(domain: &str, identity: &str, project: &str, agent: &str) -> String {
@@ -427,66 +412,6 @@ fn mark_agent_create_preparation_unknown(
     Error::Conflict("Agent create publication outcome requires inspection")
 }
 
-fn validate_project_exists(connection: &Connection, project: &ProjectRef) -> Result<()> {
-    let actual_domain: Option<String> = db(connection
-        .query_row(
-            "SELECT domain_id FROM workspaces
-             WHERE workspace_id=?1 AND archived_at IS NULL",
-            [&project.project],
-            |row| row.get(0),
-        )
-        .optional())?;
-    if actual_domain.as_deref() != Some(project.domain.as_str()) {
-        return Err(Error::Denied("Project is unavailable"));
-    }
-    let principal_exists: bool = db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM domain_principals
-             WHERE domain_id=?1 AND kind='user' AND principal_handle=?2
-               AND user_id=?2 AND status='active'
-         )",
-        params![project.domain, project.identity],
-        |row| row.get(0),
-    ))?;
-    if !principal_exists {
-        return Err(Error::Denied(
-            "Phase-1 Agent creation requires an active user-owned Project principal",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn authorize_project_create(
-    connection: &Connection,
-    actor: &PrincipalId,
-    project: &ProjectRef,
-) -> Result<()> {
-    validate_project_exists(connection, project)?;
-    let actor_user = crate::user_for_principal(connection, actor)?.ok_or(Error::Denied(
-        "Agent destination Project authority unavailable",
-    ))?;
-    if actor_user != project.identity {
-        return Err(Error::Denied(
-            "Agent destination Project principal must be the authenticated stable user",
-        ));
-    }
-    let member: bool = db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM domain_memberships
-             WHERE domain_id=?1 AND user_id=?2 AND status='active'
-         )",
-        params![project.domain, actor_user],
-        |row| row.get(0),
-    ))?;
-    if !member {
-        return Err(Error::Denied(
-            "Agent destination Project requires active Domain membership",
-        ));
-    }
-    workspace_writer::require_workspace_writer(connection, &project.project)?;
-    Ok(())
-}
-
 fn parent_if_visible(
     connection: &Connection,
     actor: &PrincipalId,
@@ -515,13 +440,7 @@ pub(crate) fn list_status_in(
     actor: &PrincipalId,
     canonical_ref: &str,
 ) -> Result<(AgentLifecycle, u64, [u8; 32])> {
-    let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
-    let access = agent_owner::authorize_permission(
-        connection,
-        actor,
-        agent_owner::AgentKey::new(&session, &branch),
-        AgentPermission::View,
-    )?;
+    let (session, branch, access) = agent_owner::view_for_ref(connection, actor, canonical_ref)?;
     let (state, revision): (String, u64) = db(connection.query_row(
         "SELECT lifecycle,rev FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
         params![session, branch],
@@ -539,10 +458,62 @@ pub(crate) fn snapshot_in(
     actor: &PrincipalId,
     canonical_ref: &str,
 ) -> Result<AgentSnapshot> {
-    let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
-    let agent = agent_owner::AgentKey::new(&session, &branch);
-    let access =
-        agent_owner::authorize_permission(connection, actor, agent, AgentPermission::View)?;
+    let (session, branch, access) = agent_owner::view_for_ref(connection, actor, canonical_ref)?;
+    snapshot_for_view_in(
+        connection,
+        actor,
+        canonical_ref,
+        agent_owner::AgentKey::new(&session, &branch),
+        access,
+    )
+}
+
+pub(crate) enum ActiveTurn {
+    Idle,
+    Hidden,
+    Visible { node: String },
+}
+
+/// Exact Agent reads may disclose the active Turn only under its source gates.
+/// Keep Hidden distinct from Idle: Queue activity can identify the same Turn.
+pub(crate) fn exact_snapshot_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    canonical_ref: &str,
+    authority: &crate::turn_observation::ReadAuthority,
+) -> Result<(AgentSnapshot, ActiveTurn)> {
+    let mut agent = snapshot_for_view_in(
+        connection,
+        actor,
+        canonical_ref,
+        agent_owner::AgentKey::new(&authority.session, &authority.branch),
+        authority.target,
+    )?;
+    let Some(turn) = agent.active_turn else {
+        return Ok((agent, ActiveTurn::Idle));
+    };
+    let active = match crate::turn_observation::metadata_in(connection, actor, authority, turn) {
+        Ok(Some(metadata)) => ActiveTurn::Visible {
+            node: metadata.disclosure_node,
+        },
+        Ok(None) => return Err(Error::Storage("active Turn metadata unavailable")),
+        Err(Error::Denied(_)) => {
+            agent.active_turn = None;
+            ActiveTurn::Hidden
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((agent, active))
+}
+
+/// Project the exact target already authorized in this read transaction.
+fn snapshot_for_view_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    canonical_ref: &str,
+    agent_owner::AgentKey { session, branch }: agent_owner::AgentKey<'_>,
+    access: crate::AgentAccessEvidence,
+) -> Result<AgentSnapshot> {
     let row: (
         String,
         String,
@@ -658,8 +629,12 @@ pub(crate) fn resolve_initial_custom_access(
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::with_capacity(grants.len());
     for grant in grants {
-        let (kind, handle) =
-            principal_groups::resolve_principal_ref(connection, domain, &grant.principal)?;
+        let (kind, handle) = principal_groups::resolve_principal_ref(
+            connection,
+            domain,
+            &grant.principal,
+            PrincipalLookup::RegisterKnownUser,
+        )?;
         if kind == owner_kind && handle == owner_handle {
             return Err(Error::Denied("Agent owner access is implicit"));
         }
@@ -726,6 +701,7 @@ impl AgentStateChange<'_> {
         actor: &PrincipalId,
         target: &str,
         source: Option<&crate::sandbox_owner::execution::SandboxExecutionGuard<'_>>,
+        lookup: PrincipalLookup,
     ) -> Result<u64> {
         let (session, branch) = agent_owner::key_for_ref(tx, target)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
@@ -737,7 +713,15 @@ impl AgentStateChange<'_> {
                 principal,
                 permissions,
                 rev,
-            } => SessionStore::agent_access_set_in(tx, actor, agent, principal, permissions, rev),
+            } => SessionStore::agent_access_set_in(
+                tx,
+                actor,
+                agent,
+                principal,
+                permissions,
+                rev,
+                lookup,
+            ),
             Self::Admission { state, rev } => {
                 agent_owner::authorize_permission(tx, actor, agent, AgentPermission::Manage)?;
                 workspace_writer::require_workspace_writer_for_session(tx, &session)?;
@@ -751,10 +735,124 @@ impl AgentStateChange<'_> {
                         "agent.admission.changed",
                         serde_json::json!({"branch_id":branch,"state":state,"rev":next}),
                     )?;
+                    agent.emit_change(tx, actor, agent_owner::Change::Admission)?;
                 }
                 Ok(next)
             }
         }
+    }
+}
+
+/// Trusted Agent state mutation origin. A bound Actor must retain its
+/// original Workspace writer epoch. Bare refs are unbound native callers;
+/// the target's writer and permissions are always checked independently.
+#[derive(Clone, Copy)]
+pub struct AgentStateOrigin<'a> {
+    pub(crate) reference: &'a str,
+    pub(crate) writer_epoch: Option<u64>,
+}
+
+impl<'a> AgentStateOrigin<'a> {
+    pub fn new(reference: &'a str, writer_epoch: Option<u64>) -> Self {
+        Self {
+            reference,
+            writer_epoch,
+        }
+    }
+
+    pub(crate) fn authorize_in(self, tx: &Connection, actor: &PrincipalId) -> Result<()> {
+        let session = authorize_host_origin_in(tx, actor, self.reference)?;
+        if let Some(epoch) = self.writer_epoch {
+            workspace_writer::verify_writer_epoch_for_session(tx, &session, epoch)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for AgentStateOrigin<'a> {
+    fn from(reference: &'a T) -> Self {
+        Self::new(reference.as_ref(), None)
+    }
+}
+
+/// Owner-only startup pin, not a runtime, disclosure or execution grant.
+#[derive(PartialEq, Eq)]
+pub struct LocalAgentStartup {
+    binding: aw_agent_core::AgentExecutionBinding,
+    writer_epoch: u64,
+    scope: crate::store_scope::StoreScope,
+}
+
+impl LocalAgentStartup {
+    pub fn binding(&self) -> &aw_agent_core::AgentExecutionBinding {
+        &self.binding
+    }
+
+    pub fn writer_epoch(&self) -> u64 {
+        self.writer_epoch
+    }
+
+    fn resolve_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        reference: &str,
+        native_open_rev: Option<u64>,
+    ) -> Result<Self> {
+        let (session, branch, access) = agent_owner::view_for_ref(c, actor, reference)?;
+        let key = agent_owner::AgentKey::new(&session, &branch);
+        if !access.owner || !crate::principal_is_session_owner(c, &session, actor)? {
+            return Err(Error::Denied(
+                "local startup requires the original Agent and Session owner",
+            ));
+        }
+        crate::context::authorize_tree(c, &session, actor)?;
+        resources::project::require_active_agent_project(c, key)?;
+        if !matches!(
+            resources::session_target_in(c, &session)?,
+            crate::SessionExecutionTarget::Local { .. }
+        ) {
+            return Err(Error::Denied(
+                "Agent startup requires a local execution target",
+            ));
+        }
+        let writer = workspace_writer::require_workspace_writer_for_session(c, &session)?;
+        let viewer = crate::session_owner_user(c, &session)?;
+        if crate::session_archived_in(c, actor, &session, &viewer)? {
+            return Err(Error::Denied(
+                "restore the archived history before Agent startup",
+            ));
+        }
+        if let Some(rev) = native_open_rev {
+            if !access.effective_permissions.manage
+                || agent_owner::lifecycle(c, key)?.0 != "open"
+                || agent_owner::revision(c, key)? != rev
+            {
+                return Err(Error::Denied(
+                    "native startup requires the current openable Agent revision",
+                ));
+            }
+        } else {
+            agent_owner::require_open_admission(c, key)?;
+        }
+        // Stock startup has no prepared native harness. Never substitute defaults.
+        crate::harness_binding::current_constraint_in(c, actor, &session, &branch)?
+            .require_prepared(None)?;
+        Ok(Self {
+            binding: aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                reference, session, branch,
+            )?,
+            writer_epoch: writer.writer_epoch,
+            scope: crate::store_scope::StoreScope::load(c)?,
+        })
+    }
+
+    pub(crate) fn require_current_in(&self, c: &Connection, actor: &PrincipalId) -> Result<()> {
+        if *self != Self::resolve_in(c, actor, self.binding.canonical_ref(), None)? {
+            return Err(Error::Conflict(
+                "local Agent startup owner or writer changed",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -767,7 +865,7 @@ pub enum AgentCloseAdmission {
 
 struct ChangeKey<'a> {
     actor: &'a PrincipalId,
-    origin: &'a str,
+    origin: AgentStateOrigin<'a>,
     target: &'a str,
     operation: &'static str,
     request_id: &'a str,
@@ -777,24 +875,29 @@ struct ChangeKey<'a> {
 impl<'a> ChangeKey<'a> {
     fn new(
         actor: &'a PrincipalId,
-        origin: &'a str,
+        origin: AgentStateOrigin<'a>,
         reference: &'a str,
         operation: &'static str,
         request_id: &'a str,
         change: impl Serialize,
     ) -> Result<Self> {
         crate::label(request_id, 256)?;
-        crate::label(origin, 2048)?;
+        crate::label(origin.reference, 2048)?;
         crate::label(reference, 2048)?;
         let mut hash = Sha256::new();
         hash.update(b"aw-agent-change-semantics-v1\0");
-        serde_json::to_writer(&mut hash, &(origin, reference, change))
+        // The epoch fences fresh admission, not the original request identity.
+        serde_json::to_writer(&mut hash, &(origin.reference, reference, change))
             .map_err(|_| Error::Storage("cannot encode Agent state change"))?;
         let fingerprint = format!("{:x}", hash.finalize());
         Ok(Self {
             actor,
             origin,
-            target: if reference == "." { origin } else { reference },
+            target: if reference == "." {
+                origin.reference
+            } else {
+                reference
+            },
             operation,
             request_id,
             fingerprint,
@@ -837,8 +940,8 @@ impl<'a> ChangeKey<'a> {
     }
 
     fn observe_in(&self, tx: &Connection, rev: u64) -> Result<Option<AgentSnapshot>> {
-        match authorize_host_origin_in(tx, self.actor, self.origin)
-            .and_then(|()| snapshot_in(tx, self.actor, self.target))
+        match authorize_host_origin_in(tx, self.actor, self.origin.reference)
+            .and_then(|_| snapshot_in(tx, self.actor, self.target))
         {
             Ok(snapshot) if snapshot.rev >= rev => Ok(Some(snapshot)),
             Ok(_) => Err(Error::Storage("Agent mutation revision regressed")),
@@ -858,7 +961,7 @@ impl<'a> ChangeKey<'a> {
         let rev = if let Some(rev) = prior {
             rev
         } else {
-            authorize_host_origin_in(&tx, self.actor, self.origin)?;
+            self.origin.authorize_in(&tx, self.actor)?;
             let rev = apply(&tx, self.target)?;
             crate::durability::commit_event_position_with_id(
                 &tx,
@@ -886,15 +989,9 @@ fn authorize_host_origin_in(
     connection: &Connection,
     actor: &PrincipalId,
     origin_ref: &str,
-) -> Result<()> {
-    let (session, branch) = agent_owner::key_for_ref(connection, origin_ref)?;
-    agent_owner::authorize_permission(
-        connection,
-        actor,
-        agent_owner::AgentKey::new(&session, &branch),
-        AgentPermission::View,
-    )?;
-    Ok(())
+) -> Result<String> {
+    let (session, _, _) = agent_owner::view_for_ref(connection, actor, origin_ref)?;
+    Ok(session)
 }
 
 impl SessionStore {
@@ -928,8 +1025,10 @@ impl SessionStore {
         origin_ref: &str,
         canonical_ref: &str,
     ) -> Result<AgentSnapshot> {
-        self.host_agent_read(actor, origin_ref, |connection| {
-            snapshot_in(connection, actor, canonical_ref)
+        self.read_agent_snapshot(|tx| {
+            let authority =
+                crate::turn_observation::authorize_read_in(tx, actor, origin_ref, canonical_ref)?;
+            exact_snapshot_in(tx, actor, canonical_ref, &authority).map(|(agent, _)| agent)
         })
     }
 
@@ -946,17 +1045,17 @@ impl SessionStore {
         })
     }
 
-    pub fn host_agent_edit(
+    pub fn host_agent_edit<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
+        origin_ref: impl Into<AgentStateOrigin<'a>>,
         canonical_ref: &str,
         expected_rev: u64,
         title: &str,
     ) -> Result<AgentSnapshot> {
         self.change_agent(
             actor,
-            Some(origin_ref),
+            Some(origin_ref.into()),
             canonical_ref,
             AgentStateChange::Edit {
                 title,
@@ -966,17 +1065,17 @@ impl SessionStore {
         )
     }
 
-    pub fn host_agent_admission(
+    pub fn host_agent_admission<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
+        origin_ref: impl Into<AgentStateOrigin<'a>>,
         canonical_ref: &str,
         state: AgentAdmission,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
         self.change_agent(
             actor,
-            Some(origin_ref),
+            Some(origin_ref.into()),
             canonical_ref,
             AgentStateChange::Admission {
                 state,
@@ -986,14 +1085,16 @@ impl SessionStore {
         )
     }
 
-    pub fn host_agent_close_preflight(
+    pub fn host_agent_close_preflight<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
+        origin_ref: impl Into<AgentStateOrigin<'a>>,
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.host_agent_read(actor, origin_ref, |connection| {
+        let origin = origin_ref.into();
+        self.read_agent_snapshot(|connection| {
+            origin.authorize_in(connection, actor)?;
             Self::agent_close_preflight_in(connection, actor, canonical_ref, expected_rev)
         })
     }
@@ -1001,14 +1102,14 @@ impl SessionStore {
     /// Origin access and target Control/CAS are checked at close admission.
     /// Returns that transaction's admission snapshot so the host can signal the
     /// accepted close before freshly authorizing final result disclosure.
-    pub fn host_agent_request_close(
+    pub fn host_agent_request_close<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
+        origin_ref: impl Into<AgentStateOrigin<'a>>,
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        self.agent_request_close_in(actor, Some(origin_ref), canonical_ref, expected_rev)
+        self.agent_request_close_in(actor, Some(origin_ref.into()), canonical_ref, expected_rev)
     }
 
     pub fn host_agent_access_list(
@@ -1022,13 +1123,50 @@ impl SessionStore {
         })
     }
 
+    /// Same Manage check as access_list. A hidden or over-budget roster
+    /// withholds the entire viewer count, never the authorized ACL itself.
+    pub fn agent_access_with_audience<'a>(
+        &self,
+        caller: impl Into<resources::MetadataCaller<'a>>,
+        canonical_ref: &str,
+    ) -> Result<AgentAccessInspection> {
+        caller.into().read(self, |tx, actor| {
+            let (session, branch) = agent_owner::key_for_ref(tx, canonical_ref)?;
+            let agent = agent_owner::AgentKey::new(&session, &branch);
+            let access = agent_owner::access_snapshot(tx, actor, agent)?;
+            let (domain, _) = principal_groups::principal_coordinates(&access.owner_ref)?;
+            let audience = history_owner::current_agent_audience(tx, agent)?;
+            let principals = audience.len();
+            let ceiling = history_owner::source::session_ceiling(tx, &session)?;
+            let active_viewers = match principal_groups::active_viewer_count(
+                tx,
+                actor,
+                domain,
+                audience,
+                ceiling.as_deref(),
+            ) {
+                Ok(count) => Some(count),
+                Err(Error::Denied(_) | Error::Limit(_)) => None,
+                Err(error) => return Err(error),
+            };
+            Ok(AgentAccessInspection {
+                canonical_ref: canonical_ref.to_owned(),
+                access,
+                audience: AgentAudienceSummary {
+                    principals,
+                    active_viewers,
+                },
+            })
+        })
+    }
+
     /// The original ACL update commits before returning the current snapshot.
     /// Revoking the caller's own access may therefore return a read denial after
     /// a successful mutation; that error must not imply the grant is unchanged.
-    pub fn host_agent_access_set(
+    pub fn host_agent_access_set<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
+        origin_ref: impl Into<AgentStateOrigin<'a>>,
         canonical_ref: &str,
         principal_ref: &str,
         permissions: Option<AgentPermissions>,
@@ -1036,7 +1174,7 @@ impl SessionStore {
     ) -> Result<AgentSnapshot> {
         self.change_agent(
             actor,
-            Some(origin_ref),
+            Some(origin_ref.into()),
             canonical_ref,
             AgentStateChange::AccessSet {
                 principal: principal_ref,
@@ -1049,7 +1187,67 @@ impl SessionStore {
 
     /// Pure authoritative Agent read by canonical ref.
     pub fn agent_get(&self, actor: &PrincipalId, canonical_ref: &str) -> Result<AgentSnapshot> {
-        self.read_agent_snapshot(|tx| snapshot_in(tx, actor, canonical_ref))
+        self.host_agent_get(actor, canonical_ref, canonical_ref)
+    }
+
+    /// Exact offline read with staged Input and Job summaries. No execution or
+    /// payload reads. The selected Agent is also the read origin.
+    pub fn agent_get_with_summaries(
+        &self,
+        actor: &PrincipalId,
+        canonical_ref: &str,
+    ) -> Result<AgentInspection> {
+        self.host_agent_get_with_summaries(actor, canonical_ref, canonical_ref)
+    }
+
+    /// Resolve both Views and all summary disclosure gates in one snapshot.
+    pub fn host_agent_get_with_summaries(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+    ) -> Result<AgentInspection> {
+        self.read_agent_snapshot(|tx| {
+            let authority =
+                crate::turn_observation::authorize_read_in(tx, actor, origin_ref, canonical_ref)?;
+            let (agent, work, _) =
+                crate::observation::agent_with_activity_in(tx, actor, canonical_ref, &authority)?;
+            let inputs = crate::agent_input_plan::summary_in(tx, &authority)?;
+            Ok(AgentInspection {
+                agent,
+                inputs,
+                work,
+            })
+        })
+    }
+
+    /// Project a trusted journal selection through the same Agent read.
+    /// The branch is an exact ID, never a display name or a default.
+    pub fn branch_agent_snapshot(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<AgentSnapshot> {
+        self.read_agent_snapshot(|tx| {
+            let key = agent_owner::AgentKey::new(session, branch);
+            snapshot_in(tx, actor, &agent_owner::canonical_ref(tx, key)?)
+        })
+    }
+
+    /// Resolve one existing local owner before loading configuration. An
+    /// explicit native open revision permits preflight only, never activation.
+    pub fn select_local_agent(
+        &self,
+        actor: &PrincipalId,
+        reference: &str,
+        native_open_rev: Option<u64>,
+    ) -> Result<(crate::SessionInfo, LocalAgentStartup)> {
+        self.read_agent_snapshot(|c| {
+            let startup = LocalAgentStartup::resolve_in(c, actor, reference, native_open_rev)?;
+            let session = crate::session_in(c, startup.binding.session_id())?;
+            Ok((session, startup))
+        })
     }
 
     /// Exact structural binding for trusted host composition, not an
@@ -1060,9 +1258,7 @@ impl SessionStore {
         canonical_ref: &str,
     ) -> Result<aw_agent_core::AgentExecutionBinding> {
         self.read_agent_snapshot(|connection| {
-            let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
-            let key = agent_owner::AgentKey::new(&session, &branch);
-            agent_owner::authorize_permission(connection, actor, key, AgentPermission::View)?;
+            let (session, branch, _) = agent_owner::view_for_ref(connection, actor, canonical_ref)?;
             aw_agent_core::AgentExecutionBinding::from_trusted_host(canonical_ref, session, branch)
         })
     }
@@ -1093,6 +1289,16 @@ impl SessionStore {
         let mut cursor = if let Some(reference) = after {
             let (session, branch) = agent_owner::key_for_ref_optional(connection, reference)?
                 .ok_or(Error::Denied("Agent list cursor is unavailable"))?;
+            agent_owner::authorize_permission(
+                connection,
+                actor,
+                agent_owner::AgentKey::new(&session, &branch),
+                AgentPermission::View,
+            )
+            .map_err(|error| match error {
+                Error::Denied(_) => Error::Denied("Agent list cursor is unavailable"),
+                other => other,
+            })?;
             let row: Option<(i64, String, String, String, String)> = db(connection
                 .query_row(
                     "SELECT created_at,agent_handle,domain_handle,identity_handle,project_handle
@@ -1191,7 +1397,7 @@ impl SessionStore {
         context: &AgentCreateContext,
         request: AgentCreateRequest,
     ) -> Result<AgentSnapshot> {
-        self.agent_create_in(actor, context, request, None)
+        self.agent_create_in(actor, context, request, None, None)
     }
 
     /// Original Queue ID from this Agent's immutable publication, not a live wake grant.
@@ -1223,22 +1429,50 @@ impl SessionStore {
         Ok(task)
     }
 
-    /// Canonical keyed creation, sharing send/cancel's caller and origin scope.
-    /// Publication and task preparation retain their original custody owners.
-    pub fn host_agent_create(
+    /// Authenticated host creation. A Control key shares send/cancel's namespace;
+    /// otherwise use the request ID supplied by the trusted host. The writer
+    /// epoch fences fresh work, not the identity or disclosure of prior facts.
+    pub fn host_agent_create<'a, 'k>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
-        operation_key: &str,
+        origin: impl Into<AgentStateOrigin<'a>>,
+        operation_key: impl Into<Option<&'k str>>,
         context: &AgentCreateContext,
         request: AgentCreateRequest,
     ) -> Result<AgentSnapshot> {
-        if context.current_agent_ref.as_deref() != Some(origin_ref) {
+        let origin = origin.into();
+        if context.current_agent_ref.as_deref() != Some(origin.reference) {
             return Err(Error::Denied(
                 "host creation origin differs from its trusted context",
             ));
         }
-        self.agent_create_in(actor, context, request, Some(operation_key))
+        let key = operation_key.into();
+        if key.is_none() && context.request_id.is_none() {
+            return Err(Error::Denied(
+                "host Agent creation requires a request identity",
+            ));
+        }
+        self.agent_create_in(actor, context, request, key, Some(origin))
+    }
+
+    /// Separate live activation admission, including after publication replay.
+    /// Recheck the exact destination writer after building the child Actor.
+    pub fn host_agent_activation_writer(
+        &self,
+        actor: &PrincipalId,
+        origin: AgentStateOrigin<'_>,
+        target: &str,
+    ) -> Result<u64> {
+        self.read_agent_snapshot(|tx| {
+            origin.authorize_in(tx, actor)?;
+            let (session, branch, _) = agent_owner::view_for_ref(tx, actor, target)?;
+            let child = agent_owner::AgentKey::new(&session, &branch);
+            resources::project::require_active_agent_project(tx, child)?;
+            if agent_owner::lifecycle(tx, child)?.0 != "open" {
+                return Err(Error::Conflict("created Agent is no longer open"));
+            }
+            Ok(workspace_writer::require_workspace_writer_for_session(tx, &session)?.writer_epoch)
+        })
     }
 
     fn agent_create_in(
@@ -1247,6 +1481,7 @@ impl SessionStore {
         context: &AgentCreateContext,
         request: AgentCreateRequest,
         operation_key: Option<&str>,
+        origin: Option<AgentStateOrigin<'_>>,
     ) -> Result<AgentSnapshot> {
         crate::validate_binding(&context.binding)?;
         validate_execution_site(&context.execution_site)?;
@@ -1356,16 +1591,10 @@ impl SessionStore {
                 title,
             )?;
 
-            let (parent_session, parent_branch, creator) = {
+            let (parent_session, parent_branch, creator, destination_epoch) = {
                 let mut connection = self.connection()?;
                 let tx = db(connection.transaction())?;
-                let (session, branch) = agent_owner::key_for_ref(&tx, &parent_ref)?;
-                agent_owner::authorize_permission(
-                    &tx,
-                    actor,
-                    agent_owner::AgentKey::new(&session, &branch),
-                    AgentPermission::View,
-                )?;
+                let (session, branch, _) = agent_owner::view_for_ref(&tx, actor, &parent_ref)?;
                 if let Some(existing) =
                     agent_create_preparation_in(&tx, &session, &branch, request_id)?
                 {
@@ -1398,7 +1627,10 @@ impl SessionStore {
                     db(tx.commit())?;
                     return Ok(replay);
                 }
-                authorize_project_create(&tx, actor, &selected_project)?;
+                if let Some(epoch) = origin.and_then(|o| o.writer_epoch) {
+                    workspace_writer::verify_writer_epoch_for_session(&tx, &session, epoch)?;
+                }
+                let destination = authorize_project_create(&tx, actor, &selected_project)?;
                 if let Some((canonical_source, _, _)) = source.as_ref() {
                     history_owner::preflight_canonical_history_source_in(
                         &tx,
@@ -1425,7 +1657,7 @@ impl SessionStore {
                 let creator = user_for_principal(&tx, actor)?
                     .ok_or(Error::Denied("Agent create caller unavailable"))?;
                 db(tx.commit())?;
-                (session, branch, creator)
+                (session, branch, creator, destination.writer_epoch)
             };
 
             let ids = resources::mint_session_candidate_ids()?;
@@ -1463,7 +1695,8 @@ impl SessionStore {
             {
                 let mut connection = self.connection()?;
                 let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-                authorize_project_create(&tx, actor, &selected_project)?;
+                authorize_project_create(&tx, actor, &selected_project)?
+                    .require_epoch(destination_epoch)?;
                 if let Some((canonical_source, _, _)) = source.as_ref() {
                     history_owner::preflight_canonical_history_source_in(
                         &tx,
@@ -1487,18 +1720,15 @@ impl SessionStore {
                     &context.binding,
                     requested_sandbox,
                 )?;
-                let (session, branch) = agent_owner::key_for_ref(&tx, &parent_ref)?;
+                let (session, branch, _) = agent_owner::view_for_ref(&tx, actor, &parent_ref)?;
                 if session != parent_session || branch != parent_branch {
                     return Err(Error::Conflict(
                         "current Agent identity changed before create preparation",
                     ));
                 }
-                agent_owner::authorize_permission(
-                    &tx,
-                    actor,
-                    agent_owner::AgentKey::new(&session, &branch),
-                    AgentPermission::View,
-                )?;
+                if let Some(epoch) = origin.and_then(|o| o.writer_epoch) {
+                    workspace_writer::verify_writer_epoch_for_session(&tx, &session, epoch)?;
+                }
                 construction_receipt::claim_in(
                     &tx,
                     actor,
@@ -1558,18 +1788,18 @@ impl SessionStore {
                 );
                 return Err(error);
             }
-            Some((parent_session, parent_branch, preparation, custody))
+            Some((preparation, custody, destination_epoch))
         } else {
             None
         };
 
         let reject_precommit = |error: Error| -> Error {
-            if let Some((parent_session, parent_branch, preparation, custody)) = &prepared_task {
+            if let Some((preparation, custody, _)) = &prepared_task {
                 reject_prepared_agent_create(
                     self,
                     actor,
-                    parent_session,
-                    parent_branch,
+                    &preparation.parent_session_id,
+                    &preparation.parent_branch_id,
                     preparation,
                     custody,
                     error,
@@ -1649,10 +1879,25 @@ impl SessionStore {
                 }
             }
 
-            authorize_project_create(&tx, actor, &selected_project)?;
+            // A prepared task may have spent time outside the Store. Recheck
+            // origin disclosure and both independent writers before publication.
+            if let Some(origin) = origin {
+                origin.authorize_in(&tx, actor)?;
+            } else if let Some((preparation, ..)) = &prepared_task {
+                agent_owner::authorize_permission(
+                    &tx,
+                    actor,
+                    preparation.origin(),
+                    AgentPermission::View,
+                )?;
+            }
+            let destination = authorize_project_create(&tx, actor, &selected_project)?;
+            if let Some((.., epoch)) = &prepared_task {
+                destination.require_epoch(*epoch)?;
+            }
             let allocation = resources::AgentAllocation {
                 ids: match &prepared_task {
-                    Some((_, _, preparation, _)) => preparation.candidate.agent_ids()?,
+                    Some((preparation, ..)) => preparation.candidate.agent_ids()?,
                     None => resources::mint_session_candidate_ids()?,
                 },
                 harness: request
@@ -1725,7 +1970,7 @@ impl SessionStore {
                 }
             }
 
-            if let Some((_, _, preparation, _)) = &prepared_task {
+            if let Some((preparation, ..)) = &prepared_task {
                 let ids = preparation.candidate.agent_ids()?;
                 if session.id != ids.session || branch.id != ids.branch {
                     return Err(Error::Conflict(
@@ -1758,7 +2003,7 @@ impl SessionStore {
                 "project":selected_project.canonical(),
                 "access":request.access,
                 "sandbox":selected_sandbox,
-                "initial_task":prepared_task.as_ref().and_then(|(_,_,preparation,_)| preparation.task.as_ref().map(|task| task.queue_request_id.as_str())),
+                "initial_task":prepared_task.as_ref().and_then(|(preparation,..)| preparation.task.as_ref().map(|task| task.queue_request_id.as_str())),
             });
             if let Some(operation) = &host_operation {
                 let mut private_creation = public_creation.clone();
@@ -1777,12 +2022,12 @@ impl SessionStore {
             } else {
                 audit(&tx, &session.id, actor, "agent.created", public_creation)?;
             }
-            if let Some((parent_session, parent_branch, preparation, _)) = &prepared_task {
+            if let Some((preparation, ..)) = &prepared_task {
                 transition_agent_create_preparation(
                     &tx,
                     actor,
-                    parent_session,
-                    parent_branch,
+                    &preparation.parent_session_id,
+                    &preparation.parent_branch_id,
                     preparation,
                     AgentCreatePreparationState::Applied,
                     Some(canonical.clone()),
@@ -1833,12 +2078,12 @@ impl SessionStore {
         };
         if let Err(error) = db(tx.commit()) {
             drop(connection);
-            if let Some((parent_session, parent_branch, preparation, _)) = &prepared_task {
+            if let Some((preparation, ..)) = &prepared_task {
                 return Err(mark_agent_create_preparation_unknown(
                     self,
                     actor,
-                    parent_session,
-                    parent_branch,
+                    &preparation.parent_session_id,
+                    &preparation.parent_branch_id,
                     preparation,
                     &error,
                 ));
@@ -1870,7 +2115,7 @@ impl SessionStore {
     fn change_agent(
         &self,
         actor: &PrincipalId,
-        origin: Option<&str>,
+        origin: Option<AgentStateOrigin<'_>>,
         target: &str,
         change: AgentStateChange<'_>,
         source: Option<&crate::SandboxExecution>,
@@ -1879,24 +2124,83 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if let Some(origin) = origin {
-            authorize_host_origin_in(&tx, actor, origin)?;
+            origin.authorize_in(&tx, actor)?;
         }
-        change.apply_in(&tx, actor, target, guard.as_ref())?;
+        change.apply_in(
+            &tx,
+            actor,
+            target,
+            guard.as_ref(),
+            PrincipalLookup::RegisterKnownUser,
+        )?;
         db(tx.commit())?;
         self.signal_event_wake();
         snapshot_in(&connection, actor, target)
     }
 
+    /// Replay-safe offline change. The exact Agent is both origin and target.
+    /// Fresh grants require an existing Domain principal; no user registration.
+    /// As for bound changes, a withheld snapshot acknowledges the original effect.
+    pub fn agent_change_keyed(
+        &self,
+        actor: &PrincipalId,
+        reference: &aw_control::AgentRef,
+        change: AgentStateChange<'_>,
+        request_id: &str,
+    ) -> Result<Option<AgentSnapshot>> {
+        match change {
+            AgentStateChange::Admission { rev: None, .. } => {
+                return Err(Error::Denied(
+                    "offline admission requires the Agent revision",
+                ));
+            }
+            AgentStateChange::AccessSet {
+                permissions: Some(grant),
+                ..
+            } if grant.is_empty() => {
+                return Err(Error::Denied("empty Agent grant; remove access explicitly"));
+            }
+            _ => {}
+        }
+        self.apply_agent_change_keyed(
+            actor,
+            reference.into(),
+            reference.as_str(),
+            change,
+            request_id,
+            PrincipalLookup::Existing,
+        )
+    }
+
     /// Bind a host change to its existing authenticated envelope. A successful
     /// no-op consumes the same identity as a change. None is an opaque
     /// acknowledgement, never permission to repeat a hidden mutation.
-    pub fn host_agent_change_keyed(
+    pub fn host_agent_change_keyed<'a>(
         &self,
         actor: &PrincipalId,
-        origin: &str,
+        origin: impl Into<AgentStateOrigin<'a>>,
         reference: &str,
         change: AgentStateChange<'_>,
         request_id: &str,
+    ) -> Result<Option<AgentSnapshot>> {
+        self.apply_agent_change_keyed(
+            actor,
+            origin.into(),
+            reference,
+            change,
+            request_id,
+            PrincipalLookup::RegisterKnownUser,
+        )
+    }
+
+    fn apply_agent_change_keyed(
+        &self,
+        actor: &PrincipalId,
+        origin: AgentStateOrigin<'_>,
+        reference: &str,
+        change: AgentStateChange<'_>,
+        request_id: &str,
+        lookup: PrincipalLookup,
     ) -> Result<Option<AgentSnapshot>> {
         let operation = match change {
             AgentStateChange::Edit { title, .. } => {
@@ -1910,50 +2214,118 @@ impl SessionStore {
             }
         };
         let key = ChangeKey::new(actor, origin, reference, operation, request_id, change)?;
-        let (_, snapshot) =
-            key.commit(self, |tx, target| change.apply_in(tx, actor, target, None))?;
+        let (_, snapshot) = key.commit(self, |tx, target| {
+            change.apply_in(tx, actor, target, None, lookup)
+        })?;
         Ok(snapshot)
     }
 
     /// Admit close once, separately from cancellation and terminal settlement.
     /// Check the host route only after Control and CAS, outside the Store lock.
-    pub fn host_agent_request_close_keyed(
+    pub fn host_agent_request_close_keyed<'a>(
         &self,
         actor: &PrincipalId,
-        origin: &str,
+        origin: impl Into<AgentStateOrigin<'a>>,
         reference: &str,
         expected_rev: Option<u64>,
         request_id: &str,
         check_route: impl FnOnce(&AgentSnapshot) -> Result<()>,
     ) -> Result<AgentCloseAdmission> {
-        let key = ChangeKey::new(
+        self.host_agent_admit_close(
             actor,
-            origin,
+            origin.into(),
             reference,
-            "agent-close",
-            request_id,
             expected_rev,
-        )?;
-        let current = {
+            Some(request_id),
+            check_route,
+        )
+    }
+
+    /// Pin the target writer and Control generation across unlocked route
+    /// selection. A failed handoff after commit leaves the admission intact.
+    pub fn host_agent_admit_close(
+        &self,
+        actor: &PrincipalId,
+        origin: AgentStateOrigin<'_>,
+        reference: &str,
+        expected_rev: Option<u64>,
+        request_id: Option<&str>,
+        check_route: impl FnOnce(&AgentSnapshot) -> Result<()>,
+    ) -> Result<AgentCloseAdmission> {
+        let key = request_id
+            .map(|id| ChangeKey::new(actor, origin, reference, "agent-close", id, expected_rev))
+            .transpose()?;
+        let target = if reference == "." {
+            origin.reference
+        } else {
+            reference
+        };
+        let (current, session, branch, epoch, scope) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction())?;
-            if let (_, Some(rev)) = key.lookup_in(&tx)? {
-                return key.observe_in(&tx, rev).map(AgentCloseAdmission::Replay);
+            if let Some(key) = &key {
+                if let (_, Some(rev)) = key.lookup_in(&tx)? {
+                    return key.observe_in(&tx, rev).map(AgentCloseAdmission::Replay);
+                }
             }
-            authorize_host_origin_in(&tx, actor, origin)?;
-            Self::agent_close_preflight_in(&tx, actor, key.target, expected_rev)?
+            origin.authorize_in(&tx, actor)?;
+            let current = Self::agent_close_preflight_in(&tx, actor, target, expected_rev)?;
+            let (session, branch) = agent_owner::key_for_ref(&tx, target)?;
+            let writer = workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+            (
+                current,
+                session,
+                branch,
+                writer.writer_epoch,
+                crate::store_scope::StoreScope::load(&tx)?,
+            )
+        };
+        let check_target = |tx: &Connection| {
+            let agent = agent_owner::AgentKey::new(&session, &branch);
+            workspace_writer::verify_writer_epoch_for_session(tx, &session, epoch)?;
+            if crate::store_scope::StoreScope::load(tx)? != scope
+                || agent_owner::authorize_permission(tx, actor, agent, AgentPermission::Control)?
+                    .access_generation
+                    != current.access_generation
+            {
+                return Err(Error::Conflict(
+                    "Agent close authority changed during handoff",
+                ));
+            }
+            Ok(())
         };
         let ready = check_route(&current);
-        // A racing admission wins even if its live route has just disappeared.
-        let (fresh, snapshot) = key.commit(self, |tx, target| {
+        let admit = |tx: &Connection, target: &str| {
             ready?;
-            Self::request_close_in(tx, actor, target, expected_rev).map(|(rev, _)| rev)
-        })?;
-        match (fresh, snapshot) {
-            (false, prior) => Ok(AgentCloseAdmission::Replay(prior)),
-            (true, Some(admitted)) => Ok(AgentCloseAdmission::Accepted(admitted)),
-            (true, None) => Err(Error::Storage("Agent close admission lost View")),
+            check_target(tx)?;
+            Self::request_close_in(tx, actor, target, expected_rev)
+        };
+        // A racing admission wins even if its live route has just disappeared.
+        let admitted = if let Some(key) = key {
+            match key.commit(self, |tx, target| admit(tx, target).map(|(rev, _)| rev))? {
+                (false, prior) => return Ok(AgentCloseAdmission::Replay(prior)),
+                (true, Some(snapshot)) => snapshot,
+                (true, None) => return Err(Error::Storage("Agent close admission lost View")),
+            }
+        } else {
+            let mut connection = self.connection()?;
+            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            origin.authorize_in(&tx, actor)?;
+            let (_, changed) = admit(&tx, target)?;
+            let snapshot = snapshot_in(&tx, actor, target)?;
+            db(tx.commit())?;
+            if changed {
+                self.signal_event_wake();
+            }
+            snapshot
+        };
+        if admitted.lifecycle != AgentLifecycle::Closed {
+            self.read_agent_snapshot(|tx| {
+                origin.authorize_in(tx, actor)?;
+                check_target(tx)
+            })?;
         }
+        Ok(AgentCloseAdmission::Accepted(admitted))
     }
 
     pub fn agent_admission(
@@ -2042,14 +2414,14 @@ impl SessionStore {
     fn agent_request_close_in(
         &self,
         actor: &PrincipalId,
-        origin_ref: Option<&str>,
+        origin: Option<AgentStateOrigin<'_>>,
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(origin_ref) = origin_ref {
-            authorize_host_origin_in(&tx, actor, origin_ref)?;
+        if let Some(origin) = origin {
+            origin.authorize_in(&tx, actor)?;
         }
         let (_, changed) = Self::request_close_in(&tx, actor, canonical_ref, expected_rev)?;
         let admitted = snapshot_in(&tx, actor, canonical_ref)?;
@@ -2074,15 +2446,9 @@ impl SessionStore {
         if expected_rev.is_some_and(|expected| expected != before) {
             return Err(Error::Conflict("stale Agent revision"));
         }
-        let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
-        if lifecycle != "open" {
+        if !agent_owner::request_close(tx, agent, Some(actor))? {
             return Ok((before, false));
         }
-        if !agent_owner::request_close(tx, agent)? {
-            return Err(Error::Limit("Agent revision exhausted"));
-        }
-        crate::agent_job_events::retire_recipient_in(tx, canonical_ref)?;
-        crate::event_subscription::disable_recipient_in(tx, canonical_ref)?;
         let rev = before + 1;
         audit(
             tx,
@@ -2091,6 +2457,7 @@ impl SessionStore {
             "agent.close_requested",
             serde_json::json!({"branch_id":branch, "rev":rev}),
         )?;
+        agent.emit_change(tx, actor, agent_owner::Change::Lifecycle)?;
         Ok((rev, true))
     }
 
@@ -2098,13 +2465,15 @@ impl SessionStore {
     ///
     /// The caller must already have driven every non-Store factual owner
     /// (finite Jobs, Processes, etc.) to terminal/quiescent state. This
-    /// transaction owns only the authoritative Agent/Turn boundary: it refuses
-    /// to publish `closed` while a journaled Turn is still running.
-    pub fn agent_finish_close(
+    /// transaction independently checks durable Turn, Input, Control,
+    /// finite exposure and source custody before publishing `closed`.
+    pub fn agent_finish_close<'a>(
         &self,
         actor: &PrincipalId,
-        canonical_ref: &str,
+        owner: impl Into<AgentStateOrigin<'a>>,
     ) -> Result<AgentSnapshot> {
+        let owner = owner.into();
+        let canonical_ref = owner.reference;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
@@ -2120,24 +2489,13 @@ impl SessionStore {
                 "Agent terminal close requires an existing close request",
             ));
         }
-        workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
-        let active: bool = db(tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM branches b
-                JOIN runs r ON r.id=b.active_run
-                WHERE b.session_id=?1 AND b.id=?2
-                  AND r.session_id=?1 AND r.branch_id=?2
-                  AND r.status='running'
-             )",
-            params![session, branch],
-            |row| row.get(0),
-        ))?;
-        if active {
-            return Err(Error::Conflict("Agent still has an active journaled Turn"));
+        let writer = workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+        if let Some(epoch) = owner.writer_epoch {
+            writer.require_epoch(epoch)?;
         }
+        crate::subagents::require_detached_in(&tx, agent)?;
         let before = agent_owner::revision(&tx, agent)?;
-        if !agent_owner::close(&tx, agent)? {
+        if !agent_owner::close(&tx, agent, actor)? {
             return Err(Error::Conflict("Agent terminal close did not apply"));
         }
         audit(
@@ -2150,6 +2508,7 @@ impl SessionStore {
                 "rev":before.saturating_add(1),
             }),
         )?;
+        crate::subagents::emit_lifecycle_in(&tx, canonical_ref, agent, Some(actor))?;
         db(tx.commit())?;
         self.signal_event_wake();
         snapshot_in(&connection, actor, canonical_ref)
@@ -2160,8 +2519,7 @@ impl SessionStore {
         actor: &PrincipalId,
         canonical_ref: &str,
     ) -> Result<AgentAccessSnapshot> {
-        let connection = self.connection()?;
-        Self::agent_access_list_ref_in(&connection, actor, canonical_ref)
+        self.read_agent_snapshot(|tx| Self::agent_access_list_ref_in(tx, actor, canonical_ref))
     }
 
     fn agent_access_list_ref_in(
@@ -2239,6 +2597,52 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn close_handoff_lost_after_admission_never_repeats_the_controller_call() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (session, branch) = store.create(&actor, "handoff", binding()).unwrap();
+        let target = store
+            .branch_agent_snapshot(&actor, &session.id, &branch.id)
+            .unwrap();
+        let epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER handoff AFTER INSERT ON audit
+             WHEN NEW.action='agent.close_requested' BEGIN
+               UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1;
+             END;",
+            )
+            .unwrap();
+        let origin = AgentStateOrigin::new(&target.canonical_ref, Some(epoch));
+        let admit = |check: fn(&AgentSnapshot) -> Result<()>| {
+            store.host_agent_request_close_keyed(
+                &actor,
+                origin,
+                ".",
+                Some(target.rev),
+                "handoff",
+                check,
+            )
+        };
+        assert!(matches!(admit(|_| Ok(())), Err(Error::Conflict(_))));
+        let AgentCloseAdmission::Replay(Some(closing)) =
+            admit(|_| panic!("must not select again")).unwrap()
+        else {
+            panic!("admission must survive handoff");
+        };
+        assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+        assert!(matches!(
+            store.agent_finish_close(&actor, origin),
+            Err(Error::Conflict(_))
+        ));
     }
 
     #[test]
@@ -2332,6 +2736,18 @@ mod tests {
             "/d:{}/i:{}/p:{}",
             root_binding.domain_handle, root_binding.identity_handle, redirected_workspace.id
         );
+        let mut projects = store.project_list(&actor, None, 1).unwrap();
+        let cursor = &projects[0].canonical_ref;
+        let rest = store.project_list(&actor, Some(cursor), 2).unwrap();
+        projects.extend(rest);
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().any(|p| p.canonical_ref == project_ref));
+        assert!(projects
+            .iter()
+            .any(|p| p.canonical_ref == redirected_project && p.name == "redirected"));
+        let unknown = PrincipalId::new("internal:fixture:unknown-reader").unwrap();
+        assert!(store.project_list(&unknown, None, 1).is_err());
+        assert!(store.known_user(&unknown).is_err());
         assert!(matches!(
             store.agent_create(
                 &actor,
@@ -2417,6 +2833,9 @@ mod tests {
             ))
         ));
 
+        use crate::{event_read::tests::agent_changes, EventReadAfter};
+        let changes = |target: &str, after| agent_changes(&store, &actor, target, after);
+        let cursor = changes(&created.canonical_ref, EventReadAfter::Now).next;
         let edited = store
             .agent_edit(
                 &actor,
@@ -2426,8 +2845,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(edited.title, "host child edited");
-        assert!(edited.rev > created.rev);
+        assert_eq!(edited.rev, created.rev + 1);
+        assert!(store
+            .agent_edit(&actor, &created.canonical_ref, created.rev, "stale")
+            .is_err());
+        let page = changes(&created.canonical_ref, EventReadAfter::Checkpoint(cursor));
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            page.events[0].data,
+            Some(serde_json::json!({"aspect":"title"}))
+        );
 
+        let (_, selected) = store
+            .select_local_agent(&actor, &created.canonical_ref, None)
+            .unwrap();
         let held = store
             .agent_admission(
                 &actor,
@@ -2437,7 +2868,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(held.admission, AgentAdmission::Held);
-        assert!(held.rev > edited.rev);
+        assert_eq!(held.rev, edited.rev + 1);
+        assert!(store.activate_local_agent(&actor, &selected).is_err());
+        assert!(store
+            .local_agent_startup_binding(&actor, &selected)
+            .is_err());
+        assert!(store
+            .select_local_agent(&actor, &created.canonical_ref, None)
+            .is_err());
+        let (_, pending) = store
+            .select_local_agent(&actor, &created.canonical_ref, Some(held.rev))
+            .unwrap();
+        assert!(store.activate_local_agent(&actor, &pending).is_err());
+        let set = |id: &str, state, rev| {
+            store.host_agent_change_keyed(
+                &actor,
+                &created.canonical_ref,
+                ".",
+                AgentStateChange::Admission {
+                    state,
+                    rev: Some(rev),
+                },
+                id,
+            )
+        };
+        assert!(matches!(
+            set("stale", AgentAdmission::Open, edited.rev),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            set("noop", AgentAdmission::Held, held.rev)
+                .unwrap()
+                .unwrap(),
+            held
+        );
+        let open = || set("open", AgentAdmission::Open, held.rev);
+        let reopened = open().unwrap().unwrap();
+        assert_eq!(reopened.rev, held.rev + 1);
+        let held = set("hold", AgentAdmission::Held, reopened.rev)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open().unwrap().unwrap(), held);
+        let admission = changes(
+            &created.canonical_ref,
+            EventReadAfter::Checkpoint(page.next),
+        );
+        assert_eq!(admission.events.len(), 3);
+        for (event, rev) in admission.events.iter().zip(2..=4) {
+            assert_eq!(event.data, Some(serde_json::json!({"aspect":"admission"})));
+            assert_eq!(event.actor.as_deref(), Some(actor.as_str()));
+            assert_eq!(event.event_rev, rev);
+        }
 
         let collaborator = PrincipalId::new("internal:fixture:host-agent-collaborator").unwrap();
         let group = store
@@ -2448,21 +2929,47 @@ mod tests {
                 std::slice::from_ref(&collaborator),
             )
             .unwrap();
-        let granted = store
-            .agent_access_set_ref(
-                &actor,
+        let before_grant = changes(&created.canonical_ref, EventReadAfter::Now).next;
+        let grant = |manager: &PrincipalId, rev| {
+            store.agent_access_set_ref(
+                manager,
                 &created.canonical_ref,
                 &group.reference,
                 Some(AgentPermissions::VIEW_ONLY),
-                held.rev,
+                rev,
             )
-            .unwrap();
-        assert!(granted.rev > held.rev);
+        };
+        let granted = grant(&actor, held.rev).unwrap();
+        assert_eq!(granted.rev, held.rev + 1);
+        assert_eq!(grant(&actor, granted.rev).unwrap(), granted);
+        assert!(matches!(grant(&actor, held.rev), Err(Error::Conflict(_))));
+        assert!(matches!(
+            grant(&collaborator, granted.rev),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.agent_edit(
+                &collaborator,
+                &created.canonical_ref,
+                granted.rev,
+                "View is not Manage"
+            ),
+            Err(Error::Denied(_))
+        ));
         let access = store
             .agent_access_list_ref(&actor, &created.canonical_ref)
             .unwrap();
         assert_eq!(access.rev, granted.rev);
         assert!(access.caller_permissions.manage);
+        let page = changes(
+            &created.canonical_ref,
+            EventReadAfter::Checkpoint(before_grant),
+        );
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            page.events[0].data,
+            Some(serde_json::json!({"aspect":"access"}))
+        );
         assert!(access.entries.iter().any(|entry| {
             entry.principal_ref == group.reference
                 && entry.principal_kind == "group"
@@ -2499,6 +3006,7 @@ mod tests {
                 granted.rev,
             )
             .unwrap();
+        let before_close = changes(&created.canonical_ref, EventReadAfter::Now).next;
         store
             .host_agent_close_preflight(
                 &collaborator,
@@ -2507,6 +3015,18 @@ mod tests {
                 Some(granted.rev),
             )
             .unwrap();
+        assert!(store
+            .agent_execution_binding(&collaborator, close_origin)
+            .is_ok());
+        assert!(store
+            .select_local_agent(&collaborator, close_origin, None)
+            .is_err());
+        let (_, owner_pin) = store
+            .select_local_agent(&actor, close_origin, None)
+            .unwrap();
+        assert!(store
+            .local_agent_startup_binding(&collaborator, &owner_pin)
+            .is_err());
         // Origin View alone is not Project authority; Project access cannot
         // substitute for an absent origin or redirect a bound list either.
         let list: aw_control::ListSandboxesRequest = serde_json::from_str("{}").unwrap();
@@ -2584,22 +3104,56 @@ mod tests {
                 origin_revoked.rev,
             )
             .unwrap();
-        let mut wake = store.event_wake_receiver();
-        let admit = |check: &dyn Fn(&AgentSnapshot) -> Result<()>| {
+        let epoch = store
+            .workspace_writer(&actor, None, &redirected_workspace.id)
+            .unwrap()
+            .writer_epoch;
+        let admit = |epoch, check: &dyn Fn(&AgentSnapshot) -> Result<()>| {
             store.host_agent_request_close_keyed(
                 &collaborator,
-                close_origin,
+                AgentStateOrigin::new(close_origin, Some(epoch)),
                 &created.canonical_ref,
                 Some(granted.rev),
                 "close-child",
                 check,
             )
         };
+        // Target failback during route selection cannot borrow the replacement writer.
+        assert!(matches!(
+            admit(epoch, &|_| {
+                db(store.connection()?.execute(
+                    "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1 WHERE workspace_id=?1",
+                    [&root.workspace_id],
+                ))?;
+                Ok(())
+            }),
+            Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+        ));
+        assert_eq!(
+            store
+                .agent_get(&actor, &created.canonical_ref)
+                .unwrap()
+                .lifecycle,
+            AgentLifecycle::Open
+        );
+        // Only the origin changes writer while resolving the remote route.
+        // The stale admission must not consume the close ID or touch the target.
+        assert!(matches!(
+            admit(epoch, &|_| {
+                db(store.connection()?.execute(
+                    "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1 WHERE workspace_id=?1",
+                    [&redirected_workspace.id],
+                ))?;
+                Ok(())
+            }),
+            Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+        ));
+        let mut wake = store.event_wake_receiver();
         // A competing connection wins between preflight and admission,
         // and its controller disappears before the first lookup returns.
-        let AgentCloseAdmission::Replay(Some(closing)) = admit(&|_| {
+        let AgentCloseAdmission::Replay(Some(closing)) = admit(epoch + 1, &|_| {
             assert!(matches!(
-                admit(&|_| Ok(()))?,
+                admit(epoch + 1, &|_| Ok(()))?,
                 AgentCloseAdmission::Accepted(_)
             ));
             Err(Error::Conflict("controller already gone"))
@@ -2611,7 +3165,7 @@ mod tests {
         let _ = wake.borrow_and_update();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
         assert_eq!(closing.admission, AgentAdmission::Held);
-        assert!(closing.rev > held.rev);
+        assert_eq!(closing.rev, granted.rev + 1);
         assert!(store
             .events_subscriptions_list(&actor, &created.canonical_ref, None, 16)
             .unwrap()
@@ -2648,12 +3202,36 @@ mod tests {
         assert!(wake.has_changed().unwrap());
         assert_eq!(closed.lifecycle, AgentLifecycle::Closed);
         assert_eq!(closed.admission, AgentAdmission::Held);
-        assert!(closed.rev > closing.rev);
+        assert_eq!(closed.rev, closing.rev + 1);
+        let closed_ref = aw_control::AgentRef::new(&closed.canonical_ref).unwrap();
+        assert!(matches!(
+            store.agent_change_keyed(
+                &actor,
+                &closed_ref,
+                AgentStateChange::Admission {
+                    state: AgentAdmission::Open,
+                    rev: Some(closed.rev),
+                },
+                "cannot-reopen"
+            ),
+            Err(Error::Conflict(_))
+        ));
         let replay = store
             .agent_finish_close(&actor, &created.canonical_ref)
             .unwrap();
         assert_eq!(replay.rev, closed.rev);
         assert_eq!(replay.lifecycle, AgentLifecycle::Closed);
+        let lifecycle = changes(
+            &created.canonical_ref,
+            EventReadAfter::Checkpoint(before_close),
+        );
+        assert_eq!(lifecycle.events.len(), 2);
+        for (event, caller) in lifecycle.events.iter().zip([&collaborator, &actor]) {
+            assert_eq!(event.data, Some(serde_json::json!({"aspect":"lifecycle"})));
+            assert_eq!(event.actor.as_deref(), Some(caller.as_str()));
+            assert_eq!(event.turn, None);
+            assert_eq!(event.causal_root, None);
+        }
         let manager = store
             .agent_access_set_ref(
                 &actor,
@@ -2667,6 +3245,8 @@ mod tests {
                 origin_restored.rev,
             )
             .unwrap();
+        let before_removal = changes(close_origin, EventReadAfter::Now).next;
+        let viewer = agent_changes(&store, &collaborator, close_origin, EventReadAfter::Now).next;
         let relinquish = || {
             store.host_agent_change_keyed(
                 &collaborator,
@@ -2682,8 +3262,26 @@ mod tests {
         };
         assert!(relinquish().unwrap().is_none());
         assert!(relinquish().unwrap().is_none());
+        let removal = changes(close_origin, EventReadAfter::Checkpoint(before_removal));
+        assert_eq!(removal.events.len(), 1);
+        assert_eq!(
+            removal.events[0].actor.as_deref(),
+            Some(collaborator.as_str())
+        );
+        assert_eq!(
+            removal.events[0].data,
+            Some(serde_json::json!({"aspect":"access"}))
+        );
+        assert!(agent_changes(
+            &store,
+            &collaborator,
+            close_origin,
+            EventReadAfter::Checkpoint(viewer)
+        )
+        .events
+        .is_empty());
         assert!(matches!(
-            admit(&|_| panic!("replay must not look up a controller")).unwrap(),
+            admit(epoch, &|_| panic!("replay must not look up a controller")).unwrap(),
             AgentCloseAdmission::Replay(None)
         ));
         assert_eq!(
@@ -2781,6 +3379,79 @@ mod tests {
             assert_eq!(create().unwrap(), child);
             assert_eq!(receipt(), original);
         }
+    }
+
+    #[test]
+    fn prepared_creation_rechecks_origin_and_destination_before_queue_publication() -> Result<()> {
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0)?;
+        let actor = PrincipalId::new("internal:fixture:creation-writers")?;
+        let (root, branch) = store.create(&actor, "root", binding())?;
+        let parent = store.branch_agent_snapshot(&actor, &root.id, &branch.id)?;
+        let workspace = store.create_workspace(&actor, None, "destination")?;
+        let (owner, _) = parent.project_ref.rsplit_once("/p:").unwrap();
+        let project = format!("{owner}/p:{}", workspace.id);
+        let sandbox = store.sandbox_create_fresh(&actor, &project, &binding())?;
+        let request = AgentCreateRequest {
+            project: Some(project.clone()),
+            sandbox: AgentSandboxSelection::Existing(sandbox.canonical_ref),
+            task: Some("must stay unpublished".into()),
+            ..Default::default()
+        };
+        let context = AgentCreateContext {
+            current_project_ref: parent.project_ref,
+            current_agent_ref: Some(parent.canonical_ref.clone()),
+            auto_sandbox_ref: parent.sandbox_ref,
+            binding: binding(),
+            request_id: Some("legacy-request".into()),
+            execution_site: "local".into(),
+        };
+        // Advance just one writer as the Prepared claim lands. No production
+        // hook, changed receipt or race with the external payload write.
+        for (changed, key) in [(&root.workspace_id, None), (&workspace.id, Some("child"))] {
+            let epoch = store
+                .workspace_writer(&actor, None, &root.workspace_id)?
+                .writer_epoch;
+            let origin = AgentStateOrigin::new(&parent.canonical_ref, Some(epoch));
+            store.connection()?.execute_batch(&format!(
+                "CREATE TEMP TRIGGER handoff AFTER INSERT ON audit
+                 WHEN NEW.action='construction.preparation' AND json_extract(NEW.data_json,'$.state')='prepared'
+                 BEGIN UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1 WHERE workspace_id='{changed}'; END;"
+            )).unwrap();
+            let attempt =
+                || store.host_agent_create(&actor, origin, key, &context, request.clone());
+            let refused = attempt();
+            store
+                .connection()?
+                .execute_batch("DROP TRIGGER temp.handoff")
+                .unwrap();
+            assert!(
+                matches!(refused, Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed"))
+            );
+            let id = if let Some(key) = key {
+                let Some(crate::HostOperationReceipt::Create(receipt)) =
+                    store.host_operation_get(&actor, &parent.canonical_ref, key)?
+                else {
+                    panic!("missing rejected preparation")
+                };
+                assert_eq!(receipt.state, crate::AgentCreateState::Rejected);
+                assert!(receipt.initial_input.is_none() && receipt.agent_ref.is_none());
+                receipt.request_id
+            } else {
+                context.request_id.clone().unwrap()
+            };
+            let c = store.connection()?;
+            let rejected = agent_create_preparation_in(&c, &root.id, &branch.id, &id)?.unwrap();
+            assert_eq!(rejected.state, AgentCreatePreparationState::Rejected);
+            assert!(actor_queue::events(&c, &rejected.candidate.agent_ids()?.session)?.is_empty());
+            drop(c);
+            assert!(!store
+                .local_secret_store()?
+                .exists(&rejected.initial_task()?.payload_ref)?);
+            assert!(matches!(attempt(), Err(Error::Conflict(_))));
+            assert!(store.agent_list(&actor, &project, None, 8)?.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
@@ -2911,6 +3582,24 @@ mod tests {
         };
         assert_eq!(writer("read_only"), 1);
         assert_eq!(edit(&store).unwrap().as_ref(), Some(&latest));
+        let target = aw_control::AgentRef::new(&latest.canonical_ref).unwrap();
+        for change in [
+            AgentStateChange::Admission {
+                state: AgentAdmission::Held,
+                rev: Some(latest.rev),
+            },
+            AgentStateChange::AccessSet {
+                principal: &latest.owner_ref,
+                permissions: None,
+                rev: latest.rev,
+            },
+        ] {
+            assert!(matches!(
+                store.agent_change_keyed(&actor, &target, change, "read-only"),
+                Err(Error::Denied("Workspace mutable refs are read-only"))
+            ));
+        }
+
         assert!(matches!(
             store.agent_edit(&actor, &latest.canonical_ref, latest.rev, "not accepted"),
             Err(Error::Denied(_))
@@ -3105,6 +3794,17 @@ mod tests {
                 .unwrap();
             assert!(store.agent_get(&viewer, reference).is_ok());
         }
+        assert!(store.project_list(&viewer, Some(&project_ref), 1).is_err());
+        assert!(store.project_get(&viewer, &project_ref).is_err());
+        let visible = store.agent_list(&viewer, &project_ref, None, 16).unwrap();
+        assert_eq!(visible.len(), 2);
+        assert!(visible
+            .iter()
+            .all(|row| row.caller_permissions == AgentPermissions::VIEW_ONLY));
+        assert!(matches!(
+            store.agent_list(&viewer, &project_ref, Some(&created.canonical_ref), 1),
+            Err(Error::Denied("Agent list cursor is unavailable"))
+        ));
         assert!(store
             .host_operation_get(&viewer, &root_ref, "task-key")
             .unwrap()

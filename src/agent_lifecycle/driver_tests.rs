@@ -1593,6 +1593,7 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         .unwrap()
         .unwrap()
         .unwrap();
+    let selected_close = router.select_live_close(&canonical).unwrap();
     let joining = tokio::task::spawn_blocking(move || driver.shutdown());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1624,6 +1625,10 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
     assert_eq!(
         owner.queue_fact(&pending.request_id).unwrap().state,
         QueueState::Pending
+    );
+    assert!(
+        selected_close().is_err(),
+        "a detached driver cannot accept a delayed close"
     );
     let snapshot = store.agent_get(&actor, &canonical).unwrap();
     assert_eq!(snapshot.lifecycle, AgentLifecycle::Open);

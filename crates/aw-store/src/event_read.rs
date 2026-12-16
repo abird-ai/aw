@@ -3,17 +3,17 @@
 
 mod checkpoint;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) use checkpoint::initialize_key;
 
 use crate::{
     agent_owner, db,
     event_authority::{self, EventEnvelope},
-    event_placement::{self, EventSelectorPlacement},
+    event_placement::{self, EventPlacementSnapshot, EventSelectorPlacement},
     event_projection, event_retention,
     event_scan::{
         self, EventAuthorization, EventCandidate, EventPlacement, EventScanFence, EventScanResult,
-        MAX_EVENT_SCAN_ROWS,
+        EventSourceKind, MAX_EVENT_SCAN_ROWS,
     },
     now,
     store_scope::StorePos,
@@ -76,11 +76,61 @@ pub struct TypedEvent<T> {
     pub data: T,
 }
 
+/// Optional Host gate for a typed read. The request check is not an
+/// authorization callback: the original Store transaction owns disclosure.
 #[derive(Clone, Copy)]
-enum ReadScope<'a> {
-    Native,
-    Host(&'a str),
-    Typed(&'a EventSchemaRef),
+pub struct TypedEventCaller<'a> {
+    actor: &'a PrincipalId,
+    origin: Option<&'a str>,
+    check: Option<&'a (dyn Fn() -> Result<()> + Sync)>,
+}
+
+impl<'a> From<&'a PrincipalId> for TypedEventCaller<'a> {
+    fn from(actor: &'a PrincipalId) -> Self {
+        Self {
+            actor,
+            origin: None,
+            check: None,
+        }
+    }
+}
+
+impl<'a> TypedEventCaller<'a> {
+    pub fn bound(
+        actor: &'a PrincipalId,
+        origin: &'a str,
+        check: &'a (dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Self> {
+        crate::host_operation::canonical_target(origin, false)?;
+        Ok(Self {
+            actor,
+            origin: Some(origin),
+            check: Some(check),
+        })
+    }
+
+    fn check(self) -> Result<()> {
+        if let Some(check) = self.check {
+            check()?;
+        }
+        Ok(())
+    }
+}
+
+// Orthogonal coordinates of the existing checkpoint codec.
+#[derive(Clone, Copy, Default)]
+struct ReadScope<'a> {
+    origin: Option<&'a str>,
+    schema: Option<&'a EventSchemaRef>,
+}
+
+impl<'a> ReadScope<'a> {
+    fn host(origin: &'a str) -> Self {
+        Self {
+            origin: Some(origin),
+            schema: None,
+        }
+    }
 }
 
 struct PageBudget {
@@ -112,7 +162,7 @@ impl SessionStore {
         wait_ms: u64,
     ) -> Result<EventReadOutcome> {
         self.wait_for_page(after, wait_ms, PageBudget::new(limit), |after, budget| {
-            self.events_page_scoped(actor, ReadScope::Native, subject, after, budget)
+            self.events_page_scoped(actor, ReadScope::default(), subject, after, budget)
         })
         .await
     }
@@ -130,7 +180,7 @@ impl SessionStore {
     ) -> Result<EventReadOutcome> {
         crate::host_operation::canonical_target(origin, false)?;
         self.wait_for_page(after, wait_ms, PageBudget::new(limit), |after, budget| {
-            self.events_page_scoped(actor, ReadScope::Host(origin), subject, after, budget)
+            self.events_page_scoped(actor, ReadScope::host(origin), subject, after, budget)
         })
         .await
     }
@@ -139,21 +189,22 @@ impl SessionStore {
     /// authority on every read, including at timeout. Baselines return immediately.
     /// Borrow one reader per waiting task; a parked wait holds no registry snapshot.
     #[allow(clippy::too_many_arguments)]
-    pub async fn events_read_typed<T: EventPayload>(
+    pub async fn events_read_typed<'a, T: EventPayload>(
         &self,
         registry: &mut EventTypeRegistryReader,
         key: &EventKey<T>,
-        actor: &PrincipalId,
+        caller: impl Into<TypedEventCaller<'a>>,
         agent: &aw_control::AgentRef,
         after: EventReadAfter,
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        let caller = caller.into();
         self.wait_for_page(
             after,
             wait_ms,
             PageBudget::new(limit),
-            move |after, budget| self.typed_page(registry, key, actor, agent, after, budget),
+            move |after, budget| self.typed_page(registry, key, caller, agent, after, budget),
         )
         .await
     }
@@ -195,7 +246,7 @@ impl SessionStore {
         }
     }
 
-    /// Read one bounded Event page for a selector wholly contained by one exact Agent.
+    /// Read a bounded Event page, including exact group and Sandbox changes.
     ///
     /// Broad Project/Principal/Domain Agent-universe selectors are admitted only
     /// when the placement owner proves one-store completeness for the caller's
@@ -209,7 +260,7 @@ impl SessionStore {
     ) -> Result<EventReadOutcome> {
         self.events_page_scoped(
             actor,
-            ReadScope::Native,
+            ReadScope::default(),
             subject,
             after,
             &mut PageBudget::new(limit),
@@ -219,11 +270,11 @@ impl SessionStore {
     /// Read a bounded page of one registered schema on one exact Agent. Checkpoints
     /// are scoped to that durable schema, not an installation or the manual stream.
     /// Manual and other-schema rows count toward the scan bound, not the result limit.
-    pub fn events_read_typed_page<T: EventPayload>(
+    pub fn events_read_typed_page<'a, T: EventPayload>(
         &self,
         registry: &EventTypeRegistryReader,
         key: &EventKey<T>,
-        actor: &PrincipalId,
+        caller: impl Into<TypedEventCaller<'a>>,
         agent: &aw_control::AgentRef,
         after: EventReadAfter,
         limit: usize,
@@ -231,7 +282,7 @@ impl SessionStore {
         self.typed_page(
             registry,
             key,
-            actor,
+            caller.into(),
             agent,
             after,
             &mut PageBudget::new(limit),
@@ -242,19 +293,23 @@ impl SessionStore {
         &self,
         registry: &EventTypeRegistryReader,
         key: &EventKey<T>,
-        actor: &PrincipalId,
+        caller: TypedEventCaller<'_>,
         agent: &aw_control::AgentRef,
         after: EventReadAfter,
         budget: &mut PageBudget,
     ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        caller.check()?;
         registry.revalidate(key)?;
         let schema = key.schema();
         let subject =
             aw_tools::event_subject::EventSubject::from_resource_ref(agent.as_str(), key.event())
                 .map_err(|_| Error::Denied("invalid typed Event subject"))?;
         let outcome = self.events_page_scoped(
-            actor,
-            ReadScope::Typed(&schema),
+            caller.actor,
+            ReadScope {
+                origin: caller.origin,
+                schema: Some(&schema),
+            },
             subject.as_str(),
             after,
             budget,
@@ -266,6 +321,7 @@ impl SessionStore {
                     .events
                     .into_iter()
                     .map(|e| {
+                        caller.check()?;
                         Ok(TypedEvent {
                             data: registry.decode(key, e.schema.as_ref(), e.data.as_ref())?,
                             id: e.id,
@@ -339,9 +395,16 @@ fn read_scope<'a>(
 ) -> Result<ReadWindow<'a>> {
     let pattern = EventPattern::parse_absolute(subject)
         .map_err(|_| Error::Denied("invalid Event subject pattern"))?;
-    let placement = EventSelectorPlacement::from_pattern(&pattern)?;
-    if let ReadScope::Host(origin) = scope {
+    let placement = EventSelectorPlacement::for_read(&pattern)?;
+    if let Some(origin) = scope.origin {
         crate::host_operation::authorized_origin_in(tx, actor, origin)?;
+        if let EventSelectorPlacement::Sandbox { reference } = &placement {
+            if origin.rsplit_once("/a:").map(|(project, _)| project)
+                != Some(reference.project_ref())
+            {
+                return Err(Error::Denied("Sandbox outside the bound Project"));
+            }
+        }
     }
     let projection = event_projection::snapshot(tx)?;
     if !projection.usable {
@@ -373,7 +436,7 @@ pub(crate) fn starting_checkpoint(
     origin: &str,
     subject: &str,
 ) -> Result<String> {
-    let window = read_scope(tx, actor, ReadScope::Host(origin), subject)?;
+    let window = read_scope(tx, actor, ReadScope::host(origin), subject)?;
     event_placement::admit(tx, actor, &window.placement)?;
     window.codec.seal(window.tail)
 }
@@ -405,15 +468,37 @@ fn read_page(
             position,
             &window.pattern,
             budget.scan_left,
-            || event_placement::state(tx, actor, placement, &placement_snapshot),
+            || {
+                // Exact metadata visibility is fixed by this read transaction.
+                // Recheck once at the page boundary, not twice per Event.
+                if matches!(placement_snapshot, EventPlacementSnapshot::Metadata { .. }) {
+                    Ok(EventPlacement::Current)
+                } else {
+                    event_placement::state(tx, actor, placement, &placement_snapshot)
+                }
+            },
             |source| {
-                event_authority::source_visibility(
+                // The metadata owner authorized this exact source, not an Agent.
+                if let EventPlacementSnapshot::Metadata { kind, visible } = placement_snapshot {
+                    return Ok(
+                        if visible
+                            && source.kind == kind
+                            && source.reference == placement.reference()
+                        {
+                            EventAuthorization::Allow(None)
+                        } else {
+                            EventAuthorization::Deny
+                        },
+                    );
+                }
+                Ok(event_authority::source_visibility(
                     tx,
                     actor,
                     placement,
                     source,
                     &mut authority_cache,
-                )
+                )?
+                .map(Some))
             },
             |candidate, _source_evidence| {
                 event_authority::candidate_authority(tx, actor, candidate)
@@ -430,10 +515,15 @@ fn read_page(
                     source_evidence,
                     candidate_evidence,
                 } = *candidate;
-                visible_evidence
-                    .entry(source_evidence.agent_ref)
-                    .or_insert(source_evidence.access);
-                if !matches!(window.scope, ReadScope::Typed(schema) if candidate_evidence.schema.as_ref() != Some(schema))
+                if let Some(source) = source_evidence {
+                    visible_evidence
+                        .entry(source.agent_ref)
+                        .or_insert(source.access);
+                }
+                if window
+                    .scope
+                    .schema
+                    .is_none_or(|schema| candidate_evidence.schema.as_ref() == Some(schema))
                 {
                     events.push(project_event(&event, candidate_evidence));
                 }
@@ -486,7 +576,13 @@ pub(crate) fn project_event(candidate: &EventCandidate, envelope: EventEnvelope)
         subject: candidate.subject.clone(),
         event_rev: candidate.event_rev,
         data: envelope.data,
-        actor: envelope.actor,
+        // Metadata access does not disclose the editor's login.
+        actor: envelope.actor.filter(|_| {
+            !matches!(
+                candidate.source.kind,
+                EventSourceKind::Principal | EventSourceKind::Sandbox
+            )
+        }),
         turn: envelope.turn,
         causal_root: envelope.causal_root,
         causal_hop: envelope.causal_hop,

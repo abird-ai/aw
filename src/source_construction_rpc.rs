@@ -82,6 +82,14 @@ pub(crate) struct Approvals {
         requires = "rpc_checkpoint_restore_root"
     )]
     pub checkpoint_restore_history: Option<String>,
+    /// Require access=inherit for taskless history from this owner in this Domain.
+    /// The entire current direct ACL must be View-only.
+    #[arg(
+        long = "checkpoint-restore-inherit-viewers",
+        requires = "checkpoint_restore_history",
+        conflicts_with = "checkpoint_restore_task_sha256"
+    )]
+    pub checkpoint_restore_inherit_viewers: bool,
     /// Instead of taskless import, approve exactly these initial task bytes (lowercase SHA-256).
     #[arg(long = "checkpoint-restore-task-sha256", requires = "checkpoint_restore_history", value_parser = task_digest)]
     pub checkpoint_restore_task_sha256: Option<String>,
@@ -103,6 +111,7 @@ impl Approvals {
             && self.checkpoint_capture_root.is_none()
             && self.checkpoint_restore_approval.is_none()
             && self.checkpoint_restore_history.is_none()
+            && !self.checkpoint_restore_inherit_viewers
             && self.checkpoint_restore_task_sha256.is_none()
     }
 
@@ -111,29 +120,56 @@ impl Approvals {
         state: &StdioSandboxPort,
         request_id: &str,
         params: Value,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         let requested = agent_create_optional_string(&params, "project")?;
         let project = state.project(requested.as_deref())?;
         let from = agent_create_optional_string(&params, "from")?;
         let id = Operation::SandboxCreate.rpc_id(request_id);
-        let snapshot = if let Some(parent) = from {
+        let caller = state.source_caller();
+        let path = if let Some(parent) = &from {
             if parent.rsplit_once("/s:").map(|(project, _)| project) != Some(project) {
                 return Err(Error::Denied(
                     "same-Project canonical Sandbox parent required",
                 ));
             }
-            let path = self
-                .sandbox_derive_approval
+            self.sandbox_derive_approval
                 .as_ref()
-                .ok_or(Error::Denied("Sandbox derivation approval unavailable"))?;
-            crate::sandbox_derive::derive(&state.store, &state.caller, path, &parent, &id, false)?
+                .ok_or(Error::Denied("Sandbox derivation approval unavailable"))?
         } else {
-            let path = self
-                .sandbox_create_approval
+            self.sandbox_create_approval
                 .as_ref()
-                .ok_or(Error::Denied("Sandbox baseline approval unavailable"))?;
-            crate::sandbox_create::create(&state.store, &state.caller, path, project, &id, false)?
+                .ok_or(Error::Denied("Sandbox baseline approval unavailable"))?
         };
+        let snapshot =
+            match state
+                .store
+                .sandbox_replay_create(caller, project, from.as_deref(), &id)?
+            {
+                Some(snapshot) => snapshot,
+                None => {
+                    admit()?;
+                    if let Some(parent) = from {
+                        crate::sandbox_derive::derive(
+                            &state.store,
+                            caller,
+                            path,
+                            &parent,
+                            &id,
+                            false,
+                        )?
+                    } else {
+                        crate::sandbox_create::create(
+                            &state.store,
+                            caller,
+                            path,
+                            project,
+                            &id,
+                            false,
+                        )?
+                    }
+                }
+            };
         state.require_current_project(&snapshot)?;
         bounded_source_metadata(sandbox_snapshot_value(&snapshot, true))
     }
@@ -188,7 +224,7 @@ impl CheckpointCreatePort for CapturePort {
         let id = Operation::CheckpointCapture.rpc_id(request_id);
         let snapshot = crate::checkpoint_capture::capture(
             &self.state.store,
-            &self.state.caller,
+            self.state.source_caller(),
             &self.approval_root,
             &request,
             &id,
@@ -246,7 +282,7 @@ impl CheckpointRestorePort for RestorePort {
                 }
                 crate::checkpoint_restore::restore(
                     store,
-                    actor,
+                    self.state.source_caller(),
                     &self.approval,
                     &request,
                     &id,

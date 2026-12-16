@@ -442,6 +442,13 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
 
     let turn = cancellable()?;
     let cancel_key: aw_control::OperationKey = "stop-original".parse().unwrap();
+    let retired = crate::AgentStateOrigin::new(&origin, Some(u64::MAX));
+    let stale_parent =
+        || store.child_cancel_prepare(&actor, retired, keys, &cancel_key, &turn, None);
+    assert!(matches!(
+        stale_parent(),
+        Err(aw_agent_core::Error::Conflict(_))
+    ));
     let prepare = |key| store.child_cancel_prepare(&actor, &origin, keys, key, &turn, None);
     let crate::AgentCancelStart::Prepared(stale) = prepare(&cancel_key)? else {
         panic!("unexpected replay")
@@ -567,7 +574,7 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
     store.actor_input_transition(&actor, &input, Dispatching, Settled)?;
     store.actor_queue_finalize(&actor, &input)?;
     assert_eq!(cancellable()?, turn);
-    let crate::AgentCancelStart::Replay(replay) = prepare(&cancel_key)? else {
+    let crate::AgentCancelStart::Replay(replay) = stale_parent()? else {
         panic!("a settled Turn cannot accept another signal")
     };
     assert!(

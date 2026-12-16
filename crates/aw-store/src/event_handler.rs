@@ -14,7 +14,10 @@ use crate::{
     store_scope::{StorePos, StoreScope},
     Error, PrincipalId, Result, SessionStore, WeakSessionStore,
 };
-use aw_agent_core::{EventHandlerDescriptor, EventHandlerKey, EventHandlerRegistryReader};
+use aw_agent_core::{
+    event_handler::EventHandlerFence, EventHandlerDescriptor, EventHandlerKey,
+    EventHandlerRegistryReader,
+};
 use aw_tools::event_subject::EventPattern;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -86,14 +89,22 @@ pub struct EventHandlerSuspension {
 }
 
 impl EventHandlerSuspension {
+    fn store(&self) -> Result<SessionStore> {
+        self.owner
+            .upgrade()
+            .ok_or(Error::Unavailable("original EventHandler Store closed"))
+    }
+
+    fn matches_activation(&self, current: &StoredHandler) -> bool {
+        current.store_id == self.scope.id().as_str()
+            && current.restore_generation == self.scope.restore_generation()
+            && current.activation_generation == self.generation
+    }
+
     /// Stop delivery only if this durable registration and baseline still match.
     /// Polling or ACKing an Event does not change the selected activation.
     pub fn suspend(self, authority: &EventHandlerAuthority) -> Result<EventHandlerActivation> {
-        let store = self
-            .owner
-            .upgrade()
-            .ok_or(Error::Unavailable("original EventHandler Store closed"))?;
-        store.suspend_handler_if(
+        self.store()?.suspend_handler_if(
             &self.definition.extension,
             &self.definition.id,
             authority,
@@ -110,10 +121,7 @@ impl EventHandlerSuspension {
 
     fn check_target(&self, current: &StoredHandler) -> Result<()> {
         require_definition(current, &self.definition)?;
-        if current.store_id != self.scope.id().as_str()
-            || current.restore_generation != self.scope.restore_generation()
-            || current.activation_generation != self.generation
-        {
+        if !self.matches_activation(current) {
             return Err(Error::Conflict("EventHandler suspension target changed"));
         }
         Ok(())
@@ -142,6 +150,83 @@ pub enum EventHandlerPoll {
 pub struct EventHandlerAck {
     pub receipt: String,
     pub advanced: bool,
+}
+
+/// One attached executor. No retained Store, service authority or registry
+/// ownership. Only attachment (not a prepared suspension) admits delivery.
+pub struct EventHandlerExecutor {
+    target: EventHandlerSuspension,
+    registration: EventHandlerFence,
+}
+
+impl EventHandlerExecutor {
+    /// Poll the original activation. Delivery is not callback or effect authority.
+    pub fn poll(&self, authority: &EventHandlerAuthority) -> Result<EventHandlerPoll> {
+        self.target
+            .store()?
+            .poll_handler(Delivery::Attached(self), authority)
+    }
+
+    /// Explicitly settle this receipt after independent acceptance of the Event.
+    pub fn ack(&self, authority: &EventHandlerAuthority, receipt: &str) -> Result<EventHandlerAck> {
+        self.target.store()?.ack_if_retained(
+            Delivery::Attached(self),
+            authority,
+            receipt,
+            event_retention::expired_now,
+        )
+    }
+
+    /// Retiring an implementation must not prevent disabling its original cursor.
+    pub fn suspend(self, authority: &EventHandlerAuthority) -> Result<EventHandlerActivation> {
+        self.target.suspend(authority)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Delivery<'a> {
+    Administrative(&'a EventHandlerDescriptor),
+    Attached(&'a EventHandlerExecutor),
+}
+
+impl<'a> Delivery<'a> {
+    fn definition(self) -> &'a EventHandlerDescriptor {
+        match self {
+            Self::Administrative(definition) => definition,
+            Self::Attached(executor) => &executor.target.definition,
+        }
+    }
+
+    fn current(
+        self,
+        tx: &Connection,
+        authority: &EventHandlerAuthority,
+    ) -> Result<(StoredHandler, StoreScope)> {
+        let definition = self.definition();
+        let current = handler_row(tx, &definition.extension, &definition.id)?
+            .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
+        require_definition(&current, definition)?;
+        require_authority(&current, authority)?;
+        let scope = StoreScope::load(tx)?;
+        if let Self::Attached(executor) = self {
+            if scope != executor.target.scope || !executor.target.matches_activation(&current) {
+                return Err(Error::Conflict("EventHandler executor activation changed"));
+            }
+        }
+        Ok((current, scope))
+    }
+
+    // Include factual replies and progress without a delivery. A lost
+    // registration must leave the scan, lag state and pending receipt intact.
+    fn commit(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        let commit = || db(tx.commit());
+        match self {
+            Self::Administrative(_) => commit(),
+            Self::Attached(executor) => executor
+                .registration
+                .try_while_registered(self.definition(), commit),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +260,16 @@ struct StoredReceipt {
 }
 
 impl StoredHandler {
+    fn matches_scope(&self, scope: &StoreScope, token: &[u8; 32]) -> bool {
+        self.store_id == scope.id().as_str()
+            && self.restore_generation == scope.restore_generation()
+            && self.placement_token == *token
+    }
+
+    fn matches_placement(&self, placement: &EventSelectorPlacement) -> bool {
+        self.placement_kind == placement.kind() && self.placement_ref == placement.reference()
+    }
+
     fn scan_window(&self, receipt: Option<&StoredReceipt>) -> Result<(StorePos, usize)> {
         let Some(receipt) = receipt else {
             return Ok((StorePos::new(self.scan_position), MAX_EVENT_SCAN_ROWS));
@@ -192,6 +287,8 @@ impl StoredHandler {
 }
 
 impl SessionStore {
+    /// Establish a baseline once, or resume the same service and selector.
+    /// Only explicit rebaseline can replace the cursor and its pending receipt.
     pub fn events_handler_activate(
         &self,
         definition: &EventHandlerDescriptor,
@@ -211,10 +308,11 @@ impl SessionStore {
         key: &EventHandlerKey<H>,
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
-    ) -> Result<(EventHandlerActivation, EventHandlerSuspension)> {
+    ) -> Result<(EventHandlerActivation, EventHandlerExecutor)> {
         let definition = key.descriptor();
+        let registration = registry.registration_fence(key);
         let (active, scope) = self.activate_handler(&definition, authority, start, true, |tx| {
-            registry.try_while_registered(key, || db(tx.commit()))
+            registration.try_while_registered(&definition, || db(tx.commit()))
         })?;
         if active.state != EventHandlerState::Active {
             return Err(Error::Conflict("EventHandler requires explicit recovery"));
@@ -225,7 +323,13 @@ impl SessionStore {
             definition,
             generation: active.activation_generation,
         };
-        Ok((active, target))
+        Ok((
+            active,
+            EventHandlerExecutor {
+                target,
+                registration,
+            },
+        ))
     }
 
     fn activate_handler(
@@ -250,195 +354,109 @@ impl SessionStore {
         }
         let selector_sha256 = event_scan::selector_hash(pattern.as_str());
         let placement_token = placement.token(&projection.scope);
-        let current = handler_row(&tx, &definition.extension, &definition.id)?;
-
-        if let Some(current) = current.as_ref() {
-            let compatible = same_compatible_activation(
-                current,
-                definition,
-                authority,
-                &placement,
-                &projection.scope,
-                &selector_sha256,
-                &placement_token,
-            );
-            if fresh {
-                require_authority(current, authority)?;
-                if !compatible
-                    || current.state != EventHandlerState::Suspended
-                    || definition.registration_revision <= current.registration_revision
-                {
-                    return Err(Error::Conflict("executor attachment needs a suspended compatible Handler and a newer registration"));
-                }
-            }
-            if same_logical_activation(current, definition, authority, &placement, &selector_sha256)
+        if let Some(current) = handler_row(&tx, &definition.extension, &definition.id)? {
+            require_authority(&current, authority)?;
+            if current.schema_version != definition.schema_version
+                || current.pattern != definition.pattern
+                || current.selector_sha256 != selector_sha256
+                || !current.matches_placement(&placement)
             {
-                if current.state == EventHandlerState::Lagged {
-                    return Ok((handler_activation(current, false), projection.scope));
-                }
-                if current.store_id != projection.scope.id().as_str()
-                    || current.restore_generation != projection.scope.restore_generation()
-                    || current.placement_token != placement_token
-                {
-                    lag_handler(&tx, current, "store_scope_stale")?;
-                    commit(tx)?;
-                    return Ok((
-                        EventHandlerActivation {
-                            extension: current.extension.clone(),
-                            handler: current.handler.clone(),
-                            activation_generation: current.activation_generation,
-                            state: EventHandlerState::Lagged,
-                            changed: true,
-                        },
-                        projection.scope,
-                    ));
-                }
-            } else if current.state == EventHandlerState::Lagged {
                 return Err(Error::Conflict(
-                    "lagged EventHandler requires explicit rebaseline",
+                    "incompatible EventHandler requires explicit rebaseline",
                 ));
             }
-            if compatible {
-                if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
-                    lag_handler(&tx, current, "retention_overtook_scan")?;
-                    commit(tx)?;
-                    return Ok((
-                        EventHandlerActivation {
-                            extension: current.extension.clone(),
-                            handler: current.handler.clone(),
-                            activation_generation: current.activation_generation,
-                            state: EventHandlerState::Lagged,
-                            changed: true,
-                        },
-                        projection.scope,
+            let same_scope = current.matches_scope(&projection.scope, &placement_token);
+            if fresh
+                && (!same_scope
+                    || current.state != EventHandlerState::Suspended
+                    || definition.registration_revision <= current.registration_revision)
+            {
+                return Err(Error::Conflict("executor attachment needs a suspended compatible Handler and a newer registration"));
+            }
+            if definition.registration_revision < current.registration_revision {
+                return Err(Error::Conflict("stale EventHandler registration"));
+            }
+            let mut activation = handler_activation(&current, false);
+            if current.state == EventHandlerState::Lagged {
+                return Ok((activation, projection.scope));
+            }
+            let lag = if !same_scope {
+                Some("store_scope_stale")
+            } else if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
+                Some("retention_overtook_scan")
+            } else {
+                None
+            };
+            if let Some(reason) = lag {
+                lag_handler(&tx, &current, reason)?;
+                activation.state = EventHandlerState::Lagged;
+                activation.changed = true;
+            } else if current.state != EventHandlerState::Active
+                || current.registration_revision != definition.registration_revision
+            {
+                let updated = db(tx.execute(
+                    "UPDATE event_handler_cursors_current
+                     SET registration_revision=?1,state='active',lag_reason=NULL,updated_at=?2
+                     WHERE extension_id=?3 AND handler_id=?4
+                       AND activation_generation=?5",
+                    params![
+                        definition.registration_revision,
+                        now(),
+                        definition.extension,
+                        definition.id,
+                        current.activation_generation,
+                    ],
+                ))?;
+                if updated != 1 {
+                    return Err(Error::Conflict(
+                        "EventHandler activation changed concurrently",
                     ));
                 }
-                let changed = current.state != EventHandlerState::Active
-                    || current.registration_revision != definition.registration_revision;
-                if changed {
-                    let updated = db(tx.execute(
-                        "UPDATE event_handler_cursors_current
-                         SET registration_revision=?1,state='active',lag_reason=NULL,updated_at=?2
-                         WHERE extension_id=?3 AND handler_id=?4
-                           AND activation_generation=?5",
-                        params![
-                            definition.registration_revision,
-                            now(),
-                            definition.extension,
-                            definition.id,
-                            current.activation_generation,
-                        ],
-                    ))?;
-                    if updated != 1 {
-                        return Err(Error::Conflict(
-                            "EventHandler activation changed concurrently",
-                        ));
-                    }
-                }
-                commit(tx)?;
-                return Ok((
-                    EventHandlerActivation {
-                        extension: definition.extension.clone(),
-                        handler: definition.id.clone(),
-                        activation_generation: current.activation_generation,
-                        state: EventHandlerState::Active,
-                        changed,
-                    },
-                    projection.scope,
-                ));
+                activation.state = EventHandlerState::Active;
+                activation.changed = true;
             }
+            commit(tx)?;
+            return Ok((activation, projection.scope));
         }
 
         let baseline = handler_baseline(&tx, start, projection.indexed_through)?;
-        let generation = current
-            .as_ref()
-            .map(|current| {
-                current
-                    .activation_generation
-                    .checked_add(1)
-                    .ok_or(Error::Limit("EventHandler activation generation exhausted"))
-            })
-            .transpose()?
-            .unwrap_or(1);
         let at = now();
-        if current.is_some() {
-            db(tx.execute(
-                "DELETE FROM event_handler_receipts_current
-                 WHERE extension_id=?1 AND handler_id=?2",
-                params![definition.extension, definition.id],
-            ))?;
-            let changed = db(tx.execute(
-                "UPDATE event_handler_cursors_current SET
-                     handler_schema_version=?1,registration_revision=?2,pattern=?3,
-                     selector_sha256=?4,activation_generation=?5,state='active',
-                     service_principal=?6,authority_ref=?7,authority_generation=?8,
-                     store_id=?9,restore_generation=?10,placement_kind=?11,
-                     placement_ref=?12,placement_token=?13,baseline_position=?14,
-                     scan_position=?14,last_acked_receipt_id=NULL,lag_reason=NULL,updated_at=?15
-                 WHERE extension_id=?16 AND handler_id=?17",
-                params![
-                    definition.schema_version,
-                    definition.registration_revision,
-                    pattern.as_str(),
-                    selector_sha256.as_slice(),
-                    generation,
-                    authority.principal.as_str(),
-                    authority.reference,
-                    authority.generation,
-                    projection.scope.id().as_str(),
-                    projection.scope.restore_generation(),
-                    placement.kind(),
-                    placement.reference(),
-                    placement_token.as_slice(),
-                    baseline.get(),
-                    at,
-                    definition.extension,
-                    definition.id,
-                ],
-            ))?;
-            if changed != 1 {
-                return Err(Error::Conflict(
-                    "EventHandler activation changed concurrently",
-                ));
-            }
-        } else {
-            db(tx.execute(
-                "INSERT INTO event_handler_cursors_current(
-                     extension_id,handler_id,handler_schema_version,registration_revision,
-                     pattern,selector_sha256,activation_generation,state,service_principal,
-                     authority_ref,authority_generation,store_id,restore_generation,
-                     placement_kind,placement_ref,placement_token,baseline_position,
-                     scan_position,last_acked_receipt_id,lag_reason,created_at,updated_at
-                 ) VALUES(
-                     ?1,?2,?3,?4,?5,?6,1,'active',?7,?8,?9,?10,?11,
-                     ?12,?13,?14,?15,?15,NULL,NULL,?16,?16
-                 )",
-                params![
-                    definition.extension,
-                    definition.id,
-                    definition.schema_version,
-                    definition.registration_revision,
-                    pattern.as_str(),
-                    selector_sha256.as_slice(),
-                    authority.principal.as_str(),
-                    authority.reference,
-                    authority.generation,
-                    projection.scope.id().as_str(),
-                    projection.scope.restore_generation(),
-                    placement.kind(),
-                    placement.reference(),
-                    placement_token.as_slice(),
-                    baseline.get(),
-                    at,
-                ],
-            ))?;
-        }
+        db(tx.execute(
+            "INSERT INTO event_handler_cursors_current(
+                 extension_id,handler_id,handler_schema_version,registration_revision,
+                 pattern,selector_sha256,activation_generation,state,service_principal,
+                 authority_ref,authority_generation,store_id,restore_generation,
+                 placement_kind,placement_ref,placement_token,baseline_position,
+                 scan_position,last_acked_receipt_id,lag_reason,created_at,updated_at
+             ) VALUES(
+                 ?1,?2,?3,?4,?5,?6,1,'active',?7,?8,?9,?10,?11,
+                 ?12,?13,?14,?15,?15,NULL,NULL,?16,?16
+             )",
+            params![
+                definition.extension,
+                definition.id,
+                definition.schema_version,
+                definition.registration_revision,
+                pattern.as_str(),
+                selector_sha256.as_slice(),
+                authority.principal.as_str(),
+                authority.reference,
+                authority.generation,
+                projection.scope.id().as_str(),
+                projection.scope.restore_generation(),
+                placement.kind(),
+                placement.reference(),
+                placement_token.as_slice(),
+                baseline.get(),
+                at,
+            ],
+        ))?;
         commit(tx)?;
         Ok((
             EventHandlerActivation {
                 extension: definition.extension.clone(),
                 handler: definition.id.clone(),
-                activation_generation: generation,
+                activation_generation: 1,
                 state: EventHandlerState::Active,
                 changed: true,
             },
@@ -600,56 +618,54 @@ impl SessionStore {
         })
     }
 
+    /// Trusted descriptor-based inspection. For an attached executor use its poll method.
     pub fn events_handler_poll(
         &self,
         definition: &EventHandlerDescriptor,
         authority: &EventHandlerAuthority,
     ) -> Result<EventHandlerPoll> {
-        let (pattern, _declared_placement) = validate_definition(definition)?;
+        self.poll_handler(Delivery::Administrative(definition), authority)
+    }
+
+    fn poll_handler(
+        &self,
+        delivery: Delivery<'_>,
+        authority: &EventHandlerAuthority,
+    ) -> Result<EventHandlerPoll> {
+        let (pattern, placement) = validate_definition(delivery.definition())?;
         validate_authority(authority)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let current = handler_row(&tx, &definition.extension, &definition.id)?
-            .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
-        require_definition(&current, definition)?;
-        require_authority(&current, authority)?;
+        let (current, scope) = delivery.current(&tx, authority)?;
         match current.state {
             EventHandlerState::Suspended => {
-                db(tx.commit())?;
+                delivery.commit(tx)?;
                 return Ok(EventHandlerPoll::Suspended);
             }
             EventHandlerState::Lagged => {
-                db(tx.commit())?;
+                delivery.commit(tx)?;
                 return Ok(EventHandlerPoll::Lagged);
             }
             EventHandlerState::Active => {}
         }
 
-        let placement = match validate_current_placement(&tx, &current, authority) {
-            Ok(placement) => placement,
-            Err(Error::Conflict(_)) => {
-                lag_handler(&tx, &current, "store_scope_stale")?;
-                db(tx.commit())?;
-                return Ok(EventHandlerPoll::Lagged);
-            }
-            Err(other) => return Err(other),
-        };
-        let placement_snapshot = match handler_placement_check(&tx, &placement, authority)? {
-            HandlerPlacementCheck::Current(snapshot) => snapshot,
-            HandlerPlacementCheck::Blocked => {
-                db(tx.commit())?;
-                return Ok(EventHandlerPoll::Blocked);
-            }
-            HandlerPlacementCheck::Stale => {
-                lag_handler(&tx, &current, "placement_stale")?;
-                db(tx.commit())?;
-                return Ok(EventHandlerPoll::Lagged);
-            }
-        };
+        let placement_snapshot =
+            match handler_placement_check(&tx, &current, &scope, &placement, authority)? {
+                HandlerPlacementCheck::Current(snapshot) => snapshot,
+                HandlerPlacementCheck::Blocked => {
+                    delivery.commit(tx)?;
+                    return Ok(EventHandlerPoll::Blocked);
+                }
+                HandlerPlacementCheck::Stale(reason) => {
+                    lag_handler(&tx, &current, reason)?;
+                    delivery.commit(tx)?;
+                    return Ok(EventHandlerPoll::Lagged);
+                }
+            };
         let fence = EventScanFence::capture(&tx)?;
         if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
             lag_handler(&tx, &current, "retention_overtook_scan")?;
-            db(tx.commit())?;
+            delivery.commit(tx)?;
             return Ok(EventHandlerPoll::Lagged);
         }
 
@@ -686,12 +702,7 @@ impl SessionStore {
         } else {
             match result {
                 EventScanResult::Candidate { candidate, .. } => {
-                    let receipt_id = handler_receipt_id(
-                        &current.extension,
-                        &current.handler,
-                        current.activation_generation,
-                        &candidate.event.event_id,
-                    );
+                    let receipt_id = handler_receipt_id(&current, &candidate.event.event_id);
                     db(tx.execute(
                         "INSERT INTO event_handler_receipts_current(
                              extension_id,handler_id,activation_generation,receipt_id,
@@ -727,10 +738,11 @@ impl SessionStore {
                 }
             }
         };
-        db(tx.commit())?;
+        delivery.commit(tx)?;
         Ok(poll)
     }
 
+    /// Explicit administrative ACK, independent of an executor's live registration.
     pub fn events_handler_ack(
         &self,
         definition: &EventHandlerDescriptor,
@@ -738,7 +750,7 @@ impl SessionStore {
         receipt_id: &str,
     ) -> Result<EventHandlerAck> {
         self.ack_if_retained(
-            definition,
+            Delivery::Administrative(definition),
             authority,
             receipt_id,
             event_retention::expired_now,
@@ -747,23 +759,20 @@ impl SessionStore {
 
     fn ack_if_retained(
         &self,
-        definition: &EventHandlerDescriptor,
+        delivery: Delivery<'_>,
         authority: &EventHandlerAuthority,
         receipt_id: &str,
         expired: impl FnOnce(&Connection, StorePos) -> Result<bool>,
     ) -> Result<EventHandlerAck> {
-        let (pattern, _declared_placement) = validate_definition(definition)?;
+        let (pattern, placement) = validate_definition(delivery.definition())?;
         validate_authority(authority)?;
         validate_receipt_id(receipt_id)?;
 
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let current = handler_row(&tx, &definition.extension, &definition.id)?
-            .ok_or(Error::Denied("EventHandler activation is unavailable"))?;
-        require_definition(&current, definition)?;
-        require_authority(&current, authority)?;
+        let (current, scope) = delivery.current(&tx, authority)?;
         if current.last_acked_receipt.as_deref() == Some(receipt_id) {
-            db(tx.commit())?;
+            delivery.commit(tx)?;
             return Ok(EventHandlerAck {
                 receipt: receipt_id.to_owned(),
                 advanced: false,
@@ -777,32 +786,24 @@ impl SessionStore {
             .ok_or(Error::Denied("EventHandler receipt is unavailable"))?;
         let window = current.scan_window(Some(&receipt))?;
 
-        let placement = match validate_current_placement(&tx, &current, authority) {
-            Ok(placement) => placement,
-            Err(Error::Conflict(_)) => {
-                lag_handler(&tx, &current, "store_scope_stale")?;
-                db(tx.commit())?;
-                return Err(Error::Conflict("EventHandler became stale before ACK"));
-            }
-            Err(other) => return Err(other),
-        };
-        let placement_snapshot = match handler_placement_check(&tx, &placement, authority)? {
-            HandlerPlacementCheck::Current(snapshot) => snapshot,
-            HandlerPlacementCheck::Blocked => {
-                return Err(Error::Conflict(
-                    "EventHandler authority unavailable before ACK",
-                ))
-            }
-            HandlerPlacementCheck::Stale => {
-                lag_handler(&tx, &current, "placement_stale")?;
-                db(tx.commit())?;
-                return Err(Error::Conflict("EventHandler became stale before ACK"));
-            }
-        };
+        let placement_snapshot =
+            match handler_placement_check(&tx, &current, &scope, &placement, authority)? {
+                HandlerPlacementCheck::Current(snapshot) => snapshot,
+                HandlerPlacementCheck::Blocked => {
+                    return Err(Error::Conflict(
+                        "EventHandler authority unavailable before ACK",
+                    ))
+                }
+                HandlerPlacementCheck::Stale(reason) => {
+                    lag_handler(&tx, &current, reason)?;
+                    delivery.commit(tx)?;
+                    return Err(Error::Conflict("EventHandler became stale before ACK"));
+                }
+            };
         let fence = EventScanFence::capture(&tx)?;
         if expired(&tx, StorePos::new(current.scan_position))? {
             lag_handler(&tx, &current, "retention_overtook_scan")?;
-            db(tx.commit())?;
+            delivery.commit(tx)?;
             return Err(Error::Conflict("EventHandler retention expired before ACK"));
         }
         match scan_handler_once(
@@ -845,7 +846,7 @@ impl SessionStore {
             }
             EventScanResult::Stale => {
                 lag_handler(&tx, &current, "placement_stale")?;
-                db(tx.commit())?;
+                delivery.commit(tx)?;
                 return Err(Error::Conflict("EventHandler became stale before ACK"));
             }
             _ => {
@@ -854,7 +855,7 @@ impl SessionStore {
                 ))
             }
         }
-        db(tx.commit())?;
+        delivery.commit(tx)?;
         Ok(EventHandlerAck {
             receipt: receipt_id.to_owned(),
             advanced: true,
@@ -915,38 +916,6 @@ fn handler_baseline(
     }
 }
 
-fn same_logical_activation(
-    current: &StoredHandler,
-    definition: &EventHandlerDescriptor,
-    authority: &EventHandlerAuthority,
-    placement: &EventSelectorPlacement,
-    selector_sha256: &[u8; 32],
-) -> bool {
-    current.schema_version == definition.schema_version
-        && current.pattern == definition.pattern
-        && current.selector_sha256 == *selector_sha256
-        && current.service_principal == authority.principal.as_str()
-        && current.authority_ref == authority.reference
-        && current.authority_generation == authority.generation
-        && current.placement_kind == placement.kind()
-        && current.placement_ref == placement.reference()
-}
-
-fn same_compatible_activation(
-    current: &StoredHandler,
-    definition: &EventHandlerDescriptor,
-    authority: &EventHandlerAuthority,
-    placement: &EventSelectorPlacement,
-    scope: &StoreScope,
-    selector_sha256: &[u8; 32],
-    placement_token: &[u8; 32],
-) -> bool {
-    same_logical_activation(current, definition, authority, placement, selector_sha256)
-        && current.store_id == scope.id().as_str()
-        && current.restore_generation == scope.restore_generation()
-        && current.placement_token == *placement_token
-}
-
 fn require_definition(current: &StoredHandler, definition: &EventHandlerDescriptor) -> Result<()> {
     if current.schema_version != definition.schema_version
         || current.registration_revision != definition.registration_revision
@@ -969,49 +938,31 @@ fn require_authority(current: &StoredHandler, authority: &EventHandlerAuthority)
     Ok(())
 }
 
-fn validate_current_placement(
-    connection: &Connection,
-    current: &StoredHandler,
-    authority: &EventHandlerAuthority,
-) -> Result<EventSelectorPlacement> {
-    let scope = StoreScope::load(connection)?;
-    let placement = EventSelectorPlacement::from_stored(
-        &current.placement_kind,
-        current.placement_ref.clone(),
-    )?;
-    if current.store_id != scope.id().as_str()
-        || current.restore_generation != scope.restore_generation()
-        || current.placement_token != placement.token(&scope)
-    {
-        return Err(Error::Conflict(
-            "EventHandler StoreScope/placement is stale",
-        ));
-    }
-    let parsed = EventPattern::parse_absolute(&current.pattern)
-        .map_err(|_| Error::Storage("stored EventHandler pattern is invalid"))?;
-    if EventSelectorPlacement::from_pattern(&parsed)? != placement {
-        return Err(Error::Storage(
-            "stored EventHandler pattern disagrees with placement",
-        ));
-    }
-    require_authority(current, authority)?;
-    Ok(placement)
-}
-
 enum HandlerPlacementCheck {
     Current(EventPlacementSnapshot),
     Blocked,
-    Stale,
+    Stale(&'static str),
 }
 
 fn handler_placement_check(
     connection: &Connection,
+    current: &StoredHandler,
+    scope: &StoreScope,
     placement: &EventSelectorPlacement,
     authority: &EventHandlerAuthority,
 ) -> Result<HandlerPlacementCheck> {
+    // require_definition already matched the exact pattern parsed by the caller.
+    if !current.matches_placement(placement) {
+        return Err(Error::Storage(
+            "stored EventHandler pattern disagrees with placement",
+        ));
+    }
+    if !current.matches_scope(scope, &placement.token(scope)) {
+        return Ok(HandlerPlacementCheck::Stale("store_scope_stale"));
+    }
     let structural = match event_placement::snapshot(connection, &authority.principal, placement) {
         Ok(Some(snapshot)) => snapshot,
-        Ok(None) => return Ok(HandlerPlacementCheck::Stale),
+        Ok(None) => return Ok(HandlerPlacementCheck::Stale("placement_stale")),
         Err(Error::Conflict(_)) => return Ok(HandlerPlacementCheck::Blocked),
         Err(other) => return Err(other),
     };
@@ -1133,23 +1084,22 @@ fn handler_activation(current: &StoredHandler, changed: bool) -> EventHandlerAct
     }
 }
 
-fn handler_receipt_id(
-    extension: &str,
-    handler: &str,
-    activation_generation: u64,
-    event_id: &str,
-) -> String {
+// A restored backup can reissue the same activation number for the same Event.
+// Only new deliveries mint IDs; outstanding receipts replay their persisted ID.
+fn handler_receipt_id(current: &StoredHandler, event_id: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"aw-event-handler-receipt-v1\0");
+    hash.update(b"aw-event-handler-receipt-v2\0");
     for part in [
-        extension.as_bytes(),
-        handler.as_bytes(),
+        current.store_id.as_bytes(),
+        current.extension.as_bytes(),
+        current.handler.as_bytes(),
         event_id.as_bytes(),
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    hash.update(activation_generation.to_be_bytes());
+    hash.update(current.restore_generation.to_be_bytes());
+    hash.update(current.activation_generation.to_be_bytes());
     format!("ehr_{:x}", hash.finalize())
 }
 
@@ -1327,16 +1277,40 @@ mod tests {
             .register("fixture", "receipts", pattern, 1, ())?;
         let definition = key.descriptor();
         let authority = EventHandlerAuthority::new(reader.clone(), "svc:fixture:reader", 1)?;
-        store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
+        // A lookup from an independent registry can have an identical
+        // descriptor. It cannot create the cursor under this reader.
+        let leaf = registry.event_handlers();
+        let alias = ExtensionRegistry::new().event_handlers().register(
+            "fixture",
+            "receipts",
+            pattern,
+            1,
+            (),
+        )?;
+        assert_eq!(alias.descriptor(), definition);
+        let attach = |key| {
+            store.events_handler_attach_executor(
+                &leaf.reader()?,
+                key,
+                &authority,
+                EventHandlerStart::Now,
+            )
+        };
+        assert!(matches!(
+            attach(&alias),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
+        let (active, executor) = attach(&key)?;
+        leaf.register("fixture", "other", pattern, 1, ())?;
         for (agent, n) in [(&earlier, 1), (&pending, 2)] {
             store.events_publish(&owner, agent, "#ready", Some(&serde_json::json!({"n":n})))?;
         }
-        let poll = || store.events_handler_poll(&definition, &authority);
+        let poll = || executor.poll(&authority);
         let EventHandlerPoll::Delivery(original) = poll()? else {
             panic!("expected the visible Event")
         };
         assert_eq!(original.event.data, Some(serde_json::json!({"n":2})));
-        let ack = || store.events_handler_ack(&definition, &authority, &original.receipt);
+        let ack = || executor.ack(&authority, &original.receipt);
         view(&earlier, true)?;
         let read = |after| -> Result<_> {
             let crate::EventReadOutcome::Page(page) =
@@ -1354,11 +1328,50 @@ mod tests {
         view(&pending, false)?;
         assert_eq!(poll()?, EventHandlerPoll::Blocked);
         assert!(matches!(ack(), Err(Error::Conflict(_))));
+        let changed = EventHandlerAuthority::new(reader.clone(), "svc:fixture:reader", 2)?;
+        assert!(matches!(
+            store.events_handler_activate(&definition, &changed, EventHandlerStart::Now),
+            Err(Error::Denied(_))
+        ));
         view(&pending, true)?;
         assert_eq!(poll()?, EventHandlerPoll::Delivery(original.clone()));
+        assert!(executor.poll(&changed).is_err());
+        assert!(executor.ack(&changed, &original.receipt).is_err());
+        // An implementation withdrawn after delivery cannot authorize
+        // receipt progress. Its one-use suspension still targets this cursor.
+        leaf.remove(&key, None)?;
+        let replacement = leaf.register("fixture", "receipts", pattern, 1, ())?;
+        assert!(matches!(
+            poll(),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
+        assert!(matches!(
+            ack(),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority)?,
+            EventHandlerPoll::Delivery(original.clone())
+        );
+        executor.suspend(&authority)?;
+        let (resumed, executor) = attach(&replacement)?;
+        assert_eq!(active.activation_generation, resumed.activation_generation);
+        assert_eq!(
+            executor.poll(&authority)?,
+            EventHandlerPoll::Delivery(original.clone())
+        );
+        let ack = || executor.ack(&authority, &original.receipt);
         assert!(ack()?.advanced);
         assert!(!ack()?.advanced);
-        assert_eq!(poll()?, EventHandlerPoll::Empty);
+        assert_eq!(executor.poll(&authority)?, EventHandlerPoll::Empty);
+
+        // Even a fresh receipt insert must roll back, not just hide the reply.
+        store.events_publish(&owner, &pending, "#ready", None)?;
+        leaf.remove(&replacement, None)?;
+        assert!(executor.poll(&authority).is_err());
+        assert!(executor.ack(&authority, &original.receipt).is_err());
+        let connection = store.connection()?;
+        assert!(receipt_row(&connection, "fixture", "receipts")?.is_none());
         Ok(())
     }
 
@@ -1414,7 +1427,7 @@ mod tests {
             binding.project_handle,
             binding.agent_handle
         );
-        let registry = ExtensionRegistry::new();
+        let mut registry = ExtensionRegistry::new();
         let (event, key, view, subject) = registry
             .register("fixture", Some(0), |registration| {
                 let version = aw_agent_core::ComponentVersion::new("fixture-v2", 1)?;
@@ -1436,7 +1449,6 @@ mod tests {
             .unwrap();
         let event_reader = registry.event_types().reader().unwrap();
         let reader = registry.event_handlers().reader().unwrap();
-        let view_reader = registry.views().reader().unwrap();
         let definition = reader.descriptor(&key).unwrap();
         let authority =
             EventHandlerAuthority::new(actor.clone(), "svc:fixture:indexer", 1).unwrap();
@@ -1507,6 +1519,43 @@ mod tests {
         };
         assert_ne!(second.receipt, first.receipt);
 
+        // A bound read runs the codec outside SQLite and must stop between
+        // rows, without consuming the Handler's outstanding receipt.
+        {
+            let agent = aw_control::AgentRef::new(&agent_ref).unwrap();
+            let stop = aw_agent_core::CancellationToken::new();
+            let check = || {
+                if stop.is_cancelled() {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            };
+            let caller = crate::TypedEventCaller::bound(&actor, &agent_ref, &check).unwrap();
+            let read = |after| {
+                store.events_read_typed_page(&event_reader, &event, caller, &agent, after, 2)
+            };
+            let crate::EventReadOutcome::Page(start) =
+                read(crate::EventReadAfter::Earliest).unwrap()
+            else {
+                panic!("expected baseline");
+            };
+            let cancel = stop.clone();
+            let reenter = store.clone();
+            let viewer = actor.clone();
+            let source = agent_ref.clone();
+            ON_DECODE.set(Some(Box::new(move || {
+                reenter.agent_get(&viewer, &source).unwrap();
+                cancel.cancel();
+                ON_DECODE.set(Some(Box::new(|| panic!("decoded after cancellation"))));
+            })));
+            assert!(matches!(
+                read(crate::EventReadAfter::Checkpoint(start.next)),
+                Err(Error::Cancelled)
+            ));
+            assert!(ON_DECODE.take().is_some());
+        }
+
         let capture = || {
             store
                 .events_handler_prepare_suspend(
@@ -1530,24 +1579,46 @@ mod tests {
             EventHandlerPoll::Suspended
         );
 
-        // Replace the executable, not the product state or Store cursor. Merely
-        // registering the compatible version does not make its receipt usable.
-        registry
-            .event_handlers()
-            .remove(&key, Some(key.registration_revision()))
-            .unwrap();
-        assert!(reader.get(&key).is_err());
+        // An incompatible install cannot discard the suspended receipt.
+        let incompatible = EventHandlerDescriptor {
+            schema_version: definition.schema_version + 1,
+            ..definition.clone()
+        };
+        assert!(matches!(
+            store.events_handler_activate(&incompatible, &authority, EventHandlerStart::Now),
+            Err(Error::Conflict(_))
+        ));
+
+        // Replace the executable, not the product state or Store cursor.
         let prior = definition;
-        let next = registry
-            .register("fixture", None, |stage| {
-                stage.event_handler(
-                    "indexer",
-                    subject.as_str(),
-                    aw_agent_core::ComponentVersion::new("fixture-v3", 1)?,
-                    Indexer(indexer.0.clone()),
-                )
+        let (revision, (ready, next, indexed)) = registry
+            .update("fixture", 2, |edit| {
+                edit.remove_event_type(&event)?;
+                edit.remove_event_handler(&key)?;
+                edit.remove_view(&view)?;
+                // Live readers still see the complete old publication.
+                event_reader.revalidate(&event)?;
+                reader.descriptor(&key)?;
+                let stage = edit.registration();
+                let version = aw_agent_core::ComponentVersion::new("fixture-v3", 1)?;
+                Ok((
+                    stage.event_type::<Ready>("ready", version.clone())?,
+                    stage.event_handler(
+                        "indexer",
+                        subject.as_str(),
+                        version.clone(),
+                        Indexer(indexer.0.clone()),
+                    )?,
+                    stage.wire_view("indexed", version, Indexed)?,
+                ))
             })
             .unwrap();
+        assert_eq!(revision, 3);
+        let view_reader = registry.views().reader().unwrap();
+        assert!(view_reader.get(&view).is_err());
+        assert!(reader.get(&key).is_err());
+        assert!(event_reader.revalidate(&event).is_err());
+        let (event, view) = (ready, indexed);
         let definition = reader.descriptor(&next).unwrap();
         assert_ne!(
             definition.registration_revision,
@@ -1562,7 +1633,12 @@ mod tests {
             .unwrap();
         assert!(resumed.changed);
         assert_eq!(resumed.activation_generation, 1);
-        // Compatible reload preserves the baseline, not the retired executable.
+        // A delayed activation must not make the retired descriptor current
+        // again and let it ACK the outstanding receipt or suspend its successor.
+        assert!(matches!(
+            store.events_handler_activate(&prior, &authority, EventHandlerStart::Now),
+            Err(Error::Conflict(_))
+        ));
         assert!(matches!(
             late.suspend(&authority),
             Err(Error::Conflict(
@@ -1667,14 +1743,24 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            store.ack_if_retained(&definition, &authority, &third.receipt, newest_only),
+            store.ack_if_retained(
+                Delivery::Administrative(&definition),
+                &authority,
+                &third.receipt,
+                newest_only
+            ),
             Err(Error::Storage(
                 "Event projection is unavailable; owner normalization required"
             ))
         ));
         crate::event_projection::normalize(&mut store.connection().unwrap()).unwrap();
         assert!(matches!(
-            store.ack_if_retained(&definition, &authority, &third.receipt, newest_only),
+            store.ack_if_retained(
+                Delivery::Administrative(&definition),
+                &authority,
+                &third.receipt,
+                newest_only
+            ),
             Err(Error::Conflict("EventHandler retention expired before ACK"))
         ));
         assert_eq!(

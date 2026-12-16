@@ -62,6 +62,7 @@ impl NativeSources {
         store: &SessionStore,
         actor: &PrincipalId,
         origin: &str,
+        writer_epoch: u64,
     ) -> Result<()> {
         let mut slot = self
             .clock
@@ -72,6 +73,7 @@ impl NativeSources {
         }
         let mut owner = ClockOwner {
             pump: Arc::new(StdioClock {
+                writer_epoch,
                 active: Mutex::new(true),
                 changed: Default::default(),
             }),
@@ -94,7 +96,7 @@ impl NativeSources {
         actor: &PrincipalId,
         origin: &str,
         start_timer: bool,
-        change: impl FnOnce() -> Result<T>,
+        change: impl FnOnce() -> Result<(T, bool)>,
     ) -> Result<T> {
         let mut slot = self
             .clock
@@ -104,11 +106,14 @@ impl NativeSources {
             "clock source needs an installed owner driver",
         ))?;
         // The registry guard serializes acceptance against retiring this exact host.
-        if start_timer {
-            owner.start(self, store, actor, origin)?;
+        // Ensure reactor availability before admission. Only a fresh timer may start
+        // the pump or move a deadline; replay recovers the registration alone.
+        if start_timer && !owner.running {
+            self.driver()?;
         }
-        let result = change()?;
-        if start_timer {
+        let (result, registered) = change()?;
+        if registered {
+            owner.start(self, store, actor, origin)?;
             owner.pump.changed.notify_one();
         }
         Ok(result)
@@ -148,6 +153,7 @@ impl ClockOwner {
 }
 
 struct StdioClock {
+    writer_epoch: u64,
     active: Mutex<bool>,
     changed: tokio::sync::Notify,
 }
@@ -165,7 +171,11 @@ impl StdioClock {
                 }
                 match store.source_clock_delay(&actor, &origin) {
                     Ok(Some(delay)) if delay.is_zero() => {
-                        match store.source_jobs_tick(&actor, &origin, 64) {
+                        match store.source_jobs_tick(
+                            &actor,
+                            aw_store::AgentStateOrigin::new(&origin, Some(self.writer_epoch)),
+                            64,
+                        ) {
                             Ok(count) if count > 0 => Duration::from_millis(1),
                             _ => Duration::from_secs(1),
                         }

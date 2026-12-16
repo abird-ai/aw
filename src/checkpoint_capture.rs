@@ -121,14 +121,16 @@ pub(crate) enum Capture<'a> {
     Recover,
 }
 
-pub(crate) fn capture(
+pub(crate) fn capture<'p>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    caller: impl Into<aw_store::SourceCaller<'p>>,
     root: &Path,
     request: &CheckpointCaptureRequest<'_>,
     request_id: &str,
     mode: Capture<'_>,
 ) -> Result<CheckpointSnapshot> {
+    let caller = caller.into();
+    let actor = caller.actor();
     // Replay before resolving context, a driver or any physical path.
     let replay = match &mode {
         Capture::Create(scope) => {
@@ -151,6 +153,11 @@ pub(crate) fn capture(
     if let Some(snapshot) = replay {
         return Ok(snapshot);
     }
+    // Recovery has already authenticated the original canonical Agent.
+    // A fresh contextual ref is resolved only by the Store planner below.
+    if matches!(mode, Capture::Recover) {
+        store.sandbox_preflight_source_approval(actor, actor, request.reference)?;
+    }
     let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
     let resolver = GitNativeSourceResolver::new(store.clone(), handle.clone())?;
     let host = GitCheckpointCaptureHost::new(store, &handle);
@@ -159,11 +166,14 @@ pub(crate) fn capture(
             authorize_capture(store, &resolver, actor, request.reference, root, bindings)
         }),
         Capture::Create(scope) => host.capture_new(
-            actor,
+            caller,
             scope,
             request.clone(),
             request_id,
-            |agent, bindings| authorize_capture(store, &resolver, actor, agent, root, bindings),
+            |agent, bindings| {
+                store.sandbox_preflight_source_approval(actor, actor, agent)?;
+                authorize_capture(store, &resolver, actor, agent, root, bindings)
+            },
         ),
     }
 }
@@ -178,6 +188,7 @@ pub(crate) fn abandon(
     request_id: &str,
 ) -> Result<()> {
     abandon_git_capture_exact(store, actor, request, request_id, |bindings, _| {
+        store.sandbox_preflight_source_approval(actor, actor, request.reference)?;
         let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
         let resolver = GitNativeSourceResolver::new(store.clone(), handle)?;
         authorize_capture(store, &resolver, actor, request.reference, root, bindings)

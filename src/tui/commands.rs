@@ -133,8 +133,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "title",
-        usage: "/title TITLE",
-        description: "set the current durable agent session title",
+        usage: "/title [TITLE]",
+        description: "show or set the selected Agent or JSONL title",
         surface: CommandSurface::Both,
         supports_inline_args: true,
     },
@@ -190,7 +190,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "status",
         usage: "/status",
-        description: "show the current session/profile/model binding",
+        description: "show the current Agent or local profile binding",
         surface: CommandSurface::Both,
         supports_inline_args: false,
     },
@@ -201,17 +201,49 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         surface: CommandSurface::Agent,
         supports_inline_args: false,
     },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "agent-list",
+        usage: "/agent-list [CURSOR]",
+        description: "list visible Agents in the current SQLite Project",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "agent-inputs-list",
+        usage: "/agent-inputs-list [AGENT_REF]",
+        description: "list staged Input IDs and intents without private text",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "agent-access-list",
+        usage: "/agent-access-list [AGENT_REF]",
+        description: "inspect Agent grants and audience (Manage required)",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "agent-get",
+        usage: "/agent-get [--summaries] [AGENT_REF]",
+        description: "inspect a SQLite Agent without switching",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
     SlashCommand {
         name: "sessions",
         usage: "/sessions",
-        description: "list durable sessions",
+        description: "list JSONL histories or open the Workspace navigator",
         surface: CommandSurface::Both,
         supports_inline_args: false,
     },
     SlashCommand {
         name: "session",
         usage: "/session",
-        description: "show the current durable session",
+        description: "show the current JSONL session",
         surface: CommandSurface::Agent,
         supports_inline_args: false,
     },
@@ -345,9 +377,9 @@ pub fn canonical_slash_name(name: &str) -> Option<&'static str> {
         .map(|spec| spec.name)
 }
 
-/// Normalize tool-free model output into one durable Session display title.
+/// Normalize tool-free model output into one Agent display title.
 ///
-/// The UX asks for at most 100 characters while durable Session labels are
+/// The UX asks for at most 100 characters while durable Agent labels are
 /// bounded to 160 UTF-8 bytes. Enforce both without splitting a grapheme so
 /// standalone Agent and Workspace cannot drift.
 #[cfg(any(feature = "durable", test))]

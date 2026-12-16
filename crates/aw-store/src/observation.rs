@@ -203,25 +203,6 @@ struct Disclosure {
     inherited_generation: Option<[u8; 32]>,
 }
 
-fn active_turn_generation_in(
-    connection: &rusqlite::Connection,
-    caller: &PrincipalId,
-    authority: &turn_observation::ReadAuthority,
-    turn: u64,
-) -> Result<Option<[u8; 32]>> {
-    let metadata = match turn_observation::metadata_in(connection, caller, authority, turn) {
-        Err(Error::Denied(_)) => return Ok(None),
-        result => result?.ok_or(Error::Storage("active Turn metadata unavailable"))?,
-    };
-    context::observation_generation(
-        connection,
-        caller,
-        &authority.session,
-        Some(&metadata.disclosure_node),
-    )
-    .map(Some)
-}
-
 fn value_digest(value: &ObservationValue) -> Result<String> {
     match value {
         // Hash the established public AgentView projection, not native-only
@@ -265,6 +246,34 @@ fn target_revision(
         connection,
         crate::agent_owner::AgentKey::new(&authority.session, &authority.branch),
     )
+}
+
+/// Agent detail and Jobs share the same active-source and private Queue gates.
+/// Only conditional Jobs reads need the active Turn's disclosure generation.
+pub(crate) fn agent_with_activity_in(
+    connection: &rusqlite::Connection,
+    caller: &PrincipalId,
+    agent_ref: &str,
+    authority: &turn_observation::ReadAuthority,
+) -> Result<(
+    AgentSnapshot,
+    Option<aw_control::AgentJobActivity>,
+    Option<[u8; 32]>,
+)> {
+    use agent_host::ActiveTurn;
+    let (agent, active) = agent_host::exact_snapshot_in(connection, caller, agent_ref, authority)?;
+    let active_turn_generation = match active {
+        ActiveTurn::Idle => None,
+        ActiveTurn::Hidden => return Ok((agent, None, None)),
+        ActiveTurn::Visible { node } => Some(context::observation_generation(
+            connection,
+            caller,
+            &authority.session,
+            Some(&node),
+        )?),
+    };
+    let activity = activity::agent_activity_in(connection, caller, authority, agent.lifecycle)?;
+    Ok((agent, activity, active_turn_generation))
 }
 
 // One authorized projection for compact native status and versioned reads.
@@ -319,19 +328,8 @@ fn agent_or_turn_in(
             )
         }
         None => {
-            let mut agent = agent_host::snapshot_in(connection, caller, agent_ref)?;
-            let active_turn_generation = match agent.active_turn {
-                Some(turn) => active_turn_generation_in(connection, caller, authority, turn)?,
-                None => None,
-            };
-            let activity = if agent.active_turn.is_some() && active_turn_generation.is_none() {
-                // Agent View survives loss of the Turn's source. Queue activity can also
-                // identify the active Turn via its current_turn field.
-                agent.active_turn = None;
-                None
-            } else {
-                activity::agent_activity_in(connection, caller, authority, agent.lifecycle)?
-            };
+            let (agent, activity, active_turn_generation) =
+                agent_with_activity_in(connection, caller, agent_ref, authority)?;
             let (selected_harness, generation) = crate::harness_binding::job_harness_in(
                 connection, caller, origin_ref, agent_ref, authority, None, false,
             )?;
@@ -509,8 +507,11 @@ impl SessionStore {
         };
         let origin_ceiling =
             crate::history_owner::source::session_ceiling(&transaction, &authority.origin_session)?;
-        let target_ceiling =
-            crate::history_owner::source::session_ceiling(&transaction, &authority.session)?;
+        let target_ceiling = if authority.origin_session == authority.session {
+            &origin_ceiling
+        } else {
+            &crate::history_owner::source::session_ceiling(&transaction, &authority.session)?
+        };
         let hidden_harness = matches!(
             &value,
             ObservationValue::Agent {
@@ -532,7 +533,7 @@ impl SessionStore {
                 authority.origin.access_generation,
                 authority.target.access_generation,
                 source_generation,
-                origin_ceiling,
+                &origin_ceiling,
                 target_ceiling,
                 hidden_harness,
                 disclosure.file_binding,
@@ -641,20 +642,90 @@ mod tests {
         }
     }
 
-    async fn revoke_while_waiting<T>(
+    async fn change_while_waiting<T>(
         wait: impl std::future::Future<Output = Result<ObservationOutcome>>,
-        revoke: impl FnOnce() -> Result<T>,
-    ) -> T {
-        let (read, change) = tokio::join!(
+        change: impl FnOnce() -> Result<T>,
+    ) -> (Result<ObservationOutcome>, T) {
+        let (read, result) = tokio::join!(
             biased;
             tokio::time::timeout(std::time::Duration::from_secs(5), wait),
-            async { revoke().unwrap() }
+            async { change().unwrap() }
         );
+        (
+            read.expect("commit must wake the pending observation"),
+            result,
+        )
+    }
+
+    fn binding() -> SessionBinding {
+        SessionBinding {
+            working_directory: PathBuf::from("/tmp"),
+            tool_root: PathBuf::from("/tmp"),
+            system_prompt: "system".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "fixture".into(),
+            destination_fingerprint: "0".repeat(64),
+        }
+    }
+
+    #[tokio::test]
+    async fn user_and_project_changes_wake_cross_agent_reads_without_revising_the_target() {
+        let store = SessionStore::in_memory().unwrap();
+        let owner = PrincipalId::new("internal:fixture:observations").unwrap();
+        let workspace = store.create_workspace(&owner, None, "Review").unwrap();
+        let create = |project: Option<&str>| {
+            let (session, branch) = store
+                .create_in_workspace(&owner, "Observed", binding(), None, project, None)
+                .unwrap();
+            crate::agent_owner::canonical_ref(
+                &store.connection().unwrap(),
+                crate::agent_owner::AgentKey::new(&session.id, &branch.id),
+            )
+            .unwrap()
+        };
+        let origin = create(Some(&workspace.id));
+        let target = create(None);
+        let read = || {
+            snapshot(
+                store
+                    .observation_read(SnapshotContent::Full, &owner, &origin, &target, None)
+                    .unwrap(),
+            )
+        };
+        let watch = |after| {
+            store.observation_watch(
+                SnapshotContent::Full,
+                &owner,
+                &origin,
+                &target,
+                after,
+                MAX_OBSERVATION_WAIT_MS,
+            )
+        };
+        let revision = store.agent_get(&owner, &target).unwrap().rev;
+        let (version, _) = read();
+        let (stale, _) = change_while_waiting(watch(&version), || {
+            store.link_oidc_identity(&owner, None, "https://issuer.invalid", "observer")
+        })
+        .await;
+        assert_eq!(stale.unwrap(), ObservationOutcome::Stale);
+
+        // Losing the origin's Project hides the target's private harness,
+        // even when the caller can still view both Agents.
+        let (version, _) = read();
+        let (stale, _) = change_while_waiting(watch(&version), || {
+            store.archive_workspace(&owner, None, &workspace.id)
+        })
+        .await;
+        assert_eq!(stale.unwrap(), ObservationOutcome::Stale);
         assert!(matches!(
-            read.expect("grant change wakes the pending observation"),
-            Err(Error::Denied(_))
+            read().1,
+            ObservationValue::Agent {
+                selected_harness: aw_control::HarnessSelection::Unavailable,
+                ..
+            }
         ));
-        change
+        assert_eq!(store.agent_get(&owner, &target).unwrap().rev, revision);
     }
 
     #[tokio::test]
@@ -663,14 +734,7 @@ mod tests {
         let owner = PrincipalId::new("internal:fixture:observations").unwrap();
         let viewer = PrincipalId::new("internal:fixture:observation-viewer").unwrap();
         let source_owner = PrincipalId::new("internal:fixture:observation-source").unwrap();
-        let binding = SessionBinding {
-            working_directory: PathBuf::from("/tmp"),
-            tool_root: PathBuf::from("/tmp"),
-            system_prompt: "system".into(),
-            profile_hint: "fixture".into(),
-            model_hint: "fixture".into(),
-            destination_fingerprint: "0".repeat(64),
-        };
+        let binding = binding();
         let (session, branch) = store.create(&owner, "Observed", binding.clone()).unwrap();
         let bound = store
             .agent_binding(&owner, &session.id, &branch.id)
@@ -728,20 +792,24 @@ mod tests {
         // The Session/branch setter must also wake an already parked public
         // observer. A reread only at the 30s deadline doesn't qualify.
         let revision = store.agent_get(&owner, &agent).unwrap().rev;
-        let (changed, edited) = tokio::join!(biased;
-            tokio::time::timeout(std::time::Duration::from_secs(3), store.observation_watch(
-                SnapshotContent::Full, &owner, &agent, &agent, &version, MAX_OBSERVATION_WAIT_MS,
-            )),
-            async { store.set_agent_title(&owner, &session.id, &branch.id, revision, "Edited") }
-        );
-        edited.unwrap();
-        let changed = changed
-            .expect("title commit must wake the original Store comparison")
-            .unwrap();
+        let watch = |target, after| {
+            store.observation_watch(
+                SnapshotContent::Full,
+                &owner,
+                &agent,
+                target,
+                after,
+                MAX_OBSERVATION_WAIT_MS,
+            )
+        };
+        let (changed, _) = change_while_waiting(watch(&agent, &version), || {
+            store.set_agent_title(&owner, &session.id, &branch.id, revision, "Edited")
+        })
+        .await;
+        let changed = changed.unwrap();
         assert!(matches!(&changed,
             ObservationOutcome::Snapshot { value: ObservationValue::Agent { agent: value, .. }, .. }
                 if value.title == "Edited"));
-        assert_eq!(read(&owner, &agent, Some(&initial)).unwrap(), changed);
         assert_eq!(read(&owner, &agent, Some(&initial)).unwrap(), changed);
 
         // Missing, running and completed are real original Turn projections.
@@ -955,7 +1023,7 @@ mod tests {
             shared_view,
             ObservationValue::Agent { activity: None, .. }
         ));
-        let revoked = revoke_while_waiting(
+        let (access, revoked) = change_while_waiting(
             store.observation_watch(
                 SnapshotContent::Full,
                 &viewer,
@@ -976,6 +1044,7 @@ mod tests {
             },
         )
         .await;
+        assert!(matches!(access, Err(Error::Denied(_))));
         assert!(matches!(
             read(&viewer, &agent, Some("invalid")),
             Err(Error::Denied(_))
@@ -1027,19 +1096,9 @@ mod tests {
         // The next native Turn inherits the source of its predecessor. A parked Agent
         // comparison discovers its exact admission even before any provider activity.
         let (idle, _) = snapshot(read(&owner, &agent, None).unwrap());
-        let agent_wait = |after| {
-            store.observation_watch(
-                SnapshotContent::Full,
-                &owner,
-                &agent,
-                &agent,
-                after,
-                MAX_OBSERVATION_WAIT_MS,
-            )
-        };
         let (active, begun) = tokio::join!(
             biased;
-            tokio::time::timeout(std::time::Duration::from_secs(5), agent_wait(&idle)),
+            tokio::time::timeout(std::time::Duration::from_secs(5), watch(&agent, &idle)),
             journal.begin(TurnStart { turn_id: 2, prompt: "observe active source".into(), identity }),
         );
         begun.unwrap();
@@ -1047,24 +1106,32 @@ mod tests {
         assert!(
             matches!(value, ObservationValue::Agent { agent, .. } if agent.active_turn == Some(2))
         );
+        let inspect = || store.agent_get_with_summaries(&owner, &agent).unwrap();
+        let running = inspect();
+        assert_eq!(running.agent.active_turn, Some(2));
+        assert_eq!(store.agent_get(&owner, &agent).unwrap(), running.agent);
+        assert_eq!(running.work.unwrap().current_turn.get(), 2);
         let (source_cursor, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
         // Park observations of the completed answer and the active Turn's Agent before revocation.
-        let wait = store.observation_watch(
-            SnapshotContent::Full,
-            &owner,
-            &agent,
-            &turn_ref,
-            &source_cursor,
-            MAX_OBSERVATION_WAIT_MS,
-        );
-        let (agent_change, _) = tokio::join!(
+        let (agent_change, (turn_change, _)) = tokio::join!(
             biased;
-            tokio::time::timeout(std::time::Duration::from_secs(5), agent_wait(&active_version)),
-            revoke_while_waiting(wait, || store.grant(&source_owner, &source.id, &owner, None)),
+            tokio::time::timeout(std::time::Duration::from_secs(5), watch(&agent, &active_version)),
+            change_while_waiting(watch(&turn_ref, &source_cursor), || {
+                store.grant(&source_owner, &source.id, &owner, None)
+            }),
         );
+        assert!(matches!(turn_change, Err(Error::Denied(_))));
         assert_eq!(agent_change.unwrap().unwrap(), ObservationOutcome::Stale);
         assert!(matches!(snapshot(read(&owner, &agent, None).unwrap()).1,
             ObservationValue::Agent { agent, activity: None, .. } if agent.active_turn.is_none()));
+        let hidden = inspect();
+        assert_eq!(hidden.agent.active_turn, None);
+        assert_eq!(
+            store.host_agent_get(&owner, &agent, &agent).unwrap(),
+            hidden.agent
+        );
+        assert_eq!(hidden.work, None);
+        assert_eq!(hidden.inputs, running.inputs);
         store
             .grant(&source_owner, &source.id, &owner, Some(false))
             .unwrap();
@@ -1078,8 +1145,16 @@ mod tests {
             ObservationOutcome::Stale
         );
 
-        // The derivation requester is a different stable user. Their original
-        // security epoch must invalidate replay after suspend/reactivate.
+        // The derivation requester is a different stable user. Their device
+        // change also invalidates the observer's retained Turn version.
+        let (before, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
+        let (stale, _) = change_while_waiting(watch(&turn_ref, &before), || {
+            store.register_identity_device_key(&source_owner, &"ab".repeat(32))
+        })
+        .await;
+        assert_eq!(stale.unwrap(), ObservationOutcome::Stale);
+
+        // Suspension denies the read; reactivation cannot revive its version.
         let (requester_cursor, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
         store.connection().unwrap().execute(
             "UPDATE users SET status='suspended',security_epoch=security_epoch+1 WHERE user_id=?1",

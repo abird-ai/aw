@@ -1,14 +1,33 @@
-//! A private mixed-root window. Resume order stays in the v2 cursor; this
+//! A private mixed-root window. Resume order stays in the cursor; this
 //! short-lived plan retains only the bounded evidence needed to release a page.
 use super::super::SelectedRoot;
 use super::*;
-use aw_tools::jobs_list::MixedRoot;
+use aw_tools::{execution_ref::MAX_HANDLE_BYTES, jobs_list::MixedRoot};
 use rusqlite::Transaction;
 use std::collections::BTreeMap;
 
 const UNAVAILABLE: Error = Error::Denied("mixed Job page unavailable");
 
+// The authenticated Project supplies the prefix through "/a:". Fixed
+// padding hides the row kind and handle lengths. A Turn is a positive u64;
+// retain its decimal width too so leading zeroes cannot change the sort key.
+const AGENT_END: usize = POSITIONS_LEN + MAX_HANDLE_BYTES;
+const JOB_END: usize = AGENT_END + MAX_HANDLE_BYTES;
+const FRAME: usize = JOB_END + 1 + size_of::<u64>();
+const RAW: usize = NONCE_LEN + FRAME + ring::aead::MAX_TAG_LEN;
+
+fn handle(bytes: &[u8]) -> Result<&str> {
+    let value = std::str::from_utf8(bytes)
+        .map_err(|_| UNAVAILABLE)?
+        .trim_end_matches('\0');
+    if value.is_empty() || value.contains('\0') {
+        return Err(UNAVAILABLE);
+    }
+    Ok(value)
+}
+
 pub(super) struct RootWindow {
+    prefix: String,
     pub(super) scope: [u8; 32],
     pub(super) through: StorePos,
     pub(super) rows: Vec<SelectedRoot>,
@@ -20,7 +39,6 @@ pub struct PreparedRootPage {
     after: Vec<String>,
     request: JobListRequest,
     pager: [u8; 32],
-    caller_view: [u8; 32],
     writer: Option<u64>,
 }
 
@@ -36,11 +54,49 @@ impl PreparedRootPage {
 }
 
 impl JobRootPager {
+    pub(super) fn root_cursors(&self, window: &RootWindow, limit: usize) -> Result<Vec<String>> {
+        let count = limit.min(window.rows.len());
+        self.reserve_seals(count)?;
+        window
+            .rows
+            .iter()
+            .take(count)
+            .map(|row| {
+                let suffix = row
+                    .item
+                    .canonical_ref
+                    .strip_prefix(&window.prefix)
+                    .ok_or(UNAVAILABLE)?;
+                let mut frame = [0; FRAME];
+                frame[..8].copy_from_slice(&window.through.get().to_be_bytes());
+                frame[8..16].copy_from_slice(&row.item.position.to_be_bytes());
+                let agent = if let Some((agent, tail)) = suffix.split_once("/t:") {
+                    let (turn, job) = tail.split_once("/j:").ok_or(UNAVAILABLE)?;
+                    let number = turn.parse::<u64>().map_err(|_| UNAVAILABLE)?;
+                    frame[JOB_END] = u8::try_from(turn.len()).map_err(|_| UNAVAILABLE)?;
+                    frame[JOB_END + 1..].copy_from_slice(&number.to_be_bytes());
+                    frame[AGENT_END..JOB_END]
+                        .get_mut(..job.len())
+                        .ok_or(UNAVAILABLE)?
+                        .copy_from_slice(job.as_bytes());
+                    agent
+                } else {
+                    suffix
+                };
+                frame[POSITIONS_LEN..AGENT_END]
+                    .get_mut(..agent.len())
+                    .ok_or(UNAVAILABLE)?
+                    .copy_from_slice(agent.as_bytes());
+                self.seal_frame::<RAW>(&window.scope, &frame)
+            })
+            .collect()
+    }
+
     pub(super) fn root_window(
         &self,
         tx: &Transaction<'_>,
         viewer: &PrincipalId,
-        binding: &AgentBindingInfo,
+        caller: (&AgentBindingInfo, [u8; 32], Option<u64>),
         request: &JobListRequest,
         fixed: Option<StorePos>,
         cancel: Option<&CancellationToken>,
@@ -50,20 +106,47 @@ impl JobRootPager {
         {
             return Err(Error::Denied("invalid mixed Job-list request"));
         }
-        let scope = self
-            .caller_scope(
-                b"aw-mixed-root-page-v3\0",
-                &StoreScope::load(tx)?,
-                viewer,
-                binding,
-                request.authority_fingerprint,
-            )
-            .finalize()
-            .into();
+        let (binding, view, writer) = caller;
+        let mut hash = self.caller_scope(
+            b"aw-mixed-root-page-v4\0",
+            &StoreScope::load(tx)?,
+            viewer,
+            binding,
+            request.authority_fingerprint,
+        );
+        hash.update(view);
+        hash.update([u8::from(writer.is_some())]);
+        if let Some(epoch) = writer {
+            crate::workspace_writer::verify_writer_epoch_for_session(
+                tx,
+                &binding.session_id,
+                epoch,
+            )?;
+            hash.update(epoch.to_be_bytes());
+        }
+        let scope = hash.finalize().into();
+        let prefix = super::super::agent_ref(
+            &binding.domain_handle,
+            &binding.identity_handle,
+            &binding.project_handle,
+            "",
+        );
         let (through, before) = match request.cursor.as_deref() {
             Some(c) => {
-                let (h, b) = self.decode(c, &scope)?;
-                (h, Some(b))
+                let frame = self
+                    .open_frame::<RAW, FRAME>(c, &scope)
+                    .ok_or(UNAVAILABLE)?;
+                let (through, position) = decode_positions(&frame[..POSITIONS_LEN])?;
+                let agent = handle(&frame[POSITIONS_LEN..AGENT_END])?;
+                let width = usize::from(frame[JOB_END]);
+                let reference = if width == 0 {
+                    format!("{prefix}{agent}")
+                } else {
+                    let job = handle(&frame[AGENT_END..JOB_END])?;
+                    let turn = u64::from_be_bytes(frame[JOB_END + 1..].try_into().unwrap());
+                    format!("{prefix}{agent}/t:{turn:0width$}/j:{job}")
+                };
+                (through, Some((position, reference)))
             }
             None => (
                 match fixed {
@@ -74,7 +157,9 @@ impl JobRootPager {
             ),
         };
         let range = RootRange {
-            before,
+            before: before
+                .as_ref()
+                .map(|(position, reference)| (*position, Some(reference.as_str()))),
             published_through: Some(through),
             cancel,
         };
@@ -87,6 +172,7 @@ impl JobRootPager {
             request.limit + 1,
         )?;
         Ok(RootWindow {
+            prefix,
             scope,
             through,
             rows,
@@ -106,26 +192,22 @@ impl JobRootPager {
         let mut c = store.connection()?;
         let tx = db(c.transaction())?;
         let (binding, caller_view) = exact_view_binding(&tx, viewer, caller)?;
-        if let Some(w) = writer {
-            crate::workspace_writer::verify_writer_epoch_for_session(&tx, caller.session_id(), w)?;
-        }
-        let window = self.root_window(&tx, viewer, &binding, &request, None, Some(cancel))?;
+        let window = self.root_window(
+            &tx,
+            viewer,
+            (&binding, caller_view, writer),
+            &request,
+            None,
+            Some(cancel),
+        )?;
         db(tx.commit())?;
         drop(c);
-        let count = request.limit.min(window.rows.len());
-        self.reserve_seals(count)?;
-        let after = window
-            .rows
-            .iter()
-            .take(count)
-            .map(|r| self.encode(&window.scope, window.through, r.item.position))
-            .collect::<Result<_>>()?;
+        let after = self.root_cursors(&window, request.limit)?;
         Ok(PreparedRootPage {
             window,
             after,
             request,
             pager: self.instance,
-            caller_view,
             writer,
         })
     }
@@ -153,16 +235,13 @@ impl JobRootPager {
         let mut c = store.connection()?;
         let tx = db(c.transaction())?;
         let (binding, view) = exact_view_binding(&tx, viewer, caller)?;
-        if self.instance != plan.pager || view != plan.caller_view {
+        if self.instance != plan.pager {
             return Err(UNAVAILABLE);
-        }
-        if let Some(w) = plan.writer {
-            crate::workspace_writer::verify_writer_epoch_for_session(&tx, caller.session_id(), w)?;
         }
         let now = self.root_window(
             &tx,
             viewer,
-            &binding,
+            (&binding, view, plan.writer),
             &plan.request,
             Some(plan.window.through),
             Some(cancel),

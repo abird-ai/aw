@@ -10,7 +10,7 @@ use aw_agent_core::{
     validate_source_set_hard_limit, DriverKey, NamedSourceAccess, PrincipalId, SourceAccess,
     SourceName, SourceSetLimit,
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -233,30 +233,25 @@ fn binding_in(connection: &Connection, key: AgentKey<'_>) -> Result<String> {
     sandbox.ok_or(Error::Denied("Agent has no authoritative Sandbox binding"))
 }
 
-fn require_open_binding_in(
-    connection: &Connection,
-    key: AgentKey<'_>,
-    sandbox: &str,
-) -> Result<()> {
-    let open: bool = db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM agent_state_current a
-             JOIN sandboxes_current s ON s.sandbox_id=a.sandbox_id
-             JOIN workspaces w ON w.workspace_id=a.project_handle AND w.domain_id=a.domain_handle
-             WHERE a.session_id=?1 AND a.branch_id=?2 AND s.sandbox_id=?3
-               AND a.lifecycle='open' AND s.lifecycle='open' AND w.archived_at IS NULL
-               AND a.domain_handle=s.domain_handle AND a.identity_handle=s.identity_handle
-               AND a.project_handle=s.project_handle
-         )",
-        params![key.session, key.branch, sandbox],
-        |row| row.get(0),
-    ))?;
-    if !open {
-        return Err(Error::Denied(
-            "Agent Sandbox binding is not open in its exact Project",
-        ));
-    }
-    Ok(())
+/// Current logical binding for grant use and checkpoint capture. Neither
+/// Agent ACLs nor a retained approval can reactivate a withdrawn Project.
+pub(crate) fn open_binding_in(connection: &Connection, key: AgentKey<'_>) -> Result<(String, u64)> {
+    crate::resources::project::require_active_agent_project(connection, key)?;
+    db(connection
+        .query_row(
+            "SELECT s.sandbox_id,s.rev FROM agent_state_current a
+         JOIN sandboxes_current s ON s.sandbox_id=a.sandbox_id
+         WHERE a.session_id=?1 AND a.branch_id=?2
+           AND a.lifecycle='open' AND s.lifecycle='open'
+           AND a.domain_handle=s.domain_handle AND a.identity_handle=s.identity_handle
+           AND a.project_handle=s.project_handle",
+            params![key.session, key.branch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?
+    .ok_or(Error::Denied(
+        "Agent Sandbox binding is not open in its exact Project",
+    ))
 }
 
 fn ceilings(
@@ -310,7 +305,38 @@ fn grant_audit(
     )
 }
 
+fn approval_scope_in(
+    c: &Connection,
+    manager: &PrincipalId,
+    actor: &PrincipalId,
+    agent_ref: &str,
+) -> Result<String> {
+    label(agent_ref, 2048)?;
+    let (session, branch) = agent_owner::key_for_ref(c, agent_ref)?;
+    let key = AgentKey::new(&session, &branch);
+    let (sandbox, _) = open_binding_in(c, key)?;
+    authorize_project(c, manager, &parse_sandbox_ref(&sandbox)?.project, true)?;
+    agent_owner::authorize_permission(c, actor, key, AgentPermission::Submit)?;
+    if agent_owner::canonical_ref(c, key)? != agent_ref {
+        return Err(Error::Denied(
+            "source approval requires the exact Agent reference",
+        ));
+    }
+    Ok(sandbox)
+}
+
 impl SessionStore {
+    /// Refuse an ineligible host before it opens private source policy.
+    /// No binding disclosure or grant; recheck the exact selection at use.
+    pub fn sandbox_preflight_source_approval(
+        &self,
+        manager: &PrincipalId,
+        actor: &PrincipalId,
+        agent_ref: &str,
+    ) -> Result<()> {
+        self.read_agent_snapshot(|tx| approval_scope_in(tx, manager, actor, agent_ref).map(drop))
+    }
+
     /// Trusted host input to a new independent source approval, not a
     /// grant or model-facing metadata API. The caller must independently
     /// authorize the exact selected sources and metadata before use.
@@ -324,30 +350,18 @@ impl SessionStore {
         expected_sandbox_rev: u64,
         names: &[SourceName],
     ) -> Result<(super::SandboxSnapshot, Vec<VersionedSourceBinding>)> {
-        label(agent_ref, 2048)?;
         if names.is_empty() {
             return Err(Error::Denied("source approval requires a named selection"));
         }
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        let (session, branch) = agent_owner::key_for_ref(&tx, agent_ref)?;
-        let key = AgentKey::new(&session, &branch);
-        let sandbox = binding_in(&tx, key)?;
-        authorize_project(&tx, manager, &parse_sandbox_ref(&sandbox)?.project, true)?;
-        agent_owner::authorize_permission(&tx, actor, key, AgentPermission::Submit)?;
-        require_open_binding_in(&tx, key, &sandbox)?;
-        if agent_owner::canonical_ref(&tx, key)? != agent_ref {
-            return Err(Error::Denied(
-                "source approval requires the exact Agent reference",
-            ));
-        }
-        let current = super::snapshot_with_sources(&tx, &sandbox)?;
-        if current.rev != expected_sandbox_rev {
-            return Err(Error::Conflict("Sandbox changed before source approval"));
-        }
-        let sources = selected_bindings(self, &tx, &sandbox, names)?;
-        db(tx.commit())?;
-        Ok((current, sources))
+        self.read_agent_snapshot(|tx| {
+            let sandbox = approval_scope_in(tx, manager, actor, agent_ref)?;
+            let current = super::snapshot_with_sources(tx, &sandbox)?;
+            if current.rev != expected_sandbox_rev {
+                return Err(Error::Conflict("Sandbox changed before source approval"));
+            }
+            let sources = selected_bindings(self, tx, &sandbox, names)?;
+            Ok((current, sources))
+        })
     }
 
     /// Trusted host only: the caller must independently authorize the
@@ -367,7 +381,11 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (session, branch) = agent_owner::key_for_ref(&tx, agent_ref)?;
         let key = AgentKey::new(&session, &branch);
-        let sandbox = binding_in(&tx, key)?;
+        let sandbox = if policy.is_some() {
+            open_binding_in(&tx, key)?.0
+        } else {
+            binding_in(&tx, key)?
+        };
         let project = parse_sandbox_ref(&sandbox)?.project;
         authorize_project(&tx, manager, &project, true)?;
         let current = grant_in(&tx, key, &sandbox)?;
@@ -389,7 +407,6 @@ impl SessionStore {
                 .ok_or(Error::Limit("Sandbox grant revision exhausted"))
         };
         let status = if let Some(policy) = policy {
-            require_open_binding_in(&tx, key, &sandbox)?;
             policy.require_subject(&tx, agent_ref, &sandbox, &policy.actor)?;
             let access = agent_owner::authorize_permission(
                 &tx,
@@ -529,8 +546,7 @@ impl SessionStore {
     ) -> Result<SandboxGrantObservation> {
         let (session, branch) = agent_owner::key_for_ref(connection, agent_ref)?;
         let key = AgentKey::new(&session, &branch);
-        let sandbox = binding_in(connection, key)?;
-        require_open_binding_in(connection, key, &sandbox)?;
+        let (sandbox, _) = open_binding_in(connection, key)?;
         let access =
             agent_owner::authorize_permission(connection, actor, key, AgentPermission::Submit)?;
         let grant = grant_in(connection, key, &sandbox)?
@@ -948,6 +964,24 @@ mod tests {
         // when an identical source is removed and later reattached.
         let before_agent = store.agent_get(&owner, &reference).unwrap();
         let before_other = store.agent_get(&owner, &other_ref).unwrap();
+        use crate::{
+            event_read::tests::{assert_sandbox_changes, page},
+            EventReadAfter as After, EventReadOutcome,
+        };
+        let subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&sandbox, "changed").unwrap();
+        // Agent Manage and even an independent execution grant aren't Sandbox metadata.
+        assert!(matches!(
+            store.events_read_page(&participant, subject.as_str(), After::Now, 1),
+            Err(Error::Denied(_))
+        ));
+        let start = page(
+            store
+                .events_read_page(&owner, subject.as_str(), After::Now, 1)
+                .unwrap(),
+        )
+        .next;
+        let mut wake = store.event_wake_receiver();
         let current = store.sandbox_get(&owner, &sandbox).unwrap();
         let mut replacement = sources[0].clone();
         replacement.source_ref = "fixture-source:replacement".into();
@@ -976,7 +1010,9 @@ mod tests {
             Err(Error::Limit(_))
         ));
 
+        assert!(!wake.has_changed().unwrap());
         let removed = set(&owner, None, current.rev).unwrap();
+        assert!(wake.has_changed().unwrap());
         assert_eq!(removed.rev, current.rev + 1);
         assert_eq!(removed.sources.len(), 1);
         assert!(store
@@ -1002,10 +1038,44 @@ mod tests {
         assert_eq!(changed.rev, reattached.rev + 1);
         assert_eq!(changed.sources[0].binding_rev, changed.rev);
         assert_eq!(changed.sources[1].binding_rev, 1);
+        wake.borrow_and_update();
         assert!(set(&owner, Some(&replacement), current.rev).is_err());
         assert_eq!(
             set(&owner, Some(&replacement), changed.rev).unwrap(),
             changed
+        );
+        assert!(!wake.has_changed().unwrap());
+        assert_sandbox_changes(
+            &store,
+            &owner,
+            &sandbox,
+            &[
+                ("sources", removed.rev),
+                ("sources", reattached.rev),
+                ("sources", changed.rev),
+            ],
+        );
+        assert_sandbox_changes(
+            &store,
+            &owner,
+            &unused.canonical_ref,
+            &[("sources", attached.rev)],
+        );
+        let other_subject = aw_tools::event_subject::EventSubject::from_resource_ref(
+            &unused.canonical_ref,
+            "changed",
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .events_read_page(
+                    &owner,
+                    other_subject.as_str(),
+                    After::Checkpoint(start.clone()),
+                    1
+                )
+                .unwrap(),
+            EventReadOutcome::CheckpointStale
         );
         assert_eq!(store.agent_get(&owner, &reference).unwrap(), before_agent);
         assert_eq!(store.agent_get(&owner, &other_ref).unwrap(), before_other);
@@ -1088,6 +1158,84 @@ mod tests {
         assert_eq!(
             store.sandbox_grant_status(&owner, &other_ref).unwrap(),
             no_grant
+        );
+
+        // Withdrawing the Domain closes both Project and participant paths
+        // even though the stored ACL, Sandbox and actor grant are unchanged.
+        let connection = store.connection().unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE domains SET status='suspended' WHERE domain_id=?1",
+                    [&domain.id]
+                )
+                .unwrap(),
+            1
+        );
+        drop(connection);
+        assert!(matches!(
+            store.sandbox_get(&owner, &sandbox),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.sandbox_grant_preflight(&participant, &reference, &policy, &tool_rw),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.checkpoint_prepare_capture(
+                &owner,
+                &reference,
+                crate::CheckpointCaptureSelection::Auto,
+                None,
+                "host:suspended",
+                |_, _| panic!("inactive Project must not plan")
+            ),
+            Err(Error::Denied(_))
+        ));
+        let read = |after| store.events_read_page(&owner, subject.as_str(), after, 16);
+        assert!(matches!(read(After::Now), Err(Error::Denied(_))));
+        let skipped = page(read(After::Checkpoint(start.clone())).unwrap());
+        assert!(skipped.events.is_empty());
+        // The hidden source's move cannot stale the cursor. Restoring authority
+        // makes remote placement observable, not permission to scan a partial log.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domains SET authority_store_id='remote-sandbox' WHERE domain_id=?1",
+                [&domain.id],
+            )
+            .unwrap();
+        assert!(page(read(After::Checkpoint(start.clone())).unwrap())
+            .events
+            .is_empty());
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domains SET status='active' WHERE domain_id=?1",
+                [&domain.id],
+            )
+            .unwrap();
+        assert_eq!(
+            read(After::Checkpoint(start.clone())).unwrap(),
+            EventReadOutcome::CheckpointStale
+        );
+        let local = store.store_id().unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE domains SET authority_store_id=?1 WHERE domain_id=?2",
+                params![local, domain.id],
+            )
+            .unwrap();
+        assert!(page(read(After::Checkpoint(skipped.next)).unwrap())
+            .events
+            .is_empty());
+        assert_eq!(
+            page(read(After::Checkpoint(start)).unwrap()).events.len(),
+            3
         );
     }
 }

@@ -803,6 +803,7 @@ impl SessionStore {
         handle: &VaultProviderHandle<SigningVaultProvider<S>>,
         entry: &str,
     ) -> Result<u64> {
+        self.preflight_vault_attach(manager, reference, name, expected_rev)?;
         let provider = registry.get(handle)?;
         provider.with_entry(entry, |authority| {
             self.agent_vault_set(
@@ -828,9 +829,34 @@ impl SessionStore {
         registry: &VaultProviderRegistryReader,
         handle: &VaultProviderHandle<SigningVaultProvider<S>>,
     ) -> Result<VaultSetOutcome> {
+        self.agent_vault_set_signing_host_with_epoch(
+            manager,
+            current_ref,
+            request,
+            request_id,
+            None,
+            registry,
+            handle,
+        )
+    }
+
+    /// A bound Actor supplies its original writer epoch for fresh changes.
+    /// Unbound native callers require the current local writer. Neither is
+    /// needed to disclose a matching receipt.
+    pub fn agent_vault_set_signing_host_with_epoch<S: SecretStore + 'static>(
+        &self,
+        manager: &PrincipalId,
+        current_ref: &str,
+        request: &VaultSetRequest,
+        request_id: &str,
+        owner_epoch: Option<u64>,
+        registry: &VaultProviderRegistryReader,
+        handle: &VaultProviderHandle<SigningVaultProvider<S>>,
+    ) -> Result<VaultSetOutcome> {
         let operation = crate::vault_grants::HostVaultSet {
             manager,
             current_ref,
+            owner_epoch,
             request,
             request_id,
         };
@@ -912,6 +938,7 @@ mod tests {
 
     #[test]
     fn configured_signing_provider_reopens_existing_keys_without_reviving_grants() {
+        use aw_agent_core::ExtensionRegistry;
         use std::io::Write;
 
         let temp = Temp(std::env::temp_dir().join(id("aw-configured-vault").unwrap()));
@@ -923,8 +950,9 @@ mod tests {
         aw_platform::ensure_private_dir(&workspace).unwrap();
         let store = SessionStore::open(&state).unwrap();
         let actor = PrincipalId::new("internal:fixture:configured-signing").unwrap();
+        let project = store.create_workspace(&actor, None, "Signing").unwrap();
         let (session, branch) = store
-            .create(
+            .create_in_workspace(
                 &actor,
                 "signing",
                 SessionBinding {
@@ -935,6 +963,9 @@ mod tests {
                     model_hint: "fixture".into(),
                     destination_fingerprint: "0".repeat(64),
                 },
+                None,
+                Some(&project.id),
+                None,
             )
             .unwrap();
         let reference = agent_owner::canonical_ref(
@@ -942,7 +973,7 @@ mod tests {
             AgentKey::new(&session.id, &branch.id),
         )
         .unwrap();
-        let provider_key = DriverKey::builtin("configured-signing").unwrap();
+        let provider_key = DriverKey::extension("fixture", "configured-signing").unwrap();
         let name = SourceName::new("signing").unwrap();
         let key_ref = format!("sec_{}", "1".repeat(64));
         let entry = "dedicated-signing";
@@ -980,12 +1011,15 @@ mod tests {
             serde_json::to_vec(&config(vec![entry_config.clone()])).unwrap(),
         )
         .unwrap();
-        let mut registry = VaultProviderRegistry::new();
+        let mut extensions = ExtensionRegistry::new();
         let handle = SigningVaultProvider::open_configured(&store, &root)
             .unwrap()
-            .register(&registry)
+            .register(&extensions.vault_providers())
             .unwrap();
-        let reader = registry.reader().unwrap();
+        let event = extensions
+            .register("fixture", None, |r| r.event_type::<u64>("signed", 1))
+            .unwrap();
+        let reader = extensions.vault_providers().reader().unwrap();
         let provider = reader.get(&handle).unwrap();
         let attach = |store: &SessionStore,
                       reader: &VaultProviderRegistryReader,
@@ -1045,24 +1079,34 @@ mod tests {
             .provision(&store, &actor, target, &[99; 32])
             .is_err());
 
-        // Quiescent withdrawal affects definitions only. Both a live
-        // reader and an escaped implementation/Weak can still mint work.
-        let revision = registry.revision().unwrap();
-        assert!(registry.remove(&handle, Some(revision)).is_err());
+        // A live reader or escaped implementation/Weak also blocks the
+        // sibling withdrawal. Both definitions leave in one publication.
+        let generation = extensions.revision().unwrap();
+        let revision = reader.revision().unwrap();
+        let withdraw = |root: &mut ExtensionRegistry| {
+            root.update("fixture", generation, |edit| {
+                edit.remove_event_type(&event)?;
+                edit.remove_vault_provider(&handle)
+            })
+        };
+        assert!(withdraw(&mut extensions).is_err());
         let weak = std::sync::Arc::downgrade(&provider);
         drop(reader);
-        assert!(registry.remove(&handle, Some(revision)).is_err());
+        assert!(withdraw(&mut extensions).is_err());
         drop(provider);
-        assert!(registry.remove(&handle, Some(revision)).is_err());
+        assert!(matches!(
+            withdraw(&mut extensions),
+            Err(Error::Conflict("native definition still has live users"))
+        ));
         drop(weak);
-        assert!(registry.remove(&handle, Some(revision - 1)).is_err());
+        extensions.snapshot().unwrap().event_type(&event).unwrap();
         let report = |registry: &VaultProviderRegistry| {
             store
                 .vault_provider_dependencies(&provider_key, &registry.reader().unwrap())
                 .unwrap()
         };
         assert_eq!(
-            report(&registry),
+            report(&extensions.vault_providers()),
             vec![crate::VaultProviderDependency {
                 projection: VaultProjection::Broker,
                 count: 1,
@@ -1072,10 +1116,10 @@ mod tests {
         let original_summary = store
             .agent_vault_list(&actor, &reference, |_, _| Ok(()))
             .unwrap();
-        assert_eq!(
-            registry.remove(&handle, Some(revision)).unwrap(),
-            revision + 1
-        );
+        assert_eq!(withdraw(&mut extensions).unwrap().0, generation + 1);
+        assert!(extensions.snapshot().unwrap().event_type(&event).is_err());
+        let registry = extensions.vault_providers();
+        assert_eq!(registry.revision().unwrap(), revision + 1);
         assert_eq!(keys.get(&key_ref).unwrap().as_slice(), &original_key);
         assert_eq!(
             report(&registry),
@@ -1150,6 +1194,24 @@ mod tests {
         assert_eq!(keys.get(&key_ref).unwrap().as_slice(), &[73; 32]);
         assert!(sign(&store, &reader, &handle, rev).is_err());
         drop(store);
+
+        // A direct reader can recover the receipt, but cannot probe
+        // the withdrawn entry with a fresh request.
+        let direct = SessionStore::open_trusted_local_direct(&state, Default::default()).unwrap();
+        let retry = |id| {
+            direct.agent_vault_set_signing_host(&actor, &reference, &request, id, &reader, &handle)
+        };
+        assert_eq!(
+            retry("unchanged").unwrap(),
+            VaultSetOutcome::Applied { rev }
+        );
+        assert!(matches!(
+            retry("direct"),
+            Err(Error::Denied(
+                "Vault binding requires the exclusive Store owner"
+            ))
+        ));
+        drop(direct);
 
         // A trusted explicit reactivation loads a fresh authority, not a saved
         // grant. The persisted key remains under its configuration owner.
@@ -1243,6 +1305,20 @@ mod tests {
                 .entry,
             entry
         );
+        // A live provider and unchanged grant cannot outlast the Project.
+        sign(&store, &restarted_reader, &restarted_handle, current).unwrap();
+        store.archive_workspace(&actor, None, &project.id).unwrap();
+        assert!(matches!(
+            sign(&store, &restarted_reader, &restarted_handle, current),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            attach(&store, &restarted_reader, &restarted_handle, current),
+            Err(Error::Denied(_))
+        ));
+        let view = metadata(&store, &actor, &restarted_reader, &restarted_handle).unwrap();
+        assert_eq!(view[0].summary.status, VaultGrantStatus::Stale);
+        assert!(view[0].entry.is_none());
         restarted_reader
             .get(&restarted_handle)
             .unwrap()
@@ -1254,6 +1330,12 @@ mod tests {
                 .is_none()
         );
         assert_eq!(store.agent_get(&actor, &reference).unwrap().rev, current);
+        assert_eq!(
+            store
+                .agent_vault_set(&actor, &reference, &name, current, None)
+                .unwrap(),
+            current + 1
+        );
     }
 
     #[test]
@@ -1555,14 +1637,37 @@ mod tests {
         // Removal is allowed after terminal close, but no new attach.
         store.agent_request_close(&owner, &reference, None).unwrap();
         let closed = store.agent_finish_close(&owner, &reference).unwrap();
+        // Refuse before looking up the withdrawn entry.
+        assert!(matches!(
+            attach(&store, &owner, closed.rev),
+            Err(Error::Denied("Vault attach requires an open Agent"))
+        ));
         provider
             .provision(&store, &owner, target.clone(), &key)
             .unwrap();
         assert!(attach(&store, &owner, closed.rev).is_err());
-        let removed = store
-            .agent_vault_set(&owner, &reference, &name, closed.rev, None)
-            .unwrap();
-        assert_eq!(removed, closed.rev + 1);
+        let epoch = store
+            .workspace_writer(&owner, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
+        let removed = closed.rev + 1;
+        assert_eq!(
+            store
+                .agent_vault_maintain_host(
+                    &owner,
+                    &reference,
+                    &VaultSetRequest {
+                        reference: reference.clone(),
+                        name: name.clone(),
+                        binding: None,
+                        rev: closed.rev,
+                    },
+                    "fixture:remove-closed",
+                    epoch,
+                )
+                .unwrap(),
+            VaultSetOutcome::Applied { rev: removed }
+        );
         assert_eq!(
             store
                 .agent_vault_set(&owner, &reference, &name, removed, None)

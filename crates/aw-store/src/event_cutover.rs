@@ -11,7 +11,9 @@ use crate::{
 };
 use aw_tools::{
     event_subject::{EventPattern, EventSubject},
-    job_event::{JobEventDelivery, JobEventKind, JobWakeMode, SourceEventBook},
+    job_event::{
+        EventRule, JobEventDelivery, JobWakeMode, SourceEventBook, SourceEventSubscription,
+    },
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
@@ -37,12 +39,13 @@ struct LegacySourceRow {
 }
 
 impl crate::SessionStore {
-    pub fn legacy_event_delivery_targets_for_agent(
+    /// Capture the actual scanner generation, not just the reusable subject.
+    pub fn translated_event_wake_rules_for_agent(
         &self,
         session: &str,
         branch: &str,
         limit: usize,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<event_subscription::EventSubscriptionView>> {
         if limit == 0 || limit > 4096 {
             return Err(Error::Limit(
                 "legacy Event compatibility target limit must be 1..4096",
@@ -53,17 +56,21 @@ impl crate::SessionStore {
             return Ok(Vec::new());
         }
         let mut query = db(connection.prepare(
-            "SELECT DISTINCT c.recipient_ref,c.subject
+            "SELECT e.subject,e.generation,e.state,e.created_by,e.authority_ref,e.created_at,
+                    0,c.recipient_ref
              FROM event_legacy_subscription_compat c
              JOIN agent_job_event_sources s ON s.source_ref=c.source_ref
              JOIN event_subscriptions_current e
                ON e.recipient_ref=c.recipient_ref AND e.subject=c.subject
              WHERE s.session_id=?1 AND s.branch_id=?2 AND e.state='active'
+               AND (c.shadow_existing OR c.legacy_generation=e.generation)
+               AND NOT EXISTS(SELECT 1 FROM event_one_shot_subscriptions o
+                              WHERE (o.recipient_ref,o.subject,o.generation)=(e.recipient_ref,e.subject,e.generation))
              ORDER BY c.recipient_ref,c.subject LIMIT ?3",
         ))?;
         let rows = db(
             query.query_map(params![session, branch, (limit + 1) as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                event_subscription::subscription_view(row.get::<_, String>(7)?, row)
             }),
         )?;
         let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
@@ -75,6 +82,7 @@ impl crate::SessionStore {
         Ok(rows)
     }
 
+    /// Complete inspection, including historical non-queue hints. Never truncate.
     pub fn legacy_event_inputs_for_recipient(
         &self,
         recipient_ref: &str,
@@ -85,38 +93,71 @@ impl crate::SessionStore {
                 "legacy EventInput reconciliation limit must be 1..4096",
             ));
         }
+        self.legacy_inputs(recipient_ref, limit, None)
+    }
+
+    /// Recover at most one ActorQueue window. Pending entries can signal
+    /// again; claims and later dispositions must not crowd out fresh work.
+    pub fn pending_translated_event_wakes(
+        &self,
+        owner: &PrincipalId,
+        recipient_ref: &str,
+    ) -> Result<Vec<LegacyEventInputWake>> {
+        self.legacy_inputs(
+            recipient_ref,
+            actor_queue::MAX_PENDING_PER_RECIPIENT,
+            Some(owner),
+        )
+    }
+
+    fn legacy_inputs(
+        &self,
+        recipient_ref: &str,
+        limit: usize,
+        queue_owner: Option<&PrincipalId>,
+    ) -> Result<Vec<LegacyEventInputWake>> {
         let connection = self.connection()?;
         if !compat_schema_active(&connection)? {
             return Ok(Vec::new());
         }
+        // Each skipped queue-mode delivery has its own original audit fact.
+        let scan_limit = if queue_owner.is_some() {
+            actor_queue::MAX_EVENTS + limit
+        } else {
+            4096
+        };
         let mut query = db(connection.prepare(
             "SELECT c.delivery_id,c.recipient_ref,c.source_ref,c.event_rev,c.mode,
                     c.legacy_generation,s.delivery_cutover_rev
              FROM event_legacy_input_compat c
              JOIN agent_event_inputs i ON i.delivery_id=c.delivery_id
              LEFT JOIN event_sources_current s ON s.source_ref=c.source_ref
-             WHERE c.recipient_ref=?1
+             WHERE c.recipient_ref=?1 AND (?2 OR c.mode='queue')
                AND NOT EXISTS(
                    SELECT 1 FROM runs r WHERE r.event_input_delivery_id=c.delivery_id
                )
-             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT 4097",
+             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT ?3",
         ))?;
-        let rows = db(query.query_map([recipient_ref], |row| {
-            Ok((
-                LegacyEventInputWake {
-                    delivery_id: row.get(0)?,
-                    recipient_ref: row.get(1)?,
-                    source_ref: row.get(2)?,
-                    event_rev: row.get(3)?,
-                    mode: row.get(4)?,
-                },
-                row.get::<_, u64>(5)?,
-                row.get::<_, u64>(6)?,
-            ))
-        }))?;
+        let rows = db(query.query_map(
+            params![recipient_ref, queue_owner.is_none(), scan_limit + 1],
+            |row| {
+                Ok((
+                    LegacyEventInputWake {
+                        delivery_id: row.get(0)?,
+                        recipient_ref: row.get(1)?,
+                        source_ref: row.get(2)?,
+                        event_rev: row.get(3)?,
+                        mode: row.get(4)?,
+                    },
+                    row.get::<_, u64>(5)?,
+                    row.get::<_, u64>(6)?,
+                ))
+            },
+        ))?;
         let mut ready = Vec::new();
+        let mut queue = None;
         for (scanned, row) in rows.enumerate() {
-            if scanned == 4096 {
+            if scanned == scan_limit {
                 return Err(Error::Limit("legacy EventInput scan bound exceeded"));
             }
             let (wake, generation, cutover) = db(row)?;
@@ -134,15 +175,61 @@ impl crate::SessionStore {
             {
                 continue;
             }
-            if ready.len() == limit {
+            if let Some(owner) = queue_owner {
+                // No audit read for recipients without translated queue work.
+                let facts = match &queue {
+                    Some(facts) => facts,
+                    None => {
+                        let (session, _) = agent_owner::key_for_ref(&connection, recipient_ref)?;
+                        queue.insert(actor_queue::owner_queue_by_id_in(
+                            &connection,
+                            owner,
+                            &session,
+                        )?)
+                    }
+                };
+                if facts
+                    .get(&wake.delivery_id)
+                    .is_some_and(|f| f.state != QueueState::Pending)
+                {
+                    continue;
+                }
+            } else if ready.len() == limit {
                 return Err(Error::Limit(
                     "legacy EventInput reconciliation bound exceeded",
                 ));
             }
             ready.push(wake);
+            if queue_owner.is_some() && ready.len() == limit {
+                break;
+            }
         }
         Ok(ready)
     }
+}
+
+/// A translated Job wake belongs only to the subscription live at cutover.
+/// Accepted Inputs (including pending wakes) own their provenance separately.
+pub(crate) fn retire_translation_in(
+    connection: &Connection,
+    recipient_ref: &str,
+    subject: Option<&str>,
+) -> Result<()> {
+    if !compat_schema_active(connection)? {
+        return Ok(());
+    }
+    if let Some(subject) = subject {
+        db(connection.execute(
+            "DELETE FROM event_legacy_subscription_compat WHERE recipient_ref=?1 AND subject=?2",
+            params![recipient_ref, subject],
+        ))?;
+    } else {
+        db(connection.execute(
+            "DELETE FROM event_legacy_subscription_compat WHERE recipient_ref=?1",
+            [recipient_ref],
+        ))?;
+    }
+    Ok(())
 }
 
 fn compat_schema_active(connection: &Connection) -> Result<bool> {
@@ -251,7 +338,7 @@ fn legacy_sources(connection: &Connection) -> Result<Vec<LegacySourceRow>> {
             let book: SourceEventBook = serde_json::from_str(&book_json)
                 .map_err(|_| Error::Storage("cannot decode legacy Event source book"))?;
             book.validate().map_err(Error::Storage)?;
-            let pending: Vec<JobEventDelivery> = serde_json::from_str(&pending_json)
+            let mut pending: Vec<JobEventDelivery> = serde_json::from_str(&pending_json)
                 .map_err(|_| Error::Storage("cannot decode legacy Event pending deliveries"))?;
             for delivery in &pending {
                 delivery.validate().map_err(Error::Storage)?;
@@ -261,6 +348,9 @@ fn legacy_sources(connection: &Connection) -> Result<Vec<LegacySourceRow>> {
                     ));
                 }
             }
+            // Older books may have no projected Events. Materialize Result
+            // before its coalesced Settled even if pending JSON was reordered.
+            pending.sort_by_key(|d| (d.event_rev, d.event));
             Ok(LegacySourceRow {
                 source_ref,
                 book,
@@ -276,14 +366,11 @@ fn cutover_source_in(connection: &Connection, legacy: &LegacySourceRow) -> Resul
 
     for subscription in legacy.book.subscriptions() {
         for rule in subscription.rules.as_slice() {
-            let _ = install_compat_subscription(
+            install_compat_subscription(
                 connection,
                 &legacy.source_ref,
-                rule.event,
-                &subscription.recipient_ref,
-                &subscription.recipient_authority_ref,
-                subscription.generation,
-                effective_mode(rule.mode),
+                &subscription,
+                *rule,
                 cutover,
             )?;
         }
@@ -295,35 +382,14 @@ fn cutover_source_in(connection: &Connection, legacy: &LegacySourceRow) -> Resul
                 "legacy pending delivery crossed the durable cutover revision",
             ));
         }
-        let mode = effective_mode(delivery.mode);
-        let Some(subscription) = install_compat_subscription(
-            connection,
-            &legacy.source_ref,
-            delivery.event,
-            &delivery.recipient_ref,
-            &delivery.recipient_authority_ref,
-            delivery.subscription_generation,
-            mode,
-            cutover,
-        )?
-        else {
-            // The old runtime would ACK a delivery whose recipient/source
-            // authority is now definitively unavailable. Do not preserve a
-            // wake that can no longer pass current admission.
-            continue;
-        };
-        if mode == JobWakeMode::Queue
-            && already_queued(
-                connection,
-                &delivery.source_ref,
-                delivery.event_rev,
-                &delivery.recipient_ref,
-                delivery.subscription_generation,
-            )?
+        // Replacement leaves old pending JSON behind. A copy cannot
+        // recreate a removed rule or authorize its successor.
+        if legacy.book.generation_for(&delivery.recipient_ref)
+            != Some(delivery.subscription_generation)
         {
             continue;
         }
-        bridge_pending_delivery(connection, delivery, mode, &subscription)?;
+        bridge_pending_delivery(connection, delivery)?;
     }
 
     db(connection.execute(
@@ -335,25 +401,18 @@ fn cutover_source_in(connection: &Connection, legacy: &LegacySourceRow) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn install_compat_subscription(
     connection: &Connection,
     source_ref: &str,
-    event: JobEventKind,
-    recipient_ref: &str,
-    recipient_authority_ref: &str,
-    legacy_generation: u64,
-    mode: JobWakeMode,
+    subscription: &SourceEventSubscription,
+    rule: EventRule,
     cutover_rev: u64,
-) -> Result<Option<event_subscription::StoredSubscription>> {
-    if legacy_generation == 0 {
-        return Err(Error::Storage(
-            "legacy Event subscription generation is invalid",
-        ));
-    }
+) -> Result<()> {
+    let recipient_ref = subscription.recipient_ref.as_str();
+    let recipient_authority_ref = subscription.recipient_authority_ref.as_str();
     let Some(wake) = agent_job_events::wake_admission_in(connection, recipient_authority_ref)?
     else {
-        return Ok(None);
+        return Ok(());
     };
     if wake.recipient_ref != recipient_ref || wake.authority_ref != recipient_authority_ref {
         return Err(Error::Storage(
@@ -364,28 +423,28 @@ fn install_compat_subscription(
     let Some((recipient_session, recipient_branch)) =
         agent_owner::key_for_ref_optional(connection, recipient_ref)?
     else {
-        return Ok(None);
+        return Ok(());
     };
     let recipient = agent_owner::AgentKey::new(&recipient_session, &recipient_branch);
     let (lifecycle, _) = agent_owner::lifecycle(connection, recipient)?;
     if lifecycle != "open" {
-        return Ok(None);
+        return Ok(());
     }
     let (access, permission) =
         match event_subscription::authorize_management(connection, &actor, recipient) {
             Ok(value) => value,
-            Err(Error::Denied(_)) => return Ok(None),
+            Err(Error::Denied(_)) => return Ok(()),
             Err(other) => return Err(other),
         };
 
-    let subject = EventSubject::from_resource_ref(source_ref, event.as_str())
+    let subject = EventSubject::from_resource_ref(source_ref, rule.event.as_str())
         .map_err(|_| Error::Storage("legacy Event source is not canonical"))?;
     let pattern = EventPattern::parse_absolute(subject.as_str())
         .map_err(|_| Error::Storage("legacy Event compatibility pattern is invalid"))?;
     let placement = EventSelectorPlacement::from_pattern(&pattern)?;
     match crate::event_placement::admit(connection, &actor, &placement) {
         Ok(_) => {}
-        Err(Error::Denied(_)) => return Ok(None),
+        Err(Error::Denied(_)) => return Ok(()),
         Err(other) => return Err(other),
     }
 
@@ -396,9 +455,10 @@ fn install_compat_subscription(
         ));
     }
     let token = placement.token(&projection.scope);
-    if let Some(existing) =
-        event_subscription::subscription_row(connection, recipient_ref, subject.as_str())?
-    {
+    let at = now();
+    let existing =
+        event_subscription::subscription_row(connection, recipient_ref, subject.as_str())?;
+    if let Some(existing) = &existing {
         if existing.state != "active"
             || existing.store_id != projection.scope.id().as_str()
             || existing.restore_generation != projection.scope.restore_generation()
@@ -410,138 +470,100 @@ fn install_compat_subscription(
                 "legacy Event cutover collides with an incompatible DL-200 subscription",
             ));
         }
-        let compat: Option<(String, String, u64, String, u64, bool, String, String)> =
-            db(connection
-                .query_row(
-                    "SELECT source_ref,event_name,legacy_generation,mode,cutover_rev,
-                            shadow_existing,legacy_created_by,legacy_authority_ref
-                     FROM event_legacy_subscription_compat
-                     WHERE recipient_ref=?1 AND subject=?2",
-                    params![recipient_ref, subject.as_str()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get::<_, i64>(5)? != 0,
-                            row.get(6)?,
-                            row.get(7)?,
-                        ))
-                    },
-                )
-                .optional())?;
-        if let Some(compat) = compat {
-            let expected = (
-                source_ref.to_owned(),
-                event.as_str().to_owned(),
-                legacy_generation,
-                mode.as_str().to_owned(),
-                cutover_rev,
-            );
-            if (compat.0, compat.1, compat.2, compat.3, compat.4) != expected
-                || compat.6 != actor.as_str()
-                || compat.7 != recipient_authority_ref
-                || (!compat.5
-                    && (existing.created_by != actor.as_str()
-                        || existing.generation != legacy_generation))
-            {
-                return Err(Error::Conflict(
-                    "legacy Event compatibility subscription identity changed",
-                ));
-            }
-        } else {
-            db(connection.execute(
-                "INSERT INTO event_legacy_subscription_compat(
-                     recipient_ref,subject,source_ref,event_name,legacy_generation,mode,
-                     cutover_rev,shadow_existing,legacy_created_by,legacy_authority_ref,created_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10)",
-                params![
-                    recipient_ref,
-                    subject.as_str(),
-                    source_ref,
-                    event.as_str(),
-                    legacy_generation,
-                    mode.as_str(),
-                    cutover_rev,
-                    actor.as_str(),
-                    recipient_authority_ref,
-                    now(),
-                ],
-            ))?;
-        }
-        return Ok(Some(existing));
+    } else {
+        let baseline = projection.indexed_through.get();
+        db(connection.execute(
+            "INSERT INTO event_subscriptions_current(
+                 recipient_ref,subject,placement_kind,placement_ref,placement_token,
+                 store_id,restore_generation,generation,baseline_position,scan_position,
+                 created_by,authority_ref,recipient_permission,recipient_access_generation,
+                 recipient_grant_revision,recipient_acl_revision,recipient_is_owner,
+                 state,lag_reason,created_at,updated_at
+             ) VALUES(
+                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,
+                 ?10,?11,?12,?13,?14,?15,?16,'active',NULL,?17,?17
+             )",
+            params![
+                recipient_ref,
+                subject.as_str(),
+                placement.kind(),
+                placement.reference(),
+                token.as_slice(),
+                projection.scope.id().as_str(),
+                projection.scope.restore_generation(),
+                subscription.generation,
+                baseline,
+                actor.as_str(),
+                recipient_authority_ref,
+                permission,
+                access.access_generation.as_slice(),
+                access.grant_revision,
+                access.acl_revision,
+                i64::from(access.owner),
+                at,
+            ],
+        ))?;
     }
-
-    let baseline = projection.indexed_through.get();
-    let at = now();
-    db(connection.execute(
-        "INSERT INTO event_subscriptions_current(
-             recipient_ref,subject,placement_kind,placement_ref,placement_token,
-             store_id,restore_generation,generation,baseline_position,scan_position,
-             created_by,authority_ref,recipient_permission,recipient_access_generation,
-             recipient_grant_revision,recipient_acl_revision,recipient_is_owner,
-             state,lag_reason,created_at,updated_at
-         ) VALUES(
-             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,
-             ?10,?11,?12,?13,?14,?15,?16,'active',NULL,?17,?17
-         )",
-        params![
-            recipient_ref,
-            subject.as_str(),
-            placement.kind(),
-            placement.reference(),
-            token.as_slice(),
-            projection.scope.id().as_str(),
-            projection.scope.restore_generation(),
-            legacy_generation,
-            baseline,
-            actor.as_str(),
-            recipient_authority_ref,
-            permission,
-            access.access_generation.as_slice(),
-            access.grant_revision,
-            access.acl_revision,
-            i64::from(access.owner),
-            at,
-        ],
-    ))?;
     db(connection.execute(
         "INSERT INTO event_legacy_subscription_compat(
              recipient_ref,subject,source_ref,event_name,legacy_generation,mode,
              cutover_rev,shadow_existing,legacy_created_by,legacy_authority_ref,created_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10)",
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
             recipient_ref,
             subject.as_str(),
             source_ref,
-            event.as_str(),
-            legacy_generation,
-            mode.as_str(),
+            rule.event.as_str(),
+            subscription.generation,
+            effective_mode(rule.mode).as_str(),
             cutover_rev,
+            existing.is_some(),
             actor.as_str(),
             recipient_authority_ref,
             at,
         ],
     ))?;
-    event_subscription::subscription_row(connection, recipient_ref, subject.as_str())
+    Ok(())
 }
 
-fn bridge_pending_delivery(
-    connection: &Connection,
-    delivery: &JobEventDelivery,
-    mode: JobWakeMode,
-    subscription: &event_subscription::StoredSubscription,
-) -> Result<()> {
+fn bridge_pending_delivery(connection: &Connection, delivery: &JobEventDelivery) -> Result<()> {
+    let subject = EventSubject::from_resource_ref(&delivery.source_ref, delivery.event.as_str())
+        .map_err(|_| Error::Storage("legacy bridge Event source is not canonical"))?;
+    let Some(subscription) = event_subscription::subscription_row(
+        connection,
+        &delivery.recipient_ref,
+        subject.as_str(),
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(rule) = event_input::legacy_compat(connection, &subscription)? else {
+        // No live translation passed admission. A native row is not a grant.
+        return Ok(());
+    };
+    let mode = effective_mode(delivery.mode);
+    if rule.mode != mode.as_str()
+        || rule.legacy_generation != delivery.subscription_generation
+        || rule.legacy_authority_ref != delivery.recipient_authority_ref
+    {
+        return Err(Error::Storage(
+            "legacy pending Event disagrees with translated subscription",
+        ));
+    }
+    // Only an admitted rule has a current recipient whose custody we can inspect.
+    if mode == JobWakeMode::Queue
+        && already_queued(
+            connection,
+            &delivery.source_ref,
+            delivery.event_rev,
+            &delivery.recipient_ref,
+            delivery.subscription_generation,
+        )?
+    {
+        return Ok(());
+    }
     let candidate = ensure_legacy_candidate(connection, delivery)?;
-    let legacy_creator: String = db(connection.query_row(
-        "SELECT legacy_created_by FROM event_legacy_subscription_compat
-         WHERE recipient_ref=?1 AND subject=?2",
-        params![subscription.recipient_ref, subscription.subject],
-        |row| row.get(0),
-    ))?;
-    let creator = PrincipalId::new(legacy_creator)?;
+    let creator = PrincipalId::new(rule.legacy_created_by.clone())?;
     let placement = EventSelectorPlacement::from_stored(
         &subscription.placement_kind,
         subscription.placement_ref.clone(),
@@ -573,26 +595,13 @@ fn bridge_pending_delivery(
         }
     };
 
-    // The compat sidecar stores the normalized scheduling hint. Verify this
-    // exact pending identity resolves to the same translated rule.
-    let stored_mode: String = db(connection.query_row(
-        "SELECT mode FROM event_legacy_subscription_compat
-         WHERE recipient_ref=?1 AND subject=?2",
-        params![subscription.recipient_ref, subscription.subject],
-        |row| row.get(0),
-    ))?;
-    if stored_mode != mode.as_str() {
-        return Err(Error::Storage(
-            "legacy pending Event mode disagrees with translated subscription",
-        ));
-    }
-
-    match event_input::admit_legacy_bridge_candidate(
+    match event_input::admit_subscription_candidate(
         connection,
-        subscription,
+        &subscription,
         &candidate,
         &source,
         &envelope,
+        event_input::DeliveryRoute::Bridge(&rule),
     )? {
         event_input::EventInputAdmission::Accepted { .. }
         | event_input::EventInputAdmission::Deduplicated { .. }

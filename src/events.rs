@@ -25,7 +25,7 @@ impl EventRouter for agent_jobs::Router {
                 &ctx.call_id,
             )
         });
-        let outcome = self.event_store().model_events_publish(
+        let (outcome, fresh) = self.event_store().model_events_publish_with_status(
             &ctx.actor,
             &canonical,
             key.as_str(),
@@ -33,7 +33,9 @@ impl EventRouter for agent_jobs::Router {
             event,
             data,
         )?;
-        self.notify_event_subscribers();
+        if fresh {
+            self.notify_event_subscribers();
+        }
         let mut result = serde_json::to_value(outcome)
             .map_err(|_| Error::Protocol("cannot encode model Event publication result"))?;
         result["operation_key"] = serde_json::json!(key);
@@ -65,17 +67,28 @@ impl EventRouter for agent_jobs::Router {
                 &ctx.call_id,
             )
         });
-        let wake = if enabled {
-            self.event_subscription_wake(&ctx.actor, &canonical)?
-        } else {
-            None
-        };
-        let update = self.event_store().host_events_subscribe_with_wake(
+        let update = self.event_store().host_events_subscribe_routed(
             &ctx.actor,
-            &canonical,
+            canonical.as_str().into(),
             key.as_str(),
             &request,
-            wake.as_deref(),
+            || {
+                // The Store pins this writer before entering the original Actor
+                // gate and checks it again on commit. Direct hosts have no gate.
+                ctx.check_cancellation()?;
+                if let Some(gate) = &ctx.live_step_gate {
+                    gate.allow_tool(
+                        aw_tools_adapter::events::EVENTS_SUBSCRIBE,
+                        &ctx.source,
+                        &ctx.effect,
+                    )?;
+                }
+                if enabled {
+                    self.select_event_wake(&ctx.actor, &canonical)
+                } else {
+                    Ok(None)
+                }
+            },
         )?;
         let result = serde_json::json!({
             "operation_key":key, "recipient_ref":request.recipient_ref, "subject":request.subject,

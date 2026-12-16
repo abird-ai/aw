@@ -6,13 +6,11 @@
 //! capability. This module does not manufacture that capability.
 
 use crate::{
-    agent_owner, db, decode, event_authority, event_source, history_owner, now, Error, PrincipalId,
-    Result, SessionHandle, SessionStore,
+    agent_owner, db, event_authority, event_source, history_owner, now, Error, PrincipalId, Result,
+    SessionHandle, SessionStore,
 };
-use aw_agent_core::{
-    EventKey, EventPayload, EventSchemaRef, EventTypeRegistryReader, InvocationIdentity,
-};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use aw_agent_core::{EventKey, EventPayload, EventSchemaRef, EventTypeRegistryReader};
+use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 const MAX_MODEL_CUSTOM_EVENTS_PER_TURN: u64 = 32;
@@ -44,6 +42,13 @@ pub enum EventPublishOutcome {
 enum Origin<'a> {
     Host(&'a PrincipalId, &'a str),
     Turn(agent_owner::AgentKey<'a>, u64),
+}
+
+pub(crate) fn encode_typed<T: EventPayload>(value: &T) -> Result<serde_json::Value> {
+    let data = serde_json::to_value(value)
+        .map_err(|_| Error::Denied("typed Event payload cannot be encoded"))?;
+    event_authority::validate_data(&data)?;
+    Ok(data)
 }
 
 impl SessionStore {
@@ -78,9 +83,7 @@ impl SessionStore {
         value: &T,
     ) -> Result<EventPublishOutcome> {
         registry.revalidate(key)?;
-        let data = serde_json::to_value(value)
-            .map_err(|_| Error::Denied("typed Event payload cannot be encoded"))?;
-        event_authority::validate_data(&data)?;
+        let data = encode_typed(value)?;
         self.publish_event(
             origin,
             key.event(),
@@ -132,6 +135,7 @@ impl SessionStore {
             ));
         }
         agent_owner::authorize_permission(tx, actor, agent, agent_owner::AgentPermission::Control)?;
+        crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
         let canonical = agent_owner::canonical_ref(tx, agent)?;
         if canonical != agent_ref {
             return Err(Error::Denied(
@@ -189,23 +193,8 @@ impl SessionStore {
                 "model custom Event publication requires an open Agent",
             ));
         }
-        let identity_json: Option<String> = db(tx
-            .query_row(
-                "SELECT r.identity_json
-                 FROM runs r JOIN branches b ON b.active_run=r.id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
-                   AND r.status='running' AND b.id=?2",
-                params![session, branch, turn],
-                |row| row.get(0),
-            )
-            .optional())?;
-        let Some(identity_json) = identity_json else {
-            return Err(Error::Denied(
-                "model Event publication requires the currently running original Turn",
-            ));
-        };
-        let identity: InvocationIdentity = decode(&identity_json)?;
-        if expected_actor.is_some_and(|actor| actor != &identity.actor) {
+        let actor = crate::turn_observation::running_actor_in(tx, agent, turn)?;
+        if expected_actor.is_some_and(|expected| expected != &actor) {
             return Err(Error::Denied(
                 "model Event caller differs from its active Turn",
             ));
@@ -232,7 +221,7 @@ impl SessionStore {
         let outcome = event_source::emit_custom_event(
             tx,
             &source_ref,
-            &identity.actor,
+            &actor,
             Some(turn),
             event,
             data,

@@ -162,11 +162,17 @@ impl HostInputOperation {
         connection: &Connection,
     ) -> Result<AgentInputMutationReceipt> {
         self.authorize_in(store, caller, connection)?;
+        self.require_recorded_in(connection)?;
+        receipt_in(connection, &self.0.agent_ref, &self.0.locator)
+    }
+
+    /// Match original custody only. This does not authorize a read or a new Send.
+    pub(crate) fn require_recorded_in(&self, connection: &Connection) -> Result<()> {
         if !self.0.exists_in(connection)? {
             return Err(Error::Storage(
                 "Input mutation lost its original host locator",
             ));
         }
-        receipt_in(connection, &self.0.agent_ref, &self.0.locator)
+        Ok(())
     }
 }

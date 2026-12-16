@@ -1632,28 +1632,58 @@ mod tests {
                     assert!(encoded.get("challenge").is_none());
                     if id == "host:broker-provider-revoke" {
                         provider.revoke(&broker_target.entry.entry).unwrap();
-                    } else {
-                        store
-                            .agent_vault_set(
-                                &actor,
-                                &reference,
-                                &broker_target.name,
-                                store.agent_get(&actor, &reference).unwrap().rev,
-                                None,
-                            )
-                            .unwrap();
-                    }
-                    let rows = metadata();
-                    if id == "host:broker-provider-revoke" {
+                        let rows = metadata();
                         let row = rows
                             .iter()
                             .find(|row| row.summary.name == broker_target.name)
                             .unwrap();
                         assert!(row.entry.is_none());
                     } else {
-                        assert!(rows
+                        // Replace the grant, not the provider. Neither the
+                        // existing child nor a repeated withdrawal may act
+                        // on the new generation of the same binding.
+                        let epoch = store
+                            .workspace_writer(&actor, None, &session.workspace_id)
+                            .unwrap()
+                            .writer_epoch;
+                        let removal = aw_store::VaultSetRequest {
+                            reference: ".".into(),
+                            name: broker_target.name.clone(),
+                            binding: None,
+                            rev: store.agent_get(&actor, &reference).unwrap().rev,
+                        };
+                        let withdraw = || {
+                            store
+                                .agent_vault_maintain_host(&actor, &reference, &removal, id, epoch)
+                                .unwrap()
+                        };
+                        let removed = withdraw();
+                        assert_eq!(
+                            removed,
+                            aw_store::VaultSetOutcome::Applied {
+                                rev: removal.rev + 1
+                            }
+                        );
+                        assert!(metadata()
                             .iter()
                             .all(|row| row.summary.name != broker_target.name));
+                        let replacement = store
+                            .agent_vault_attach_signing(
+                                &actor,
+                                &reference,
+                                &broker_target.name,
+                                removal.rev + 1,
+                                &vault_registry.reader().unwrap(),
+                                &vault_handle,
+                                &broker_target.entry.entry,
+                            )
+                            .unwrap();
+                        assert!(replacement > rev);
+                        assert_eq!(withdraw(), removed);
+                        assert!(metadata().iter().any(|row| {
+                            row.summary.name == broker_target.name
+                                && row.summary.grant_rev == replacement
+                        }));
                     }
                     std::fs::write(source_root.join("broker-resume"), b"resume").unwrap();
                 };

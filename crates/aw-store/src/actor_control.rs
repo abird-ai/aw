@@ -138,6 +138,57 @@ fn verify_writer(
     workspace_writer::verify_writer_epoch_for_session(c, session, epoch)?;
     Ok(())
 }
+
+fn active_inputs(
+    tx: &rusqlite::Connection,
+    actor: &PrincipalId,
+    admission: &ActorControlAdmission,
+) -> Result<Vec<actor_admission::ActorInputFact>> {
+    verify_writer(tx, actor, &admission.session_id, admission.writer_epoch)?;
+    let branch = branch_in(tx, &admission.session_id, &admission.branch_id)?;
+    if branch.id != admission.branch_id {
+        return Err(Error::Denied("Control branch identity mismatch"));
+    }
+    let active: Option<u64> = db(tx
+        .query_row(
+            "SELECT r.turn_id FROM runs r JOIN branches b ON b.active_run=r.id
+             WHERE b.id=?1 AND r.session_id=?2 AND r.branch_id=?1
+               AND r.status='running' AND r.produced_from_writer_epoch=?3",
+            params![
+                admission.branch_id,
+                admission.session_id,
+                admission.writer_epoch
+            ],
+            |r| r.get(0),
+        )
+        .optional())?;
+    if active != Some(admission.turn_id) {
+        return Err(Error::Conflict(
+            "Control requires exact active journaled Turn",
+        ));
+    }
+    let inputs = actor_admission::events(tx, &admission.session_id)?;
+    let current = inputs
+        .iter()
+        .rev()
+        .find(|item| item.admission.request_id == admission.input_request_id)
+        .ok_or(Error::Denied("Control has no original Actor Input fact"))?;
+    if current.state != actor_admission::InputAdmissionState::Dispatching
+        || current.admission.turn_id != admission.turn_id
+        || current.admission.writer_epoch != admission.writer_epoch
+        || current.admission.target != admission.target
+        || current.admission.sender != admission.sender
+        || current.admission.session_id != admission.session_id
+        || current.admission.branch_id != admission.branch_id
+        || admission.message_id <= current.admission.message_id
+    {
+        return Err(Error::Denied(
+            "Control cannot target stale/different Actor Input",
+        ));
+    }
+    Ok(inputs)
+}
+
 fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorControlFact) -> Result<()> {
     audit(
         c,
@@ -211,7 +262,23 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorControlAdmission,
     ) -> Result<ActorControlFact> {
-        match self.actor_control_prepare_inner(actor, admission, None, MAX_EVENTS)? {
+        self.actor_control_prepare_at_revision(actor, admission, None)
+    }
+
+    /// Optional trusted revision check belongs to the exact Control claim.
+    pub fn actor_control_prepare_at_revision(
+        &self,
+        actor: &PrincipalId,
+        admission: ActorControlAdmission,
+        expected_revision: Option<u64>,
+    ) -> Result<ActorControlFact> {
+        match self.actor_control_prepare_inner(
+            actor,
+            admission,
+            None,
+            expected_revision,
+            MAX_EVENTS,
+        )? {
             crate::HostControlStart::Prepared(fact) => Ok(fact),
             crate::HostControlStart::Replay(_) => Err(Error::Storage(
                 "ordinary Actor control unexpectedly returned host replay",
@@ -240,7 +307,27 @@ impl SessionStore {
                 "host cancellation differs from its prepared target",
             ));
         }
-        self.actor_control_prepare_inner(actor, admission, Some(prepared), MAX_EVENTS)
+        let start =
+            self.actor_control_prepare_inner(actor, admission, Some(prepared), None, MAX_EVENTS)?;
+        if let crate::HostControlStart::Prepared(fact) = &start {
+            // The intent is durable. Recheck before handing it to Runtime;
+            // never hold SQLite across Hooks or retry an interrupted claim.
+            self.read_agent_snapshot(|tx| {
+                let admission = &fact.admission;
+                prepared.authorize_control_in(tx, admission.writer_epoch)?;
+                active_inputs(tx, actor, admission)?;
+                if latest(&events(tx, &admission.session_id)?, &admission.request_id).as_ref()
+                    != Some(fact)
+                {
+                    return Err(Error::Conflict("original Control no longer Prepared"));
+                }
+                Ok(())
+            })
+            .map_err(|_| {
+                Error::Transport("Actor cancellation already claimed; inspect the original key")
+            })?;
+        }
+        Ok(start)
     }
 
     fn actor_control_prepare_inner(
@@ -248,6 +335,7 @@ impl SessionStore {
         actor: &PrincipalId,
         admission: ActorControlAdmission,
         host: Option<&crate::PreparedAgentCancel>,
+        expected_revision: Option<u64>,
         audit_limit: usize,
     ) -> Result<crate::HostControlStart> {
         admission.validate()?;
@@ -259,50 +347,15 @@ impl SessionStore {
                 db(tx.commit())?;
                 return Ok(crate::HostControlStart::Replay(receipt));
             }
-            host.authorize_control_in(&tx)?;
+            host.authorize_control_in(&tx, admission.writer_epoch)?;
         }
-        verify_writer(&tx, actor, &admission.session_id, admission.writer_epoch)?;
-        let branch = branch_in(&tx, &admission.session_id, &admission.branch_id)?;
-        if branch.id != admission.branch_id {
-            return Err(Error::Denied("Control branch identity mismatch"));
-        }
-        let active: Option<u64> = db(tx
-            .query_row(
-                "SELECT r.turn_id FROM runs r JOIN branches b ON b.active_run=r.id
-             WHERE b.id=?1 AND r.session_id=?2 AND r.branch_id=?1
-               AND r.status='running' AND r.produced_from_writer_epoch=?3",
-                params![
-                    admission.branch_id,
-                    admission.session_id,
-                    admission.writer_epoch
-                ],
-                |r| r.get(0),
-            )
-            .optional())?;
-        if active != Some(admission.turn_id) {
-            return Err(Error::Conflict(
-                "Control requires exact active journaled Turn",
-            ));
-        }
-        let inputs = actor_admission::events(&tx, &admission.session_id)?;
-        let current = inputs
-            .iter()
-            .rev()
-            .find(|item| item.admission.request_id == admission.input_request_id)
-            .ok_or(Error::Denied("Control has no original Actor Input fact"))?;
-        if current.state != actor_admission::InputAdmissionState::Dispatching
-            || current.admission.turn_id != admission.turn_id
-            || current.admission.writer_epoch != admission.writer_epoch
-            || current.admission.target != admission.target
-            || current.admission.sender != admission.sender
-            || current.admission.session_id != admission.session_id
-            || current.admission.branch_id != admission.branch_id
-            || (current.admission.sender == admission.sender
-                && admission.message_id <= current.admission.message_id)
-        {
-            return Err(Error::Denied(
-                "Control cannot target stale/different Actor Input",
-            ));
+        let inputs = active_inputs(&tx, actor, &admission)?;
+        if let Some(rev) = expected_revision {
+            let key =
+                crate::agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id);
+            if crate::agent_owner::revision(&tx, key)? != rev {
+                return Err(Error::Conflict("stale Agent revision"));
+            }
         }
         let prior = events(&tx, &admission.session_id)?;
         if prior
@@ -520,6 +573,7 @@ mod tests {
                     message_id: seq,
                     action: ActorControlAction::CancelTurn,
                 },
+                None,
                 None,
                 limit,
             )

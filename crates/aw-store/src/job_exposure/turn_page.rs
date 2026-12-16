@@ -2,8 +2,9 @@
 
 use super::{
     agent_page::ChildrenAuthority, check_cancelled, db, exact_view_binding, original_publication,
-    AgentBindingInfo, AgentExecutionBinding, CancellationToken, Digest, Error, JobExposureListItem,
-    JobListPage, JobListRequest, JobRootPager, PrincipalId, Result, SessionStore, StoreScope,
+    AgentBindingInfo, AgentExecutionBinding, CancellationToken, ChildKey, ChildRange, ChildRow,
+    Digest, Error, JobListPage, JobListRequest, JobRootPager, PrincipalId, Result, SessionStore,
+    StoreScope,
 };
 use aw_control::{
     job_contracts::payload::{ListChildrenRequest, MAX_CHILDREN},
@@ -521,21 +522,18 @@ impl JobRootPager {
                 None,
             )
         } else {
-            let cursor = request.cursor.as_deref();
-            let (through, ceiling) = match (inclusive, cursor) {
-                (true, Some(cursor)) => self.decode(cursor, &anchor.scope)?,
-                _ => self.child_range(&tx, cursor, &anchor.scope)?,
-            };
+            let (through, range) =
+                self.child_range(&tx, request.cursor.as_deref(), &anchor.scope, inclusive)?;
             let rows = finite_publications(
                 &tx,
                 &anchor.binding,
                 self.generation(),
                 Some(turn),
-                ceiling,
+                &range,
                 request.limit + 1,
                 checkpoint,
             )?;
-            if inclusive && rows.first().map(|row| row.position) != Some(ceiling) {
+            if inclusive && !rows.first().is_some_and(|row| range.matches(row)) {
                 return Err(Error::Denied("Turn tree resume publication unavailable"));
             }
             db(tx.commit())?;
@@ -570,6 +568,7 @@ const FINITE_PAGE_SQL: &str = concat!(
     ")
     WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
       AND generation=?4 AND position<?9 AND page_position<=?9
+      AND (page_position<?9 OR canonical_ref>?11 OR (?12 AND canonical_ref=?11))
       AND canonical_ref>=?5 AND canonical_ref<?6 AND session_id=?7 AND branch_id=?8
     ORDER BY page_position DESC,canonical_ref LIMIT ?10"
 );
@@ -579,10 +578,10 @@ pub(super) fn finite_publications(
     binding: &AgentBindingInfo,
     generation: &str,
     turn_id: Option<u64>,
-    ceiling: u64,
+    range: &ChildRange,
     limit: usize,
     checkpoint: impl Fn() -> Result<()>,
-) -> Result<Vec<JobExposureListItem>> {
+) -> Result<Vec<ChildRow>> {
     checkpoint()?;
     super::super::require_bounded_publications(tx, binding, generation)?;
     // ';' is the immediate successor of ':' under BINARY collation.
@@ -605,8 +604,10 @@ pub(super) fn finite_publications(
             upper,
             binding.session_id,
             binding.branch_id,
-            ceiling,
-            limit
+            range.ceiling,
+            limit,
+            range.reference,
+            range.inclusive
         ],
         |r| {
             Ok((
@@ -623,14 +624,17 @@ pub(super) fn finite_publications(
         // A prefix locates candidates; it is not proof. Check direct canonical
         // shape, both immutable payloads' original parent, owner, actor and
         // generation, their hashed entity key and reservation/closure linkage.
-        let (_, verified_at) =
+        let (reservation, verified_at) =
             original_publication(tx, &producer, binding, generation, &reference)?;
         if verified_at != published_at {
             return Err(Error::Denied("finite child publication mismatch"));
         }
-        rows.push(JobExposureListItem {
+        rows.push(ChildRow {
             canonical_ref: reference,
-            position: verified_at,
+            key: ChildKey {
+                position: verified_at,
+                identity: reservation.position,
+            },
         });
     }
     checkpoint()?;
@@ -657,7 +661,9 @@ fn turn_children_page_plan_uses_bounded_published_slice_and_commit_probes() {
                 "s",
                 "b",
                 10,
-                2
+                2,
+                "",
+                false
             ],
             |r| r.get::<_, String>(3),
         )

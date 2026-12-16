@@ -107,6 +107,10 @@ struct LiveOwner {
 }
 
 impl LiveOwner {
+    fn source_origin<'a>(&self, origin: &'a str) -> aw_store::AgentStateOrigin<'a> {
+        aw_store::AgentStateOrigin::new(origin, Some(self.owner.bound_peer_scope().4))
+    }
+
     fn registration_id(&self) -> Result<[u8; 32]> {
         self.registration
             .lock()
@@ -250,6 +254,16 @@ impl FinitePublication<'_> {
             route: host.id(),
             writer_epoch: owner.bound_peer_scope().4,
         }
+    }
+
+    /// Never adopt a replacement writer for a bound mutation. Read-only
+    /// pages and exact receipt lookups do not enter this gate.
+    fn control_scope(&self) -> Result<(&str, u64)> {
+        let (_, _, _, site, epoch) = self.owner.bound_peer_scope();
+        if !self.context.matches_agent_writer(epoch) {
+            return Err(Error::Conflict("finite Job origin writer changed"));
+        }
+        Ok((site, epoch))
     }
 
     fn verify(&self, provenance: &FiniteJobProvenance) -> Result<()> {
@@ -399,6 +413,16 @@ impl Router {
             .contains_key(&resolved.agent_ref().canonical()))
     }
 
+    /// Capture the registered Actor's immutable writer, not a fresh Store epoch.
+    pub(crate) fn live_writer_epoch(&self, canonical: &str) -> Result<Option<u64>> {
+        Ok(self
+            .owners
+            .lock()
+            .map_err(|_| REGISTRY_POISONED)?
+            .get(canonical)
+            .map(|live| live.owner.bound_peer_scope().4))
+    }
+
     pub fn host_live_owner(&self, canonical_agent_ref: &str) -> Result<actor_owner::Service> {
         let parsed = ExecutionRef::parse(canonical_agent_ref)
             .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
@@ -431,40 +455,33 @@ impl Router {
         Ok(())
     }
 
-    pub fn request_live_close(&self, canonical_agent_ref: &str) -> Result<()> {
-        let parsed = ExecutionRef::parse(canonical_agent_ref)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        if !resolved.suffix().is_empty() {
-            return Err(Error::Denied("live close requires an Agent root ref"));
-        }
-        let canonical = resolved.agent_ref().canonical();
-        let live = self.live_owner(&canonical)?;
-        let wake = live.wake.ok_or(Error::Denied(
-            "Agent has no live close controller; use its host lifecycle owner",
+    pub(crate) fn select_live_close(
+        &self,
+        reference: &str,
+    ) -> Result<impl FnOnce() -> Result<()> + Send + 'static> {
+        let live = self.live_owner(&Self::canonical_owner_ref(reference)?)?;
+        let wake = live.wake.clone().ok_or(Error::Conflict(
+            "non-current Agent has no live close controller",
         ))?;
-        wake.close()
+        live.owner.verify_rpc_state()?;
+        let registration = live.registration_id()?;
+        Ok(move || {
+            live.owner.verify_rpc_state()?;
+            if live.registration_id()? != registration {
+                return Err(Error::Conflict("Agent close controller changed"));
+            }
+            wake.close()
+        })
+    }
+
+    pub fn request_live_close(&self, canonical_agent_ref: &str) -> Result<()> {
+        self.select_live_close(canonical_agent_ref)?()
     }
 
     pub fn has_live_close_controller(&self, canonical_agent_ref: &str) -> Result<bool> {
-        let parsed = ExecutionRef::parse(canonical_agent_ref)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        let resolved = parsed
-            .resolve(None, None)
-            .map_err(|_| Error::Denied("invalid canonical Agent owner ref"))?;
-        if !resolved.suffix().is_empty() {
-            return Err(Error::Denied(
-                "live Agent close lookup needs an Agent root ref",
-            ));
-        }
-        let canonical = resolved.agent_ref().canonical();
+        let canonical = Self::canonical_owner_ref(canonical_agent_ref)?;
         Ok(self
-            .owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
-            .get(&canonical)
+            .live_owner_optional(&canonical)?
             .is_some_and(|live| live.wake.is_some()))
     }
 
@@ -813,8 +830,12 @@ impl Router {
                 "stdio clock requires its own original owner",
             ));
         }
-        live.native_sources
-            .install_clock(&self.store, &self.actor, origin)
+        live.native_sources.install_clock(
+            &self.store,
+            &self.actor,
+            origin,
+            owner.bound_peer_scope().4,
+        )
     }
 
     pub(crate) fn clock_available(&self, caller: &PrincipalId, origin: &str) -> bool {
@@ -831,39 +852,82 @@ impl Router {
                 })
     }
 
-    pub(crate) fn register_clock(
+    fn source_owner(
         &self,
-        caller: &PrincipalId,
-        origin: &str,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
+    ) -> Result<LiveOwner> {
+        if !self.store.shares_owner(store) {
+            return Err(Error::Denied("source driver belongs to another Store"));
+        }
+        let live = self.live_owner(context.current_agent_ref())?;
+        if !context.matches_agent_writer(live.owner.bound_peer_scope().4) {
+            return Err(Error::Conflict("source driver writer changed"));
+        }
+        Ok(live)
+    }
+
+    pub(crate) fn register_source(
+        &self,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
         key: &str,
         turn: &str,
-        unix_ms: u64,
-        wake_authority: Option<&str>,
-    ) -> Result<aw_control::sources::SourceJobRegistration> {
-        self.change_clock(caller, origin, true, || {
-            self.store.source_job_register(
-                caller,
-                origin,
-                key,
-                turn,
-                &aw_control::sources::SourceCondition::Alarm { at: unix_ms },
-                wake_authority,
-                None,
+        condition: &aw_store::SourceCondition,
+        wake: bool,
+    ) -> Result<aw_store::SourceJobRegistration> {
+        let caller = context.caller();
+        let origin = context.current_agent_ref();
+        let live = self.source_owner(store, context)?;
+        let selected = if wake {
+            Some(
+                self.select_routed_wake(caller, origin, &live, true)?
+                    .ok_or(Error::Denied(
+                        "creator wake requires a current bounded wake capability",
+                    ))?,
             )
-        })
+        } else {
+            None
+        };
+        match condition {
+            aw_store::SourceCondition::Alarm { .. } => {
+                self.change_clock(caller, origin, &live, true, || {
+                    store.host_source_job_register(
+                        caller,
+                        live.source_origin(origin),
+                        key,
+                        turn,
+                        condition,
+                        selected,
+                        None,
+                    )
+                })
+            }
+            _ => self.register_file_source(&live, caller, origin, key, turn, condition, selected),
+        }
     }
 
     pub(crate) fn cancel_clock(
         &self,
-        caller: &PrincipalId,
-        origin: &str,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
         key: &aw_control::OperationKey,
         job: &aw_control::SourceJobRef,
         revision: Option<u64>,
     ) -> Result<aw_control::CancelReceipt> {
-        self.change_clock(caller, origin, false, || {
-            self.store
-                .cancel_alarm(caller, origin, job, key.as_str(), revision)
+        let live = self.source_owner(store, context)?;
+        let caller = context.caller();
+        let origin = context.current_agent_ref();
+        self.change_clock(caller, origin, &live, false, || {
+            store
+                .cancel_alarm(
+                    caller,
+                    live.source_origin(origin),
+                    job,
+                    key.as_str(),
+                    revision,
+                )
+                .map(|receipt| (receipt, false))
         })
     }
 
@@ -871,24 +935,23 @@ impl Router {
         &self,
         caller: &PrincipalId,
         origin: &str,
+        live: &LiveOwner,
         start_timer: bool,
-        change: impl FnOnce() -> Result<T>,
+        change: impl FnOnce() -> Result<(T, bool)>,
     ) -> Result<T> {
         if self.actor != *caller {
             return Err(Error::Denied(
                 "clock source caller differs from bound router",
             ));
         }
-        let live = self.live_owner(origin)?;
-        if let Some(driver) = live.wake.filter(|wake| wake.drives_source_jobs()) {
+        if let Some(driver) = live.wake.as_ref().filter(|wake| wake.drives_source_jobs()) {
             let active = live.registration.lock().map_err(|_| REGISTRY_POISONED)?;
             if active.is_none() || driver.is_closing() {
                 return Err(Error::Denied("original clock driver unavailable"));
             }
-            let result = change()?;
+            let (result, registered) = change()?;
             drop(active);
-            // Cancellation cannot move the next deadline earlier.
-            if start_timer {
+            if registered {
                 driver.source_job_changed();
             }
             return Ok(result);
@@ -925,10 +988,11 @@ impl Router {
     ) -> Result<usize> {
         let inputs = self
             .store
-            .legacy_event_inputs_for_recipient(canonical_agent_ref, 32)?;
+            .pending_translated_event_wakes(live.owner.bound_peer_scope().0, canonical_agent_ref)?;
         let mut pending = 0usize;
-        for input in inputs {
-            match live.owner.admit_event_input(&input) {
+        for input in &inputs {
+            self.require_event_recipient(canonical_agent_ref, live)?;
+            match live.owner.admit_event_input(input) {
                 Ok((view, _)) if view.state == aw_store::QueueState::Pending => {
                     pending += 1;
                 }
@@ -937,8 +1001,9 @@ impl Router {
                 Err(error) => return Err(error),
             }
         }
-        if signal {
+        if signal && pending != 0 {
             if let Some(wake) = live.wake.as_ref() {
+                self.require_event_recipient(canonical_agent_ref, live)?;
                 for _ in 0..pending {
                     wake.wake()?;
                 }
@@ -972,6 +1037,29 @@ impl Router {
             agent.project.as_str(),
             agent.agent.as_str(),
         )
+    }
+
+    fn status_origin<'a>(&self, ctx: &'a ToolContext) -> Result<&'a AgentExecutionBinding> {
+        let owner = ctx
+            .execution_owner
+            .as_ref()
+            .ok_or(Error::Denied("missing Job origin"))?;
+        let scope = ctx
+            .scope
+            .as_ref()
+            .ok_or(Error::Denied("missing Job invocation scope"))?;
+        if ctx.actor != self.actor
+            || ctx.identity.actor != ctx.actor
+            || scope.session_id != owner.session_id()
+            || scope.branch_id != owner.branch_id()
+            || ctx.source != ToolSource::trusted_host()
+            || ctx.effect != ToolEffect::Read
+        {
+            return Err(Error::Denied(
+                "Job snapshot differs from its trusted binding",
+            ));
+        }
+        Ok(owner)
     }
 
     fn current_agent(ctx: &ToolContext) -> Result<AgentRef> {
@@ -1454,7 +1542,9 @@ impl Router {
         let Ok((host, owner, authority)) = self.finite_host_for(store, caller, origin) else {
             return false;
         };
-        owner.bound_peer_scope().0 == caller
+        let (actor, _, _, _, epoch) = owner.bound_peer_scope();
+        actor == caller
+            && context.matches_agent_writer(epoch)
             && store
                 .authorize_agent_access_ref(
                     caller,
@@ -1756,20 +1846,6 @@ impl Router {
         )?))
     }
 
-    pub(crate) fn source_constructor_wake(
-        &self,
-        actor: &PrincipalId,
-        origin: &str,
-    ) -> Result<String> {
-        let live = self.live_owner(origin)?;
-        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
-        self.admit_subscription_wake(actor, origin, session, branch, true)?
-            .map(|admission| admission.authority_ref)
-            .ok_or(Error::Denied(
-                "creator wake requires a current bounded wake capability",
-            ))
-    }
-
     pub(crate) fn event_subscription_wake(
         &self,
         actor: &PrincipalId,
@@ -1786,23 +1862,52 @@ impl Router {
         }
     }
 
-    fn admit_subscription_wake(
+    /// Capture only: the original Store installs the grant with the rule.
+    pub(crate) fn select_event_wake(
         &self,
         actor: &PrincipalId,
         canonical: &str,
-        session: &str,
-        branch: &str,
-        constructor: bool,
-    ) -> Result<Option<AgentWakeRecipient>> {
-        let live = self
-            .owners
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
-            .get(canonical)
-            .cloned();
-        let Some(live) = live else {
+    ) -> Result<Option<aw_store::EventWake>> {
+        let Some(live) = self.live_owner_optional(canonical)? else {
             return Ok(None);
         };
+        self.select_routed_wake(actor, canonical, &live, false)
+    }
+
+    fn select_routed_wake(
+        &self,
+        actor: &PrincipalId,
+        canonical: &str,
+        live: &LiveOwner,
+        constructor: bool,
+    ) -> Result<Option<aw_store::EventWake>> {
+        let receipt = match self.select_wake(actor, canonical, live, constructor) {
+            Ok(Some((_, receipt))) => receipt,
+            Ok(None) => return Ok(None),
+            Err(Error::Denied(_)) if !constructor => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.require_event_recipient(canonical, live)?;
+        let admissions = self.wake_admissions.lock().map_err(|_| REGISTRY_POISONED)?;
+        if !admissions.contains_key(&receipt.authority_ref)
+            && admissions.len() >= self.finite_capacity.clamp(64, 8_192)
+        {
+            return Err(Error::Limit("Agent wake admission registry is full"));
+        }
+        Ok(Some(aw_store::EventWake::Selected {
+            admission: Box::new(receipt),
+            writer_epoch: live.owner.bound_peer_scope().4,
+        }))
+    }
+
+    fn select_wake(
+        &self,
+        actor: &PrincipalId,
+        canonical: &str,
+        live: &LiveOwner,
+        constructor: bool,
+    ) -> Result<Option<(WakeAdmission, aw_store::AgentJobWakeAdmission)>> {
+        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
         if live.wake.is_none() {
             return Ok(None);
         }
@@ -1840,29 +1945,52 @@ impl Router {
             authority,
         };
         let source = admission.authority.source();
-        self.store
-            .store_agent_job_wake_admission(aw_store::AgentJobWakeAdmission {
-                recipient_ref: canonical.to_owned(),
-                actor: actor.as_str().to_owned(),
-                authority_ref: authority_ref.clone(),
-                session_id: session.to_owned(),
-                membership_epoch: access.grant_revision,
-                audience_epoch: access.acl_revision,
-                owner: access.owner,
-                access_generation: access.access_generation,
-                tool_name: admission.authority.name().to_owned(),
-                source_kind: source.kind_label().to_owned(),
-                source_id: source.id.clone(),
-                source_epoch: source.epoch,
-                execution_site: admission.authority.execution_site().to_owned(),
-                visible: admission.authority.visible(),
-                registry_revision: admission
-                    .authority
-                    .visible()
-                    .then(|| admission.authority.registry_revision()),
-                authority_revision: admission.authority.authority_revision(),
-                effect: admission.authority.effect_label().to_owned(),
-            })?;
+        let receipt = aw_store::AgentJobWakeAdmission {
+            recipient_ref: canonical.to_owned(),
+            actor: actor.as_str().to_owned(),
+            authority_ref: authority_ref.clone(),
+            session_id: session.to_owned(),
+            membership_epoch: access.grant_revision,
+            audience_epoch: access.acl_revision,
+            owner: access.owner,
+            access_generation: access.access_generation,
+            tool_name: admission.authority.name().to_owned(),
+            source_kind: source.kind_label().to_owned(),
+            source_id: source.id.clone(),
+            source_epoch: source.epoch,
+            execution_site: admission.authority.execution_site().to_owned(),
+            visible: admission.authority.visible(),
+            registry_revision: admission
+                .authority
+                .visible()
+                .then(|| admission.authority.registry_revision()),
+            authority_revision: admission.authority.authority_revision(),
+            effect: admission.authority.effect_label().to_owned(),
+        };
+        Ok(Some((admission, receipt)))
+    }
+
+    fn admit_subscription_wake(
+        &self,
+        actor: &PrincipalId,
+        canonical: &str,
+        session: &str,
+        branch: &str,
+        constructor: bool,
+    ) -> Result<Option<AgentWakeRecipient>> {
+        let Some(live) = self.live_owner_optional(canonical)? else {
+            return Ok(None);
+        };
+        let (_, s, b, _, _) = live.owner.bound_peer_scope();
+        if s != session || b != branch {
+            return Err(Error::Denied("wake recipient changed"));
+        }
+        let Some((admission, receipt)) = self.select_wake(actor, canonical, &live, constructor)?
+        else {
+            return Ok(None);
+        };
+        let authority_ref = receipt.authority_ref.clone();
+        self.store.store_agent_job_wake_admission(receipt)?;
         let mut admissions = self
             .wake_admissions
             .lock()
@@ -2298,7 +2426,7 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
             let turn = aw_control::TurnRef::new(reference.parent_turn_ref())
                 .map_err(|_| FINITE_UNAVAILABLE)?;
             let publication = self.own_finite_publication(store, context, &turn, stop)?;
-            let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+            let (site, epoch) = publication.control_scope()?;
             let authority = store.finite_send_authority(caller, origin, reference)?;
             publication
                 .owner
@@ -2387,7 +2515,7 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         let turn = aw_control::TurnRef::new(request.node.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
         let publication = self.own_finite_publication(store, context, &turn, stop)?;
-        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
+        let (site, epoch) = publication.control_scope()?;
         let authority = store.finite_output_authority(caller, origin, &request.node)?;
         let grant = publication
             .host
@@ -2500,8 +2628,8 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         let turn = aw_control::TurnRef::new(request.target.parent_turn_ref())
             .map_err(|_| FINITE_UNAVAILABLE)?;
         let publication = self.own_finite_publication(store, context, &turn, stop)?;
-        let (_, _, _, site, epoch) = publication.owner.bound_peer_scope();
         if !for_ack {
+            let site = publication.owner.bound_peer_scope().3;
             return publication.host.read_finite_page(
                 &publication.authority,
                 caller,
@@ -2517,6 +2645,7 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
             );
         }
 
+        let (site, epoch) = publication.control_scope()?;
         let origin = context.current_agent_ref();
         let authority = store.finite_output_authority(caller, origin, &request.target)?;
         let grant = publication
@@ -3068,25 +3197,7 @@ impl AgentJobRouter for Router {
     }
 
     fn source_leaf_version(&self, ctx: &ToolContext, reference: &str) -> Result<String> {
-        let owner = ctx
-            .execution_owner
-            .as_ref()
-            .ok_or(Error::Denied("missing Job origin"))?;
-        let scope = ctx
-            .scope
-            .as_ref()
-            .ok_or(Error::Denied("missing Job invocation scope"))?;
-        if ctx.actor != self.actor
-            || ctx.identity.actor != ctx.actor
-            || scope.session_id != owner.session_id()
-            || scope.branch_id != owner.branch_id()
-            || ctx.source != ToolSource::trusted_host()
-            || ctx.effect != ToolEffect::Read
-        {
-            return Err(Error::Denied(
-                "source Job differs from trusted list binding",
-            ));
-        }
+        let owner = self.status_origin(ctx)?;
         let source = Self::source_reference(ctx, reference)?
             .ok_or(Error::Denied("invalid source Job ref"))?;
         let outcome = self.store.observation_read(
@@ -3117,25 +3228,7 @@ impl AgentJobRouter for Router {
         wait_ms: u64,
     ) -> AgentJobFuture<'a> {
         Box::pin(async move {
-            let owner = ctx
-                .execution_owner
-                .as_ref()
-                .ok_or(Error::Denied("missing Job origin"))?;
-            let scope = ctx
-                .scope
-                .as_ref()
-                .ok_or(Error::Denied("missing Job invocation scope"))?;
-            if ctx.actor != self.actor
-                || ctx.identity.actor != ctx.actor
-                || scope.session_id != owner.session_id()
-                || scope.branch_id != owner.branch_id()
-                || ctx.source != ToolSource::trusted_host()
-                || ctx.effect != ToolEffect::Read
-            {
-                return Err(Error::Denied(
-                    "Job snapshot differs from its trusted binding",
-                ));
-            }
+            self.status_origin(ctx)?;
             let target = if let Some(source) = Self::source_reference(ctx, reference)? {
                 aw_control::JobTarget::Source(source)
             } else {
@@ -3197,6 +3290,7 @@ impl AgentJobRouter for Router {
 
     fn get<'a>(&'a self, ctx: &'a ToolContext, request: AgentJobGet) -> AgentJobFuture<'a> {
         Box::pin(async move {
+            let origin = self.status_origin(ctx)?;
             let Some(target) = self.resolve(ctx, &request.reference)? else {
                 return Ok(None);
             };
@@ -3209,10 +3303,6 @@ impl AgentJobRouter for Router {
             if let Some(mut revision) = self.observe_revision(binding, snapshot.0, should_wait)? {
                 // Store commits include authority changes without an Agent rev.
                 // The original router also signals live transitions and retirement.
-                let origin = ctx
-                    .execution_owner
-                    .as_ref()
-                    .ok_or(Error::Denied("missing Jobs origin"))?;
                 let agent_ref = binding.canonical_ref();
                 let store = self.store.agent_revision_watch(
                     &ctx.actor,
@@ -3225,7 +3315,7 @@ impl AgentJobRouter for Router {
                 loop {
                     tokio::select! {
                         biased;
-                        _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
+                        _ = ctx.cancelled() => return Err(Error::Cancelled),
                         result = &mut store => { result?; break; }
                         changed = revision.changed() => {
                             if changed.is_err() || self.revision(binding)? != baseline {
@@ -3365,29 +3455,36 @@ impl AgentJobRouter for Router {
             // Restart/recovery seam: accepted compatibility EventInputs are
             // durable before ActorQueue projection. Reconcile the current live
             // Agent on every factual source wake without inventing a worker.
-            self.reconcile_legacy_event_inputs(canonical_agent_ref, true)?;
+            let mut first_error = self
+                .reconcile_legacy_event_inputs(canonical_agent_ref, true)
+                .err();
             self.notify_event_subscribers();
 
             // Post-cutover v36 rules are exact DL-200 subscriptions. Drive only
             // those compatibility subjects from this existing source-transition
             // wake point; generic Event subscriptions keep their normal lower
             // scheduler seam.
-            let targets = self.store.legacy_event_delivery_targets_for_agent(
+            let targets = self.store.translated_event_wake_rules_for_agent(
                 &binding.session_id,
                 &binding.branch_id,
                 4096,
             )?;
-            for (recipient_ref, subject) in targets {
-                let _ = self
-                    .store
-                    .event_subscription_deliver(&recipient_ref, &subject, 16)?;
-                // EventInput is the durable fact. ActorQueue is only Agent input
-                // custody, projected after admission and reconstructible after a
-                // crash from unconsumed compatibility inputs.
-                self.reconcile_legacy_event_inputs(&recipient_ref, true)?;
+            // Rules are ordered by recipient. Project accepted Inputs once
+            // per owner, even if another rule changed during catch-up.
+            for rules in targets.chunk_by(|a, b| a.recipient_ref == b.recipient_ref) {
+                for rule in rules {
+                    if let Err(error) = self.store.catch_up_event_wake(rule, 16) {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                if let Err(error) =
+                    self.reconcile_legacy_event_inputs(&rules[0].recipient_ref, true)
+                {
+                    first_error.get_or_insert(error);
+                }
             }
             self.publish_revision(&binding)?;
-            Ok(())
+            first_error.map_or(Ok(()), Err)
         })
     }
 
@@ -3421,22 +3518,20 @@ impl AgentJobRouter for Router {
                     "Job cancellation differs from its trusted binding",
                 ));
             }
-            let origin = aw_control::AgentRef::new(owner.canonical_ref())
-                .map_err(|_| Error::Denied("invalid Job origin"))?;
-            let context = aw_host::CallContext::from_trusted_host(
-                &ctx.actor,
-                origin.as_str(),
-                origin.project_ref(),
-            )?;
             let key = aw_control::tool_arguments::invocation_key(
                 aw_control::Method::JobsCancel,
                 ctx.turn_id,
                 &ctx.call_id,
             );
             ctx.check_cancellation()?;
-            let receipt = aw_host::Service::from_store(self.store.clone())
-                .jobs()
-                .cancel_source(&context, key.as_str(), &source, rev.map(Into::into))?;
+            let receipt = self.store.model_source_job_cancel(
+                &ctx.actor,
+                owner,
+                ctx.turn_id,
+                &source,
+                &key,
+                rev,
+            )?;
             let mut value = serde_json::to_value(receipt)
                 .map_err(|_| Error::Protocol("invalid cancellation receipt"))?;
             value["operation_key"] = key.as_str().into();
@@ -3467,19 +3562,21 @@ impl AgentJobRouter for Router {
                             ))
                         }
                     };
-                    let revision = self.revision(&binding)?;
                     if relation.state != "running" {
+                        let snapshot = self.store.agent_get(&ctx.actor, &canonical)?;
+                        let state = match snapshot.lifecycle {
+                            aw_store::AgentLifecycle::Closed => "closed",
+                            aw_store::AgentLifecycle::Closing => "closing",
+                            aw_store::AgentLifecycle::Open => {
+                                return Err(Error::Conflict("Agent delegation is not running"))
+                            }
+                        };
                         return Ok(Some(ToolOutput::text(format!(
-                            "{canonical} agent closed rev={revision} unchanged"
+                            "{canonical} agent {state} rev={} unchanged",
+                            snapshot.rev
                         ))));
                     }
                     self.authorize_parent_agent_control(ctx, &relation)?;
-                    if request
-                        .revision
-                        .is_some_and(|expected| expected != revision)
-                    {
-                        return Err(Error::Conflict("stale Agent revision"));
-                    }
                     let scope = ctx.scope.as_ref().expect("authorized parent scope");
                     let mut hash = Sha256::new();
                     hash.update(b"aw-jobs-close-related-agent-v1\0");
@@ -3494,19 +3591,19 @@ impl AgentJobRouter for Router {
                         hash.update(part);
                     }
                     let request_id = format!("ac_{:x}", hash.finalize());
-                    self.store.request_subagent_close(
+                    let signal = self.select_live_close(&canonical);
+                    if self.store.admit_subagent_close_for_turn(
                         &self.actor,
                         &binding.session_id,
                         &binding.branch_id,
                         &request_id,
-                    )?;
-                    self.retire_wake_recipient(&canonical)?;
-                    let live = self.live_owner(&canonical)?;
-                    let wake = live.wake.as_ref().ok_or(Error::Denied(
-                        "delegated Agent has no live close controller",
-                    ))?;
-                    wake.close()?;
-                    self.publish_revision(&binding)?;
+                        ctx.turn_id,
+                        request.revision,
+                    )? {
+                        self.retire_wake_recipient(&canonical)?;
+                        signal?()?;
+                        self.publish_revision(&binding)?;
+                    }
                     let revision = self.revision(&binding)?;
                     Ok(Some(ToolOutput::text(format!(
                         "{canonical} agent closing rev={revision} control={request_id}"
@@ -3744,6 +3841,25 @@ mod tests {
                 .state,
             aw_store::SourceJobState::Waiting
         );
+        let mut cancel = ctx.clone();
+        cancel.effect = ToolEffect::Control;
+        cancel.turn_id = 2;
+        assert!(router.cancel_source(&cancel, &job, None).await.is_err());
+        cancel.turn_id = 1;
+        let reply = router
+            .cancel_source(&cancel, &job, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        store.agent_request_close(&actor, &origin, None).unwrap();
+        let replay = router
+            .cancel_source(&cancel, &job, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.content, replay.content);
+        cancel.call_id = "late".into();
+        assert!(router.cancel_source(&cancel, &job, None).await.is_err());
     }
 
     struct SubscribeTool;
@@ -3964,13 +4080,61 @@ mod tests {
             enabled: true,
             once: true,
         };
-        let grant = router
-            .event_subscription_wake(&actor, &recipient)
+        let select = || router.select_event_wake(&actor, &recipient);
+        let Some(aw_store::EventWake::Selected {
+            mut admission,
+            writer_epoch,
+        }) = select().unwrap()
+        else {
+            panic!("missing automatic recipient");
+        };
+        let grant = admission.authority_ref.clone();
+        let routed = |key, wake| {
+            store.host_events_subscribe_routed(&actor, recipient.as_str().into(), key, &req, || {
+                Ok(wake)
+            })
+        };
+        assert!(store.agent_job_wake_admission(&grant).unwrap().is_none());
+        // A late rejection rolls back the new rule, automatic grant and key.
+        admission.membership_epoch += 1;
+        assert!(matches!(
+            routed(
+                "first",
+                Some(aw_store::EventWake::Selected {
+                    admission,
+                    writer_epoch
+                })
+            ),
+            Err(Error::Denied(_))
+        ));
+        assert!(store.agent_job_wake_admission(&grant).unwrap().is_none());
+        assert!(store
+            .events_subscriptions_list(&actor, &recipient, None, 8)
             .unwrap()
-            .unwrap();
-        store
-            .host_events_subscribe_with_wake(&actor, &recipient, "first", &req, Some(&grant))
-            .unwrap();
+            .is_empty());
+        assert!(routed("first", select().unwrap()).unwrap().changed);
+        assert!(store.agent_job_wake_admission(&grant).unwrap().is_some());
+        let Some(aw_store::EventWake::Selected {
+            mut admission,
+            writer_epoch,
+        }) = select().unwrap()
+        else {
+            panic!("missing automatic recipient");
+        };
+        // An active no-op must not replace the original wake grant.
+        admission.authority_ref = "jwa_not_installed".into();
+        assert!(
+            !routed(
+                "unchanged",
+                Some(aw_store::EventWake::Selected {
+                    admission,
+                    writer_epoch
+                })
+            )
+            .unwrap()
+            .changed
+        );
+        assert!(store.agent_job_wake_admission(&grant).unwrap().is_some());
         drop(router);
         for key in ["ready-1", "ready-2"] {
             store
@@ -4005,6 +4169,37 @@ mod tests {
         let queued = store.actor_queue_list(&actor, &s.id).unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].request.request_id, accepted.ready_inputs[0]);
+
+        // One full 32-candidate scan yields only one Input: self-delivery
+        // is suppressed. Its partial recovery page must not signal again
+        // while scanning the final candidate of this same wake.
+        let repeating = SubscribeEventsRequest {
+            subject: EventPattern::parse_absolute("d:*.i:*.p:*.a:*.e:#partial").unwrap(),
+            once: false,
+            ..req
+        };
+        store
+            .host_events_subscribe_with_wake(&actor, &recipient, "repeat", &repeating, Some(&grant))
+            .unwrap();
+        store
+            .events_publish(&actor, &source, "#partial", None)
+            .unwrap();
+        for _ in 0..31 {
+            store
+                .events_publish(&actor, &recipient, "#partial", None)
+                .unwrap();
+        }
+        store
+            .events_publish(&actor, &source, "#partial", None)
+            .unwrap();
+        for _ in 0..2 {
+            let before = wake.calls.load(Ordering::SeqCst);
+            restarted.reconcile_recipient_events(&recipient).unwrap();
+            // A later reconciliation may retry all three Pending signals:
+            // the original fulfilled one-shot and two ordinary Inputs.
+            assert_eq!(wake.calls.load(Ordering::SeqCst) - before, 3);
+            assert_eq!(store.actor_queue_list(&actor, &s.id).unwrap().len(), 3);
+        }
         drop(restarted);
         drop(service);
         drop(agent);
@@ -4193,7 +4388,7 @@ mod tests {
         let mut visible = reader.get_snapshot(&read_ctx, ".", Some(version), 5_000);
         assert_waiting(&mut visible).await;
         let get = |wait_ms| {
-            router.get(
+            reader.get(
                 &read_ctx,
                 AgentJobGet {
                     reference: ".".into(),
@@ -4384,19 +4579,45 @@ mod tests {
             }
             assert_eq!(state(reference), aw_store::SourceJobState::Completed);
         };
-        let receipt = router
-            .register_clock(&actor, &origin, "stdio-timer", &parent, 0, None)
-            .unwrap();
+        let context = aw_host::CallContext::from_trusted_host(
+            &actor,
+            &origin,
+            origin.rsplit_once("/a:").unwrap().0,
+        )
+        .unwrap()
+        .with_agent_state_writer_epoch(owner.bound_peer_scope().4);
+        let register = |context, key, at| {
+            router.register_source(
+                &store,
+                context,
+                key,
+                &parent,
+                &aw_store::SourceCondition::Alarm { at },
+                false,
+            )
+        };
+        let stale = context.with_agent_state_writer_epoch(owner.bound_peer_scope().4 + 1);
+        assert!(matches!(
+            register(stale, "stdio-timer", 0),
+            Err(Error::Conflict(_))
+        ));
+        assert!(store
+            .host_operation_get(&actor, &origin, "stdio-timer")
+            .unwrap()
+            .is_none());
+        let receipt = register(context, "stdio-timer", 0).unwrap();
         wait(&receipt.job_ref);
-        let later = router
-            .register_clock(&actor, &origin, "future", &parent, 4_000_000_000_000, None)
-            .unwrap();
+        let later = register(context, "future", 4_000_000_000_000).unwrap();
         let target = aw_control::SourceJobRef::new(&later.job_ref).unwrap();
         let stop = aw_control::OperationKey::new("stop-future").unwrap();
+        assert!(matches!(
+            router.cancel_clock(&store, stale, &stop, &target, Some(1)),
+            Err(Error::Conflict(_))
+        ));
         router.clear_live_owner_if(&origin, &owner).unwrap();
         assert!(!router.clock_available(&actor, &origin));
         assert!(router
-            .cancel_clock(&actor, &origin, &stop, &target, Some(1))
+            .cancel_clock(&store, context, &stop, &target, Some(1))
             .is_err());
         assert!(store
             .host_operation_get(&actor, &origin, stop.as_str())
@@ -4418,13 +4639,21 @@ mod tests {
         attach();
         assert_eq!(
             router
-                .cancel_clock(&actor, &origin, &stop, &target, Some(1))
+                .cancel_clock(&store, context, &stop, &target, Some(1))
                 .unwrap()
                 .state,
             aw_control::ControlState::Applied
         );
         assert_eq!(state(&later.job_ref), aw_store::SourceJobState::Cancelled);
         wait(&pending.job_ref);
+        let waiting = register(context, "on-close", 4_000_000_000_000).unwrap();
+        store.agent_request_close(&actor, &origin, None).unwrap();
+        assert_eq!(state(&waiting.job_ref), aw_store::SourceJobState::Cancelled);
+        assert_eq!(
+            register(context, "on-close", 4_000_000_000_000).unwrap(),
+            waiting
+        );
+        assert!(store.source_clock_delay(&actor, &origin).unwrap().is_none());
         assert!(tokio::runtime::Handle::try_current().is_err());
         router.clear_live_owner_if(&origin, &owner).unwrap();
     }

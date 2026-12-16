@@ -99,13 +99,7 @@ pub(crate) fn source_visibility(
         cache.insert(agent_ref.clone(), authority.clone());
         authority
     };
-    Ok(match authority {
-        EventAuthorization::Allow(access) => {
-            EventAuthorization::Allow(EventSourceEvidence { agent_ref, access })
-        }
-        EventAuthorization::Deny => EventAuthorization::Deny,
-        EventAuthorization::Unknown => EventAuthorization::Unknown,
-    })
+    Ok(authority.map(|access| EventSourceEvidence { agent_ref, access }))
 }
 
 pub(crate) fn candidate_envelope(candidate: &EventCandidate) -> Result<EventEnvelope> {

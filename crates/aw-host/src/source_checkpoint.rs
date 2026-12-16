@@ -24,7 +24,8 @@ use std::{
 
 mod capture;
 pub use capture::{
-    abandon_git_capture_exact, reconcile_retired_git, GitCheckpointCaptureHost, GitSourceFence,
+    abandon_git_capture_exact, reconcile_preflighted_git, reconcile_retired_git,
+    GitCheckpointCaptureHost, GitSourceFence,
 };
 
 /// Live, independently authorized, whole-layout physical/provider fence.
@@ -631,6 +632,14 @@ fn require_derive_layout(
     Ok(())
 }
 
+/// Aggregate observation, not a restore grant or a cached health bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRetentionStatus {
+    Verified,
+    Damaged,
+}
+
 /// Uses the actual SourceDriver registered in the Store; no second driver
 /// registry, authority state, replay ledger or restore constructor.
 pub struct GitCheckpointRestoreHost<'a> {
@@ -643,15 +652,43 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         Self { store, driver }
     }
 
+    /// Inspect a live checkpoint without preparing or publishing a restore.
+    /// Require the entire approved set even when an early anchor is damaged.
+    pub fn verify_retention<'p, F: GitRestoreFence>(
+        &self,
+        caller: impl Into<aw_store::SourceCaller<'p>>,
+        request: &CheckpointRestoreRequest,
+        layout: &SessionBinding,
+        authorize: impl FnOnce(&SessionBinding, &SourceSet) -> Result<F>,
+    ) -> Result<GitRetentionStatus> {
+        let driver = self.store.source_driver(self.driver)?;
+        self.store.checkpoint_inspect_live_sources(
+            caller,
+            request,
+            layout,
+            |sources| authorize(layout, sources),
+            |sources, fence| {
+                let anchors = approved_anchors(sources, fence)?;
+                let mut status = GitRetentionStatus::Verified;
+                for (anchor, location) in anchors.iter().zip(fence.locations()) {
+                    if !driver.has_restore_retention(location, anchor)? {
+                        status = GitRetentionStatus::Damaged;
+                    }
+                }
+                Ok(status)
+            },
+        )
+    }
+
     /// New captured-source restore, or exact Applied replay. Layout selection
     /// and independent approval are not consulted on replay. The host selects
     /// an inert layout and authorizes the complete named set before Git reads
     /// or effects; the returned live guard spans the actual Store commit.
     /// Baseline versions are selected explicitly by restore_versioned_baseline.
     /// Non-Git SourceSets require their own host route.
-    pub fn restore<F: GitRestoreFence>(
+    pub fn restore<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         request: &CheckpointRestoreRequest,
         request_id: &str,
         execution_site: &str,
@@ -659,7 +696,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SessionBinding, &SourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
         self.restore_selected(
-            actor,
+            actor.into(),
             request,
             request_id,
             execution_site,
@@ -672,9 +709,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// destination baseline. Selection is read-only and occurs only for new
     /// work. The host owns retention of every chosen version and current
     /// destination policy; this never captures or alters the checkpoint.
-    pub fn restore_versioned_baseline<F: GitRestoreFence>(
+    pub fn restore_versioned_baseline<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         request: &CheckpointRestoreRequest,
         request_id: &str,
         execution_site: &str,
@@ -682,7 +719,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SessionBinding, &SourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
         self.restore_selected(
-            actor,
+            actor.into(),
             request,
             request_id,
             execution_site,
@@ -696,16 +733,16 @@ impl<'a> GitCheckpointRestoreHost<'a> {
 
     fn restore_selected<F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        caller: aw_store::SourceCaller<'_>,
         request: &CheckpointRestoreRequest,
         request_id: &str,
         execution_site: &str,
         select: impl FnOnce() -> Result<(SessionBinding, Option<SourceSet>)>,
         authorize: impl FnOnce(&SessionBinding, &SourceSet) -> Result<F>,
     ) -> Result<CheckpointRestoreResult> {
-        if let Some(result) = self
-            .store
-            .checkpoint_replay_restore(actor, request, request_id)?
+        if let Some(result) =
+            self.store
+                .checkpoint_replay_restore(caller.actor(), request, request_id)?
         {
             return Ok(result);
         }
@@ -713,7 +750,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         let driver = self.store.source_driver(self.driver)?;
         let mut fence = None;
         let prepared = self.store.checkpoint_prepare_restore_with_layout(
-            actor,
+            caller,
             request,
             CheckpointRestoreLayout {
                 binding: &layout,
@@ -843,21 +880,13 @@ impl<'a> GitCheckpointRestoreHost<'a> {
                 fence.as_ref().expect("approved"),
             )
         };
-        let inspected = match request {
-            Some(request) => {
-                let prepared = self
-                    .store
-                    .checkpoint_recover_restore_exact(actor, request, request_id, selection)?
-                    .ok_or(Error::Conflict(
-                        "checkpoint restore candidate already reconciled",
-                    ))?;
-                prepared.revalidate(layout)?;
-                prepared.inspect(inspector)
-            }
-            None => self
-                .store
-                .checkpoint_inspect_restore(actor, request_id, inspector),
-        }?;
+        let prepared = self.store.checkpoint_resume_restore(
+            actor,
+            request_id,
+            layout,
+            request.map(|request| (request, selection.baseline)),
+        )?;
+        let inspected = prepared.inspect(inspector)?;
         self.publish(
             inspected,
             layout,
@@ -967,16 +996,16 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// Standalone fresh Sandbox from independently retained Project
     /// baseline versions. Same materialization planning, execution and
     /// publication proofs as checkpoint restore, but no Agent/history.
-    pub fn create_sandbox_from_baseline<F: GitRestoreFence>(
+    pub fn create_sandbox_from_baseline<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         project_ref: &str,
         request_id: &str,
         select: impl FnOnce() -> Result<(SessionBinding, SourceSet)>,
         authorize: impl FnOnce(&SessionBinding, &SourceSet) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.create_sandbox_selected(
-            actor,
+            actor.into(),
             project_ref,
             None,
             request_id,
@@ -1009,7 +1038,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SessionBinding, &[VersionedSourceBinding]) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.derive_sandbox_in(
-            actor,
+            actor.into(),
             project_ref,
             parent,
             request_id,
@@ -1021,9 +1050,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
 
     /// Independently approved exact current parent revision.
     #[allow(clippy::too_many_arguments)]
-    pub fn derive_sandbox_exact<F: GitRestoreFence>(
+    pub fn derive_sandbox_exact<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         project_ref: &str,
         parent: &str,
         request_id: &str,
@@ -1032,7 +1061,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SessionBinding, &[VersionedSourceBinding]) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.derive_sandbox_in(
-            actor,
+            actor.into(),
             project_ref,
             parent,
             request_id,
@@ -1045,7 +1074,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     #[allow(clippy::too_many_arguments)]
     fn derive_sandbox_in<F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: aw_store::SourceCaller<'_>,
         project_ref: &str,
         parent: &str,
         request_id: &str,
@@ -1076,9 +1105,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// only the original result; cold recovery uses resume_sandbox_derive_exact.
     /// No review or stored receipt is an independent physical grant.
     #[allow(clippy::too_many_arguments)]
-    pub fn derive_reviewed_sandbox_exact<F: GitRestoreFence>(
+    pub fn derive_reviewed_sandbox_exact<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         project_ref: &str,
         parent: &str,
         request_id: &str,
@@ -1088,7 +1117,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SessionBinding, &[VersionedSourceBinding]) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.create_sandbox_selected(
-            actor,
+            actor.into(),
             project_ref,
             Some(parent),
             request_id,
@@ -1107,7 +1136,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     #[allow(clippy::too_many_arguments)]
     fn create_sandbox_selected<'b, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: aw_store::SourceCaller<'_>,
         project_ref: &str,
         from: Option<&str>,
         request_id: &str,
@@ -1276,20 +1305,15 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             let driver = registry.get(self.driver)?;
             inspect(&driver, input, sources, approval)
         };
-        let inspected = match selection {
-            Some(selection) => self.store.sandbox_inspect_create_exact(
-                actor,
-                project_ref,
-                request_id,
-                layout,
-                selection,
-                inspector,
-            ),
-            None => {
-                self.store
-                    .sandbox_inspect_create(actor, project_ref, from, request_id, inspector)
-            }
-        }?;
+        let prepared = self.store.sandbox_resume_create(
+            actor,
+            project_ref,
+            from,
+            request_id,
+            layout,
+            selection,
+        )?;
+        let inspected = prepared.inspect(inspector)?;
         self.publish_sandbox(
             inspected,
             layout,
@@ -1384,9 +1408,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// Attach one independently retained version to an unused Sandbox or
     /// existing managed layout with one held, quiescent Agent. One live
     /// fence protects the old+incoming layout; restore is Prepared before use.
-    pub fn attach_sandbox_source<F: GitRestoreFence>(
+    pub fn attach_sandbox_source<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
@@ -1394,7 +1418,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SandboxAttachment) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.materialize_sandbox_source(
-            actor,
+            actor.into(),
             sandbox,
             expected_rev,
             request_id,
@@ -1407,9 +1431,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// final publication. A bound layout requires one isolated held Agent.
     /// Independent authority must exclude physical users and permit disposal
     /// of the exact unchanged old materialization and the incoming version.
-    pub fn replace_sandbox_source<F: GitRestoreFence>(
+    pub fn replace_sandbox_source<'p, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
@@ -1417,7 +1441,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         authorize: impl FnOnce(&SandboxAttachment) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
         self.materialize_sandbox_source(
-            actor,
+            actor.into(),
             sandbox,
             expected_rev,
             request_id,
@@ -1428,13 +1452,14 @@ impl<'a> GitCheckpointRestoreHost<'a> {
 
     fn materialize_sandbox_source<F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        caller: aw_store::SourceCaller<'_>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
         selection: (SourceAnchor, bool),
         authorize: impl FnOnce(&SandboxAttachment) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
+        let actor = caller.actor();
         let (anchor, replace) = selection;
         let replay = if replace {
             self.store.sandbox_replay_replacement(
@@ -1466,7 +1491,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         };
         let prepared = if replace {
             self.store.sandbox_prepare_replacement(
-                actor,
+                caller,
                 sandbox,
                 expected_rev,
                 request_id,
@@ -1475,7 +1500,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
             )?
         } else {
             self.store.sandbox_prepare_attachment(
-                actor,
+                caller,
                 sandbox,
                 expected_rev,
                 request_id,
@@ -1559,27 +1584,13 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         request: Option<SandboxMaterializationRequest<'_>>,
         authorize: impl FnOnce(&SandboxAttachment, &PreparedSourceOperation) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
-        let prepared = match request {
-            Some(request) => self
-                .store
-                .sandbox_recover_attachment_exact(actor, sandbox, request_id, request),
-            None => self
-                .store
-                .sandbox_recover_attachment(actor, sandbox, request_id),
-        }?;
-        let authorized = (|| {
-            if prepared.observation().replaced().is_none() {
-                return Err(Error::Denied("not a replacement"));
-            }
-            authorize(prepared.observation(), prepared.source())
-        })();
-        let fence = match authorized {
-            Ok(fence) => fence,
-            Err(error) => {
-                prepared.mark_unknown()?;
-                return Err(error);
-            }
-        };
+        let (prepared, fence) =
+            self.recover_attachment(actor, sandbox, request_id, request, |attachment, source| {
+                if attachment.replaced().is_none() {
+                    return Err(Error::Denied("not a replacement"));
+                }
+                authorize(attachment, source)
+            })?;
         let result = (|| {
             prepared.revalidate()?;
             let attachment = prepared.observation();
@@ -1625,28 +1636,31 @@ impl<'a> GitCheckpointRestoreHost<'a> {
         request: Option<SandboxMaterializationRequest<'_>>,
         authorize: impl FnOnce(&SandboxAttachment, &PreparedSourceOperation) -> Result<F>,
     ) -> Result<SandboxSnapshot> {
-        let mut fence = None;
-        let inspect = |registry: &aw_agent_core::SourceDriverRegistryReader,
-                       attachment: &SandboxAttachment,
-                       prepared: &PreparedSourceOperation| {
-            fence = Some(authorize(attachment, prepared)?);
-            let approval = fence.as_ref().expect("approved");
-            let driver = registry.get(self.driver)?;
-            verify_attachment(&driver, attachment, prepared, approval)?;
-            driver.inspect_restore(prepared)
-        };
-        let inspected = match request {
-            Some(request) => self
-                .store
-                .sandbox_inspect_attachment_exact(actor, sandbox, request_id, request, inspect),
-            None => self
-                .store
-                .sandbox_inspect_attachment(actor, sandbox, request_id, inspect),
-        }?;
-        self.publish_attachment(
-            inspected,
-            &fence.expect("successful attachment inspection called inspector"),
-        )
+        let (prepared, fence) =
+            self.recover_attachment(actor, sandbox, request_id, request, authorize)?;
+        self.inspect_and_publish_attachment(prepared, &fence)
+    }
+
+    // Both inspection for publication and explicit continuation require
+    // the original writer and the full destination set before physical approval.
+    fn recover_attachment<F: GitRestoreFence>(
+        &self,
+        actor: &PrincipalId,
+        sandbox: &str,
+        request_id: &str,
+        request: Option<SandboxMaterializationRequest<'_>>,
+        authorize: impl FnOnce(&SandboxAttachment, &PreparedSourceOperation) -> Result<F>,
+    ) -> Result<(PreparedSandboxAttachment<'_>, F)> {
+        let prepared = self
+            .store
+            .sandbox_resume_attachment(actor, sandbox, request_id, request)?;
+        match authorize(prepared.observation(), prepared.source()) {
+            Ok(fence) => Ok((prepared, fence)),
+            Err(error) => {
+                prepared.mark_unknown()?;
+                Err(error)
+            }
+        }
     }
 
     fn publish_attachment<F: GitRestoreFence>(
@@ -1733,9 +1747,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     /// source-only boundary. The protected named parent remains the same layout
     /// after removal, including final-source removal. The fence covers
     /// every retained source and its backing, never just a target path.
-    pub fn release_sandbox_source<'r, F: GitRestoreFence>(
+    pub fn release_sandbox_source<'p, 'r, F: GitRestoreFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         sandbox: &str,
         name: &SourceName,
         intent: impl Into<SandboxReleaseIntent<'r>>,
@@ -1804,7 +1818,7 @@ impl<'a> GitCheckpointRestoreHost<'a> {
     ) -> Result<SandboxSnapshot> {
         reconcile_closed_with(
             self.store,
-            actor,
+            actor.into(),
             sandbox,
             None,
             || self.store.source_driver(self.driver),
@@ -1815,9 +1829,9 @@ impl<'a> GitCheckpointRestoreHost<'a> {
 
 /// Exact closed Sandbox cleanup using the installed driver only for live
 /// retained custody. No activation or source effect on settled replay.
-pub fn reconcile_closed_git_sandbox<F: GitRestoreFence>(
+pub fn reconcile_closed_git_sandbox<'p, F: GitRestoreFence>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    actor: impl Into<aw_store::SourceCaller<'p>>,
     sandbox: &str,
     expected_rev: u64,
     authorize: impl FnOnce(
@@ -1828,7 +1842,7 @@ pub fn reconcile_closed_git_sandbox<F: GitRestoreFence>(
 ) -> Result<SandboxSnapshot> {
     reconcile_closed_with(
         store,
-        actor,
+        actor.into(),
         sandbox,
         Some(expected_rev),
         || {
@@ -1843,7 +1857,7 @@ pub fn reconcile_closed_git_sandbox<F: GitRestoreFence>(
 
 fn reconcile_closed_with<F: GitRestoreFence>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    caller: aw_store::SourceCaller<'_>,
     sandbox: &str,
     expected_rev: Option<u64>,
     resolve: impl FnOnce() -> Result<std::sync::Arc<GitSourceDriver>>,
@@ -1854,12 +1868,12 @@ fn reconcile_closed_with<F: GitRestoreFence>(
     ) -> Result<F>,
 ) -> Result<SandboxSnapshot> {
     store.sandbox_reconcile_closed_sources_fenced(
-        actor,
+        caller,
         sandbox,
         expected_rev,
         |snapshot, bindings| {
-            let prepared =
-                store.sandbox_materialization_preparations(actor, &snapshot.canonical_ref)?;
+            let prepared = store
+                .sandbox_materialization_preparations(caller.actor(), &snapshot.canonical_ref)?;
             let fence = authorize(snapshot, bindings, &prepared)?;
             let driver = resolve()?;
             verify_managed_materializations(&driver, snapshot, bindings, &prepared, &fence)?;
@@ -2437,8 +2451,26 @@ mod tests {
         let destination = root.join("restored");
         private_dir(&destination);
         let host = GitCheckpointRestoreHost::new(&store, &driver);
+        let check = CheckpointRestoreRequest {
+            task: None,
+            ..request.clone()
+        };
+        let verify = |locations| {
+            host.verify_retention(&actor, &check, &layout(&destination), |_, _| {
+                Ok(fence(locations, 2))
+            })
+        };
         let mut incomplete = locations(&destination);
         incomplete.pop();
+        assert!(verify(incomplete.clone()).is_err());
+        let mut wrong = locations(&destination);
+        wrong[1].repository = wrong[0].repository.clone();
+        wrong[1].repository_identity = wrong[0].repository_identity;
+        assert!(verify(wrong).is_err());
+        assert_eq!(
+            verify(locations(&destination)).unwrap(),
+            GitRetentionStatus::Verified
+        );
         // Fixture policy selects these independently retained versions via
         // the real authorized restore observation, never fabricated anchors.
         let mut baseline = None;
@@ -2538,6 +2570,15 @@ mod tests {
         let host = GitCheckpointRestoreHost::new(&store, &previous);
         let other = root.join("wrong");
         private_dir(&other);
+        assert!(matches!(
+            host.resume::<Fence<'_>>(
+                &actor,
+                "fixture:restore",
+                &layout(&other),
+                |_, _, _| panic!("wrong restore destination reached physical approval"),
+            ),
+            Err(Error::Conflict(_))
+        ));
         assert!(host
             .resume(
                 &actor,
@@ -2958,8 +2999,36 @@ mod tests {
             )
             .is_err());
         drop(missing);
+        // A lower cap blocks publication, not custody. A later compatible
+        // owner must still be able to inspect these same two checkouts.
+        let lowered = SourceSetLimit::new(1).unwrap();
+        let limited = SessionStore::open_with_sources(&state, registry.clone(), lowered).unwrap();
+        assert!(matches!(
+            GitCheckpointRestoreHost::new(&limited, &driver)
+                .resume_sandbox_create_exact::<Fence<'_>>(
+                    &actor,
+                    &project,
+                    request_id,
+                    &layout(&standalone_root),
+                    SandboxRecoverySelection::Baseline(&baseline),
+                    |_, _, _| panic!("oversized baseline reached physical approval"),
+                ),
+            Err(Error::Limit(_))
+        ));
+        drop(limited);
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
+        assert!(matches!(
+            host.resume_sandbox_create::<Fence<'_>>(
+                &actor,
+                &project,
+                None,
+                request_id,
+                &layout(&other),
+                |_, _, _| panic!("wrong baseline destination reached physical approval"),
+            ),
+            Err(Error::Conflict(_))
+        ));
         let standalone = host
             .resume_sandbox_create(
                 &actor,
@@ -3680,6 +3749,25 @@ mod tests {
             )
             .is_err());
         drop(missing);
+        // The new cap applies to the whole post-attachment layout, not
+        // just the single incoming descriptor. Keep the original claim.
+        let limited = SessionStore::open_with_sources(&state, registry.clone(), lowered).unwrap();
+        assert!(matches!(
+            GitCheckpointRestoreHost::new(&limited, &driver)
+                .resume_sandbox_attachment::<Fence<'_>>(
+                    &actor,
+                    &reduced.canonical_ref,
+                    attachment_request,
+                    |_, _| panic!("oversized attachment reached physical approval"),
+                ),
+            Err(Error::Limit(_))
+        ));
+        assert_eq!(
+            limited.sandbox_get(&actor, &reduced.canonical_ref).unwrap(),
+            reduced
+        );
+        assert_eq!(fs::read(&sibling).unwrap(), b"independent sibling edits");
+        drop(limited);
         let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
         let host = GitCheckpointRestoreHost::new(&store, &driver);
         let child = host
@@ -4393,16 +4481,46 @@ mod tests {
                 &auto_request,
                 "fixture:ephemeral-baseline",
                 "local",
-                || Ok((layout(&ephemeral_root), ephemeral)),
+                || Ok((layout(&ephemeral_root), ephemeral.clone())),
                 |_, _| Ok(fence(locations(&ephemeral_root), 4))
             )
             .is_err());
         clear_failure();
         assert!(ephemeral_root.join("data/tracked").is_file());
-        host.abandon(&actor, "fixture:ephemeral-baseline", |_, _| {
-            Ok(fence(locations(&ephemeral_root), 4))
-        })
-        .unwrap();
+        // A lower new-admission limit cannot strand the exact two
+        // materializations already held by the unpublished restore.
+        drop(store);
+        let limited = SessionStore::open_with_sources(&state, registry.clone(), lowered).unwrap();
+        let limited_host = GitCheckpointRestoreHost::new(&limited, &driver);
+        let binding = layout(&ephemeral_root);
+        assert!(matches!(
+            limited_host.resume_exact::<Fence<'_>>(
+                &actor,
+                &auto_request,
+                "fixture:ephemeral-baseline",
+                CheckpointRestoreLayout {
+                    binding: &binding,
+                    baseline: Some(ephemeral.clone())
+                },
+                |_, _, _| panic!("oversized restore reached physical inspection"),
+            ),
+            Err(Error::Limit(_))
+        ));
+        limited_host
+            .abandon_exact(
+                &actor,
+                &auto_request,
+                "fixture:ephemeral-baseline",
+                CheckpointRestoreLayout {
+                    binding: &binding,
+                    baseline: Some(ephemeral),
+                },
+                |_, _| Ok(fence(locations(&ephemeral_root), 4)),
+            )
+            .unwrap();
+        drop(limited);
+        let store = SessionStore::open_with_sources(&state, registry.clone(), limit).unwrap();
+        let host = GitCheckpointRestoreHost::new(&store, &driver);
         assert!(fs::read_dir(&ephemeral_root).unwrap().next().is_none());
         assert!(store
             .checkpoint_get_metadata(&actor, &auto_request.checkpoint)

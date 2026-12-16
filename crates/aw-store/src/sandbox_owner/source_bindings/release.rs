@@ -128,6 +128,12 @@ pub(super) struct ManagedMutation {
     bound_agent: Option<(String, String)>,
 }
 
+impl ManagedMutation {
+    pub(super) fn source_set(&self) -> Result<SourceMutationSet> {
+        SourceMutationSet::from_binding_refs(self.bindings.iter().map(|b| &b.binding))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub struct SandboxSourceRelease {
     layout: ManagedMutation,
@@ -174,18 +180,20 @@ pub(super) fn prepare_id(sandbox: &str, source: &NamedPreparedSource, rev: u64) 
 
 pub(super) fn observe_managed_in(
     store: &SessionStore,
-    tx: &Transaction<'_>,
+    tx: &Connection,
     actor: &PrincipalId,
     sandbox: &str,
-    rev: u64,
+    expected_rev: Option<u64>,
 ) -> Result<ManagedMutation> {
     let key = sandbox_owner::parse_sandbox_ref(sandbox)?;
-    sandbox_owner::authorize_project(tx, actor, &key.project, true)?;
+    let writer = crate::resources::project::authorize_project_create(tx, actor, &key.project)?;
     let (snapshot, bindings) = retained_in(tx, sandbox)?;
-    if snapshot.rev != rev || snapshot.lifecycle != SandboxLifecycle::Open {
+    if expected_rev.is_some_and(|rev| snapshot.rev != rev)
+        || snapshot.lifecycle != SandboxLifecycle::Open
+    {
         return Err(Error::Conflict("Sandbox revision or lifecycle changed"));
     }
-    next_source_rev(rev)?;
+    next_source_rev(snapshot.rev)?;
     require_unshared_materializations_in(tx, &snapshot)?;
     let root = snapshot
         .tool_root
@@ -298,12 +306,11 @@ pub(super) fn observe_managed_in(
     for (binding, source) in bindings.iter().zip(&preparation) {
         super::require_binding(&registry, &binding.binding, Some(source))?;
     }
-    let writer_epoch = crate::workspace_writer::writer_row(tx, &key.project.project)?.writer_epoch;
     Ok(ManagedMutation {
         snapshot,
         bindings,
         preparations: preparation,
-        writer_epoch,
+        writer_epoch: writer.writer_epoch,
         bound_agent,
     })
 }
@@ -311,12 +318,14 @@ pub(super) fn observe_managed_in(
 fn observe_in(
     store: &SessionStore,
     tx: &Transaction<'_>,
-    actor: &PrincipalId,
+    caller: crate::SourceCaller<'_>,
     sandbox: &str,
     name: &SourceName,
     rev: u64,
 ) -> Result<SandboxSourceRelease> {
-    let layout = observe_managed_in(store, tx, actor, sandbox, rev)?;
+    let actor = caller.actor();
+    let layout = observe_managed_in(store, tx, actor, sandbox, Some(rev))?;
+    caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
     let selected = layout
         .bindings
         .iter()
@@ -377,13 +386,15 @@ impl SessionStore {
     /// A metadata-only change, replacement, another name or later
     /// revision cannot serve as its receipt. A later attachment is never
     /// touched. Only the current authorized redacted snapshot is returned.
-    pub fn sandbox_replay_source_release<'r>(
+    pub fn sandbox_replay_source_release<'p, 'r>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         sandbox: &str,
         name: &SourceName,
         intent: impl Into<SandboxReleaseIntent<'r>>,
     ) -> Result<Option<SandboxSnapshot>> {
+        let caller = caller.into();
+        let actor = caller.actor();
         let intent = intent.into();
         let expected_rev = intent.rev();
         if self.inner.mode != StoreMode::OwnerLock {
@@ -402,8 +413,6 @@ impl SessionStore {
         }
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        sandbox_owner::authorize_project(&tx, actor, &key.project, false)?;
-        let current = sandbox_owner::snapshot_row(&tx, sandbox)?;
         // A stale CAS alone cannot prove which transport request ran.
         // The keyed intent points to the exact original immutable release.
         let release = if let Some(setter) = intent.request_in(&tx, actor)? {
@@ -414,12 +423,20 @@ impl SessionStore {
                         "source removal request differs from original",
                     ))
                 }
-                None if current.rev == expected_rev => None,
-                None => return Err(Error::Conflict("no original keyed source removal")),
+                None => {
+                    // Fresh setters require the writer and exact live layout.
+                    // They cannot borrow a maintenance hazard.
+                    let target = observe_in(self, &tx, caller, sandbox, name, expected_rev)?;
+                    target.layout.source_set()?.require_unleased_in(&tx)?;
+                    db(tx.commit())?;
+                    return Ok(None);
+                }
             }
         } else {
             None
         };
+        sandbox_owner::authorize_project(&tx, actor, &key.project, false)?;
+        let current = sandbox_owner::snapshot_with_sources(&tx, sandbox)?;
         let result = if current.rev == expected_rev && release.is_none() {
             None
         } else {
@@ -442,7 +459,7 @@ impl SessionStore {
                     "no exact settled source release at the original revision",
                 ));
             }
-            Some(sandbox_owner::snapshot_with_sources(&tx, sandbox)?)
+            Some(current)
         };
         db(tx.commit())?;
         Ok(result)
@@ -455,15 +472,17 @@ impl SessionStore {
     /// claim. The caller reconciles only the original descriptor, with
     /// its physical/provider fence held through commit. Failed effects
     /// or publication retain the whole old binding set and hazard.
-    pub fn sandbox_release_source<'r, F>(
+    pub fn sandbox_release_source<'p, 'r, F>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         sandbox_ref: &str,
         name: &SourceName,
         intent: impl Into<SandboxReleaseIntent<'r>>,
         authorize: impl FnOnce(&SandboxSourceRelease) -> Result<F>,
         reconcile: impl FnOnce(&SandboxSourceRelease, &F) -> Result<()>,
     ) -> Result<SandboxSnapshot> {
+        let caller = caller.into();
+        let actor = caller.actor();
         if self.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied(
                 "source release requires the exclusive Store owner",
@@ -477,7 +496,7 @@ impl SessionStore {
         let intent = intent.into();
         let expected_rev = intent.rev();
         let observe =
-            |tx: &Transaction<'_>| observe_in(self, tx, actor, &sandbox, name, expected_rev);
+            |tx: &Transaction<'_>| observe_in(self, tx, caller, &sandbox, name, expected_rev);
         let (original, request) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -496,13 +515,7 @@ impl SessionStore {
                     "Sandbox source release changed during authorization",
                 ));
             }
-            let set = SourceMutationSet::from_binding_refs(
-                original
-                    .layout
-                    .bindings
-                    .iter()
-                    .map(|binding| &binding.binding),
-            )?;
+            let set = original.layout.source_set()?;
             let barrier = if let Some(id) = &request {
                 // A fresh setter cannot recover an existing hazard.
                 // Claim the request and all scopes in one transaction.
@@ -563,7 +576,7 @@ impl SessionStore {
             )?;
             barrier.settle_in(&tx, SourceMutationOutcome::Settled)?;
             let result = sandbox_owner::snapshot_with_sources(&tx, &sandbox)?;
-            db(tx.commit())?;
+            self.commit_and_wake(tx)?;
             Ok(result)
         })();
         if finish.is_err() {

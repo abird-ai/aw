@@ -1,14 +1,15 @@
 //! Direct Agent edges require original local Session publication AND delegation admission.
 
 use super::{
-    check_cancelled, db, root_ref, AgentBindingInfo, Error, JobExposureListItem, PrincipalId,
-    Result, StorePos,
+    check_cancelled, db, root_ref, AgentBindingInfo, ChildKey, ChildRange, ChildRow, Error,
+    PrincipalId, Result, StorePos,
 };
 use crate::{agent_owner, SessionParticipationAction};
 use aw_agent_core::CancellationToken;
 use aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE;
 use rusqlite::{params, Transaction};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
 // A Session admits at most MAX_SESSION_NODES local Turn starts, one delegation
 // root per exact Agent/Turn, 32 creations per root, plus (for descendants) the
@@ -104,17 +105,17 @@ pub(super) fn direct_agent_children(
     viewer: &PrincipalId,
     parent: &AgentBindingInfo,
     through: StorePos,
-    ceiling: u64,
+    range: &ChildRange,
     limit: usize,
     cancel: &CancellationToken,
     causal: Option<&CancellationToken>,
     remaining: &mut usize,
-) -> Result<Vec<JobExposureListItem>> {
-    if !(1..=MAX_JOB_LIST_PAGE + 1).contains(&limit) || ceiling > through.get() {
+) -> Result<Vec<ChildRow>> {
+    if !(1..=MAX_JOB_LIST_PAGE + 1).contains(&limit) || range.ceiling > through.get() {
         return Err(Error::Denied("invalid direct Agent page range"));
     }
     check_cancelled(cancel, causal)?;
-    if ceiling == 0 {
+    if range.ceiling == 0 {
         return Ok(Vec::new()); // publication positions are positive
     }
     let budget = (*remaining).min(MAX_RELATIONS);
@@ -123,11 +124,11 @@ pub(super) fn direct_agent_children(
         parent.session_id,
         parent.branch_id,
         root_ref(parent),
-        ceiling,
+        range.ceiling,
         through.get(),
         budget + 1
     ]))?;
-    let mut top = BTreeMap::new();
+    let mut top = BTreeSet::new();
     let mut scanned = 0;
     while let Some(row) = db(rows.next())? {
         scanned += 1;
@@ -138,30 +139,31 @@ pub(super) fn direct_agent_children(
         let Some(position) = db(row.get::<_, Option<u64>>(0))? else {
             continue;
         };
-        // UNIQUE exposure position. Once full, an older row cannot contribute
-        // even if visible; do not re-walk its ACL/disclosure dependencies.
-        if top.len() == limit
-            && top
-                .first_key_value()
-                .is_some_and(|(&min, _)| position <= min)
-        {
+        // At the boundary, seek strictly past the last reference even
+        // if its View has since been withdrawn.
+        let reference: String = db(row.get(1))?;
+        if position == range.ceiling && reference <= range.reference {
+            continue;
+        }
+        let candidate = (Reverse(position), reference, db(row.get::<_, u64>(4))?);
+        if top.len() == limit && top.last().is_some_and(|worst| candidate >= *worst) {
             continue;
         }
         if visible_generation(tx, viewer, row)?.is_some() {
-            top.insert(
-                position,
-                JobExposureListItem {
-                    canonical_ref: db(row.get(1))?,
-                    position,
-                },
-            );
+            top.insert(candidate);
             if top.len() > limit {
-                top.pop_first();
+                top.pop_last();
             }
         }
     }
     *remaining -= scanned;
-    let items = top.into_values().rev().collect();
+    let items = top
+        .into_iter()
+        .map(|(Reverse(position), canonical_ref, identity)| ChildRow {
+            canonical_ref,
+            key: ChildKey { position, identity },
+        })
+        .collect();
     check_cancelled(cancel, causal)?;
     Ok(items)
 }
@@ -328,9 +330,25 @@ mod tests {
                 )
                 .unwrap();
             let binding = store.agent_binding(&owner, &child.id, &branch.id).unwrap();
-            JobExposureListItem {
-                canonical_ref: root_ref(&binding),
-                position: store.agent_job_exposure_position(&owner, &binding).unwrap(),
+            let canonical_ref = root_ref(&binding);
+            let position = store.agent_job_exposure_position(&owner, &binding).unwrap();
+            let mut conn = store.connection().unwrap();
+            let tx = conn.transaction().unwrap();
+            let edge = exact_edge(
+                &tx,
+                &owner,
+                &parent,
+                &canonical_ref,
+                StorePos::tail(&tx).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            ChildRow {
+                canonical_ref,
+                key: ChildKey {
+                    position,
+                    identity: edge.admission,
+                },
             }
         };
         let first = create("first");
@@ -350,7 +368,7 @@ mod tests {
                         &owner,
                         &parent,
                         head,
-                        head.get(),
+                        &ChildRange::through(head.get()),
                         1,
                         cancel,
                         causal,
@@ -365,7 +383,7 @@ mod tests {
                     who,
                     &parent,
                     through,
-                    ceiling,
+                    &ChildRange::through(ceiling),
                     limit,
                     &live,
                     None,
@@ -377,11 +395,22 @@ mod tests {
                 rows(&owner, head, head.get(), 2),
                 [second.clone(), first.clone()]
             );
+            let mut range = second.key.seek(&tx, false).unwrap();
+            let at = |range: &ChildRange| {
+                direct_agent_children(&tx, &owner, &parent, head, range, 1, &live, None, &mut {
+                    MAX_RELATIONS
+                })
+                .unwrap()
+            };
+            assert_eq!(range.reference, second.canonical_ref);
+            assert_eq!(at(&range), std::slice::from_ref(&first));
+            range.reference.pop();
+            assert_eq!(at(&range), std::slice::from_ref(&second));
             // Even a backwards clock cannot keep a newer publication out of top-K.
             tx.execute(
                 "UPDATE subagent_sessions SET created_at=0 WHERE child_session_id=(
                 SELECT session_id FROM job_exposure_current WHERE position=?1)",
-                [second.position],
+                [second.key.position],
             )
             .unwrap();
             let only_first = std::slice::from_ref(&first);
@@ -389,7 +418,7 @@ mod tests {
                 rows(&owner, head, head.get(), 1),
                 std::slice::from_ref(&second)
             );
-            assert_eq!(rows(&owner, head, first.position, 1), only_first);
+            assert_eq!(rows(&owner, head, first.key.position, 1), only_first);
             // Even a hidden or too-new relation consumes page-wide scan budget.
             let mut remaining = 3;
             let mut bounded = || {
@@ -398,7 +427,7 @@ mod tests {
                     &viewer,
                     &parent,
                     head,
-                    first.position,
+                    &ChildRange::through(first.key.position),
                     1,
                     &live,
                     None,
@@ -408,7 +437,13 @@ mod tests {
             assert_eq!(bounded().unwrap(), only_first);
             assert!(matches!(bounded(), Err(Error::Limit(_))));
             // Publication alone does not prove membership before admission.
-            assert!(rows(&owner, StorePos::new(first.position), first.position, 1).is_empty());
+            assert!(rows(
+                &owner,
+                StorePos::new(first.key.position),
+                first.key.position,
+                1
+            )
+            .is_empty());
             assert_eq!(rows(&viewer, head, head.get(), 2), only_first);
             let proof = |r: &str| direct_agent_child_generation(&tx, &viewer, &parent, r);
             assert!(proof(&first.canonical_ref).is_ok());
@@ -420,7 +455,7 @@ mod tests {
             tx.execute(
                 "UPDATE subagent_sessions SET parent_turn_id=2 WHERE child_session_id=(
                 SELECT session_id FROM job_exposure_current WHERE position=?1)",
-                [second.position],
+                [second.key.position],
             )
             .unwrap();
             assert_eq!(rows(&owner, head, head.get(), 2), only_first);

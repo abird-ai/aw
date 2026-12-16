@@ -1,6 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod project;
 pub mod sponsored_fork;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,6 +22,22 @@ pub struct DomainInfo {
     pub security_epoch: u64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Active Domain metadata, without administrative state or the parent hierarchy.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DomainSummary {
+    #[serde(rename = "ref")]
+    pub canonical_ref: String,
+    pub name: String,
+}
+
+/// Caller-owned Project metadata over an existing Workspace.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ProjectSummary {
+    #[serde(rename = "ref")]
+    pub canonical_ref: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -293,6 +310,79 @@ fn current_user_with_default(c: &Connection, actor: &PrincipalId) -> Result<Stri
     Ok(user)
 }
 
+/// Trusted local construction only. Never enroll a caller in an existing Domain.
+pub(crate) fn bootstrap_first_domain(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &PrincipalId,
+) -> Result<()> {
+    let empty: bool = db(
+        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM domains)", [], |row| {
+            row.get(0)
+        }),
+    )?;
+    if empty {
+        current_user_with_default(tx, actor)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct DomainMembership {
+    pub id: String,
+    pub admin: bool,
+}
+
+fn membership_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DomainMembership> {
+    Ok(DomainMembership {
+        id: row.get(0)?,
+        admin: row.get(1)?,
+    })
+}
+
+fn preferred_domain(c: &Connection, user: &str) -> Result<Option<DomainMembership>> {
+    db(c.query_row(
+        "SELECT d.domain_id,m.role IN ('owner','admin') FROM domains d
+         JOIN domain_memberships m ON m.domain_id=d.domain_id
+         JOIN users u ON u.user_id=m.user_id
+         WHERE m.user_id=?1 AND m.status='active' AND d.status='active'
+             AND d.legacy_realm=u.realm_id
+         ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+             d.created_at,d.domain_id LIMIT 1",
+        [user],
+        membership_row,
+    )
+    .optional())
+}
+
+/// Same name/ID and default ordering as the provisioning APIs, but never
+/// create a Domain or enroll the caller as a side effect of a lookup.
+pub(crate) fn existing_domain(
+    c: &Connection,
+    user: &str,
+    selector: Option<&str>,
+) -> Result<DomainMembership> {
+    if selector.is_none() {
+        if let Some(domain) = preferred_domain(c, user)? {
+            return Ok(domain);
+        }
+    }
+    let mut query = db(c.prepare(
+        "SELECT d.domain_id,m.role IN ('owner','admin')
+         FROM domains d JOIN domain_memberships m ON m.domain_id=d.domain_id
+         WHERE m.user_id=?1 AND m.status='active' AND d.status='active'
+             AND (?2 IS NULL OR d.domain_id=?2 OR d.name=?2)
+         ORDER BY CASE WHEN d.domain_id=?2 THEN 0 ELSE 1 END,d.name,d.domain_id LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![user, selector]))?;
+    let row = db(rows.next())?.ok_or(Error::Denied("domain unavailable or not permitted"))?;
+    let domain = db(membership_row(row))?;
+    if selector.is_some_and(|s| s != domain.id) && db(rows.next())?.is_some() {
+        return Err(Error::Conflict(
+            "Domain name is ambiguous; use its opaque ID",
+        ));
+    }
+    Ok(domain)
+}
+
 fn domain_row(c: &Connection, id: &str) -> Result<DomainInfo> {
     db(c.query_row("SELECT domain_id,parent_domain_id,name,status,policy_revision,security_epoch,created_at,updated_at FROM domains WHERE domain_id=?1",[id],|r|Ok(DomainInfo{id:r.get(0)?,parent_domain_id:r.get(1)?,name:r.get(2)?,status:r.get(3)?,policy_revision:r.get(4)?,security_epoch:r.get(5)?,created_at:r.get(6)?,updated_at:r.get(7)?})).optional())?.ok_or(Error::Denied("domain unavailable or not permitted"))
 }
@@ -407,6 +497,31 @@ pub(crate) fn authorized_event_domain_placements(
     db(rows.collect::<rusqlite::Result<Vec<_>>>())
 }
 
+/// No name or default fallback. Absence is distinct from a non-admin membership.
+fn active_member_admin(c: &Connection, user: &str, domain_id: &str) -> Result<Option<bool>> {
+    let mut query = db(c.prepare_cached(
+        "SELECT m.role IN ('owner','admin') FROM domain_memberships m
+         JOIN domains d ON d.domain_id=m.domain_id
+         WHERE m.domain_id=?1 AND m.user_id=?2 AND m.status='active' AND d.status='active'",
+    ))?;
+    db(query
+        .query_row(params![domain_id, user], |r| r.get(0))
+        .optional())
+}
+
+pub(crate) fn exact_domain(
+    c: &Connection,
+    user: &str,
+    domain_id: &str,
+) -> Result<DomainMembership> {
+    let admin = active_member_admin(c, user, domain_id)?
+        .ok_or(Error::Denied("domain unavailable or not permitted"))?;
+    Ok(DomainMembership {
+        id: domain_id.to_owned(),
+        admin,
+    })
+}
+
 pub(crate) fn has_active_domain_membership(
     c: &Connection,
     actor: &PrincipalId,
@@ -415,16 +530,7 @@ pub(crate) fn has_active_domain_membership(
     let Some(user) = crate::user_for_principal(c, actor)? else {
         return Ok(false);
     };
-    db(c.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM domain_memberships m
-            JOIN domains d ON d.domain_id=m.domain_id
-             WHERE m.domain_id=?1 AND m.user_id=?2
-               AND m.status='active' AND d.status='active'
-         )",
-        params![domain_id, user],
-        |r| r.get(0),
-    ))
+    Ok(active_member_admin(c, &user, domain_id)?.is_some())
 }
 
 fn machine_row(c: &Connection, id: &str) -> Result<MachineInfo> {
@@ -684,10 +790,17 @@ pub(crate) fn ensure_default_domain_workspace(
             db(c.execute("INSERT INTO domains(domain_id,authority_store_id,name,legacy_realm,status,created_at,updated_at) VALUES(?1,?2,?3,?4,'active',?5,?5)",params![id,store,name,legacy_realm,now()]))?;
             id
         };
-        db(c.execute("INSERT INTO domain_memberships(domain_id,user_id,role,status,joined_at) VALUES(?1,?2,'owner','active',?3) ON CONFLICT(domain_id,user_id) DO UPDATE SET status='active'",params![id,user,now()]))?;
+        // First-use provisioning is not an explicit membership regrant.
+        if db(c.execute(
+            "INSERT INTO domain_memberships(domain_id,user_id,role,status,joined_at)
+             VALUES(?1,?2,'owner','active',?3) ON CONFLICT(domain_id,user_id) DO NOTHING",
+            params![id, user, now()],
+        ))? != 1
+        {
+            return Err(Error::Denied("default Domain membership unavailable"));
+        }
         id
     };
-    authority::initialize_domain_authority_if_available(c, &domain)?;
     authority::initialize_domain_authority_if_available(c, &domain)?;
     let workspace:Option<String>=db(c.query_row("SELECT workspace_id FROM workspaces WHERE domain_id=?1 AND name='local' AND archived_at IS NULL ORDER BY created_at,workspace_id LIMIT 1",[&domain],|r|r.get(0)).optional())?;
     let workspace = if let Some(id) = workspace {
@@ -908,7 +1021,170 @@ fn remote_session_execution_row(
     })
 }
 
+/// Logical mutations may be confined to a trusted Agent's Project. Its
+/// current View is required for disclosure, independently of target authority.
+#[derive(Clone, Copy)]
+pub struct ProjectScope<'a> {
+    pub(crate) project: &'a str,
+    origin: Option<&'a str>,
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for ProjectScope<'a> {
+    fn from(project: &'a T) -> Self {
+        Self {
+            project: project.as_ref(),
+            origin: None,
+        }
+    }
+}
+
+impl<'a> ProjectScope<'a> {
+    pub fn bound(project: &'a str, origin: &'a str) -> Self {
+        Self {
+            project,
+            origin: Some(origin),
+        }
+    }
+
+    pub(crate) fn authorize_origin_in(self, tx: &Connection, actor: &PrincipalId) -> Result<()> {
+        if let Some(origin) = self.origin {
+            if origin.rsplit_once("/a:").map(|(project, _)| project) != Some(self.project) {
+                return Err(Error::Denied("Agent origin outside the bound Project"));
+            }
+            crate::agent_owner::view_for_ref(tx, actor, origin)?;
+        }
+        Ok(())
+    }
+}
+
+/// Authenticated metadata reader. A Host origin adds a live Agent View check;
+/// it never supplies Domain membership, roster access or Project authority.
+#[derive(Clone, Copy)]
+pub struct MetadataCaller<'a> {
+    actor: &'a PrincipalId,
+    origin: Option<&'a str>,
+}
+
+impl<'a> From<&'a PrincipalId> for MetadataCaller<'a> {
+    fn from(actor: &'a PrincipalId) -> Self {
+        Self {
+            actor,
+            origin: None,
+        }
+    }
+}
+
+impl<'a> MetadataCaller<'a> {
+    pub fn bound(actor: &'a PrincipalId, origin: &'a str) -> Self {
+        Self {
+            actor,
+            origin: Some(origin),
+        }
+    }
+
+    /// Only for resource reads confined to the authenticated Agent's Project.
+    /// Unbound lower Store readers keep their original target checks.
+    pub(crate) fn read_in_project<T>(
+        self,
+        store: &SessionStore,
+        read: impl FnOnce(&Connection, &PrincipalId, Option<&str>) -> Result<T>,
+    ) -> Result<T> {
+        self.read(store, |tx, actor| {
+            let project = self
+                .origin
+                .map(|origin| {
+                    origin
+                        .rsplit_once("/a:")
+                        .map(|(p, _)| p)
+                        .ok_or(Error::Denied("metadata requires an exact Agent origin"))
+                })
+                .transpose()?;
+            read(tx, actor, project)
+        })
+    }
+
+    pub(crate) fn read<T>(
+        self,
+        store: &SessionStore,
+        read: impl FnOnce(&Connection, &PrincipalId) -> Result<T>,
+    ) -> Result<T> {
+        let target = |tx: &Connection| read(tx, self.actor);
+        match self.origin {
+            Some(origin) => store.host_agent_read(self.actor, origin, target),
+            None => store.read_agent_snapshot(target),
+        }
+    }
+}
+
+fn domain_handle(reference: &str) -> Result<&str> {
+    let id = reference
+        .strip_prefix("/d:")
+        .ok_or(Error::Denied("invalid canonical Domain ref"))?;
+    validate_agent_handle_component(id)
+        .map_err(|_| Error::Denied("invalid canonical Domain ref"))?;
+    Ok(id)
+}
+
 impl SessionStore {
+    /// Active Domain metadata only. Unlike domains(), never provision a user or default.
+    pub fn domain_list<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DomainSummary>> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::Limit("invalid Domain list limit"));
+        }
+        caller.into().read(self, |tx, actor| {
+            let user = user_for_principal(tx, actor)?
+                .ok_or(Error::Denied("Domain authority unavailable"))?;
+            let start = match after {
+                Some(reference) => exact_domain(tx, &user, domain_handle(reference)?)?.id,
+                None => String::new(),
+            };
+            let mut query = db(tx.prepare_cached(
+                "SELECT m.domain_id,d.name FROM domain_memberships m
+                 JOIN domains d USING(domain_id)
+                 WHERE m.user_id=?1 AND m.status='active' AND d.status='active'
+                   AND m.domain_id>?2 ORDER BY m.domain_id LIMIT ?3",
+            ))?;
+            let mut rows = db(query.query(params![user, start, limit]))?;
+            let mut items = Vec::with_capacity(limit);
+            while let Some(row) = db(rows.next())? {
+                let id: String = db(row.get(0))?;
+                validate_agent_handle_component(&id)?;
+                items.push(DomainSummary {
+                    canonical_ref: format!("/d:{id}"),
+                    name: db(row.get(1))?,
+                });
+            }
+            Ok(items)
+        })
+    }
+
+    /// Resolve an exact /d: handle without administrative name or default lookup.
+    pub fn domain_get<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        reference: &str,
+    ) -> Result<DomainSummary> {
+        let id = domain_handle(reference)?;
+        caller.into().read(self, |tx, actor| {
+            if !has_active_domain_membership(tx, actor, id)? {
+                return Err(Error::Denied("domain unavailable or not permitted"));
+            }
+            Ok(DomainSummary {
+                canonical_ref: reference.to_owned(),
+                name: db(tx.query_row(
+                    "SELECT name FROM domains WHERE domain_id=?1",
+                    [id],
+                    |row| row.get(0),
+                ))?,
+            })
+        })
+    }
+
     pub fn domains(&self, actor: &PrincipalId) -> Result<Vec<DomainInfo>> {
         let c = self.connection()?;
         let user = current_user_with_default(&c, actor)?;
@@ -920,32 +1196,14 @@ impl SessionStore {
     pub fn domain(&self, actor: &PrincipalId, selector: &str) -> Result<DomainInfo> {
         let c = self.connection()?;
         let user = current_user_with_default(&c, actor)?;
-        let mut q=db(c.prepare("SELECT d.domain_id FROM domains d JOIN domain_memberships m ON m.domain_id=d.domain_id WHERE m.user_id=?1 AND m.status='active' AND d.status='active' AND (d.domain_id=?2 OR d.name=?2) ORDER BY CASE WHEN d.domain_id=?2 THEN 0 ELSE 1 END,d.domain_id LIMIT 2"))?;
-        let ids = db(
-            db(q.query_map(params![user, selector], |r| r.get::<_, String>(0)))?
-                .collect::<rusqlite::Result<Vec<_>>>(),
-        )?;
-        if ids.is_empty() {
-            return Err(Error::Denied("domain unavailable or not permitted"));
-        }
-        if ids.len() > 1 && ids[0] != selector {
-            return Err(Error::Conflict(
-                "Domain name is ambiguous; use its opaque ID",
-            ));
-        }
-        domain_row(&c, &ids[0])
+        let domain = existing_domain(&c, &user, Some(selector))?;
+        domain_row(&c, &domain.id)
     }
     pub fn default_domain(&self, actor: &PrincipalId) -> Result<DomainInfo> {
         let c = self.connection()?;
         let user = current_user(&c, actor)?;
-        let realm: String = db(c.query_row(
-            "SELECT realm_id FROM users WHERE user_id=?1",
-            [&user],
-            |r| r.get(0),
-        ))?;
-        let preferred:Option<String>=db(c.query_row("SELECT d.domain_id FROM domains d JOIN domain_memberships m ON m.domain_id=d.domain_id WHERE m.user_id=?1 AND m.status='active' AND d.status='active' AND d.legacy_realm=?2 ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,d.created_at,d.domain_id LIMIT 1",params![user,realm],|r|r.get(0)).optional())?;
-        if let Some(id) = preferred {
-            return domain_row(&c, &id);
+        if let Some(domain) = preferred_domain(&c, &user)? {
+            return domain_row(&c, &domain.id);
         }
         drop(c);
         self.domains(actor)?
@@ -1014,6 +1272,108 @@ impl SessionStore {
         db(tx.commit())?;
         domain_row(&c, &domain)
     }
+    /// List the caller's active Project namespaces without provisioning a
+    /// user, Domain or default Workspace. Shared Agents still require View.
+    pub fn project_list(
+        &self,
+        actor: &PrincipalId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ProjectSummary>> {
+        self.project_list_for(actor, None, after, limit)
+    }
+
+    /// An explicit Principal narrows discovery to the caller's namespace in one Domain.
+    pub fn project_list_for<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        principal: Option<&aw_control::PrincipalRef>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ProjectSummary>> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::Limit("invalid Project list limit"));
+        }
+        caller.into().read(self, |tx, actor| {
+            let user = user_for_principal(tx, actor)?
+                .ok_or(Error::Denied("Project authority unavailable"))?;
+            let scope = if let Some(principal) = principal {
+                let (domain, identity) =
+                    principal_groups::principal_coordinates(principal.as_str())?;
+                if identity != user
+                    || active_member_admin(tx, &user, domain)?.is_none()
+                    || principal_groups::active_reader_epoch(tx, domain, &user)?.is_none()
+                {
+                    return Err(Error::Denied("Project authority unavailable"));
+                }
+                Some(domain)
+            } else {
+                None
+            };
+            let cursor = after.map(project::parse_project_ref).transpose()?;
+            let start = match &cursor {
+                Some(key) => {
+                    if scope.is_some_and(|domain| domain != key.domain) {
+                        return Err(Error::Denied("Project cursor outside selected Principal"));
+                    }
+                    project::authorize_project_user(tx, &user, key, false)?;
+                    (key.domain.as_str(), key.project.as_str())
+                }
+                None => (scope.unwrap_or(""), ""),
+            };
+            let mut query = db(tx.prepare(
+                "SELECT w.domain_id,w.workspace_id,w.name
+                 FROM workspaces w JOIN domain_memberships m USING(domain_id)
+                 WHERE m.user_id=?1 AND m.status='active' AND w.archived_at IS NULL
+                   AND (w.domain_id,w.workspace_id)>(?2,?3)
+                   AND (?4 IS NULL OR w.domain_id=?4)
+                 ORDER BY w.domain_id,w.workspace_id",
+            ))?;
+            let mut rows = db(query.query(params![user, start.0, start.1, scope]))?;
+            let mut items = Vec::with_capacity(limit);
+            while let Some(row) = db(rows.next())? {
+                let key = project::ProjectRef {
+                    domain: db(row.get(0))?,
+                    identity: user.clone(),
+                    project: db(row.get(1))?,
+                };
+                match project::authorize_project_user(tx, &user, &key, false) {
+                    Ok(()) => items.push(ProjectSummary {
+                        canonical_ref: key.canonical(),
+                        name: db(row.get(2))?,
+                    }),
+                    Err(Error::Denied(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+                if items.len() == limit {
+                    break;
+                }
+            }
+            Ok(items)
+        })
+    }
+
+    /// Project metadata requires its own authority, not just View on a shared Agent.
+    pub fn project_get<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        reference: &str,
+    ) -> Result<ProjectSummary> {
+        let key = project::parse_project_ref(reference)?;
+        caller.into().read(self, |tx, actor| {
+            project::authorize_project(tx, actor, &key, false)?;
+            let name = db(tx.query_row(
+                "SELECT name FROM workspaces WHERE domain_id=?1 AND workspace_id=?2",
+                params![key.domain, key.project],
+                |row| row.get(0),
+            ))?;
+            Ok(ProjectSummary {
+                canonical_ref: reference.to_owned(),
+                name,
+            })
+        })
+    }
+
     pub fn workspaces(
         &self,
         actor: &PrincipalId,
@@ -1154,7 +1514,7 @@ impl SessionStore {
             Some(actor),
             serde_json::json!({"domain_id":info.domain_id,"workspace_id":info.id}),
         )?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         workspace_row(&c, &info.id)
     }
     pub fn local_machine(&self) -> Result<MachineInfo> {

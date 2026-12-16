@@ -25,6 +25,13 @@ pub struct AuxiliaryJournalHandle {
     branch: String,
     operation: Arc<Mutex<Option<Arc<Admission>>>>,
     foreground: Option<Arc<ForegroundSource>>,
+    title: Option<Arc<TitleEdit>>,
+}
+
+struct TitleEdit {
+    reference: String,
+    rev: u64,
+    writer_epoch: u64,
 }
 
 struct ForegroundSource {
@@ -267,7 +274,30 @@ impl AuxiliaryJournalHandle {
             branch: branch.into(),
             operation: Arc::new(Mutex::new(None)),
             foreground: None,
+            title: None,
         }
+    }
+
+    /// Fence a paid title request intended for an exact Agent edit. A
+    /// later CAS failure must not prevent factual provider settlement.
+    pub fn for_agent_title(
+        handle: &SessionHandle,
+        reference: &str,
+        rev: u64,
+        writer_epoch: u64,
+    ) -> Result<Self> {
+        let mut journal = Self::new(
+            handle.store(),
+            handle.auxiliary_owner()?.clone(),
+            handle.session_id(),
+            handle.branch()?.name,
+        );
+        journal.title = Some(Arc::new(TitleEdit {
+            reference: reference.to_owned(),
+            rev,
+            writer_epoch,
+        }));
+        Ok(journal)
     }
 
     /// Capture the original journal cursor without reading history. Admission
@@ -414,6 +444,23 @@ impl AuxiliaryJournalHandle {
         self.authorize_source_in(c, None)?;
         let source = self.source_branch_in(c)?;
         let branch = source.id.as_str();
+        if let Some(edit) = &self.title {
+            let key = agent_owner::AgentKey::new(&self.session, branch);
+            if input.kind != AuxiliaryKind::Title
+                || agent_owner::canonical_ref(c, key)? != edit.reference
+            {
+                return Err(Error::Denied(
+                    "title request differs from the selected Agent",
+                ));
+            }
+            SessionStore::require_title_editor_in(c, &self.actor, key)?
+                .require_epoch(edit.writer_epoch)?;
+            // Once admitted, a concurrent rename must not erase a paid
+            // answer. The caller publishes only by CAS on the original rev.
+            if operation.is_none() && agent_owner::revision(c, key)? != edit.rev {
+                return Err(Error::Conflict("stale Agent revision"));
+            }
+        }
         let admitted = if let Some(admission) = operation {
             admission.require_source(&source)?;
             let operation = &admission.id;

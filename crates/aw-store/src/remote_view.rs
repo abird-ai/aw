@@ -167,11 +167,10 @@ impl SessionStore {
         for (session_id, branch_id) in candidates {
             match workspace_agent_branch(&tx, actor, workspace_id, &session_id, &branch_id) {
                 Ok(branch) => {
-                    let title = db(tx.query_row(
-                        "SELECT title FROM sessions WHERE id=?1",
-                        [&session_id],
-                        |row| row.get(0),
-                    ))?;
+                    let title = crate::agent_owner::title(
+                        &tx,
+                        crate::agent_owner::AgentKey::new(&session_id, &branch_id),
+                    )?;
                     targets.push(WorkspaceAgentTarget {
                         session_id,
                         branch_id,
@@ -1039,14 +1038,26 @@ mod tests {
         let store = &f.store;
         let owner = &f.owner;
         let workspace = &f.workspace_id;
-        let target = store
+        let mut target = store
             .workspace_agent_targets(owner, workspace)
             .unwrap()
             .pop()
             .unwrap();
+        let agent = store
+            .branch_agent_snapshot(owner, &target.session_id, &target.branch_id)
+            .unwrap();
+        target.title = "Renamed Agent".into();
+        store
+            .agent_edit(owner, &agent.canonical_ref, agent.rev, &target.title)
+            .unwrap();
         let before = store
             .read_workspace_agent_view(owner, workspace, &target.session_id, &target.branch_id)
             .unwrap();
+        assert_eq!(before.session.title, target.title);
+        assert_ne!(
+            store.session(owner, &target.session_id).unwrap().title,
+            target.title
+        );
 
         let other = store
             .create_workspace(owner, Some(&f.authenticated.domain_id), "Other workspace")

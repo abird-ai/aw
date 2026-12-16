@@ -1,4 +1,4 @@
-//! Exact logical reconciliation of one original direct source Run.
+//! Logical reconciliation of one original source Run, including foreground Graphs.
 //! Physical recovery stays with each existing source-effect owner. No
 //! provider receipt, immutable Turn, source release or grant is rewritten.
 use super::*;
@@ -55,7 +55,7 @@ pub(super) enum IntentRoute {
 }
 
 impl IntentRoute {
-    fn from_observed(observed: &Observation) -> Result<Self> {
+    pub(super) fn from_observed(observed: &Observation) -> Result<Self> {
         let record = &observed.record;
         if record.call.name == "batch" && record.effect == ToolEffect::Control {
             if let Some(marker) = observed
@@ -132,7 +132,10 @@ impl IntentSummary {
                     observed.source.claim_route != Some(ToolClaimRoute::NativeSourceV1);
             }
             IntentRoute::Graph { marker, process } => {
-                if scope == RecoveryScope::NativeOnly
+                // Scope follows the sealed constructor, not the nodes that
+                // happened to run. A Process Graph can contain only reads.
+                if (scope == RecoveryScope::NativeOnly
+                    && marker != ToolClaimRoute::NativeGraphSourceV1)
                     || self.graph.is_some_and(|old| old != marker)
                     || process.is_some_and(|new| self.process.is_some_and(|old| old != new))
                 {
@@ -332,11 +335,22 @@ fn require_releases(
     // logical recovery: do not require a current driver or physical probe.
     let bindings =
         sandbox_owner::source_bindings::versioned_bindings_in(c, &sandbox.canonical_ref)?;
+    // Direct tools and every claimed node share this transaction's layout.
+    let verify = |claim: &Claim| {
+        if claim.sandbox_ref != sandbox.canonical_ref
+            || claim.sources.len() != sandbox.sources.len()
+        {
+            return Err(Error::Denied(
+                "Run effect differs from original complete source custody",
+            ));
+        }
+        claim.verify_bindings(&bindings)
+    };
     let mut no_start = 0;
     let mut effects = 0;
     let summary = inspect_source_intents(c, run, agent, turn, actor, scope, |observed, route| {
         if matches!(route, IntentRoute::Graph { .. }) {
-            let (claimed, unclaimed) = super::node::require_graph_releases(c, observed, sandbox)?;
+            let (claimed, unclaimed) = super::node::require_graph_releases(c, observed, verify)?;
             effects += claimed;
             no_start += unclaimed;
             return Ok(());
@@ -357,15 +371,10 @@ fn require_releases(
             return Ok(());
         }
         let claim = require_claim(c, &observed.intent)?;
-        if (route == IntentRoute::Native && claim.driver != native)
-            || claim.sandbox_ref != sandbox.canonical_ref
-            || claim.sources.len() != sandbox.sources.len()
-        {
-            return Err(Error::Denied(
-                "Run effect differs from original complete source custody",
-            ));
+        if route == IntentRoute::Native && claim.driver != native {
+            return Err(Error::Denied("native Run effect driver changed"));
         }
-        verify_claim_bindings(&claim, bindings.clone())?;
+        verify(&claim)?;
         let (terminal, record) = terminal_in(c, observed)?;
         match released_in(c, observed, &terminal)? {
             Some(SandboxEffectOutcome::NotStarted) if record.status == ToolStatus::Succeeded => {
@@ -388,12 +397,55 @@ fn require_releases(
     Ok((summary, effects, no_start))
 }
 
+/// Shared admission for offline effect release and whole-Run disposition.
+/// Neither the prior owner's exit nor this check proves worker quiescence.
+pub(super) fn authorize_closed_run_in(
+    tx: &Transaction<'_>,
+    manager: &PrincipalId,
+    key: AgentKey<'_>,
+    agent_ref: &str,
+    turn: u64,
+    process_id: &str,
+) -> Result<(ClosedRun, SandboxSnapshot)> {
+    if agent_owner::canonical_ref(tx, key)? != agent_ref {
+        return Err(Error::Denied(
+            "source recovery requires exact canonical Agent",
+        ));
+    }
+    agent_owner::authorize_permission(tx, manager, key, AgentPermission::Manage)?;
+    let (project, layout, sandbox, _, lifecycle) =
+        sandbox_owner::agent_project_and_layout(tx, key.session, key.branch)?;
+    sandbox_owner::authorize_project(tx, manager, &project, true)?;
+    let sandbox = sandbox_owner::snapshot_with_sources(
+        tx,
+        &sandbox.ok_or(Error::Denied("source recovery requires bound Sandbox"))?,
+    )?;
+    if lifecycle != "open"
+        || sandbox.lifecycle != SandboxLifecycle::Open
+        || sandbox.project_ref != project.canonical()
+        || sandbox.layout_digest != layout.digest
+        || sandbox.tool_root.to_str() != Some(layout.tool_root.as_str())
+        || sandbox.working_directory.to_str() != Some(layout.working_directory.as_str())
+    {
+        return Err(Error::Denied(
+            "source recovery differs from original Agent layout",
+        ));
+    }
+
+    let closed = closed_direct_run_in(tx, key, turn)?;
+    if closed.original.process_id == process_id {
+        return Err(Error::Denied(
+            "source recovery requires original attached Run of a previous quiescent Store owner",
+        ));
+    }
+    Ok((closed, sandbox))
+}
+
 impl SessionStore {
-    /// Reconcile only a terminal, attached direct native Run from a
-    /// previous exclusive owner. All original effects must already have
-    /// positive release facts, exact original claim-gated no-start, or no
-    /// tool intent. Current owner/writer
-    /// and Agent/Project authority are rechecked in the same transaction.
+    /// Reconcile a terminal, attached native Run from a previous exclusive
+    /// owner. Direct tools and native Graph nodes each need a positive
+    /// release or exact claim-gated no-start. Never admit Process routes.
+    /// Recheck owner/writer and Agent/Project authority in the transaction.
     /// Preserve provider uncertainty, independent hazards and history.
     pub fn reconcile_native_turn(
         &self,
@@ -404,7 +456,7 @@ impl SessionStore {
         self.reconcile_source_turn_in(manager, agent_ref, turn, RecoveryScope::NativeOnly)
     }
 
-    /// Original direct native and/or fixed foreground source Process Run.
+    /// Original source Run, including fixed foreground Process and Graph routes.
     /// Require all original positive releases (including claimed no-spawn)
     /// or exact claim-gated unclaimed no-start; no physical inspection,
     /// new Process launch, or reinterpretation of the immutable Turn.
@@ -438,42 +490,14 @@ impl SessionStore {
             let tx = db(c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
             let (session, branch) = agent_owner::key_for_ref(&tx, agent_ref)?;
             let key = AgentKey::new(&session, &branch);
-            if agent_owner::canonical_ref(&tx, key)? != agent_ref {
-                return Err(Error::Denied(
-                    "source recovery requires exact canonical Agent",
-                ));
-            }
-            agent_owner::authorize_permission(&tx, manager, key, AgentPermission::Manage)?;
-            let (project, layout, sandbox, _, lifecycle) =
-                sandbox_owner::agent_project_and_layout(&tx, &session, &branch)?;
-            sandbox_owner::authorize_project(&tx, manager, &project, true)?;
-            let sandbox = sandbox_owner::snapshot_with_sources(
-                &tx,
-                &sandbox.ok_or(Error::Denied("source recovery requires bound Sandbox"))?,
-            )?;
-            if lifecycle != "open"
-                || sandbox.lifecycle != SandboxLifecycle::Open
-                || sandbox.project_ref != project.canonical()
-                || sandbox.layout_digest != layout.digest
-                || sandbox.tool_root.to_str() != Some(layout.tool_root.as_str())
-                || sandbox.working_directory.to_str() != Some(layout.working_directory.as_str())
-            {
-                return Err(Error::Denied(
-                    "source recovery differs from original Agent layout",
-                ));
-            }
-
+            let (closed, sandbox) =
+                authorize_closed_run_in(&tx, manager, key, agent_ref, turn, &process.process_id)?;
             let ClosedRun {
                 run,
                 root_key,
                 possible,
                 original,
-            } = closed_direct_run_in(&tx, key, turn)?;
-            if original.process_id == process.process_id {
-                return Err(Error::Denied(
-                    "source recovery requires original attached Run of a previous quiescent Store owner",
-                ));
-            }
+            } = closed;
             let (summary, source_effects, unclaimed_no_start) =
                 require_releases(&tx, &run, agent_ref, &sandbox, turn, &original.actor, scope)?;
             let effectful = summary.possible_effect;

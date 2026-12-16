@@ -19,9 +19,9 @@ use aw_agent_core::{
     Agent, AgentExecutionBinding, AgentOptions, CancellationToken, InvocationScope,
     ProviderSelection,
 };
-use aw_store::{
-    AgentCreateRequest, AgentLifecycle, AgentSnapshot, QueueState, SessionBinding, SessionStore,
-};
+#[cfg(test)]
+use aw_store::QueueState;
+use aw_store::{AgentCreateRequest, AgentLifecycle, AgentSnapshot, SessionBinding, SessionStore};
 use aw_store_api::SessionBackend;
 use aw_tools::execution_ref::ExecutionRef;
 use std::sync::{
@@ -92,34 +92,21 @@ impl RootAgentClose {
         &self.canonical_ref
     }
 
-    fn retire_pending_inputs(&self) -> Result<()> {
-        let (_, session, _, _, _) = self.owner.bound_peer_scope();
-        for fact in self.owner.queue_list()? {
-            if fact.state != QueueState::Pending {
-                continue;
-            }
-            let request_id = fact.request.request_id.clone();
-            self.owner
-                .operate(actor_owner::ActorOperation::DeleteQueue {
-                    request_id: request_id.clone(),
-                })?;
-            if request_id.starts_with("jc_") {
-                // Same conservative budget release used by stable-child close.
-                // Queue custody is already gone, so failure can only leak
-                // delegation capacity; it cannot resurrect runnable work.
-                let _ =
-                    self.store
-                        .cancel_delegation_continuation(&self.actor, session, &request_id);
-            }
-        }
-        Ok(())
-    }
-
     pub async fn close(&self, expected_rev: Option<u64>) -> Result<AgentSnapshot> {
-        let closing =
-            self.store
-                .agent_request_close(&self.actor, &self.canonical_ref, expected_rev)?;
-        self.retire_pending_inputs()?;
+        let origin = aw_store::AgentStateOrigin::new(
+            &self.canonical_ref,
+            Some(self.owner.bound_peer_scope().4),
+        );
+        let closing = self.store.host_agent_request_close(
+            &self.actor,
+            origin,
+            &self.canonical_ref,
+            expected_rev,
+        )?;
+        if closing.lifecycle == AgentLifecycle::Closed {
+            return Ok(closing);
+        }
+        let pending = self.owner.retire_pending_inputs_for_close();
 
         let turn_cancel = self
             .owner
@@ -142,11 +129,10 @@ impl RootAgentClose {
         // failure. A partial close stays durably `closing` and is retryable.
         turn_cancel?;
         finite_close?;
+        pending?;
         self.owner.wait_turn_quiescent().await?;
 
-        let closed = self
-            .store
-            .agent_finish_close(&self.actor, &self.canonical_ref)?;
+        let closed = self.store.agent_finish_close(&self.actor, origin)?;
         if closed.lifecycle != AgentLifecycle::Closed {
             return Err(Error::Conflict(
                 "Agent terminal close returned a non-closed lifecycle",
@@ -255,6 +241,10 @@ impl aw_host::service::AgentCloseRuntime for HostAgentClose {
         self.root_ref()
     }
 
+    fn origin_writer_epoch(&self) -> Option<u64> {
+        Some(self.root.owner.bound_peer_scope().4)
+    }
+
     fn supports_keyed_close(&self, store: &SessionStore) -> bool {
         self.root.store.shares_owner(store)
     }
@@ -269,6 +259,14 @@ impl aw_host::service::AgentCloseRuntime for HostAgentClose {
 
     fn request_close(&self, canonical_ref: &str) -> Result<()> {
         self.router.request_live_close(canonical_ref)
+    }
+
+    fn select_close_controller<'a>(
+        &self,
+        canonical_ref: &'a str,
+    ) -> Result<impl FnOnce(&Self) -> Result<()> + Send + 'a> {
+        let signal = self.router.select_live_close(canonical_ref)?;
+        Ok(move |_: &Self| signal())
     }
 }
 
@@ -297,6 +295,18 @@ impl aw_host::service::events::EventRuntime for agent_jobs::Router {
         self.event_subscription_wake(caller, recipient)
     }
 
+    fn select_subscription_wake(
+        &self,
+        store: &SessionStore,
+        caller: &PrincipalId,
+        recipient: &str,
+    ) -> Result<Option<aw_store::EventWake>> {
+        if !self.event_store().shares_owner(store) {
+            return Err(Error::Denied("Event runtime belongs to another Store"));
+        }
+        self.select_event_wake(caller, recipient)
+    }
+
     fn published(&self) {
         self.notify_event_subscribers();
     }
@@ -319,69 +329,47 @@ impl aw_host::service::sources::SourceRuntime for agent_jobs::Router {
             _ => false,
         }
     }
+
     fn cancel_alarm(
         &self,
-        caller: &PrincipalId,
-        origin: &str,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
         key: &aw_control::OperationKey,
         job: &aw_control::SourceJobRef,
         revision: Option<u64>,
     ) -> Result<aw_control::CancelReceipt> {
-        self.cancel_clock(caller, origin, key, job, revision)
+        self.cancel_clock(store, context, key, job, revision)
     }
 
     #[cfg(target_os = "linux")]
     fn cancel_file_change(
         &self,
-        caller: &PrincipalId,
-        origin: &str,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
         key: &aw_control::OperationKey,
         job: &aw_control::SourceJobRef,
         revision: Option<u64>,
     ) -> Result<aw_control::CancelReceipt> {
-        self.cancel_directory_watch(caller, origin, key, job, revision)
+        self.cancel_directory_watch(store, context, key, job, revision)
     }
 
     fn register(
         &self,
-        caller: &PrincipalId,
-        origin: &str,
+        store: &SessionStore,
+        context: aw_host::CallContext<'_>,
         key: &aw_control::OperationKey,
         parent: &aw_control::TurnRef,
         condition: &aw_control::sources::SourceCondition,
         wake: bool,
     ) -> Result<aw_control::sources::SourceJobRegistration> {
-        let wake = if wake {
-            Some(self.source_constructor_wake(caller, origin)?)
-        } else {
-            None
-        };
-        match condition {
-            aw_control::sources::SourceCondition::Alarm { at } => self.register_clock(
-                caller,
-                origin,
-                key.as_str(),
-                parent.as_str(),
-                *at,
-                wake.as_deref(),
-            ),
-            aw_control::sources::SourceCondition::Changes(watch) => self.register_file_changes(
-                caller,
-                origin,
-                key.as_str(),
-                parent.as_str(),
-                watch,
-                wake.as_deref(),
-            ),
-            aw_control::sources::SourceCondition::File(watch) => self.register_file_watch(
-                caller,
-                origin,
-                key.as_str(),
-                parent.as_str(),
-                watch,
-                wake.as_deref(),
-            ),
-        }
+        self.register_source(
+            store,
+            context,
+            key.as_str(),
+            parent.as_str(),
+            condition,
+            wake,
+        )
     }
 }
 
@@ -421,6 +409,7 @@ pub struct HostAgentInputs {
     actor: PrincipalId,
     current_agent_ref: String,
     current_project_ref: String,
+    writer_epoch: Option<u64>,
     router: Arc<agent_jobs::Router>,
 }
 
@@ -444,24 +433,33 @@ impl HostAgentInputs {
         Ok(Self {
             service: aw_host::Service::from_store(store),
             actor,
+            writer_epoch: router.live_writer_epoch(&current_agent_ref)?,
             current_agent_ref,
             current_project_ref: current.project_ref,
             router,
         })
     }
 
+    /// Pin fresh draft changes and Send to the original trusted Actor.
+    pub fn with_writer_epoch(mut self, epoch: u64) -> Self {
+        self.writer_epoch = Some(epoch);
+        self
+    }
+
     fn context(&self) -> Result<aw_host::CallContext<'_>> {
-        aw_host::CallContext::from_trusted_host(
+        let context = aw_host::CallContext::from_trusted_host(
             &self.actor,
             &self.current_agent_ref,
             &self.current_project_ref,
-        )
+        )?;
+        Ok(match self.writer_epoch {
+            Some(epoch) => context.with_agent_state_writer_epoch(epoch),
+            None => context,
+        })
     }
 
     pub fn list(&self, reference: &str) -> Result<aw_store::AgentInputPlanSnapshot> {
-        self.service
-            .inputs(self.router.as_ref())
-            .list(&self.context()?, reference)
+        self.service.drafts().list(&self.context()?, reference)
     }
 
     pub fn add(
@@ -471,13 +469,9 @@ impl HostAgentInputs {
         items: &[aw_store::AgentInputAdd],
         expected_rev: Option<u64>,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        self.service.inputs(self.router.as_ref()).add(
-            &self.context()?,
-            request_id,
-            reference,
-            items,
-            expected_rev,
-        )
+        self.service
+            .drafts()
+            .add(&self.context()?, request_id, reference, items, expected_rev)
     }
 
     pub fn edit(
@@ -488,7 +482,7 @@ impl HostAgentInputs {
         edit: aw_store::AgentInputEdit,
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        self.service.inputs(self.router.as_ref()).edit(
+        self.service.drafts().edit(
             &self.context()?,
             request_id,
             reference,
@@ -505,13 +499,9 @@ impl HostAgentInputs {
         ids: &[String],
         expected_rev: u64,
     ) -> Result<aw_store::AgentInputPlanSnapshot> {
-        self.service.inputs(self.router.as_ref()).delete(
-            &self.context()?,
-            request_id,
-            reference,
-            ids,
-            expected_rev,
-        )
+        self.service
+            .drafts()
+            .delete(&self.context()?, request_id, reference, ids, expected_rev)
     }
 
     pub fn send(
@@ -695,9 +685,9 @@ pub struct HostAgentActivation {
 }
 
 #[derive(Clone, Copy)]
-enum StartupWake {
+enum StartupWake<'a> {
     Explicit,
-    Created,
+    Created(Option<&'a dyn Fn(u64) -> Result<()>>),
 }
 
 impl HostAgentActivation {
@@ -838,7 +828,7 @@ impl HostAgentActivation {
         &self,
         canonical_ref: &str,
         source_open: Option<(&PrincipalId, u64)>,
-        wake: StartupWake,
+        wake: StartupWake<'_>,
     ) -> Result<Option<ActivatedHostAgent>> {
         let start = || self.start_driver(canonical_ref, source_open, wake);
         match &self.child_workers {
@@ -851,7 +841,7 @@ impl HostAgentActivation {
         &self,
         canonical_ref: &str,
         source_open: Option<(&PrincipalId, u64)>,
-        wake: StartupWake,
+        wake: StartupWake<'_>,
     ) -> Result<Option<BoundAgentDriver>> {
         let binding = self.binding_for(canonical_ref)?;
         let native_source = self.uses_native_source();
@@ -989,7 +979,16 @@ impl aw_host::service::AgentActivator for HostAgentActivation {
     }
 
     fn activate(&self, canonical_ref: &str) -> Result<()> {
-        self.activate_in(canonical_ref, None, StartupWake::Created)
+        self.activate_in(canonical_ref, None, StartupWake::Created(None))
+            .map(|_| ())
+    }
+
+    fn activate_created(
+        &self,
+        canonical_ref: &str,
+        recheck: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<()> {
+        self.activate_in(canonical_ref, None, StartupWake::Created(Some(recheck)))
             .map(|_| ())
     }
 }
@@ -1000,6 +999,7 @@ pub struct HostAgentCreator {
     caller: PrincipalId,
     current_agent_ref: String,
     current_project_ref: String,
+    writer_epoch: Option<u64>,
     binding: SessionBinding,
     execution_site: String,
     activation: HostAgentActivation,
@@ -1040,8 +1040,10 @@ impl HostAgentCreator {
         {
             return Err(Error::Denied("invalid trusted Agent execution site"));
         }
+        let writer_epoch = activation.router.live_writer_epoch(&current_agent_ref)?;
         Ok(Self {
             service: aw_host::Service::from_store(store),
+            writer_epoch,
             caller,
             current_agent_ref,
             current_project_ref: current.project_ref,
@@ -1066,14 +1068,21 @@ impl HostAgentCreator {
         request
     }
 
-    pub fn create(&self, request_id: &str, request: AgentCreateRequest) -> Result<AgentSnapshot> {
+    fn context(&self) -> Result<aw_host::CallContext<'_>> {
         let context = aw_host::CallContext::from_trusted_host(
             &self.caller,
             &self.current_agent_ref,
             &self.current_project_ref,
         )?;
+        Ok(match self.writer_epoch {
+            Some(epoch) => context.with_agent_state_writer_epoch(epoch),
+            None => context,
+        })
+    }
+
+    pub fn create(&self, request_id: &str, request: AgentCreateRequest) -> Result<AgentSnapshot> {
         self.service.agents().create(
-            &context,
+            &self.context()?,
             request_id,
             self.initial_request(request),
             aw_host::service::AgentCreateConfig {
@@ -1089,13 +1098,8 @@ impl HostAgentCreator {
         operation_key: &str,
         request: AgentCreateRequest,
     ) -> Result<AgentSnapshot> {
-        let context = aw_host::CallContext::from_trusted_host(
-            &self.caller,
-            &self.current_agent_ref,
-            &self.current_project_ref,
-        )?;
         self.service.agents().create_keyed(
-            &context,
+            &self.context()?,
             operation_key,
             self.initial_request(request),
             aw_host::service::AgentCreateConfig {
@@ -1108,6 +1112,10 @@ impl HostAgentCreator {
 }
 
 impl aw_host::AgentCreator for HostAgentCreator {
+    fn origin_writer_epoch(&self) -> Option<u64> {
+        self.writer_epoch
+    }
+
     fn child_worker_owner(&self) -> Option<&dyn aw_host::service::ChildWorkerOwner> {
         self.activation
             .child_workers
@@ -1251,13 +1259,13 @@ mod tests {
             }
         }
 
-        const PROCESS_COMMAND: &str = "printf process-owned > process-created; printf process-stdout; printf process-stderr >&2";
+        const PROCESS_COMMAND: &str = r#"IFS= read -r first < "$1" && [[ $first == "fixture data" ]] || exit 41; printf process-owned > process-created; printf process-stdout; printf process-stderr >&2"#;
         const RECOVERY_COMMAND: &str = "printf recovered-process > process-recovery; printf process-stdout; printf process-stderr >&2";
         const MIXED_COMMAND: &str =
             "printf mixed-process > mixed-process-created; printf mixed-stdout";
 
         const GRAPH_COMMAND: &str = "printf graph-process > graph-process-created; printf graph-stdout; printf graph-stderr >&2";
-        const GRAPH_RECOVERY_COMMAND: &str = "printf graph-recovered > graph-process-recovery; printf graph-stdout; printf graph-stderr >&2";
+        const GRAPH_RECOVERY_COMMAND: &str = r#"IFS= read -r first < "$1" && [[ $first == "fixture data" ]] || exit 41; printf graph-recovered > graph-process-recovery; printf graph-stdout; printf graph-stderr >&2"#;
         const GRAPH_DIRECT_COMMAND: &str =
             "printf graph-direct > graph-direct-created; printf graph-direct-stdout";
         const GRAPH_STRICT_COMMAND: &str = "printf must-not-start > graph-process-strict";
@@ -1297,7 +1305,7 @@ mod tests {
         // A reviewed fixed builtin-only fixture, NOT a general shell
         // containment driver. It never interprets arbitrary model text.
         struct FixedProcessDriver {
-            approval: aw_host::source_approval::NativeSourceApproval,
+            approval: Option<aw_host::source_approval::NativeSourceApproval>,
             bash: PathBuf,
             // Deliberately withhold proof AFTER actual reaping. The later
             // offline fixture can inspect this exact known builtin-only run.
@@ -1314,26 +1322,37 @@ mod tests {
                 aw_tools_adapter::process::PreparedPipeLaunch<aw_platform::DirectoryIdentity>,
                 aw_host::source_approval::NativeSourceApprovalGuard,
             )> {
-                let guard = self.approval.read()?;
-                assert_eq!(plan.grant.sources.len(), 1);
-                assert_eq!(guard.roots().len(), 1);
-                assert_eq!(plan.grant.sources[0], guard.roots()[0].source);
+                let guard = self
+                    .approval
+                    .as_ref()
+                    .ok_or(Error::Denied("inspection-only fixture driver"))?
+                    .read()?;
+                let [code, docs] = guard.roots() else {
+                    return Err(Error::Denied("fixture requires both named roots"));
+                };
                 assert_eq!(plan.sandbox.tool_root, guard.base());
-                let pin = aw_platform::DirectoryIdentity::open(guard.base())?;
+                assert!(plan
+                    .grant
+                    .sources
+                    .iter()
+                    .eq(guard.roots().iter().map(|root| &root.source)));
+                assert_eq!(code.source.binding.binding.name.as_str(), "code");
+                assert_eq!(code.source.access, SourceAccess::ReadWrite);
+                assert_eq!(docs.source.binding.binding.name.as_str(), "docs");
+                assert_eq!(docs.source.access, SourceAccess::ReadOnly);
+                // The parent is a coordinate, not a Process working directory.
+                // Fixed commands read only the approved sibling's tracked file.
+                let pin = aw_platform::DirectoryIdentity::open(&code.physical.path)?;
                 assert_eq!(
                     pin.identity()?,
-                    (
-                        guard.roots()[0].physical.volume,
-                        guard.roots()[0].physical.object
-                    )
+                    (code.physical.volume, code.physical.object)
                 );
                 let mut command = Command::new(&self.bash);
-                command.env_clear().current_dir(guard.base()).args([
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    command_text,
-                ]);
+                command
+                    .env_clear()
+                    .current_dir(&code.physical.path)
+                    .args(["--noprofile", "--norc", "-c", command_text, "fixture"])
+                    .arg(docs.physical.path.join("tracked"));
                 if collision {
                     command.env(aw_store::SIGNING_PROOF_ENV, "untrusted-reserved-value");
                 }
@@ -1626,10 +1645,10 @@ mod tests {
                                 id: "source-process-graph".into(),
                                 name: "batch".into(),
                                 arguments: json!({"ops":[
-                                    ["read", {"path":"tracked"}],
+                                    ["read", {"path":"docs/tracked"}],
                                     ["bash", {"command":command}],
-                                    ["read", {"path":path}],
-                                    ["write", {"path":"process-graph-skipped","content":"must not exist"}, "1.fail"]
+                                    ["read", {"path":format!("code/{path}")}],
+                                    ["write", {"path":"code/process-graph-skipped","content":"must not exist"}, "1.fail"]
                                 ]}),
                             })
                         }
@@ -1650,17 +1669,17 @@ mod tests {
                                 id: "source-graph-fixture".into(),
                                 name: "batch".into(),
                                 arguments: json!({"ops":[
-                                    ["read", {"path":"tracked"}],
-                                    ["write", {"path":path,"content":"graph node"}],
-                                    ["read", {"path":path}],
-                                    ["write", {"path":"graph-skipped","content":"must not exist"}, "1.fail"]
+                                    ["read", {"path":"docs/tracked"}],
+                                    ["write", {"path":format!("code/{path}"),"content":"graph node"}],
+                                    ["read", {"path":format!("code/{path}")}],
+                                    ["write", {"path":"code/graph-skipped","content":"must not exist"}, "1.fail"]
                                 ]}),
                             })
                         }
                         ("interrupt-mixed-before-claim", 0) => Some(ToolCall {
                             id: "mixed-read".into(),
                             name: "read".into(),
-                            arguments: json!({"path":"tracked"}),
+                            arguments: json!({"path":"docs/tracked"}),
                         }),
                         ("interrupt-mixed-before-claim", 1) => {
                             assert!(results[0].content.contains("fixture data"));
@@ -1679,7 +1698,7 @@ mod tests {
                             Some(ToolCall {
                                 id: "mixed-unclaimed".into(),
                                 name: "write".into(),
-                                arguments: json!({"path":"mixed-not-started","content":"must not exist"}),
+                                arguments: json!({"path":"code/mixed-not-started","content":"must not exist"}),
                             })
                         }
                         ("perform source Process" | "reject uncontained Process", 0) => {
@@ -1725,17 +1744,17 @@ mod tests {
                         ("interrupt-read-before-claim", 0) => Some(ToolCall {
                             id: "no-start-read".into(),
                             name: "read".into(),
-                            arguments: json!({"path":"tracked"}),
+                            arguments: json!({"path":"docs/tracked"}),
                         }),
                         ("interrupt-write-before-claim", 0) => Some(ToolCall {
                             id: "no-start-write".into(),
                             name: "write".into(),
-                            arguments: json!({"path":"not-started","content":"must not exist"}),
+                            arguments: json!({"path":"code/not-started","content":"must not exist"}),
                         }),
                         (_, 0) => Some(ToolCall {
                             id: "read-fixture".into(),
                             name: "read".into(),
-                            arguments: json!({"path":"tracked"}),
+                            arguments: json!({"path":"docs/tracked"}),
                         }),
                         (_, 1) => {
                             assert!(
@@ -1746,7 +1765,7 @@ mod tests {
                             Some(ToolCall {
                                 id: "write-fixture".into(),
                                 name: "write".into(),
-                                arguments: json!({"path":"created","content":"native actor"}),
+                                arguments: json!({"path":"code/created","content":"native actor"}),
                             })
                         }
                         (_, 2) => {
@@ -1788,36 +1807,42 @@ mod tests {
         let temp = Temp(crate::test_support::temp_dir("native-source-actor"));
         aw_platform::ensure_private_dir(&temp.0).unwrap();
         let state = temp.0.join("state");
-        let repo = temp.0.join("repo");
+        let base = temp.0.join("sources");
+        let repo = base.join("code");
+        let docs = base.join("docs");
         let initial = temp.0.join("initial");
         let approvals = temp.0.join("approvals");
-        for path in [&state, &repo, &initial, &approvals] {
+        for path in [&state, &base, &repo, &docs, &initial, &approvals] {
             aw_platform::ensure_private_dir(path).unwrap();
         }
         let executable = std::env::var_os("AW_GIT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
-        let git = |args: &[&str]| {
-            let out = Command::new(&executable)
-                .current_dir(&repo)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{:?}: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.name", "Fixture"]);
-        git(&["config", "user.email", "fixture@example.invalid"]);
-        fs::write(repo.join("tracked"), b"fixture data").unwrap();
-        git(&["add", "tracked"]);
-        git(&["commit", "--no-gpg-sign", "-qm", "fixture"]);
+        fs::write(base.join("tracked"), b"parent sentinel").unwrap();
+        for (checkout, contents) in [(&repo, "private code"), (&docs, "fixture data\n")] {
+            let git = |args: &[&str]| {
+                let out = Command::new(&executable)
+                    .current_dir(checkout)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.name", "Fixture"]);
+            git(&["config", "user.email", "fixture@example.invalid"]);
+            fs::write(checkout.join("tracked"), contents).unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "--no-gpg-sign", "-qm", "fixture"]);
+        }
+        let docs_index = fs::read(docs.join(".git/index")).unwrap();
         let index = fs::read(repo.join(".git/index")).unwrap();
         // The exclusive cold owner may withdraw an unrelated definition.
         // Even a compatible Git update must wait for original settlement.
@@ -1879,17 +1904,43 @@ mod tests {
         let history = store
             .checkpoint_create_history_only(&manager, &parent_ref, None, "fixture:history")
             .unwrap();
-        let name = SourceName::new("code").unwrap();
-        let binding = store
-            .source_driver(&handle)
+        let locations = [("code", &repo), ("docs", &docs)].map(|(name, path)| GitSourceLocation {
+            name: SourceName::new(name).unwrap(),
+            repository: path.clone(),
+            repository_identity: aw_platform::DirectoryIdentity::open(path)
+                .unwrap()
+                .identity()
+                .unwrap(),
+        });
+        let bindings = locations.each_ref().map(|location| {
+            store
+                .source_driver(&handle)
+                .unwrap()
+                .binding(
+                    &location.repository,
+                    location.name.clone(),
+                    SourceAccess::ReadWrite,
+                    CheckpointPolicy::Required,
+                )
+                .unwrap()
+        });
+        let artifact_identity = aw_platform::DirectoryIdentity::open(&approvals)
             .unwrap()
-            .binding(
-                &repo,
-                name.clone(),
-                SourceAccess::ReadWrite,
-                CheckpointPolicy::Required,
-            )
+            .identity()
             .unwrap();
+        let recovery_fence = || -> Result<RecoveryFence> {
+            let artifacts = aw_platform::DirectoryIdentity::open(&approvals)?;
+            assert_eq!(artifacts.identity()?, artifact_identity);
+            Ok(RecoveryFence {
+                locations: locations.to_vec(),
+                _pins: vec![
+                    aw_platform::DirectoryIdentity::open(&base)?,
+                    aw_platform::DirectoryIdentity::open(&repo)?,
+                    aw_platform::DirectoryIdentity::open(&docs)?,
+                    artifacts,
+                ],
+            })
+        };
         let restored = store
             .checkpoint_restore_baseline(
                 &manager,
@@ -1900,8 +1951,8 @@ mod tests {
                     access: AgentHistoryForkAccess::Private,
                     task: None,
                 },
-                &layout(&repo),
-                &[binding],
+                &layout(&base),
+                &bindings,
                 "fixture:baseline",
                 "local",
             )
@@ -1919,10 +1970,13 @@ mod tests {
             "store_generation":store.local_process_info().unwrap().store_generation,
             "manager":manager, "actor":owner, "agent_ref":reference,
             "sandbox_ref":sandbox.canonical_ref, "sandbox_rev":sandbox.rev,
-            "policy_ref":"host:fixture-native-actor", "base":repo,
-            "directories":[{"name":name, "repository":repo,
-                "repository_identity":aw_platform::DirectoryIdentity::open(&repo).unwrap().identity().unwrap(),
-                "binding_rev":sandbox.sources[0].binding_rev,"access":"read_write"}]
+            "policy_ref":"host:fixture-native-actor", "base":base,
+            "directories":[
+                {"name":"code", "repository":repo, "repository_identity":locations[0].repository_identity,
+                    "binding_rev":sandbox.sources[0].binding_rev,"access":"read_write"},
+                {"name":"docs", "repository":docs, "repository_identity":locations[1].repository_identity,
+                    "binding_rev":sandbox.sources[1].binding_rev,"access":"read_only"}
+            ]
         });
         aw_platform::open_private_new(&approvals.join("git-native.json"))
             .unwrap()
@@ -1961,7 +2015,7 @@ mod tests {
             .select(&owner, "fixture", "model")
             .unwrap();
         let mut tools = aw_tools_adapter::LocalToolOptions::new(
-            repo.clone(),
+            base.clone(),
             aw_tools_adapter::ToolMode::Workspace,
         );
         tools.selected_tools = vec!["read".into(), "write".into()];
@@ -2308,6 +2362,19 @@ mod tests {
             assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // Even after all releases, the cold product owner must refuse
+        // both a former viewer and the narrower native-only route.
+        let offline_owner = |prior: SessionStore, turn| {
+            drop(prior);
+            let store = crate::sessions::open_sqlite_owner(&state).unwrap();
+            assert!(store
+                .reconcile_source_turn(&outsider, &reference, turn)
+                .is_err());
+            assert!(store
+                .reconcile_native_turn(&manager, &reference, turn)
+                .is_err());
+            store
+        };
         for (strict, message_id, prompt) in [
             (true, 5, "reject uncontained Process"),
             (false, 6, "perform source Process"),
@@ -2338,41 +2405,23 @@ mod tests {
                 .register(
                     DriverKey::builtin("fixture-source-process").unwrap(),
                     FixedProcessDriver {
-                        approval: approval.clone(),
+                        approval: Some(approval.clone()),
                         bash,
                         withheld_proof: None,
                         signing_collision: false,
                     },
                 )
                 .unwrap();
-            let mixed_host = if mixed {
-                let native = drivers
-                    .register(
-                        DriverKey::builtin("native-filesystem").unwrap(),
-                        NativeFilesystemDriver,
-                    )
-                    .unwrap();
-                Some(
-                    GitNativeSourceHost::new(
-                        approval.clone(),
-                        handle.clone(),
-                        drivers.clone(),
-                        native,
-                    )
-                    .unwrap(),
+            let native = drivers
+                .register(
+                    DriverKey::builtin("native-filesystem").unwrap(),
+                    NativeFilesystemDriver,
                 )
-            } else {
-                None
-            };
-            let independent = approval.clone();
-            let host = aw_host::source_process::SourceProcessHost::new(
-                drivers,
-                driver.clone(),
-                move || independent.read(),
-            )
-            .unwrap();
+                .unwrap();
+            let host = GitNativeSourceHost::new(approval.clone(), handle.clone(), drivers, native)
+                .unwrap();
             let mut options = aw_tools_adapter::LocalToolOptions::new(
-                repo.clone(),
+                base.clone(),
                 aw_tools_adapter::ToolMode::Trusted,
             );
             options.selected_tools = if mixed {
@@ -2386,18 +2435,14 @@ mod tests {
                     selection.clone(),
                     AgentOptions::new("fixture", "model"),
                 );
-                if let Some(native) = &mixed_host {
-                    native.build_execution_with_process(
-                        &store,
-                        owner.clone(),
-                        execution.clone(),
-                        builder,
-                        options,
-                        driver.clone(),
-                    )
-                } else {
-                    host.build_execution(&store, owner.clone(), execution.clone(), builder, options)
-                }
+                host.build_execution_with_process(
+                    &store,
+                    owner.clone(),
+                    execution.clone(),
+                    builder,
+                    options,
+                    driver.clone(),
+                )
             };
             assert!(build_process(&options).is_err());
             grant_rev = approval
@@ -2418,6 +2463,16 @@ mod tests {
                 assert!(build_process(&unsupported).is_err());
             }
             let (mut agent, source, jobs) = build_process(&options).unwrap();
+            if message_id == 6 {
+                // Process-only activation must revalidate even a read-only
+                // sibling; the approved parent and code checkout are unchanged.
+                let moved = temp.0.join("original-docs");
+                fs::rename(&docs, &moved).unwrap();
+                let refused = store.activate_with_source(&source);
+                fs::rename(&moved, &docs).unwrap();
+                assert!(refused.is_err());
+                assert!(!repo.join("process-created").exists());
+            }
             let jobs_weak = Arc::downgrade(&jobs);
             assert_eq!(
                 agent.registered_tool_names(),
@@ -2516,7 +2571,6 @@ mod tests {
                 drop(jobs);
                 assert!(jobs_weak.upgrade().is_none());
                 drop(host);
-                drop(mixed_host);
                 drop(approval);
                 drop(store);
 
@@ -2621,9 +2675,27 @@ mod tests {
                         fs::read(repo.join("process-recovery")).unwrap(),
                         b"recovered-process"
                     );
-                    // Recorded quiescence alone is not the original
-                    // source release. Retain the Run and queue until it
-                    // is consumed by the existing per-effect owner.
+                    // Selection and authority precede both release and replay.
+                    let recorded = |actor: &PrincipalId, sandbox: &str, key: &DriverKey| {
+                        store.sandbox_recover_recorded_process(
+                            actor,
+                            &reference,
+                            turn_id,
+                            target().call_id,
+                            None,
+                            sandbox,
+                            key,
+                        )
+                    };
+                    let key = &driver.descriptor().driver;
+                    let selected = &sandbox.canonical_ref;
+                    assert!(
+                        recorded(&manager, selected, &DriverKey::builtin("other").unwrap())
+                            .is_err()
+                    );
+                    assert!(recorded(&manager, &parent_ref, key).is_err());
+                    assert!(recorded(&outsider, selected, key).is_err());
+                    // The Run stays held until per-effect release.
                     assert!(store
                         .reconcile_source_turn(&manager, &reference, turn_id)
                         .is_err());
@@ -2639,19 +2711,16 @@ mod tests {
                         current
                     );
                     assert_eq!(
-                        aw_host::source_process::recover_source_process(
-                            &store,
-                            &manager,
-                            target(),
-                            &sandbox.canonical_ref,
-                            &unavailable,
-                            &driver,
-                            |_, _| -> Result<()> {
-                                panic!("recorded quiescence must not need a live Process driver")
-                            },
-                        )
-                        .unwrap(),
+                        recorded(&manager, selected, key).unwrap(),
                         aw_store::SandboxEffectOutcome::Settled
+                    );
+                    assert!(recorded(&outsider, selected, key).is_err());
+                    assert_eq!(
+                        store
+                            .actor_queue_fact(&owner, &session, request_id)
+                            .unwrap()
+                            .state,
+                        aw_store::QueueState::Accepted
                     );
                 }
                 let result = store
@@ -2665,6 +2734,7 @@ mod tests {
                 assert!(result.hazard_cleared && result.changed);
                 assert_eq!(result.input, aw_store::InputAdmissionState::Inspected);
                 assert_eq!(result.queue, Some(aw_store::QueueState::Inspected));
+                let store = offline_owner(store, turn_id);
                 let replay = store
                     .reconcile_source_turn(&manager, &reference, turn_id)
                     .unwrap();
@@ -2766,7 +2836,6 @@ mod tests {
                 "source Job runtime retained its owner"
             );
             drop(host);
-            drop(mixed_host);
             drop(approval);
             drop(store);
         }
@@ -2784,14 +2853,7 @@ mod tests {
             let stage_name = ".aw-stage-graph-recovery-fixture.tmp";
             let stage = repo.join(stage_name);
             let lookalike = repo.join(".aw-stage-graph-unowned-fixture.tmp");
-            let checkout_identity = aw_platform::DirectoryIdentity::open(&repo)
-                .unwrap()
-                .identity()
-                .unwrap();
-            let artifact_identity = aw_platform::DirectoryIdentity::open(&approvals)
-                .unwrap()
-                .identity()
-                .unwrap();
+            let checkout_identity = locations[0].repository_identity;
             if needs_inspection {
                 // Fault fixture at the real durable Stage boundary, exactly
                 // as in the executable native recovery test. The later
@@ -2902,7 +2964,7 @@ mod tests {
                     &store,
                     owner.clone(),
                     execution.clone(),
-                    repo.clone(),
+                    base.clone(),
                     &agent.tool_binding_authority(),
                     move || independent.read(),
                 )
@@ -3025,9 +3087,11 @@ mod tests {
             assert_eq!(original.id, turn_id);
             assert_eq!(original.outcome, aw_agent_core::Outcome::Failed);
             assert_eq!(original.tool_records.len(), 1);
-            assert!(store
-                .reconcile_native_turn(&manager, &reference, turn_id)
-                .is_err());
+            if unresolved {
+                assert!(store
+                    .reconcile_native_turn(&manager, &reference, turn_id)
+                    .is_err());
+            }
             assert!(store
                 .sandbox_recover_tool_source_effect(
                     &manager,
@@ -3124,7 +3188,7 @@ mod tests {
                                 assert_eq!(node.tool.name(), "write");
                                 assert_eq!(
                                     node.arguments,
-                                    json!({"path":path,"content":"graph node"})
+                                    json!({"path":format!("code/{path}"),"content":"graph node"})
                                 );
                                 assert_eq!(recovery.original.call.name, "batch");
                                 assert_eq!(
@@ -3136,35 +3200,19 @@ mod tests {
                                     aw_agent_core::ToolStatus::Interrupted
                                 );
                                 assert_eq!(recovery.effect(), aw_agent_core::ToolEffect::Write);
-                                assert_eq!(recovery.sources.len(), 1);
-                                assert_eq!(
-                                    recovery.sources[0].binding.binding_rev,
-                                    before.sources[0].binding_rev
-                                );
-                                assert_eq!(
-                                    recovery.sources[0].binding.binding.name,
-                                    before.sources[0].name
-                                );
-                                assert_eq!(
-                                    recovery.sources[0].binding.binding.driver,
-                                    before.sources[0].driver
-                                );
+                                assert_eq!(recovery.sources.len(), 2);
+                                for (source, original) in
+                                    recovery.sources.iter().zip(&before.sources)
+                                {
+                                    assert_eq!(source.binding.binding_rev, original.binding_rev);
+                                    assert_eq!(source.binding.binding.name, original.name);
+                                    assert_eq!(source.binding.binding.driver, original.driver);
+                                }
                                 assert_eq!(recovery.sources[0].access, SourceAccess::ReadWrite);
-                                let root = aw_platform::DirectoryIdentity::open(&repo)?;
-                                let artifacts = aw_platform::DirectoryIdentity::open(&approvals)?;
-                                assert_eq!(artifacts.identity()?, artifact_identity);
-                                assert_eq!(root.identity()?, checkout_identity);
-                                Ok((
-                                    RecoveryFence {
-                                        locations: vec![GitSourceLocation {
-                                            name: name.clone(),
-                                            repository: repo.clone(),
-                                            repository_identity: identity,
-                                        }],
-                                        _pins: vec![root, artifacts],
-                                    },
-                                    approvals.clone(),
-                                ))
+                                assert_eq!(recovery.sources[1].access, SourceAccess::ReadOnly);
+                                let mut fence = recovery_fence()?;
+                                fence.locations[0].repository_identity = identity;
+                                Ok((fence, approvals.clone()))
                             },
                         )
                     };
@@ -3209,7 +3257,7 @@ mod tests {
                 assert_eq!(recover(2).unwrap(), aw_store::SandboxEffectOutcome::Settled);
             }
             let result = store
-                .reconcile_source_turn(&manager, &reference, turn_id)
+                .reconcile_native_turn(&manager, &reference, turn_id)
                 .unwrap();
             let effects = if no_start {
                 0
@@ -3406,7 +3454,7 @@ mod tests {
                 .register(
                     driver_key.clone(),
                     FixedProcessDriver {
-                        approval: approval.clone(),
+                        approval: Some(approval.clone()),
                         bash: bash.clone(),
                         withheld_proof: inspect.then(|| observed_terminal.clone()),
                         signing_collision: matches!(message_id, 18 | 22),
@@ -3663,7 +3711,25 @@ mod tests {
                 |_, _| -> Result<()> { panic!("Process recovery cannot inspect native sibling") },
             )
             .is_err());
+            let recorded_process = |coordinate| {
+                store.sandbox_recover_recorded_process(
+                    &manager,
+                    &reference,
+                    turn_id,
+                    target().call_id,
+                    Some(coordinate),
+                    &sandbox.canonical_ref,
+                    &driver.descriptor().driver,
+                )
+            };
             if inspect {
+                assert!(recorded_process(1).is_err());
+                assert!(matches!(
+                    recorded_process(2),
+                    Err(Error::Conflict(
+                        "original source effect requires independent physical recovery"
+                    ))
+                ));
                 assert!(recover(2).is_err());
                 assert!(store
                     .reconcile_source_turn(&manager, &reference, turn_id)
@@ -3681,67 +3747,72 @@ mod tests {
                     |_, _| -> Result<()> { panic!("missing registered driver") },
                 )
                 .is_err());
-                // Reopen independently approved physical checkout. The
-                // reviewed builtin-only fixture's original actual reaping
-                // was observed; no other writer/descendant exists here.
-                drop(refresh(&store));
-                let resolver = GitNativeSourceResolver::new(store.clone(), handle.clone()).unwrap();
-                let approval = resolver
-                    .provision_configured_approval(&manager, &approvals)
-                    .unwrap();
+                // No new execution approval. Only this fixed, already reaped
+                // builtin has independent proof of no other writers or descendants.
                 let drivers = SandboxDriverRegistry::new();
                 let recovery_driver = drivers
                     .register(
                         driver_key,
                         FixedProcessDriver {
-                            approval: approval.clone(),
+                            approval: None,
                             bash,
                             withheld_proof: None,
                             signing_collision: false,
                         },
                     )
                     .unwrap();
-                let result = aw_host::source_process::recover_source_process_graph_node(
-                    &store,
-                    &manager,
-                    aw_host::source_process::SourceGraphNodeRecoveryTarget {
-                        constructor: target(),
-                        coordinate: 2,
-                    },
-                    &sandbox.canonical_ref,
-                    &drivers,
-                    &recovery_driver,
-                    |implementation, recovery| {
-                        assert!(observed_terminal.load(Ordering::SeqCst));
-                        let node = recovery.node.as_ref().unwrap();
-                        assert_eq!(node.binding.coordinate, 2);
-                        assert_eq!(node.tool.operation(), aw_tools::OperationId::Bash);
-                        assert_eq!(node.arguments, json!({"command":GRAPH_RECOVERY_COMMAND}));
-                        assert_eq!(recovery.original.call.name, "batch");
-                        assert_eq!(recovery.effect(), aw_agent_core::ToolEffect::Process);
-                        assert_eq!(
-                            recovery.terminal.status,
-                            aw_agent_core::ToolStatus::Interrupted
-                        );
-                        let guard = implementation.approval.read()?;
-                        assert_eq!(guard.roots().len(), 1);
-                        assert_eq!(recovery.sources[0], guard.roots()[0].source);
-                        let pin = aw_platform::DirectoryIdentity::open(guard.base())?;
-                        assert_eq!(
-                            pin.identity()?,
-                            (
-                                guard.roots()[0].physical.volume,
-                                guard.roots()[0].physical.object
-                            )
-                        );
-                        Ok((guard, pin))
-                    },
-                )
-                .unwrap();
-                assert_eq!(result, aw_store::SandboxEffectOutcome::Settled);
-                drop(drivers);
-                drop(approval);
-                drop(resolver);
+                let inspect_process = |fence| {
+                    aw_host::source_process::recover_source_process_graph_node(
+                        &store,
+                        &manager,
+                        aw_host::source_process::SourceGraphNodeRecoveryTarget {
+                            constructor: target(),
+                            coordinate: 2,
+                        },
+                        &sandbox.canonical_ref,
+                        &drivers,
+                        &recovery_driver,
+                        |implementation, recovery| {
+                            assert!(observed_terminal.load(Ordering::SeqCst));
+                            let node = recovery.node.as_ref().unwrap();
+                            assert_eq!(node.binding.coordinate, 2);
+                            assert_eq!(node.tool.operation(), aw_tools::OperationId::Bash);
+                            assert_eq!(node.arguments, json!({"command":GRAPH_RECOVERY_COMMAND}));
+                            assert_eq!(recovery.original.call.name, "batch");
+                            assert_eq!(
+                                recovery.terminal.status,
+                                aw_agent_core::ToolStatus::Interrupted
+                            );
+                            assert_eq!(recovery.sources.len(), 2);
+                            assert_eq!(recovery.sources[0].access, SourceAccess::ReadWrite);
+                            assert_eq!(recovery.sources[1].access, SourceAccess::ReadOnly);
+                            GitNativeSourceResolver::new(store.clone(), handle.clone())?
+                                .pin_process_recovery(&manager, recovery, implementation, fence)
+                        },
+                    )
+                };
+                let mut partial = recovery_fence().unwrap();
+                partial.locations.pop();
+                assert!(inspect_process(partial).is_err());
+                let mut changed = recovery_fence().unwrap();
+                changed.locations[1].repository_identity = locations[0].repository_identity;
+                assert!(inspect_process(changed).is_err());
+                let docs_only = aw_store::SourceMutationSet::from_bindings(&bindings[1..]).unwrap();
+                assert!(store
+                    .acquire_source_mutation_barrier(&docs_only, "fixture:docs-held")
+                    .is_err());
+                assert!(store
+                    .reconcile_source_turn(&manager, &reference, turn_id)
+                    .is_err());
+                assert_eq!(
+                    inspect_process(recovery_fence().unwrap()).unwrap(),
+                    aw_store::SandboxEffectOutcome::Settled
+                );
+                store
+                    .acquire_source_mutation_barrier(&docs_only, "fixture:docs-free")
+                    .unwrap()
+                    .settle(aw_store::SourceMutationOutcome::Settled)
+                    .unwrap();
             }
             let expected = if refused {
                 aw_store::SandboxEffectOutcome::NotStarted
@@ -3764,7 +3835,7 @@ mod tests {
                 .unwrap(),
                 expected
             );
-            assert_eq!(recover(2).unwrap(), expected);
+            assert_eq!(recorded_process(2).unwrap(), expected);
             if mixed {
                 assert_eq!(recover(3).unwrap(), aw_store::SandboxEffectOutcome::Settled);
                 assert_eq!(
@@ -3782,6 +3853,12 @@ mod tests {
             } else {
                 assert!(recover(3).is_err());
             }
+            // Reopen after physical recovery or a claimed no-spawn.
+            let store = if inspect || strict {
+                offline_owner(store, turn_id)
+            } else {
+                store
+            };
             let result = store
                 .reconcile_source_turn(&manager, &reference, turn_id)
                 .unwrap();
@@ -3859,6 +3936,9 @@ mod tests {
         .expect("original queued source input did not settle");
         assert_eq!(calls.load(Ordering::SeqCst), 29 + descriptor_calls);
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(docs.join(".git/index")).unwrap(), docs_index);
+        assert_eq!(fs::read(docs.join("tracked")).unwrap(), b"fixture data\n");
+        assert_eq!(fs::read(base.join("tracked")).unwrap(), b"parent sentinel");
         activated.close().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -4134,6 +4214,21 @@ mod tests {
             AgentLifecycle::Open,
         );
 
+        let active = store
+            .active_turn_for_branch(&actor, &session.id, &branch.id)
+            .unwrap()
+            .unwrap();
+        let alarm = store
+            .source_job_register(
+                &actor,
+                &canonical,
+                "deferred",
+                &format!("{canonical}/t:{active}"),
+                &aw_store::SourceCondition::Alarm { at: 0 },
+                None,
+                None,
+            )
+            .unwrap();
         let before_close = store.agent_get(&actor, &canonical).unwrap();
         let refused = tokio::time::timeout(
             Duration::from_secs(3),
@@ -4150,6 +4245,14 @@ mod tests {
             .is_none());
         let closing = store.agent_get(&actor, &canonical).unwrap();
         assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+        assert_eq!(
+            store
+                .source_job_get(&actor, &canonical, &alarm.job_ref)
+                .unwrap()
+                .unwrap()
+                .state,
+            aw_store::SourceJobState::Cancelled
+        );
         assert_eq!(closing.admission, aw_store::AgentAdmission::Held);
         assert!(router
             .host_live_owner(&canonical)
@@ -4608,7 +4711,17 @@ mod tests {
             router.clone(),
         )
         .unwrap();
+        let host_inputs = host_inputs.with_writer_epoch(u64::MAX);
         assert_eq!(host_inputs.list(&created.canonical_ref).unwrap(), staged);
+        assert!(matches!(
+            host_inputs.delete(
+                "stale-draft",
+                &created.canonical_ref,
+                std::slice::from_ref(&staged.items[0].id),
+                staged.inputs_rev
+            ),
+            Err(Error::Conflict(_))
+        ));
         assert!(matches!(
             host_inputs.list("a:relative"),
             Err(Error::Denied(_))
@@ -4839,30 +4952,61 @@ mod tests {
             activation.clone(),
         )
         .unwrap();
-        store
-            .agent_access_set_ref(
-                &parent_owner,
-                &parent_ref,
-                &group.reference,
-                None,
-                granted.rev,
+        // The caller can still inspect this new child independently after
+        // losing the origin. The publication alone cannot install its worker.
+        let shared = retained.context().unwrap();
+        let shared_spec = AgentCreateRequest {
+            project: Some(root_project.clone()),
+            sandbox: aw_store::AgentSandboxSelection::Existing(
+                store
+                    .agent_get(&actor, &root_ref)
+                    .unwrap()
+                    .sandbox_ref
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let shared_child = service
+            .agents()
+            .publish_keyed(
+                &shared,
+                "shared-child",
+                shared_spec.clone(),
+                config,
+                &child_owner,
             )
             .unwrap();
-        let before = service.agents().list(&context, None, None, 64).unwrap();
-        let root_sandbox = store
-            .agent_get(&actor, &root_ref)
-            .unwrap()
-            .sandbox_ref
-            .unwrap();
+        let activated = aw_host::service::AgentActivator::activate_created(
+            &activation,
+            &shared_child.canonical_ref,
+            &|_| {
+                store.agent_access_set_ref(
+                    &parent_owner,
+                    &parent_ref,
+                    &group.reference,
+                    None,
+                    granted.rev,
+                )?;
+                store
+                    .host_agent_activation_writer(
+                        &actor,
+                        aw_store::AgentStateOrigin::new(&parent_ref, None),
+                        &shared_child.canonical_ref,
+                    )
+                    .map(|_| ())
+            },
+        );
+        assert!(matches!(activated, Err(Error::Denied(_))));
+        assert!(store.agent_get(&actor, &shared_child.canonical_ref).is_ok());
+        assert!(!router.has_live_owner(&shared_child.canonical_ref).unwrap());
+        assert!(service.operations().get(&shared, "shared-child").is_err());
         assert!(matches!(
-            retained.create(
-                "revoked-parent-create",
-                AgentCreateRequest {
-                    project: Some(root_project.clone()),
-                    sandbox: aw_store::AgentSandboxSelection::Existing(root_sandbox),
-                    ..Default::default()
-                }
-            ),
+            retained.create_keyed("shared-child", shared_spec.clone()),
+            Err(Error::Denied(_))
+        ));
+        let before = service.agents().list(&context, None, None, 64).unwrap();
+        assert!(matches!(
+            retained.create("revoked-parent-create", shared_spec),
             Err(Error::Denied(_))
         ));
         assert_eq!(

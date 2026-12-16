@@ -204,11 +204,61 @@ pub(crate) fn next_event_revision(connection: &Connection, source_ref: &str) -> 
     ))
 }
 
+/// A transition caused by a different resource's Turn carries its
+/// causal scope, not a fictitious Turn on this source. Recovery has no actor.
+pub(crate) enum SystemOrigin<'a> {
+    Source(&'a PrincipalId, Option<u64>),
+    Scoped(Option<&'a PrincipalId>, event_causal::DescendantEventScope),
+}
+
+impl<'a> From<&'a PrincipalId> for SystemOrigin<'a> {
+    fn from(actor: &'a PrincipalId) -> Self {
+        Self::Source(actor, None)
+    }
+}
+
+/// One metadata invalidation in the caller's transaction. Source-local
+/// Event revision and mutation revision are independent.
+pub(crate) fn emit_changed<'a>(
+    connection: &Connection,
+    source_ref: &str,
+    origin: impl Into<SystemOrigin<'a>>,
+    data: &serde_json::Value,
+) -> Result<()> {
+    emit_from(
+        connection,
+        source_ref,
+        origin.into(),
+        &[SystemEvent {
+            name: "changed",
+            data: Some(data),
+        }],
+        None,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn emit_system_events(
     connection: &Connection,
     source_ref: &str,
     actor: &PrincipalId,
     turn: Option<u64>,
+    events: &[SystemEvent<'_>],
+    expected_revision: Option<u64>,
+) -> Result<Option<u64>> {
+    emit_from(
+        connection,
+        source_ref,
+        SystemOrigin::Source(actor, turn),
+        events,
+        expected_revision,
+    )
+}
+
+pub(crate) fn emit_from(
+    connection: &Connection,
+    source_ref: &str,
+    origin: SystemOrigin<'_>,
     events: &[SystemEvent<'_>],
     expected_revision: Option<u64>,
 ) -> Result<Option<u64>> {
@@ -226,7 +276,7 @@ pub(crate) fn emit_system_events(
     if !schema_active(connection)? {
         return Ok(None);
     }
-    if turn == Some(0) {
+    if matches!(origin, SystemOrigin::Source(_, Some(0))) {
         return Err(Error::Storage("invalid Event Turn provenance"));
     }
 
@@ -249,7 +299,14 @@ pub(crate) fn emit_system_events(
     }
 
     let event_rev = reserve_revision(connection, source_ref, expected_revision)?;
-    let causal = event_causal::descendant_event_scope(connection, source_ref, turn, actor)?;
+    let (actor, turn, causal) = match origin {
+        SystemOrigin::Source(actor, turn) => (
+            Some(actor),
+            turn,
+            event_causal::descendant_event_scope(connection, source_ref, turn, actor)?,
+        ),
+        SystemOrigin::Scoped(actor, scope) => (actor, None, scope),
+    };
     if matches!(causal, event_causal::DescendantEventScope::Exhausted { .. }) {
         return Ok(Some(event_rev));
     }
@@ -272,12 +329,14 @@ pub(crate) fn emit_system_events(
             "version": event_projection::EVENT_MARKER_VERSION,
             "subject": subject.as_str(),
             "event_rev": event_rev,
-            "actor": actor.as_str(),
             "causal_hop": causal_hop
         });
         let object = envelope
             .as_object_mut()
             .expect("Event envelope fixture is always an object");
+        if let Some(actor) = actor {
+            object.insert("actor".into(), serde_json::Value::from(actor.as_str()));
+        }
         if let Some(turn) = turn {
             object.insert("turn".into(), serde_json::Value::from(turn));
         }
@@ -298,7 +357,7 @@ pub(crate) fn emit_system_events(
             "event.emitted",
             "event_source",
             &entity_id,
-            Some(actor),
+            actor,
             serde_json::Value::Object(payload),
         )?;
     }
@@ -317,20 +376,14 @@ pub(crate) fn legacy_delivery_admission_open(
     Ok(delivery_cutover_revision(connection, source_ref)?.is_none())
 }
 
-#[cfg(test)]
 pub(crate) fn delivery_cutover_revision(
     connection: &Connection,
     source_ref: &str,
 ) -> Result<Option<u64>> {
-    db(connection
-        .query_row(
-            "SELECT delivery_cutover_rev
-             FROM event_sources_current WHERE source_ref=?1",
-            [source_ref],
-            |row| row.get(0),
-        )
-        .optional())
-    .map(|row| row.flatten())
+    let mut query = db(connection.prepare_cached(
+        "SELECT delivery_cutover_rev FROM event_sources_current WHERE source_ref=?1",
+    ))?;
+    db(query.query_row([source_ref], |row| row.get(0)).optional()).map(Option::flatten)
 }
 
 pub(crate) fn cutover_delivery_in(

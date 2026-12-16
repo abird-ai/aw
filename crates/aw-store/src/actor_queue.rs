@@ -22,8 +22,8 @@ use zeroize::Zeroizing;
 
 pub(super) const ACTION: &str = "actor.queue";
 const EXECUTION_SCOPE_ACTION: &str = "actor.queue.execution_scope";
-const MAX_EVENTS: usize = 8192;
-const MAX_PENDING_PER_RECIPIENT: usize = 32;
+pub(super) const MAX_EVENTS: usize = 8192;
+pub(super) const MAX_PENDING_PER_RECIPIENT: usize = 32;
 const MAX_BODY: usize = 64 * 1024;
 
 /// AW-P6-9D2B1: one immutable disposition per original journaled Turn.
@@ -469,12 +469,22 @@ pub(crate) fn owner_queue_in(
     owner: &PrincipalId,
     session: &str,
 ) -> Result<Vec<ActorQueueFact>> {
+    Ok(owner_queue_by_id_in(c, owner, session)?
+        .into_values()
+        .collect())
+}
+
+pub(super) fn owner_queue_by_id_in(
+    c: &rusqlite::Connection,
+    owner: &PrincipalId,
+    session: &str,
+) -> Result<BTreeMap<String, ActorQueueFact>> {
     if !principal_is_session_owner(c, session, owner)? {
         return Err(Error::Denied(
             "Actor queue metadata belongs to Session owner",
         ));
     }
-    Ok(latest(&events(c, session)?).into_values().collect())
+    Ok(latest(&events(c, session)?))
 }
 
 fn latest(items: &[ActorQueueFact]) -> BTreeMap<String, ActorQueueFact> {
@@ -747,10 +757,13 @@ fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u6
 fn unsettled_input_in(
     c: &rusqlite::Connection,
     session: &str,
+    branch: Option<&str>,
 ) -> Result<Option<crate::ActorInputFact>> {
     let hazardous: Option<i64> = db(c.query_row(
-        "SELECT 1 FROM hazards WHERE session_id=?1 AND state IN ('running','needs_inspection') LIMIT 1",
-        params![session], |r| r.get(0),
+        "SELECT 1 FROM hazards h WHERE h.session_id=?1 AND h.state IN ('running','needs_inspection')
+           AND (?2 IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.id=h.run_id AND r.branch_id=?2))
+         LIMIT 1",
+        params![session,branch], |r| r.get(0),
     ).optional())?;
     if hazardous.is_some() {
         return Err(Error::Conflict(
@@ -760,15 +773,16 @@ fn unsettled_input_in(
     if current_facts(&actor_control::events(c, session)?, |f| {
         &f.admission.request_id
     })
-    .any(|f| f.state.needs_inspection())
+    .any(|f| branch.is_none_or(|b| f.admission.branch_id == b) && f.state.needs_inspection())
     {
         return Err(Error::Conflict(
             "uncertain Actor Control forbids queue delivery",
         ));
     }
     let inputs = actor_admission::events(c, session)?;
-    let mut unresolved =
-        current_facts(&inputs, |f| &f.admission.request_id).filter(|f| f.state.needs_inspection());
+    let mut unresolved = current_facts(&inputs, |f| &f.admission.request_id).filter(|f| {
+        branch.is_none_or(|b| f.admission.branch_id == b) && f.state.needs_inspection()
+    });
     let input = unresolved.next();
     if unresolved.next().is_some() {
         return Err(Error::Conflict("multiple unsettled Actor Inputs"));
@@ -776,9 +790,23 @@ fn unsettled_input_in(
     Ok(input.cloned())
 }
 
+/// Closing an Agent neither consumes nor waits on a sibling branch's custody.
+pub(crate) fn require_close_boundary_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+) -> Result<()> {
+    if unsettled_input_in(c, agent.session, Some(agent.branch))?.is_some()
+        || current_facts(&events(c, agent.session)?, |f| &f.request.request_id)
+            .any(|f| f.outstanding_on(agent.session, agent.branch))
+    {
+        return Err(Error::Conflict("Agent still has outstanding Input custody"));
+    }
+    Ok(())
+}
+
 fn safe_to_claim(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
     let turn = idle_turn(c, session, branch)?;
-    if unsettled_input_in(c, session)?.is_some() {
+    if unsettled_input_in(c, session, None)?.is_some() {
         return Err(Error::Conflict(
             "unsettled Actor Input forbids queue delivery",
         ));
@@ -808,7 +836,7 @@ pub(crate) fn require_queue_boundary_in(
         &crate::harness_binding::LiveInput,
     )>,
 ) -> Result<()> {
-    let input = unsettled_input_in(c, session)?;
+    let input = unsettled_input_in(c, session, None)?;
     let queue = events(c, session)?;
     let mut unresolved = current_facts(&queue, |f| &f.request.request_id)
         .filter(|fact| matches!(fact.state, QueueState::Claimed | QueueState::Accepted));
@@ -1146,6 +1174,7 @@ impl SessionStore {
                 db(tx.commit())?;
                 return Ok((existing, false));
             }
+            send.writers.require_live_in(&tx, request.writer_epoch)?;
             if let Some(next_turn) = next_turn {
                 send.require_bound_owner(
                     self,
@@ -1161,7 +1190,7 @@ impl SessionStore {
                     ));
                 }
             } else {
-                host.authorize_in(&tx, crate::AgentPermission::Submit)?;
+                send.require_submission(&tx, generation)?;
             }
         }
         let branch = branch_in(&tx, &request.session_id, &request.branch_id)?;
@@ -1664,9 +1693,9 @@ impl SessionStore {
         session: &str,
         id: &str,
     ) -> Result<ActorQueueFact> {
-        self.actor_queue_list(owner, session)?
-            .into_iter()
-            .find(|f| f.request.request_id == id)
+        let conn = self.connection()?;
+        owner_queue_by_id_in(&conn, owner, session)?
+            .remove(id)
             .ok_or(Error::Denied("Actor queue request not found"))
     }
 
@@ -2036,6 +2065,7 @@ impl SessionStore {
         writer(&tx, owner, session, writer_epoch)?;
         match input {
             QueueDriverInput::Direct(send) => {
+                send.writers.require_live_in(&tx, writer_epoch)?;
                 send.require_bound_owner(
                     self,
                     &tx,
@@ -2345,7 +2375,15 @@ impl SessionStore {
                 .rev()
                 .find(|item| item.admission.request_id == input_id)
                 .ok_or(Error::Denied("accepted queue lost original Input fact"))?;
-            if independent.state != actor_admission::InputAdmissionState::Inspected {
+            // The original mailbox may have proved withdrawal before dispatch.
+            // Never report that as a settled Turn or retire a different claim.
+            if !old.matches_input(&independent.admission)
+                || !matches!(
+                    independent.state,
+                    actor_admission::InputAdmissionState::Inspected
+                        | actor_admission::InputAdmissionState::Rejected
+                )
+            {
                 return Err(Error::Conflict(
                     "inspect the independently uncertain original Agent Input before retiring its queue receipt",
                 ));

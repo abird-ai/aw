@@ -9,6 +9,7 @@ use crate::{
         PreparationState,
     },
     db, history_owner, id, key, label,
+    sandbox_owner::open_binding_in,
     sandbox_owner::source_bindings::{self, VersionedSourceBinding},
     session_in,
     store_scope::StoreScope,
@@ -170,22 +171,8 @@ impl CaptureBoundary {
     }
 }
 
-fn capture_sandbox_in(connection: &Connection, origin: AgentKey<'_>) -> Result<(String, u64)> {
-    db(connection.query_row(
-        "SELECT s.sandbox_id,s.rev FROM agent_state_current a
-         JOIN sandboxes_current s ON s.sandbox_id=a.sandbox_id
-         JOIN workspaces w ON w.workspace_id=a.project_handle
-         WHERE a.session_id=?1 AND a.branch_id=?2
-           AND a.lifecycle='open' AND s.lifecycle='open' AND w.archived_at IS NULL
-           AND a.domain_handle=s.domain_handle AND a.identity_handle=s.identity_handle
-           AND a.project_handle=s.project_handle",
-        params![origin.session, origin.branch],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ))
-}
-
 pub(super) fn require_empty_auto_in(connection: &Connection, origin: AgentKey<'_>) -> Result<()> {
-    let (sandbox, _) = capture_sandbox_in(connection, origin)?;
+    let (sandbox, _) = open_binding_in(connection, origin)?;
     let required: bool = db(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sandbox_source_bindings_current
          WHERE sandbox_id=?1 AND checkpoint_policy='required')",
@@ -212,7 +199,7 @@ fn observe_in(
     let access =
         agent_owner::authorize_permission(connection, actor, origin, AgentPermission::View)?;
     let agent_ref = agent_owner::canonical_ref(connection, origin)?;
-    let (sandbox_ref, sandbox_rev) = capture_sandbox_in(connection, origin)?;
+    let (sandbox_ref, sandbox_rev) = open_binding_in(connection, origin)?;
     crate::sandbox_owner::require_layout_quiescent_in(
         connection,
         &sandbox_ref,
@@ -283,6 +270,8 @@ pub struct PreparedCheckpointCapture<'a> {
     store: &'a SessionStore,
     actor: PrincipalId,
     receipt: ConstructionPreparation,
+    // Live admission only. Offline inspection acquires its own local writer.
+    writer_epoch: u64,
     barrier: SourceMutationBarrier,
 }
 
@@ -326,6 +315,11 @@ impl PreparedCheckpointCapture<'_> {
         registry: &SourceDriverRegistryReader,
     ) -> Result<()> {
         let boundary = self.boundary();
+        crate::workspace_writer::verify_writer_epoch_for_session(
+            tx,
+            self.receipt.origin().session,
+            self.writer_epoch,
+        )?;
         let observed = observe_in(
             tx,
             &self.actor,
@@ -431,14 +425,16 @@ impl SessionStore {
 
     /// As above, with optional trusted host context. Only a fresh claim
     /// resolves `.`. The planner receives the canonical Agent and candidate.
-    pub fn checkpoint_prepare_capture_for(
+    pub fn checkpoint_prepare_capture_for<'p>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         scope: Option<super::CheckpointCreateScope<'_>>,
         request: CheckpointCaptureRequest<'_>,
         request_id: &str,
         plan: impl FnOnce(&str, &str, &[VersionedSourceBinding]) -> Result<PreparedSourceSet>,
     ) -> Result<PreparedCheckpointCapture<'_>> {
+        let caller = caller.into();
+        let actor = caller.actor();
         let CheckpointCaptureRequest {
             reference,
             selection,
@@ -457,7 +453,7 @@ impl SessionStore {
         let limit = self.inner.source_limit;
         let selection = selection.canonicalize()?;
         let fingerprint = fingerprint(reference, &selection, note)?;
-        let (creator, session, branch, boundary, store_scope) = {
+        let (creator, session, branch, boundary, writer_epoch, store_scope) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let creator = user_for_principal(&tx, actor)?
@@ -468,6 +464,7 @@ impl SessionStore {
                 None => reference,
             };
             let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
+            let writer_epoch = super::checkpoint_writer(&tx, caller, &session, reference)?;
             let registry = self.inner.source_drivers.reader()?;
             let boundary = observe_in(
                 &tx,
@@ -481,7 +478,14 @@ impl SessionStore {
             boundary.mutation_set()?.require_unleased_in(&tx)?;
             let store_scope = StoreScope::load(&tx)?;
             db(tx.commit())?;
-            (creator, session, branch, boundary, store_scope)
+            (
+                creator,
+                session,
+                branch,
+                boundary,
+                writer_epoch,
+                store_scope,
+            )
         };
 
         let checkpoint = id("cp")?;
@@ -526,6 +530,11 @@ impl SessionStore {
         receipt.require_actor(&tx, actor)?;
         require_new_request(&tx, &receipt.creator, request_id)?;
         let registry = self.inner.source_drivers.reader()?;
+        crate::workspace_writer::verify_writer_epoch_for_session(
+            &tx,
+            receipt.origin().session,
+            writer_epoch,
+        )?;
         let observed = observe_in(
             &tx,
             actor,
@@ -547,6 +556,7 @@ impl SessionStore {
             store: self,
             actor: actor.clone(),
             receipt,
+            writer_epoch,
             barrier,
         })
     }

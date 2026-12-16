@@ -3,13 +3,12 @@
 use crate::source_metadata::ApprovalFile;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{
-    view::{MAX_VIEW_NAMES, MAX_VIEW_NAME_BYTES, MAX_VIEW_RESULT_BYTES},
+    view::{validate_included_names, MAX_VIEW_NAMES, MAX_VIEW_RESULT_BYTES},
     ExtensionRegistry, View, ViewFailure, ViewHandle, ViewOutcome,
 };
 use aw_store::{SessionStore, SourceMetadataApproval, SourceMetadataRef, SourceMetadataView};
 use aw_tools::budget::json_len;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
 pub(crate) const SOURCE_METADATA: &str = "aw.source_metadata";
 
@@ -24,27 +23,20 @@ pub(crate) fn include(params: &Value, allow_sources: bool) -> Result<Vec<String>
     if names.len() > MAX_VIEW_NAMES {
         return Err(Error::Limit("too many included Views"));
     }
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for value in names {
-        let name = value
-            .as_str()
-            .filter(|name| {
-                !name.is_empty()
-                    && name.len() <= MAX_VIEW_NAME_BYTES
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            })
-            .ok_or(Error::Protocol("invalid included View name"))?;
-        if !seen.insert(name) {
-            return Err(Error::Protocol("duplicate included View"));
-        }
-        if !(allow_sources && name == "sources") {
-            out.push(name.to_owned());
-        }
-    }
-    Ok(out)
+    let names = names
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or(Error::Protocol("invalid included View name"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_included_names(&names)?;
+    Ok(names
+        .into_iter()
+        .filter(|&name| !allow_sources || name != "sources")
+        .map(str::to_owned)
+        .collect())
 }
 
 struct ApprovedSources(std::result::Result<Vec<SourceMetadataRef>, ViewFailure>);

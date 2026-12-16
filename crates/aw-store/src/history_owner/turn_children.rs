@@ -185,39 +185,8 @@ pub(super) fn sealed_prefix_member(
     checkpoint()?;
     Ok(Some(TurnMember {
         origin,
-        scope: prefix_generation(connection, &prefix, witness)?,
+        scope: witness,
     }))
-}
-
-pub(super) fn prefix_generation(
-    connection: &Connection,
-    prefix: &InheritedPrefix,
-    witness: (Sha256, String, String),
-) -> Result<[u8; 32]> {
-    let base = &prefix.base;
-    let domain = &prefix.domain;
-    let (mut hash, grant, user) = witness;
-    for part in [&base.id, &base.manifest_digest, &grant, &user] {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part.as_bytes());
-    }
-    // A direct immutable grant needs no group witness. Otherwise pin a live
-    // path through THIS HistoryGrant, not group membership in the Agent ACL.
-    if !grant_covers(connection, &grant, "user", &user)? {
-        let (group, rev): (String, u64) = db(connection.query_row(
-            "SELECT g.principal_handle,g.rev FROM history_grant_principals h
-             JOIN principal_groups g ON g.domain_id=?2 AND g.principal_handle=h.principal_handle
-             JOIN domain_principals p ON p.domain_id=g.domain_id AND p.principal_handle=g.principal_handle
-             JOIN principal_group_members m ON m.domain_id=g.domain_id AND m.group_handle=g.principal_handle
-             WHERE h.grant_id=?1 AND h.principal_kind='group' AND g.deleted_at IS NULL
-               AND p.kind='group' AND p.status='active' AND m.member_handle=?3 AND m.state='active'
-             ORDER BY g.principal_handle LIMIT 1", params![grant, domain, user], |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
-        hash.update((group.len() as u64).to_be_bytes());
-        hash.update(group.as_bytes());
-        hash.update(rev.to_be_bytes());
-    }
-    Ok(hash.finalize().into())
 }
 
 pub(super) struct InheritedPrefix {
@@ -263,7 +232,7 @@ pub(super) fn authorize_prefix(
     agent: agent_owner::AgentKey<'_>,
     prefix: &InheritedPrefix,
     checkpoint: &dyn Fn() -> Result<()>,
-) -> Result<(Sha256, String, String)> {
+) -> Result<[u8; 32]> {
     let InheritedPrefix {
         current,
         grant,
@@ -286,9 +255,11 @@ pub(super) fn authorize_prefix(
     ))?;
     let user =
         user_for_principal(connection, viewer)?.ok_or(Error::Denied("inactive history viewer"))?;
-    if !bound || !grant_covers_reader(connection, grant, domain, &user)? {
+    if !bound {
         return Err(Error::Denied("inherited Turn outside current HistoryGrant"));
     }
+    let reader = grant_reader(connection, grant, domain, &user)?
+        .ok_or(Error::Denied("inherited Turn outside current HistoryGrant"))?;
     let mut hash = Sha256::new();
     hash.update(b"aw-sealed-turn-prefix-v1\0");
     if !matches!(
@@ -303,7 +274,16 @@ pub(super) fn authorize_prefix(
     ) {
         return Err(Error::Denied("inherited Turn disclosure unavailable"));
     }
-    Ok((hash, grant.to_owned(), user))
+    for part in [base.id.as_str(), &base.manifest_digest, grant, &user] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    if let GrantReader::Group(group, rev) = reader {
+        hash.update((group.len() as u64).to_be_bytes());
+        hash.update(group.as_bytes());
+        hash.update(rev.to_be_bytes());
+    }
+    Ok(hash.finalize().into())
 }
 
 #[cfg(test)]

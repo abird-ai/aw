@@ -35,6 +35,7 @@ pub(crate) struct Activation<'a> {
     pub manager: &'a PrincipalId,
     pub session: &'a SessionInfo,
     pub branch: &'a str,
+    pub startup: Option<&'a aw_store::LocalAgentStartup>,
     pub binding: SessionBinding,
     pub settings: &'a Settings,
     pub tools: &'a LocalToolOptions,
@@ -106,6 +107,7 @@ impl Selection {
             manager,
             session,
             branch,
+            startup,
             binding,
             settings,
             tools,
@@ -159,6 +161,13 @@ impl Selection {
         let reference = info.canonical_ref();
         let execution = store.agent_execution_binding(manager, &reference)?;
         let writer = store.workspace_writer(manager, None, &session.workspace_id)?;
+        if startup.is_some_and(|pin| {
+            pin.binding() != &execution || pin.writer_epoch() != writer.writer_epoch
+        }) {
+            return Err(Error::Conflict(
+                "native source startup owner or writer changed",
+            ));
+        }
         store.actor_input_writer_fence(manager, &session.id, writer.writer_epoch)?;
         if writer.state != "active" {
             return Err(Error::Denied(

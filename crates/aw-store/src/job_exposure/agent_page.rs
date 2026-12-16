@@ -2,7 +2,7 @@
 
 use super::{
     agent_edges::{direct_agent_child_generation, direct_agent_children, MAX_RELATIONS},
-    check_cancelled, db, exact_view_binding,
+    check_cancelled, db, exact_view_binding, merge_children,
     turn_page::finite_publications,
     AgentBindingInfo, AgentExecutionBinding, CancellationToken, Digest, Error, JobListRequest,
     JobRootPager, PrincipalId, Result, SessionStore, Sha256, StoreScope,
@@ -12,7 +12,6 @@ use aw_tools::{
     jobs_list::{AgentChildLifecycle, AgentChildStatus, AgentChildrenPage},
 };
 use rusqlite::Transaction;
-use std::cmp::Reverse;
 
 /// A route changes the parent of the query, never the execution caller or viewer.
 pub(super) struct ChildrenAuthority<'a> {
@@ -357,14 +356,14 @@ impl JobRootPager {
             request.authority_fingerprint,
             cancel,
         )?;
-        let (through, ceiling) = self.child_range(&tx, request.cursor.as_deref(), &anchor)?;
+        let (through, range) = self.child_range(&tx, request.cursor.as_deref(), &anchor, false)?;
         let take = request.limit + 1;
         let agents = direct_agent_children(
             &tx,
             viewer,
             &binding,
             through,
-            ceiling,
+            &range,
             take,
             cancel,
             causal,
@@ -373,30 +372,19 @@ impl JobRootPager {
         check_cancelled(cancel, causal)?;
         // Agent ownership comes from both original exposure facts, not the
         // active Turn or history membership. Inherited history publishes no Job.
-        let jobs = finite_publications(
-            &tx,
-            &binding,
-            self.generation(),
-            None,
-            ceiling,
-            take,
-            || check_cancelled(cancel, causal),
-        )?;
-        let mut merged: Vec<_> = agents
-            .into_iter()
-            .map(|r| (r, true))
-            .chain(jobs.into_iter().map(|r| (r, false)))
-            .collect();
-        // Each original creation/publication has its own Store commit position.
-        merged.sort_unstable_by_key(|(row, _)| Reverse(row.position));
+        let jobs =
+            finite_publications(&tx, &binding, self.generation(), None, &range, take, || {
+                check_cancelled(cancel, causal)
+            })?;
+        let merged = merge_children(agents, jobs, take);
         let mut hash = page_proof(anchor);
         let mut statuses = Vec::new();
         let mut lookahead_agent = None;
         let mut lookahead_finite = None;
         let mut rows = Vec::with_capacity(merged.len().min(take));
-        for (index, (row, agent)) in merged.into_iter().take(take).enumerate() {
+        for (index, row) in merged.into_iter().enumerate() {
             check_cancelled(cancel, causal)?;
-            if agent {
+            if row.key.is_agent() {
                 let reference = &row.canonical_ref;
                 let generation = if index == request.limit {
                     // The existence of a next row is itself a disclosure.

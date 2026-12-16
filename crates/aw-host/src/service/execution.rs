@@ -5,13 +5,16 @@
 //! Inputs. No model ToolContext, hidden draft, runtime registry or retry ledger
 //! is synthesized by this facade.
 
-use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service};
-use aw_agent_core::{CancellationToken, Error, Result};
+use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service, TextViews, WithViews};
+use aw_agent_core::{
+    extension_registry::authoring::{Action, ActionHandle},
+    CancellationToken, Error, ExtensionRegistrySnapshot, Result,
+};
 use aw_control::job_contracts::payload::{AckNodeRequest, AckReceipt};
 use aw_control::{
-    FiniteRef, GetJobRequest, JobSnapshot, JobTarget, JobVersion, OperationKey, OperationReceipt,
-    ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamEncoding, StreamPage,
-    StreamReadPage,
+    FiniteRef, GetJobRequest, JobSnapshot, JobSnapshotValue, JobTarget, JobVersion, OperationKey,
+    OperationReceipt, ProcessInput, ReadStreamRequest, SendJobRequest, SendReceipt, StreamEncoding,
+    StreamPage, StreamReadPage,
 };
 use aw_store::{
     ActorQueueView, AgentCancelReceipt, AgentCancelStart, AgentSendAdmission, AgentSendStart,
@@ -155,7 +158,8 @@ pub trait FiniteJobsRuntime: Send + Sync {
         false
     }
 
-    /// Enqueue under the original authority. After handoff the Process owner
+    /// Check CallContext::matches_agent_writer against the selected owner and
+    /// enqueue under the original authority. After handoff the Process owner
     /// must retain its completion and receipt even if this caller detaches.
     #[allow(clippy::too_many_arguments)]
     fn send_finite_job<'a>(
@@ -180,7 +184,8 @@ pub trait FiniteJobsRuntime: Send + Sync {
         false
     }
 
-    /// Submit through the native owner and persist its acceptance in Store custody.
+    /// Check CallContext::matches_agent_writer against the selected owner.
+    /// Submit through that owner and persist its acceptance in Store custody.
     fn cancel_finite_job(
         &self,
         _store: &SessionStore,
@@ -242,7 +247,87 @@ pub trait FiniteJobsRuntime: Send + Sync {
     }
 }
 
+/// Single-use native port. The host chose the Agent, caller, key, revision
+/// and text before entry. No runtime, steering or general Send capability.
+pub struct ActionInput<'a>(Box<dyn FnOnce() -> Result<ActorQueueView> + Send + 'a>);
+
+impl ActionInput<'_> {
+    pub fn submit(self) -> Result<ActorQueueView> {
+        (self.0)()
+    }
+}
+
+pub enum ActionSendStart<'a, A> {
+    Replay(ActorQueueView),
+    Ready(PreparedActionSend<'a, A>),
+}
+
+/// Fresh host selection, not a claim that the Action has never run.
+/// Only the original Queue receipt proves that its Input was accepted.
+pub struct PreparedActionSend<'a, A> {
+    action: std::sync::Arc<A>,
+    call: ScopedCall<'a>,
+    port: ActionInput<'a>,
+}
+
+impl<A> PreparedActionSend<'_, A>
+where
+    A: for<'a> Action<Context<'a> = ActionInput<'a>>,
+{
+    /// Explicitly invoke the selected Action. Its return is not a receipt.
+    pub async fn run(self, input: A::Input) -> Result<A::Output> {
+        self.call.check()?;
+        self.action.run(self.port, input).await
+    }
+}
+
 impl Agents<'_> {
+    /// Release one approved direct Send to a native Action, current Agent only.
+    /// A factual replay needs neither a live registration nor a routed owner.
+    /// Authorize the Action separately; keep its other effects independently keyed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_action_send<'c, A, R>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        key: &OperationKey,
+        text: &str,
+        expected_rev: Option<u64>,
+        definitions: &ExtensionRegistrySnapshot,
+        action: &ActionHandle<A>,
+        runtime: &'c R,
+    ) -> Result<ActionSendStart<'c, A>>
+    where
+        A: for<'a> Action<Context<'a> = ActionInput<'a>>,
+        R: InputRuntime + Sync + ?Sized,
+        R::Owner: AgentExecutionOwner + Send,
+    {
+        let call = context.into().enter()?;
+        let current = call.origin.current_agent_ref;
+        let start = self.store.action_send_prepare(
+            call.origin.caller,
+            current,
+            key,
+            text,
+            expected_rev,
+            call.origin.state_writer_epoch,
+            definitions,
+            action,
+        )?;
+        let prepared = match start {
+            AgentSendStart::Replay(receipt) => return Ok(ActionSendStart::Replay(receipt)),
+            AgentSendStart::Prepared(prepared) => prepared,
+        };
+        let live = Self::send_owner(call, runtime, &prepared)?;
+        Ok(ActionSendStart::Ready(PreparedActionSend {
+            action: definitions.action(action)?,
+            call,
+            port: ActionInput(Box::new(move || {
+                call.check()?;
+                Self::send_to_owner(current, runtime, prepared, live)
+            })),
+        }))
+    }
+
     /// Queue text directly through the original host Input owner.
     ///
     /// `operation_key` identifies this mutation in the caller's bound current
@@ -281,7 +366,7 @@ impl Agents<'_> {
     ) -> Result<AgentSendStart> {
         self.store.agent_send_prepare(
             call.origin.caller,
-            call.origin.current_agent_ref,
+            call.origin.state_origin(),
             canonical,
             operation_key,
             text,
@@ -540,6 +625,61 @@ impl Jobs<'_> {
         .await
     }
 
+    /// Include presentation Views on a full observation, which may contain
+    /// a Turn answer. The version belongs to the caller, not to a View.
+    pub async fn snapshot_with_views<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &GetJobRequest,
+        views: TextViews<'_, JobSnapshotValue>,
+    ) -> Result<WithViews<JobSnapshot>> {
+        let call = context.into();
+        let snapshot = self.snapshot(call, request).await?;
+        Self::present(call, request, snapshot, views)
+    }
+
+    /// Use the original status-only projection before both comparison and
+    /// presentation. Never fetch a full Turn to enrich a status read.
+    pub async fn status_snapshot_with_views<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &GetJobRequest,
+        views: TextViews<'_, JobSnapshotValue>,
+    ) -> Result<WithViews<JobSnapshot>> {
+        let call = context.into();
+        let snapshot = self.status_snapshot(call, request).await?;
+        Self::present(call, request, snapshot, views)
+    }
+
+    fn present(
+        call: ScopedCall<'_>,
+        request: &GetJobRequest,
+        snapshot: JobSnapshot,
+        views: TextViews<'_, JobSnapshotValue>,
+    ) -> Result<WithViews<JobSnapshot>> {
+        // A finite runtime supplies its own reply. An approval for the
+        // requested Job cannot release a different resource to callbacks.
+        snapshot
+            .validate_for(request)
+            .and_then(|()| snapshot.validate())
+            .map_err(|_| Error::Protocol("invalid Job observation for requested target"))?;
+        views.read_from(
+            snapshot,
+            |reply| {
+                let JobSnapshot::Snapshot { value, .. } = reply else {
+                    return None;
+                };
+                // Waiting or inherited activity isn't a retained Turn observation.
+                match value {
+                    JobSnapshotValue::Turn { job, .. } if job.observation.is_none() => None,
+                    JobSnapshotValue::Source { job } if job.observation.is_none() => None,
+                    _ => Some(value),
+                }
+            },
+            || call.check(),
+        )
+    }
+
     pub(super) async fn snapshot_with(
         &self,
         call: ScopedCall<'_>,
@@ -676,6 +816,19 @@ impl Jobs<'_> {
         })
     }
 
+    /// Present an exact original Turn only if retained and readable.
+    /// This is a full read, not the status-only projection.
+    pub fn get_with_views<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        canonical_turn_ref: &str,
+        views: TextViews<'_, AgentTurnView>,
+    ) -> Result<WithViews<Option<AgentTurnView>>> {
+        let call = context.into();
+        let turn = self.get(call, canonical_turn_ref)?;
+        views.read_from(turn, Option::as_ref, || call.check())
+    }
+
     /// Deliver text or EOF to the original interactive Process. An observed OS
     /// write can be distinguished from an unconfirmed handoff through operations.get.
     pub async fn send<'c>(
@@ -762,7 +915,7 @@ impl Jobs<'_> {
         let context = context.into().enter()?.origin;
         let (request_id, job) = self.store.source_job_cancel(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             reference.as_str(),
             operation_key,
             expected_revision.map(aw_control::DecimalU64::get),
@@ -807,7 +960,7 @@ impl Jobs<'_> {
         let context = call.origin;
         let start = self.store.agent_cancel_prepare(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             canonical_turn_ref,
             operation_key,
             expected_rev,

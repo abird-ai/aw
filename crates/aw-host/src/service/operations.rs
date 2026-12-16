@@ -1,8 +1,9 @@
 //! Read-only observation of original host operation custody.
 
 use super::{ScopedCall, Service};
-use aw_agent_core::Result;
-use aw_store::{HostOperationReceipt, SessionStore};
+use aw_agent_core::{extension_registry::authoring::DefinitionName, Result};
+use aw_control::OperationKey;
+use aw_store::{ActorQueueView, HostOperationReceipt, SessionStore};
 
 /// Borrowed original-operation lookup. No live runtime capability is required.
 #[derive(Clone, Copy)]
@@ -19,7 +20,44 @@ impl Service {
 }
 
 impl Operations<'_> {
-    /// Find an original create/send/cancel by key in the trusted caller/origin scope.
+    /// Verify a current-Agent Send against the host's saved Action name,
+    /// component version and exact submission. No registration or dispatch.
+    /// A mismatch conflicts; absence does not imply it is safe to resubmit.
+    pub fn action_send<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        key: &OperationKey,
+        text: &str,
+        expected_rev: Option<u64>,
+        action: &DefinitionName,
+    ) -> Result<Option<ActorQueueView>> {
+        context.into().read(|origin| {
+            self.store.action_send_receipt(
+                origin.caller,
+                origin.current_agent_ref,
+                key,
+                text,
+                expected_rev,
+                action,
+            )
+        })
+    }
+
+    /// Original publication ID in this caller/origin namespace, not proof
+    /// of a particular schema, payload or callback. No registry required.
+    /// A missing ID does not rule out a concurrent or historical commit.
+    pub fn published_event_id<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation: &OperationKey,
+    ) -> Result<Option<String>> {
+        context.into().read(|origin| {
+            self.store
+                .host_published_event_id(origin.caller, &origin.event_origin()?, operation)
+        })
+    }
+
+    /// Find an original operation by key in the trusted caller/origin scope.
     ///
     /// The original Store checks current origin and any published target View
     /// in the same read snapshot as the receipt. It returns original creation,

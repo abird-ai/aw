@@ -9,7 +9,10 @@ use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{CheckpointPolicy, DriverKey, SourceAnchor};
 use aw_git::source_driver::{GitSourceAnchor, GitSourceDriver, GitSourceLocation};
 use aw_host::source_checkpoint::GitCheckpointRestoreHost;
-use aw_store::{SandboxAttachment, SandboxMaterializationRequest, SandboxSnapshot, SessionStore};
+use aw_store::{
+    SandboxAttachment, SandboxAttachmentIntent, SandboxMaterializationRequest, SandboxSnapshot,
+    SessionStore,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +96,10 @@ impl Approval {
         sandbox: &str,
         path: &Path,
         replace: bool,
+        request_id: &str,
+        intent: SandboxAttachmentIntent,
     ) -> Result<Self> {
+        store.sandbox_preflight_attachment(actor, sandbox, request_id, replace, intent)?;
         let (lease, config): (_, Config) = open_private_approval(path)?;
         Self::from_config(store, actor, sandbox, path, replace, lease, config)
     }
@@ -284,9 +290,15 @@ fn materialize(
     replace: bool,
     mode: MaterializationMode,
 ) -> Result<SandboxSnapshot> {
-    Approval::open(store, actor, sandbox, path, replace)?.materialize(
+    let intent = match mode {
+        MaterializationMode::Fresh => SandboxAttachmentIntent::Fresh,
+        MaterializationMode::Recover | MaterializationMode::Continue => {
+            SandboxAttachmentIntent::Recover
+        }
+    };
+    Approval::open(store, actor, sandbox, path, replace, request_id, intent)?.materialize(
         store,
-        actor,
+        actor.into(),
         request_id,
         mode,
         &[],
@@ -297,7 +309,7 @@ impl Approval {
     pub(crate) fn materialize(
         &self,
         store: &SessionStore,
-        actor: &PrincipalId,
+        caller: aw_store::SourceCaller<'_>,
         request_id: &str,
         mode: MaterializationMode,
         extra_protected: &[&Path],
@@ -308,22 +320,22 @@ impl Approval {
         let c = &self.config;
         let sandbox = c.sandbox.as_str();
         let replace = c.replaced_repository.is_some();
-        let replay = if replace {
-            store.sandbox_replay_replacement(actor, sandbox, c.sandbox_rev, request_id, &c.anchor)
+        let actor = caller.actor();
+        let replay = if mode != MaterializationMode::Fresh {
+            store.sandbox_replay_recovered_attachment(actor, sandbox, request_id, self.request())?
+        } else if replace {
+            store.sandbox_replay_replacement(
+                actor,
+                sandbox,
+                c.sandbox_rev,
+                request_id,
+                &c.anchor,
+            )?
         } else {
-            store.sandbox_replay_attachment(actor, sandbox, c.sandbox_rev, request_id, &c.anchor)
+            store.sandbox_replay_attachment(actor, sandbox, c.sandbox_rev, request_id, &c.anchor)?
         };
-        let recover = mode != MaterializationMode::Fresh;
-        match replay {
-            Ok(Some(result)) => return Ok(result),
-            Ok(None) if recover => {
-                return Err(Error::Denied(
-                    "original prepared materialization unavailable",
-                ))
-            }
-            Ok(None) => (),
-            Err(Error::Conflict(_)) if recover => (),
-            Err(error) => return Err(error),
+        if let Some(result) = replay {
+            return Ok(result);
         }
         if mode == MaterializationMode::Continue && (!replace || !c.allow_continuation) {
             return Err(Error::Denied(
@@ -348,7 +360,7 @@ impl Approval {
                 |attachment, _| self.fence(attachment, true, extra_protected),
             ),
             MaterializationMode::Fresh if replace => host.replace_sandbox_source(
-                actor,
+                caller,
                 sandbox,
                 c.sandbox_rev,
                 request_id,
@@ -356,7 +368,7 @@ impl Approval {
                 |attachment| self.fence(attachment, false, extra_protected),
             ),
             MaterializationMode::Fresh => host.attach_sandbox_source(
-                actor,
+                caller,
                 sandbox,
                 c.sandbox_rev,
                 request_id,
@@ -395,7 +407,15 @@ fn abandon_in(
     request_id: &str,
     replace: bool,
 ) -> Result<()> {
-    let approval = Approval::open(store, actor, sandbox, path, replace)?;
+    let approval = Approval::open(
+        store,
+        actor,
+        sandbox,
+        path,
+        replace,
+        request_id,
+        SandboxAttachmentIntent::Abandon,
+    )?;
     if store.sandbox_replay_abandoned_attachment(actor, sandbox, request_id, approval.request())? {
         return Ok(());
     }

@@ -117,30 +117,42 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
     )
     .unwrap();
     let authority = "jwa_finite_source_test";
-    store
-        .store_agent_job_wake_admission(crate::AgentJobWakeAdmission {
-            recipient_ref: origin.clone(),
-            actor: actor.as_str().into(),
-            authority_ref: authority.into(),
-            session_id: session,
-            membership_epoch: access.grant_revision,
-            audience_epoch: access.acl_revision,
-            owner: access.owner,
-            access_generation: access.access_generation,
-            tool_name: "constructor_wake".into(),
-            source_kind: "host".into(),
-            source_id: "trusted".into(),
-            source_epoch: 1,
-            execution_site: "local".into(),
-            visible: false,
-            registry_revision: None,
-            authority_revision: 1,
-            effect: "control".into(),
+    let epoch = crate::workspace_writer::workspace_writer_for_session(
+        &store.connection().unwrap(),
+        &session,
+    )
+    .unwrap()
+    .writer_epoch;
+    let driver = crate::AgentStateOrigin::new(&origin, Some(epoch));
+    let admission = crate::AgentJobWakeAdmission {
+        recipient_ref: origin.clone(),
+        actor: actor.as_str().into(),
+        authority_ref: authority.into(),
+        session_id: session,
+        membership_epoch: access.grant_revision,
+        audience_epoch: access.acl_revision,
+        owner: access.owner,
+        access_generation: access.access_generation,
+        tool_name: "constructor_wake".into(),
+        source_kind: "host".into(),
+        source_id: "trusted".into(),
+        source_epoch: 1,
+        execution_site: "local".into(),
+        visible: false,
+        registry_revision: None,
+        authority_revision: 1,
+        effect: "control".into(),
+    };
+    let selected = || {
+        Some(EventWake::Selected {
+            admission: Box::new(admission.clone()),
+            writer_epoch: epoch,
         })
+    };
+    let (reg, fresh) = store
+        .host_source_job_register(&actor, driver, "timer", &turn, &due, selected(), None)
         .unwrap();
-    let reg = store
-        .source_job_register(&actor, &origin, "timer", &turn, &due, Some(authority), None)
-        .unwrap();
+    assert!(fresh);
     assert_eq!(
         reg,
         store
@@ -249,6 +261,236 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
     assert!(store
         .source_job_cancel(&actor, &origin, &reg.job_ref, "cancel", None)
         .is_err());
+
+    let (waiting, _) = store
+        .host_source_job_register(&actor, driver, "waiting", &turn, &due, selected(), None)
+        .unwrap();
+    let rules = store.event_wake_rules(&actor, &origin, None, 8).unwrap();
+    let fulfilled = rules
+        .iter()
+        .find(|r| r.subject == subject.as_str())
+        .unwrap();
+    let pending = rules
+        .iter()
+        .find(|r| r.subject != subject.as_str())
+        .unwrap();
+    let close = |store: &SessionStore, select: fn(&crate::AgentSnapshot) -> Result<()>| {
+        store.host_agent_request_close_keyed(&actor, driver, ".", None, "stop-sources", select)
+    };
+    assert!(matches!(
+        close(&store, |_| Ok(())).unwrap(),
+        crate::AgentCloseAdmission::Accepted(_)
+    ));
+    drop(store);
+    let store = SessionStore::open(&dir.0).unwrap();
+    assert!(matches!(
+        close(&store, |_| panic!("lost reply selected another controller")).unwrap(),
+        crate::AgentCloseAdmission::Replay(_)
+    ));
+    assert_eq!(
+        store
+            .host_source_job_register(&actor, driver, "waiting", &turn, &due, selected(), None)
+            .unwrap(),
+        (waiting.clone(), false)
+    );
+    assert_eq!(
+        store
+            .source_job_get(&actor, &origin, &waiting.job_ref)
+            .unwrap()
+            .unwrap()
+            .state,
+        SourceJobState::Cancelled
+    );
+    assert_eq!(
+        store
+            .source_job_get(&actor, &origin, &reg.job_ref)
+            .unwrap()
+            .unwrap(),
+        done
+    );
+    assert_eq!(store.source_jobs_tick(&actor, driver, 8).unwrap(), 0);
+    assert!(store.agent_job_wake_admission(authority).unwrap().is_none());
+    assert!(store
+        .store_agent_job_wake_admission(admission.clone())
+        .is_err());
+    assert!(store
+        .event_wake_rules(&actor, &origin, None, 8)
+        .unwrap()
+        .is_empty());
+    assert!(!store
+        .source_wake_pending(&actor, &origin, &pending.subject, pending.generation)
+        .unwrap());
+    assert!(store.deliver_event_wake(pending, 8).is_err());
+    store
+        .reconcile_event_wake(
+            &actor,
+            fulfilled,
+            8,
+            || Ok(()),
+            |_| panic!("closed recipient woke"),
+        )
+        .unwrap();
+    let retained: String = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT delivery_id FROM agent_event_inputs WHERE recipient_ref=?1",
+            [&origin],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(delivery.ready_inputs, [retained]);
+}
+
+#[tokio::test]
+async fn closing_retires_waits_without_inheriting_the_file_grant() -> Result<()> {
+    use aw_control::sources::{FileChange, FileChangeKind, FileChanges, FileCondition, FileWatch};
+    let f = SourceFixture::new();
+    let _journal = f.begin_turn().await;
+    let store = &f.store;
+    let actor = &f.actor;
+    let origin = f.origin.as_str();
+    let binding = [9; 32];
+    let epoch = {
+        let c = store.connection()?;
+        crate::workspace_writer::workspace_writer_for_session(&c, &f.session)?.writer_epoch
+    };
+    let original = crate::AgentStateOrigin::new(origin, Some(epoch));
+    let register = |key, condition| {
+        store.source_job_register(
+            actor,
+            origin,
+            key,
+            &f.turn,
+            &condition,
+            None,
+            Some(&binding),
+        )
+    };
+    let once = register(
+        "file",
+        SourceCondition::File(FileWatch {
+            path: "private".into(),
+            until: FileCondition::Present,
+        }),
+    )?;
+    let watch = register(
+        "watch",
+        SourceCondition::Changes(FileChanges::new("private", [FileChangeKind::Create])),
+    )?;
+    let batch = [FileChange::Create {
+        path: "secret".into(),
+    }];
+    store.append_file_changes(actor, origin, &watch.job_ref, &binding, &batch)?;
+    assert_eq!(
+        store
+            .pending_file_source_jobs(actor, original, None, 8)?
+            .len(),
+        2
+    );
+    store
+        .connection()?
+        .execute(
+            "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1",
+            [],
+        )
+        .unwrap();
+    assert!(store
+        .host_agent_request_close(actor, original, origin, None)
+        .is_err());
+    assert!(store.source_jobs_tick(actor, original, 1).is_err());
+    assert!(store
+        .host_source_job_register(
+            actor,
+            original,
+            "stale",
+            &f.turn,
+            &SourceCondition::Alarm { at: 0 },
+            None,
+            None
+        )
+        .is_err());
+    assert!(store.host_operation_get(actor, origin, "stale")?.is_none());
+    assert!(store
+        .pending_file_source_jobs(actor, origin, None, 8)?
+        .is_empty());
+    assert!(store
+        .fail_file_source_job(actor, origin, &watch.job_ref, &binding)
+        .is_err());
+    assert!(store
+        .complete_file_source_job(actor, origin, &once.job_ref, &binding)
+        .is_err());
+
+    // A failed terminal publication rolls the entire close back, not just one wait.
+    store
+        .connection()?
+        .execute_batch(
+            "CREATE TEMP TRIGGER lose_settled BEFORE INSERT ON event_projection_index
+        WHEN NEW.event_name='settled' BEGIN SELECT RAISE(ABORT,'lost settlement'); END;",
+        )
+        .unwrap();
+    assert!(store.agent_request_close(actor, origin, None).is_err());
+    assert_eq!(
+        store.agent_get(actor, origin)?.lifecycle,
+        crate::AgentLifecycle::Open
+    );
+    for job in [&once, &watch] {
+        assert_eq!(
+            store
+                .source_job_get(actor, origin, &job.job_ref)?
+                .unwrap()
+                .state,
+            SourceJobState::Waiting
+        );
+    }
+    store
+        .connection()?
+        .execute_batch("DROP TRIGGER lose_settled")
+        .unwrap();
+    let closing = store.agent_request_close(actor, origin, None)?;
+    assert_eq!(closing.lifecycle, crate::AgentLifecycle::Closing);
+    assert_eq!(
+        store.agent_request_close(actor, origin, None)?.rev,
+        closing.rev
+    );
+    assert!(store.agent_finish_close(actor, origin).is_err()); // Original Run is still active.
+    assert!(store
+        .append_file_changes(actor, origin, &watch.job_ref, &binding, &batch)
+        .is_err());
+    for (job, rev) in [(&once, 1), (&watch, 2)] {
+        let current = store.source_job_get(actor, origin, &job.job_ref)?.unwrap();
+        assert_eq!(
+            (current.state, current.version),
+            (SourceJobState::Cancelled, 2)
+        );
+        for name in ["result", "settled"] {
+            let subject =
+                aw_control::events::EventSubject::from_resource_ref(&job.job_ref, name).unwrap();
+            let read = |after| store.events_read_page(actor, subject.as_str(), after, 8);
+            let EventReadOutcome::Page(start) = read(EventReadAfter::Earliest)? else {
+                panic!("missing source baseline")
+            };
+            let EventReadOutcome::Page(page) = read(EventReadAfter::Checkpoint(start.next))? else {
+                panic!("missing source settlement")
+            };
+            let [event] = page.events.as_slice() else {
+                panic!("expected one terminal marker")
+            };
+            assert_eq!(
+                (event.event_rev, event.turn, &event.data),
+                (rev, Some(1), &None)
+            );
+        }
+    }
+    let job = aw_control::SourceJobRef::new(&watch.job_ref).unwrap();
+    assert!(store
+        .authorize_file_change_stream(actor, origin, &job, &binding)
+        .is_err());
+    assert_eq!(
+        store.host_operation_get(actor, origin, "watch")?,
+        Some(HostOperationReceipt::SourceRegister(watch))
+    );
+    Ok(())
 }
 
 #[tokio::test]

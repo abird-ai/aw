@@ -63,7 +63,6 @@ use aw::{
     Agent, AgentEvent, Error, Result,
 };
 use aw_store::{SessionInfo, SessionStore};
-#[cfg(feature = "jsonl")]
 use aw_store_api::SessionBackend;
 use clap::{Parser, Subcommand};
 use std::{
@@ -152,6 +151,21 @@ enum TopCommand {
         #[command(flatten)]
         args: checkpoint_restore::Args,
     },
+    /// Check live Git checkpoint retention under a captured-restore approval.
+    /// Never prepare a restore, change refs or repair missing material.
+    #[cfg(feature = "workspace")]
+    CheckpointVerify {
+        /// Existing private Store directory.
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+        /// Existing private captured-restore approval for the exact layout.
+        approval: PathBuf,
+        /// Exact live checkpoint ID.
+        checkpoint: String,
+        /// Explicit destination Project if selected by the approval.
+        #[arg(long = "agent-project")]
+        project: Option<String>,
+    },
     /// Offline Git retention reconciliation for one retired checkpoint.
     #[cfg(feature = "workspace")]
     CheckpointRetention {
@@ -204,19 +218,30 @@ enum TopCommand {
         /// writers and preserve the original namespace and layout.
         approval: PathBuf,
     },
-    /// Reconcile one original native Turn after all its source effects
-    /// have been positively released. Never retry the Input.
+    /// Reconcile a native Turn after each direct tool and native Graph node
+    /// is released or proven not started. Excludes Process routes.
     #[cfg(feature = "workspace")]
-    NativeTurnReconcile {
-        /// Existing private Store directory.
-        #[arg(long = "state-dir")]
-        state_dir: PathBuf,
-        /// Exact canonical original Agent.
-        agent: String,
-        /// Original terminal Turn number.
-        turn: u64,
+    NativeTurnReconcile(native_source_recovery::Turn),
+    /// Reconcile a source Turn, including fixed foreground Processes and Graphs.
+    /// Requires original releases or proven no-start. Never inspect or launch workers.
+    #[cfg(feature = "workspace")]
+    SourceTurnReconcile(native_source_recovery::Turn),
+    /// Discover active user and group metadata without member rosters.
+    Principal {
+        #[command(subcommand)]
+        command: resources_cli::PrincipalCommand,
     },
-    /// Inspect and navigate durable Sessions.
+    /// Inspect or manage groups as group owner or Domain admin.
+    Group {
+        #[command(subcommand)]
+        command: resources_cli::GroupCommand,
+    },
+    /// Discover active Project namespaces in the local store.
+    Project {
+        #[command(subcommand)]
+        command: resources_cli::ProjectCommand,
+    },
+    /// Navigate saved histories, recover branches or manage JSONL files.
     Session {
         #[command(subcommand)]
         command: resources_cli::SessionCommand,
@@ -329,11 +354,13 @@ enum TopCommand {
         #[command(subcommand)]
         command: device::Command,
     },
-    /// Run the long-lived local AwNode owner/service.
-    #[command(alias = "serve")]
+    /// Run the long-lived local owner, or inspect and edit Agents offline.
+    #[command(alias = "serve", args_conflicts_with_subcommands = true)]
     Agent {
         #[command(flatten)]
         args: AgentCliArgs,
+        #[command(subcommand)]
+        command: Option<resources_cli::AgentCommand>,
     },
     /// Open the local browser Workspace.
     Web {
@@ -471,8 +498,8 @@ pub(crate) struct ToolCliArgs {
 
     #[arg(long = "tools-parallel-bash-limit", value_parser = clap::value_parser!(u32).range(1..=128))]
     tools_parallel_bash_limit: Option<u32>,
-    /// Permit the Agent to spawn bounded durable child Sessions through the
-    /// native subagent tool. This can incur additional provider usage.
+    /// Permit the native agent tool to create bounded child Agents.
+    /// This can incur additional provider usage.
     #[arg(long)]
     subagents: bool,
     /// Host-selected file-tool grant for isolated child worktrees. Phase 42
@@ -500,6 +527,15 @@ pub(crate) struct ToolCliArgs {
     /// Optional exact immutable child-routing strategy revision.
     #[arg(long)]
     subagent_route_revision: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct AgentStartupArgs {
+    /// Select one existing local SQLite Agent by canonical ref. Never creates or resumes a default.
+    #[arg(long, value_name = "AGENT_REF", conflicts_with_all = [
+        "session", "resume", "branch", "workspace", "domain", "on_target", "title", "allow_context_transfer"
+    ])]
+    agent_ref: Option<aw_control::wire::AgentRef>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -924,8 +960,6 @@ impl Default for OwnerCliArgs {
 #[command(next_help_heading = "Management")]
 pub(crate) struct ManagementCliArgs {
     #[arg(long)]
-    list_sessions: bool,
-    #[arg(long)]
     tree: bool,
     #[arg(long)]
     fork: Option<String>,
@@ -1006,6 +1040,8 @@ impl From<TuiModeArg> for config::TuiMode {
 #[derive(clap::Args, Debug)]
 #[cfg_attr(target_os = "linux", command(mut_arg("bash_sandbox", |arg| arg.requires("print"))))]
 struct RootRunCliArgs {
+    #[command(flatten)]
+    startup: AgentStartupArgs,
     #[command(flatten)]
     turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
@@ -1142,11 +1178,13 @@ enum PipelineInvocation {
 
 #[derive(clap::Args, Debug)]
 struct RpcCommandCliArgs {
+    #[command(flatten)]
+    startup: AgentStartupArgs,
     /// Launch strictly versioned JSONL stdin/stdout; no TCP listener.
     #[arg(long = "stdio")]
     rpc_stdio: bool,
     /// Opt in to owner-bound Actor query/queue operations for one existing
-    /// local SQLite Session. Requires --session-id ID and tools disabled
+    /// local SQLite Agent. Requires --agent-ref or --session-id and tools disabled
     /// unless explicitly configured for native source execution. Never
     /// grants commands by a client-supplied ActorKey.
     #[arg(long = "actor-owner", requires = "rpc_stdio")]
@@ -1155,7 +1193,7 @@ struct RpcCommandCliArgs {
     /// local Agent. Explicit native tools only; add batch for a foreground
     /// Graph of those tools. No ambient root or shell access.
     #[cfg(feature = "workspace")]
-    #[arg(long = "native-source-root", requires_all = ["rpc_actor_owner", "rpc_native_source_grant_rev"], conflicts_with_all = ["rpc_checkpoint_create", "rpc_checkpoint_restore_root", "rpc_checkpoint_delete", "rpc_source_metadata_approval", "rpc_sandbox_source_approval", "rpc_signing_vault_root", "sandbox_create_approval", "sandbox_derive_approval", "checkpoint_capture_root", "checkpoint_restore_approval", "checkpoint_retention_approval", "sandbox_retention_approval"])]
+    #[arg(long = "native-source-root", requires_all = ["rpc_actor_owner", "rpc_native_source_grant_rev"], conflicts_with_all = ["rpc_checkpoint_create", "rpc_checkpoint_restore_root", "rpc_checkpoint_delete", "rpc_source_metadata_approval", "rpc_sandbox_source_approval", "rpc_vault_maintenance", "rpc_signing_vault_root", "sandbox_create_approval", "sandbox_derive_approval", "checkpoint_capture_root", "checkpoint_restore_approval", "checkpoint_retention_approval", "sandbox_retention_approval"])]
     rpc_native_source_root: Option<PathBuf>,
     /// Explicit expected Sandbox grant revision (0 = first grant).
     #[cfg(feature = "workspace")]
@@ -1197,6 +1235,14 @@ struct RpcCommandCliArgs {
     #[cfg(feature = "workspace")]
     #[command(flatten)]
     source_retention: source_retention_rpc::RetentionApprovals,
+    /// Authorize only redacted Vault binding metadata, removal and receipt
+    /// replay for this exact local Actor. No provider, attachment or signing.
+    #[arg(
+        long = "vault-maintenance",
+        requires = "rpc_actor_owner",
+        conflicts_with = "rpc_signing_vault_root"
+    )]
+    rpc_vault_maintenance: bool,
     /// Activate an existing private signing Vault and authorize binding
     /// management for this exact local Actor. Entry refs require explicit
     /// provider metadata approval. Host must independently
@@ -1249,6 +1295,8 @@ struct RpcCommandCliArgs {
 
 #[derive(clap::Args, Debug)]
 struct AgentCliArgs {
+    #[command(flatten)]
+    startup: AgentStartupArgs,
     #[command(flatten)]
     provider: ProviderCliArgs,
     #[command(flatten)]
@@ -1309,6 +1357,7 @@ pub(crate) struct RunArgs {
     source_construction: source_construction_rpc::Approvals,
     #[cfg(feature = "workspace")]
     source_retention: source_retention_rpc::RetentionApprovals,
+    rpc_vault_maintenance: bool,
     rpc_signing_vault_root: Option<PathBuf>,
     rpc_signing_broker_entry: Option<String>,
     #[cfg(all(feature = "net", target_os = "linux"))]
@@ -1437,11 +1486,11 @@ pub(crate) struct RunArgs {
     no_state: bool,
     state_dir: Option<PathBuf>,
     store_backend: resources_cli::SessionStoreBackendArg,
+    agent_ref: Option<aw_control::wire::AgentRef>,
     session: Option<String>,
     resume: bool,
     branch: String,
     title: Option<String>,
-    list_sessions: bool,
     tree: bool,
     fork: Option<String>,
     at_node: Option<String>,
@@ -1506,6 +1555,7 @@ impl RunArgs {
             source_construction: Default::default(),
             #[cfg(feature = "workspace")]
             source_retention: Default::default(),
+            rpc_vault_maintenance: false,
             rpc_signing_vault_root: None,
             rpc_signing_broker_entry: None,
             #[cfg(all(feature = "net", target_os = "linux"))]
@@ -1648,11 +1698,11 @@ impl RunArgs {
             no_state: target.no_state,
             state_dir: target.state_dir,
             store_backend: target.store_backend,
+            agent_ref: None,
             session: target.session,
             resume: target.resume,
             branch: target.branch,
             title: target.title,
-            list_sessions: management.list_sessions,
             tree: management.tree,
             fork: management.fork,
             at_node: management.at_node,
@@ -1705,6 +1755,7 @@ impl RootRunCliArgs {
             false,
             false,
         );
+        run.agent_ref = self.startup.agent_ref;
         run.app_mode = self.mode;
         run.turn_options = self.turn_options;
         run.output = self.output;
@@ -1844,7 +1895,7 @@ impl OpenCliArgs {
 
 impl AgentCliArgs {
     fn into_run(self) -> RunArgs {
-        RunArgs::compose(
+        let mut run = RunArgs::compose(
             Vec::new(),
             false,
             false,
@@ -1857,7 +1908,9 @@ impl AgentCliArgs {
             None,
             false,
             true,
-        )
+        );
+        run.agent_ref = self.startup.agent_ref;
+        run
     }
 }
 
@@ -1922,10 +1975,6 @@ fn management(
     actor: &aw::PrincipalId,
     saved: Option<&SessionInfo>,
 ) -> Result<bool> {
-    if args.list_sessions {
-        print_json(&store.list(actor)?)?;
-        return Ok(true);
-    }
     if let Some(path) = &args.backup {
         store.backup(path)?;
         eprintln!("Private SQLite backup written; treat it as sensitive history.");
@@ -1976,6 +2025,9 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             let remote = args.rpc_actor_peer.is_some();
             #[cfg(not(all(feature = "net", target_os = "linux")))]
             let remote = false;
+            if remote && args.startup.agent_ref.is_some() {
+                return Err(Error::Denied("--agent-ref requires local stdio"));
+            }
             if args.rpc_stdio == remote || args.rpc_actor_owner && !args.rpc_stdio {
                 return Err(Error::Denied("choose exactly one of --agent-stdio or an explicitly configured --agent-actor-peer"));
             }
@@ -1993,6 +2045,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 false,
                 false,
             );
+            run.agent_ref = args.startup.agent_ref;
             run.rpc_stdio = args.rpc_stdio;
             run.rpc_actor_owner = args.rpc_actor_owner || remote;
             #[cfg(feature = "workspace")]
@@ -2015,6 +2068,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                 run.source_construction = args.source_construction;
                 run.source_retention = args.source_retention;
             }
+            run.rpc_vault_maintenance = args.rpc_vault_maintenance;
             run.rpc_signing_vault_root = args.rpc_signing_vault_root;
             run.rpc_signing_broker_entry = args.rpc_signing_broker_entry;
             #[cfg(all(feature = "net", target_os = "linux"))]
@@ -2174,17 +2228,26 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
         } => extension_cli::inspect(options, action, json),
         TopCommand::Skill { command } => resources_cli::skill(command),
         #[cfg(feature = "workspace")]
+        TopCommand::CheckpointVerify {
+            state_dir,
+            approval,
+            checkpoint,
+            project,
+        } => checkpoint_restore::verify(&state_dir, &approval, checkpoint, project),
+        #[cfg(feature = "workspace")]
         TopCommand::CheckpointRetention { approval } => checkpoint_retention::run(&approval),
         #[cfg(feature = "workspace")]
         TopCommand::SandboxRetention { approval } => sandbox_retention::run(&approval),
         #[cfg(feature = "workspace")]
         TopCommand::NativeSourceRecover { approval } => native_source_recovery::run(&approval),
         #[cfg(feature = "workspace")]
-        TopCommand::NativeTurnReconcile {
-            state_dir,
-            agent,
-            turn,
-        } => native_source_recovery::reconcile_turn(&state_dir, &agent, turn),
+        TopCommand::NativeTurnReconcile(args) => {
+            args.reconcile(SessionStore::reconcile_native_turn)
+        }
+        #[cfg(feature = "workspace")]
+        TopCommand::SourceTurnReconcile(args) => {
+            args.reconcile(SessionStore::reconcile_source_turn)
+        }
         #[cfg(feature = "workspace")]
         TopCommand::SandboxDerive { args } => sandbox_derive::run(args),
         #[cfg(feature = "workspace")]
@@ -2242,7 +2305,15 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
         TopCommand::Team { command } => team::run_command(command),
         #[cfg(all(feature = "device", target_os = "linux"))]
         TopCommand::Device { command } => device::run_command(command),
-        TopCommand::Agent { args } => run_agent(args.into_run()),
+        TopCommand::Principal { command } => {
+            resources_cli::principals(command, resources_cli::PrincipalView::Metadata)
+        }
+        TopCommand::Group { command } => resources_cli::group(command),
+        TopCommand::Project { command } => resources_cli::project(command),
+        TopCommand::Agent { args, command } => match command {
+            Some(command) => resources_cli::agent(command),
+            None => run_agent(args.into_run()),
+        },
         TopCommand::Web { args } => run_agent(args.into_run()),
     }
 }
@@ -2324,12 +2395,13 @@ fn run_agent_with_shell_containment(
             "headless output supports only the local Agent execution owner",
         ));
     }
+    let exact_target = args.agent_ref.is_some() || args.session.is_some();
     #[cfg(feature = "workspace")]
     if args.rpc_native_source.is_some() {
         if !args.rpc_stdio
             || !args.rpc_actor_owner
             || args.no_state
-            || args.session.is_none()
+            || !exact_target
             || args.resume
             || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite
             || args.subagents
@@ -2346,6 +2418,7 @@ fn run_agent_with_shell_containment(
             || args.rpc_sandbox_source_approval.is_some()
             || !args.source_construction.is_empty()
             || !args.source_retention.is_empty()
+            || args.rpc_vault_maintenance
             || args.rpc_signing_vault_root.is_some()
             || args.context_compact_now
             || args.context_action.is_some()
@@ -2539,8 +2612,7 @@ fn run_agent_with_shell_containment(
             "context-action is a client operation, not a server option".into(),
         ));
     }
-    let managing = args.list_sessions
-        || args.tree
+    let managing = args.tree
         || args.fork.is_some()
         || args.checkpoint.is_some()
         || args.export.is_some()
@@ -2549,6 +2621,31 @@ fn run_agent_with_shell_containment(
         args.store_backend,
         resources_cli::SessionStoreBackendArg::Jsonl
     );
+    if args.agent_ref.is_some() {
+        if args.no_state
+            || using_jsonl
+            || wants_workspace
+            || wants_web
+            || managing
+            || args.import.is_some()
+            || args.context_action.is_some()
+            || args.context_compact_now
+            || args.list_profiles
+            || args.resources.trust_project.is_some()
+            || args.resources.revoke_project.is_some()
+            || args.mcp.execution_site_binding()?.is_some()
+            || !args.device_links.is_empty()
+        {
+            return Err(Error::Config(
+                "--agent-ref requires local SQLite Agent startup, not management or another target"
+                    .into(),
+            ));
+        }
+        #[cfg(all(feature = "net", feature = "web"))]
+        if args.remote_control_peer.is_some() {
+            return Err(Error::Denied("--agent-ref is local only"));
+        }
+    }
     #[cfg(feature = "routing")]
     {
         if args.route.is_some() && args.account.is_some() {
@@ -2712,10 +2809,20 @@ fn run_agent_with_shell_containment(
         )
     };
     #[cfg(feature = "workspace")]
-    if args.rpc_native_source.is_some() {
-        git_maintenance::require_existing_store(directory.as_deref().ok_or(Error::Denied(
-            "native source startup requires an existing Store",
-        ))?)?;
+    let (native_source, native_open_rev) = (
+        args.rpc_native_source.is_some(),
+        args.rpc_native_source
+            .as_ref()
+            .and_then(|selection| selection.open_rev),
+    );
+    #[cfg(not(feature = "workspace"))]
+    let (native_source, native_open_rev) = (false, None);
+    if args.agent_ref.is_some() || native_source {
+        private_approval::require_existing_store(
+            directory
+                .as_deref()
+                .ok_or(Error::Denied("Agent startup requires an existing Store"))?,
+        )?;
     }
     #[cfg(feature = "jsonl")]
     let jsonl_store = if using_jsonl && !args.no_state {
@@ -2734,7 +2841,7 @@ fn run_agent_with_shell_containment(
     let mut store = if !using_jsonl
         && (managing
             || (local_single_web && directory.is_some())
-            || args.session.is_some()
+            || exact_target
             || args.resume
             || args.import.is_some()
             || args.workspace.is_some()
@@ -2759,7 +2866,15 @@ fn run_agent_with_shell_containment(
         None
     };
 
-    let saved: Option<SessionInfo> = if using_jsonl {
+    let mut startup = None;
+    let saved: Option<SessionInfo> = if let Some(reference) = &args.agent_ref {
+        let (info, selected) = store
+            .as_ref()
+            .ok_or(Error::Denied("Agent startup requires local SQLite"))?
+            .select_local_agent(&actor, reference.as_str(), native_open_rev)?;
+        startup = Some(selected);
+        Some(info)
+    } else if using_jsonl {
         #[cfg(feature = "jsonl")]
         {
             let session_store = jsonl_store
@@ -2799,7 +2914,7 @@ fn run_agent_with_shell_containment(
                     .find(|x| x.binding.working_directory == initial_ctx.working_directory)
                     .ok_or_else(|| {
                         Error::Config(
-                            "no accessible session in this directory; use --session-list".into(),
+                            "no saved history in this directory; use aw project list for Agent discovery or aw session list for recovery".into(),
                         )
                     })?,
             )
@@ -2809,8 +2924,8 @@ fn run_agent_with_shell_containment(
     } else {
         None
     };
-    #[cfg(feature = "workspace")]
-    if args.rpc_native_source.is_some()
+    if native_source
+        && startup.is_none()
         && saved.as_ref().map(|session| session.id.as_str()) != args.session.as_deref()
     {
         return Err(Error::Denied(
@@ -2935,6 +3050,7 @@ fn run_agent_with_shell_containment(
     )?;
 
     let should_onboard = profile.model.is_none()
+        && startup.is_none()
         && !args.rpc_stdio
         && !mcp_stdio
         && !wants_host
@@ -3175,6 +3291,18 @@ fn run_agent_with_shell_containment(
                 return Ok(0);
             }
             if let Some(info) = saved.as_ref() {
+                #[cfg(feature = "mcp-server")]
+                if let (Some(pin), Some(aw_mcp::server::ExportProfile::Inspect)) =
+                    (startup.as_ref(), args.mcp_profile)
+                {
+                    return mcp_cli::serve_agent_inspect(
+                        s,
+                        actor,
+                        pin,
+                        &binding,
+                        tool_options.limits.jobs.max_retained_jobs,
+                    );
+                }
                 #[cfg(feature = "workspace")]
                 let s = if let Some(selection) = args.rpc_native_source.as_ref() {
                     let activated = selection.activate(
@@ -3185,7 +3313,10 @@ fn run_agent_with_shell_containment(
                             )?,
                             manager: &actor,
                             session: info,
-                            branch: &args.branch,
+                            branch: startup
+                                .as_ref()
+                                .map_or(&args.branch, |pin| pin.binding().branch_id()),
+                            startup: startup.as_ref(),
                             binding: binding.clone(),
                             settings: &settings,
                             tools: &tool_options,
@@ -3207,14 +3338,19 @@ fn run_agent_with_shell_containment(
                 #[cfg(not(feature = "workspace"))]
                 let s = Some(s);
                 if let Some(s) = s {
-                    persistent = Some(PersistentSession::open(
-                        s,
-                        actor.clone(),
-                        binding,
-                        &info.id,
-                        &args.branch,
-                        args.allow_context_transfer,
-                    )?);
+                    persistent = Some(match startup.as_ref() {
+                        Some(pin) => {
+                            PersistentSession::open_local_agent(s, actor.clone(), binding, pin)?
+                        }
+                        None => PersistentSession::open(
+                            s,
+                            actor.clone(),
+                            binding,
+                            &info.id,
+                            &args.branch,
+                            args.allow_context_transfer,
+                        )?,
+                    });
                 }
             }
         }
@@ -3955,7 +4091,7 @@ fn run_agent_with_shell_containment(
     }
     #[cfg(feature = "mcp-server")]
     if let Some(profile) = args.mcp_profile {
-        return host.serve_mcp(profile);
+        return host.serve_mcp(profile, startup.as_ref());
     }
     if args.rpc_stdio {
         #[cfg(feature = "workspace")]
@@ -3976,7 +4112,7 @@ fn run_agent_with_shell_containment(
         }
         if args.rpc_actor_owner
             && (args.no_state
-                || args.session.is_none()
+                || !exact_target
                 || args.resume
                 || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite
                 || args.tools != aw::ToolMode::Off
@@ -3984,14 +4120,14 @@ fn run_agent_with_shell_containment(
                 || !args.mcp.is_empty()
                 || !args.extensions.is_empty())
         {
-            return Err(Error::Denied("--agent-actor-owner requires an exact --session-id ID, local SQLite, tools off, and no MCP/subagents/extensions"));
+            return Err(Error::Denied("--agent-actor-owner requires --agent-ref or --session-id, local SQLite, tools off, and no MCP/subagents/extensions"));
         }
         if args.no_state && (args.session.is_some() || args.resume) {
             return Err(Error::Denied(
                 "memory-only RPC cannot resume durable Sessions",
             ));
         }
-        if args.session.is_some() || args.resume {
+        if exact_target || args.resume {
             host.ensure(false, "RPC bound Session")?;
         }
         if args.rpc_actor_owner {
@@ -4016,7 +4152,9 @@ fn run_agent_with_shell_containment(
             if let Some(path) = args.rpc_sandbox_source_approval {
                 host.attach_rpc_sandbox_source(&path)?;
             }
-            if let Some(root) = args.rpc_signing_vault_root {
+            if args.rpc_vault_maintenance {
+                host.attach_rpc_vault_maintenance()?;
+            } else if let Some(root) = args.rpc_signing_vault_root {
                 host.attach_rpc_signing_vault(
                     definitions()?.vault_providers(),
                     &root,
@@ -4378,6 +4516,12 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
     }
 }
 
+#[derive(Debug)]
+enum TitleEdit {
+    Set(String),
+    Generate,
+}
+
 struct Host {
     settings: Settings,
     loaded_resources: tui::agent_resources::LoadedResourceSummary,
@@ -4470,6 +4614,7 @@ struct StdioAgentClosePort {
 }
 
 struct StdioAgentCreatePort {
+    writer_epoch: u64,
     store: SessionStore,
     caller: aw::PrincipalId,
     current_agent_ref: String,
@@ -4484,6 +4629,7 @@ struct StdioAgentCreatePort {
 
 #[derive(Clone)]
 struct StdioAgentStatePort {
+    writer_epoch: u64,
     store: SessionStore,
     caller: aw::PrincipalId,
     current_agent_ref: String,
@@ -4497,18 +4643,26 @@ struct StdioAgentStatePort {
 /// may enrich the redacted view. Never key or backend metadata.
 struct StdioVaultPort {
     state: std::sync::Arc<StdioAgentStatePort>,
+    signing: Option<StdioSigningVault>,
+}
+
+struct StdioSigningVault {
     registry: aw_agent_core::VaultProviderRegistry,
     handle: aw_agent_core::VaultProviderHandle<aw_store::SigningVaultProvider>,
     broker: Option<aw_store::SigningBroker>,
 }
 
 impl StdioVaultPort {
+    fn broker(&self) -> Option<&aw_store::SigningBroker> {
+        self.signing.as_ref()?.broker.as_ref()
+    }
+
     fn open_configured(
         registry: aw_agent_core::VaultProviderRegistry,
         state: std::sync::Arc<StdioAgentStatePort>,
         binding: &aw_store::SessionBinding,
         root: &std::path::Path,
-        broker_entry: Option<(&str, u64)>,
+        broker_entry: Option<&str>,
     ) -> Result<Self> {
         if !root.is_absolute() || root.canonicalize()? != root {
             return Err(Error::Denied(
@@ -4535,14 +4689,14 @@ impl StdioVaultPort {
         }
         let provider = aw_store::SigningVaultProvider::open_configured(&state.store, root)?;
         let (handle, broker) = match broker_entry {
-            Some((entry, writer_epoch)) => {
+            Some(entry) => {
                 let (handle, broker) = provider.register_with_broker(
                     &registry,
                     state.store.clone(),
                     &state.caller,
                     &state.current_agent_ref,
                     entry,
-                    writer_epoch,
+                    state.writer_epoch,
                 )?;
                 (handle, Some(broker))
             }
@@ -4550,9 +4704,11 @@ impl StdioVaultPort {
         };
         Ok(Self {
             state,
-            registry,
-            handle,
-            broker,
+            signing: Some(StdioSigningVault {
+                registry,
+                handle,
+                broker,
+            }),
         })
     }
 }
@@ -4568,27 +4724,38 @@ impl aw::headless::AgentVaultPort for StdioVaultPort {
         let state = &self.state;
         match method {
             "agent_vault_list" => {
-                let items = state.store.agent_vault_list_signing_metadata(
-                    &state.caller,
-                    &state.current_agent_ref,
-                    &self.registry.reader()?,
-                    &self.handle,
-                    |manager, target| {
-                        // The explicit startup capability grants binding
-                        // metadata of this Agent, not entry disclosure.
-                        // The provider independently checks each entry.
-                        if manager != &state.caller
-                            || target != state.current_agent_ref
-                            || (reference != "." && reference != target)
-                        {
-                            return Err(Error::Denied(
-                                "Vault metadata requires the current exact Agent",
-                            ));
-                        }
-                        Ok(())
-                    },
-                )?;
-                bounded_source_metadata(serde_json::json!({"items":items}))
+                // This startup capability covers binding metadata only.
+                // A configured provider separately checks entry disclosure.
+                let authorize = |manager: &aw::PrincipalId, target: &str| {
+                    if manager != &state.caller
+                        || target != state.current_agent_ref
+                        || (reference != "." && reference != target)
+                    {
+                        return Err(Error::Denied(
+                            "Vault metadata requires the current exact Agent",
+                        ));
+                    }
+                    Ok(())
+                };
+                let result = match &self.signing {
+                    Some(signing) => {
+                        let items = state.store.agent_vault_list_signing_metadata(
+                            &state.caller,
+                            &state.current_agent_ref,
+                            &signing.registry.reader()?,
+                            &signing.handle,
+                            authorize,
+                        )?;
+                        serde_json::json!({"items": items})
+                    }
+                    None => {
+                        let items = aw_host::Service::from_store(state.store.clone())
+                            .agents()
+                            .vault_list(&state.context()?, authorize)?;
+                        serde_json::json!({"items": items})
+                    }
+                };
+                bounded_source_metadata(result)
             }
             "agent_vault_set" => {
                 let name = params
@@ -4609,14 +4776,23 @@ impl aw::headless::AgentVaultPort for StdioVaultPort {
                     rev: agent_expected_rev(&params, true)?
                         .ok_or(Error::Protocol("Vault Agent rev is required"))?,
                 };
-                let outcome = state.store.agent_vault_set_signing_host(
-                    &state.caller,
-                    &state.current_agent_ref,
-                    &request,
-                    &format!("rpc:stdio:vault-set:{request_id}"),
-                    &self.registry.reader()?,
-                    &self.handle,
-                )?;
+                let id = format!("rpc:stdio:vault-set:{request_id}");
+                let outcome = match &self.signing {
+                    Some(signing) if request.binding.is_some() => {
+                        state.store.agent_vault_set_signing_host_with_epoch(
+                            &state.caller,
+                            &state.current_agent_ref,
+                            &request,
+                            &id,
+                            Some(state.writer_epoch),
+                            &signing.registry.reader()?,
+                            &signing.handle,
+                        )?
+                    }
+                    _ => aw_host::Service::from_store(state.store.clone())
+                        .agents()
+                        .vault_maintain_keyed(&state.context()?, &id, &request)?,
+                };
                 serde_json::to_value(outcome)
                     .map_err(|_| Error::Protocol("Vault outcome encoding failed"))
             }
@@ -4674,8 +4850,10 @@ struct StdioAgentInputsPort {
 
 #[derive(Clone)]
 struct StdioSandboxPort {
+    writer_epoch: u64,
     store: SessionStore,
     caller: aw::PrincipalId,
+    current_agent_ref: String,
     current_project_ref: String,
     source_metadata: Option<std::sync::Arc<view_projection::SourceView>>,
 }
@@ -4745,6 +4923,31 @@ fn agent_expected_rev(params: &serde_json::Value, required: bool) -> Result<Opti
         return Err(Error::Protocol("Agent rev is required"));
     }
     Ok(rev)
+}
+
+fn parse_agent_admission(state: Option<&str>) -> Result<aw_store::AgentAdmission> {
+    match state {
+        Some("open") => Ok(aw_store::AgentAdmission::Open),
+        Some("held") => Ok(aw_store::AgentAdmission::Held),
+        _ => Err(Error::Protocol(
+            "agent_admission state must be open or held",
+        )),
+    }
+}
+
+fn parse_agent_grant(value: &serde_json::Value) -> Result<Option<aw_store::AgentPermissions>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        parse_agent_permissions(value).map(Some)
+    }
+}
+
+fn agent_change_value(snapshot: Option<&aw_store::AgentSnapshot>) -> serde_json::Value {
+    match snapshot {
+        Some(snapshot) => agent_snapshot_value(snapshot),
+        None => serde_json::json!({"status":"prior_invocation"}),
+    }
 }
 
 fn parse_agent_permissions(value: &serde_json::Value) -> Result<aw_store::AgentPermissions> {
@@ -4836,6 +5039,36 @@ fn agent_snapshot_value(snapshot: &aw_store::AgentSnapshot) -> serde_json::Value
     })
 }
 
+fn agent_inspection_value(inspection: &aw_store::AgentInspection) -> serde_json::Value {
+    let mut value = agent_snapshot_value(&inspection.agent);
+    value["inputs"] = serde_json::json!(inspection.inputs);
+    value["work"] = serde_json::json!(inspection.work);
+    value
+}
+
+fn agent_page_value(
+    project: &str,
+    items: &[aw_store::AgentSnapshot],
+    limit: usize,
+) -> serde_json::Value {
+    let next_cursor = items
+        .last()
+        .filter(|_| items.len() == limit)
+        .map(|item| &item.canonical_ref);
+    serde_json::json!({
+        "project":project,
+        "items":items.iter().map(agent_snapshot_value).collect::<Vec<_>>(),
+        "next_cursor":next_cursor,
+    })
+}
+
+fn agent_access_inspection_value(detail: &aw_store::AgentAccessInspection) -> serde_json::Value {
+    let mut value = agent_access_snapshot_value(&detail.access);
+    value["ref"] = serde_json::json!(detail.canonical_ref);
+    value["audience"] = serde_json::json!(detail.audience);
+    value
+}
+
 fn agent_access_snapshot_value(snapshot: &aw_store::AgentAccessSnapshot) -> serde_json::Value {
     let entries = snapshot
         .entries
@@ -4860,12 +5093,18 @@ fn agent_access_snapshot_value(snapshot: &aw_store::AgentAccessSnapshot) -> serd
 }
 
 impl StdioAgentStatePort {
+    #[cfg(feature = "workspace")]
+    fn source_caller(&self) -> aw_store::SourceCaller<'_> {
+        aw_store::SourceCaller::bound(&self.caller, &self.current_project_ref, self.writer_epoch)
+    }
+
     fn context(&self) -> Result<aw_host::CallContext<'_>> {
-        aw_host::CallContext::from_trusted_host(
+        Ok(aw_host::CallContext::from_trusted_host(
             &self.caller,
             &self.current_agent_ref,
             &self.current_project_ref,
-        )
+        )?
+        .with_agent_state_writer_epoch(self.writer_epoch))
     }
 
     fn current_or_canonical_ref(
@@ -4912,19 +5151,12 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                             ))
                     })
                     .transpose()?
-                    .unwrap_or(64);
+                    .unwrap_or(resources_cli::DEFAULT_PAGE as u64);
                 let limit =
                     usize::try_from(limit).map_err(|_| Error::Limit("invalid Agent list limit"))?;
                 let cursor = agent_ref_text(&params, "cursor", false)?;
                 let items = agents.list(&context, Some(project), cursor, limit)?;
-                let next_cursor = (items.len() == limit)
-                    .then(|| items.last().map(|item| item.canonical_ref.clone()))
-                    .flatten();
-                Ok(serde_json::json!({
-                    "project":project,
-                    "items":items.iter().map(agent_snapshot_value).collect::<Vec<_>>(),
-                    "next_cursor":next_cursor,
-                }))
+                Ok(agent_page_value(project, &items, limit))
             }
             "agent_get" => {
                 let names = view_projection::include(&params, false)?;
@@ -4963,15 +5195,8 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 }
             }
             "agent_admission" => {
-                let state = match params.get("state").and_then(serde_json::Value::as_str) {
-                    Some("open") => aw_store::AgentAdmission::Open,
-                    Some("held") => aw_store::AgentAdmission::Held,
-                    _ => {
-                        return Err(Error::Protocol(
-                            "agent_admission state must be open or held",
-                        ))
-                    }
-                };
+                let state =
+                    parse_agent_admission(params.get("state").and_then(serde_json::Value::as_str))?;
                 let expected_rev = agent_expected_rev(&params, false)?;
                 AgentStateChange::Admission {
                     state,
@@ -4992,13 +5217,11 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
                 {
                     return Err(Error::Protocol("invalid agent_access_set principal"));
                 }
-                let permissions = match params.get("permissions") {
-                    Some(value) if value.is_null() => None,
-                    Some(value) => Some(parse_agent_permissions(value)?),
-                    None => {
-                        return Err(Error::Protocol("agent_access_set permissions are required"))
-                    }
-                };
+                let permissions = parse_agent_grant(
+                    params
+                        .get("permissions")
+                        .ok_or(Error::Protocol("agent_access_set permissions are required"))?,
+                )?;
                 let expected_rev = agent_expected_rev(&params, true)?
                     .ok_or(Error::Protocol("agent_access_set rev is required"))?;
                 AgentStateChange::AccessSet {
@@ -5011,30 +5234,11 @@ impl aw::headless::AgentStatePort for StdioAgentStatePort {
         };
         let service = aw_host::Service::from_store(self.store.clone());
         let request_id = format!("rpc:stdio:{request_id}");
-        match service
-            .agents()
-            .change_keyed(&self.context()?, &request_id, reference, change)?
-        {
-            Some(snapshot) => Ok(agent_snapshot_value(&snapshot)),
-            None => Ok(serde_json::json!({"status":"prior_invocation"})),
-        }
-    }
-}
-
-// Only public source kinds, not extension/provider identities. The Store
-// summary deliberately withholds all locators and anchor payloads already;
-// keep this projection explicit so new private fields cannot leak over RPC.
-fn source_kind(driver: &aw_agent_core::DriverKey) -> &str {
-    match &driver.namespace {
-        aw_agent_core::source_driver::DriverNamespace::Builtin => &driver.local_id,
-        aw_agent_core::source_driver::DriverNamespace::Extension(_) => "extension",
-    }
-}
-
-fn source_access_value(access: aw_agent_core::SourceAccess) -> &'static str {
-    match access {
-        aw_agent_core::SourceAccess::ReadOnly => "ro",
-        aw_agent_core::SourceAccess::ReadWrite => "rw",
+        let snapshot =
+            service
+                .agents()
+                .change_keyed(&self.context()?, &request_id, reference, change)?;
+        Ok(agent_change_value(snapshot.as_ref()))
     }
 }
 
@@ -5066,41 +5270,8 @@ fn enrich_source_metadata(
     Ok(())
 }
 
-fn sandbox_sources_value(snapshot: &aw_store::SandboxSnapshot) -> Vec<serde_json::Value> {
-    snapshot
-        .sources
-        .iter()
-        .map(|source| {
-            serde_json::json!({
-                "name": source.name,
-                "kind": source_kind(&source.driver),
-                "access": source_access_value(source.access),
-                "checkpoint_policy": source.checkpoint_policy,
-                "binding_rev": source.binding_rev,
-                "compatibility": source.compatibility,
-            })
-        })
-        .collect()
-}
-
 fn checkpoint_snapshot_value(snapshot: &aw_store::CheckpointSnapshot) -> serde_json::Value {
-    serde_json::json!({
-        "id": snapshot.id,
-        "source_agent_ref": snapshot.source_agent_ref,
-        "history_base_id": snapshot.history_base_id,
-        "history_head": snapshot.history_head,
-        "source_coverage": snapshot.source_coverage,
-        "lifecycle": snapshot.lifecycle,
-        "note": snapshot.note,
-        "created_at": snapshot.created_at,
-        "sources": snapshot.sources.iter().map(|source| serde_json::json!({
-            "name": source.name,
-            "kind": source_kind(&source.driver),
-            "access": source_access_value(source.access),
-            "checkpoint_policy": source.checkpoint_policy,
-            "compatibility": source.compatibility,
-        })).collect::<Vec<_>>(),
-    })
+    serde_json::json!(snapshot.metadata())
 }
 
 // Metadata is not a streamed result. Refuse an oversized page before the
@@ -5119,18 +5290,10 @@ fn bounded_source_metadata(value: serde_json::Value) -> Result<serde_json::Value
 
 impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
     fn apply(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        let require_project = |reference: &str| -> Result<()> {
-            if reference.rsplit_once("/a:").map(|(project, _)| project)
-                != Some(self.current_project_ref.as_str())
-            {
-                return Err(Error::Denied("cross-Project checkpoint access unavailable"));
-            }
-            Ok(())
-        };
+        let caller = self.context()?.metadata_caller();
         match method {
             "checkpoint_list" => {
                 let reference = self.current_or_canonical_ref(&params, false)?;
-                require_project(&reference)?;
                 let limit = params
                     .get("limit")
                     .map(|v| {
@@ -5147,9 +5310,9 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                             .ok_or(Error::Protocol("checkpoint cursor must be a string"))
                     })
                     .transpose()?;
-                let snapshots =
-                    self.store
-                        .checkpoint_list_metadata(&self.caller, &reference, cursor, limit)?;
+                let snapshots = self
+                    .store
+                    .checkpoint_list_metadata(caller, &reference, cursor, limit)?;
                 let next_cursor = (snapshots.len() == limit)
                     .then(|| snapshots.last().map(|item| item.id.as_str()))
                     .flatten();
@@ -5167,7 +5330,7 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                             .read(&self.store, &self.caller, &self.current_project_ref)
                     {
                         if let Ok(views) = self.store.checkpoint_list_with_source_metadata(
-                            &self.caller,
+                            caller,
                             &reference,
                             cursor,
                             limit,
@@ -5195,8 +5358,7 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                     .get("id")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(Error::Protocol("checkpoint_get id must be a string"))?;
-                let snapshot = self.store.checkpoint_get_metadata(&self.caller, id)?;
-                require_project(&snapshot.source_agent_ref)?;
+                let snapshot = self.store.checkpoint_get_metadata(caller, id)?;
                 view_projection::SourceViewContext {
                     store: &self.store,
                     actor: &self.caller,
@@ -5209,7 +5371,7 @@ impl aw::headless::CheckpointReadPort for StdioAgentStatePort {
                     &names,
                     |approval| {
                         self.store
-                            .checkpoint_get_with_source_metadata(&self.caller, id, approval)
+                            .checkpoint_get_with_source_metadata(caller, id, approval)
                     },
                 )
             }
@@ -5242,19 +5404,16 @@ impl aw::headless::CheckpointCreatePort for StdioAgentStatePort {
             .transpose()?;
         // Namespace this local authenticated transport separately from SDK
         // or model tool identities. Store scopes the receipt to the caller.
-        let request_id = format!("rpc:stdio:checkpoint:{request_id}");
-        let snapshot = self.store.checkpoint_create_history_host(
-            &self.caller,
-            aw_store::CheckpointCreateScope {
-                current_agent_ref: &self.current_agent_ref,
-                current_project_ref: &self.current_project_ref,
-            },
-            reference,
-            note,
-            &request_id,
-            coverage,
-        )?;
-        bounded_source_metadata(checkpoint_snapshot_value(&snapshot))
+        let snapshot = aw_host::Service::from_store(self.store.clone())
+            .checkpoints()
+            .create_history_keyed(
+                &self.context()?,
+                &format!("rpc:stdio:checkpoint:{request_id}"),
+                reference,
+                coverage,
+                note,
+            )?;
+        bounded_source_metadata(serde_json::json!(snapshot))
     }
 }
 
@@ -5264,12 +5423,13 @@ impl aw::headless::CheckpointDeletePort for StdioAgentStatePort {
             .get("id")
             .and_then(serde_json::Value::as_str)
             .ok_or(Error::Protocol("checkpoint_delete id must be a string"))?;
-        let status = self.store.checkpoint_delete_host(
-            &self.caller,
-            &self.current_project_ref,
-            checkpoint,
-            &format!("rpc:stdio:checkpoint-delete:{request_id}"),
-        )?;
+        let status = aw_host::Service::from_store(self.store.clone())
+            .checkpoints()
+            .delete_keyed(
+                &self.context()?,
+                &format!("rpc:stdio:checkpoint-delete:{request_id}"),
+                checkpoint,
+            )?;
         Ok(serde_json::json!({"status": status}))
     }
 }
@@ -5278,27 +5438,24 @@ fn sandbox_snapshot_value(
     snapshot: &aw_store::SandboxSnapshot,
     include_sources: bool,
 ) -> serde_json::Value {
-    let mut value = serde_json::json!({
-        "ref":snapshot.canonical_ref,
-        "project":snapshot.project_ref,
-        "rev":snapshot.rev,
-        "lifecycle":snapshot.lifecycle,
-        "parent":snapshot.parent_sandbox_ref,
-        "source_count":snapshot.sources.len(),
-    });
-    if include_sources {
-        value
-            .as_object_mut()
-            .expect("Sandbox snapshot JSON object")
-            .insert(
-                "sources".into(),
-                serde_json::Value::Array(sandbox_sources_value(snapshot)),
-            );
-    }
-    value
+    serde_json::json!(snapshot.metadata(include_sources))
 }
 
 impl StdioSandboxPort {
+    fn context(&self) -> Result<aw_host::CallContext<'_>> {
+        Ok(aw_host::CallContext::from_trusted_host(
+            &self.caller,
+            &self.current_agent_ref,
+            &self.current_project_ref,
+        )?
+        .with_agent_state_writer_epoch(self.writer_epoch))
+    }
+
+    #[cfg(feature = "workspace")]
+    fn source_caller(&self) -> aw_store::SourceCaller<'_> {
+        aw_store::SourceCaller::bound(&self.caller, &self.current_project_ref, self.writer_epoch)
+    }
+
     fn project<'a>(&'a self, requested: Option<&'a str>) -> Result<&'a str> {
         let project = requested.unwrap_or(&self.current_project_ref);
         if project != self.current_project_ref {
@@ -5321,6 +5478,7 @@ impl StdioSandboxPort {
 
 impl aw::headless::SandboxPort for StdioSandboxPort {
     fn apply(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let caller = self.context()?.metadata_caller();
         match method {
             "sandbox_list" => {
                 let project = params
@@ -5351,9 +5509,7 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                             .ok_or(Error::Protocol("sandbox_list cursor must be a string"))
                     })
                     .transpose()?;
-                let items = self
-                    .store
-                    .sandbox_list(&self.caller, project, cursor, limit)?;
+                let items = self.store.sandbox_list(caller, project, cursor, limit)?;
                 let next_cursor = (items.len() == limit)
                     .then(|| items.last().map(|item| item.canonical_ref.clone()))
                     .flatten();
@@ -5371,12 +5527,12 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                     .and_then(serde_json::Value::as_str)
                     .ok_or(Error::Protocol("sandbox_get ref must be a string"))?;
                 let names = view_projection::include(&params, true)?;
-                let snapshot = self.store.sandbox_get(&self.caller, reference)?;
-                self.require_current_project(&snapshot)?;
+                let snapshot = self.store.sandbox_get(caller, reference)?;
+                let core = snapshot.metadata(true);
                 let value = if method == "sandbox_sources_list" {
-                    serde_json::json!({"ref":snapshot.canonical_ref, "rev":snapshot.rev, "sources":sandbox_sources_value(&snapshot)})
+                    serde_json::json!({"ref":core.canonical_ref, "rev":core.rev, "sources":core.sources})
                 } else {
-                    sandbox_snapshot_value(&snapshot, true)
+                    serde_json::json!(core)
                 };
                 view_projection::SourceViewContext {
                     store: &self.store,
@@ -5386,7 +5542,7 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                 }
                 .render(&snapshot, value, &names, |approval| {
                     self.store
-                        .sandbox_get_with_source_metadata(&self.caller, reference, approval)
+                        .sandbox_get_with_source_metadata(caller, reference, approval)
                 })
             }
             _ => Err(Error::Protocol("unsupported Sandbox host operation")),
@@ -5406,14 +5562,17 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                 ))
             })
             .transpose()?;
-        match self.store.sandbox_close_host(
-            &self.caller,
-            &self.current_project_ref,
-            reference,
-            expected_rev,
-            &format!("rpc:stdio:sandbox-close:{request_id}"),
-        )? {
-            Some(snapshot) => Ok(sandbox_snapshot_value(&snapshot, false)),
+        let reference = aw_control::SandboxRef::new(reference)
+            .map_err(|_| Error::Denied("Sandbox ref must be canonical"))?;
+        match aw_host::Service::from_store(self.store.clone())
+            .sandboxes()
+            .close_keyed(
+                &self.context()?,
+                &format!("rpc:stdio:sandbox-close:{request_id}"),
+                &reference,
+                expected_rev,
+            )? {
+            Some(snapshot) => Ok(serde_json::json!(snapshot)),
             None => Ok(serde_json::json!({"status":"prior_invocation"})),
         }
     }
@@ -5527,18 +5686,28 @@ impl StdioAgentCreatePort {
             }
             activation = activation.with_child_workers(workers.clone());
         }
-        aw::agent_lifecycle::HostAgentCreator::new(
+        let creator = aw::agent_lifecycle::HostAgentCreator::new(
             self.store.clone(),
             self.caller.clone(),
             self.current_agent_ref.clone(),
             self.binding.clone(),
             self.execution_site.clone(),
             activation,
-        )
+        )?;
+        if aw_host::AgentCreator::origin_writer_epoch(&creator) != Some(self.writer_epoch) {
+            return Err(Error::Conflict(
+                "Agent creation Actor writer binding changed",
+            ));
+        }
+        Ok(creator)
     }
 }
 
 impl aw_host::AgentCreator for StdioAgentCreatePort {
+    fn origin_writer_epoch(&self) -> Option<u64> {
+        Some(self.writer_epoch)
+    }
+
     fn child_worker_owner(&self) -> Option<&dyn aw_host::service::ChildWorkerOwner> {
         self.child_workers.as_deref().map(|workers| workers as _)
     }
@@ -5951,6 +6120,19 @@ impl Host {
     }
 
     #[cfg(feature = "workspace")]
+    fn admit_source_mutation(&self) -> Result<()> {
+        let owner = self.actor_owner.as_ref().ok_or(Error::Denied(
+            "source mutation requires the local Actor owner",
+        ))?;
+        owner.verify_rpc_state()?;
+        owner.verify_rpc_agent(
+            self.agent
+                .as_ref()
+                .ok_or(Error::Denied("original Agent unavailable"))?,
+        )
+    }
+
+    #[cfg(feature = "workspace")]
     fn attach_rpc_sandbox_source(&mut self, path: &std::path::Path) -> Result<()> {
         let owner = self.actor_owner.as_ref().ok_or(Error::Denied(
             "source mutation requires the local Actor owner",
@@ -5975,12 +6157,7 @@ impl Host {
         Ok(())
     }
 
-    fn attach_rpc_signing_vault(
-        &mut self,
-        registry: aw_agent_core::VaultProviderRegistry,
-        root: &std::path::Path,
-        broker_entry: Option<&str>,
-    ) -> Result<()> {
+    fn rpc_vault_state(&self) -> Result<std::sync::Arc<StdioAgentStatePort>> {
         let owner = self
             .actor_owner
             .as_ref()
@@ -5989,20 +6166,36 @@ impl Host {
             return Err(Error::Denied("Vault already activated"));
         }
         owner.verify_rpc_state()?;
-        let writer_epoch = owner.bound_peer_scope().4;
-        let state = self.agent_state_port.as_ref().ok_or(Error::Denied(
+        self.agent_state_port.clone().ok_or(Error::Denied(
             "Vault requires the exact local Agent state owner",
-        ))?;
+        ))
+    }
+
+    fn attach_rpc_vault_maintenance(&mut self) -> Result<()> {
+        self.agent_vault_port = Some(std::sync::Arc::new(StdioVaultPort {
+            state: self.rpc_vault_state()?,
+            signing: None,
+        }));
+        Ok(())
+    }
+
+    fn attach_rpc_signing_vault(
+        &mut self,
+        registry: aw_agent_core::VaultProviderRegistry,
+        root: &std::path::Path,
+        broker_entry: Option<&str>,
+    ) -> Result<()> {
+        let state = self.rpc_vault_state()?;
         let creator = self
             .agent_create_owner
             .as_ref()
             .ok_or(Error::Denied("Vault requires the exact local Agent layout"))?;
         self.agent_vault_port = Some(std::sync::Arc::new(StdioVaultPort::open_configured(
             registry,
-            state.clone(),
+            state,
             &creator.binding,
             root,
-            broker_entry.map(|entry| (entry, writer_epoch)),
+            broker_entry,
         )?));
         Ok(())
     }
@@ -6092,13 +6285,24 @@ impl Host {
     }
 
     #[cfg(feature = "mcp-server")]
-    fn serve_mcp(mut self, profile: aw_mcp::server::ExportProfile) -> Result<u8> {
+    fn serve_mcp(
+        mut self,
+        profile: aw_mcp::server::ExportProfile,
+        startup: Option<&aw_store::LocalAgentStartup>,
+    ) -> Result<u8> {
+        if startup.is_some()
+            && (self.persistent.is_none() || profile == aw_mcp::server::ExportProfile::Inspect)
+        {
+            return Err(Error::Denied(
+                "canonical MCP driver requires a selected Agent and driving profile",
+            ));
+        }
         let mode = if profile == aw_mcp::server::ExportProfile::Inspect {
             AgentHostMode::Inspect
         } else {
             AgentHostMode::QueueDriver
         };
-        self.ensure_for(false, "MCP harness", mode)?;
+        self.ensure_for(false, "MCP harness", mode, startup)?;
         let control = self
             .control_port
             .clone()
@@ -6162,21 +6366,100 @@ impl Host {
             .select(agent.actor(), &identity.account_id, &identity.model)
     }
 
-    fn auxiliary_inference(
+    fn edit_title(
         &mut self,
-        kind: aw_agent_core::AuxiliaryKind,
-        prompt: &str,
+        expected: &aw_store::AgentSnapshot,
+        edit: TitleEdit,
     ) -> Result<String> {
+        let persistent = self.stored()?;
+        let current = persistent.agent_snapshot()?;
+        if current.canonical_ref != expected.canonical_ref || current.rev != expected.rev {
+            return Err(Error::Conflict("selected Agent or revision changed"));
+        }
+        if !current.caller_permissions.manage
+            || current.access_generation != expected.access_generation
+        {
+            return Err(Error::Denied(
+                "title edit requires current Agent Manage authority",
+            ));
+        }
+        let actor = persistent.actor.clone();
+        let service = aw_host::Service::from_store(persistent.store.clone());
+        let mut context = aw_host::CallContext::from_trusted_host(
+            &actor,
+            &current.canonical_ref,
+            &current.project_ref,
+        )?;
+        if matches!(edit, TitleEdit::Generate) {
+            self.ensure(false, "Generate Agent title")?;
+        }
+        // A dormant manual edit needs no runtime. Never replace a live
+        // Actor's original writer epoch with the latest Workspace epoch.
+        let mut epoch = None;
+        if let Some(agent) = &self.agent {
+            let owner = self
+                .agent_jobs_owner
+                .as_ref()
+                .ok_or(Error::Denied("Agent owner unavailable"))?;
+            owner.verify_rpc_agent(agent)?;
+            owner.verify_rpc_state()?;
+            if !agent
+                .execution_binding()
+                .is_some_and(|binding| binding.canonical_ref() == current.canonical_ref)
+                || agent.actor() != &actor
+            {
+                return Err(Error::Conflict(
+                    "title target differs from the active Agent",
+                ));
+            }
+            let bound = owner.bound_peer_scope().4;
+            context = context.with_agent_state_writer_epoch(bound);
+            epoch = Some(bound);
+        }
+        let title = match edit {
+            TitleEdit::Set(title) => title,
+            TitleEdit::Generate => {
+                let journal = aw_store::AuxiliaryJournalHandle::for_agent_title(
+                    &self.stored()?.handle,
+                    &current.canonical_ref,
+                    current.rev,
+                    epoch.ok_or(Error::Denied("title generation requires a bound Agent"))?,
+                )?;
+                let generated = self.auxiliary_inference(
+                    aw_agent_core::AuxiliaryKind::Title,
+                    "Generate a concise title for this Agent session from the conversation context. Return only the title, with no quotes, prefix, markdown, or explanation. Keep it under 100 characters.",
+                    &journal,
+                )?;
+                tui::commands::normalize_generated_title(&generated)?
+            }
+        };
+        Ok(service
+            .agents()
+            .edit(&context, ".", current.rev, &title)?
+            .title)
+    }
+
+    fn side_inference(&mut self, prompt: &str) -> Result<String> {
         if prompt.trim().is_empty() {
             return Err(Error::Config("auxiliary prompt must not be empty".into()));
         }
         self.ensure(false, "Auxiliary inference")?;
-        let persistent = self
-            .persistent
-            .clone()
-            .ok_or(Error::Denied(
-                "tool-free side/title inference requires a durable SQLite Session so provider intent can be journaled",
-            ))?;
+        let p = self.stored()?;
+        let journal = aw_store::AuxiliaryJournalHandle::new(
+            p.store.clone(),
+            p.actor.clone(),
+            p.handle.session_id(),
+            p.handle.branch()?.name,
+        );
+        self.auxiliary_inference(aw_agent_core::AuxiliaryKind::Side, prompt, &journal)
+    }
+
+    fn auxiliary_inference(
+        &mut self,
+        kind: aw_agent_core::AuxiliaryKind,
+        prompt: &str,
+        journal: &aw_store::AuxiliaryJournalHandle,
+    ) -> Result<String> {
         if self.runtime.is_none() {
             self.runtime = Some(runtime()?);
         }
@@ -6186,13 +6469,6 @@ impl Host {
             .ok_or(Error::Storage("runtime missing"))?;
         let selected = self.current_provider_selection()?;
         let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
-        let branch = persistent.handle.branch()?.name;
-        let journal = aw_store::AuxiliaryJournalHandle::new(
-            persistent.store.clone(),
-            persistent.actor.clone(),
-            persistent.handle.session_id(),
-            branch,
-        );
         let request = aw_agent_core::AuxiliaryPrompt {
             kind,
             prompt,
@@ -6206,7 +6482,7 @@ impl Host {
             timeout: self.settings.request_timeout.min(Duration::from_secs(600)),
         };
         let result =
-            runtime.block_on(agent.run_auxiliary(&selected, request, &journal, interrupt()))?;
+            runtime.block_on(agent.run_auxiliary(&selected, request, journal, interrupt()))?;
         if result.outcome != Outcome::Completed {
             return Err(Error::Config(
                 result
@@ -6404,10 +6680,19 @@ impl Host {
         }
     }
 
-    fn current_session_label(&self) -> Result<Option<(String, String)>> {
+    // A saved selection can predate runtime setup. Resolve its exact branch
+    // without activating it or trusting a port from another selection.
+    fn sqlite_agent_label(p: &PersistentSession) -> Result<(String, String)> {
+        let branch = p.handle.branch()?;
+        let binding = p
+            .store
+            .agent_binding(&p.actor, p.handle.session_id(), &branch.id)?;
+        Ok((binding.canonical_ref(), branch.name))
+    }
+
+    fn current_agent_label(&self) -> Result<Option<(String, String)>> {
         if let Some(p) = &self.persistent {
-            let branch = p.handle.branch()?;
-            return Ok(Some((p.handle.session_id().to_owned(), branch.name)));
+            return Self::sqlite_agent_label(p).map(Some);
         }
         #[cfg(feature = "jsonl")]
         if let Some(p) = &self.jsonl_persistent {
@@ -6569,10 +6854,16 @@ impl Host {
     }
 
     fn ensure(&mut self, web: bool, title: &str) -> Result<()> {
-        self.ensure_for(web, title, AgentHostMode::Foreground)
+        self.ensure_for(web, title, AgentHostMode::Foreground, None)
     }
 
-    fn ensure_for(&mut self, web: bool, title: &str, mode: AgentHostMode) -> Result<()> {
+    fn ensure_for(
+        &mut self,
+        web: bool,
+        title: &str,
+        mode: AgentHostMode,
+        startup: Option<&aw_store::LocalAgentStartup>,
+    ) -> Result<()> {
         if self.agent.is_some() {
             return Ok(());
         }
@@ -7005,6 +7296,14 @@ impl Host {
                     &branch,
                     &agent,
                 )?;
+                // Registration can reconcile retained Inputs. Fence it before publication.
+                if let Some(pin) = startup {
+                    if agent.execution_binding() != Some(pin.binding())
+                        || owner.bound_peer_scope().4 != pin.writer_epoch()
+                    {
+                        return Err(Error::Conflict("MCP Agent owner or writer changed"));
+                    }
+                }
                 router.register_live_owner_with_jobs(
                     &canonical,
                     owner.clone(),
@@ -7020,7 +7319,9 @@ impl Host {
                         "selected file watch lacks a live native read grant",
                     ));
                 }
+                let writer_epoch = owner.bound_peer_scope().4;
                 self.agent_state_port = Some(Arc::new(StdioAgentStatePort {
+                    writer_epoch,
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
                     current_agent_ref: canonical.clone(),
@@ -7028,8 +7329,10 @@ impl Host {
                     source_metadata: None,
                 }));
                 self.sandbox_owner = Some(Arc::new(StdioSandboxPort {
+                    writer_epoch,
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
+                    current_agent_ref: canonical.clone(),
                     current_project_ref,
                     source_metadata: None,
                 }));
@@ -7040,6 +7343,7 @@ impl Host {
                     bash_sandbox::remove_owner_shell(&mut child_tools);
                 }
                 let creator = Arc::new(StdioAgentCreatePort {
+                    writer_epoch,
                     store: persistent.store.clone(),
                     caller: persistent.actor.clone(),
                     current_agent_ref: canonical.clone(),
@@ -7053,13 +7357,15 @@ impl Host {
                 });
                 let control = control.with_sandbox_list().with_creator(creator.clone())?;
                 self.agent_create_owner = Some(creator);
-                self.agent_inputs_owner =
-                    Some(Arc::new(aw::agent_lifecycle::HostAgentInputs::new(
+                self.agent_inputs_owner = Some(Arc::new(
+                    aw::agent_lifecycle::HostAgentInputs::new(
                         persistent.store.clone(),
                         persistent.actor.clone(),
                         canonical.clone(),
                         router.clone(),
-                    )?));
+                    )?
+                    .with_writer_epoch(writer_epoch),
+                ));
                 let root_close = Arc::new(aw::agent_lifecycle::RootAgentClose::new(
                     persistent.store.clone(),
                     persistent.actor.clone(),
@@ -7508,19 +7814,12 @@ impl Host {
     }
     fn describe(&self) -> Result<()> {
         if let Some(p) = &self.persistent {
-            let b = p.handle.branch()?;
-            let view = p.view()?;
-            let ws = p
-                .store
-                .workspace(&p.actor, None, &view.session.workspace_id)?;
-            let domain = p.store.domain(&p.actor, &ws.domain_id)?;
+            let snapshot = p.agent_snapshot()?;
             eprintln!(
-                "saved session {} · sqlite · {} / {} · branch {} ({})",
-                p.handle.session_id(),
-                terminal::safe_text(&domain.name),
-                terminal::safe_text(&ws.name),
-                terminal::safe_text(&b.name),
-                b.id
+                "Agent {} · sqlite · {} · rev {}",
+                snapshot.canonical_ref,
+                terminal::safe_text(&snapshot.title),
+                snapshot.rev,
             );
             return Ok(());
         }
@@ -7624,54 +7923,49 @@ impl Host {
         self.describe()
     }
 
-    fn choose_resume_session(&mut self) -> Result<Option<String>> {
+    #[cfg(feature = "jsonl")]
+    fn jsonl_histories(&self) -> Result<Vec<SessionInfo>> {
+        if let Some(persistent) = &self.jsonl_persistent {
+            return persistent.list();
+        }
         let actor = sessions::actor(&self.context, false)?;
-        let choices = match self.store_backend {
+        if let Some(store) = &self.jsonl_store {
+            return store.list(&actor);
+        }
+        sessions::jsonl_store(
+            self.state_dir
+                .as_deref()
+                .ok_or(Error::Denied("state disabled"))?,
+        )?
+        .list(&actor)
+    }
+
+    fn choose_resume_session(&mut self) -> Result<Option<String>> {
+        let rows = match self.store_backend {
             resources_cli::SessionStoreBackendArg::Sqlite => {
-                let store = self.sqlite_store()?;
-                store
-                    .list(&actor)?
-                    .into_iter()
-                    .take(200)
-                    .map(|session| tui::picker::Choice {
-                        id: session.id,
-                        label: terminal::safe_text(&session.title),
-                        detail: session.binding.working_directory.display().to_string(),
-                    })
-                    .collect::<Vec<_>>()
+                let actor = sessions::actor(&self.context, false)?;
+                self.sqlite_store()?.list(&actor)?
             }
             resources_cli::SessionStoreBackendArg::Jsonl => {
                 #[cfg(feature = "jsonl")]
                 {
-                    let rows = if let Some(persistent) = &self.jsonl_persistent {
-                        persistent.list()?
-                    } else if let Some(store) = &self.jsonl_store {
-                        store.list(&actor)?
-                    } else {
-                        sessions::jsonl_store(
-                            self.state_dir
-                                .as_deref()
-                                .ok_or(Error::Denied("state disabled"))?,
-                        )?
-                        .list(&actor)?
-                    };
-                    rows.into_iter()
-                        .take(200)
-                        .map(|session| tui::picker::Choice {
-                            id: session.id,
-                            label: terminal::safe_text(&session.title),
-                            detail: session.binding.working_directory.display().to_string(),
-                        })
-                        .collect::<Vec<_>>()
+                    self.jsonl_histories()?
                 }
                 #[cfg(not(feature = "jsonl"))]
-                {
-                    return Err(Error::Config(
-                        "this build does not include the jsonl session backend".into(),
-                    ));
-                }
+                return Err(Error::Config(
+                    "this build does not include the jsonl session backend".into(),
+                ));
             }
         };
+        let choices = rows
+            .into_iter()
+            .take(200)
+            .map(|session| tui::picker::Choice {
+                id: session.id,
+                label: terminal::safe_text(&session.title),
+                detail: session.binding.working_directory.display().to_string(),
+            })
+            .collect::<Vec<_>>();
         if choices.is_empty() {
             eprintln!("No saved Sessions.");
             return Ok(None);
@@ -7787,13 +8081,9 @@ impl Host {
                     return Err(Error::Config("/title-generate takes no arguments".into()));
                 }
                 eprintln!("Generating Agent title…");
-                let generated = self.auxiliary_inference(
-                    aw_agent_core::AuxiliaryKind::Title,
-                    "Generate a concise title for this Agent session from the conversation context. Return only the title, with no quotes, prefix, markdown, or explanation. Keep it under 100 characters.",
-                )?;
-                let title = crate::tui::commands::normalize_generated_title(&generated)?;
-                let info = self.stored()?.set_title(&title)?;
-                eprintln!("Agent: {}", terminal::safe_text(&info.title));
+                let expected = self.stored()?.agent_snapshot()?;
+                let title = self.edit_title(&expected, TitleEdit::Generate)?;
+                eprintln!("Agent: {}", terminal::safe_text(&title));
             }
             "/btw" => {
                 if rest.is_empty() {
@@ -7801,8 +8091,7 @@ impl Host {
                 }
                 eprintln!("BTW · working · tool-free and not added to Agent history");
                 let prompt = aw::presentation::side_prompt(rest);
-                let answer =
-                    self.auxiliary_inference(aw_agent_core::AuxiliaryKind::Side, &prompt)?;
+                let answer = self.side_inference(&prompt)?;
                 eprintln!(
                     "\nBTW · not added to Agent history\n{}\n",
                     terminal::safe_text(&answer)
@@ -7814,74 +8103,89 @@ impl Host {
                 let result = self.context_action(command, interrupt())?;
                 print_json(&result)?;
             }
-            "/session" => self.describe()?,
-            "/title" => {
-                if rest.is_empty() {
-                    let title = match self.store_backend {
-                        resources_cli::SessionStoreBackendArg::Sqlite => {
-                            self.stored()?.view()?.session.title
-                        }
-                        resources_cli::SessionStoreBackendArg::Jsonl => {
-                            #[cfg(feature = "jsonl")]
-                            {
-                                self.jsonl_stored()?.view()?.session.title
-                            }
-                            #[cfg(not(feature = "jsonl"))]
-                            return Err(Error::Config(
-                                "this build does not include the jsonl session backend".into(),
-                            ));
-                        }
-                    };
-                    eprintln!("Agent: {}", terminal::safe_text(&title));
+            "/agent-get" | "/agent-list" | "/agent-access-list" | "/agent-inputs-list" => {
+                let p = self.stored()?;
+                let (reference, _) = Self::sqlite_agent_label(p)?;
+                let origin = aw_control::wire::AgentRef::new(reference)
+                    .map_err(|_| Error::Storage("invalid selected Agent ref"))?;
+                let context = aw_host::CallContext::from_trusted_host(
+                    &p.actor,
+                    origin.as_str(),
+                    origin.project_ref(),
+                )?;
+                let service = aw_host::Service::from_store(p.store.clone());
+                let agents = service.agents();
+                if verb == "/agent-list" {
+                    let cursor = (!rest.is_empty()).then_some(rest);
+                    let limit = resources_cli::DEFAULT_PAGE;
+                    let items = agents.list(&context, None, cursor, limit)?;
+                    print_json(&agent_page_value(origin.project_ref(), &items, limit))?;
+                } else if verb == "/agent-inputs-list" {
+                    let target = if rest.is_empty() { "." } else { rest };
+                    print_json(&service.drafts().plan(&context, target)?)?;
+                } else if verb == "/agent-access-list" {
+                    let target = if rest.is_empty() { "." } else { rest };
+                    let detail = agents.access_list_with_audience(&context, target)?;
+                    print_json(&agent_access_inspection_value(&detail))?;
                 } else {
-                    let info = match self.store_backend {
-                        resources_cli::SessionStoreBackendArg::Sqlite => {
-                            self.stored()?.set_title(rest)?
-                        }
-                        resources_cli::SessionStoreBackendArg::Jsonl => {
-                            #[cfg(feature = "jsonl")]
-                            {
-                                self.jsonl_stored()?.set_title(rest)?
-                            }
-                            #[cfg(not(feature = "jsonl"))]
-                            return Err(Error::Config(
-                                "this build does not include the jsonl session backend".into(),
-                            ));
-                        }
+                    let mut args = rest.split_whitespace().peekable();
+                    let summaries = args.next_if_eq(&"--summaries").is_some();
+                    let target = args.next().unwrap_or(".");
+                    if args.next().is_some() {
+                        return Err(Error::Config("/agent-get [--summaries] [AGENT_REF]".into()));
+                    }
+                    let value = if summaries {
+                        agent_inspection_value(&agents.get_with_summaries(&context, target)?)
+                    } else {
+                        agent_snapshot_value(&agents.get(&context, target)?)
                     };
-                    eprintln!("Agent: {}", terminal::safe_text(&info.title));
+                    print_json(&value)?;
                 }
             }
-            "/sessions" => {
-                let actor = sessions::actor(&self.context, false)?;
-                match self.store_backend {
+            "/session" if self.store_backend == resources_cli::SessionStoreBackendArg::Jsonl => {
+                self.describe()?
+            }
+            "/session" => {
+                return Err(Error::Config(
+                    "use /agent-get [--summaries] [AGENT_REF] for SQLite inspection".into(),
+                ))
+            }
+            "/title" => {
+                let title = match self.store_backend {
                     resources_cli::SessionStoreBackendArg::Sqlite => {
-                        let store = self.sqlite_store()?;
-                        print_json(&store.list(&actor)?)?;
+                        let expected = self.stored()?.agent_snapshot()?;
+                        if rest.is_empty() {
+                            expected.title
+                        } else {
+                            self.edit_title(&expected, TitleEdit::Set(rest.into()))?
+                        }
                     }
                     resources_cli::SessionStoreBackendArg::Jsonl => {
                         #[cfg(feature = "jsonl")]
                         {
-                            let rows = if let Some(p) = &self.jsonl_persistent {
-                                p.list()?
-                            } else if let Some(store) = &self.jsonl_store {
-                                store.list(&actor)?
+                            let p = self.jsonl_stored()?;
+                            if rest.is_empty() {
+                                p.view()?.session.title
                             } else {
-                                sessions::jsonl_store(
-                                    self.state_dir
-                                        .as_deref()
-                                        .ok_or(Error::Denied("state disabled"))?,
-                                )?
-                                .list(&actor)?
-                            };
-                            print_json(&rows)?;
+                                p.set_title(rest)?.title
+                            }
                         }
                         #[cfg(not(feature = "jsonl"))]
                         return Err(Error::Config(
                             "this build does not include the jsonl session backend".into(),
                         ));
                     }
-                }
+                };
+                eprintln!("Agent: {}", terminal::safe_text(&title));
+            }
+            #[cfg(feature = "jsonl")]
+            "/sessions" if self.store_backend == resources_cli::SessionStoreBackendArg::Jsonl => {
+                print_json(&self.jsonl_histories()?)?;
+            }
+            "/sessions" => {
+                return Err(Error::Config(
+                    "use /agent-list [CURSOR] for SQLite discovery".into(),
+                ))
             }
             "/branches" => match self.store_backend {
                 resources_cli::SessionStoreBackendArg::Sqlite => {
@@ -8217,9 +8521,13 @@ impl aw::headless::Driver for Host {
             creator.binding.clone(),
             root.clone(),
         )
+        .with_writer_epoch(state.writer_epoch)
         .with_initial_task_allowed(recoverable_template);
         #[cfg(feature = "workspace")]
         let baseline = match &self.source_construction.checkpoint_restore_history {
+            Some(id) if self.source_construction.checkpoint_restore_inherit_viewers => {
+                baseline.for_history_viewers(id.clone())
+            }
             Some(id) => match &self.source_construction.checkpoint_restore_task_sha256 {
                 Some(digest) => baseline.for_history_task_import(id.clone(), digest.clone()),
                 None => baseline.for_history_import(id.clone()),
@@ -8246,7 +8554,7 @@ impl aw::headless::Driver for Host {
     fn can_signing_broker(&self) -> bool {
         self.agent_vault_port
             .as_ref()
-            .is_some_and(|port| port.broker.is_some())
+            .is_some_and(|port| port.broker().is_some())
     }
     fn signing_broker_sign(&self, grant_rev: u64, message: &[u8]) -> Result<[u8; 32]> {
         let port = self
@@ -8263,8 +8571,7 @@ impl aw::headless::Driver for Host {
             .ok_or(Error::Denied("signing broker requires the original Agent"))?;
         owner.verify_rpc_state()?;
         owner.verify_rpc_agent(agent)?;
-        port.broker
-            .as_ref()
+        port.broker()
             .ok_or(Error::Denied("signing broker not selected"))?
             .sign(grant_rev, message)
     }
@@ -8279,20 +8586,11 @@ impl aw::headless::Driver for Host {
         request_id: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let owner = self.actor_owner.as_ref().ok_or(Error::Denied(
-            "Sandbox construction requires the local Actor owner",
-        ))?;
-        owner.verify_rpc_state()?;
-        owner.verify_rpc_agent(
-            self.agent
-                .as_ref()
-                .ok_or(Error::Denied("original Agent unavailable"))?,
-        )?;
         let state = self.sandbox_owner.as_ref().ok_or(Error::Denied(
             "Sandbox construction requires the Project owner",
         ))?;
         self.source_construction
-            .create_sandbox(state, request_id, params)
+            .create_sandbox(state, request_id, params, || self.admit_source_mutation())
     }
 
     #[cfg(feature = "workspace")]
@@ -8306,16 +8604,6 @@ impl aw::headless::Driver for Host {
         target: aw::headless::SourceRetention,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let owner = self
-            .actor_owner
-            .as_ref()
-            .ok_or(Error::Denied("retention requires the local Actor owner"))?;
-        owner.verify_rpc_state()?;
-        owner.verify_rpc_agent(
-            self.agent
-                .as_ref()
-                .ok_or(Error::Denied("original Agent unavailable"))?,
-        )?;
         let state = self
             .sandbox_owner
             .as_ref()
@@ -8326,7 +8614,9 @@ impl aw::headless::Driver for Host {
             .ok_or(Error::Denied("original host layout unavailable"))?
             .binding;
         self.source_retention
-            .reconcile(target, state, layout, params)
+            .reconcile(target, state, layout, params, || {
+                self.admit_source_mutation()
+            })
     }
 
     #[cfg(feature = "workspace")]
@@ -8340,15 +8630,6 @@ impl aw::headless::Driver for Host {
         request_id: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let owner = self.actor_owner.as_ref().ok_or(Error::Denied(
-            "source mutation requires the local Actor owner",
-        ))?;
-        owner.verify_rpc_state()?;
-        owner.verify_rpc_agent(
-            self.agent
-                .as_ref()
-                .ok_or(Error::Denied("original Agent unavailable"))?,
-        )?;
         let state = self.sandbox_owner.as_ref().ok_or(Error::Denied(
             "source mutation requires the Project Sandbox owner",
         ))?;
@@ -8356,13 +8637,7 @@ impl aw::headless::Driver for Host {
             .sandbox_source_approval
             .as_ref()
             .ok_or(Error::Denied("source mutation approval unavailable"))?;
-        let result = approval.apply(
-            &state.store,
-            &state.caller,
-            &state.current_project_ref,
-            request_id,
-            params,
-        )?;
+        let result = approval.apply(state, request_id, params, || self.admit_source_mutation())?;
         bounded_source_metadata(sandbox_snapshot_value(&result, true))
     }
 
@@ -8379,99 +8654,18 @@ impl aw::headless::Driver for Host {
         })
     }
     fn actor_query(&mut self, operation: serde_json::Value) -> Result<serde_json::Value> {
-        use aw::actor_owner::{ActorOperation, ActorOperationResult};
-        let op = ActorOperation::from_rpc_value(operation)?;
-        if !matches!(
-            op,
-            ActorOperation::QueryInput { .. }
-                | ActorOperation::QueryControl { .. }
-                | ActorOperation::ListControls
-                | ActorOperation::QueryQueue { .. }
-                | ActorOperation::ListQueue
-                | ActorOperation::QueryNotice { .. }
-                | ActorOperation::ListNotices
-        ) {
-            return Err(Error::Denied("Actor query may not alter state"));
-        }
-        let result = self
-            .actor_owner
-            .as_ref()
-            .ok_or(Error::Denied("Actor owner not attached"))?
-            .operate_bound(op)?;
-        let value = match result {
-            ActorOperationResult::Input { fact } => serde_json::json!({
-                "kind":"input","request_id":fact.admission.request_id,
-                "state":fact.state,"turn_id":fact.admission.turn_id,
-                "note":fact.note,
-            }),
-            ActorOperationResult::Control { fact } => serde_json::json!({
-                "kind":"control","request_id":fact.admission.request_id,
-                "state":fact.state,"action":fact.admission.action,
-                "turn_id":fact.admission.turn_id,"note":fact.note,
-            }),
-            ActorOperationResult::Controls { facts } => serde_json::json!({
-                "kind":"controls","facts":facts.iter().map(|fact|serde_json::json!({
-                    "request_id":fact.admission.request_id,"state":fact.state,
-                    "action":fact.admission.action,"turn_id":fact.admission.turn_id,
-                    "note":fact.note,
-                })).collect::<Vec<_>>()
-            }),
-            ActorOperationResult::Queue { fact } => serde_json::json!({"kind":"queue","fact":fact}),
-            ActorOperationResult::Queued { facts } => {
-                serde_json::json!({"kind":"queued","facts":facts})
-            }
-            ActorOperationResult::Notice { fact } => {
-                serde_json::json!({"kind":"notice","fact":fact})
-            }
-            ActorOperationResult::Notices { facts } => {
-                serde_json::json!({"kind":"notices","facts":facts})
-            }
-        };
-        Ok(value)
+        aw::actor_owner::ActorMetadata::query(&operation)?.apply(
+            self.actor_owner
+                .as_ref()
+                .ok_or(Error::Denied("Actor owner not attached"))?,
+        )
     }
     fn actor_op(&mut self, operation: serde_json::Value) -> Result<serde_json::Value> {
-        use aw::actor_owner::{ActorOperation, ActorOperationResult};
-        let op = ActorOperation::from_rpc_value(operation)?;
-        if !matches!(
-            op,
-            ActorOperation::InspectInput { .. }
-                | ActorOperation::InspectControl { .. }
-                | ActorOperation::DeleteQueue { .. }
-                | ActorOperation::InspectQueue { .. }
-                | ActorOperation::AckNotice { .. }
-                | ActorOperation::InspectNotice { .. }
-        ) {
-            return Err(Error::Denied(
-                "Actor op is restricted to inspected or revision-fenced owner dispositions",
-            ));
-        }
-        let result = self
-            .actor_owner
-            .as_ref()
-            .ok_or(Error::Denied("Actor owner not attached"))?
-            .operate_bound(op)?;
-        // Do not permit a request for a full admission/control fact to leak
-        // private SHA, process identity, ciphertext refs, or origin headers.
-        match result {
-            ActorOperationResult::Input { fact } => Ok(serde_json::json!({
-                "kind":"input","request_id":fact.admission.request_id,
-                "state":fact.state,"turn_id":fact.admission.turn_id,"note":fact.note,
-            })),
-            ActorOperationResult::Control { fact } => Ok(serde_json::json!({
-                "kind":"control","request_id":fact.admission.request_id,
-                "state":fact.state,"action":fact.admission.action,
-                "turn_id":fact.admission.turn_id,"note":fact.note,
-            })),
-            ActorOperationResult::Queue { fact } => {
-                Ok(serde_json::json!({"kind":"queue","fact":fact}))
-            }
-            ActorOperationResult::Notice { fact } => {
-                Ok(serde_json::json!({"kind":"notice","fact":fact}))
-            }
-            _ => Err(Error::Denied(
-                "Actor mutation returned an unexpected result class",
-            )),
-        }
+        aw::actor_owner::ActorMetadata::disposition(&operation)?.apply(
+            self.actor_owner
+                .as_ref()
+                .ok_or(Error::Denied("Actor owner not attached"))?,
+        )
     }
     fn actor_enqueue(&mut self, p: &serde_json::Value) -> Result<serde_json::Value> {
         use aw_store::QueueTarget;
@@ -8514,7 +8708,9 @@ impl aw::headless::Driver for Host {
             .as_ref()
             .ok_or(Error::Denied("original Agent not selected"))?;
         let fact = owner.enqueue_bound_text(agent, req, seq, target, priority, text)?;
-        Ok(serde_json::json!({"kind":"queue","fact":fact}))
+        Ok(aw::actor_owner::public_operation(
+            aw::actor_owner::ActorOperationResult::Queue { fact },
+        ))
     }
     fn actor_notice_read(&mut self, request_id: &str) -> Result<serde_json::Value> {
         let owner = self
@@ -9040,7 +9236,7 @@ fn interactive(
                     .clone()
                     .unwrap_or_else(|| "model not set".into());
                 let (session, branch) = host
-                    .current_session_label()?
+                    .current_agent_label()?
                     .unwrap_or_else(|| ("memory".to_owned(), "main".to_owned()));
                 let tools = host.tools.mode.to_string();
                 let state = if host
@@ -9475,12 +9671,9 @@ fn interactive(
             .model
             .clone()
             .unwrap_or_else(|| "model not set".into());
-        let (session, branch) = if let Some(p) = &host.persistent {
-            let branch = p.handle.branch()?;
-            (p.handle.session_id().to_owned(), branch.name)
-        } else {
-            ("memory".to_owned(), "main".to_owned())
-        };
+        let (session, branch) = host
+            .current_agent_label()?
+            .unwrap_or_else(|| ("memory".to_owned(), "main".to_owned()));
         let tools = host.tools.mode.to_string();
         let current_ui = host.ui.clone();
         let prior_turns = host
@@ -9548,6 +9741,36 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Move the disposable writer to an inert peer. Return the original
+/// node and the new epoch for fixtures that transfer it back.
+#[cfg(test)]
+fn transfer_fixture_writer(
+    store: &aw_store::SessionStore,
+    actor: &aw::PrincipalId,
+    workspace: &str,
+) -> (String, u64) {
+    use sha2::{Digest, Sha256};
+    let node = format!("node_{:x}", Sha256::digest([0x44; 32]));
+    store
+        .trust_awnet_peer(&node, &"44".repeat(32), "fixture")
+        .unwrap();
+    store
+        .register_remote_machine(actor, None, &node, None)
+        .unwrap();
+    let writer = store.workspace_writer(actor, None, workspace).unwrap();
+    let moved = store
+        .failover_workspace_writer(
+            actor,
+            None,
+            workspace,
+            writer.writer_epoch,
+            &node,
+            "fixture transfer",
+        )
+        .unwrap();
+    (writer.writer_node_id, moved.writer_epoch)
 }
 
 #[cfg(test)]
@@ -9625,6 +9848,78 @@ mod phase54_cli_tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn inline_agent_inspection_uses_the_selected_branch_without_switching() {
+        let temp = SelectionRoot(crate::test_support::temp_dir("inspect-agent"));
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &[], false);
+        assert!(host.command("/agent-list").is_err());
+        assert!(host.command("/title-generate").is_err());
+        assert!(host.agent.is_none() && host.persistent.is_none());
+        let p = PersistentSession::create(
+            host.sqlite_store().unwrap(),
+            sessions::actor(&host.context, false).unwrap(),
+            sessions::binding(&host.settings, &host.context, &host.tools).unwrap(),
+            "original",
+        )
+        .unwrap();
+        let sibling = p.fork("other", None).unwrap();
+        let (original, _) = Host::sqlite_agent_label(&p).unwrap();
+        host.replace(sibling).unwrap();
+        let selected = host.current_agent_label().unwrap().unwrap();
+        assert_ne!(selected.0, original);
+        assert_eq!(selected.1, "other");
+        assert!(host.command("/agent-get").unwrap());
+        assert!(host.command("/agent-get --summaries").unwrap());
+        assert!(host
+            .command(&format!("/agent-get --summaries {original}"))
+            .unwrap());
+        assert!(host.command("/agent-get --summaries . .").is_err());
+        assert!(host.command("/agent-access-list").unwrap());
+        assert!(host
+            .command(&format!("/agent-access-list {original}"))
+            .unwrap());
+        assert!(host.command("/agent-access-list . .").is_err());
+        assert!(host.command("/agent-inputs-list").unwrap());
+        assert!(host
+            .command(&format!("/agent-inputs-list {original}"))
+            .unwrap());
+        assert!(host
+            .command("/agent-inputs-list --agent-include-text")
+            .is_err());
+        assert!(host.command("/agent-list").unwrap());
+        assert!(host.command(&format!("/agent-get {original}")).unwrap());
+        assert!(host
+            .command(&format!("/agent-get {}", p.handle.session_id()))
+            .is_err());
+        assert!(host.command("/sessions").is_err());
+        let first = p.agent_snapshot().unwrap();
+        let sibling = host.stored().unwrap().agent_snapshot().unwrap();
+        assert_eq!(sibling.title, "original");
+        assert!(host.command("/title").unwrap());
+        assert!(host.command("/title sibling only").unwrap());
+        let renamed = host.stored().unwrap().agent_snapshot().unwrap();
+        assert_eq!(renamed.title, "sibling only");
+        assert_eq!(renamed.rev, sibling.rev + 1);
+        assert_eq!(renamed.history_head, sibling.history_head);
+        assert!(host.edit_title(&sibling, TitleEdit::Generate).is_err());
+        assert!(host
+            .edit_title(&first, TitleEdit::Set("wrong branch".into()))
+            .is_err());
+        assert!(host.agent.is_none());
+        host.ensure(false, "saved sibling").unwrap();
+        assert!(host.command("/title live sibling").unwrap());
+        assert_eq!(
+            host.stored().unwrap().agent_snapshot().unwrap().title,
+            "live sibling"
+        );
+        assert_eq!(p.agent_snapshot().unwrap(), first);
+        assert_eq!(p.view().unwrap().session.title, "original");
+        assert!(host.command(&format!("/agent-list {original}")).unwrap());
+        assert!(host.command(&format!("/agent-get {original}")).unwrap());
+        let current = host.agent.as_ref().unwrap().execution_binding().unwrap();
+        assert_eq!(current.canonical_ref(), selected.0);
     }
 
     #[test]
@@ -9745,12 +10040,7 @@ mod phase54_cli_tests {
         }
     }
 
-    #[test]
-    fn stdio_agent_state_shares_native_service_and_public_projection() {
-        use aw::headless::AgentStatePort;
-        use serde_json::json;
-
-        let store = SessionStore::in_memory().unwrap();
+    fn agent_state_fixture(store: &SessionStore) -> (StdioAgentStatePort, aw_store::SessionInfo) {
         let owner = aw::PrincipalId::new("internal:fixture:state-owner").unwrap();
         let (session, branch) = store
             .create(
@@ -9775,12 +10065,514 @@ mod phase54_cli_tests {
         );
         let reference = format!("{project}/a:{}", binding.agent_handle);
         let port = StdioAgentStatePort {
+            writer_epoch: store
+                .workspace_writer(&owner, None, &session.workspace_id)
+                .unwrap()
+                .writer_epoch,
             store: store.clone(),
-            caller: owner.clone(),
-            current_agent_ref: reference.clone(),
-            current_project_ref: project.clone(),
+            caller: owner,
+            current_agent_ref: reference,
+            current_project_ref: project,
             source_metadata: None,
         };
+        (port, session)
+    }
+
+    #[test]
+    fn stdio_creation_keeps_the_actor_epoch_across_provider_reselection() -> Result<()> {
+        use aw::headless::AgentCreatePort;
+        use aw_host::service::AgentCreateConfig;
+        use aw_store::AgentCreateRequest;
+        use serde_json::json;
+
+        let dir = SelectionRoot(crate::test_support::temp_dir("creation-writer"));
+        let mut host = model_selection_host(&dir.0, aw::ToolMode::Off, &["jobs_get"], false);
+        host.ensure(false, "parent")?;
+        let port = host.agent_create_owner.as_ref().unwrap();
+        let owner = host.agent_jobs_owner.as_ref().unwrap();
+        let (actor, session, _, _, epoch) = owner.bound_peer_scope();
+        let store = &port.store;
+        let workspace = store.session(actor, session)?.workspace_id;
+        let service = aw_host::Service::from_store(store.clone());
+        let origin = host.agent_state_port.as_ref().unwrap().context()?;
+        let child_owner = aw_store::stable_user_principal(&store.current_user(actor)?.user_id)?;
+        let config = AgentCreateConfig {
+            binding: &port.binding,
+            execution_site: &port.execution_site,
+        };
+        let creator = port.creator(None)?;
+        assert_eq!(
+            aw_host::AgentCreator::origin_writer_epoch(&creator),
+            Some(epoch)
+        );
+
+        // Lose the reply before activation. Neither factual replay nor an
+        // old combined call may register the child or claim the Pending Input.
+        let task = AgentCreateRequest {
+            task: Some("never dispatched".into()),
+            ..Default::default()
+        };
+        let publish = |key| {
+            service
+                .agents()
+                .publish_keyed(&origin, key, task.clone(), config, &child_owner)
+        };
+        let child = publish("published")?;
+        let execution = store.agent_execution_binding(&child_owner, &child.canonical_ref)?;
+        let queue = || store.actor_queue_list(&child_owner, execution.session_id());
+        let pending = queue()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, aw_store::QueueState::Pending);
+        let receipt = service.operations().get(&origin, "published")?.unwrap();
+        let idle = store.host_agent_create(
+            actor,
+            aw_store::AgentStateOrigin::new(&port.current_agent_ref, Some(epoch)),
+            None,
+            &aw_store::AgentCreateContext {
+                current_project_ref: child.project_ref.clone(),
+                current_agent_ref: Some(port.current_agent_ref.clone()),
+                binding: port.binding.clone(),
+                auto_sandbox_ref: child.sandbox_ref.clone(),
+                request_id: Some("legacy".into()),
+                execution_site: port.execution_site.clone(),
+            },
+            AgentCreateRequest::default(),
+        )?;
+        let rows = || service.agents().list(&origin, None, None, 16);
+        let before = rows()?;
+        let (local, moved) = transfer_fixture_writer(store, actor, &workspace);
+        assert_eq!(publish("published")?, child);
+        assert!(matches!(publish("new"), Err(Error::Denied(_))));
+        let current = store.failover_workspace_writer(
+            actor,
+            None,
+            &workspace,
+            moved,
+            &local,
+            "fixture return",
+        )?;
+        assert_ne!(current.writer_epoch, epoch);
+        for result in [
+            port.apply("legacy", json!({})),
+            port.apply("fresh-idle", json!({})),
+            port.apply("fresh-task", json!({"task":"never dispatched"})),
+        ] {
+            assert!(
+                matches!(&result, Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")),
+                "{result:?}"
+            );
+        }
+        assert!(matches!(
+            creator.create_keyed("published", task.clone()),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(publish("new"), Err(Error::Conflict(_))));
+        let call = aw_control::Request::new(
+            aw_control::RequestId::new("reconnected").unwrap(),
+            aw_control::Call::AgentsCreate(aw_control::CreateAgentRequest {
+                task: task.task.clone(),
+                ..Default::default()
+            }),
+            Some(aw_control::OperationKey::new("published").unwrap()),
+        )
+        .unwrap();
+        let reply = host.control_port.as_ref().unwrap().dispatch(call.clone());
+        reply.validate_for(&call).unwrap();
+        assert!(matches!(reply.outcome, aw_control::Outcome::Error(_)));
+        assert_eq!(publish("published")?, child);
+        assert_eq!(
+            service.operations().get(&origin, "published")?,
+            Some(receipt)
+        );
+        assert!(service.operations().get(&origin, "new")?.is_none());
+        assert_eq!(rows()?, before);
+        assert_eq!(queue()?, pending);
+        for target in [&child, &idle] {
+            assert!(!port.router.has_live_owner(&target.canonical_ref)?);
+        }
+
+        // Even rebuilding the adapter after removal must not turn the
+        // retained stdio binding into a native caller without an Actor.
+        port.router.clear_live_owner(&port.current_agent_ref)?;
+        assert!(matches!(port.creator(None), Err(Error::Conflict(_))));
+        let rebound = origin.with_agent_state_writer_epoch(current.writer_epoch);
+        let new = service
+            .agents()
+            .publish_keyed(&rebound, "new", task, config, &child_owner)?;
+        assert_ne!(child.canonical_ref, new.canonical_ref);
+        assert_eq!(queue()?, pending);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_inputs_cannot_cross_either_workspace_writer() -> Result<()> {
+        use aw_host::service::InputOwner;
+        use aw_store::{
+            AgentInputAdd, AgentInputIntent, AgentSendStart, AgentStateOrigin,
+            HostAgentInputSendStart,
+        };
+
+        let dir = SelectionRoot(crate::test_support::temp_dir("input-writers"));
+        let mut host = model_selection_host(&dir.0, aw::ToolMode::Off, &["jobs_get"], false);
+        host.ensure(false, "recipient")?;
+        let port = host.agent_create_owner.as_ref().unwrap();
+        let owner = host.agent_jobs_owner.as_ref().unwrap();
+        let (actor, session, branch, _, epoch) = owner.bound_peer_scope();
+        let store = &port.store;
+        let target = &port.current_agent_ref;
+        let recipient = store.session(actor, session)?.workspace_id;
+        let workspace = store.create_workspace(actor, None, "input-origin")?;
+        let (parent, root) = store.create_in_workspace(
+            actor,
+            "origin",
+            port.binding.clone(),
+            None,
+            Some(&workspace.id),
+            None,
+        )?;
+        let origin = store
+            .agent_binding(actor, &parent.id, &root.id)?
+            .canonical_ref();
+        let plan = store.agent_inputs_add(
+            actor,
+            target,
+            &[AgentInputAdd {
+                text: "keep until transferred".into(),
+                intent: AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            }],
+            None,
+        )?;
+        let prepare = |origin_epoch| -> Result<_> {
+            let source = AgentStateOrigin::new(&origin, Some(origin_epoch));
+            let AgentSendStart::Prepared(direct) =
+                store.agent_send_prepare(actor, source, target, "direct", "once", None)?
+            else {
+                panic!("unexpected direct replay")
+            };
+            let HostAgentInputSendStart::Prepared(staged) = store.host_inputs_prepare_send(
+                actor,
+                source,
+                target,
+                "staged",
+                None,
+                plan.inputs_rev,
+            )?
+            else {
+                panic!("unexpected staged replay")
+            };
+            Ok((direct, *staged))
+        };
+        let transfer = |workspace: &str| -> Result<u64> {
+            let (local, moved) = transfer_fixture_writer(store, actor, workspace);
+            Ok(store
+                .failover_workspace_writer(actor, None, workspace, moved, &local, "fixture return")?
+                .writer_epoch)
+        };
+        // The original recipient is still live. Lose only the sending Actor's
+        // writer between preflight, live binding and Queue publication.
+        let first = store
+            .workspace_writer(actor, None, &workspace.id)?
+            .writer_epoch;
+        let (direct, staged) = prepare(first)?;
+        let bound = owner.binding().bind(actor, staged)?;
+        let (_, delayed) = prepare(first)?;
+        let current = transfer(&workspace.id)?;
+        assert_ne!(current, epoch);
+        assert!(matches!(prepare(first), Err(Error::Conflict(_))));
+        assert!(matches!(
+            owner.accept_host_send(&direct),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            owner.binding().bind(actor, delayed),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            store.host_inputs_commit_send(actor, &bound, None),
+            Err(Error::Conflict(_))
+        ));
+
+        // A fresh sender sees the old recipient. Even a valid replacement
+        // Actor cannot adopt either outstanding preparation after failback.
+        let (direct, staged) = prepare(current)?;
+        let (_, delayed) = prepare(current)?;
+        let bound = owner.binding().bind(actor, staged)?;
+        let returned = transfer(&recipient)?;
+        let replacement = aw::actor_owner::Service::attach_for_agent(
+            store.clone(),
+            session,
+            branch,
+            host.agent.as_ref().unwrap(),
+        )?;
+        assert_eq!(replacement.binding().writer_epoch, returned);
+        assert!(matches!(
+            replacement.accept_host_send(&direct),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            replacement.binding().bind(actor, delayed),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            store.host_inputs_commit_send(actor, &bound, None),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(store.agent_inputs_list(actor, target)?, plan);
+        assert!(owner.queue_list()?.is_empty());
+        for key in ["direct", "staged"] {
+            assert!(store.host_operation_get(actor, &origin, key)?.is_none());
+        }
+
+        let (direct, staged) = prepare(current)?;
+        replacement.accept_host_send(&direct)?;
+        let bound = replacement.binding().bind(actor, staged)?;
+        let sent = store.host_inputs_commit_send(actor, &bound, None)?;
+        assert_eq!(sent.resulting_revision, Some(plan.inputs_rev + 1));
+        assert_eq!(replacement.queue_list()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_event_replay_never_rearms_after_writer_transfer() -> Result<()> {
+        use aw_control::{
+            events::{EventPattern, EventSubject, PublishEventRequest, SubscribeEventsRequest},
+            Call, ErrorCode, Outcome, Request,
+        };
+
+        let dir = SelectionRoot(crate::test_support::temp_dir("event-replay"));
+        let mut host = model_selection_host(&dir.0, aw::ToolMode::Off, &["jobs_get"], false);
+        host.ensure(false, "events")?;
+        let control = host.control_port.as_ref().unwrap();
+        let creation = host.agent_create_owner.as_ref().unwrap();
+        let store = &creation.store;
+        let owner = host.agent_jobs_owner.as_ref().unwrap();
+        let (actor, session, _, _, epoch) = owner.bound_peer_scope();
+        let origin = control.origin_agent_ref();
+        let workspace = store.session(actor, session)?.workspace_id;
+
+        // The subscribed Agent is independently writable throughout the
+        // origin transfer. Never substitute that writer for the caller's.
+        let other = store.create_workspace(actor, None, "event-recipient")?;
+        let (target, branch) = store.create_in_workspace(
+            actor,
+            "recipient",
+            creation.binding.clone(),
+            None,
+            Some(&other.id),
+            None,
+        )?;
+        let recipient = store
+            .agent_binding(actor, &target.id, &branch.id)?
+            .canonical_ref();
+        let subject = EventSubject::from_resource_ref(&recipient, "#ready").unwrap();
+        let request = SubscribeEventsRequest {
+            subject: EventPattern::parse_absolute(subject.as_str()).unwrap(),
+            recipient_ref: recipient.parse().unwrap(),
+            enabled: true,
+            once: true,
+        };
+        let dispatch = |key: &str, call| {
+            let request =
+                Request::new("fixture".parse().unwrap(), call, Some(key.parse().unwrap())).unwrap();
+            let reply = control.dispatch(request.clone());
+            reply.validate_for(&request).unwrap();
+            reply.outcome
+        };
+        let subscribe = |key, enabled| {
+            dispatch(
+                key,
+                Call::EventsSubscribe(SubscribeEventsRequest {
+                    enabled,
+                    ..request.clone()
+                }),
+            )
+        };
+        let publish = |key| {
+            dispatch(
+                key,
+                Call::EventsPublish(PublishEventRequest {
+                    subject: subject.clone(),
+                }),
+            )
+        };
+        let active = || store.events_subscriptions_list(actor, &recipient, None, 8);
+
+        // An independent recipient handoff *inside* live selection must
+        // reject even when selection finds no automatic delivery driver.
+        let bound = aw_store::AgentStateOrigin::new(origin, Some(epoch));
+        let interrupted = store.host_events_subscribe_routed(actor, bound, "arm", &request, || {
+            let (local, moved) = transfer_fixture_writer(store, actor, &other.id);
+            store.failover_workspace_writer(
+                actor,
+                None,
+                &other.id,
+                moved,
+                &local,
+                "fixture return",
+            )?;
+            Ok(None)
+        });
+        assert!(
+            matches!(interrupted, Err(Error::Conflict(_))),
+            "{interrupted:?}"
+        );
+        assert!(active()?.is_empty());
+        assert!(store.host_operation_get(actor, origin, "arm")?.is_none());
+        let armed = subscribe("arm", true);
+        assert!(matches!(armed, Outcome::Result(_)), "{armed:?}");
+        let published = publish("first");
+        assert!(matches!(published, Outcome::Result(_)), "{published:?}");
+        let disabled = subscribe("disable", false);
+        assert!(matches!(disabled, Outcome::Result(_)), "{disabled:?}");
+        assert!(active()?.is_empty());
+        let (local, moved) = transfer_fixture_writer(store, actor, &workspace);
+        assert_eq!(publish("first"), published);
+        assert_eq!(subscribe("arm", true), armed);
+        let current = store.failover_workspace_writer(
+            actor,
+            None,
+            &workspace,
+            moved,
+            &local,
+            "fixture return",
+        )?;
+        assert_eq!(subscribe("disable", false), disabled);
+        assert_eq!(publish("first"), published);
+        for result in [subscribe("rearm", true), publish("next")] {
+            assert!(
+                matches!(&result, Outcome::Error(e) if e.code == ErrorCode::Conflict),
+                "{result:?}"
+            );
+        }
+        assert!(active()?.is_empty());
+        let fresh = aw_store::AgentStateOrigin::new(origin, Some(current.writer_epoch));
+        let rearmed = store.host_events_subscribe(actor, fresh, "rearm", &request)?;
+        assert_eq!(rearmed.generation.unwrap().get(), 2);
+        assert_eq!(subscribe("disable", false), disabled);
+        assert!(
+            matches!(subscribe("stop", false), Outcome::Error(e) if e.code == ErrorCode::Conflict)
+        );
+        assert_eq!(active()?[0].generation, 2);
+        for key in ["next", "stop"] {
+            assert!(store.host_operation_get(actor, origin, key)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_input_replay_is_not_fresh_dispatch_after_failback() -> Result<()> {
+        use aw::headless::Driver;
+        use aw_control::{Call, ErrorCode, Outcome, Request, SendInputsRequest, SendTextRequest};
+        use serde_json::json;
+
+        let dir = SelectionRoot(crate::test_support::temp_dir("input-replay"));
+        let mut host = model_selection_host(&dir.0, aw::ToolMode::Off, &["jobs_get"], false);
+        host.ensure(false, "recipient")?;
+        let port = host.agent_inputs_port().unwrap();
+        let control = host.control_port.as_ref().unwrap();
+        let creation = host.agent_create_owner.as_ref().unwrap();
+        let store = &creation.store;
+        let owner = host.agent_jobs_owner.as_ref().unwrap();
+        let (actor, session, _, _, _) = owner.bound_peer_scope();
+        let target = control.origin_agent_ref();
+        let workspace = store.session(actor, session)?.workspace_id;
+        let dispatch = |key: &str, call| {
+            let request =
+                Request::new("fixture".parse().unwrap(), call, Some(key.parse().unwrap())).unwrap();
+            let reply = control.dispatch(request.clone());
+            reply.validate_for(&request).unwrap();
+            reply.outcome
+        };
+        let direct = |key| {
+            dispatch(
+                key,
+                Call::AgentsSend(SendTextRequest {
+                    agent_ref: target.parse().unwrap(),
+                    text: "direct".into(),
+                    expected_revision: None,
+                }),
+            )
+        };
+        let staged = |key, rev: u64| {
+            dispatch(
+                key,
+                Call::InputsSend(SendInputsRequest {
+                    agent_ref: target.parse().unwrap(),
+                    ids: None,
+                    expected_revision: rev.into(),
+                }),
+            )
+        };
+        let add = |id| -> Result<u64> {
+            let plan = port.apply(
+                id,
+                "agent_inputs_add",
+                json!({"items":[{
+                    "text":"one staged followup", "intent":{"kind":"followup"}
+                }]}),
+            )?;
+            Ok(plan["inputs_rev"].as_u64().unwrap())
+        };
+        let full = |key, rev: u64| port.apply(key, "agent_inputs_send", json!({"rev":rev}));
+        let accepted = direct("accepted");
+        assert!(matches!(accepted, Outcome::Result(_)), "{accepted:?}");
+        let compact_rev = add("first")?;
+        let sent = staged("sent", compact_rev);
+        assert!(matches!(sent, Outcome::Result(_)), "{sent:?}");
+        let full_rev = add("second")?;
+        assert!(full("published", full_rev)?["items"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let rev = add("remaining")?;
+        let pending = owner.queue_list()?;
+        assert_eq!(pending.len(), 3);
+        let plan = port.apply("inspect", "agent_inputs_list", json!({}))?;
+
+        // No live route: replay must still disclose the original receipt or
+        // current remaining plan. A fresh Send must fail before route lookup.
+        creation.router.clear_live_owner(target)?;
+        let (local, moved) = transfer_fixture_writer(store, actor, &workspace);
+        assert_eq!(direct("accepted"), accepted);
+        assert_eq!(staged("sent", compact_rev), sent);
+        assert_eq!(full("published", full_rev)?, plan);
+        store.failover_workspace_writer(
+            actor,
+            None,
+            &workspace,
+            moved,
+            &local,
+            "fixture return",
+        )?;
+        for result in [direct("new-direct"), staged("new-staged", rev)] {
+            assert!(
+                matches!(&result, Outcome::Error(e) if e.code == ErrorCode::Conflict),
+                "{result:?}"
+            );
+        }
+        assert!(
+            matches!(full("new-full", rev), Err(Error::Conflict(message))
+            if message.starts_with("Workspace writer epoch changed"))
+        );
+        assert_eq!(direct("accepted"), accepted);
+        assert_eq!(staged("sent", compact_rev), sent);
+        assert_eq!(full("published", full_rev)?, plan);
+        assert_eq!(owner.queue_list()?, pending);
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_agent_state_shares_native_service_and_public_projection() {
+        use aw::headless::AgentStatePort;
+        use serde_json::json;
+
+        let store = SessionStore::in_memory().unwrap();
+        let (port, session) = agent_state_fixture(&store);
+        let owner = port.caller.clone();
+        let reference = port.current_agent_ref.clone();
+        let project = port.current_project_ref.clone();
         let service = aw_host::Service::from_store(store);
         let context =
             aw_host::CallContext::from_trusted_host(&owner, &reference, &project).unwrap();
@@ -9854,14 +10646,181 @@ mod phase54_cli_tests {
         );
         assert_eq!(agents.get(&context, ".").unwrap(), open);
         let access = agents.access_list(&context, ".").unwrap();
-        assert_eq!(
-            port.apply("agent_access_list", json!({})).unwrap(),
-            agent_access_snapshot_value(&access),
-        );
+        let wire = port.apply("agent_access_list", json!({})).unwrap();
+        assert_eq!(wire, agent_access_snapshot_value(&access));
+        assert!(wire.get("audience").is_none());
         assert!(matches!(
             port.apply("agent_get", json!({"ref":format!("{reference}/t:1")})),
             Err(Error::Protocol(_))
         ));
+
+        // Failover does not change Agent rev. Only a newly bound Actor can
+        // issue a fresh hold, but even the old port can observe its receipts.
+        let (local, remote_epoch) =
+            transfer_fixture_writer(&port.store, &owner, &session.workspace_id);
+        assert_eq!(hold("hold").unwrap(), agent_snapshot_value(&open));
+        let returned = port
+            .store
+            .failover_workspace_writer(
+                &owner,
+                None,
+                &session.workspace_id,
+                remote_epoch,
+                &local,
+                "fixture return",
+            )
+            .unwrap();
+        let stale = hold("after-transfer");
+        assert!(
+            matches!(&stale, Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")),
+            "{stale:?}"
+        );
+        assert_eq!(
+            port.apply("agent_get", json!({})).unwrap(),
+            agent_snapshot_value(&open)
+        );
+        let rebound = StdioAgentStatePort {
+            writer_epoch: returned.writer_epoch,
+            ..port.clone()
+        };
+        let accepted = rebound
+            .change(
+                "after-transfer",
+                "agent_admission",
+                json!({"ref":".","state":"held"}),
+            )
+            .unwrap();
+        assert_eq!(accepted["rev"], open.rev + 1);
+        assert_eq!(hold("after-transfer").unwrap(), accepted);
+    }
+
+    #[test]
+    fn stdio_vault_maintenance_shares_bound_receipts_without_a_provider() -> Result<()> {
+        use aw::headless::AgentVaultPort;
+        use aw_host::service::{VaultSetOutcome, VaultSetRequest};
+        use serde_json::json;
+
+        let dir = SelectionRoot(crate::test_support::temp_dir("vault-maintenance"));
+        let store = SessionStore::open(&dir.0)?;
+        let (port, session) = agent_state_fixture(&store);
+        let (other, _) = agent_state_fixture(&store);
+        let service = aw_host::Service::from_store(store.clone());
+        let agents = service.agents();
+        let owner = &port.caller;
+        let target = &port.current_agent_ref;
+        let bound = port.context()?;
+        let vault = StdioVaultPort {
+            state: std::sync::Arc::new(port.clone()),
+            signing: None,
+        };
+        assert_eq!(
+            vault.apply("list", "agent_vault_list", json!({}))?,
+            json!({"items":[]})
+        );
+        assert!(vault
+            .apply(
+                "other",
+                "agent_vault_list",
+                json!({"ref":other.current_agent_ref})
+            )
+            .is_err());
+
+        let held = agents.admission(&bound, ".", aw_store::AgentAdmission::Held, None)?;
+        let remove = VaultSetRequest {
+            reference: ".".into(),
+            name: aw_agent_core::SourceName::new("offline")?,
+            binding: None,
+            rev: held.rev,
+        };
+        let id = "rpc:stdio:vault-set:withdraw";
+        let unbound =
+            aw_host::CallContext::from_trusted_host(owner, target, &port.current_project_ref)?;
+        assert!(matches!(
+            agents.vault_maintain_keyed(&unbound, id, &remove),
+            Err(Error::Denied(_))
+        ));
+        let mut wrong = remove.clone();
+        wrong.reference = other.current_agent_ref.clone();
+        assert!(matches!(
+            agents.vault_maintain_keyed(&bound, id, &wrong),
+            Err(Error::Denied(_))
+        ));
+        let mut non_null = json!(remove);
+        non_null["binding"] = json!({
+            "entry":{"provider":aw_agent_core::DriverKey::builtin("offline")?, "entry":"absent"},
+            "projection":"broker"
+        });
+        assert!(matches!(
+            vault.apply("withdraw", "agent_vault_set", non_null),
+            Err(Error::Denied("Vault attachment requires a live provider"))
+        ));
+
+        // Even a no-op binds its ID. Neither the literal ref nor the
+        // original receipt follows a different selected Agent.
+        let applied = VaultSetOutcome::Applied { rev: held.rev };
+        assert_eq!(
+            vault.apply("withdraw", "agent_vault_set", json!(remove))?,
+            json!(applied)
+        );
+        assert_eq!(agents.get(&bound, ".")?.rev, held.rev);
+        wrong.reference = target.clone();
+        assert!(matches!(
+            agents.vault_maintain_keyed(&bound, id, &wrong),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            agents.vault_maintain_keyed(&other.context()?, id, &remove)?,
+            VaultSetOutcome::PriorInvocation
+        );
+
+        let (local, away) = transfer_fixture_writer(&store, owner, &session.workspace_id);
+        let writer = store.failover_workspace_writer(
+            owner,
+            None,
+            &session.workspace_id,
+            away,
+            &local,
+            "return",
+        )?;
+        let fresh = "rpc:stdio:vault-set:after";
+        assert!(matches!(
+            agents.vault_maintain_keyed(&bound, fresh, &remove),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(agents.vault_maintain_keyed(&bound, id, &remove)?, applied);
+        let rebound = bound.with_agent_state_writer_epoch(writer.writer_epoch);
+        let closing = store.agent_request_close(owner, target, Some(held.rev))?;
+        assert!(matches!(
+            agents.vault_maintain_keyed(&rebound, fresh, &remove),
+            Err(Error::Conflict(_))
+        ));
+        let request = VaultSetRequest {
+            rev: closing.rev,
+            ..remove.clone()
+        };
+        assert_eq!(
+            agents.vault_maintain_keyed(&rebound, fresh, &request)?,
+            VaultSetOutcome::Applied { rev: closing.rev }
+        );
+        let closed = store.agent_finish_close(owner, target)?;
+        let cleanup = VaultSetRequest {
+            reference: target.clone(),
+            rev: closed.rev,
+            ..request.clone()
+        };
+        assert_eq!(
+            agents.vault_maintain_keyed(&rebound, "cleanup", &cleanup)?,
+            VaultSetOutcome::Applied { rev: closed.rev }
+        );
+        assert_eq!(
+            vault.apply("after", "agent_vault_set", json!(request))?,
+            json!({"status":"applied", "rev":closing.rev})
+        );
+        assert_eq!(
+            vault.apply("withdraw", "agent_vault_set", json!(remove))?,
+            json!(applied)
+        );
+        Ok(())
     }
 
     #[test]
@@ -9898,8 +10857,9 @@ mod phase54_cli_tests {
             max_output_bytes: config::MAX_OUTPUT_BYTES,
         };
         let context = ExecutionContext::capture(&workspace).unwrap();
-        let tools = aw::LocalToolOptions::new(workspace.clone(), aw::ToolMode::Off);
-        let binding = sessions::binding(&settings, &context, &tools).unwrap();
+        // Cloning options shares live router slots across Store owners.
+        let tools = || aw::LocalToolOptions::new(workspace.clone(), aw::ToolMode::Off);
+        let binding = sessions::binding(&settings, &context, &tools()).unwrap();
         let actor = sessions::actor(&context, false).unwrap();
         let (store, definitions) =
             sessions::open_sqlite_owner_with_definitions(&state_dir).unwrap();
@@ -9912,8 +10872,13 @@ mod phase54_cli_tests {
             info.domain_handle, info.identity_handle, info.project_handle
         );
         let reference = format!("{project}/a:{}", info.agent_handle);
+        let epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
         let state_port = |store: &SessionStore, caller: &aw::PrincipalId, target: &str| {
             Arc::new(StdioAgentStatePort {
+                writer_epoch: epoch,
                 store: store.clone(),
                 caller: caller.clone(),
                 current_agent_ref: target.into(),
@@ -9956,46 +10921,51 @@ mod phase54_cli_tests {
         file.write_all(&serde_json::to_vec(&config).unwrap())
             .unwrap();
         drop(file);
-        let persistent = PersistentSession::open(
-            store.clone(),
-            actor.clone(),
-            binding.clone(),
-            &session.id,
-            &branch.id,
-            false,
-        )
-        .unwrap();
-        let mut host = Host::new(
-            settings,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            None,
-            context,
-            tools,
-            false,
-            aw::ToolMode::Off,
-            1,
-            1,
-            1,
-            1,
-            60,
-            None,
-            None,
-            Some(state_dir.clone()),
-            resources_cli::SessionStoreBackendArg::Sqlite,
-            Some(persistent),
-            #[cfg(feature = "jsonl")]
-            None,
-            #[cfg(feature = "jsonl")]
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        host.ensure(false, "Vault RPC fixture").unwrap();
-        assert!(host.agent.as_ref().unwrap().tool_specs().is_empty());
+        let open_host = |store: &SessionStore| {
+            let persistent = PersistentSession::open(
+                store.clone(),
+                actor.clone(),
+                binding.clone(),
+                &session.id,
+                &branch.id,
+                false,
+            )
+            .unwrap();
+            let mut host = Host::new(
+                settings.clone(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                None,
+                context.clone(),
+                tools(),
+                false,
+                aw::ToolMode::Off,
+                1,
+                1,
+                1,
+                1,
+                60,
+                None,
+                None,
+                Some(state_dir.clone()),
+                resources_cli::SessionStoreBackendArg::Sqlite,
+                Some(persistent),
+                #[cfg(feature = "jsonl")]
+                None,
+                #[cfg(feature = "jsonl")]
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            host.ensure(false, "Vault RPC fixture").unwrap();
+            assert!(host.agent.as_ref().unwrap().tool_specs().is_empty());
+            host
+        };
+        let mut host = open_host(&store);
+        assert!(host.attach_rpc_vault_maintenance().is_err());
         assert!(host
             .attach_rpc_signing_vault(definitions.vault_providers(), &root, Some(entry))
             .is_err());
@@ -10033,18 +11003,27 @@ mod phase54_cli_tests {
         host.attach_rpc_signing_vault(definitions.vault_providers(), &root, Some(entry))
             .unwrap();
         let port = host.agent_vault_port.as_ref().unwrap().clone();
+        let signing = port.signing.as_ref().unwrap();
         let current = definitions.snapshot().unwrap();
         assert_eq!(current.revision(), original.revision() + 1);
-        assert!(original.vault_provider(&port.handle).is_err());
+        assert!(original.vault_provider(&signing.handle).is_err());
         assert!(Arc::ptr_eq(
-            &current.vault_provider(&port.handle).unwrap(),
-            &port.registry.reader().unwrap().get(&port.handle).unwrap(),
+            &current.vault_provider(&signing.handle).unwrap(),
+            &signing
+                .registry
+                .reader()
+                .unwrap()
+                .get(&signing.handle)
+                .unwrap(),
         ));
         drop((original, current));
-        let epoch = host.actor_owner.as_ref().unwrap().bound_peer_scope().4;
+        assert_eq!(
+            host.actor_owner.as_ref().unwrap().bound_peer_scope().4,
+            epoch
+        );
         assert!(aw::headless::Driver::can_signing_broker(&host));
         let binding_only = open(&store, &reference).unwrap();
-        assert!(binding_only.broker.is_none());
+        assert!(binding_only.broker().is_none());
         drop(binding_only);
         let before = store.agent_get(&actor, &reference).unwrap().rev;
         let list =
@@ -10052,14 +11031,15 @@ mod phase54_cli_tests {
         let set =
             |port: &StdioVaultPort, id: &str, params| port.apply(id, "agent_vault_set", params);
         let sign = |port: &StdioVaultPort, rev| {
+            let signing = port.signing.as_ref().unwrap();
             port.state.store.vault_sign(
                 &actor,
                 &reference,
                 &name,
                 rev,
                 scope,
-                &port.registry.reader().unwrap(),
-                &port.handle,
+                &signing.registry.reader().unwrap(),
+                &signing.handle,
                 entry,
                 b"challenge",
             )
@@ -10069,8 +11049,8 @@ mod phase54_cli_tests {
         assert!(aw::headless::Driver::signing_broker_sign(&host, before, b"challenge").is_err());
         assert!(aw_store::SigningBroker::select(
             store.clone(),
-            port.registry.clone(),
-            port.handle.clone(),
+            signing.registry.clone(),
+            signing.handle.clone(),
             &actor,
             &reference,
             entry,
@@ -10128,19 +11108,17 @@ mod phase54_cli_tests {
             json!({"v":1,"id":"stale","method":"signing_broker_sign","params":{"grant_rev":before,"message":"challenge"}}),
             json!({"v":1,"id":"oversize","method":"signing_broker_sign","params":{"grant_rev":rev,"message":"x".repeat(65537)}}),
         ].into_iter().map(|request| request.to_string()+"\n").collect::<String>();
-        let mut output = Vec::new();
-        aw::headless::serve_stdio(
-            &mut host,
-            std::io::Cursor::new(requests),
-            &mut output,
-            false,
-        )
-        .unwrap();
-        let frames: Vec<serde_json::Value> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let serve = |host: &mut Host, requests: String| {
+            let mut output = Vec::new();
+            aw::headless::serve_stdio(host, std::io::Cursor::new(requests), &mut output, false)
+                .unwrap();
+            String::from_utf8(output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<serde_json::Value>>()
+        };
+        let frames = serve(&mut host, requests);
         assert_eq!(frames[0]["data"]["capabilities"]["agent_vault_set"], true);
         assert_eq!(
             frames[0]["data"]["capabilities"]["signing_broker_sign"],
@@ -10196,10 +11174,11 @@ mod phase54_cli_tests {
         for protected in [scope, &key_ref] {
             assert!(!metadata.to_string().contains(protected));
         }
-        port.registry
+        signing
+            .registry
             .reader()
             .unwrap()
-            .get(&port.handle)
+            .get(&signing.handle)
             .unwrap()
             .revoke(entry)
             .unwrap();
@@ -10216,7 +11195,7 @@ mod phase54_cli_tests {
             .unwrap();
         let info = store.agent_binding(&actor, &session.id, &other.id).unwrap();
         let other_ref = format!("{project}/a:{}", info.agent_handle);
-        let old_handle = port.handle.clone();
+        let old_handle = signing.handle.clone();
         drop((port, host, definitions, store));
         let (store, definitions) =
             sessions::open_sqlite_owner_with_definitions(&state_dir).unwrap();
@@ -10231,7 +11210,7 @@ mod phase54_cli_tests {
             state_port(&store, &actor, &other_ref),
             &binding,
             &root,
-            Some((entry, epoch))
+            Some(entry)
         )
         .is_err());
         let restarted = StdioVaultPort::open_configured(
@@ -10239,7 +11218,7 @@ mod phase54_cli_tests {
             state_port(&store, &actor, &reference),
             &binding,
             &root,
-            Some((entry, epoch)),
+            Some(entry),
         )
         .unwrap();
         assert!(definitions
@@ -10247,7 +11226,7 @@ mod phase54_cli_tests {
             .unwrap()
             .vault_provider(&old_handle)
             .is_err());
-        let broker = restarted.broker.as_ref().unwrap();
+        let broker = restarted.broker().unwrap();
         assert_eq!(
             set(&restarted, "attach", request.clone()).unwrap(),
             attached
@@ -10282,10 +11261,48 @@ mod phase54_cli_tests {
             .unwrap();
         assert_eq!(broker.sign(rev + 1, b"challenge").unwrap(), proof);
         let remove = json!({"name":name,"binding":null,"rev":reopened.rev});
-        let removed = set(&restarted, "remove", remove.clone()).unwrap();
+        // The maintenance host has no signing provider or broker, even
+        // when its Agent has a live, independently approved binding.
+        let mut maintenance = open_host(&store);
+        maintenance.attach_rpc_actor_owner().unwrap();
+        maintenance.attach_rpc_vault_maintenance().unwrap();
+        assert!(maintenance
+            .attach_rpc_signing_vault(definitions.vault_providers(), &root, Some(entry))
+            .is_err());
+        let offline = temp.0.join("provider-offline");
+        std::fs::rename(&root, &offline).unwrap();
+        let mut replacement = request.clone();
+        replacement["rev"] = json!(reopened.rev);
+        let requests = [
+            json!({"v":1,"id":"bindings","method":"agent_vault_list","params":{}}),
+            json!({"v":1,"id":"attach","method":"agent_vault_set","params":request}),
+            json!({"v":1,"id":"replace","method":"agent_vault_set","params":replacement}),
+            json!({"v":1,"id":"remove","method":"agent_vault_set","params":remove}),
+        ]
+        .into_iter()
+        .map(|req| req.to_string() + "\n")
+        .collect();
+        let replies = serve(&mut maintenance, requests);
+        let reply = |id: &str| replies.iter().find(|frame| frame["id"] == id).unwrap();
+        assert_eq!(
+            replies[0]["data"]["capabilities"]["signing_broker_sign"],
+            false
+        );
+        assert_eq!(
+            reply("bindings")["data"]["items"],
+            json!([{
+                "name":name, "projection":"broker", "grant_rev":rev+1, "status":"revalidation_required"
+            }])
+        );
+        assert_eq!(reply("attach")["data"], attached);
+        assert_eq!(reply("replace")["type"], "error");
+        let removed = reply("remove")["data"].clone();
+        assert!(!root.exists());
+        std::fs::rename(&offline, &root).unwrap();
+        let maintenance = maintenance.agent_vault_port.as_ref().unwrap();
         let removed_rev = reopened.rev + 1;
         assert_eq!(removed, json!({"status":"applied","rev":removed_rev}));
-        assert_eq!(set(&restarted, "remove", remove).unwrap(), removed);
+        assert_eq!(set(&restarted, "remove", remove.clone()).unwrap(), removed);
         assert!(sign(&restarted, rev + 1).is_err());
         assert!(broker.sign(rev + 1, b"challenge").is_err());
         assert_eq!(list(&restarted)["items"], json!([]));
@@ -10299,6 +11316,47 @@ mod phase54_cli_tests {
             json!({"name":"other","binding":null,"rev":removed_rev})
         )
         .is_err());
+        // Writer moves do not change Agent rev. Replay needs no writer;
+        // even a return to this node must not revive the original port.
+        let (local, remote_epoch) = transfer_fixture_writer(&store, &actor, &session.workspace_id);
+        assert_eq!(set(maintenance, "remove", remove).unwrap(), removed);
+        let mut next = request.clone();
+        next["rev"] = json!(removed_rev);
+        let mut missing = next.clone();
+        missing["binding"]["entry"]["entry"] = json!("withdrawn");
+        assert!(matches!(
+            set(&restarted, "away", missing),
+            Err(Error::Denied(
+                "this AwNode does not own the current Workspace writer epoch"
+            ))
+        ));
+        assert_eq!(
+            set(&restarted, "attach", request.clone()).unwrap(),
+            attached
+        );
+        store
+            .failover_workspace_writer(
+                &actor,
+                None,
+                &session.workspace_id,
+                remote_epoch,
+                &local,
+                "fixture return",
+            )
+            .unwrap();
+        assert!(matches!(
+            set(&restarted, "stale-owner", next),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            set(
+                maintenance,
+                "stale-remove",
+                json!({"name":name,"binding":null,"rev":removed_rev})
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(set(&restarted, "attach", request).unwrap(), attached);
         assert_eq!(
             store.agent_get(&actor, &reference).unwrap().rev,
             removed_rev
@@ -10370,6 +11428,10 @@ mod phase54_cli_tests {
             .unwrap();
         let store = SessionStore::open_with_sources(&state, registry, Default::default()).unwrap();
         let (session, branch) = store.create(&actor, "metadata", binding(&root)).unwrap();
+        let writer_epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
         let info = store
             .agent_binding(&actor, &session.id, &branch.id)
             .unwrap();
@@ -10395,8 +11457,10 @@ mod phase54_cli_tests {
             )
             .unwrap();
         let sandbox_port = StdioSandboxPort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
+            current_agent_ref: reference.clone(),
             current_project_ref: project.clone(),
             source_metadata: None,
         };
@@ -10414,6 +11478,20 @@ mod phase54_cli_tests {
         assert_eq!(sources["sources"][0]["name"], "dataset");
         assert_eq!(sources["sources"][0]["access"], "ro");
         assert_eq!(sources["sources"][0]["kind"], "extension");
+        let native = aw_host::Service::from_store(store.clone());
+        let context =
+            aw_host::CallContext::from_trusted_host(&actor, &reference, &project).unwrap();
+        let exact = aw_control::SandboxRef::new(&sandbox.canonical_ref).unwrap();
+        let metadata = native.sandboxes().get(&context, &exact).unwrap();
+        assert_eq!(json!(metadata), snapshot);
+        let missing = format!("{project}/a:missing");
+        let stale = StdioSandboxPort {
+            current_agent_ref: missing.clone(),
+            ..sandbox_port.clone()
+        };
+        assert!(stale.apply("sandbox_list", json!({})).is_err());
+        assert!(stale.apply("sandbox_get", json!({"ref": exact})).is_err());
+        drop(stale);
         let encoded = snapshot.to_string();
         for protected in [
             "private-provider",
@@ -10522,6 +11600,7 @@ mod phase54_cli_tests {
             )
             .unwrap();
         let port = StdioAgentStatePort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
             current_agent_ref: reference.clone(),
@@ -10540,6 +11619,66 @@ mod phase54_cli_tests {
         assert_ne!(next_page["items"][0]["id"], next);
         let read =
             CheckpointReadPort::apply(&port, "checkpoint_get", json!({"id":first.id})).unwrap();
+        let metadata = native.checkpoints().get(&context, &first.id).unwrap();
+        assert_eq!(json!(metadata), read);
+        assert!(read.get("created_by").is_none());
+        // Close is count-only even with named, protected sources. Replay
+        // never repeats the CAS, but it still needs a visible origin.
+        let close = json!({"ref":exact,"rev":sandbox.rev});
+        let stale_port = StdioSandboxPort {
+            current_agent_ref: missing.clone(),
+            ..sandbox_port.clone()
+        };
+        assert!(stale_port.close("logical-close", close.clone()).is_err());
+        assert!(native
+            .sandboxes()
+            .close_keyed(&context, "unbound", &exact, Some(sandbox.rev))
+            .is_err());
+        let bound = sandbox_port.context().unwrap();
+        assert!(matches!(
+            native
+                .sandboxes()
+                .close_keyed(&bound, "stale-cas", &exact, Some(sandbox.rev + 1)),
+            Err(Error::Conflict(_))
+        ));
+        let closed = native
+            .sandboxes()
+            .close_keyed(
+                &bound,
+                "rpc:stdio:sandbox-close:logical-close",
+                &exact,
+                Some(sandbox.rev),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.rev, sandbox.rev + 1);
+        assert_eq!(closed.source_count, 1);
+        assert!(closed.sources.is_none());
+        assert_eq!(
+            sandbox_port.close("logical-close", close.clone()).unwrap(),
+            json!(closed)
+        );
+        assert!(sandbox_port
+            .close("logical-close", json!({"ref":exact}))
+            .is_err());
+        assert_eq!(
+            stale_port.close("logical-close", close).unwrap(),
+            json!({"status":"prior_invocation"})
+        );
+        assert!(layout.is_dir());
+        drop(stale_port);
+        let stale = StdioAgentStatePort {
+            current_agent_ref: missing,
+            ..port.clone()
+        };
+        assert!(
+            CheckpointReadPort::apply(&stale, "checkpoint_get", json!({"id":first.id})).is_err()
+        );
+        assert!(
+            CheckpointReadPort::apply(&stale, "checkpoint_list", json!({"ref":reference})).is_err()
+        );
+        drop(stale);
+        drop(native);
         assert_eq!(read["history_head"], first.history_head);
         assert_eq!(read["source_coverage"], "none");
         assert_eq!(read["sources"], json!([]));
@@ -10562,6 +11701,7 @@ mod phase54_cli_tests {
         assert_eq!(core, read);
         // Unrelated Store caller and cross-Project redirects remain denied.
         let denied = StdioAgentStatePort {
+            writer_epoch,
             store: store.clone(),
             caller: aw::PrincipalId::new("internal:fixture:metadata-outsider").unwrap(),
             current_agent_ref: reference.clone(),
@@ -10573,9 +11713,10 @@ mod phase54_cli_tests {
         );
         assert!(CheckpointReadPort::apply(&denied, "checkpoint_list", json!({})).is_err());
         let foreign_project = StdioAgentStatePort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
-            current_agent_ref: reference,
+            current_agent_ref: "/d:d/i:i/p:other/a:0".into(),
             current_project_ref: "/d:d/i:i/p:other".into(),
             source_metadata: None,
         };
@@ -10762,6 +11903,7 @@ mod phase54_cli_tests {
         drop(store);
         let store = SessionStore::open(&state).unwrap();
         let rebound = StdioAgentStatePort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
             current_agent_ref: other_ref,
@@ -10793,6 +11935,77 @@ mod phase54_cli_tests {
                 .unwrap()
                 .is_empty()
         );
+        // A previous Actor cannot borrow the writer that returns to this node.
+        let (local, remote_epoch) = transfer_fixture_writer(&store, &actor, &session.workspace_id);
+        assert_eq!(
+            rebound
+                .delete("retire-second", json!({"id":second.id}))
+                .unwrap(),
+            json!({"status":"retired"})
+        );
+        let next = json!({"id":created["id"]});
+        assert!(matches!(
+            rebound.delete("retire-history", next.clone()),
+            Err(Error::Denied(
+                "this AwNode does not own the current Workspace writer epoch"
+            ))
+        ));
+        store
+            .failover_workspace_writer(
+                &actor,
+                None,
+                &session.workspace_id,
+                remote_epoch,
+                &local,
+                "fixture return",
+            )
+            .unwrap();
+        assert!(matches!(
+            rebound.create("fresh-history", request.clone()),
+            Err(Error::Conflict(reason)) if reason.starts_with("Workspace writer epoch changed")
+        ));
+        assert!(matches!(
+            rebound.delete("retire-history", next),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            rebound
+                .delete("retire-second", json!({"id":second.id}))
+                .unwrap(),
+            json!({"status":"retired"})
+        );
+        // Native retries share the stdio receipts across reopen, a different
+        // current Agent and writer turnover. A fresh acknowledgement is fenced.
+        let service = aw_host::Service::from_store(store.clone());
+        let context = rebound.context().unwrap();
+        let checkpoints = service.checkpoints();
+        let history = checkpoints
+            .create_history_keyed(
+                &context,
+                "rpc:stdio:checkpoint:history-create",
+                ".",
+                aw_agent_core::SourceCoverage::None,
+                Some("host history checkpoint"),
+            )
+            .unwrap();
+        assert_eq!(json!(history), created);
+        assert_eq!(
+            checkpoints
+                .delete_keyed(
+                    &context,
+                    "rpc:stdio:checkpoint-delete:retire-second",
+                    &second.id,
+                )
+                .unwrap(),
+            aw_store::CheckpointDeleteOutcome::Retired
+        );
+        let close = |id, rev| service.sandboxes().close_keyed(&context, id, &exact, rev);
+        let prior = close("rpc:stdio:sandbox-close:logical-close", Some(sandbox.rev))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prior.rev, closed.rev);
+        assert!(matches!(close("new-ack", None),
+            Err(Error::Conflict(reason)) if reason.starts_with("Workspace writer epoch changed")));
         store
             .checkpoint_delete(&actor, created["id"].as_str().unwrap())
             .unwrap();
@@ -10809,7 +12022,8 @@ mod phase54_cli_tests {
                 project,
                 binding(&root),
                 restore_root.clone(),
-            ),
+            )
+            .with_writer_epoch(writer_epoch),
         };
         assert_eq!(
             restore.restore("history-restore", restore_request).unwrap(),
@@ -11137,9 +12351,47 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             ]);
             assert!(cli.command.is_none());
             assert!(cli.run.print);
+            let reference = "/d:domain/i:owner/p:project/a:other";
+            let local = cli_taxonomy::parse::<Cli>(["aw", "--agent-ref", reference]);
+            assert_eq!(local.run.into_run().agent_ref.unwrap().as_str(), reference);
+            for role in ["agent", "serve"] {
+                let selected = cli_taxonomy::parse::<Cli>(["aw", role, "--agent-ref", reference]);
+                let Some(TopCommand::Agent {
+                    command: None,
+                    args,
+                }) = selected.command
+                else {
+                    panic!("expected long-lived Agent owner");
+                };
+                assert_eq!(args.into_run().agent_ref.unwrap().as_str(), reference);
+                let owner = cli_taxonomy::parse::<Cli>(["aw", role, "--session-id", "fixture"]);
+                assert!(
+                    matches!(owner.command, Some(TopCommand::Agent { command: None, args })
+                    if args.target.session.as_deref() == Some("fixture"))
+                );
+            }
+            let cli = cli_taxonomy::parse::<Cli>([
+                "aw",
+                "rpc",
+                "--agent-stdio",
+                "--agent-actor-owner",
+                "--session-id",
+                "fixture-session",
+                "--agent-vault-maintenance",
+            ]);
+            assert!(matches!(cli.command, Some(TopCommand::Rpc { args })
+                if args.rpc_vault_maintenance && args.rpc_signing_vault_root.is_none()));
             #[cfg(feature = "mcp-server")]
             for (flags, expected) in [
                 (&[][..], aw_mcp::server::ExportProfile::Work),
+                (
+                    &["--mcp-profile", "work"][..],
+                    aw_mcp::server::ExportProfile::Work,
+                ),
+                (
+                    &["--mcp-profile", "harness"][..],
+                    aw_mcp::server::ExportProfile::Harness,
+                ),
                 (
                     &[
                         "--mcp-profile",
@@ -11156,17 +12408,16 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                     aw_mcp::server::ExportProfile::Inspect,
                 ),
             ] {
+                let selector = if flags.is_empty() {
+                    ["--session-id", "fixture-session"]
+                } else {
+                    ["--agent-ref", reference]
+                };
                 let cli = cli_taxonomy::parse::<Cli>(
-                    [
-                        "aw",
-                        "mcp",
-                        "serve",
-                        "--stdio",
-                        "--session-id",
-                        "fixture-session",
-                    ]
-                    .into_iter()
-                    .chain(flags.iter().copied()),
+                    ["aw", "mcp", "serve", "--stdio"]
+                        .into_iter()
+                        .chain(selector)
+                        .chain(flags.iter().copied()),
                 );
                 let Some(TopCommand::Mcp {
                     action: Some(mcp_cli::Action::Serve(args)),
@@ -11184,7 +12435,13 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                 } else {
                     assert_eq!(run.tools, aw::ToolMode::Off);
                 }
-                assert_eq!(run.session.as_deref(), Some("fixture-session"));
+                if flags.is_empty() {
+                    assert!(run.agent_ref.is_none());
+                    assert_eq!(run.session.as_deref(), Some("fixture-session"));
+                } else {
+                    assert_eq!(run.agent_ref.unwrap().as_str(), reference);
+                    assert!(run.session.is_none());
+                }
                 assert_eq!(run.parallel_graph_limit, 1);
             }
             let cmd = cli_taxonomy::command_tree::<Cli>();
@@ -11195,6 +12452,10 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
             assert_eq!(schema.counts.flags, schema.flags.len());
             assert_eq!(schema.counts.command_paths, command_paths.len());
             assert_eq!(schema.commands, command_paths);
+            assert!(!schema
+                .flags
+                .iter()
+                .any(|flag| flag.canonical == "--session-list"));
             for (name, enabled) in [
                 ("--agent-input-image", cfg!(feature = "prompt-image")),
                 ("--agent-input-media", cfg!(feature = "prompt-media")),

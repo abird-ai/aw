@@ -9,14 +9,64 @@ impl Drop for Fixture {
     }
 }
 
-fn page<E: std::fmt::Debug>(outcome: EventReadOutcome<E>) -> EventReadPage<E> {
+pub(crate) fn page<E: std::fmt::Debug>(outcome: EventReadOutcome<E>) -> EventReadPage<E> {
     let EventReadOutcome::Page(page) = outcome else {
         panic!("expected a page, got {outcome:?}")
     };
     page
 }
 
-fn create_agent(store: &SessionStore, actor: &PrincipalId, cwd: &std::path::Path) -> String {
+pub(crate) fn agent_changes(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    agent: &str,
+    after: EventReadAfter,
+) -> EventReadPage {
+    let subject =
+        aw_tools::event_subject::EventSubject::from_resource_ref(agent, "changed").unwrap();
+    page(
+        store
+            .events_read_page(actor, subject.as_str(), after, 16)
+            .unwrap(),
+    )
+}
+
+/// All authoritative transitions of a fixture Sandbox, including across restart.
+pub(crate) fn assert_sandbox_changes(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    sandbox: &str,
+    expected: &[(&str, u64)],
+) {
+    let subject =
+        aw_tools::event_subject::EventSubject::from_resource_ref(sandbox, "changed").unwrap();
+    let read = |after| {
+        page(
+            store
+                .events_read_page(actor, subject.as_str(), after, 16)
+                .unwrap(),
+        )
+    };
+    let start = read(EventReadAfter::Earliest).next;
+    let events = read(EventReadAfter::Checkpoint(start)).events;
+    assert_eq!(events.len(), expected.len());
+    for (index, (event, (aspect, rev))) in events.iter().zip(expected).enumerate() {
+        assert_eq!(event.subject, subject.as_str());
+        assert_eq!(event.event_rev, index as u64 + 1);
+        assert_eq!(
+            event.data,
+            Some(serde_json::json!({"aspect":aspect,"rev":rev}))
+        );
+        assert_eq!(event.actor, None);
+        assert_eq!(event.turn, None);
+    }
+}
+
+pub(crate) fn create_agent(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    cwd: &std::path::Path,
+) -> String {
     let (session, branch) = store
         .create(
             actor,
@@ -56,7 +106,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
         store
             .events_page_scoped(
                 &actor,
-                ReadScope::Host(&origin),
+                ReadScope::host(&origin),
                 subject.as_str(),
                 after,
                 &mut PageBudget::new(1),
@@ -96,7 +146,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
         reopened
             .events_page_scoped(
                 &actor,
-                ReadScope::Host(&origin),
+                ReadScope::host(&origin),
                 other.as_str(),
                 start.clone(),
                 &mut PageBudget::new(1)
@@ -198,7 +248,13 @@ async fn checkpoint_wait_spends_one_scan_budget_across_wakes() {
         scan_left: 2,
     };
     let mut wait = std::pin::pin!(store.wait_for_page(start, 30_000, budget, |after, budget| {
-        store.events_page_scoped(&actor, ReadScope::Native, subject.as_str(), after, budget)
+        store.events_page_scoped(
+            &actor,
+            ReadScope::default(),
+            subject.as_str(),
+            after,
+            budget,
+        )
     }));
     assert_parked(wait.as_mut()).await;
     store

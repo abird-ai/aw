@@ -5,8 +5,11 @@
 //! credentials, mount/network/device policy, or Agent ACLs.
 
 use crate::{
-    db, durability, id, now, session_in, user_for_principal, workspace_writer, Error, PrincipalId,
-    Result, SessionBinding, SessionStore,
+    db, durability, id, now,
+    resources::project::{
+        authorize_project, authorize_project_user, parse_project_ref, ProjectRef as ProjectKey,
+    },
+    session_in, user_for_principal, Error, PrincipalId, Result, SessionBinding, SessionStore,
 };
 use aw_agent_core::{SourceBinding, SourceDriverRegistry, SourceSetLimit};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -18,7 +21,9 @@ const MAX_SANDBOX_LIST: usize = 256;
 
 mod effects;
 pub(crate) use effects::journal::EFFECT_PREFIX as JOURNALED_SOURCE_EFFECT_PREFIX;
-pub(crate) use effects::journal::{history_disclosure_manifests, independent_effect_mutation_in};
+pub(crate) use effects::journal::{
+    history_disclosure_manifests, independent_effect_mutation_in, require_released_in,
+};
 pub(crate) use effects::SandboxEffectUse;
 pub use effects::{
     NativeTurnReconciliation, PreparedSandboxEffect, SandboxEffectAuthority, SandboxEffectLaunch,
@@ -34,6 +39,7 @@ pub use construction::{
 pub(crate) mod execution;
 pub use execution::SandboxExecution;
 mod grants;
+pub(crate) use grants::open_binding_in;
 pub use grants::{
     EffectiveSourceBinding, SandboxGrantObservation, SandboxGrantPolicy, SandboxGrantStatus,
     SandboxPolicyEvidence, SandboxSourceGrant,
@@ -81,19 +87,6 @@ pub struct SandboxSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProjectKey {
-    domain: String,
-    identity: String,
-    project: String,
-}
-
-impl ProjectKey {
-    fn canonical(&self) -> String {
-        format!("/d:{}/i:{}/p:{}", self.domain, self.identity, self.project)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct SandboxKey {
     project: ProjectKey,
     sandbox: String,
@@ -112,36 +105,6 @@ struct Layout {
     digest: String,
 }
 
-fn parse_project_ref(value: &str) -> Result<ProjectKey> {
-    let Some(body) = value.strip_prefix('/') else {
-        return Err(Error::Denied("Project ref must be canonical"));
-    };
-    let mut parts = body.split('/');
-    let domain = parts
-        .next()
-        .and_then(|value| value.strip_prefix("d:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    let identity = parts
-        .next()
-        .and_then(|value| value.strip_prefix("i:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    let project = parts
-        .next()
-        .and_then(|value| value.strip_prefix("p:"))
-        .ok_or(Error::Denied("invalid canonical Project ref"))?;
-    if parts.next().is_some() {
-        return Err(Error::Denied("invalid canonical Project ref"));
-    }
-    for value in [domain, identity, project] {
-        crate::validate_agent_handle_component(value)?;
-    }
-    Ok(ProjectKey {
-        domain: domain.to_owned(),
-        identity: identity.to_owned(),
-        project: project.to_owned(),
-    })
-}
-
 fn parse_sandbox_ref(value: &str) -> Result<SandboxKey> {
     let Some((project, sandbox)) = value.rsplit_once("/s:") else {
         return Err(Error::Denied("Sandbox ref must be canonical"));
@@ -152,6 +115,27 @@ fn parse_sandbox_ref(value: &str) -> Result<SandboxKey> {
         project,
         sandbox: sandbox.to_owned(),
     })
+}
+
+/// Exact metadata visibility first. Resolve the Domain and Workspace
+/// placement only for a visible Sandbox, without reading its layout or sources.
+pub(crate) fn event_location(
+    c: &Connection,
+    actor: &PrincipalId,
+    reference: &aw_control::SandboxRef,
+) -> Result<Option<(String, String)>> {
+    let project = parse_project_ref(reference.project_ref())?;
+    match authorize_project(c, actor, &project, false) {
+        Err(Error::Denied(_)) => return Ok(None),
+        result => result?,
+    }
+    db(c.query_row(
+        "SELECT d.authority_store_id,s.project_handle FROM sandboxes_current s
+         JOIN domains d ON d.domain_id=s.domain_handle WHERE s.sandbox_id=?1",
+        [reference.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional())
 }
 
 pub(crate) fn require_metadata_project_ref(project: &str, sandbox: Option<&str>) -> Result<()> {
@@ -210,53 +194,6 @@ fn table_exists(connection: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     ))
-}
-
-fn authorize_project(
-    connection: &Connection,
-    actor: &PrincipalId,
-    project: &ProjectKey,
-    write: bool,
-) -> Result<()> {
-    let user = user_for_principal(connection, actor)?
-        .ok_or(Error::Denied("Sandbox Project authority unavailable"))?;
-    authorize_project_user(connection, &user, project, write)
-}
-
-fn authorize_project_user(
-    connection: &Connection,
-    user: &str,
-    project: &ProjectKey,
-    write: bool,
-) -> Result<()> {
-    if user != project.identity {
-        return Err(Error::Denied(
-            "Sandbox Project principal differs from authenticated user",
-        ));
-    }
-    let authorized: bool = db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM workspaces w
-             JOIN domain_memberships m
-               ON m.domain_id=w.domain_id AND m.user_id=?2 AND m.status='active'
-             JOIN domain_principals p
-               ON p.domain_id=w.domain_id AND p.principal_handle=?2
-              AND p.kind='user' AND p.user_id=?2 AND p.status='active'
-             WHERE w.workspace_id=?1 AND w.domain_id=?3 AND w.archived_at IS NULL
-         )",
-        params![project.project, project.identity, project.domain],
-        |row| row.get(0),
-    ))?;
-    if !authorized {
-        return Err(Error::Denied(
-            "Sandbox Project is unavailable or not permitted",
-        ));
-    }
-    if write {
-        workspace_writer::require_workspace_writer(connection, &project.project)?;
-    }
-    Ok(())
 }
 
 fn snapshot_row(connection: &Connection, canonical_ref: &str) -> Result<SandboxSnapshot> {
@@ -319,6 +256,21 @@ fn snapshot_with_sources(connection: &Connection, canonical_ref: &str) -> Result
         snapshot.sources = source_bindings::summaries(connection, canonical_ref)?;
     }
     Ok(snapshot)
+}
+
+/// The public invalidation is independent of private binding and effect receipts.
+fn emit_sources_changed<'a>(
+    tx: &Transaction<'_>,
+    sandbox: &str,
+    origin: impl Into<crate::event_source::SystemOrigin<'a>>,
+    rev: u64,
+) -> Result<()> {
+    crate::event_source::emit_changed(
+        tx,
+        sandbox,
+        origin,
+        &serde_json::json!({"aspect":"sources","rev":rev}),
+    )
 }
 
 fn insert_sandbox(
@@ -964,48 +916,76 @@ pub(crate) fn select_initial_agent_sandbox(
 }
 
 impl SessionStore {
-    pub fn sandbox_get(&self, actor: &PrincipalId, canonical_ref: &str) -> Result<SandboxSnapshot> {
-        let key = parse_sandbox_ref(canonical_ref)?;
-        let connection = self.connection()?;
-        authorize_project(&connection, actor, &key.project, false)?;
-        snapshot_with_sources(&connection, &key.canonical())
+    pub fn sandbox_get<'a>(
+        &self,
+        caller: impl Into<crate::MetadataCaller<'a>>,
+        canonical_ref: &str,
+    ) -> Result<SandboxSnapshot> {
+        Ok(self
+            .sandbox_read(caller.into(), canonical_ref, None)?
+            .snapshot)
     }
 
     /// Current Project view and independent exact metadata approval in a
     /// single read snapshot. Host retains its live disclosure guard.
-    pub fn sandbox_get_with_source_metadata(
+    pub fn sandbox_get_with_source_metadata<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         canonical_ref: &str,
         approval: &crate::SourceMetadataApproval,
     ) -> Result<crate::SourceMetadataView<SandboxSnapshot>> {
+        self.sandbox_read(caller.into(), canonical_ref, Some(approval))
+    }
+
+    fn sandbox_read(
+        &self,
+        caller: crate::MetadataCaller<'_>,
+        canonical_ref: &str,
+        approval: Option<&crate::SourceMetadataApproval>,
+    ) -> Result<crate::SourceMetadataView<SandboxSnapshot>> {
         let key = parse_sandbox_ref(canonical_ref)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        authorize_project(&tx, actor, &key.project, false)?;
-        approval.require_scope_in(&tx, actor)?;
-        let mut snapshot = snapshot_row(&tx, &key.canonical())?;
-        let mut disclosed = Vec::new();
-        if source_bindings::available(&tx)? {
-            disclosed = source_bindings::project_summaries(&tx, &mut snapshot, approval)?;
-        }
-        db(tx.commit())?;
-        Ok(crate::SourceMetadataView {
-            snapshot,
-            disclosed,
+        caller.read_in_project(self, |tx, actor, project| {
+            if project.is_some_and(|p| p != key.project.canonical()) {
+                return Err(Error::Denied("Sandbox outside the bound Project"));
+            }
+            authorize_project(tx, actor, &key.project, false)?;
+            let reference = key.canonical();
+            let (snapshot, disclosed) = if let Some(approval) = approval {
+                approval.require_scope_in(tx, actor)?;
+                let mut snapshot = snapshot_row(tx, &reference)?;
+                let disclosed = if source_bindings::available(tx)? {
+                    source_bindings::project_summaries(tx, &mut snapshot, approval)?
+                } else {
+                    Vec::new()
+                };
+                (snapshot, disclosed)
+            } else {
+                (snapshot_with_sources(tx, &reference)?, Vec::new())
+            };
+            if project.is_some_and(|p| p != snapshot.project_ref) {
+                return Err(Error::Denied("Sandbox outside the bound Project"));
+            }
+            Ok(crate::SourceMetadataView {
+                snapshot,
+                disclosed,
+            })
         })
     }
 
-    pub fn sandbox_list(
+    pub fn sandbox_list<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         project_ref: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SandboxSnapshot>> {
-        let connection = self.connection()?;
-        Self::sandbox_list_in(&connection, actor, project_ref, after, limit, |row| {
-            snapshot_with_sources(&connection, &db(row.get::<_, String>(0))?)
+        caller.into().read_in_project(self, |tx, actor, project| {
+            if project.is_some_and(|p| p != project_ref) {
+                return Err(Error::Denied("Sandbox list outside the bound Project"));
+            }
+            Self::sandbox_list_in(tx, actor, project_ref, after, limit, |row| {
+                snapshot_with_sources(tx, &db(row.get::<_, String>(0))?)
+            })
         })
     }
 
@@ -1195,22 +1175,25 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         authorize_project(&tx, actor, &key.project, true)?;
-        let result = self.close_sandbox_in(&tx, actor, &key, expected_rev, None)?;
-        db(tx.commit())?;
+        let (result, changed) = self.close_sandbox_in(&tx, actor, &key, expected_rev, None)?;
+        self.commit_sandbox(tx, changed)?;
         Ok(result)
     }
 
     /// Close under a stable caller's request ID. Replay returns the currently
     /// visible tombstone, or None when its disclosure is no longer authorized.
     /// Neither outcome authorizes physical cleanup.
-    pub fn sandbox_close_host(
+    pub fn sandbox_close_host<'p, 'a>(
         &self,
-        actor: &PrincipalId,
-        project: &str,
+        caller: impl Into<crate::SourceCaller<'p>>,
+        project: impl Into<crate::ProjectScope<'a>>,
         canonical_ref: &str,
         expected_rev: Option<u64>,
         request_id: &str,
     ) -> Result<Option<SandboxSnapshot>> {
+        let caller = caller.into();
+        let scope = project.into();
+        let actor = caller.actor();
         crate::label(request_id, 256)?;
         let key = parse_sandbox_ref(canonical_ref)?;
         let mut connection = self.connection()?;
@@ -1231,17 +1214,20 @@ impl SessionStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional())?;
-        let in_scope = key.project.canonical() == project;
+        let authorize = || {
+            if key.project.canonical() != scope.project {
+                return Err(Error::Denied("Sandbox belongs to another Project"));
+            }
+            scope.authorize_origin_in(&tx, actor)?;
+            authorize_project_user(&tx, &user, &key.project, false)
+        };
         if let Some((target, expected, rev)) = prior {
             if target != canonical_ref || expected != expected_rev {
                 return Err(Error::Conflict(
                     "Sandbox close ID reused with different semantics",
                 ));
             }
-            if !in_scope {
-                return Ok(None);
-            }
-            match authorize_project_user(&tx, &user, &key.project, false) {
+            match authorize() {
                 Ok(()) => {}
                 Err(Error::Denied(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -1249,7 +1235,7 @@ impl SessionStore {
             let current = snapshot_with_sources(&tx, canonical_ref)?;
             // Retention cleanup may advance the closed Sandbox revision.
             if current.lifecycle != SandboxLifecycle::Closed
-                || current.project_ref != project
+                || current.project_ref != scope.project
                 || rev == 0
                 || rev > current.rev
             {
@@ -1257,12 +1243,12 @@ impl SessionStore {
             }
             return Ok(Some(current));
         }
-        if !in_scope {
-            return Err(Error::Denied("Sandbox belongs to another Project"));
-        }
-        authorize_project_user(&tx, &user, &key.project, true)?;
-        let result = self.close_sandbox_in(&tx, actor, &key, expected_rev, Some(event))?;
-        db(tx.commit())?;
+        authorize()?;
+        let writer = crate::workspace_writer::require_workspace_writer(&tx, &key.project.project)?;
+        caller.check_writer(scope.project, writer.writer_epoch)?;
+        let (result, changed) =
+            self.close_sandbox_in(&tx, actor, &key, expected_rev, Some(event))?;
+        self.commit_sandbox(tx, changed)?;
         Ok(Some(result))
     }
 
@@ -1273,7 +1259,7 @@ impl SessionStore {
         key: &SandboxKey,
         expected_rev: Option<u64>,
         request_event: Option<String>,
-    ) -> Result<SandboxSnapshot> {
+    ) -> Result<(SandboxSnapshot, bool)> {
         let canonical = key.canonical();
         let canonical_ref = canonical.as_str();
         let current = snapshot_row(tx, canonical_ref)?;
@@ -1312,7 +1298,24 @@ impl SessionStore {
                 payload,
             )?;
         }
-        Ok(result)
+        if changed {
+            crate::event_source::emit_changed(
+                tx,
+                canonical_ref,
+                actor,
+                &serde_json::json!({"aspect":"lifecycle","rev":result.rev}),
+            )?;
+        }
+        Ok((result, changed))
+    }
+
+    // Receipts and effect settlement can commit without a Sandbox revision.
+    fn commit_sandbox(&self, tx: Transaction<'_>, changed: bool) -> Result<()> {
+        if changed {
+            self.commit_and_wake(tx)
+        } else {
+            db(tx.commit())
+        }
     }
 
     fn close_open_sandbox_in(&self, tx: &Transaction<'_>, current: &SandboxSnapshot) -> Result<()> {

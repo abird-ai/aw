@@ -13,6 +13,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 pub use aw_control::SourceJobState;
 
+const MAX_WAITING: usize = 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceJob {
     pub job_ref: String,
@@ -183,6 +185,7 @@ fn source_control_authority(
 
 enum CancelScope<'a> {
     Any,
+    Model(&'a aw_agent_core::AgentExecutionBinding, u64),
     Alarm,
     DirectoryWatch(&'a [u8; 32]),
 }
@@ -327,30 +330,90 @@ fn settle(
     if job.state != SourceJobState::Waiting {
         return Ok(());
     }
+    let (_, turn) = canonical_target(&job.parent_turn_ref, true)?;
+    settle_waiting(c, &job.job_ref, turn, job.stream.is_some(), actor, terminal)?;
+    job.version = 2;
+    job.state = terminal;
+    Ok(())
+}
+
+/// Close retires the logical wait, not the file grant or a driver observation.
+/// Do not read the condition, mint a user cancellation receipt or change a terminal fact.
+pub(crate) fn cancel_waiting_in(
+    c: &Connection,
+    agent: agent_owner::AgentKey<'_>,
+    origin: &str,
+    actor: &PrincipalId,
+) -> Result<()> {
+    let waiting = {
+        let mut query = db(c.prepare(
+            "SELECT job_ref,turn_id,start_checkpoint IS NOT NULL,
+                    owner_session=?2 AND owner_branch=?3 AND parent_turn_ref=?1||'/t:'||turn_id
+             FROM durable_source_jobs WHERE origin_ref=?1 AND state='waiting' LIMIT ?4",
+        ))?;
+        let rows = db(query.query_map(
+            params![origin, agent.session, agent.branch, MAX_WAITING + 1],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        ))?;
+        db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+    };
+    if waiting.len() > MAX_WAITING {
+        return Err(Error::Storage("source Job capacity exceeded"));
+    }
+    for (reference, turn, stream, owned) in waiting {
+        let job = aw_control::SourceJobRef::new(reference)
+            .map_err(|_| Error::Storage("invalid stored source Job"))?;
+        if !owned || job.parent_turn_ref() != format!("{origin}/t:{turn}") {
+            return Err(Error::Storage("source Job differs from closing Agent"));
+        }
+        settle_waiting(
+            c,
+            job.as_str(),
+            Some(turn),
+            stream,
+            actor,
+            SourceJobState::Cancelled,
+        )?;
+    }
+    Ok(())
+}
+
+fn settle_waiting(
+    c: &Connection,
+    reference: &str,
+    turn: Option<u64>,
+    stream: bool,
+    actor: &PrincipalId,
+    terminal: SourceJobState,
+) -> Result<()> {
     let state = match terminal {
         SourceJobState::Completed => "completed",
         SourceJobState::Cancelled => "cancelled",
         SourceJobState::Failed => "failed",
         _ => return Err(Error::Storage("invalid source transition")),
     };
-    let (_, turn) = canonical_target(&job.parent_turn_ref, true)?;
     let changed = db(c.execute(
         "UPDATE durable_source_jobs SET state=?1,version=2 WHERE job_ref=?2 AND state='waiting'",
-        params![state, job.job_ref],
+        params![state, reference],
     ))?;
     if changed != 1 {
         return Err(Error::Conflict("source Job changed before settlement"));
     }
     emit_system_events(
         c,
-        &job.job_ref,
+        reference,
         actor,
         turn,
         &[SystemEvent::new("result"), SystemEvent::new("settled")],
-        job.stream.is_none().then_some(1),
+        (!stream).then_some(1),
     )?;
-    job.version = 2;
-    job.state = terminal;
     Ok(())
 }
 
@@ -376,6 +439,9 @@ impl SessionStore {
             caller,
             agent_owner::AgentKey::new(&s, &b),
         )?;
+        if agent_owner::lifecycle(&c, agent_owner::AgentKey::new(&s, &b))?.0 != "open" {
+            return Ok(false);
+        }
         source_wake_matches_in(
             &c,
             event.source_ref(),
@@ -422,6 +488,30 @@ impl SessionStore {
         wake_authority: Option<&str>,
         source_binding: Option<&[u8; 32]>,
     ) -> Result<(SourceJobRegistration, bool)> {
+        self.host_source_job_register(
+            caller,
+            origin.into(),
+            key,
+            parent,
+            condition,
+            wake_authority.map(|wake| EventWake::Existing(wake.into())),
+            source_binding,
+        )
+    }
+
+    /// Persist a selected wake only with a fresh registration by the original driver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn host_source_job_register(
+        &self,
+        caller: &PrincipalId,
+        driver: crate::AgentStateOrigin<'_>,
+        key: &str,
+        parent: &str,
+        condition: &SourceCondition,
+        wake_authority: Option<EventWake>,
+        source_binding: Option<&[u8; 32]>,
+    ) -> Result<(SourceJobRegistration, bool)> {
+        let origin = driver.reference;
         let due = match condition {
             SourceCondition::Alarm { at } if source_binding.is_none() => Some(
                 i64::try_from(*at)
@@ -468,12 +558,15 @@ impl SessionStore {
         let writer_epoch =
             crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?
                 .writer_epoch;
+        if let Some(expected) = driver.writer_epoch {
+            crate::workspace_writer::require_epoch(writer_epoch, expected)?;
+        }
         let count: usize = db(tx.query_row(
             "SELECT count(*) FROM durable_source_jobs WHERE origin_ref=?1 AND state='waiting'",
             [origin],
             |r| r.get(0),
         ))?;
-        if count >= 1024 {
+        if count >= MAX_WAITING {
             return Err(Error::Limit("pending source Job capacity exhausted"));
         }
         let job_ref = format!("{parent}/j:{}", crate::id("src")?);
@@ -488,8 +581,19 @@ impl SessionStore {
             },
         };
         let generation = if let Some(authority) = wake_authority {
+            let reference = match authority {
+                EventWake::Existing(reference) => reference,
+                EventWake::Selected {
+                    admission,
+                    writer_epoch: epoch,
+                } => {
+                    crate::workspace_writer::require_epoch(writer_epoch, epoch)?;
+                    Self::store_wake_admission_in(&tx, &admission)?;
+                    admission.authority_ref
+                }
+            };
             Some(
-                Self::subscribe_source_wake_in(&tx, caller, &job_ref, origin, authority)?
+                Self::subscribe_source_wake_in(&tx, caller, &job_ref, origin, &reference)?
                     .generation
                     .ok_or(Error::Storage("missing one-shot subscription generation"))?,
             )
@@ -556,23 +660,52 @@ impl SessionStore {
         authorize_settlement(&tx, caller, origin, &registration)
     }
 
-    pub fn source_job_cancel(
+    pub fn source_job_cancel<'a>(
         &self,
         caller: &PrincipalId,
-        origin: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         reference: &str,
         key: &str,
         expected: Option<u64>,
     ) -> Result<(String, SourceJob)> {
-        self.cancel_source(caller, origin, reference, key, expected, CancelScope::Any)
+        self.cancel_source(
+            caller,
+            origin.into(),
+            reference,
+            key,
+            expected,
+            CancelScope::Any,
+        )
+    }
+
+    /// The invoking Turn can differ from the Job's parent. Only a fresh cancellation
+    /// needs that Turn to remain active; the original ToolCall key recovers its fact.
+    pub fn model_source_job_cancel(
+        &self,
+        caller: &PrincipalId,
+        owner: &aw_agent_core::AgentExecutionBinding,
+        turn: u64,
+        reference: &aw_control::SourceJobRef,
+        key: &aw_control::OperationKey,
+        expected: Option<u64>,
+    ) -> Result<aw_control::CancelReceipt> {
+        let (id, job) = self.cancel_source(
+            caller,
+            owner.canonical_ref().into(),
+            reference.as_str(),
+            key.as_str(),
+            expected,
+            CancelScope::Model(owner, turn),
+        )?;
+        job.into_cancel_receipt(id)
     }
 
     /// The caller holds the native file grant. Match its exact registration, access generation
     /// and writer epoch in the same transaction that records the cancellation.
-    pub fn cancel_directory_watch(
+    pub fn cancel_directory_watch<'a>(
         &self,
         caller: &PrincipalId,
-        origin: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         job: &aw_control::SourceJobRef,
         key: &str,
         expected: Option<u64>,
@@ -580,7 +713,7 @@ impl SessionStore {
     ) -> Result<aw_control::CancelReceipt> {
         let (id, job) = self.cancel_source(
             caller,
-            origin,
+            origin.into(),
             job.as_str(),
             key,
             expected,
@@ -590,17 +723,17 @@ impl SessionStore {
     }
 
     /// The original clock holds its registration through the Store transition.
-    pub fn cancel_alarm(
+    pub fn cancel_alarm<'a>(
         &self,
         caller: &PrincipalId,
-        origin: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         job: &aw_control::SourceJobRef,
         key: &str,
         expected: Option<u64>,
     ) -> Result<aw_control::CancelReceipt> {
         let (id, job) = self.cancel_source(
             caller,
-            origin,
+            origin.into(),
             job.as_str(),
             key,
             expected,
@@ -612,12 +745,13 @@ impl SessionStore {
     fn cancel_source(
         &self,
         caller: &PrincipalId,
-        origin: &str,
+        driver: crate::AgentStateOrigin<'_>,
         reference: &str,
         key: &str,
         expected: Option<u64>,
         scope: CancelScope<'_>,
     ) -> Result<(String, SourceJob)> {
+        let origin = driver.reference;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if let CancelScope::DirectoryWatch(binding) = scope {
@@ -641,6 +775,15 @@ impl SessionStore {
             HostOperationKind::SourceCancel,
             fp,
         )?;
+        if let CancelScope::Model(owner, _) = scope {
+            if owner.session_id() != locator.target_session
+                || owner.branch_id() != locator.target_branch
+            {
+                return Err(Error::Denied(
+                    "source cancellation differs from the model Agent",
+                ));
+            }
+        }
         if let Some(receipt) = existing(&tx, caller, origin, &locator)? {
             let HostOperationReceipt::SourceCancel { request_id, job } = receipt else {
                 return Err(Error::Storage("invalid source cancellation receipt"));
@@ -649,6 +792,17 @@ impl SessionStore {
                 job.require_original_alarm(caller, origin)?;
             }
             return Ok((request_id, job));
+        }
+        if let CancelScope::Model(owner, turn) = scope {
+            let agent = agent_owner::AgentKey::new(owner.session_id(), owner.branch_id());
+            if turn_observation::running_actor_in(&tx, agent, turn)? != *caller {
+                return Err(Error::Denied(
+                    "source cancellation differs from the active Turn actor",
+                ));
+            }
+        }
+        if driver.writer_epoch.is_some() {
+            driver.authorize_in(&tx, caller)?;
         }
         let mut row = source_job_read_in(&tx, caller, origin, reference)?
             .ok_or(Error::Denied("source unavailable"))?;
@@ -686,6 +840,9 @@ impl SessionStore {
             agent_owner::AgentKey::new(&s, &b),
             AgentPermission::Control,
         )?;
+        if agent_owner::lifecycle(&c, agent_owner::AgentKey::new(&s, &b))?.0 != "open" {
+            return Ok(None);
+        }
         let due: Option<i64> = db(c.query_row(
             "SELECT MIN(next_check_ms) FROM durable_source_jobs
              WHERE origin_ref=?1 AND state='waiting' AND next_check_ms IS NOT NULL",
@@ -698,10 +855,10 @@ impl SessionStore {
     }
 
     /// Original owner sweep. The trusted host supplies its identity; time is read at the Store.
-    pub fn source_jobs_tick(
+    pub fn source_jobs_tick<'a>(
         &self,
         owner: &PrincipalId,
-        origin: &str,
+        driver: impl Into<crate::AgentStateOrigin<'a>>,
         limit: usize,
     ) -> Result<usize> {
         if !(1..=128).contains(&limit) {
@@ -709,6 +866,8 @@ impl SessionStore {
         }
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let driver = driver.into();
+        let origin = driver.reference;
         let (s, b, _) = authorized_origin_in(&tx, owner, origin)?;
         agent_owner::authorize_permission(
             &tx,
@@ -716,7 +875,13 @@ impl SessionStore {
             agent_owner::AgentKey::new(&s, &b),
             AgentPermission::Control,
         )?;
-        crate::workspace_writer::require_workspace_writer_for_session(&tx, &s)?;
+        let writer = crate::workspace_writer::require_workspace_writer_for_session(&tx, &s)?;
+        if let Some(epoch) = driver.writer_epoch {
+            writer.require_epoch(epoch)?;
+        }
+        if agent_owner::lifecycle(&tx, agent_owner::AgentKey::new(&s, &b))?.0 != "open" {
+            return Ok(0);
+        }
         let refs = {
             let mut q = db(tx.prepare(
                 "SELECT job_ref FROM durable_source_jobs
@@ -765,10 +930,10 @@ impl SessionStore {
     }
 
     /// Scheduler custody. These host-only rows include original grant evidence.
-    pub fn pending_file_source_jobs(
+    pub fn pending_file_source_jobs<'a>(
         &self,
         owner: &PrincipalId,
-        origin: &str,
+        driver: impl Into<crate::AgentStateOrigin<'a>>,
         after_ref: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SourceJob>> {
@@ -777,6 +942,8 @@ impl SessionStore {
         }
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
+        let driver = driver.into();
+        let origin = driver.reference;
         let (s, b, _) = authorized_origin_in(&tx, owner, origin)?;
         agent_owner::authorize_permission(
             &tx,
@@ -784,15 +951,21 @@ impl SessionStore {
             agent_owner::AgentKey::new(&s, &b),
             AgentPermission::Control,
         )?;
+        if agent_owner::lifecycle(&tx, agent_owner::AgentKey::new(&s, &b))?.0 != "open" {
+            return Ok(Vec::new());
+        }
+        let writer = crate::workspace_writer::require_workspace_writer_for_session(&tx, &s)?;
+        if let Some(epoch) = driver.writer_epoch {
+            writer.require_epoch(epoch)?;
+        }
         let mut q = db(tx.prepare(
             "SELECT job_ref FROM durable_source_jobs WHERE origin_ref=?1 AND state='waiting'
-             AND source_binding IS NOT NULL AND job_ref>?2 ORDER BY job_ref LIMIT ?3",
+             AND source_binding IS NOT NULL AND writer_epoch=?4 AND job_ref>?2 ORDER BY job_ref LIMIT ?3",
         ))?;
-        let refs = db(
-            q.query_map(params![origin, after_ref.unwrap_or(""), limit], |r| {
-                r.get::<_, String>(0)
-            }),
-        )?;
+        let refs = db(q.query_map(
+            params![origin, after_ref.unwrap_or(""), limit, writer.writer_epoch],
+            |r| r.get::<_, String>(0),
+        ))?;
         refs.map(|r| row_in(&tx, &db(r)?)?.ok_or(Error::Storage("source Job missing")))
             .collect()
     }

@@ -62,12 +62,13 @@ impl Router {
             .validate()
             .map_err(|_| Error::Denied("invalid directory watch"))?;
         self.register_file_source(
+            &self.live_owner(origin)?,
             caller,
             origin,
             key,
             parent,
-            SourceCondition::Changes(watch.clone()),
-            wake_authority,
+            &SourceCondition::Changes(watch.clone()),
+            wake_authority.map(|wake| aw_store::EventWake::Existing(wake.into())),
         )
     }
 
@@ -85,32 +86,39 @@ impl Router {
             .validate()
             .map_err(|_| Error::Denied("invalid scoped file watch"))?;
         self.register_file_source(
+            &self.live_owner(origin)?,
             caller,
             origin,
             key,
             parent,
-            SourceCondition::File(watch.clone()),
-            wake_authority,
+            &SourceCondition::File(watch.clone()),
+            wake_authority.map(|wake| aw_store::EventWake::Existing(wake.into())),
         )
     }
 
-    fn register_file_source(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn register_file_source(
         &self,
+        live: &LiveOwner,
         caller: &PrincipalId,
         origin: &str,
         key: &str,
         parent: &str,
-        condition: SourceCondition,
-        wake_authority: Option<&str>,
+        condition: &SourceCondition,
+        wake_authority: Option<aw_store::EventWake>,
     ) -> Result<SourceJobRegistration> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (caller, origin, key, parent, condition, wake_authority);
+            let _ = (live, caller, origin, key, parent, condition, wake_authority);
             Err(Error::Denied("native filesystem notifications unavailable"))
         }
         #[cfg(target_os = "linux")]
         {
-            let (live, grant) = self.file_grant(caller, origin)?;
+            let host = live
+                .list_host
+                .as_ref()
+                .ok_or(Error::Denied("file source host unavailable"))?;
+            let grant = linux::current_grant(&self.store, host, caller)?;
             // Check kernel support and path access before accepting new work.
             // A lost receipt is recovered even when its old path has since changed.
             let initial = if self
@@ -118,7 +126,7 @@ impl Router {
                 .host_operation_get(caller, origin, key)?
                 .is_none()
             {
-                match &condition {
+                match condition {
                     SourceCondition::File(watch) => {
                         grant.arm(watch)?;
                         grant.satisfied(watch)?;
@@ -134,32 +142,26 @@ impl Router {
             };
             let handle = live.native_sources.driver()?;
             let (registered, created) = grant.with_authority(|| {
-                self.store.source_job_register_with_status(
+                self.store.host_source_job_register(
                     caller,
-                    origin,
+                    live.source_origin(origin),
                     key,
                     parent,
-                    &condition,
+                    condition,
                     wake_authority,
                     Some(grant.digest()),
                 )
             })?;
-            let row = self
-                .store
-                .source_job_get(caller, origin, &registered.job_ref)?
-                .ok_or(Error::Storage("registered file source is missing"))?;
-            if row.state == aw_store::SourceJobState::Waiting {
-                live.file_watches.start(
-                    &handle,
-                    &self.store,
-                    live.list_host
-                        .as_ref()
-                        .ok_or(Error::Denied("file source host unavailable"))?,
-                    row,
-                    // A concurrent same-key call may have won before we armed.
-                    // Only its original queue proves coverage since acceptance.
-                    if created { initial } else { None },
-                )?;
+            // Reattachment, not replay, owns recovery of an existing monitor.
+            if created {
+                let row = self
+                    .store
+                    .source_job_get(caller, origin, &registered.job_ref)?
+                    .ok_or(Error::Storage("registered file source is missing"))?;
+                if row.state == aw_store::SourceJobState::Waiting {
+                    live.file_watches
+                        .start(&handle, &self.store, host, row, initial)?;
+                }
             }
             Ok(registered)
         }
@@ -243,17 +245,24 @@ mod linux {
     impl Router {
         pub(crate) fn cancel_directory_watch(
             &self,
-            caller: &PrincipalId,
-            origin: &str,
+            store: &SessionStore,
+            context: aw_host::CallContext<'_>,
             key: &aw_control::OperationKey,
             job: &aw_control::SourceJobRef,
             revision: Option<u64>,
         ) -> Result<aw_control::CancelReceipt> {
-            let (live, grant) = self.file_grant(caller, origin)?;
+            let caller = context.caller();
+            let origin = context.current_agent_ref();
+            let live = self.source_owner(store, context)?;
+            let host = live
+                .list_host
+                .as_ref()
+                .ok_or(Error::Denied("file source host unavailable"))?;
+            let grant = current_grant(store, host, caller)?;
             let receipt = grant.with_authority(|| {
-                self.store.cancel_directory_watch(
+                store.cancel_directory_watch(
                     caller,
-                    origin,
+                    live.source_origin(origin),
                     job,
                     key.as_str(),
                     revision,
@@ -287,7 +296,7 @@ mod linux {
             loop {
                 let page = match self.store.pending_file_source_jobs(
                     &self.actor,
-                    origin,
+                    live.source_origin(origin),
                     after.as_deref(),
                     32,
                 ) {

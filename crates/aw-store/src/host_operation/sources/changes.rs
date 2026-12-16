@@ -221,7 +221,12 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let mut row = bound_job(&tx, caller, origin, job, binding)?;
         let (session, _) = agent_owner::key_for_ref(&tx, origin)?;
-        crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+        let epoch: u64 = db(tx.query_row(
+            "SELECT writer_epoch FROM durable_source_jobs WHERE job_ref=?1",
+            [job],
+            |r| r.get(0),
+        ))?;
+        crate::workspace_writer::verify_writer_epoch_for_session(&tx, &session, epoch)?;
         settle(&tx, &mut row, caller, SourceJobState::Failed)?;
         db(tx.commit())?;
         self.signal_event_wake();

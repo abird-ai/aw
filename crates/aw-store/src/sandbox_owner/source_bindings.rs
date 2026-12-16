@@ -18,7 +18,7 @@ mod attachment;
 pub(crate) use attachment::AttachmentBoundary;
 pub use attachment::{
     InspectedSandboxAttachment, PreparedSandboxAttachment, SandboxAttachment,
-    SandboxMaterializationRequest,
+    SandboxAttachmentIntent, SandboxMaterializationRequest,
 };
 mod release;
 pub(crate) use release::SOURCE_RELEASE_PREFIX;
@@ -513,7 +513,6 @@ fn publish_source_change_in(
             Some(actor),
             payload,
         )?;
-        Ok(())
     } else {
         durability::commit_event(
             tx,
@@ -523,8 +522,9 @@ fn publish_source_change_in(
             sandbox,
             Some(actor),
             payload,
-        )
+        )?;
     }
+    super::emit_sources_changed(tx, sandbox, actor, next_rev)
 }
 
 impl SessionStore {
@@ -735,7 +735,7 @@ impl SessionStore {
             SourceChange::Metadata,
         )?;
         let result = super::snapshot_with_sources(&tx, &sandbox)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         drop(final_fence);
         Ok(result)
     }
@@ -893,11 +893,12 @@ pub(crate) fn check_retained_hazards_in(
 fn closed_cleanup_inputs_in(
     store: &SessionStore,
     c: &Connection,
-    actor: &PrincipalId,
+    caller: crate::SourceCaller<'_>,
     key: &super::SandboxKey,
     expected_rev: Option<u64>,
 ) -> Result<(super::SandboxSnapshot, Vec<VersionedSourceBinding>)> {
-    super::authorize_project(c, actor, &key.project, true)?;
+    let actor = caller.actor();
+    super::authorize_project(c, actor, &key.project, false)?;
     let (snapshot, bindings) = closed_retained_in(c, &key.canonical())?;
     if let Some(expected) = expected_rev {
         if bindings.is_empty() {
@@ -922,6 +923,8 @@ fn closed_cleanup_inputs_in(
         }
     }
     if !bindings.is_empty() {
+        let writer = crate::workspace_writer::require_workspace_writer(c, &key.project.project)?;
+        caller.check_writer(&snapshot.project_ref, writer.writer_epoch)?;
         super::require_close_quiescent_in(c, &snapshot, true)?;
         require_unshared_materializations_in(c, &snapshot)?;
         let registry = store.inner.source_drivers.reader()?;
@@ -1005,7 +1008,7 @@ impl SessionStore {
         reconcile: impl FnOnce(&super::SandboxSnapshot, &[VersionedSourceBinding]) -> Result<F>,
     ) -> Result<super::SandboxSnapshot> {
         self.reconcile_closed_sources_with(
-            actor,
+            actor.into(),
             sandbox_ref,
             None,
             |_, _| Ok(()),
@@ -1017,25 +1020,32 @@ impl SessionStore {
     /// claim. Revalidate exact bindings and current writer authority before
     /// claiming any effect; hold the independent guard through settlement.
     /// The optional revision pins fresh cleanup and exact terminal replay.
-    pub fn sandbox_reconcile_closed_sources_fenced<F>(
+    pub fn sandbox_reconcile_closed_sources_fenced<'p, F>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<crate::SourceCaller<'p>>,
         sandbox_ref: &str,
         expected_rev: Option<u64>,
         authorize: impl FnOnce(&super::SandboxSnapshot, &[VersionedSourceBinding]) -> Result<F>,
         reconcile: impl FnOnce(&super::SandboxSnapshot, &[VersionedSourceBinding], &F) -> Result<()>,
     ) -> Result<super::SandboxSnapshot> {
-        self.reconcile_closed_sources_with(actor, sandbox_ref, expected_rev, authorize, reconcile)
+        self.reconcile_closed_sources_with(
+            actor.into(),
+            sandbox_ref,
+            expected_rev,
+            authorize,
+            reconcile,
+        )
     }
 
     fn reconcile_closed_sources_with<F, G>(
         &self,
-        actor: &PrincipalId,
+        caller: crate::SourceCaller<'_>,
         sandbox_ref: &str,
         expected_rev: Option<u64>,
         authorize: impl FnOnce(&super::SandboxSnapshot, &[VersionedSourceBinding]) -> Result<F>,
         reconcile: impl FnOnce(&super::SandboxSnapshot, &[VersionedSourceBinding], &F) -> Result<G>,
     ) -> Result<super::SandboxSnapshot> {
+        let actor = caller.actor();
         if self.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied(
                 "Sandbox retention cleanup requires the exclusive Store owner",
@@ -1052,7 +1062,7 @@ impl SessionStore {
         let (original, bindings) = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction())?;
-            let observation = closed_cleanup_inputs_in(self, &tx, actor, &key, expected_rev)?;
+            let observation = closed_cleanup_inputs_in(self, &tx, caller, &key, expected_rev)?;
             db(tx.commit())?;
             observation
         };
@@ -1069,7 +1079,7 @@ impl SessionStore {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let (current, retained) =
-                closed_cleanup_inputs_in(self, &tx, actor, &key, expected_rev)?;
+                closed_cleanup_inputs_in(self, &tx, caller, &key, expected_rev)?;
             if retained.is_empty() {
                 return Ok(current);
             }
@@ -1124,9 +1134,10 @@ impl SessionStore {
                 Some(actor),
                 serde_json::json!({"sync_scope":"local","aspect":"sources","rev":next_rev}),
             )?;
+            super::emit_sources_changed(&tx, &sandbox, actor, next_rev)?;
             barrier.settle_in(&tx, crate::SourceMutationOutcome::Settled)?;
             let result = super::snapshot_with_sources(&tx, &sandbox)?;
-            db(tx.commit())?;
+            self.commit_and_wake(tx)?;
             Ok(result)
         })();
         if finish.is_err() {

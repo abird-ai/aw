@@ -29,89 +29,23 @@ pub(crate) enum EventInputAdmission {
     PlacementStale,
 }
 
+/// A translated rule may coexist with the original native subscription.
+/// Only the schema owner bridges pending deliveries below the cutover.
+#[derive(Clone, Copy)]
+pub(crate) enum DeliveryRoute<'a> {
+    // A shadow is evidence for deduplication only, never native authority.
+    Native(Option<&'a LegacySubscriptionCompat>),
+    Translated(&'a LegacySubscriptionCompat),
+    Bridge(&'a LegacySubscriptionCompat),
+}
+
 pub(crate) fn admit_subscription_candidate(
     connection: &Connection,
     expected: &StoredSubscription,
     candidate: &EventCandidate,
     preliminary_source: &EventSourceEvidence,
     preliminary_envelope: &EventEnvelope,
-    native_only: bool,
-) -> Result<EventInputAdmission> {
-    admit_subscription_candidate_inner(
-        connection,
-        expected,
-        candidate,
-        preliminary_source,
-        preliminary_envelope,
-        if native_only {
-            LegacyAdmission::Native
-        } else {
-            LegacyAdmission::Automatic
-        },
-    )
-}
-
-pub(crate) fn admit_legacy_shadow_candidate(
-    connection: &Connection,
-    expected: &StoredSubscription,
-    candidate: &EventCandidate,
-    preliminary_source: &EventSourceEvidence,
-    preliminary_envelope: &EventEnvelope,
-) -> Result<EventInputAdmission> {
-    admit_subscription_candidate_inner(
-        connection,
-        expected,
-        candidate,
-        preliminary_source,
-        preliminary_envelope,
-        LegacyAdmission::Forced {
-            allow_pre_cutover: false,
-        },
-    )
-}
-
-pub(crate) fn admit_legacy_bridge_candidate(
-    connection: &Connection,
-    expected: &StoredSubscription,
-    candidate: &EventCandidate,
-    preliminary_source: &EventSourceEvidence,
-    preliminary_envelope: &EventEnvelope,
-) -> Result<EventInputAdmission> {
-    admit_subscription_candidate_inner(
-        connection,
-        expected,
-        candidate,
-        preliminary_source,
-        preliminary_envelope,
-        LegacyAdmission::Forced {
-            allow_pre_cutover: true,
-        },
-    )
-}
-
-pub(crate) fn has_legacy_shadow(
-    connection: &Connection,
-    recipient_ref: &str,
-    subject: &str,
-) -> Result<bool> {
-    Ok(legacy_compat(connection, recipient_ref, subject)?
-        .is_some_and(|compat| compat.shadow_existing))
-}
-
-#[derive(Clone, Copy)]
-enum LegacyAdmission {
-    Native,
-    Automatic,
-    Forced { allow_pre_cutover: bool },
-}
-
-fn admit_subscription_candidate_inner(
-    connection: &Connection,
-    expected: &StoredSubscription,
-    candidate: &EventCandidate,
-    preliminary_source: &EventSourceEvidence,
-    preliminary_envelope: &EventEnvelope,
-    legacy_admission: LegacyAdmission,
+    route: DeliveryRoute<'_>,
 ) -> Result<EventInputAdmission> {
     let Some(current) = event_subscription::subscription_row(
         connection,
@@ -146,42 +80,14 @@ fn admit_subscription_candidate_inner(
         return Ok(EventInputAdmission::PlacementStale);
     }
 
-    let legacy = if matches!(legacy_admission, LegacyAdmission::Native) {
-        None
-    } else {
-        legacy_compat(connection, &current.recipient_ref, &current.subject)?
+    let (legacy, translation) = match route {
+        DeliveryRoute::Native(shadow) => (None, shadow),
+        DeliveryRoute::Translated(rule) | DeliveryRoute::Bridge(rule) => (Some(rule), Some(rule)),
     };
-    let (use_legacy, allow_pre_cutover_legacy) = match legacy_admission {
-        LegacyAdmission::Native => (false, false),
-        LegacyAdmission::Automatic => (
-            legacy
-                .as_ref()
-                .is_some_and(|compat| !compat.shadow_existing),
-            false,
-        ),
-        LegacyAdmission::Forced { allow_pre_cutover } => {
-            if legacy.is_none() {
-                return Err(Error::Storage(
-                    "forced legacy Event admission has no compatibility sidecar",
-                ));
-            }
-            (true, allow_pre_cutover)
-        }
-    };
-    let creator_ref = if use_legacy {
-        &legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state")
-            .legacy_created_by
-    } else {
-        &current.created_by
-    };
+    let creator_ref = legacy.map_or(&current.created_by, |rule| &rule.legacy_created_by);
     let creator = PrincipalId::new(creator_ref.clone())?;
 
-    if use_legacy {
-        let legacy = legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state");
+    if let Some(legacy) = legacy {
         let wake = match crate::agent_job_events::wake_admission_in(
             connection,
             &legacy.legacy_authority_ref,
@@ -275,10 +181,7 @@ fn admit_subscription_candidate_inner(
     {
         return Ok(EventInputAdmission::ProvenDenied);
     }
-    let compare_preliminary = !use_legacy
-        || legacy
-            .as_ref()
-            .is_some_and(|compat| !compat.shadow_existing);
+    let compare_preliminary = !legacy.is_some_and(|compat| compat.shadow_existing);
     if compare_preliminary && source_evidence != *preliminary_source {
         return Ok(EventInputAdmission::AuthorizationUnavailable);
     }
@@ -290,10 +193,8 @@ fn admit_subscription_candidate_inner(
         return Ok(EventInputAdmission::AuthorizationUnavailable);
     }
 
-    if use_legacy {
-        let legacy = legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state");
+    let canonical;
+    let candidate = if let Some(legacy) = legacy {
         let concrete = aw_tools::event_subject::EventSubject::parse(&candidate.subject)
             .map_err(|_| Error::Storage("legacy Event compatibility subject is invalid"))?;
         if candidate.source.reference != legacy.source_ref
@@ -303,30 +204,22 @@ fn admit_subscription_candidate_inner(
                 "legacy Event compatibility subscription escaped its exact rule",
             ));
         }
-        if candidate.event_rev < legacy.cutover_rev && !allow_pre_cutover_legacy {
+        if (candidate.event_rev < legacy.cutover_rev) != matches!(route, DeliveryRoute::Bridge(_)) {
             return Ok(EventInputAdmission::ProvenDenied);
         }
-    }
-
-    let storage_candidate = if use_legacy {
-        let legacy = legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state");
-        canonical_legacy_candidate(
+        canonical = canonical_legacy_candidate(
             connection,
-            &legacy.source_ref,
+            legacy,
             candidate.event_rev,
             &current.recipient_ref,
-            legacy.legacy_generation,
-            &legacy.mode,
         )?
         .ok_or(Error::Storage(
             "legacy Event compatibility revision has no canonical projected Event",
-        ))?
+        ))?;
+        &canonical
     } else {
-        candidate.clone()
+        candidate
     };
-    let candidate = &storage_candidate;
     let storage_source = match event_authority::source_visibility(
         connection,
         &creator,
@@ -367,30 +260,28 @@ fn admit_subscription_candidate_inner(
         envelope.disclosure_manifest.as_deref(),
     )?;
 
-    let delivery_id = if use_legacy {
-        let legacy = legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state");
-        legacy_delivery_id(
-            &legacy.source_ref,
+    // A coalesced wake belongs to the original rule for the canonical
+    // Event, not whichever scanner first encountered that revision.
+    let (subject, generation) = match legacy {
+        Some(rule) => (&candidate.subject, rule.legacy_generation),
+        None => (&current.subject, current.generation),
+    };
+    let same_input = |(recipient, pattern, epoch, event): &(String, String, u64, String)| {
+        recipient == &current.recipient_ref
+            && pattern == subject
+            && *epoch == generation
+            && event == &candidate.event_id
+    };
+    let mut translated_id = None;
+    if let Some(rule) = translation {
+        let id = legacy_delivery_id(
+            &rule.source_ref,
             candidate.event_rev,
             &current.recipient_ref,
-            legacy.legacy_generation,
-            &legacy.mode,
-        )
-    } else {
-        delivery_id(
-            &current.recipient_ref,
-            &current.subject,
-            current.generation,
-            &candidate.event_id,
-        )
-    };
-    if let Some(existing) = existing_delivery(connection, &delivery_id)? {
-        if use_legacy {
-            let legacy = legacy
-                .as_ref()
-                .expect("legacy admission requires compatibility state");
+            rule.legacy_generation,
+            &rule.mode,
+        );
+        if let Some(existing) = existing_delivery(connection, &id)? {
             let compatible: bool = db(connection.query_row(
                 "SELECT EXISTS(
                      SELECT 1 FROM event_legacy_input_compat
@@ -398,12 +289,12 @@ fn admit_subscription_candidate_inner(
                         AND recipient_ref=?4 AND legacy_generation=?5 AND mode=?6
                  )",
                 params![
-                    delivery_id,
-                    legacy.source_ref,
+                    id,
+                    rule.source_ref,
                     candidate.event_rev,
                     current.recipient_ref,
-                    legacy.legacy_generation,
-                    legacy.mode,
+                    rule.legacy_generation,
+                    rule.mode,
                 ],
                 |row| row.get(0),
             ))?;
@@ -412,19 +303,34 @@ fn admit_subscription_candidate_inner(
                     "legacy Event compatibility delivery identity collision",
                 ));
             }
-            return Ok(EventInputAdmission::Deduplicated { delivery_id });
+            // Older openers could record a different scanning subject.
+            // Preserve that receipt; only an exact Input also covers native.
+            if legacy.is_some() || same_input(&existing) {
+                return Ok(EventInputAdmission::Deduplicated { delivery_id: id });
+            }
         }
-        if existing.0 != current.recipient_ref
-            || existing.1 != current.subject
-            || existing.2 != current.generation
-            || existing.3 != candidate.event_id
-        {
+        if legacy.is_some() {
+            translated_id = Some(id);
+        }
+    }
+    let native_id = delivery_id(
+        &current.recipient_ref,
+        subject,
+        generation,
+        &candidate.event_id,
+    );
+    if let Some(existing) = existing_delivery(connection, &native_id)? {
+        if !same_input(&existing) {
             return Err(Error::Storage(
                 "deterministic Event delivery identity collision",
             ));
         }
-        return Ok(EventInputAdmission::Deduplicated { delivery_id });
+        // Never attach a new wake mode to an already accepted native Input.
+        return Ok(EventInputAdmission::Deduplicated {
+            delivery_id: native_id,
+        });
     }
+    let delivery_id = translated_id.unwrap_or(native_id);
 
     let causal_root = envelope
         .causal_root
@@ -500,8 +406,8 @@ fn admit_subscription_candidate_inner(
             recipient_session,
             recipient_branch,
             current.recipient_ref,
-            current.subject,
-            current.generation,
+            subject,
+            generation,
             candidate.event_id,
             candidate.position.get(),
             candidate.source.reference,
@@ -521,10 +427,7 @@ fn admit_subscription_candidate_inner(
             schema_json,
         ],
     ))?;
-    if use_legacy {
-        let legacy = legacy
-            .as_ref()
-            .expect("legacy admission requires compatibility state");
+    if let Some(legacy) = legacy {
         db(connection.execute(
             "INSERT INTO event_legacy_input_compat(
                  delivery_id,source_ref,event_rev,recipient_ref,legacy_generation,mode,created_at
@@ -557,31 +460,31 @@ fn admit_subscription_candidate_inner(
     Ok(EventInputAdmission::Accepted { delivery_id })
 }
 
-#[derive(Clone, Debug)]
-struct LegacySubscriptionCompat {
+pub(crate) struct LegacySubscriptionCompat {
     source_ref: String,
     event_name: String,
-    legacy_generation: u64,
-    mode: String,
+    pub(crate) legacy_generation: u64,
+    pub(crate) mode: String,
     cutover_rev: u64,
-    shadow_existing: bool,
-    legacy_created_by: String,
-    legacy_authority_ref: String,
+    pub(crate) shadow_existing: bool,
+    pub(crate) legacy_created_by: String,
+    pub(crate) legacy_authority_ref: String,
 }
 
 fn canonical_legacy_candidate(
     connection: &Connection,
-    source_ref: &str,
+    rule: &LegacySubscriptionCompat,
     event_rev: u64,
     recipient_ref: &str,
-    legacy_generation: u64,
-    mode: &str,
 ) -> Result<Option<EventCandidate>> {
     let mut query = db(connection.prepare(
-        "SELECT event_name
-         FROM event_legacy_subscription_compat
-         WHERE source_ref=?1 AND recipient_ref=?2
-           AND legacy_generation=?3 AND mode=?4
+        "SELECT event_name,c.subject
+         FROM event_legacy_subscription_compat c
+         JOIN event_subscriptions_current s USING(recipient_ref,subject)
+         WHERE c.source_ref=?1 AND c.recipient_ref=?2
+           AND c.legacy_generation=?3 AND c.mode=?4 AND s.state='active'
+           AND c.legacy_created_by=?5 AND c.legacy_authority_ref=?6 AND c.cutover_rev=?7
+           AND (c.shadow_existing OR c.legacy_generation=s.generation)
          ORDER BY CASE event_name
              WHEN 'result' THEN 0
              WHEN 'settled' THEN 1
@@ -590,35 +493,49 @@ fn canonical_legacy_candidate(
          END,event_name",
     ))?;
     let rows = db(query.query_map(
-        params![source_ref, recipient_ref, legacy_generation, mode],
-        |row| row.get::<_, String>(0),
+        params![
+            rule.source_ref,
+            recipient_ref,
+            rule.legacy_generation,
+            rule.mode,
+            rule.legacy_created_by,
+            rule.legacy_authority_ref,
+            rule.cutover_rev
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ))?;
-    for event_name in rows {
-        let event_name = db(event_name)?;
+    for row in rows {
+        let (event_name, subject) = db(row)?;
         if let Some(candidate) = crate::event_scan::candidate_by_source_revision_name(
             connection,
-            source_ref,
+            &rule.source_ref,
             event_rev,
             &event_name,
         )? {
+            if candidate.subject != subject {
+                return Err(Error::Storage("translated Event subject changed"));
+            }
             return Ok(Some(candidate));
         }
     }
     Ok(None)
 }
 
-fn legacy_compat(
+pub(crate) fn legacy_compat(
     connection: &Connection,
-    recipient_ref: &str,
-    subject: &str,
+    subscription: &StoredSubscription,
 ) -> Result<Option<LegacySubscriptionCompat>> {
     db(connection
         .query_row(
             "SELECT source_ref,event_name,legacy_generation,mode,cutover_rev,
                     shadow_existing,legacy_created_by,legacy_authority_ref
              FROM event_legacy_subscription_compat
-             WHERE recipient_ref=?1 AND subject=?2",
-            params![recipient_ref, subject],
+             WHERE recipient_ref=?1 AND subject=?2 AND (shadow_existing OR legacy_generation=?3)",
+            params![
+                subscription.recipient_ref,
+                subscription.subject,
+                subscription.generation
+            ],
             |row| {
                 Ok(LegacySubscriptionCompat {
                     source_ref: row.get(0)?,

@@ -75,7 +75,7 @@ impl PreparedAgentCancel {
                 "foreground cancellation requires its original Agent",
             ));
         }
-        self.authorize_control_in(c)?;
+        self.authorize_control_in(c, epoch)?;
         db(c.query_row(
             "SELECT r.id FROM web_requests w
              JOIN runs r ON r.id=w.native_run_id AND r.session_id=w.session_id AND r.branch_id=w.branch_id

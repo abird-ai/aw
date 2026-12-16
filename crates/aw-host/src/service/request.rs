@@ -68,6 +68,10 @@ impl ScopedCall<'_> {
         self
     }
 
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     pub(super) fn cancellation(&self) -> Option<&CancellationToken> {
         self.cancellation
     }

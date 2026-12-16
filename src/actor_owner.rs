@@ -36,8 +36,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Canonical typed *host-side* operation vocabulary for an eventual R12
-/// authenticated transport. Deserializing one of these records grants NOTHING:
+/// Typed host operations. Deserializing a request grants nothing:
 /// the bound Service must independently verify owner, epoch, Session, active
 /// Turn and actual Runtime source before any Control effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +92,10 @@ impl ActorOperation {
     /// for unit cases even with deny_unknown_fields. A client may NEVER pass
     /// an ActorKey, owner, source, writer epoch, site or arbitrary grant.
     pub fn from_rpc_value(value: serde_json::Value) -> Result<Self> {
+        Self::parse_rpc(&value)
+    }
+
+    fn parse_rpc(value: &serde_json::Value) -> Result<Self> {
         let object = value.as_object().ok_or(Error::Protocol(
             "Actor RPC operation must be a typed object",
         ))?;
@@ -117,13 +120,50 @@ impl ActorOperation {
                 "Actor RPC operation contains unknown or missing fields",
             ));
         }
-        serde_json::from_value(value)
-            .map_err(|_| Error::Protocol("invalid typed Actor RPC operation"))
+        Self::deserialize(value).map_err(|_| Error::Protocol("invalid typed Actor RPC operation"))
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+/// Only the operation family is checked here. The transport authenticates its
+/// own grant, and the live owner checks the selected branch/site at execution.
+pub struct ActorMetadata(ActorOperation);
+
+impl ActorMetadata {
+    pub fn query(value: &serde_json::Value) -> Result<Self> {
+        match ActorOperation::parse_rpc(value)? {
+            op @ (ActorOperation::QueryInput { .. }
+            | ActorOperation::QueryControl { .. }
+            | ActorOperation::ListControls
+            | ActorOperation::QueryQueue { .. }
+            | ActorOperation::ListQueue
+            | ActorOperation::QueryNotice { .. }
+            | ActorOperation::ListNotices) => Ok(Self(op)),
+            _ => Err(Error::Denied("Actor query requires a metadata read")),
+        }
+    }
+
+    pub fn disposition(value: &serde_json::Value) -> Result<Self> {
+        match ActorOperation::parse_rpc(value)? {
+            op @ (ActorOperation::InspectInput { .. }
+            | ActorOperation::InspectControl { .. }
+            | ActorOperation::DeleteQueue { .. }
+            | ActorOperation::InspectQueue { .. }
+            | ActorOperation::AckNotice { .. }
+            | ActorOperation::InspectNotice { .. }) => Ok(Self(op)),
+            _ => Err(Error::Denied(
+                "Actor operation requires an explicit disposition",
+            )),
+        }
+    }
+
+    pub fn apply(self, owner: &Service) -> Result<serde_json::Value> {
+        owner.operate_bound(self.0).map(public_operation)
+    }
+}
+
+/// Native facts stay available to the trusted owner. Only the public
+/// projection serializes; it cannot reconstruct private admission evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActorOperationResult {
     Input { fact: Box<ActorInputFact> },
     Control { fact: ActorControlFact },
@@ -136,31 +176,86 @@ pub enum ActorOperationResult {
 /// Explicit bounded white-listed public Actor facts; never serialize raw
 /// Input digests, ciphertext refs, process identity or issuer credentials.
 pub fn public_operation(result: ActorOperationResult) -> serde_json::Value {
-    match result {
-        ActorOperationResult::Input { fact } => serde_json::json!({
-            "kind":"input","request_id":fact.admission.request_id,
-            "state":fact.state,"turn_id":fact.admission.turn_id,"note":fact.note,
-        }),
-        ActorOperationResult::Control { fact } => serde_json::json!({
-            "kind":"control","request_id":fact.admission.request_id,
-            "state":fact.state,"action":fact.admission.action,
-            "turn_id":fact.admission.turn_id,"note":fact.note,
-        }),
-        ActorOperationResult::Controls { facts } => serde_json::json!({
-            "kind":"controls","facts":facts.iter().map(|fact|serde_json::json!({
-                "request_id":fact.admission.request_id,"state":fact.state,
-                "action":fact.admission.action,"turn_id":fact.admission.turn_id,
-                "note":fact.note,
-            })).collect::<Vec<_>>(),
-        }),
-        ActorOperationResult::Queue { fact } => serde_json::json!({"kind":"queue","fact":fact}),
-        ActorOperationResult::Queued { facts } => {
-            serde_json::json!({"kind":"queued","facts":facts})
+    result.public_value()
+}
+
+impl Serialize for ActorOperationResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.public_value().serialize(serializer)
+    }
+}
+
+impl ActorOperationResult {
+    fn public_value(&self) -> serde_json::Value {
+        match self {
+            ActorOperationResult::Input { fact } => serde_json::json!({
+                "kind":"input","request_id":fact.admission.request_id,
+                "state":fact.state,"turn_id":fact.admission.turn_id,"note":fact.note,
+            }),
+            ActorOperationResult::Control { fact } => serde_json::json!({
+                "kind":"control","request_id":fact.admission.request_id,
+                "state":fact.state,"action":fact.admission.action,
+                "turn_id":fact.admission.turn_id,"note":fact.note,
+            }),
+            ActorOperationResult::Controls { facts } => serde_json::json!({
+                "kind":"controls","facts":facts.iter().map(|fact|serde_json::json!({
+                    "request_id":fact.admission.request_id,"state":fact.state,
+                    "action":fact.admission.action,"turn_id":fact.admission.turn_id,
+                    "note":fact.note,
+                })).collect::<Vec<_>>(),
+            }),
+            ActorOperationResult::Queue { fact } => serde_json::json!({"kind":"queue","fact":fact}),
+            ActorOperationResult::Queued { facts } => {
+                serde_json::json!({"kind":"queued","facts":facts})
+            }
+            ActorOperationResult::Notice { fact } => {
+                serde_json::json!({"kind":"notice","fact":fact})
+            }
+            ActorOperationResult::Notices { facts } => {
+                serde_json::json!({"kind":"notices","facts":facts})
+            }
         }
-        ActorOperationResult::Notice { fact } => serde_json::json!({"kind":"notice","fact":fact}),
-        ActorOperationResult::Notices { facts } => {
-            serde_json::json!({"kind":"notices","facts":facts})
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptScope<'a> {
+    Owner,
+    Bound(&'a Service),
+}
+
+impl ReceiptScope<'_> {
+    fn includes(self, branch: &str, site: Option<&str>) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Bound(owner) => branch == owner.branch && site.is_none_or(|s| s == owner.site),
         }
+    }
+
+    fn require(self, branch: &str, site: Option<&str>) -> Result<()> {
+        self.includes(branch, site)
+            .then_some(())
+            .ok_or(Error::Denied(
+                "Actor operation targets another branch or site",
+            ))
+    }
+
+    /// Count only the selected rows. Overflow is never a truncated success.
+    fn collect<T>(self, rows: impl Iterator<Item = T>) -> Result<Vec<T>> {
+        const MAX_RPC_FACTS: usize = 128;
+        if matches!(self, Self::Owner) {
+            return Ok(rows.collect());
+        }
+        let facts: Vec<_> = rows.take(MAX_RPC_FACTS + 1).collect();
+        if facts.len() > MAX_RPC_FACTS {
+            return Err(Error::Limit(
+                "Actor RPC list exceeds 128 entries; use exact query",
+            ));
+        }
+        Ok(facts)
     }
 }
 
@@ -301,6 +396,21 @@ impl aw_host::service::InputOwner for Service {
             control.boundary,
             control.text(),
         )
+    }
+
+    fn publish_control<T>(
+        &self,
+        control: &aw_store::AgentInputSendControl,
+        commit: impl FnOnce(&aw_agent_core::AuthoritySegment) -> Result<T>,
+    ) -> std::result::Result<T, (Error, Option<aw_agent_core::AuthoritySegment>)> {
+        self.commit_host_authority_update(
+            control.turn,
+            &control.request_id,
+            control.boundary,
+            control.text(),
+            commit,
+        )
+        .map_err(|error| (error, None))
     }
 
     fn withdraw(
@@ -957,48 +1067,25 @@ impl Service {
             return Err(Error::Denied("participant Control request is invalid"));
         }
         self.verify_rpc_state()?;
-        let payload_sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
-        if let Ok(existing) =
-            self.store
-                .authority_steer_fact(&self.owner, &self.session, request_id)
-        {
-            if existing.request.branch_id != self.branch
-                || existing.request.turn_id != turn_id
-                || existing.request.canonical_target != canonical_target
-                || existing.request.participant.as_ref() != Some(&participant)
-                || existing.payload_sha256 != payload_sha256
-            {
-                return Err(Error::Denied(
-                    "participant Control replay identity reused with changed semantics",
-                ));
-            }
-            return match existing.state {
-                AuthoritySteerState::Accepted | AuthoritySteerState::Applied => Ok(existing),
-                AuthoritySteerState::Prepared | AuthoritySteerState::Unknown => {
-                    Err(Error::Conflict(
-                        "participant Control outcome is unresolved; inspect, do not replay",
-                    ))
-                }
-                AuthoritySteerState::Rejected | AuthoritySteerState::Inspected => Err(
-                    Error::Conflict("participant Control was dispositioned and cannot be replayed"),
-                ),
-            };
-        }
-
-        let prepared = self.store.authority_steer_prepare(
-            &self.owner,
-            AuthoritySteerRequest {
-                request_id: request_id.to_owned(),
-                session_id: self.session.clone(),
-                branch_id: self.branch.clone(),
-                writer_epoch: self.epoch.get(),
-                turn_id,
-                canonical_target: canonical_target.to_owned(),
-                participant: Some(participant.clone()),
-            },
-            text,
-        )?;
         let evidence = participant.authority_segment_evidence()?;
+        let request = AuthoritySteerRequest {
+            request_id: request_id.to_owned(),
+            session_id: self.session.clone(),
+            branch_id: self.branch.clone(),
+            writer_epoch: self.epoch.get(),
+            turn_id,
+            canonical_target: canonical_target.to_owned(),
+            participant: Some(participant),
+        };
+        if let Some(fact) =
+            self.store
+                .participant_control_replay(&self.owner, &request, boundary, text)?
+        {
+            return Ok(fact);
+        }
+        let prepared = self
+            .store
+            .authority_steer_prepare(&self.owner, request, text)?;
         match self.controller.admit_committed_authority_update(
             turn_id,
             boundary,
@@ -1041,10 +1128,8 @@ impl Service {
         }
     }
 
-    /// Host composition seam for an already-authorized staged input Send.
-    /// This owns no policy decision or durable receipt; the staged-input owner
-    /// must prepare durable custody first and later accept the returned segment
-    /// in its final publication transaction.
+    /// Split staging requires external Step exclusion through publication.
+    /// The stock Host uses committed admission instead.
     pub fn stage_host_authority_update(
         &self,
         turn_id: u64,
@@ -1052,23 +1137,27 @@ impl Service {
         boundary: aw_agent_core::AuthorityBoundaryKind,
         text: &str,
     ) -> Result<aw_agent_core::AuthoritySegment> {
+        self.commit_host_authority_update(turn_id, request_id, boundary, text, |segment| {
+            Ok(segment.clone())
+        })
+    }
+
+    fn commit_host_authority_update<T>(
+        &self,
+        turn_id: u64,
+        request_id: &str,
+        boundary: aw_agent_core::AuthorityBoundaryKind,
+        text: &str,
+        commit: impl FnOnce(&aw_agent_core::AuthoritySegment) -> Result<T>,
+    ) -> Result<T> {
         if self.source_execution.is_some() {
             return Err(Error::Denied(
                 "native source Actor does not admit steering or shared authority changes",
             ));
         }
         self.verify_rpc_state()?;
-        match boundary {
-            aw_agent_core::AuthorityBoundaryKind::Steer => self
-                .controller
-                .admit_authority_steer(turn_id, request_id, text),
-            aw_agent_core::AuthorityBoundaryKind::Interrupt => self
-                .controller
-                .admit_authority_interrupt(turn_id, request_id, text),
-            aw_agent_core::AuthorityBoundaryKind::Input => Err(Error::Denied(
-                "host authority update must be steer or interrupt",
-            )),
-        }
+        self.controller
+            .admit_committed_authority_update(turn_id, boundary, request_id, text, None, commit)
     }
 
     pub fn withdraw_host_authority_update(
@@ -1250,90 +1339,175 @@ impl Service {
             }
         }
     }
-    /// One canonical typed owner API; no new listener, request dispatcher,
-    /// provider loop or user-visible CLI parser. The same current SQLite
-    /// writer fence and original session grant apply at each operation.
+    /// Trusted, Session-wide owner API. Transports use the bound scope.
     pub fn operate(&self, op: ActorOperation) -> Result<ActorOperationResult> {
+        self.operate_in(op, ReceiptScope::Owner)
+    }
+
+    /// Check the current Actor and writer on entry and again before disclosure.
+    /// A refusal after a disposition is not permission to repeat it.
+    pub fn operate_bound(&self, op: ActorOperation) -> Result<ActorOperationResult> {
+        self.verify_rpc_state()?;
+        let result = self.operate_in(op, ReceiptScope::Bound(self))?;
+        self.verify_rpc_state()?;
+        Ok(result)
+    }
+
+    fn operate_in(
+        &self,
+        op: ActorOperation,
+        scope: ReceiptScope<'_>,
+    ) -> Result<ActorOperationResult> {
+        let input = |id: &str| -> Result<_> {
+            let fact = self.fact(id)?;
+            scope.require(&fact.admission.branch_id, None)?;
+            Ok(fact)
+        };
+        let control = |id: &str| -> Result<_> {
+            let fact = self.control_fact(id)?;
+            scope.require(&fact.admission.branch_id, None)?;
+            Ok(fact)
+        };
+        let queue = |id: &str| -> Result<_> {
+            let fact = self.queue_fact(id)?;
+            scope.require(&fact.request.branch_id, Some(&fact.request.recipient_site))?;
+            Ok(fact)
+        };
+        let notice = |id: &str| -> Result<_> {
+            let fact = self.notice_fact(id)?;
+            scope.require(&fact.request.branch_id, Some(&fact.request.recipient_site))?;
+            Ok(fact)
+        };
+        // Dispositions must check the original target before entering its
+        // writer. Queries project the very fact that passed the scope check.
+        let bound = matches!(scope, ReceiptScope::Bound(_));
         match op {
             ActorOperation::QueryInput { request_id } => Ok(ActorOperationResult::Input {
-                fact: Box::new(self.fact(&request_id)?),
+                fact: Box::new(input(&request_id)?),
             }),
             ActorOperation::QueryControl { request_id } => Ok(ActorOperationResult::Control {
-                fact: self.control_fact(&request_id)?,
+                fact: control(&request_id)?,
             }),
             ActorOperation::ListControls => Ok(ActorOperationResult::Controls {
-                facts: self.controls()?,
+                facts: scope.collect(
+                    self.controls()?
+                        .into_iter()
+                        .filter(|f| scope.includes(&f.admission.branch_id, None)),
+                )?,
             }),
             ActorOperation::Control {
                 request_id,
                 message_id,
                 action,
-            } => Ok(ActorOperationResult::Control {
-                fact: self.control(request_id, action, message_id)?,
-            }),
-            ActorOperation::InspectInput { request_id, note } => Ok(ActorOperationResult::Input {
-                fact: Box::new(self.store.actor_input_inspect(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                    self.epoch.get(),
-                    &note,
-                )?),
-            }),
+            } => {
+                if bound {
+                    return Err(Error::Denied(
+                        "external Actor Control requires an independently authenticated live-turn driver",
+                    ));
+                }
+                Ok(ActorOperationResult::Control {
+                    fact: self.control(request_id, action, message_id)?,
+                })
+            }
+            ActorOperation::InspectInput { request_id, note } => {
+                if bound {
+                    input(&request_id)?;
+                }
+                Ok(ActorOperationResult::Input {
+                    fact: Box::new(self.store.actor_input_inspect(
+                        &self.owner,
+                        &self.session,
+                        &request_id,
+                        self.epoch.get(),
+                        &note,
+                    )?),
+                })
+            }
             ActorOperation::InspectControl { request_id, note } => {
+                if bound {
+                    control(&request_id)?;
+                }
                 Ok(ActorOperationResult::Control {
                     fact: self.inspect_control(&request_id, &note)?,
                 })
             }
             ActorOperation::QueryQueue { request_id } => Ok(ActorOperationResult::Queue {
-                fact: (&self.queue_fact(&request_id)?).into(),
+                fact: (&queue(&request_id)?).into(),
             }),
             ActorOperation::ListQueue => Ok(ActorOperationResult::Queued {
-                facts: self
-                    .queue_list()?
-                    .iter()
-                    .map(ActorQueueView::from)
-                    .collect(),
+                facts: scope.collect(
+                    self.queue_list()?
+                        .iter()
+                        .filter(|f| {
+                            scope.includes(&f.request.branch_id, Some(&f.request.recipient_site))
+                        })
+                        .map(ActorQueueView::from),
+                )?,
             }),
-            ActorOperation::DeleteQueue { request_id } => Ok(ActorOperationResult::Queue {
-                fact: (&self.store.actor_queue_delete(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                    self.epoch.get(),
-                )?)
-                    .into(),
-            }),
-            ActorOperation::InspectQueue { request_id, note } => Ok(ActorOperationResult::Queue {
-                fact: (&self.store.actor_queue_inspect(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                    self.epoch.get(),
-                    &note,
-                )?)
-                    .into(),
-            }),
+            ActorOperation::DeleteQueue { request_id } => {
+                if bound {
+                    queue(&request_id)?;
+                }
+                Ok(ActorOperationResult::Queue {
+                    fact: (&self.store.actor_queue_delete(
+                        &self.owner,
+                        &self.session,
+                        &request_id,
+                        self.epoch.get(),
+                    )?)
+                        .into(),
+                })
+            }
+            ActorOperation::InspectQueue { request_id, note } => {
+                if bound {
+                    queue(&request_id)?;
+                }
+                Ok(ActorOperationResult::Queue {
+                    fact: (&self.store.actor_queue_inspect(
+                        &self.owner,
+                        &self.session,
+                        &request_id,
+                        self.epoch.get(),
+                        &note,
+                    )?)
+                        .into(),
+                })
+            }
             ActorOperation::QueryNotice { request_id } => Ok(ActorOperationResult::Notice {
-                fact: (&self.notice_fact(&request_id)?).into(),
+                fact: (&notice(&request_id)?).into(),
             }),
             ActorOperation::ListNotices => Ok(ActorOperationResult::Notices {
-                facts: self.notices()?.iter().map(ActorNoticeView::from).collect(),
+                facts: scope.collect(
+                    self.notices()?
+                        .iter()
+                        .filter(|f| {
+                            scope.includes(&f.request.branch_id, Some(&f.request.recipient_site))
+                        })
+                        .map(ActorNoticeView::from),
+                )?,
             }),
             ActorOperation::AckNotice {
                 request_id,
                 revision,
-            } => Ok(ActorOperationResult::Notice {
-                fact: (&self.store.actor_notice_ack_read(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                    self.epoch.get(),
-                    revision,
-                )?)
-                    .into(),
-            }),
+            } => {
+                if bound {
+                    notice(&request_id)?;
+                }
+                Ok(ActorOperationResult::Notice {
+                    fact: (&self.store.actor_notice_ack_read(
+                        &self.owner,
+                        &self.session,
+                        &request_id,
+                        self.epoch.get(),
+                        revision,
+                    )?)
+                        .into(),
+                })
+            }
             ActorOperation::InspectNotice { request_id, note } => {
+                if bound {
+                    notice(&request_id)?;
+                }
                 Ok(ActorOperationResult::Notice {
                     fact: (&self.store.actor_notice_inspect(
                         &self.owner,
@@ -1513,107 +1687,6 @@ impl Service {
         )
     }
 
-    /// AW-P6-9C owning-host operation gate. Unlike the internal same-owner
-    /// metadata SDK, a transport may see only the currently *selected* branch
-    /// and site. Recheck original Actor generation/Envelope and SQLite writer
-    /// for EVERY frame; caller-supplied ActorKey/site/epoch never authorizes.
-    pub fn operate_bound(&self, op: ActorOperation) -> Result<ActorOperationResult> {
-        self.store
-            .actor_input_writer_fence(&self.owner, &self.session, self.epoch.get())?;
-        self.controller.verify_current_binding()?;
-        let target = match &op {
-            ActorOperation::QueryInput { request_id }
-            | ActorOperation::InspectInput { request_id, .. } => {
-                let fact = self.fact(request_id)?;
-                (fact.admission.branch_id == self.branch).then_some(())
-            }
-            ActorOperation::QueryControl { request_id }
-            | ActorOperation::InspectControl { request_id, .. } => {
-                let fact = self.control_fact(request_id)?;
-                (fact.admission.branch_id == self.branch).then_some(())
-            }
-            ActorOperation::QueryQueue { request_id }
-            | ActorOperation::DeleteQueue { request_id }
-            | ActorOperation::InspectQueue { request_id, .. } => {
-                let fact = self.queue_fact(request_id)?;
-                (fact.request.branch_id == self.branch && fact.request.recipient_site == self.site)
-                    .then_some(())
-            }
-            ActorOperation::QueryNotice { request_id }
-            | ActorOperation::AckNotice { request_id, .. }
-            | ActorOperation::InspectNotice { request_id, .. } => {
-                let fact = self.notice_fact(request_id)?;
-                (fact.request.branch_id == self.branch && fact.request.recipient_site == self.site)
-                    .then_some(())
-            }
-            ActorOperation::ListControls
-            | ActorOperation::ListQueue
-            | ActorOperation::ListNotices => Some(()),
-            // stdio serial processing cannot Control a concurrently active
-            // Agent Turn. Do not pretend that replayable/future Controls exist.
-            ActorOperation::Control { .. } => return Err(Error::Denied(
-                "external Actor Control requires an independently authenticated live-turn driver",
-            )),
-        };
-        if target.is_none() {
-            return Err(Error::Denied(
-                "Actor operation targets another branch or site",
-            ));
-        }
-        // Do not emit unbounded historical metadata on a shared transport.
-        // Never silently truncate or pretend to provide exhaustive results;
-        // callers can use exact request-ID queries until paged scans are
-        // explicitly implemented with stable writer/audit cursors.
-        const MAX_RPC_FACTS: usize = 128;
-        match self.operate(op)? {
-            ActorOperationResult::Controls { facts } => {
-                let facts: Vec<_> = facts
-                    .into_iter()
-                    .filter(|f| f.admission.branch_id == self.branch)
-                    .collect();
-                if facts.len() > MAX_RPC_FACTS {
-                    return Err(Error::Limit(
-                        "Actor Control RPC list exceeds 128 entries; use exact query",
-                    ));
-                }
-                Ok(ActorOperationResult::Controls { facts })
-            }
-            ActorOperationResult::Queued { .. } => {
-                let facts: Vec<_> = self
-                    .queue_list()?
-                    .iter()
-                    .filter(|f| {
-                        f.request.branch_id == self.branch && f.request.recipient_site == self.site
-                    })
-                    .map(ActorQueueView::from)
-                    .collect();
-                if facts.len() > MAX_RPC_FACTS {
-                    return Err(Error::Limit(
-                        "Actor queue RPC list exceeds 128 entries; use exact query",
-                    ));
-                }
-                Ok(ActorOperationResult::Queued { facts })
-            }
-            ActorOperationResult::Notices { .. } => {
-                let facts: Vec<_> = self
-                    .notices()?
-                    .iter()
-                    .filter(|f| {
-                        f.request.branch_id == self.branch && f.request.recipient_site == self.site
-                    })
-                    .map(ActorNoticeView::from)
-                    .collect();
-                if facts.len() > MAX_RPC_FACTS {
-                    return Err(Error::Limit(
-                        "Actor Notice RPC list exceeds 128 entries; use exact query",
-                    ));
-                }
-                Ok(ActorOperationResult::Notices { facts })
-            }
-            result => Ok(result),
-        }
-    }
-
     /// Metadata-only binding for signed-MachineLink peer guard. Remote peers
     /// never choose or mutate these values. Actual Agent authority remains
     /// the one host-created Runtime Actor and the current SQLite writer.
@@ -1733,7 +1806,10 @@ impl Service {
     /// jobs_* control receipt. It deliberately does not require an active Turn:
     /// new effects call verify_model_observation afterwards, while exact replay
     /// can recover a factual receipt after settlement without re-execution.
-    fn verify_jobs_context_identity(&self, ctx: &aw_agent_core::ToolContext) -> Result<()> {
+    fn verify_jobs_context_identity<'a>(
+        &self,
+        ctx: &'a aw_agent_core::ToolContext,
+    ) -> Result<&'a aw_agent_core::AgentExecutionBinding> {
         self.verify_rpc_state()?;
         let binding = ctx
             .execution_owner
@@ -1757,7 +1833,7 @@ impl Service {
                 "jobs control identity/source/site/Session differs from bound owner",
             ));
         }
-        Ok(())
+        Ok(binding)
     }
 
     /// AW-P6-9D2A: exactly one *new future* queue Input per original
@@ -1834,230 +1910,6 @@ impl Service {
         )?;
         self.verify_model_observation(ctx)?;
         Ok(view)
-    }
-
-    /// Trusted host steer, not model jobs_send. Encrypt the text and
-    /// commit immutable Prepared before Runtime staging. Accepted commits
-    /// only after the exact pending AuthoritySegment exists in the live owner.
-    pub fn jobs_steer_text(
-        &self,
-        ctx: &aw_agent_core::ToolContext,
-        canonical_target: &str,
-        expected_revision: Option<u64>,
-        text: &str,
-    ) -> Result<AuthoritySteerFact> {
-        if self.source_execution.is_some() {
-            return Err(Error::Denied(
-                "native source Actor does not admit steer/interrupt",
-            ));
-        }
-        self.jobs_authority_update_text(
-            ctx,
-            canonical_target,
-            expected_revision,
-            text,
-            aw_agent_core::AuthorityBoundaryKind::Steer,
-        )
-    }
-
-    /// Interrupt redirects at the earliest *factual* safe boundary. It never
-    /// drops an in-flight paid/provider or external effect merely to appear
-    /// immediate; already-started work must receipt before the new segment.
-    pub fn jobs_interrupt_text(
-        &self,
-        ctx: &aw_agent_core::ToolContext,
-        canonical_target: &str,
-        expected_revision: Option<u64>,
-        text: &str,
-    ) -> Result<AuthoritySteerFact> {
-        if self.source_execution.is_some() {
-            return Err(Error::Denied(
-                "native source Actor does not admit steer/interrupt",
-            ));
-        }
-        self.jobs_authority_update_text(
-            ctx,
-            canonical_target,
-            expected_revision,
-            text,
-            aw_agent_core::AuthorityBoundaryKind::Interrupt,
-        )
-    }
-
-    fn jobs_authority_update_text(
-        &self,
-        ctx: &aw_agent_core::ToolContext,
-        canonical_target: &str,
-        expected_revision: Option<u64>,
-        text: &str,
-        boundary: aw_agent_core::AuthorityBoundaryKind,
-    ) -> Result<AuthoritySteerFact> {
-        if !matches!(
-            boundary,
-            aw_agent_core::AuthorityBoundaryKind::Steer
-                | aw_agent_core::AuthorityBoundaryKind::Interrupt
-        ) {
-            return Err(Error::Denied("invalid same-Turn authority update kind"));
-        }
-        self.verify_jobs_context_identity(ctx)?;
-        if text.is_empty()
-            || text.len() > 64 * 1024
-            || text.contains('\0')
-            || text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        {
-            return Err(Error::Denied(
-                "same-Turn jobs_send update must be bounded safe text",
-            ));
-        }
-        if canonical_target.is_empty()
-            || canonical_target.len() > 1024
-            || !canonical_target.is_ascii()
-            || canonical_target.chars().any(char::is_control)
-        {
-            return Err(Error::Denied("invalid same-Turn jobs_send target"));
-        }
-
-        let mut id_hash = Sha256::new();
-        id_hash.update(match boundary {
-            aw_agent_core::AuthorityBoundaryKind::Steer => {
-                b"aw-jobs-send-agent-steer-v1\0".as_slice()
-            }
-            aw_agent_core::AuthorityBoundaryKind::Interrupt => {
-                b"aw-jobs-send-agent-interrupt-v1\0".as_slice()
-            }
-            aw_agent_core::AuthorityBoundaryKind::Input => unreachable!("checked above"),
-        });
-        for part in [
-            self.session.as_bytes(),
-            self.branch.as_bytes(),
-            ctx.actor.as_str().as_bytes(),
-            &ctx.turn_id.to_be_bytes(),
-            ctx.call_id.as_bytes(),
-            canonical_target.as_bytes(),
-        ] {
-            id_hash.update((part.len() as u64).to_be_bytes());
-            id_hash.update(part);
-        }
-        let request_id = format!(
-            "{}_{:x}",
-            if boundary == aw_agent_core::AuthorityBoundaryKind::Steer {
-                "js"
-            } else {
-                "ji"
-            },
-            id_hash.finalize()
-        );
-        let payload_sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
-
-        if let Ok(existing) =
-            self.store
-                .authority_steer_fact(&self.owner, &self.session, &request_id)
-        {
-            if existing.request.branch_id != self.branch
-                || existing.request.turn_id != ctx.turn_id
-                || existing.request.canonical_target != canonical_target
-                || existing.payload_sha256 != payload_sha256
-            {
-                return Err(Error::Denied(
-                    "jobs_send authority-update replay identity reused with changed semantics",
-                ));
-            }
-            return match existing.state {
-                AuthoritySteerState::Accepted | AuthoritySteerState::Applied => Ok(existing),
-                AuthoritySteerState::Prepared | AuthoritySteerState::Unknown => {
-                    Err(Error::Conflict(
-                        "jobs_send authority-update outcome is unresolved; inspect, do not replay",
-                    ))
-                }
-                AuthoritySteerState::Rejected | AuthoritySteerState::Inspected => {
-                    Err(Error::Conflict(
-                        "jobs_send authority update was dispositioned and cannot be replayed",
-                    ))
-                }
-            };
-        }
-
-        self.verify_model_observation(ctx)?;
-        self.require_model_tool_grant("jobs_send", &aw_agent_core::ToolEffect::Control)?;
-        let current_revision =
-            self.store
-                .agent_public_revision(&self.owner, &self.session, &self.branch)?;
-        if expected_revision.is_some_and(|revision| revision != current_revision) {
-            return Err(Error::Conflict("stale Agent revision"));
-        }
-        let prepared = self.store.authority_steer_prepare(
-            &self.owner,
-            AuthoritySteerRequest {
-                request_id: request_id.clone(),
-                session_id: self.session.clone(),
-                branch_id: self.branch.clone(),
-                writer_epoch: self.epoch.get(),
-                turn_id: ctx.turn_id,
-                canonical_target: canonical_target.to_owned(),
-                participant: None,
-            },
-            text,
-        )?;
-
-        let staged = match boundary {
-            aw_agent_core::AuthorityBoundaryKind::Steer => {
-                self.controller
-                    .admit_authority_steer(ctx.turn_id, &request_id, text)
-            }
-            aw_agent_core::AuthorityBoundaryKind::Interrupt => self
-                .controller
-                .admit_authority_interrupt(ctx.turn_id, &request_id, text),
-            aw_agent_core::AuthorityBoundaryKind::Input => unreachable!("checked above"),
-        };
-        let segment = match staged {
-            Ok(segment) => segment,
-            Err(error) => {
-                let _ = self.store.authority_steer_reject_prepared(
-                    &self.owner,
-                    &prepared,
-                    "live Runtime rejected authority update before admission",
-                );
-                return Err(error);
-            }
-        };
-
-        let accepted = match self
-            .store
-            .authority_steer_accept(&self.owner, &prepared, &segment)
-        {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                let withdrawn = self.controller.discard_authority_steer(
-                    ctx.turn_id,
-                    &request_id,
-                    segment.fingerprint,
-                );
-                if withdrawn.is_ok() {
-                    let _ = self.store.authority_steer_reject_prepared(
-                        &self.owner,
-                        &prepared,
-                        "durable accept failed; exact Runtime authority update withdrawn",
-                    );
-                } else {
-                    if let Ok(mut state) = self.state.lock() {
-                        state.poisoned = true;
-                    }
-                    let _ = self.store.authority_steer_mark_unknown(
-                        &self.owner,
-                        &prepared,
-                        "durable accept failed and Runtime authority-update withdrawal was uncertain",
-                    );
-                }
-                return Err(error);
-            }
-        };
-        // Post-commit revocation makes this Tool attempt uncertain, but the
-        // accepted durable steer remains the sole custody fact and is never
-        // automatically staged under another request identity.
-        self.verify_model_observation(ctx)?;
-        Ok(accepted)
     }
 
     /// Parent/child Agent continuation uses a separate gate from self-control:
@@ -3394,12 +3246,14 @@ impl Service {
         target_turn: u64,
         expected_revision: Option<u64>,
     ) -> Result<ActorControlFact> {
-        self.verify_jobs_context_identity(ctx)?;
+        let binding = self.verify_jobs_context_identity(ctx)?;
         if target_turn != ctx.turn_id
-            || canonical_target.is_empty()
             || canonical_target.len() > 1024
-            || !canonical_target.is_ascii()
-            || canonical_target.chars().any(char::is_control)
+            || canonical_target != format!("{}/t:{target_turn}", binding.canonical_ref())
+            || self
+                .store
+                .agent_execution_binding(&self.owner, binding.canonical_ref())?
+                != *binding
         {
             return Err(Error::Denied(
                 "jobs_cancel requires this owner's exact active Turn",
@@ -3443,11 +3297,8 @@ impl Service {
 
         self.verify_model_observation(ctx)?;
         self.require_model_tool_grant("jobs_cancel", &aw_agent_core::ToolEffect::Control)?;
-        let current_revision =
-            self.store
-                .agent_public_revision(&self.owner, &self.session, &self.branch)?;
-        if expected_revision.is_some_and(|revision| revision != current_revision) {
-            return Err(Error::Conflict("stale Agent revision"));
+        if let Some(gate) = &ctx.live_step_gate {
+            gate.allow_tool("jobs_cancel", &ctx.source, &ctx.effect)?;
         }
         let sender = label(self.actor);
         let message_id = self.store.actor_control_next_message_id(
@@ -3461,6 +3312,7 @@ impl Service {
             ActorControlAction::CancelTurn,
             message_id,
             Some(target_turn),
+            expected_revision,
         )
     }
 
@@ -3521,6 +3373,36 @@ impl Service {
         }
         self.change.notify_waiters();
         result
+    }
+
+    /// Retire only this closing Agent's unclaimed Queue entries. The owner
+    /// list spans every branch; claimed and accepted work keeps its custody.
+    pub fn retire_pending_inputs_for_close(&self) -> Result<()> {
+        if self
+            .store
+            .branch_agent_snapshot(&self.owner, &self.session, &self.branch)?
+            .lifecycle
+            != aw_store::AgentLifecycle::Closing
+        {
+            return Err(Error::Conflict("Agent close has not been admitted"));
+        }
+        for fact in self.queue_list()? {
+            if fact.state != aw_store::QueueState::Pending
+                || !fact.outstanding_on(&self.session, &self.branch)
+            {
+                continue;
+            }
+            let id = fact.request.request_id;
+            self.store
+                .actor_queue_delete(&self.owner, &self.session, &id, self.epoch.get())?;
+            if id.starts_with("jc_") {
+                // Failed release can leak continuation capacity, never rearm it.
+                let _ = self
+                    .store
+                    .cancel_delegation_continuation(&self.owner, &self.session, &id);
+            }
+        }
+        Ok(())
     }
 
     /// Trusted host lifecycle cancellation for the exact current Turn.
@@ -3617,6 +3499,7 @@ impl Service {
             ActorControlAction::CancelTurn,
             message_id,
             Some(input.turn_id),
+            None,
         )
         .map(Some)
     }
@@ -3674,7 +3557,7 @@ impl Service {
         action: ActorControlAction,
         message_id: u64,
     ) -> Result<ActorControlFact> {
-        self.control_at_turn(request_id.into(), action, message_id, None)
+        self.control_at_turn(request_id.into(), action, message_id, None, None)
     }
 
     fn control_at_turn(
@@ -3683,6 +3566,7 @@ impl Service {
         action: ActorControlAction,
         message_id: u64,
         target_turn: Option<u64>,
+        expected_revision: Option<u64>,
     ) -> Result<ActorControlFact> {
         let mut state = self
             .state
@@ -3690,7 +3574,11 @@ impl Service {
             .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
         let admission =
             self.control_admission(&state, request_id, action, Some(message_id), target_turn)?;
-        let prepared = self.store.actor_control_prepare(&self.owner, admission)?;
+        let prepared = self.store.actor_control_prepare_at_revision(
+            &self.owner,
+            admission,
+            expected_revision,
+        )?;
         self.deliver_control(&mut state, prepared)
     }
 
@@ -5808,16 +5696,22 @@ mod tests {
                 "bob-control-1",
             )
             .unwrap();
-        let bob_accepted = owner
-            .submit_participant_control(
-                bob_evidence,
-                aw_agent_core::AuthorityBoundaryKind::Steer,
+        let submit_bob = |boundary| {
+            owner.submit_participant_control(
+                bob_evidence.clone(),
+                boundary,
                 1,
                 "bob-control-1",
                 &canonical_turn,
                 "bob steer",
             )
-            .unwrap();
+        };
+        let bob_accepted = submit_bob(aw_agent_core::AuthorityBoundaryKind::Steer).unwrap();
+        // The encrypted acceptance alone cannot establish which verb ran.
+        assert!(matches!(
+            submit_bob(aw_agent_core::AuthorityBoundaryKind::Interrupt),
+            Err(Error::Conflict(_))
+        ));
         assert_eq!(bob_accepted.state, AuthoritySteerState::Accepted);
         assert_eq!(bob_accepted.segment_ordinal, Some(2));
         assert_eq!(
@@ -6113,6 +6007,14 @@ mod tests {
             .authority_steer_fact(&alice, &session_id, "carol-control-1")
             .unwrap();
         assert_eq!(bob_applied.state, AuthoritySteerState::Applied);
+        assert_eq!(
+            submit_bob(aw_agent_core::AuthorityBoundaryKind::Steer).unwrap(),
+            bob_applied
+        );
+        assert!(matches!(
+            submit_bob(aw_agent_core::AuthorityBoundaryKind::Interrupt),
+            Err(Error::Denied(_))
+        ));
         assert_eq!(carol_applied.state, AuthoritySteerState::Applied);
         assert_eq!(bob_applied.segment_ordinal, Some(2));
         assert_eq!(carol_applied.segment_ordinal, Some(3));
@@ -6441,12 +6343,12 @@ mod tests {
             "Notify does not execute Agent/model"
         );
         assert!(
-            matches!(f.owner.operate(ActorOperation::ListNotices).unwrap(),
+            matches!(f.owner.operate_bound(ActorOperation::ListNotices).unwrap(),
             ActorOperationResult::Notices { facts } if facts.len()==1 && facts[0].state==ActorNoticeState::Accepted)
         );
         let public = serde_json::to_string(
             &f.owner
-                .operate(ActorOperation::QueryNotice {
+                .operate_bound(ActorOperation::QueryNotice {
                     request_id: "child_notice_1".into(),
                 })
                 .unwrap(),
@@ -6763,6 +6665,16 @@ mod tests {
             assert_eq!(rows[0].admission.request_id, "cancel_4");
             assert_eq!(rows[1].admission.request_id, "freeze_2");
             assert_eq!(rows[2].admission.request_id, "resume_3");
+            let controls = owner.operate_bound(ActorOperation::ListControls).unwrap();
+            let public = serde_json::to_value(&controls).unwrap();
+            assert_eq!(public, public_operation(controls));
+            assert_eq!(
+                public["facts"][0],
+                serde_json::json!({
+                    "request_id":"cancel_4", "action":"cancel_turn", "turn_id":1,
+                    "state":"applied", "note":cancelled.note,
+                })
+            );
             assert!(rows
                 .iter()
                 .all(|fact| fact.state == ActorControlState::Applied));
@@ -6901,11 +6813,22 @@ mod tests {
                 action: ActorControlAction::CancelTurn
             })
             .is_err());
-        let encoded = serde_json::to_string(&query).unwrap();
-        assert!(encoded.contains("settled"));
-        assert!(
-            !encoded.contains("once"),
-            "bounded typed result must never export raw private prompt"
+        let public = serde_json::to_value(&query).unwrap();
+        assert_eq!(
+            public,
+            serde_json::json!({
+                "kind":"input", "request_id":"op1", "turn_id":1,
+                "state":"settled", "note":f.owner.fact("op1").unwrap().note,
+            })
+        );
+        let request = serde_json::json!({"op":"query_input","request_id":"op1"});
+        assert!(ActorMetadata::disposition(&request).is_err());
+        assert_eq!(
+            ActorMetadata::query(&request)
+                .unwrap()
+                .apply(&f.owner)
+                .unwrap(),
+            public
         );
     }
 
@@ -7021,6 +6944,84 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn close_retires_only_its_branch_and_preserves_accepted_custody() {
+        use aw_store::{AgentLifecycle, QueueState};
+        let temp = PrivateTemp::new();
+        let f = setup_with_store(None, SessionStore::open(&temp.0).unwrap());
+        let owner = &f.owner;
+        let actor = &owner.owner;
+        let before = f
+            .store
+            .branch_agent_snapshot(actor, &owner.session, &owner.branch)
+            .unwrap();
+        let sibling = f
+            .store
+            .fork(actor, &owner.session, "sibling", &before.history_head)
+            .unwrap();
+        let enqueue = |id, message_id| {
+            let mut message = input(owner, message_id, 1, "do not dispatch");
+            message.turn = TurnTarget::Auto;
+            owner.enqueue(&f.agent, id, message).unwrap()
+        };
+        enqueue("accepted", 1);
+        owner.admit_next_queued(&f.agent).unwrap().unwrap();
+        let pending = enqueue("pending", 3);
+        let other = f
+            .store
+            .actor_queue_enqueue_minted(
+                actor,
+                ActorQueueRequest {
+                    request_id: "sibling".into(),
+                    branch_id: sibling.id,
+                    message_id: 0,
+                    ..pending.request
+                },
+                "keep the sibling",
+            )
+            .unwrap();
+        let target = &before.canonical_ref;
+        let finish = || f.store.agent_finish_close(actor, target);
+        let closing = f.store.agent_request_close(actor, target, None).unwrap();
+        owner.retire_pending_inputs_for_close().unwrap();
+        assert_eq!(
+            owner.queue_fact("pending").unwrap().state,
+            QueueState::Deleted
+        );
+        assert_eq!(owner.queue_fact("sibling").unwrap(), other);
+        assert_eq!(
+            owner.queue_fact("accepted").unwrap().state,
+            QueueState::Accepted
+        );
+        assert!(matches!(finish(), Err(Error::Conflict(_))));
+        let inspect = || {
+            f.store.actor_queue_inspect(
+                actor,
+                &owner.session,
+                "accepted",
+                owner.epoch.get(),
+                "checked original withdrawal",
+            )
+        };
+        assert!(inspect().is_err());
+        owner
+            .cancel_active_turn_for_agent_close(closing.rev)
+            .unwrap();
+        assert_eq!(
+            owner
+                .fact(&queued_input_request_id(&owner.session, "accepted"))
+                .unwrap()
+                .state,
+            InputAdmissionState::Rejected
+        );
+        assert!(matches!(finish(), Err(Error::Conflict(_))));
+        assert_eq!(inspect().unwrap().state, QueueState::Inspected);
+        assert_eq!(finish().unwrap().lifecycle, AgentLifecycle::Closed);
+        assert_eq!(owner.queue_fact("sibling").unwrap(), other);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pending_queue_edits_are_cas_fenced_and_private_delete_unlinks_payload() {
         let temp = PrivateTemp::new();
         let f = setup_with_store(None, SessionStore::open(&temp.0).unwrap());
@@ -7080,14 +7081,45 @@ mod tests {
         let mut other = input(&f.owner, 3, 1, "private pending deletion");
         other.turn = TurnTarget::Auto;
         let pending = f.owner.enqueue(&f.agent, "to_delete", other).unwrap();
-        let deleted = f
-            .owner
-            .operate(ActorOperation::DeleteQueue {
-                request_id: "to_delete".into(),
-            })
+        // Same Session and branch, different recipient. The trusted owner
+        // retains the fact, but neither bound observation nor deletion can use it.
+        let other = f
+            .store
+            .actor_queue_enqueue_minted(
+                &f.owner.owner,
+                ActorQueueRequest {
+                    request_id: "elsewhere".into(),
+                    recipient_site: "other-site".into(),
+                    message_id: 0,
+                    ..pending.request.clone()
+                },
+                "private sibling",
+            )
             .unwrap();
-        assert!(matches!(deleted,ActorOperationResult::Queue{fact}
-            if fact.state==aw_store::QueueState::Deleted));
+        let list = ActorMetadata::query(&serde_json::json!({"op":"list_queue"}))
+            .unwrap()
+            .apply(&f.owner)
+            .unwrap();
+        assert_eq!(list["facts"].as_array().unwrap().len(), 2);
+        assert!(!list.to_string().contains("elsewhere"));
+        let delete = |id| serde_json::json!({"op":"delete_queue","request_id":id});
+        assert!(ActorMetadata::query(&delete("to_delete")).is_err());
+        assert!(ActorMetadata::disposition(&delete("elsewhere"))
+            .unwrap()
+            .apply(&f.owner)
+            .is_err());
+        assert!(f
+            .owner
+            .operate_bound(ActorOperation::QueryQueue {
+                request_id: "elsewhere".into(),
+            })
+            .is_err());
+        assert_eq!(f.owner.queue_fact("elsewhere").unwrap(), other);
+        let deleted = ActorMetadata::disposition(&delete("to_delete"))
+            .unwrap()
+            .apply(&f.owner)
+            .unwrap();
+        assert_eq!(deleted["fact"]["state"], "deleted");
         assert!(!f
             .store
             .local_secret_store()
@@ -9142,26 +9174,6 @@ mod tests {
         }
     }
 
-    fn steer_request_control_grant() -> aw_agent_kernel::envelope::ExactGrant {
-        aw_agent_kernel::envelope::ExactGrant {
-            name: "steer_request".into(),
-            kind: aw_agent_kernel::capability::SourceKind::Host,
-            source: "trusted-host".into(),
-            source_epoch: 1,
-            effect: aw_agent_kernel::capability::Effect::Control,
-        }
-    }
-
-    fn interrupt_request_control_grant() -> aw_agent_kernel::envelope::ExactGrant {
-        aw_agent_kernel::envelope::ExactGrant {
-            name: "interrupt_request".into(),
-            kind: aw_agent_kernel::capability::SourceKind::Host,
-            source: "trusted-host".into(),
-            source_epoch: 1,
-            effect: aw_agent_kernel::capability::Effect::Control,
-        }
-    }
-
     fn jobs_cancel_control_grant() -> aw_agent_kernel::envelope::ExactGrant {
         aw_agent_kernel::envelope::ExactGrant {
             name: "jobs_cancel".into(),
@@ -9754,7 +9766,6 @@ mod tests {
 
     struct DurableSteerProvider {
         calls: Arc<AtomicUsize>,
-        request_tool: &'static str,
     }
     impl Provider for DurableSteerProvider {
         fn supports_tools(&self) -> bool {
@@ -9787,9 +9798,9 @@ mod tests {
                             },
                         },
                         tool_calls: vec![ToolCall {
-                            id: "authority-update-call-1".into(),
-                            name: self.request_tool.into(),
-                            arguments: serde_json::json!({"text":"replace"}),
+                            id: "read-1".into(),
+                            name: "owner_only".into(),
+                            arguments: serde_json::json!({}),
                         }],
                         ..Default::default()
                     });
@@ -9813,89 +9824,6 @@ mod tests {
                     },
                     ..Default::default()
                 })
-            })
-        }
-    }
-
-    struct AuthorityUpdateRequestTool {
-        owner: Service,
-        accepted: Arc<Mutex<Option<AuthoritySteerFact>>>,
-        boundary: aw_agent_core::AuthorityBoundaryKind,
-    }
-    impl AuthorityUpdateRequestTool {
-        fn name(&self) -> &'static str {
-            match self.boundary {
-                aw_agent_core::AuthorityBoundaryKind::Steer => "steer_request",
-                aw_agent_core::AuthorityBoundaryKind::Interrupt => "interrupt_request",
-                aw_agent_core::AuthorityBoundaryKind::Input => "invalid_input_request",
-            }
-        }
-    }
-    impl Tool for AuthorityUpdateRequestTool {
-        fn spec(&self) -> ToolSpec {
-            ToolSpec {
-                name: self.name().into(),
-                description: "test-only same-Turn authority update request".into(),
-                parameters: serde_json::json!({
-                    "type":"object",
-                    "properties":{"text":{"type":"string"}},
-                    "required":["text"],
-                    "additionalProperties":false
-                }),
-                effect: ToolEffect::Control,
-            }
-        }
-        fn validate(&self, arguments: &serde_json::Value) -> Result<()> {
-            if self.boundary == aw_agent_core::AuthorityBoundaryKind::Input {
-                return Err(Error::Denied("Input is not a same-Turn update"));
-            }
-            let object = arguments
-                .as_object()
-                .ok_or(Error::Denied("authority-update fixture needs object"))?;
-            if object.len() != 1
-                || object
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|text| text != "replace")
-            {
-                return Err(Error::Denied("invalid authority-update fixture text"));
-            }
-            Ok(())
-        }
-        fn execute<'a>(
-            &'a self,
-            ctx: ToolContext,
-            arguments: &'a serde_json::Value,
-        ) -> ToolFuture<'a> {
-            Box::pin(async move {
-                let text = arguments
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(Error::Denied("authority-update fixture text missing"))?;
-                let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
-                    "authority-update fixture Agent owner missing",
-                ))?;
-                let target = format!("{}/t:{}", owner.canonical_ref(), ctx.turn_id);
-                let fact = match self.boundary {
-                    aw_agent_core::AuthorityBoundaryKind::Steer => {
-                        self.owner.jobs_steer_text(&ctx, &target, None, text)?
-                    }
-                    aw_agent_core::AuthorityBoundaryKind::Interrupt => {
-                        self.owner.jobs_interrupt_text(&ctx, &target, None, text)?
-                    }
-                    aw_agent_core::AuthorityBoundaryKind::Input => {
-                        return Err(Error::Denied("Input is not a same-Turn update"))
-                    }
-                };
-                *self.accepted.lock().map_err(|_| {
-                    Error::Storage("authority-update fixture receipt lock poisoned")
-                })? = Some(fact.clone());
-                Ok(ToolOutput::text(format!(
-                    "accepted {}={} segment={}",
-                    self.name(),
-                    fact.request.request_id,
-                    fact.segment_ordinal.unwrap_or(0)
-                )))
             })
         }
     }
@@ -10084,6 +10012,17 @@ mod tests {
             .agent_public_revision(&owner.owner, &owner.session, &owner.branch)
             .unwrap();
 
+        let other = canonical.replace("/t:1", "/t:2");
+        assert!(matches!(
+            owner.jobs_cancel_turn(&context, &other, 1, Some(revision)),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            owner.jobs_cancel_turn(&context, &canonical, 1, Some(revision + 1)),
+            Err(Error::Conflict("stale Agent revision"))
+        ));
+        assert!(owner.controls().unwrap().is_empty());
+        assert!(!task.is_finished());
         let cancelled = owner
             .jobs_cancel_turn(&context, &canonical, 1, Some(revision))
             .unwrap();
@@ -10123,6 +10062,10 @@ mod tests {
         assert_eq!(turn.id, 1);
         assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
 
+        assert!(matches!(
+            owner.jobs_cancel_turn(&context, &other, 1, Some(revision)),
+            Err(Error::Denied(_))
+        ));
         let duplicate = owner
             .jobs_cancel_turn(&context, &canonical, 1, Some(revision))
             .unwrap();
@@ -10313,235 +10256,156 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn jobs_send_same_turn_steer_is_custodied_segmented_and_applied_once() {
-        let temp = PrivateTemp::new();
-        let principal = PrincipalId::new("local").unwrap();
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(
+    async fn host_inputs_apply_same_turn_control_once_without_a_jobs_send_grant() -> Result<()> {
+        use aw_store::{AgentInputAdd, AgentInputIntent};
+
+        for intent in [
+            AgentInputIntent::Steer { turn: 1 },
+            AgentInputIntent::Interrupt { turn: 1 },
+        ] {
+            let temp = PrivateTemp::new();
+            let principal = PrincipalId::new("local")?;
+            let store = SessionStore::open(&temp.0)?;
+            let (session, branch) = store.create(
                 &principal,
-                "jobs send steer fixture",
+                "host control",
                 StoredSessionBinding {
-                    working_directory: PathBuf::from("/tmp"),
-                    tool_root: PathBuf::from("/tmp"),
+                    working_directory: temp.0.clone(),
+                    tool_root: temp.0.clone(),
                     system_prompt: "system".into(),
                     profile_hint: "fixture".into(),
                     model_hint: "model".into(),
                     destination_fingerprint: "0".repeat(64),
                 },
-            )
-            .unwrap();
-        let provider_calls = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(DurableSteerProvider {
-            calls: provider_calls.clone(),
-            request_tool: "steer_request",
-        });
-        let mut fixture = setup_bound_with_tools(
-            None,
-            store,
-            session,
-            branch,
-            8,
-            vec![jobs_send_control_grant(), steer_request_control_grant()],
-            Some(provider),
-        );
-        let accepted = Arc::new(Mutex::new(None));
-        fixture
-            .agent
-            .register_host_tool(Arc::new(AuthorityUpdateRequestTool {
-                owner: fixture.owner.clone(),
-                accepted: accepted.clone(),
-                boundary: aw_agent_core::AuthorityBoundaryKind::Steer,
-            }))
-            .unwrap();
-        fixture
-            .owner
-            .submit(
-                &fixture.agent,
-                "steer_source",
-                input(&fixture.owner, 1, 1, "start then steer"),
-            )
-            .unwrap();
+            )?;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut f = setup_bound_with_tools(
+                None,
+                store,
+                session,
+                branch,
+                8,
+                model_host_grants(&["owner_only"]),
+                Some(Arc::new(DurableSteerProvider {
+                    calls: calls.clone(),
+                })),
+            );
+            f.agent.register_host_tool(Arc::new(OwnerOnlyTool))?;
+            let canonical = f
+                .agent
+                .execution_binding()
+                .unwrap()
+                .canonical_ref()
+                .to_owned();
+            let project = f.store.agent_get(&principal, &canonical)?.project_ref;
+            let router = crate::agent_jobs::Router::new(f.store.clone(), principal.clone(), 8)?;
+            router.register_live_owner(
+                &canonical,
+                f.owner.clone(),
+                f.agent.tool_binding_authority(),
+            )?;
+            let service = aw_host::Service::from_store(f.store.clone());
+            let inputs = service.inputs(&router);
+            let context =
+                aw_host::CallContext::from_trusted_host(&principal, &canonical, &project)?;
+            f.owner
+                .submit(&f.agent, "control_source", input(&f.owner, 1, 1, "start"))?;
 
-        let turn = fixture
-            .owner
-            .run_once(&mut fixture.agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(turn.id, 1);
-        assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
-        assert_eq!(turn.answer, "replace");
-        assert_eq!(turn.invocations.len(), 2);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(turn.tool_records.len(), 1);
-        assert_eq!(turn.tool_records[0].call.name, "steer_request");
-        assert_eq!(
-            turn.tool_records[0].status,
-            aw_agent_core::ToolStatus::Succeeded
-        );
-        assert!(turn
-            .context_messages
-            .iter()
-            .any(|message| { message.role == Role::User && message.content == "replace" }));
+            // Only a Read is granted. The host supplies control independently
+            // while the original Tool intent is journaled.
+            let mut published = None;
+            let turn = f
+                .owner
+                .run_once(&mut f.agent, |event| {
+                    if let AgentEvent::ToolStarted { turn_id: 1, .. } = event {
+                        let added = inputs.add_keyed(
+                            &context,
+                            "stage",
+                            ".",
+                            &[AgentInputAdd {
+                                text: "replace".into(),
+                                intent: intent.clone(),
+                                before: None,
+                                after: None,
+                            }],
+                            inputs.plan(&context, ".")?.revision,
+                        )?;
+                        let rev = added.resulting_revision.unwrap();
+                        // Reject publication at the last boundary. The real Step
+                        // must still have its only pending slot and ordinal 2.
+                        use aw_host::service::InputOwner;
+                        let aw_store::HostAgentInputSendStart::Prepared(attempt) =
+                            f.store.host_inputs_prepare_send(
+                                &principal, &canonical, &canonical, "reject", None, rev,
+                            )?
+                        else {
+                            panic!("unexpected replay")
+                        };
+                        let attempt = f.owner.binding().bind(&principal, *attempt)?;
+                        let refused =
+                            f.owner
+                                .publish_control(attempt.control().unwrap(), |segment| {
+                                    assert_eq!(segment.ordinal, 2);
+                                    Err::<(), _>(Error::Conflict("fixture publication refused"))
+                                });
+                        assert!(matches!(
+                            refused,
+                            Err((Error::Conflict("fixture publication refused"), None))
+                        ));
+                        f.store.agent_inputs_abort_send(
+                            &attempt,
+                            false,
+                            "fixture publication refused",
+                        )?;
+                        let sent = inputs.send_keyed(&context, "publish", ".", None, rev)?;
+                        let accepted =
+                            sent.control_fact(&f.store, &principal, &f.owner.session, &intent)?;
+                        assert_eq!(accepted.state, AuthoritySteerState::Accepted);
+                        assert_eq!(accepted.segment_ordinal, Some(2));
+                        assert!(!serde_json::to_string(&accepted)
+                            .unwrap()
+                            .contains("replace"));
+                        published = Some((rev, sent, accepted));
+                    }
+                    Ok(())
+                })
+                .await?
+                .unwrap();
+            assert_eq!(turn.id, 1);
+            assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
+            assert_eq!(turn.answer, "replace");
+            assert_eq!(turn.invocations.len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(turn.tool_records.len(), 1);
+            assert_eq!(turn.tool_records[0].call.name, "owner_only");
+            assert_eq!(
+                turn.tool_records[0].status,
+                aw_agent_core::ToolStatus::Succeeded
+            );
+            assert!(turn
+                .context_messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content == "replace"));
 
-        let accepted = accepted
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("steer Tool must publish Accepted custody fact");
-        assert_eq!(accepted.state, AuthoritySteerState::Accepted);
-        assert_eq!(accepted.segment_ordinal, Some(2));
-        let applied = fixture
-            .store
-            .authority_steer_fact(
-                &fixture.owner.owner,
-                &fixture.owner.session,
-                &accepted.request.request_id,
-            )
-            .unwrap();
-        assert_eq!(applied.state, AuthoritySteerState::Applied);
-        assert_eq!(applied.segment_ordinal, Some(2));
-        assert_eq!(applied.segment_fingerprint, accepted.segment_fingerprint);
-        assert!(!serde_json::to_string(&accepted)
-            .unwrap()
-            .contains("replace"));
-        assert!(!serde_json::to_string(&applied).unwrap().contains("replace"));
-
-        let view = fixture
-            .store
-            .open(
-                &fixture.owner.owner,
-                &fixture.owner.session,
-                &fixture.owner.branch,
-            )
-            .unwrap()
-            .view()
-            .unwrap();
-        assert_eq!(view.history.turns.len(), 1);
-        assert_eq!(view.history.turns[0].id, 1);
-        assert_eq!(view.history.turns[0].answer, "replace");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn jobs_send_same_turn_interrupt_is_custodied_segmented_and_applied_once() {
-        let temp = PrivateTemp::new();
-        let principal = PrincipalId::new("local").unwrap();
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(
-                &principal,
-                "jobs send interrupt fixture",
-                StoredSessionBinding {
-                    working_directory: PathBuf::from("/tmp"),
-                    tool_root: PathBuf::from("/tmp"),
-                    system_prompt: "system".into(),
-                    profile_hint: "fixture".into(),
-                    model_hint: "model".into(),
-                    destination_fingerprint: "0".repeat(64),
-                },
-            )
-            .unwrap();
-        let provider_calls = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(DurableSteerProvider {
-            calls: provider_calls.clone(),
-            request_tool: "interrupt_request",
-        });
-        let mut fixture = setup_bound_with_tools(
-            None,
-            store,
-            session,
-            branch,
-            9,
-            vec![jobs_send_control_grant(), interrupt_request_control_grant()],
-            Some(provider),
-        );
-        let accepted = Arc::new(Mutex::new(None));
-        fixture
-            .agent
-            .register_host_tool(Arc::new(AuthorityUpdateRequestTool {
-                owner: fixture.owner.clone(),
-                accepted: accepted.clone(),
-                boundary: aw_agent_core::AuthorityBoundaryKind::Interrupt,
-            }))
-            .unwrap();
-        fixture
-            .owner
-            .submit(
-                &fixture.agent,
-                "interrupt_source",
-                input(&fixture.owner, 1, 1, "start then interrupt"),
-            )
-            .unwrap();
-
-        let turn = fixture
-            .owner
-            .run_once(&mut fixture.agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(turn.id, 1);
-        assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
-        assert_eq!(turn.answer, "replace");
-        assert_eq!(turn.invocations.len(), 2);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(turn.tool_records.len(), 1);
-        assert_eq!(turn.tool_records[0].call.name, "interrupt_request");
-        assert_eq!(
-            turn.tool_records[0].status,
-            aw_agent_core::ToolStatus::Succeeded
-        );
-        assert!(turn
-            .context_messages
-            .iter()
-            .any(|message| { message.role == Role::User && message.content == "replace" }));
-
-        let accepted = accepted
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("interrupt Tool must publish Accepted custody fact");
-        assert!(accepted.request.request_id.starts_with("ji_"));
-        assert_eq!(accepted.state, AuthoritySteerState::Accepted);
-        assert_eq!(accepted.segment_ordinal, Some(2));
-        let applied = fixture
-            .store
-            .authority_steer_fact(
-                &fixture.owner.owner,
-                &fixture.owner.session,
-                &accepted.request.request_id,
-            )
-            .unwrap();
-        assert_eq!(applied.state, AuthoritySteerState::Applied);
-        assert_eq!(applied.segment_ordinal, Some(2));
-        assert_eq!(applied.segment_fingerprint, accepted.segment_fingerprint);
-        assert!(!serde_json::to_string(&accepted)
-            .unwrap()
-            .contains("replace"));
-        assert!(!serde_json::to_string(&applied).unwrap().contains("replace"));
-
-        let duplicate = fixture
-            .store
-            .authority_steer_fact(
-                &fixture.owner.owner,
-                &fixture.owner.session,
-                &accepted.request.request_id,
-            )
-            .unwrap();
-        assert_eq!(duplicate, applied);
-        let view = fixture
-            .store
-            .open(
-                &fixture.owner.owner,
-                &fixture.owner.session,
-                &fixture.owner.branch,
-            )
-            .unwrap()
-            .view()
-            .unwrap();
-        assert_eq!(view.history.turns.len(), 1);
-        assert_eq!(view.history.turns[0].id, 1);
+            let (rev, sent, accepted) = published.unwrap();
+            let replay = inputs.send_keyed(&context, "publish", ".", None, rev)?;
+            assert_eq!(replay, sent);
+            let applied = replay.control_fact(&f.store, &principal, &f.owner.session, &intent)?;
+            assert_eq!(applied.request, accepted.request);
+            assert_eq!(applied.state, AuthoritySteerState::Applied);
+            assert_eq!(applied.segment_ordinal, Some(2));
+            assert_eq!(applied.segment_fingerprint, accepted.segment_fingerprint);
+            assert!(!serde_json::to_string(&applied).unwrap().contains("replace"));
+            assert!(inputs.plan(&context, ".")?.items.is_empty());
+            let view = f
+                .store
+                .open(&principal, &f.owner.session, &f.owner.branch)?
+                .view()?;
+            assert_eq!(view.history.turns.len(), 1);
+            assert_eq!(view.history.turns[0].id, 1);
+            assert_eq!(view.history.turns[0].answer, "replace");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -10815,6 +10679,38 @@ mod tests {
         let held = f.owner.current_future_pause().unwrap().unwrap();
         assert_eq!(held.state, aw_store::ModelAgentPauseState::Armed);
         assert_eq!(held.request.turn_id, 1);
+        // The Agent admission bit is not the original model pause receipt.
+        let binding = f.agent.execution_binding().unwrap();
+        let reference = aw_control::AgentRef::new(binding.canonical_ref()).unwrap();
+        let mut rev = f
+            .store
+            .agent_get(&principal, reference.as_str())
+            .unwrap()
+            .rev;
+        for (id, state) in [
+            ("hold", aw_store::AgentAdmission::Held),
+            ("open", aw_store::AgentAdmission::Open),
+        ] {
+            let snapshot = f
+                .store
+                .agent_change_keyed(
+                    &principal,
+                    &reference,
+                    aw_store::AgentStateChange::Admission {
+                        state,
+                        rev: Some(rev),
+                    },
+                    id,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.admission, state);
+            rev = snapshot.rev;
+        }
+        assert_eq!(
+            f.owner.current_future_pause().unwrap().as_ref(),
+            Some(&held)
+        );
         let pending = f.owner.queue_fact("host_queued_future").unwrap();
         assert_eq!(pending.state, aw_store::QueueState::Pending);
         assert!(

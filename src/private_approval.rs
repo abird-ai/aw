@@ -18,6 +18,13 @@ pub(crate) fn canonical_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Do not initialize a missing Store through an offline read or maintenance command.
+pub(crate) fn require_existing_store(path: &Path) -> Result<()> {
+    canonical_private_directory(path)?;
+    aw_platform::open_private_existing(&path.join("sessions.sqlite3"), false)?;
+    Ok(())
+}
+
 /// Own the lock, not just one descriptor for the locked file.
 pub(crate) struct ApprovalLease(File);
 

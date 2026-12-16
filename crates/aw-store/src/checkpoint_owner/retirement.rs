@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
-    construction_receipt, db, durability, label, user_for_principal, Error, Result, SessionStore,
-    SourceMutationOutcome, SourceMutationSet, StoreMode,
+    construction_receipt, db, durability, label, user_for_principal, workspace_writer, Error,
+    Result, SessionStore, SourceMutationOutcome, SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{PrincipalId, SourceSet};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -22,7 +22,20 @@ fn require_manager(c: &Connection, actor: &PrincipalId, checkpoint: &str) -> Res
     if agent_owner::canonical_ref(c, key)? != row.snapshot.source_agent_ref {
         return Err(Error::Storage("checkpoint source Agent identity changed"));
     }
+    crate::resources::project::require_active_agent_project(c, key)?;
     Ok(row)
+}
+
+fn require_writer(
+    c: &Connection,
+    row: &CheckpointRow,
+    epoch: Option<u64>,
+) -> Result<workspace_writer::WorkspaceWriterInfo> {
+    // Manage can be delegated. Fence the source Workspace, not Session ownership.
+    match epoch {
+        Some(epoch) => workspace_writer::verify_writer_epoch_for_session(c, &row.session, epoch),
+        None => workspace_writer::require_workspace_writer_for_session(c, &row.session),
+    }
 }
 
 fn require_no_restore(c: &Connection, store: &SessionStore, checkpoint: &str) -> Result<()> {
@@ -90,12 +103,16 @@ fn cleanup_inputs_in(
     store: &SessionStore,
     actor: &PrincipalId,
     checkpoint: &str,
-) -> Result<Option<(SourceSet, crate::workspace_writer::WorkspaceWriterInfo)>> {
+    scope: Option<(&str, u64)>,
+) -> Result<Option<(SourceSet, workspace_writer::WorkspaceWriterInfo)>> {
     let row = require_manager(c, actor, checkpoint)?;
+    if let Some((project, _)) = scope {
+        require_project(&row, project)?;
+    }
     let Some(set) = retained_in(c, &row)? else {
         return Ok(None);
     };
-    let writer = crate::workspace_writer::require_workspace_writer_for_session(c, &row.session)?;
+    let writer = require_writer(c, &row, scope.map(|(_, epoch)| epoch))?;
     require_no_restore(c, store, checkpoint)?;
     require_unshared_in(c, checkpoint)?;
     let registry = store.inner.source_drivers.reader()?;
@@ -150,19 +167,16 @@ pub enum CheckpointDeleteOutcome {
 }
 
 fn require_project(row: &CheckpointRow, project: &str) -> Result<()> {
-    if row
-        .snapshot
-        .source_agent_ref
-        .rsplit_once("/a:")
-        .map(|(p, _)| p)
-        != Some(project)
-    {
-        return Err(Error::Denied("cross-Project checkpoint access unavailable"));
-    }
-    Ok(())
+    super::require_checkpoint_project(project, &row.snapshot.source_agent_ref)
 }
 
-fn retire_in(c: &Connection, store: &SessionStore, row: &CheckpointRow) -> Result<bool> {
+fn retire_in(
+    c: &Connection,
+    store: &SessionStore,
+    row: &CheckpointRow,
+    epoch: Option<u64>,
+) -> Result<bool> {
+    require_writer(c, row, epoch)?;
     if row.snapshot.lifecycle == CheckpointLifecycle::Retired {
         return Ok(false);
     }
@@ -182,32 +196,41 @@ impl SessionStore {
     /// Bounded live checkpoint metadata in creation order. Cursor is the
     /// exact immutable checkpoint ID (including a since-retired cursor).
     /// This is the lower host read, not a public cursor/token protocol.
-    pub fn checkpoint_list_metadata(
+    pub fn checkpoint_list_metadata<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         reference: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<CheckpointSnapshot>> {
-        self.checkpoint_list_projected(actor, reference, after, limit, None, |view| view.snapshot)
+        self.checkpoint_list_projected(caller.into(), reference, after, limit, None, |view| {
+            view.snapshot
+        })
     }
 
     /// Same bounded original page, with independently approved immutable
     /// source identities from the very same read snapshot.
-    pub fn checkpoint_list_with_source_metadata(
+    pub fn checkpoint_list_with_source_metadata<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::MetadataCaller<'a>>,
         reference: &str,
         after: Option<&str>,
         limit: usize,
         approval: &crate::SourceMetadataApproval,
     ) -> Result<Vec<crate::SourceMetadataView<CheckpointSnapshot>>> {
-        self.checkpoint_list_projected(actor, reference, after, limit, Some(approval), |view| view)
+        self.checkpoint_list_projected(
+            caller.into(),
+            reference,
+            after,
+            limit,
+            Some(approval),
+            |view| view,
+        )
     }
 
     fn checkpoint_list_projected<T>(
         &self,
-        actor: &PrincipalId,
+        caller: crate::MetadataCaller<'_>,
         reference: &str,
         after: Option<&str>,
         limit: usize,
@@ -218,31 +241,30 @@ impl SessionStore {
             return Err(Error::Limit("invalid checkpoint list limit"));
         }
         label(reference, 2048)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        if let Some(approval) = approval {
-            approval.require_scope_in(&tx, actor)?;
-        }
-        let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
-        let source = AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&tx, actor, source, AgentPermission::View)?;
-        let cursor: Option<(i64, String)> = if let Some(after) = after {
-            label(after, 128)?;
-            Some(
-                db(tx
-                    .query_row(
-                        "SELECT created_at,checkpoint_id FROM checkpoints
+        caller.read_in_project(self, |tx, actor, scope| {
+            if let Some(project) = scope {
+                super::require_checkpoint_project(project, reference)?;
+            }
+            if let Some(approval) = approval {
+                approval.require_scope_in(tx, actor)?;
+            }
+            let (session, branch, _) = agent_owner::view_for_ref(tx, actor, reference)?;
+            let cursor: Option<(i64, String)> = if let Some(after) = after {
+                label(after, 128)?;
+                Some(
+                    db(tx
+                        .query_row(
+                            "SELECT created_at,checkpoint_id FROM checkpoints
                  WHERE checkpoint_id=?1 AND source_session_id=?2 AND source_branch_id=?3",
-                        params![after, session, branch],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional())?
-                .ok_or(Error::Denied("checkpoint cursor unavailable"))?,
-            )
-        } else {
-            None
-        };
-        let snapshots = {
+                            params![after, session, branch],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional())?
+                    .ok_or(Error::Denied("checkpoint cursor unavailable"))?,
+                )
+            } else {
+                None
+            };
             let mut query = db(tx.prepare_cached(
                 "SELECT checkpoint_id FROM checkpoints
                  WHERE source_session_id=?1 AND source_branch_id=?2 AND lifecycle='live'
@@ -259,16 +281,15 @@ impl SessionStore {
             let mut result = Vec::new();
             while let Some(row) = db(rows.next())? {
                 result.push(project(snapshot_projected_in(
-                    &tx,
+                    tx,
                     actor,
                     &db(row.get::<_, String>(0))?,
+                    scope,
                     approval,
                 )?));
             }
-            result
-        };
-        db(tx.commit())?;
-        Ok(snapshots)
+            Ok(result)
+        })
     }
 
     /// Retire first; physical retention remains in the immutable anchors
@@ -279,7 +300,7 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let row = require_manager(&tx, actor, checkpoint)?;
-        if !retire_in(&tx, self, &row)? {
+        if !retire_in(&tx, self, &row, None)? {
             return Ok(());
         }
         durability::commit_event(
@@ -304,6 +325,20 @@ impl SessionStore {
         checkpoint: &str,
         request_id: &str,
     ) -> Result<CheckpointDeleteOutcome> {
+        self.checkpoint_delete_host_with_epoch(actor, project, checkpoint, request_id, None)
+    }
+
+    /// A bound Actor supplies its original Workspace writer epoch. Exact
+    /// replay needs current disclosure, not a fresh writer.
+    pub fn checkpoint_delete_host_with_epoch<'a>(
+        &self,
+        actor: &PrincipalId,
+        project: impl Into<crate::ProjectScope<'a>>,
+        checkpoint: &str,
+        request_id: &str,
+        writer_epoch: Option<u64>,
+    ) -> Result<CheckpointDeleteOutcome> {
+        let scope = project.into();
         label(checkpoint, 128)?;
         label(request_id, 256)?;
         let mut connection = self.connection()?;
@@ -323,6 +358,12 @@ impl SessionStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional())?;
+        let authorize = || {
+            scope.authorize_origin_in(&tx, actor)?;
+            let row = require_manager(&tx, actor, checkpoint)?;
+            require_project(&row, scope.project)?;
+            Ok(row)
+        };
         if let Some((kind, entity, target)) = prior {
             if entity != "checkpoint"
                 || !matches!(
@@ -341,14 +382,11 @@ impl SessionStore {
             }
             // Current authority controls disclosure, not whether the original
             // factual mutation may be replayed. Never perform another effect.
-            let row = match require_manager(&tx, actor, checkpoint) {
+            let row = match authorize() {
                 Ok(row) => row,
                 Err(Error::Denied(_)) => return Ok(CheckpointDeleteOutcome::PriorInvocation),
                 Err(error) => return Err(error),
             };
-            if require_project(&row, project).is_err() {
-                return Ok(CheckpointDeleteOutcome::PriorInvocation);
-            }
             if row.snapshot.lifecycle != CheckpointLifecycle::Retired {
                 return Err(Error::Storage(
                     "checkpoint retirement receipt has no tombstone",
@@ -356,9 +394,8 @@ impl SessionStore {
             }
             return Ok(CheckpointDeleteOutcome::Retired);
         }
-        let row = require_manager(&tx, actor, checkpoint)?;
-        require_project(&row, project)?;
-        let changed = retire_in(&tx, self, &row)?;
+        let row = authorize()?;
+        let changed = retire_in(&tx, self, &row, writer_epoch)?;
         // A new request against an existing tombstone records its own
         // acknowledgement, not a second retirement transition.
         durability::commit_event_position_with_id(
@@ -412,27 +449,70 @@ impl SessionStore {
         authorize: impl FnOnce(&SourceSet) -> Result<F>,
         reconcile: impl FnOnce(&SourceSet, &F) -> Result<()>,
     ) -> Result<()> {
+        self.checkpoint_retention(actor, checkpoint, None)?
+            .reconcile(|_, set| authorize(set), reconcile)
+    }
+
+    /// Observe the exact cleanup target before opening independent physical
+    /// policy. Bound hosts supply the current Project and original writer epoch.
+    pub fn checkpoint_retention<'a>(
+        &'a self,
+        actor: &'a PrincipalId,
+        checkpoint: &'a str,
+        scope: Option<(&'a str, u64)>,
+    ) -> Result<CheckpointRetention<'a>> {
         label(checkpoint, 128)?;
         if self.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied(
                 "retention cleanup requires the exclusive Store owner",
             ));
         }
-        let (set, writer) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction())?;
-            let Some(inputs) = cleanup_inputs_in(&tx, self, actor, checkpoint)? else {
-                return Ok(());
-            };
-            db(tx.commit())?;
-            inputs
+        let inputs =
+            self.read_agent_snapshot(|c| cleanup_inputs_in(c, self, actor, checkpoint, scope))?;
+        Ok(CheckpointRetention {
+            store: self,
+            actor,
+            checkpoint,
+            scope,
+            inputs,
+        })
+    }
+}
+
+/// Read-only observation, not a lease or permission to release a ref.
+pub struct CheckpointRetention<'a> {
+    store: &'a SessionStore,
+    actor: &'a PrincipalId,
+    checkpoint: &'a str,
+    scope: Option<(&'a str, u64)>,
+    inputs: Option<(SourceSet, workspace_writer::WorkspaceWriterInfo)>,
+}
+
+impl CheckpointRetention<'_> {
+    /// The original Store and retained set select the driver. Recheck
+    /// the complete observation before granting physical custody.
+    pub fn reconcile<F>(
+        self,
+        authorize: impl FnOnce(&SessionStore, &SourceSet) -> Result<F>,
+        reconcile: impl FnOnce(&SourceSet, &F) -> Result<()>,
+    ) -> Result<()> {
+        let Self {
+            store,
+            actor,
+            checkpoint,
+            scope,
+            inputs,
+        } = self;
+        let Some((set, writer)) = inputs else {
+            return Ok(());
         };
-        let fence = authorize(&set)?;
+        let fence = authorize(store, &set)?;
         let prepare_id = cleanup_id(checkpoint);
         let barrier = {
-            let mut connection = self.connection()?;
+            let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let Some((current, current_writer)) = cleanup_inputs_in(&tx, self, actor, checkpoint)?
+            let Some((current, current_writer)) =
+                cleanup_inputs_in(&tx, store, actor, checkpoint, scope)?
             else {
                 return Ok(());
             };
@@ -442,7 +522,7 @@ impl SessionStore {
                 ));
             }
             let mutations = SourceMutationSet::from_anchors(&set.anchors)?;
-            let barrier = self.reconcile_retained_sources_in(&tx, &mutations, &prepare_id)?;
+            let barrier = store.reconcile_retained_sources_in(&tx, &mutations, &prepare_id)?;
             db(tx.commit())?;
             barrier
         };
@@ -452,14 +532,14 @@ impl SessionStore {
         }
 
         let finish = (|| {
-            let mut connection = self.connection()?;
+            let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             barrier.require_preparation_in(&tx, &prepare_id)?;
             let row = row_in(&tx, checkpoint)?;
             if retained_in(&tx, &row)?.as_ref() != Some(&set) {
                 return Err(Error::Conflict("retained checkpoint anchors changed"));
             }
-            require_no_restore(&tx, self, checkpoint)?;
+            require_no_restore(&tx, store, checkpoint)?;
             require_unshared_in(&tx, checkpoint)?;
             // Factual settlement after an admitted cleanup, not a new source
             // effect. Later actor revocation cannot erase the original fact.

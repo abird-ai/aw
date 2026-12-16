@@ -7,10 +7,7 @@ use serde_json::json;
 enum Caller<'a> {
     Direct,
     Keyed(&'a str),
-    Control {
-        origin_ref: &'a str,
-        operation_key: &'a str,
-    },
+    Control(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -96,32 +93,29 @@ impl Draft<'_> {
 }
 
 impl SessionStore {
-    pub fn host_inputs_add(
+    pub fn host_inputs_add<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
+        canonical_ref: &'a str,
         operation_key: &str,
         additions: &[AgentInputAdd],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref.into(),
+            AgentInputTarget::bound(origin, canonical_ref),
             Draft::Add(additions, Some(expected_rev)),
-            Caller::Control {
-                origin_ref,
-                operation_key,
-            },
+            Caller::Control(operation_key),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn host_inputs_edit(
+    pub fn host_inputs_edit<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
+        canonical_ref: &'a str,
         operation_key: &str,
         id: &str,
         edit: AgentInputEdit,
@@ -129,32 +123,26 @@ impl SessionStore {
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref.into(),
+            AgentInputTarget::bound(origin, canonical_ref),
             Draft::Edit(id, &edit, expected_rev),
-            Caller::Control {
-                origin_ref,
-                operation_key,
-            },
+            Caller::Control(operation_key),
         )
     }
 
-    pub fn host_inputs_delete(
+    pub fn host_inputs_delete<'a>(
         &self,
         actor: &PrincipalId,
-        origin_ref: &str,
-        canonical_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
+        canonical_ref: &'a str,
         operation_key: &str,
         ids: &[String],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
         self.mutate_draft::<ReceiptProjection>(
             actor,
-            canonical_ref.into(),
+            AgentInputTarget::bound(origin, canonical_ref),
             Draft::Delete(ids, expected_rev),
-            Caller::Control {
-                origin_ref,
-                operation_key,
-            },
+            Caller::Control(operation_key),
         )
     }
 
@@ -270,14 +258,13 @@ impl SessionStore {
                 fingerprint = mutation_fingerprint(operation.as_str(), target, change.semantic())?;
                 (None, Some((id, fingerprint.as_str())))
             }
-            Caller::Control {
-                origin_ref,
-                operation_key,
-            } => {
+            Caller::Control(operation_key) => {
                 control = self.prepare_host_input_operation(
                     actor,
-                    origin_ref,
-                    target.canonical(),
+                    target
+                        .origin_ref()
+                        .ok_or(Error::Protocol("missing Input operation origin"))?,
+                    target.reference,
                     operation_key,
                     operation,
                     change.semantic(),
@@ -293,7 +280,7 @@ impl SessionStore {
         if let Some(host) = host {
             host.check_in(self, actor, &tx)?;
         }
-        let (session, branch, _) = target.view_in(&tx, actor)?;
+        let (session, branch, permissions) = target.view_in(&tx, actor)?;
         let user = crate::user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("Agent input caller unavailable"))?;
         if let Some((id, fingerprint)) = identity {
@@ -318,13 +305,12 @@ impl SessionStore {
             }
         }
         require_open(&tx, &session, &branch)?;
-        workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+        target.writers_in(&tx, &session)?;
         let current = plan_rev(&tx, &session, &branch)?;
         require_rev(current, expected_rev)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
-        let next = next_rev(&tx, &session, &branch, current)?;
-        let writes = self.apply_draft_in(&tx, actor, agent, &user, change)?;
-        publish_changed(&tx, actor, &session, &branch, next)?;
+        let writes = self.apply_draft_in(&tx, agent, permissions, &user, change)?;
+        let next = advance_plan(&tx, actor, agent, current)?;
         if let Some((id, fingerprint)) = identity {
             let result = match change {
                 Draft::Add(..) => json!({"ids":writes.added,"inputs_rev":next}),
@@ -372,8 +358,8 @@ impl SessionStore {
     fn apply_draft_in<'a>(
         &self,
         tx: &Connection,
-        actor: &PrincipalId,
         agent: agent_owner::AgentKey<'_>,
+        permissions: AgentPermissions,
         actor_user: &str,
         change: Draft<'a>,
     ) -> Result<DraftWrites<'a>> {
@@ -385,14 +371,11 @@ impl SessionStore {
                 if items.len() + additions.len() > MAX_ITEMS {
                     return Err(Error::Limit("staged Agent input plan capacity reached"));
                 }
+                let turns = PlanTurns::read(tx, session, branch)?;
                 for addition in additions {
-                    agent_owner::authorize_permission(
-                        tx,
-                        actor,
-                        agent,
-                        addition.intent.permission(),
-                    )?;
-                    validate_intent(tx, session, branch, &addition.intent)?;
+                    permissions
+                        .require(addition.intent.permission(AgentInputMutationOperation::Add))?;
+                    turns.validate(&addition.intent)?;
                     if let Some(anchor) = addition.before.as_ref().or(addition.after.as_ref()) {
                         if rev.is_none() {
                             return Err(Error::Conflict(
@@ -452,10 +435,10 @@ impl SessionStore {
                     .into_iter()
                     .find(|item| item.id == id)
                     .ok_or(Error::Denied("staged input item does not exist"))?;
+                old.require_permission(permissions, actor_user, AgentInputMutationOperation::Edit)?;
                 let next_intent = edit.intent.as_ref().unwrap_or(&old.intent);
-                require_item_permission(tx, actor, agent, actor_user, &old.creator, &old.intent)?;
-                require_item_permission(tx, actor, agent, actor_user, &old.creator, next_intent)?;
-                validate_intent(tx, session, branch, next_intent)?;
+                permissions.require(next_intent.permission(AgentInputMutationOperation::Edit))?;
+                PlanTurns::read(tx, session, branch)?.validate(next_intent)?;
                 let order = if edit.before.is_some() || edit.after.is_some() {
                     insertion_order(
                         tx,
@@ -516,13 +499,10 @@ impl SessionStore {
                     let item = by_id
                         .remove(id)
                         .ok_or(Error::Denied("staged input item does not exist"))?;
-                    require_item_permission(
-                        tx,
-                        actor,
-                        agent,
+                    item.require_permission(
+                        permissions,
                         actor_user,
-                        &item.creator,
-                        &item.intent,
+                        AgentInputMutationOperation::Delete,
                     )?;
                     writes.retired.push(PreparedQueueCustody {
                         payload_ref: item.payload_ref,

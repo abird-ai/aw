@@ -745,14 +745,14 @@ pub(super) fn activate(
     agent: Agent,
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
-    startup: StartupWake,
+    startup: StartupWake<'_>,
     ceiling: Option<creation_harness::CreationCeiling>,
 ) -> Result<Option<BoundAgentDriver>> {
     verify_receiver(&close, &agent)?;
     let (wake, receiver) = channel();
     let command = match startup {
         StartupWake::Explicit => Some(QueueWork::Drain),
-        StartupWake::Created => close
+        StartupWake::Created(_) => close
             .store
             .agent_created_initial_task(&close.actor, &close.canonical_ref)?
             .map(QueueWork::Initial),
@@ -762,6 +762,11 @@ pub(super) fn activate(
         wake.sender
             .send(DriverCommand::Queue(command))
             .map_err(|_| Error::Storage("missing initial driver channel"))?;
+    }
+    // Installation can reconcile Inputs. Never publish a worker built
+    // across an origin or destination writer handoff.
+    if let StartupWake::Created(Some(recheck)) = startup {
+        recheck(close.owner.bound_peer_scope().4)?;
     }
     if !close.router.install_live_owner(
         &close.canonical_ref,
@@ -877,10 +882,14 @@ fn drive(
             .flatten()
             .unwrap_or(recovery);
         if delay.is_zero() {
-            match close
-                .store
-                .source_jobs_tick(&close.actor, &close.canonical_ref, 64)
-            {
+            match close.store.source_jobs_tick(
+                &close.actor,
+                aw_store::AgentStateOrigin::new(
+                    &close.canonical_ref,
+                    Some(close.owner.bound_peer_scope().4),
+                ),
+                64,
+            ) {
                 Ok(count) if count > 0 => {
                     close.router.notify_event_subscribers();
                     std::time::Duration::from_millis(1)

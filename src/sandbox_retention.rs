@@ -117,14 +117,6 @@ impl Approval {
     }
 
     pub(crate) fn reconcile(&self, store: &SessionStore) -> Result<SandboxSnapshot> {
-        self.reconcile_protected(store, &[])
-    }
-
-    pub(crate) fn reconcile_protected(
-        &self,
-        store: &SessionStore,
-        protected: &[&Path],
-    ) -> Result<SandboxSnapshot> {
         let c = &self.config;
         if c.source.is_some() {
             return Err(Error::Denied(
@@ -137,7 +129,7 @@ impl Approval {
             &c.manager,
             &c.sandbox,
             c.sandbox_rev,
-            |snapshot, bindings, prepared| self.fence(snapshot, bindings, prepared, protected),
+            |snapshot, bindings, prepared| self.fence(snapshot, bindings, prepared, &[]),
         )
     }
 
@@ -149,6 +141,7 @@ impl Approval {
     pub(crate) fn release(
         &self,
         store: &SessionStore,
+        caller: aw_store::SourceCaller<'_>,
         sandbox: &str,
         request_id: Option<&str>,
         extra_protected: &[&Path],
@@ -157,7 +150,7 @@ impl Approval {
         let name = c.source.as_ref().ok_or(Error::Denied(
             "named source release requires separate approval",
         ))?;
-        if c.sandbox != sandbox {
+        if caller.actor() != &c.manager || c.sandbox != sandbox {
             return Err(Error::Denied(
                 "source release approval names another Sandbox",
             ));
@@ -171,14 +164,12 @@ impl Approval {
             None => aw_store::SandboxReleaseIntent::Maintenance(c.sandbox_rev),
         };
         // No physical work on settled replay, even after reattachment.
-        if let Some(result) =
-            store.sandbox_replay_source_release(&c.manager, sandbox, name, intent)?
-        {
+        if let Some(result) = store.sandbox_replay_source_release(caller, sandbox, name, intent)? {
             return Ok(result);
         }
         let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
         GitCheckpointRestoreHost::new(store, &handle).release_sandbox_source(
-            &c.manager,
+            caller,
             sandbox,
             name,
             intent,
@@ -193,7 +184,7 @@ impl Approval {
         )
     }
 
-    fn fence(
+    pub(crate) fn fence(
         &self,
         snapshot: &SandboxSnapshot,
         bindings: &[VersionedSourceBinding],
@@ -240,7 +231,7 @@ pub(crate) fn release(
     sandbox: &str,
     source: &SourceName,
 ) -> Result<SandboxSnapshot> {
-    Approval::open_in(path, actor, Some(source))?.release(store, sandbox, None, &[])
+    Approval::open_in(path, actor, Some(source))?.release(store, actor.into(), sandbox, None, &[])
 }
 
 pub(crate) fn run_release(args: ReleaseArgs) -> Result<u8> {

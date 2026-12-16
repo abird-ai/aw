@@ -31,6 +31,16 @@ pub(crate) enum EventAuthorization<Evidence> {
     Unknown,
 }
 
+impl<T> EventAuthorization<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> EventAuthorization<U> {
+        match self {
+            Self::Allow(value) => EventAuthorization::Allow(f(value)),
+            Self::Deny => EventAuthorization::Deny,
+            Self::Unknown => EventAuthorization::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventPlacement {
     Current,
@@ -102,6 +112,8 @@ pub(crate) struct EventScanCandidate<SourceEvidence, CandidateEvidence> {
 pub(crate) struct EventScanFence {
     scope: StoreScope,
     projection_generation: u64,
+    /// Optional upper bound shared across a scheduler's writer windows.
+    pub(crate) ceiling: Option<StorePos>,
 }
 
 impl EventScanFence {
@@ -115,6 +127,7 @@ impl EventScanFence {
         Ok(Self {
             scope: projection.scope,
             projection_generation: projection.generation,
+            ceiling: None,
         })
     }
 }
@@ -193,6 +206,11 @@ where
     if after > projection.indexed_through {
         return Ok(EventScanResult::Stale);
     }
+    // A racing scan may already have advanced beyond this wake's cut.
+    // Never rewind it, nor report progress beyond the rows we could visit.
+    let through = fence.ceiling.map_or(projection.indexed_through, |cut| {
+        cut.clamp(after, projection.indexed_through)
+    });
 
     let mut query = db(connection.prepare(
         "SELECT
@@ -204,11 +222,7 @@ where
          ORDER BY commit_position
          LIMIT ?3",
     ))?;
-    let mut rows = db(query.query(params![
-        after.get(),
-        projection.indexed_through.get(),
-        scan_limit as i64
-    ]))?;
+    let mut rows = db(query.query(params![after.get(), through.get(), scan_limit as i64]))?;
 
     let mut examined = 0usize;
     let mut last_proven = after;
@@ -311,10 +325,7 @@ where
             through: last_proven,
             examined,
         }),
-        FenceState::Current(_) => Ok(EventScanResult::End {
-            through: projection.indexed_through,
-            examined,
-        }),
+        FenceState::Current(_) => Ok(EventScanResult::End { through, examined }),
     }
 }
 

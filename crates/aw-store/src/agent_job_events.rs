@@ -354,15 +354,34 @@ fn initial_state(
     })
 }
 
+enum Source {
+    Agent,
+    Turn(u64),
+    Terminal {
+        scope: crate::event_causal::DescendantEventScope,
+        changed: bool,
+    },
+}
+
 fn commit_source(
     c: &rusqlite::Connection,
     binding: &AgentBindingInfo,
-    turn: Option<u64>,
+    target: Source,
     events: &[JobEventKind],
     result_turn: Option<u64>,
     settle: bool,
     actor: &PrincipalId,
 ) -> Result<()> {
+    use crate::event_source::{self, SystemEvent, SystemOrigin};
+    let (turn, origin, lifecycle) = match target {
+        Source::Agent => (None, SystemOrigin::Source(actor, result_turn), None),
+        Source::Turn(turn) => (Some(turn), SystemOrigin::Source(actor, Some(turn)), None),
+        Source::Terminal { scope, changed } => (
+            None,
+            SystemOrigin::Scoped(Some(actor), scope),
+            changed.then(|| agent_owner::Change::Lifecycle.data()),
+        ),
+    };
     let source = source_ref(binding, turn);
     // Only migrated sources carry a pre-existing result/settlement watermark.
     // Keep that fence, not a second subscription or delivery owner.
@@ -387,6 +406,10 @@ fn commit_source(
         None => None,
         Some((last, settled, cutover, drained)) => {
             if result_turn.is_some_and(|turn| turn <= last) || settle && settled {
+                // A historical Job watermark cannot suppress a new Agent transition.
+                if let Some(data) = lifecycle {
+                    event_source::emit_changed(c, &source, origin, &data)?;
+                }
                 return Ok(());
             }
             match cutover {
@@ -410,16 +433,14 @@ fn commit_source(
     };
     let system_events = events
         .iter()
-        .map(|event| crate::event_source::SystemEvent::new(event.as_str()))
+        .map(|event| SystemEvent::new(event.as_str()))
+        .chain(lifecycle.as_ref().map(|data| SystemEvent {
+            name: "changed",
+            data: Some(data),
+        }))
         .collect::<Vec<_>>();
-    let event_revision = crate::event_source::emit_system_events(
-        c,
-        &source,
-        actor,
-        result_turn.or(turn),
-        &system_events,
-        expected_revision,
-    )?;
+    let event_revision =
+        event_source::emit_from(c, &source, origin, &system_events, expected_revision)?;
 
     if progress.is_some() {
         db(c.execute(
@@ -457,7 +478,7 @@ pub(crate) fn commit_turn_settled_in(
     commit_source(
         c,
         &binding,
-        None,
+        Source::Agent,
         &[JobEventKind::Result],
         Some(turn),
         false,
@@ -466,7 +487,7 @@ pub(crate) fn commit_turn_settled_in(
     commit_source(
         c,
         &binding,
-        Some(turn),
+        Source::Turn(turn),
         &[JobEventKind::Result, JobEventKind::Settled],
         Some(turn),
         true,
@@ -476,15 +497,16 @@ pub(crate) fn commit_turn_settled_in(
 
 pub(crate) fn commit_agent_settled_in(
     c: &rusqlite::Connection,
-    session: &str,
-    branch: &str,
+    child: agent_owner::AgentKey<'_>,
     actor: &PrincipalId,
+    scope: crate::event_causal::DescendantEventScope,
+    changed: bool,
 ) -> Result<()> {
-    let binding = agent_binding_in(c, actor, session, branch)?;
+    let binding = agent_binding_in(c, actor, child.session, child.branch)?;
     commit_source(
         c,
         &binding,
-        None,
+        Source::Terminal { scope, changed },
         &[JobEventKind::Settled],
         None,
         true,
@@ -550,16 +572,30 @@ pub(crate) fn wake_admission_in(
 
 impl SessionStore {
     pub fn store_agent_job_wake_admission(&self, receipt: AgentJobWakeAdmission) -> Result<()> {
-        receipt.validate()?;
-        let actor = PrincipalId::new(receipt.actor.clone())?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let access = agent_owner::key_for_ref(&tx, &receipt.recipient_ref).and_then(
+        Self::store_wake_admission_in(&tx, &receipt)?;
+        db(tx.commit())
+    }
+
+    pub(crate) fn store_wake_admission_in(
+        tx: &rusqlite::Connection,
+        receipt: &AgentJobWakeAdmission,
+    ) -> Result<()> {
+        receipt.validate()?;
+        let actor = PrincipalId::new(receipt.actor.clone())?;
+        let access = agent_owner::key_for_ref(tx, &receipt.recipient_ref).and_then(
             |(session, branch)| {
+                let recipient = agent_owner::AgentKey::new(&session, &branch);
+                if session != receipt.session_id
+                    || agent_owner::lifecycle(tx, recipient)?.0 != "open"
+                {
+                    return Err(Error::Denied("wake admission recipient changed"));
+                }
                 agent_owner::authorize_access(
-                    &tx,
+                    tx,
                     &actor,
-                    agent_owner::AgentKey::new(&session, &branch),
+                    recipient,
                     SessionParticipationAction::Control,
                 )
             },
@@ -615,7 +651,6 @@ impl SessionStore {
                 now(),
             ],
         ))?;
-        db(tx.commit())?;
         Ok(())
     }
 
@@ -1158,6 +1193,17 @@ mod tests {
                 revision,
             )
             .unwrap();
+        let grant = match owner_wait.await.unwrap().unwrap() {
+            crate::EventReadOutcome::Page(page) => page,
+            other => panic!("unexpected owner Event wait outcome: {other:?}"),
+        };
+        assert_eq!(grant.events.len(), 1);
+        assert_eq!(
+            grant.events[0].data,
+            Some(serde_json::json!({"aspect":"access"}))
+        );
+        assert_eq!(grant.events[0].event_rev, 1);
+        assert_eq!(grant.events[0].turn, None);
         assert!(matches!(
             store.events_read_page(&observer, &project_pattern, crate::EventReadAfter::Now, 16,),
             Err(Error::Denied(_))
@@ -1201,7 +1247,7 @@ mod tests {
             .find(|delivery| delivery.source_ref == root)
             .unwrap();
         assert_eq!(root_result.event, JobEventKind::Result);
-        assert_eq!(root_result.event_rev, 1);
+        assert_eq!(root_result.event_rev, 2);
 
         let turn_events = pending
             .iter()
@@ -1219,10 +1265,10 @@ mod tests {
 
         {
             let connection = store.connection().unwrap();
-            for source in [&root, &turn_ref] {
+            for (source, next) in [(&root, 3), (&turn_ref, 2)] {
                 assert_eq!(
                     crate::event_source::next_event_revision(&connection, source).unwrap(),
-                    2,
+                    next,
                     "legacy and DL-200 source revisions must stay aligned"
                 );
             }
@@ -1233,7 +1279,7 @@ mod tests {
                             json_extract(c.payload_json,'$._aw_dl200_event.turn')
                      FROM event_projection_index p
                      JOIN commit_log c ON c.seq=p.commit_position
-                     WHERE p.source_ref IN (?1,?2)
+                     WHERE p.source_ref IN (?1,?2) AND p.event_name IN ('result','settled')
                      ORDER BY p.commit_position",
                 )
                 .unwrap();
@@ -1262,7 +1308,7 @@ mod tests {
                     .filter(|event| event.0 == root)
                     .map(|event| (event.1.clone(), event.2))
                     .collect::<Vec<_>>(),
-                vec![(root_subject, 1)]
+                vec![(root_subject, 2)]
             );
             let turn_projected = projected
                 .iter()
@@ -1275,10 +1321,6 @@ mod tests {
             assert!(projected.iter().all(|event| event.5 == 1));
         }
 
-        let owner_page = match owner_wait.await.unwrap().unwrap() {
-            crate::EventReadOutcome::Page(page) => page,
-            other => panic!("unexpected owner Event wait outcome: {other:?}"),
-        };
         let project_page = match store
             .events_read_page(
                 &actor,
@@ -1291,19 +1333,6 @@ mod tests {
             crate::EventReadOutcome::Page(page) => page,
             other => panic!("unexpected Project Event read outcome: {other:?}"),
         };
-        assert_eq!(project_page.events.len(), 3);
-        assert_eq!(
-            project_page
-                .events
-                .iter()
-                .map(|event| event.subject.as_str())
-                .collect::<Vec<_>>(),
-            owner_page
-                .events
-                .iter()
-                .map(|event| event.subject.as_str())
-                .collect::<Vec<_>>()
-        );
         // A lost wait response leaves the input checkpoint reusable, even from another caller task.
         let replayed = store
             .events_read_page(
@@ -1316,18 +1345,19 @@ mod tests {
         let crate::EventReadOutcome::Page(replayed) = replayed else {
             panic!("expected replayed page")
         };
-        assert_eq!(replayed.events, owner_page.events);
-        assert_eq!(owner_page.events.len(), 3);
-        assert!(owner_page.events.iter().all(|event| event.event_rev == 1));
-        assert!(owner_page
-            .events
+        assert_eq!(replayed.events, project_page.events);
+        assert_eq!(replayed.events.len(), 4);
+        assert_eq!(replayed.events[0], grant.events[0]);
+        let turn_results = &replayed.events[1..];
+        assert_eq!(turn_results[0].event_rev, 2);
+        assert!(turn_results[1..].iter().all(|event| event.event_rev == 1));
+        assert!(turn_results
             .iter()
             .all(|event| event.actor.as_deref() == Some(actor.as_str())));
-        assert!(owner_page.events.iter().all(|event| event.turn == Some(1)));
-        assert!(owner_page.events.iter().all(|event| event.causal_hop == 0));
+        assert!(turn_results.iter().all(|event| event.turn == Some(1)));
+        assert!(turn_results.iter().all(|event| event.causal_hop == 0));
         assert_eq!(
-            owner_page
-                .events
+            turn_results
                 .iter()
                 .map(|event| event.subject.as_str())
                 .collect::<Vec<_>>(),
@@ -1345,7 +1375,7 @@ mod tests {
             .events_read(
                 &actor,
                 &read_pattern,
-                crate::EventReadAfter::Checkpoint(owner_page.next.clone()),
+                crate::EventReadAfter::Checkpoint(replayed.next),
                 16,
                 1,
             )
@@ -1360,7 +1390,7 @@ mod tests {
         let delivered = store
             .event_subscription_deliver(&event_target_ref, &read_pattern, 16)
             .unwrap();
-        assert_eq!(delivered.accepted, 3);
+        assert_eq!(delivered.accepted, 4);
         assert_eq!(delivered.deduplicated, 0);
         assert_eq!(delivered.skipped, 0);
         assert!(!delivered.blocked);
@@ -1369,7 +1399,7 @@ mod tests {
             store
                 .agent_public_revision(&actor, &event_target.id, &event_target_branch.id)
                 .unwrap(),
-            event_target_rev_before + 3,
+            event_target_rev_before + 4,
             "each newly accepted EventInput is one factual Agent input"
         );
         let self_delivery = store
@@ -1377,7 +1407,7 @@ mod tests {
             .unwrap();
         assert_eq!(self_delivery.accepted, 0);
         assert_eq!(self_delivery.deduplicated, 0);
-        assert_eq!(self_delivery.skipped, 3);
+        assert_eq!(self_delivery.skipped, 4);
         assert!(!self_delivery.blocked);
         assert!(!self_delivery.lagged);
         {
@@ -1390,7 +1420,7 @@ mod tests {
                         |row| row.get::<_, u64>(0),
                     )
                     .unwrap(),
-                3
+                4
             );
             assert_eq!(
                 connection
@@ -1412,7 +1442,7 @@ mod tests {
                         |row| row.get::<_, u64>(0),
                     )
                     .unwrap(),
-                3,
+                4,
                 "fresh source Events use their immutable Event IDs as causal roots"
             );
         }
@@ -1426,7 +1456,7 @@ mod tests {
             "drained delivery must preserve private progress"
         );
 
-        assert_eq!(delivered.ready_inputs.len(), 3);
+        assert_eq!(delivered.ready_inputs.len(), 4);
         let bound_input = delivered.ready_inputs[0].clone();
         let (bound_root, bound_manifest) = {
             let connection = store.connection().unwrap();
@@ -1438,6 +1468,7 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .unwrap();
+            assert_eq!(event_id, grant.events[0].id);
             assert_eq!(event_id, causal_root);
             assert_eq!(hop, 0);
             assert_eq!(manifest.len(), 64);
@@ -1806,10 +1837,10 @@ mod tests {
             crate::EventReadOutcome::Page(page) => page,
             other => panic!("unexpected regained observer Event read outcome: {other:?}"),
         };
-        assert!(
-            regained_page.events.is_empty(),
-            "regaining view cannot reveal Events already privately skipped while denied"
-        );
+        // Only the regrant is new. Previously skipped Events stay skipped.
+        assert_eq!(regained_page.events.len(), 1);
+        assert_eq!(regained_page.events[0].event_rev, 4);
+        assert_eq!(regained_page.events[0].data, grant.events[0].data);
 
         store
             .ack_agent_job_event(&actor, &session.id, &branch.id, root_result)
@@ -1922,15 +1953,16 @@ mod tests {
                 .unwrap(),
             54
         );
-        for source in [&root, &turn_ref] {
+        // Root: grant, Result, revoke, regrant, closing. Turn: Result + Settled together.
+        for (source, next) in [(&root, 6), (&turn_ref, 2)] {
             assert_eq!(
                 crate::event_source::next_event_revision(&connection, source).unwrap(),
-                2,
+                next,
                 "v44 -> v45 migration must recover the first unissued source revision"
             );
             assert_eq!(
                 crate::event_source::delivery_cutover_revision(&connection, source).unwrap(),
-                Some(2),
+                Some(next),
                 "v54 must persist the exact first revision owned by DL-200 delivery"
             );
         }
@@ -1946,6 +1978,15 @@ mod tests {
 
     #[test]
     fn v54_cutover_bridges_pending_once_and_fences_legacy_delivery_owner() {
+        check_v54_cutover(true);
+    }
+
+    #[test]
+    fn v54_cutover_coalesces_identical_native_and_translated_input_keys() {
+        check_v54_cutover(false);
+    }
+
+    fn check_v54_cutover(rearm: bool) {
         let temp = crate::harness_binding::tests::PrivateTemp::new();
         let store = SessionStore::open(&temp.0).unwrap();
         let actor = PrincipalId::new("local").unwrap();
@@ -2108,6 +2149,7 @@ mod tests {
                 &legacy_viewer_ref,
                 Some(crate::AgentPermissions {
                     view: true,
+                    manage: true,
                     ..Default::default()
                 }),
                 recipient_revision,
@@ -2168,6 +2210,7 @@ mod tests {
         let rules = EventRuleSet::new([
             EventRule::new(JobEventKind::Result, JobWakeMode::Queue),
             EventRule::new(JobEventKind::Settled, JobWakeMode::Auto),
+            EventRule::new(JobEventKind::Attention, JobWakeMode::Steer),
         ])
         .unwrap();
         let (_, update) = store
@@ -2185,6 +2228,29 @@ mod tests {
             .unwrap();
         assert_eq!(update.generation, 1);
 
+        // Leave a native cursor behind pre-cutover Events. Its generation may or may
+        // not coincide with the translated Job generation.
+        let result_subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&source_ref, "result")
+                .unwrap()
+                .into_string();
+        let generic_first = store
+            .events_subscribe(&actor, &result_subject, &recipient_ref, true)
+            .unwrap();
+        assert_eq!(generic_first.generation, Some(1));
+        let native_generation = if rearm {
+            store
+                .events_subscribe(&actor, &result_subject, &recipient_ref, false)
+                .unwrap();
+            let second = store
+                .events_subscribe(&actor, &result_subject, &recipient_ref, true)
+                .unwrap();
+            assert_eq!(second.generation, Some(2));
+            2
+        } else {
+            1
+        };
+
         {
             let mut connection = store.connection().unwrap();
             let tx = connection
@@ -2195,7 +2261,7 @@ mod tests {
             commit_source(
                 &tx,
                 &source,
-                None,
+                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
                 None,
                 false,
@@ -2206,7 +2272,7 @@ mod tests {
             commit_source(
                 &tx,
                 &source,
-                None,
+                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
                 None,
                 false,
@@ -2235,24 +2301,51 @@ mod tests {
                 .unwrap();
         }
 
-        // A generic DL-200 exact-result subscription already exists independently
-        // at cutover. Re-enable once so its generation differs from the legacy
-        // Job rule; v54 must preserve both semantics on the same scanner row.
-        let result_subject =
-            aw_tools::event_subject::EventSubject::from_resource_ref(&source_ref, "result")
+        // Replacement never removed the old pending JSON. Only the live
+        // source book can authorize translation, not that leftover copy.
+        let (retired, branch) = store.create(&actor, "retired wake", binding()).unwrap();
+        let replace = |rules| {
+            store
+                .replace_agent_job_subscription(
+                    &actor,
+                    &retired.id,
+                    &branch.id,
+                    None,
+                    None,
+                    &recipient_ref,
+                    authority,
+                    rules,
+                    8,
+                )
                 .unwrap()
-                .into_string();
-        let generic_first = store
-            .events_subscribe(&actor, &result_subject, &recipient_ref, true)
+        };
+        replace(
+            EventRuleSet::new([EventRule::new(JobEventKind::Result, JobWakeMode::Queue)]).unwrap(),
+        );
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            let source = agent_binding_in(&tx, &actor, &retired.id, &branch.id).unwrap();
+            commit_source(
+                &tx,
+                &source,
+                Source::Agent,
+                &[JobEventKind::Result],
+                None,
+                false,
+                &actor,
+            )
             .unwrap();
-        assert_eq!(generic_first.generation, Some(1));
-        store
-            .events_subscribe(&actor, &result_subject, &recipient_ref, false)
-            .unwrap();
-        let generic_second = store
-            .events_subscribe(&actor, &result_subject, &recipient_ref, true)
-            .unwrap();
-        assert_eq!(generic_second.generation, Some(2));
+            tx.commit().unwrap();
+        }
+        replace(EventRuleSet::default());
+        assert_eq!(
+            store
+                .pending_agent_job_events(&actor, &retired.id, &branch.id)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Let the exclusive opener run the real v53 → current migrations.
         drop(store);
@@ -2263,7 +2356,7 @@ mod tests {
         let store = SessionStore::open(&temp.0).unwrap();
         let pending_inputs = |store: &SessionStore| {
             store
-                .legacy_event_inputs_for_recipient(&recipient_ref, 16)
+                .legacy_event_inputs_for_recipient(&recipient_ref, 64)
                 .unwrap()
         };
         let bridged = pending_inputs(&store);
@@ -2272,8 +2365,23 @@ mod tests {
         drop(store);
 
         // Restart before ActorQueue projection: no second bridge or new identity.
-        let store = SessionStore::open(&temp.0).unwrap();
+        let mut store = SessionStore::open(&temp.0).unwrap();
         assert_eq!(pending_inputs(&store), bridged);
+        assert!(store
+            .translated_event_wake_rules_for_agent(&retired.id, &branch.id, 8)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .pending_agent_job_events(&actor, &retired.id, &branch.id)
+            .unwrap()
+            .is_empty());
+        let drained = store
+            .event_subscription_deliver(&recipient_ref, &result_subject, 16)
+            .unwrap();
+        assert_eq!(
+            (drained.accepted, drained.deduplicated, drained.skipped),
+            (0, 0, 2)
+        );
         let connection = store.connection().unwrap();
         assert_eq!(
             crate::event_source::delivery_cutover_revision(&connection, &source_ref).unwrap(),
@@ -2291,7 +2399,7 @@ mod tests {
                     |row| row.get::<_, u64>(0),
                 )
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(
             connection
@@ -2420,16 +2528,41 @@ mod tests {
             DisclosureAuthorization::Allow { .. }
         ));
         assert_eq!(delivery(&unrelated), DisclosureAuthorization::Deny);
+        let newcomer = PrincipalId::new("internal:fixture:new-viewer").unwrap();
+        let handle = crate::ensure_user_for_principal(&connection, &newcomer).unwrap();
+        let domain = recipient_ref.split("/i:").next().unwrap();
+        let viewer = format!("{domain}/i:{handle}");
         drop(connection);
+
+        // Neither the accepted qi_ nor the bridge has a Turn. Recipient
+        // management alone cannot disclose those Inputs to a new viewer.
+        let rev = store
+            .agent_public_revision(&actor, &recipient_session.id, &recipient_branch.id)
+            .unwrap();
+        let expand = |manager| {
+            store.agent_access_set(
+                manager,
+                &recipient_session.id,
+                &recipient_branch.id,
+                &viewer,
+                Some(crate::AgentPermissions::VIEW_ONLY),
+                rev,
+            )
+        };
+        assert!(matches!(
+            expand(&legacy_viewer),
+            Err(Error::Denied("Agent permission is not granted"))
+        ));
+        expand(&actor).expect("the original owner still has source Share");
 
         assert!(store
             .pending_agent_job_events(&actor, &source_session.id, &source_branch.id)
             .unwrap()
             .is_empty());
 
-        // Revision 3 is DL-200-owned only. The frozen legacy book stays at 2
-        // while both translated exact subscriptions coalesce the revision once.
-        {
+        // Both scan orders must preserve the same canonical Result, wake
+        // custody and causal cost. Reopen between the two independent scans.
+        let publish_pair = |store: &SessionStore, last: bool| {
             let mut connection = store.connection().unwrap();
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2439,53 +2572,77 @@ mod tests {
             commit_source(
                 &tx,
                 &source,
-                None,
+                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
-                Some(1),
-                true,
+                last.then_some(1),
+                last,
                 &actor,
             )
             .unwrap();
             tx.commit().unwrap();
-        }
+        };
         let settled_subject =
             aw_tools::event_subject::EventSubject::from_resource_ref(&source_ref, "settled")
                 .unwrap()
                 .into_string();
-        let settled_run = store
-            .event_subscription_deliver(&recipient_ref, &settled_subject, 16)
-            .unwrap();
-        assert_eq!(settled_run.accepted, 1);
-        let result_run = store
-            .event_subscription_deliver(&recipient_ref, &result_subject, 16)
-            .unwrap();
-        assert_eq!(result_run.accepted, 1);
-        assert_eq!(result_run.deduplicated, 1);
-        assert_eq!(result_run.ready_inputs.len(), 2);
-        let ready = pending_inputs(&store);
-        assert_eq!(ready.len(), 2);
+        // One translated wake; only a distinct native generation adds an Input.
+        let expected = 1 + usize::from(rearm);
+        for (rev, first, second) in [
+            (3, &result_subject, &settled_subject),
+            (4, &settled_subject, &result_subject),
+        ] {
+            publish_pair(&store, rev == 4);
+            let a = store
+                .event_subscription_deliver(&recipient_ref, first, 16)
+                .unwrap();
+            drop(store);
+            let reopened = SessionStore::open(&temp.0).unwrap();
+            let b = reopened
+                .event_subscription_deliver(&recipient_ref, second, 16)
+                .unwrap();
+            let (result, settled) = if first == &result_subject {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            assert_eq!(a.accepted + b.accepted, expected);
+            assert_eq!(a.deduplicated + b.deduplicated, 3 - expected);
+            assert_eq!(result.ready_inputs.len(), expected);
+            let pending = pending_inputs(&reopened);
+            let wake = pending.iter().find(|w| w.event_rev == rev).unwrap();
+            assert_eq!(settled.ready_inputs, [wake.delivery_id.clone()]);
+            assert!(result.ready_inputs.contains(&wake.delivery_id));
+            let (name, rule, generation, cost): (String, String, u64, usize) = reopened
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT i.subject,i.subscription_subject,i.subscription_generation,
+                            c.accepted_event_input_count
+                     FROM agent_event_inputs i
+                     JOIN event_causal_roots_current c ON c.root_id=i.causal_root
+                     WHERE i.delivery_id=?1",
+                    [&wake.delivery_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (&name, &rule, generation, cost),
+                (&result_subject, &result_subject, 1, expected)
+            );
+            assert!(reopened
+                .event_subscription_deliver(&recipient_ref, first, 16)
+                .unwrap()
+                .ready_inputs
+                .is_empty());
+            store = reopened;
+        }
+        let mut ready = pending_inputs(&store);
+        assert_eq!(ready.len(), 3);
         assert_eq!(ready[0], bridged[0]);
-        assert_eq!(ready[1].event_rev, 3);
+        assert_eq!((ready[1].event_rev, ready[2].event_rev), (3, 4));
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
         assert_eq!(pending_inputs(&store), ready);
-        {
-            let connection = store.connection().unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT i.subject
-                         FROM agent_event_inputs i
-                         JOIN event_legacy_input_compat c ON c.delivery_id=i.delivery_id
-                         WHERE c.source_ref=?1 AND c.event_rev=3",
-                        [&source_ref],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .unwrap(),
-                result_subject,
-                "post-cutover coalescing must remain canonical even when settled scans first"
-            );
-        }
 
         let frozen_book = {
             let connection = store.connection().unwrap();
@@ -2501,7 +2658,7 @@ mod tests {
             assert_eq!(book.current_event_revision(), 2);
             assert_eq!(
                 crate::event_source::next_event_revision(&connection, &source_ref).unwrap(),
-                4
+                5
             );
             encoded
         };
@@ -2532,13 +2689,156 @@ mod tests {
             assert_eq!(book.current_event_revision(), 2);
             assert_eq!(
                 crate::event_source::next_event_revision(&connection, &source_ref).unwrap(),
-                5
+                6
             );
             assert_eq!(
                 crate::event_source::delivery_cutover_revision(&connection, &source_ref).unwrap(),
                 Some(3)
             );
         }
+
+        // Retiring a translated rule must not make its wake authority
+        // follow a new subscription that happens to use the same subject.
+        assert!(
+            !store
+                .events_subscribe(&actor, &result_subject, &recipient_ref, true)
+                .unwrap()
+                .changed
+        );
+        let previous = store
+            .translated_event_wake_rules_for_agent(&source_session.id, &source_branch.id, 16)
+            .unwrap();
+        assert_eq!(previous.len(), 3);
+        let result_rule = previous
+            .iter()
+            .find(|rule| rule.subject == result_subject)
+            .unwrap();
+        let (native, _) = store
+            .pending_event_wakes(&actor, result_rule, 0, 16)
+            .unwrap();
+        assert_eq!(native.len(), if rearm { 2 } else { 0 });
+        assert!(native
+            .iter()
+            .all(|i| ready.iter().all(|w| i.delivery_id != w.delivery_id)));
+        let attention = previous
+            .iter()
+            .find(|r| r.subject.ends_with(".e:attention"))
+            .unwrap();
+        if !rearm {
+            // An offline recipient accumulates a control hint and 33 queue
+            // Inputs. One source wake must cover more than one scan window.
+            {
+                let mut connection = store.connection().unwrap();
+                let tx = connection.transaction().unwrap();
+                let source =
+                    agent_binding_in(&tx, &actor, &source_session.id, &source_branch.id).unwrap();
+                for kind in std::iter::once(JobEventKind::Attention)
+                    .chain(std::iter::repeat_n(JobEventKind::Result, 30))
+                {
+                    commit_source(&tx, &source, Source::Agent, &[kind], None, false, &actor)
+                        .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            for rule in [attention, result_rule] {
+                store.catch_up_event_wake(rule, 16).unwrap();
+            }
+            ready = pending_inputs(&store);
+            assert_eq!(ready.len(), 34);
+            assert_eq!(ready[3].mode, "steer");
+            let window = || {
+                store
+                    .pending_translated_event_wakes(&actor, &recipient_ref)
+                    .unwrap()
+            };
+            let page = window();
+            assert_eq!(page.len(), 32);
+            assert!(page.iter().all(|input| input.mode == "queue"));
+            // A missed signal retains the Pending ID. A subsequent deletion
+            // frees one slot even though there is no Turn to mark it consumed.
+            let first = &page[0];
+            store
+                .actor_queue_enqueue_minted(
+                    &actor,
+                    crate::ActorQueueRequest {
+                        request_id: first.delivery_id.clone(),
+                        message_id: 0,
+                        sender: format!("event-input:{:x}", Sha256::digest(source_ref.as_bytes())),
+                        ..queue_fact.request.clone()
+                    },
+                    &format!("job event source={source_ref} rev={}", first.event_rev),
+                )
+                .unwrap();
+            assert_eq!(window(), page);
+            store
+                .actor_queue_delete(
+                    &actor,
+                    &recipient_session.id,
+                    &first.delivery_id,
+                    writer_epoch,
+                )
+                .unwrap();
+            let next = window();
+            assert_eq!(next[..31], page[1..]);
+            assert_eq!(next.last(), ready.last());
+        }
+        store
+            .events_subscribe(&actor, &attention.subject, &recipient_ref, false)
+            .unwrap();
+        store
+            .events_subscribe(&actor, &result_subject, &recipient_ref, false)
+            .unwrap();
+        let rearmed = store
+            .events_subscribe(&actor, &result_subject, &recipient_ref, true)
+            .unwrap();
+        assert_eq!(rearmed.generation, Some(native_generation + 1));
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            // Replace the non-shadow rule in place with a native one-shot.
+            let changed = SessionStore::subscribe_events_in(
+                &tx,
+                &actor,
+                &settled_subject,
+                &recipient_ref,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(changed.generation, Some(2));
+            let source =
+                agent_binding_in(&tx, &actor, &source_session.id, &source_branch.id).unwrap();
+            commit_source(
+                &tx,
+                &source,
+                Source::Agent,
+                &[JobEventKind::Result],
+                Some(2),
+                false,
+                &actor,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        for rule in &previous {
+            assert!(matches!(
+                store.deliver_event_wake(rule, 16),
+                Err(Error::Conflict(_))
+            ));
+        }
+        let next = store
+            .event_subscription_deliver(&recipient_ref, &result_subject, 16)
+            .unwrap();
+        assert_eq!(next.accepted, 1, "only the new native generation delivers");
+        assert_eq!(pending_inputs(&store), ready);
+        assert!(store
+            .translated_event_wake_rules_for_agent(&source_session.id, &source_branch.id, 16)
+            .unwrap()
+            .is_empty());
 
         assert!(store
             .replace_agent_job_subscription(
@@ -2559,7 +2859,7 @@ mod tests {
             .agent_request_close(&actor, &recipient_ref, None)
             .unwrap();
         assert!(store
-            .legacy_event_delivery_targets_for_agent(&source_session.id, &source_branch.id, 16)
+            .translated_event_wake_rules_for_agent(&source_session.id, &source_branch.id, 16)
             .unwrap()
             .is_empty());
         assert!(store.agent_job_wake_admission(authority).unwrap().is_none());

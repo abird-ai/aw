@@ -81,6 +81,13 @@ impl AgentPermissions {
         }
     }
 
+    pub(crate) fn require(self, permission: AgentPermission) -> Result<()> {
+        if !self.allows(permission) {
+            return Err(Error::Denied("Agent permission is not granted"));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub const fn is_empty(self) -> bool {
         !self.view
@@ -162,10 +169,57 @@ pub(crate) struct AgentKey<'a> {
     pub(crate) branch: &'a str,
 }
 
+/// System invalidations, never the edited content or the ACL roster.
+pub(crate) enum Change {
+    Title,
+    Access,
+    Admission,
+    Lifecycle,
+    Inputs(u64),
+}
+
+impl Change {
+    pub(crate) fn data(&self) -> serde_json::Value {
+        match self {
+            Self::Title => serde_json::json!({"aspect":"title"}),
+            Self::Access => serde_json::json!({"aspect":"access"}),
+            Self::Admission => serde_json::json!({"aspect":"admission"}),
+            Self::Lifecycle => serde_json::json!({"aspect":"lifecycle"}),
+            Self::Inputs(rev) => serde_json::json!({"aspect":"inputs", "inputs_rev":rev}),
+        }
+    }
+}
+
 impl<'a> AgentKey<'a> {
     #[inline]
     pub(crate) const fn new(session: &'a str, branch: &'a str) -> Self {
         Self { session, branch }
+    }
+
+    /// Publish inside the mutation transaction. The Event source owns
+    /// event_rev independently of Agent rev, acl_rev and inputs_rev.
+    pub(crate) fn emit_change(
+        self,
+        connection: &Connection,
+        actor: &PrincipalId,
+        change: Change,
+    ) -> Result<()> {
+        let data = change.data();
+        let source = canonical_ref(connection, self)?;
+        crate::event_source::emit_changed(connection, &source, actor, &data)?;
+        if let Change::Inputs(_) = change {
+            // Preserve the original plan fact. Only the system Event is indexed.
+            crate::durability::commit_event(
+                connection,
+                &crate::durability::tx_id()?,
+                "agent.changed",
+                "agent",
+                &source,
+                Some(actor),
+                data,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -176,19 +230,6 @@ pub struct AgentAccessEvidence {
     pub owner: bool,
     pub effective_permissions: AgentPermissions,
     pub access_generation: [u8; 32],
-}
-
-#[inline]
-fn permission_bit(permission: AgentPermission) -> u8 {
-    match permission {
-        AgentPermission::View => VIEW,
-        AgentPermission::Contribute => CONTRIBUTE,
-        AgentPermission::Submit => SUBMIT,
-        AgentPermission::Control => CONTROL,
-        AgentPermission::Derive => DERIVE,
-        AgentPermission::Share => SHARE,
-        AgentPermission::Manage => MANAGE,
-    }
 }
 
 #[inline]
@@ -541,7 +582,28 @@ pub(crate) fn require_future_admission(connection: &Connection, agent: AgentKey<
     crate::sandbox_owner::require_execution_in(connection, agent.session)
 }
 
-pub(crate) fn request_close(connection: &Connection, agent: AgentKey<'_>) -> Result<bool> {
+fn retire_work_in(
+    connection: &Connection,
+    agent: AgentKey<'_>,
+    actor: Option<&PrincipalId>,
+) -> Result<()> {
+    let origin = canonical_ref(connection, agent)?;
+    crate::agent_job_events::retire_recipient_in(connection, &origin)?;
+    crate::event_subscription::disable_recipient_in(connection, &origin)?;
+    // Restart can fence delivery, but has no closing principal or writer.
+    // The authorized terminal owner also covers that path and direct child settlement.
+    if let Some(actor) = actor {
+        crate::host_operation::sources::cancel_waiting_in(connection, agent, &origin, actor)?;
+    }
+    Ok(())
+}
+
+/// True only for a real transition, not an already satisfied request.
+pub(crate) fn request_close(
+    connection: &Connection,
+    agent: AgentKey<'_>,
+    actor: Option<&PrincipalId>,
+) -> Result<bool> {
     validate(agent)?;
     let changed = db(connection.execute(
         "UPDATE agent_state_current
@@ -550,6 +612,7 @@ pub(crate) fn request_close(connection: &Connection, agent: AgentKey<'_>) -> Res
         params![now(), agent.session, agent.branch],
     ))?;
     if changed == 1 {
+        retire_work_in(connection, agent, actor)?;
         return Ok(true);
     }
     let lifecycle: String = db(connection.query_row(
@@ -557,11 +620,33 @@ pub(crate) fn request_close(connection: &Connection, agent: AgentKey<'_>) -> Res
         params![agent.session, agent.branch],
         |row| row.get(0),
     ))?;
-    Ok(matches!(lifecycle.as_str(), "closing" | "closed"))
+    if matches!(lifecycle.as_str(), "closing" | "closed") {
+        return Ok(false);
+    }
+    Err(Error::Limit("Agent revision exhausted"))
 }
 
-pub(crate) fn close(connection: &Connection, agent: AgentKey<'_>) -> Result<bool> {
+pub(crate) fn close(
+    connection: &Connection,
+    agent: AgentKey<'_>,
+    actor: &PrincipalId,
+) -> Result<bool> {
     validate(agent)?;
+    // Check all durable owners in the terminal transaction. A missing
+    // controller, a cleared branch pointer or a cancellation ACK is not proof.
+    crate::workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
+    let active: bool = db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM branches WHERE session_id=?1 AND id=?2 AND active_run IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND branch_id=?2 AND status='running')",
+        params![agent.session, agent.branch], |row| row.get(0),
+    ))?;
+    if active {
+        return Err(Error::Conflict("Agent still has an active journaled Turn"));
+    }
+    crate::actor_queue::require_close_boundary_in(connection, agent)?;
+    crate::actor_authority_steer::require_close_boundary_in(connection, agent)?;
+    crate::job_exposure::require_settled_in(connection, agent)?;
+    crate::sandbox_owner::require_released_in(connection, agent)?;
     let changed = db(connection.execute(
         "UPDATE agent_state_current
          SET lifecycle='closed',admission='held',rev=rev+1,updated_at=?1
@@ -570,6 +655,7 @@ pub(crate) fn close(connection: &Connection, agent: AgentKey<'_>) -> Result<bool
         params![now(), agent.session, agent.branch],
     ))?;
     if changed == 1 {
+        retire_work_in(connection, agent, Some(actor))?;
         return Ok(true);
     }
     let lifecycle: String = db(connection.query_row(
@@ -577,7 +663,10 @@ pub(crate) fn close(connection: &Connection, agent: AgentKey<'_>) -> Result<bool
         params![agent.session, agent.branch],
         |row| row.get(0),
     ))?;
-    Ok(lifecycle == "closed")
+    if lifecycle == "closed" {
+        return Ok(false);
+    }
+    Err(Error::Conflict("Agent terminal close did not apply"))
 }
 
 pub(crate) fn revision(connection: &Connection, agent: AgentKey<'_>) -> Result<u64> {
@@ -598,17 +687,6 @@ pub(crate) fn authorize_permission(
     validate(agent)?;
     let user = user_for_principal(connection, actor)?
         .ok_or(Error::Denied("Agent principal is inactive or unknown"))?;
-    crate::history_owner::source::require_session_principal(
-        connection,
-        agent.session,
-        "user",
-        &user,
-    )?;
-    let user_security_epoch: u64 = db(connection.query_row(
-        "SELECT security_epoch FROM users WHERE user_id=?1 AND status='active'",
-        [&user],
-        |row| row.get(0),
-    ))?;
     let (domain, owner_kind, owner_handle, acl_revision): (String, String, String, u64) =
         db(connection.query_row(
             "SELECT domain_handle,owner_kind,owner_handle,acl_rev
@@ -616,6 +694,16 @@ pub(crate) fn authorize_permission(
             params![agent.session, agent.branch],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ))?;
+
+    let user_security_epoch =
+        crate::principal_groups::active_reader_epoch(connection, &domain, &user)?
+            .ok_or(Error::Denied("Agent principal is unavailable"))?;
+    crate::history_owner::source::require_session_principal(
+        connection,
+        agent.session,
+        "user",
+        &user,
+    )?;
 
     let mut hash = Sha256::new();
     hash.update(b"aw-agent-access-generation-v2\0");
@@ -758,15 +846,14 @@ pub(crate) fn authorize_permission(
         hash.update(grant_revision.to_be_bytes());
         hash.update(group_revision.unwrap_or(0).to_be_bytes());
     }
-    if permissions & permission_bit(permission) == 0 {
-        return Err(Error::Denied("Agent permission is not granted"));
-    }
+    let effective_permissions = AgentPermissions::from_mask(permissions);
+    effective_permissions.require(permission)?;
     hash.update([permissions]);
     Ok(AgentAccessEvidence {
         grant_revision: dependency_revision,
         acl_revision,
         owner: false,
-        effective_permissions: AgentPermissions::from_mask(permissions),
+        effective_permissions,
         access_generation: hash.finalize().into(),
     })
 }
@@ -816,6 +903,22 @@ pub(crate) fn key_for_ref_optional(
 pub(crate) fn key_for_ref(connection: &Connection, reference: &str) -> Result<(String, String)> {
     key_for_ref_optional(connection, reference)?
         .ok_or(Error::Denied("Agent ref is unavailable or not authorized"))
+}
+
+/// Exact Agent View for the caller in this snapshot, not Session or Queue access.
+pub(crate) fn view_for_ref(
+    connection: &Connection,
+    actor: &PrincipalId,
+    reference: &str,
+) -> Result<(String, String, AgentAccessEvidence)> {
+    let (session, branch) = key_for_ref(connection, reference)?;
+    let access = authorize_permission(
+        connection,
+        actor,
+        AgentKey::new(&session, &branch),
+        AgentPermission::View,
+    )?;
+    Ok((session, branch, access))
 }
 
 pub(crate) fn changed_acl(
@@ -1196,6 +1299,15 @@ pub(crate) fn delegated_child_branch(
             "delegated child has ambiguous authoritative Agent lineage",
         )),
     }
+}
+
+/// Presentation after exact Agent View authorization in the same transaction.
+pub(crate) fn title(connection: &Connection, agent: AgentKey<'_>) -> Result<String> {
+    db(connection.query_row(
+        "SELECT title FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+        params![agent.session, agent.branch],
+        |row| row.get(0),
+    ))
 }
 
 pub(crate) fn set_title(

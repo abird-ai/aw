@@ -2,7 +2,7 @@
 //! wake grant. The Store owns scan progress, accepted Inputs and deduplication.
 
 use super::*;
-use aw_store::{EventSubscriptionState, EventSubscriptionView};
+use aw_store::EventSubscriptionView;
 
 impl Router {
     /// Triggered by an original source commit. A blocked/offline recipient cannot
@@ -68,6 +68,17 @@ impl Router {
         }
     }
 
+    pub(super) fn require_event_recipient(&self, agent: &str, live: &LiveOwner) -> Result<()> {
+        let owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
+        if owners
+            .get(agent)
+            .is_none_or(|current| !Arc::ptr_eq(&current.registration, &live.registration))
+        {
+            return Err(Error::Conflict("Event recipient driver changed"));
+        }
+        Ok(())
+    }
+
     fn deliver_model_event_rule(
         &self,
         live: &LiveOwner,
@@ -80,41 +91,26 @@ impl Router {
         };
         let actor = PrincipalId::new(rule.created_by.clone())?;
         let verify = || {
-            if self
-                .live_owner_optional(&rule.recipient_ref)?
-                .is_none_or(|current| !Arc::ptr_eq(&current.registration, &live.registration))
-            {
-                return Err(Error::Conflict("Event recipient driver changed"));
-            }
+            self.require_event_recipient(&rule.recipient_ref, live)?;
+            live.owner.verify_rpc_state()?;
             self.revalidate_wake_admission(&recipient, Some(&actor))
                 .map(drop)
         };
-        let mut after = 0;
-        loop {
-            verify()?;
-            let more = rule.state == EventSubscriptionState::Active
-                && self.store.deliver_event_wake(rule, 32)?.more;
-            // Recovery also visits previously accepted Inputs whose signal was
-            // lost. The original ActorQueue uses the durable EventInput ID.
-            loop {
-                let (inputs, next) = self.store.pending_event_wakes(&actor, rule, after, 32)?;
-                for input in &inputs {
-                    verify()?;
-                    let (view, _) = live.owner.admit_ready_event_input(input)?;
-                    if signal && view.state == aw_store::QueueState::Pending {
-                        if let Some(wake) = &live.wake {
-                            wake.wake()?;
-                        }
+        self.store.reconcile_event_wake_with_epoch(
+            &actor,
+            rule,
+            32,
+            Some(live.owner.bound_peer_scope().4),
+            verify,
+            |input| {
+                let (view, _) = live.owner.admit_ready_event_input(input)?;
+                if signal && view.state == aw_store::QueueState::Pending {
+                    if let Some(wake) = &live.wake {
+                        wake.wake()?;
                     }
                 }
-                match next {
-                    Some(position) => after = position,
-                    None => break,
-                }
-            }
-            if !more {
-                return Ok(());
-            }
-        }
+                Ok(())
+            },
+        )
     }
 }

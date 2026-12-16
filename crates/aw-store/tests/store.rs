@@ -467,12 +467,19 @@ fn session_title_change_is_owner_authorized_and_visible_everywhere() {
 }
 #[test]
 fn session_archive_is_per_user_and_preserves_exact_history_access() {
-    let (store, s, _, a, _) = setup();
+    let (store, s, branch, a, _) = setup();
     let actor = a.actor().clone();
+    let reference = store
+        .branch_agent_snapshot(&actor, &s.id, &branch.id)
+        .unwrap()
+        .canonical_ref;
+    let (_, selected) = store.select_local_agent(&actor, &reference, None).unwrap();
     let member = PrincipalId::new("member").unwrap();
     store.grant(&actor, &s.id, &member, Some(true)).unwrap();
 
     store.set_session_archived(&actor, &s.id, true).unwrap();
+    assert!(store.select_local_agent(&actor, &reference, None).is_err());
+    assert!(store.activate_local_agent(&actor, &selected).is_err());
     assert!(
         store
             .commit_events_after(&actor, 0, 512)
@@ -493,6 +500,9 @@ fn session_archive_is_per_user_and_preserves_exact_history_access() {
     assert_eq!(store.list_archived(&member).unwrap().len(), 1);
 
     store.set_session_archived(&actor, &s.id, false).unwrap();
+    let (_, selected) = store.select_local_agent(&actor, &reference, None).unwrap();
+    let (view, _) = store.activate_local_agent(&actor, &selected).unwrap();
+    assert_eq!(view.branch.id, branch.id);
     assert_eq!(store.list(&actor).unwrap().len(), 1);
     assert_eq!(store.list_archived(&actor).unwrap().len(), 0);
     assert!(store.list(&member).unwrap().is_empty());
@@ -664,6 +674,29 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
         .unwrap();
     assert_eq!(receipt.outcome, Some(Outcome::Failed));
     assert_eq!(receipt.meta, stale.meta);
+}
+
+fn delegated_turn(
+    prompt: &str,
+    identity: &InvocationIdentity,
+    outcome: Outcome,
+    invocations: Vec<InvocationRecord>,
+) -> Turn {
+    Turn {
+        id: 1,
+        prompt: prompt.into(),
+        answer: String::new(),
+        model: identity.model.clone(),
+        profile: identity.account_id.clone(),
+        outcome,
+        meta: None,
+        error: None,
+        actor: Some(identity.actor.clone()),
+        tool_records: Vec::new(),
+        invocations,
+        context_messages: Vec::new(),
+        needs_reconciliation: false,
+    }
 }
 
 #[tokio::test]
@@ -960,18 +993,19 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
             )
             .await
             .unwrap();
+        let record = InvocationRecord {
+            ordinal: 1,
+            identity: participant_identity.clone(),
+            tool_declarations: None,
+            outcome: "not_dispatched".into(),
+            meta: None,
+            usage_verified: false,
+        };
         journal
             .append(
                 1,
                 JournalEntry::InvocationFinished {
-                    record: InvocationRecord {
-                        ordinal: 1,
-                        identity: participant_identity.clone(),
-                        tool_declarations: None,
-                        outcome: "not_dispatched".into(),
-                        meta: None,
-                        usage_verified: false,
-                    },
+                    record: record.clone(),
                 },
             )
             .await
@@ -1001,6 +1035,28 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
                 .model_attempts_started,
             1
         );
+        // Revocation cannot erase the first receipt or prevent factual closure.
+        journal
+            .finish(delegated_turn(
+                "participant policy task",
+                &participant_identity,
+                Outcome::Cancelled,
+                vec![record],
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.settle_subagent(&actor, &participant_relation.id, "cancelled", None),
+            Err(Error::Conflict(_))
+        ));
+        store
+            .actor_input_transition(
+                &actor,
+                &input,
+                InputAdmissionState::Dispatching,
+                InputAdmissionState::Settled,
+            )
+            .unwrap();
     }
     store
         .mark_delegation_model_attempt_unknown(
@@ -1013,7 +1069,7 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
         )
         .unwrap();
     store
-        .settle_subagent(&actor, &participant_relation.id, "completed", None)
+        .settle_subagent(&actor, &participant_relation.id, "cancelled", None)
         .unwrap();
 
     store
@@ -1252,8 +1308,19 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 3, &identity)
         .is_err());
 
+    // Only the first attempt entered this Run. The second allocation is
+    // budget evidence, not an additional invocation receipt.
+    journal
+        .finish(delegated_turn(
+            "first",
+            &identity,
+            Outcome::Cancelled,
+            vec![first_record],
+        ))
+        .await
+        .unwrap();
     store
-        .settle_subagent(&actor, &first.id, "completed", None)
+        .settle_subagent(&actor, &first.id, "cancelled", None)
         .unwrap();
     store.mark_subagent_running(&actor, &second.id).unwrap();
     assert!(
@@ -1358,6 +1425,7 @@ async fn delegation_deadline_blocks_new_child_admission() {
 
 #[tokio::test]
 async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identity() {
+    use aw_store_api::SessionBackend as _;
     let (store, parent, branch, agent, _) = setup();
     let actor = agent.actor().clone();
     let identity = agent.default_identity().unwrap();
@@ -1542,9 +1610,59 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         3
     );
 
+    let child_ref = store
+        .agent_binding(&actor, &second_child.id, &second_branch.id)
+        .unwrap()
+        .canonical_ref();
+    let alarm = store
+        .source_job_register(
+            &actor,
+            &child_ref,
+            "timer",
+            &format!("{child_ref}/t:1"),
+            &SourceCondition::Alarm { at: 0 },
+            None,
+            None,
+        )
+        .unwrap();
+    let state = || {
+        store
+            .source_job_get(&actor, &child_ref, &alarm.job_ref)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    // A child Run, not just the relation, owns the terminal boundary.
+    assert!(matches!(
+        store.settle_subagent(&actor, &second.id, "completed", None),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store
+            .delegation_root(&actor, &root.id)
+            .unwrap()
+            .active_children,
+        2
+    );
+    assert_eq!(state(), SourceJobState::Waiting);
+    for (handle, prompt) in [
+        (&second_handle, "too deep"),
+        (&first_handle, "delegate deeper"),
+    ] {
+        handle
+            .finish(delegated_turn(
+                prompt,
+                &identity,
+                Outcome::Completed,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+    }
     store
         .settle_subagent(&actor, &second.id, "completed", None)
         .unwrap();
+    assert_eq!(state(), SourceJobState::Cancelled);
     store
         .settle_subagent(&actor, &first.id, "completed", None)
         .unwrap();
@@ -2468,6 +2586,9 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
         panic!("uncertain native operation was readmitted")
     };
     assert_eq!(recovered.state, aw_control::ControlState::Unknown);
+    let deferred = store
+        .finite_control_authority(actor, target.canonical_ref(), &root)
+        .unwrap();
     let key = "interrupted-finite-cancel";
     let FiniteCancelClaim::Fresh(prepared) = claim(key, host.writer_epoch).unwrap() else {
         panic!("expected the original claim")
@@ -2493,6 +2614,31 @@ async fn host_turn_children_recheck_origin_target_and_publication_before_disclos
     assert!(prepared
         .apply(|| panic!("retired writer reached the effect"))
         .is_err());
+    // A new publication under the same canonical ref and returned node
+    // cannot borrow the earlier Action's approval.
+    store
+        .finite_job_exposure_reserve(actor, &target_binding, "replacement", job, 2)
+        .unwrap();
+    store
+        .finite_job_exposure_publish(actor, &target_binding, "replacement", job)
+        .unwrap();
+    assert!(matches!(
+        store.finite_cancel_claim_with_authority(
+            actor,
+            target.canonical_ref(),
+            "old-approval",
+            &root,
+            None,
+            returned,
+            "replacement",
+            Some(deferred),
+        ),
+        Err(Error::Denied("original finite operation authority changed"))
+    ));
+    assert!(store
+        .host_operation_get(actor, target.canonical_ref(), "old-approval")
+        .unwrap()
+        .is_none());
     let FiniteCancelClaim::Replay(receipt) = claim(key, returned).unwrap() else {
         panic!("unresolved original effect was readmitted")
     };
@@ -2617,7 +2763,7 @@ async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin
         text: secret.into(),
     };
     let actor = PrincipalId::new("internal:fixture:graph-sender").unwrap();
-    let (owner, session_id, origin, node, epoch) = {
+    let (owner, session_id, origin, node, epoch, before_reopen) = {
         let store = SessionStore::open(&directory.0).unwrap();
         let (mut agent, _, _) = agent();
         let owner = agent.actor().clone();
@@ -2680,10 +2826,32 @@ async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin
         set_children_view(&store, &owner, &actor, &target, control);
         assert!(matches!(claim(before_wait), Err(Error::Denied(_))));
         let before_disclosure_change = authority();
+        // Direct cancellation also has a window between claim and handoff.
+        let FiniteCancelClaim::Fresh(cancel) = store
+            .finite_cancel_claim(
+                &actor,
+                &origin,
+                "cancel-before-regrant",
+                &FiniteRef::try_from(root).unwrap(),
+                None,
+                epoch,
+                "original",
+            )
+            .unwrap()
+        else {
+            panic!("expected a new cancellation")
+        };
         store.grant(&owner, &session.id, &actor, None).unwrap();
         store
             .grant(&owner, &session.id, &actor, Some(false))
             .unwrap();
+        assert_eq!(
+            cancel
+                .apply(|| panic!("regrant must not authorize a pending cancel"))
+                .unwrap()
+                .state,
+            aw_control::ControlState::Rejected
+        );
         assert!(matches!(
             claim(before_disclosure_change),
             Err(Error::Denied(_))
@@ -2700,7 +2868,8 @@ async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin
             claim.enqueue(|| Ok(())).unwrap(),
             FiniteSendEnqueue::Enqueued { .. }
         ));
-        (owner, session.id, origin, node, epoch)
+        let before_reopen = authority();
+        (owner, session.id, origin, node, epoch, before_reopen)
     };
     let disk = std::fs::read(directory.0.join("sessions.sqlite3")).unwrap();
     for marker in [secret, key.as_str()] {
@@ -2710,6 +2879,29 @@ async fn interrupted_graph_node_input_reopens_without_redelivery_or_stored_stdin
     }
 
     let store = SessionStore::open(&directory.0).unwrap();
+    // A preflight may not pin the old Store open or cross into a new owner.
+    let fresh_key = OperationKey::new("new-write").unwrap();
+    let fresh = |authority| {
+        store.finite_send_claim(
+            &actor, &origin, &fresh_key, &node, &input, None, epoch, "original", authority,
+        )
+    };
+    assert!(matches!(
+        fresh(before_reopen),
+        Err(Error::Denied("original finite operation authority changed"))
+    ));
+    let before_restore = store.finite_send_authority(&actor, &origin, &node).unwrap();
+    let backup = directory.0.join("snapshot.sqlite3");
+    store.backup(&backup).unwrap();
+    store.restore_backup(&backup).unwrap();
+    assert!(matches!(
+        fresh(before_restore),
+        Err(Error::Denied("original finite operation authority changed"))
+    ));
+    assert!(store
+        .host_operation_get(&actor, &origin, fresh_key.as_str())
+        .unwrap()
+        .is_none());
     let FiniteSendClaim::Replay(receipt) = store
         .finite_send_claim(
             &actor,
@@ -3942,6 +4134,22 @@ async fn routed_agent_children_prove_target_lookahead_with_viewers_own_access() 
     assert_ne!(resumed.proof, first.proof);
 }
 
+fn lifecycle_page(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    agent: &str,
+    after: EventReadAfter,
+) -> EventReadPage {
+    let subject =
+        aw_tools::event_subject::EventSubject::from_resource_ref(agent, "changed").unwrap();
+    let pattern = format!("{}*", subject.as_str().strip_suffix("changed").unwrap());
+    let EventReadOutcome::Page(page) = store.events_read_page(actor, &pattern, after, 16).unwrap()
+    else {
+        panic!("expected Agent Events");
+    };
+    page
+}
+
 fn create_turn_page_caller(store: &SessionStore, actor: &PrincipalId) -> AgentExecutionBinding {
     use aw_store_api::SessionBackend as _;
     let (s, b) = store.create(actor, "routed caller", binding()).unwrap();
@@ -4530,10 +4738,43 @@ mod agent_tree_tests {
     #[tokio::test]
     async fn delegated_lifecycle_follows_its_branch_and_wakes_its_status_reader() {
         let tree = Tree::new(SessionStore::in_memory().unwrap());
-        tree.begin(&tree.root).await;
-        let edge = tree.delegate(None, "child");
         let store = &tree.store;
         let owner = &tree.identity.actor;
+        let origin = tree.root.canonical_ref();
+        let source = create_turn_page_caller(store, owner);
+        tree.share(&source, SessionParticipationPermissions::VIEW_ONLY);
+        let subject = aw_tools::event_subject::EventSubject::from_resource_ref(
+            source.canonical_ref(),
+            "#start",
+        )
+        .unwrap();
+        store
+            .events_subscribe(owner, subject.as_str(), origin, true)
+            .unwrap();
+        let EventPublishOutcome::Published(published) = store
+            .events_publish(owner, source.canonical_ref(), "#start", None)
+            .unwrap()
+        else {
+            panic!("expected initial Event");
+        };
+        let inputs = store
+            .event_subscription_deliver(origin, subject.as_str(), 16)
+            .unwrap()
+            .ready_inputs;
+        assert_eq!(inputs.len(), 1);
+        let (_, journal) = store
+            .activate(owner, tree.root.session_id(), tree.root.branch_id())
+            .unwrap();
+        journal.bind_event_input(&inputs[0]).unwrap();
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "delegate".into(),
+                identity: tree.identity.clone(),
+            })
+            .await
+            .unwrap();
+        let edge = tree.delegate(None, "child");
         let child = &edge.agent;
         let session = child.session_id();
         let target = child.canonical_ref();
@@ -4544,11 +4785,45 @@ mod agent_tree_tests {
             .unwrap();
         let sibling_ref =
             turn_children_owner(&store.agent_binding(owner, session, &sibling.id).unwrap());
-        let sibling_before = store.agent_get(owner, sibling_ref.canonical_ref()).unwrap();
         store.mark_subagent_running(owner, relation).unwrap();
+        tree.begin(&sibling_ref).await;
+        let other = sibling_ref.canonical_ref();
+        let sibling_job = store
+            .source_job_register(
+                owner,
+                other,
+                "sibling",
+                &format!("{other}/t:1"),
+                &SourceCondition::Alarm { at: 0 },
+                None,
+                None,
+            )
+            .unwrap();
+        let sibling_before = store.agent_get(owner, other).unwrap();
         let request = format!("ac_{:064x}", 1);
-        let close = |branch: &str| store.request_subagent_close(owner, session, branch, &request);
+        let events = lifecycle_page(store, owner, target, EventReadAfter::Now);
+        let close = |branch: &str| {
+            store.request_subagent_close_for_turn(owner, session, branch, &request, 1)
+        };
+        assert!(matches!(
+            store.request_subagent_close_for_turn(owner, session, child.branch_id(), &request, 2),
+            Err(Error::Conflict(_))
+        ));
         assert!(matches!(close(&sibling.id), Err(Error::Denied(_))));
+        let admit = |rev| {
+            store.admit_subagent_close_for_turn(
+                owner,
+                session,
+                child.branch_id(),
+                &request,
+                1,
+                Some(rev),
+            )
+        };
+        assert!(matches!(
+            admit(before.rev + 1),
+            Err(Error::Conflict("stale Agent revision"))
+        ));
         assert!(!store.subagent_close_requested(owner, session).unwrap());
         assert!(matches!(
             store.settle_agent_job(owner, relation, &sibling.id, "completed", None),
@@ -4562,7 +4837,6 @@ mod agent_tree_tests {
             1
         );
 
-        let origin = tree.root.canonical_ref();
         let viewer = &tree.viewer;
         let ObservationOutcome::Snapshot { mut cursor, .. } = store
             .observation_read(SnapshotContent::Status, viewer, origin, target, None)
@@ -4581,11 +4855,15 @@ mod agent_tree_tests {
             );
             let (observed, ()) = tokio::join!(biased; tokio::time::timeout(std::time::Duration::from_secs(3), wait), async {
                 if expected == AgentLifecycle::Closing {
-                    close(child.branch_id()).unwrap();
+                    assert!(admit(before.rev).unwrap());
+                    assert!(!admit(before.rev).unwrap(), "receipt is not another controller signal");
                     assert!(matches!(close(&sibling.id), Err(Error::Denied(_))));
+                    assert!(matches!(store.agent_finish_close(owner, target), Err(Error::Conflict(_))));
+                    assert!(matches!(store.settle_agent_job_at_epoch(owner, relation, child.branch_id(), u64::MAX, "completed", None), Err(Error::Conflict(_))));
                     close(child.branch_id()).unwrap();
+                    store.request_subagent_close(owner, session, child.branch_id(), &format!("ac_{:064x}", 2)).unwrap();
                 } else {
-                    store.settle_subagent(owner, relation, "completed", None).unwrap();
+                    store.settle_agent_job(owner, relation, child.branch_id(), "completed", None).unwrap();
                 }
             });
             let ObservationOutcome::Snapshot {
@@ -4603,9 +4881,40 @@ mod agent_tree_tests {
             );
             cursor = next;
         }
+        let page = lifecycle_page(
+            store,
+            owner,
+            target,
+            EventReadAfter::Checkpoint(events.next),
+        );
+        let [closing, settled, closed] = page.events.as_slice() else {
+            panic!(
+                "expected one close and one terminal transition: {:?}",
+                page.events
+            );
+        };
+        assert!(settled.subject.ends_with(".e:settled"));
+        assert_eq!(settled.event_rev, closing.event_rev + 1);
+        assert_eq!(closed.event_rev, settled.event_rev);
+        assert_ne!(closed.id, settled.id);
+        for event in [closing, closed] {
+            assert!(event.subject.ends_with(".e:changed"));
+            assert_eq!(event.data, Some(serde_json::json!({"aspect":"lifecycle"})));
+        }
+        for event in &page.events {
+            assert_eq!(event.actor.as_deref(), Some(owner.as_str()));
+            assert_eq!(event.turn, None);
+            assert_eq!(event.causal_root, published.id);
+            assert_eq!(event.causal_hop, 1);
+        }
+        assert_eq!(store.agent_get(owner, other).unwrap(), sibling_before);
         assert_eq!(
-            store.agent_get(owner, sibling_ref.canonical_ref()).unwrap(),
-            sibling_before
+            store
+                .source_job_get(owner, other, &sibling_job.job_ref)
+                .unwrap()
+                .unwrap()
+                .state,
+            SourceJobState::Waiting
         );
         assert_eq!(
             store
@@ -5911,18 +6220,17 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
             .finite_job_exposure_publish(owner, &binding, pager.generation(), &r)
             .unwrap();
     }
-    let prepare = || {
-        pager
-            .prepare_root_page(
-                &store,
-                &viewer,
-                &caller,
-                turn_children_request(1, None),
-                None,
-                &cancel,
-            )
-            .unwrap()
+    let page = |cursor, writer| {
+        pager.prepare_root_page(
+            &store,
+            &viewer,
+            &caller,
+            turn_children_request(1, cursor),
+            writer,
+            &cancel,
+        )
     };
+    let prepare = || page(None, None).unwrap();
     let finish = |draft, w| {
         pager.finish_root_page(&store, &viewer, &caller, draft, 2, &[(&target, w)], &cancel)
     };
@@ -5939,6 +6247,15 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
         .finish_root_page(&store, &viewer, &caller, prepare(), 2, &[], &cancel)
         .is_err());
     let before = prepare();
+    let caller_binding = store
+        .agent_binding(&viewer, caller.session_id(), caller.branch_id())
+        .unwrap();
+    let finite = || {
+        store
+            .finite_job_exposures(&viewer, &caller_binding, pager.generation(), 8)
+            .unwrap()
+    };
+    assert_eq!(finite().len(), 2);
     set_children_view(
         &store,
         owner,
@@ -5946,8 +6263,35 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
         &target,
         SessionParticipationPermissions::default(),
     );
+    assert!(
+        finite().is_empty(),
+        "caller View cannot expose another Agent's Jobs"
+    );
     set_children_view(&store, owner, &viewer, &target, view);
     assert!(finish(before, epoch).is_err());
+
+    let cursor = |writer| {
+        page(None, writer)
+            .unwrap()
+            .row(0)
+            .unwrap()
+            .after_cursor
+            .unwrap()
+            .to_owned()
+    };
+    let stale = cursor(None);
+    set_children_view(
+        &store,
+        owner,
+        &viewer,
+        &caller,
+        SessionParticipationPermissions::default(),
+    );
+    set_children_view(&store, owner, &viewer, &caller, view);
+    assert!(page(Some(stale), None).is_err());
+    let controlled = cursor(Some(epoch));
+    assert!(page(Some(controlled.clone()), Some(epoch)).is_ok());
+    assert!(page(Some(controlled.clone()), None).is_err());
     let before = prepare();
     let peer = routed_writer_peer(&store, owner);
     let transfer = |expected, node: &str| {
@@ -5966,6 +6310,7 @@ fn mixed_root_draft_rechecks_foreign_publication_view_and_writer_before_release(
     let remote = transfer(epoch, &peer);
     let back = transfer(remote, &writer.writer_node_id);
     assert!(finish(before, back).is_err());
+    assert!(page(Some(controlled), Some(back)).is_err());
     finish(prepare(), back).unwrap();
 }
 
@@ -5994,6 +6339,156 @@ async fn host_and_turn_typed_events_commit_only_the_original_live_registration()
         "/d:{}/i:{}/p:{}/a:{}",
         b.domain_handle, b.identity_handle, b.project_handle, b.agent_handle
     );
+    let registry = EventTypeRegistry::new();
+    let source = aw_control::AgentRef::new(&reference).unwrap();
+    let operation = aw_control::OperationKey::new("keyed-count").unwrap();
+    let version = ComponentVersion::new("count.1", 1)?;
+    let key = registry.register::<Payload>("fixture", "count", version.clone())?;
+    let publish = |key, op, stop, during_encode| {
+        store.host_events_publish_typed(
+            actor,
+            &source,
+            op,
+            &registry,
+            key,
+            &Payload { during_encode },
+            None,
+            stop,
+        )
+    };
+
+    // Native encoding and a Process offer both cross an unlocked window.
+    // A return to the same machine is not continuity of the selected writer.
+    let remote = routed_writer_peer(&store, actor);
+    let handoff = {
+        let (store, actor, workspace) =
+            (store.clone(), actor.clone(), session.workspace_id.clone());
+        move || {
+            let local = store.workspace_writer(&actor, None, &workspace).unwrap();
+            let away = store
+                .failover_workspace_writer(
+                    &actor,
+                    None,
+                    &workspace,
+                    local.writer_epoch,
+                    &remote,
+                    "fixture transfer",
+                )
+                .unwrap();
+            store
+                .failover_workspace_writer(
+                    &actor,
+                    None,
+                    &workspace,
+                    away.writer_epoch,
+                    &local.writer_node_id,
+                    "fixture return",
+                )
+                .unwrap();
+        }
+    };
+    let process_key = registry.register::<serde_json::Value>(
+        "fixture",
+        "offered",
+        ComponentVersion::new("offer.1", 1)?,
+    )?;
+    let offer_id = aw_control::OperationKey::new("offered").unwrap();
+    let writer = store
+        .workspace_writer(actor, None, &session.workspace_id)?
+        .writer_epoch;
+    let origin = AgentStateOrigin::new(&reference, Some(writer));
+    let prepare = || {
+        store.prepare_event_publication(
+            actor,
+            origin,
+            offer_id.clone(),
+            &registry,
+            &process_key,
+            serde_json::json!({"n":1}),
+        )
+    };
+    let offer = prepare()?;
+    assert!(matches!(
+        publish(&key, &operation, None, Some(Box::new(handoff.clone()))),
+        Err(Error::Denied("original Event publication source changed"))
+    ));
+    assert!(matches!(prepare(), Err(Error::Conflict(_))));
+    assert!(matches!(
+        offer
+            .publish(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                &CancellationToken::new()
+            )
+            .await,
+        Err(Error::Denied("original Event publication source changed"))
+    ));
+    assert!(store
+        .host_published_event_id(actor, &source, &offer_id)?
+        .is_none());
+    assert!(store
+        .host_published_event_id(actor, &source, &operation)?
+        .is_none());
+
+    let reenter = store.clone();
+    let caller = actor.clone();
+    let target = reference.clone();
+    assert!(matches!(
+        publish(
+            &key,
+            &operation,
+            None,
+            Some(Box::new(move || {
+                let rev = reenter.agent_get(&caller, &target).unwrap().rev;
+                reenter
+                    .agent_edit(&caller, &target, rev, "changed during encode")
+                    .unwrap();
+            }))
+        ),
+        Err(Error::Denied("original Event publication source changed"))
+    ));
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    assert!(matches!(
+        publish(
+            &key,
+            &operation,
+            Some(&stop),
+            Some(Box::new(move || cancel.cancel()))
+        ),
+        Err(Error::Cancelled)
+    ));
+    let types = registry.clone();
+    let old = key.clone();
+    assert!(matches!(
+        publish(
+            &key,
+            &operation,
+            None,
+            Some(Box::new(move || {
+                types.remove(&old, None).unwrap();
+                types
+                    .register::<Payload>("fixture", "count", version.clone())
+                    .unwrap();
+            }))
+        ),
+        Err(Error::Denied("EventType handle is stale"))
+    ));
+    assert!(store
+        .host_published_event_id(actor, &source, &operation)?
+        .is_none());
+
+    let stable =
+        registry.register::<Payload>("fixture", "kept", ComponentVersion::new("kept.1", 1)?)?;
+    let types = registry.clone();
+    let (id, fresh) = publish(
+        &stable,
+        &operation,
+        None,
+        Some(Box::new(move || {
+            types.register::<Payload>("fixture", "sibling", 1).unwrap();
+        })),
+    )?;
+    assert!(fresh);
     let (_, journal) = store.activate(actor, &session.id, &branch.id)?;
     journal
         .begin(TurnStart {
@@ -6002,6 +6497,18 @@ async fn host_and_turn_typed_events_commit_only_the_original_live_registration()
             identity: agent.default_identity()?,
         })
         .await?;
+    // Replay is disclosure, not authority for a fresh publication during a Turn.
+    assert_eq!(publish(&stable, &operation, None, None)?, (id, false));
+    let next = aw_control::OperationKey::new("while-running").unwrap();
+    assert!(matches!(
+        publish(
+            &stable,
+            &next,
+            None,
+            Some(Box::new(|| panic!("encoded for an active source")))
+        ),
+        Err(Error::Denied(_))
+    ));
     for from_turn in [false, true] {
         let registry = EventTypeRegistry::new();
         let original = registry.register::<Payload>("fixture", "changing", 1)?;
@@ -6057,6 +6564,17 @@ async fn host_and_turn_typed_events_commit_only_the_original_live_registration()
         assert_eq!(fact.schema, Some(stable.schema()));
         assert_eq!(fact.turn, from_turn.then_some(1));
     }
+    // Running Turn identity outlives its right to emit new Events.
+    let emit =
+        |name| store.model_events_publish_with_status(actor, &reference, name, 1, "#signal", None);
+    let (published, fresh) = emit("accepted")?;
+    assert!(fresh);
+    handoff();
+    assert_eq!(emit("accepted")?, (published, false));
+    assert!(matches!(emit("not-accepted"), Err(Error::Conflict(_))));
+    assert!(store
+        .host_operation_get(actor, &reference, "not-accepted")?
+        .is_none());
     Ok(())
 }
 
@@ -6091,10 +6609,14 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     let definition = registry.snapshot()?.event_handler_descriptor(&handler)?;
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:indexer", 1)?;
     let reader = registry.event_types().reader()?;
-    let active = store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
+    let (active, executor) = store.events_handler_attach_executor(
+        &registry.event_handlers().reader()?,
+        &handler,
+        &authority,
+        EventHandlerStart::Now,
+    )?;
     store.events_publish_typed(&reader, &event, &actor, &reference, &Ready { n: 1 })?;
-    let EventHandlerPoll::Delivery(first) = store.events_handler_poll(&definition, &authority)?
-    else {
+    let EventHandlerPoll::Delivery(first) = executor.poll(&authority)? else {
         panic!("expected first event")
     };
     let capture = || {
@@ -6104,7 +6626,39 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     let before_reopen = capture()?;
     let backup = temp.0.join("handler.sqlite3");
     store.backup(&backup)?;
+    // Replaying from the same backup can repeat both generation and Event ID.
+    let replay = |store: &SessionStore| -> Result<_> {
+        let recovered = store.events_handler_rebaseline(
+            &definition,
+            &authority,
+            EventHandlerStart::EarliestAvailable,
+        )?;
+        assert_eq!(
+            recovered.activation_generation,
+            active.activation_generation + 1
+        );
+        let EventHandlerPoll::Delivery(delivery) =
+            store.events_handler_poll(&definition, &authority)?
+        else {
+            panic!("expected the retained Event")
+        };
+        assert_eq!(delivery.event.id, first.event.id);
+        Ok(delivery.receipt)
+    };
+    let old_ack = replay(&store)?;
+    // Same registration, new baseline. A stale executor cannot settle even
+    // a valid successor receipt, nor resume after the old row is restored.
+    assert!(matches!(executor.poll(&authority), Err(Error::Conflict(_))));
+    assert!(matches!(
+        executor.ack(&authority, &old_ack),
+        Err(Error::Conflict(_))
+    ));
     store.restore_backup(&backup)?;
+    assert!(matches!(executor.poll(&authority), Err(Error::Conflict(_))));
+    assert!(matches!(
+        executor.ack(&authority, &first.receipt),
+        Err(Error::Conflict(_))
+    ));
     assert!(matches!(
         before_restore.suspend(&authority),
         Err(Error::Conflict(
@@ -6121,6 +6675,10 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     drop(store);
 
     let store = SessionStore::open(&temp.0)?;
+    assert!(matches!(
+        executor.poll(&authority),
+        Err(Error::Unavailable(_))
+    ));
     let reinstall =
         store.events_handler_activate(&definition, &authority, EventHandlerStart::Now)?;
     assert_eq!(reinstall, disabled);
@@ -6131,12 +6689,17 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
     assert!(store
         .events_handler_ack(&definition, &authority, &first.receipt)
         .is_err());
-    let recovered =
-        store.events_handler_rebaseline(&definition, &authority, EventHandlerStart::Now)?;
-    assert_eq!(
-        recovered.activation_generation,
-        active.activation_generation + 1
+    let current = replay(&store)?;
+    assert!(matches!(
+        store.events_handler_ack(&definition, &authority, &old_ack),
+        Err(Error::Denied("EventHandler receipt is unavailable"))
+    ));
+    assert!(
+        store
+            .events_handler_ack(&definition, &authority, &current)?
+            .advanced
     );
+    store.events_handler_rebaseline(&definition, &authority, EventHandlerStart::Now)?;
     assert_eq!(
         store.events_handler_poll(&definition, &authority)?,
         EventHandlerPoll::Empty
@@ -6766,8 +7329,9 @@ fn public_or_symlink_state_directory_is_refused() {
 #[cfg(unix)]
 #[tokio::test]
 async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
+    use aw_store_api::SessionBackend as _;
     let temp = Temp::new();
-    let (parent_id, child_id, root_id, actor) = {
+    let (parent_id, child_id, root_id, actor, target, cursor, alarm) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (agent, _, _) = agent();
         let actor = agent.actor().clone();
@@ -6783,7 +7347,7 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
             .await
             .unwrap();
         let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
-        let (relation, _, _) = store
+        let (relation, _, child_branch) = store
             .create_subagent_session(
                 &actor,
                 &parent.id,
@@ -6811,11 +7375,41 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
                 &identity,
             )
             .unwrap();
+        let target = store
+            .agent_binding(&actor, &relation.child_session_id, &child_branch.id)
+            .unwrap()
+            .canonical_ref();
+        let (_, child) = store
+            .activate(&actor, &relation.child_session_id, &child_branch.id)
+            .unwrap();
+        child
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "waiting".into(),
+                identity: identity.clone(),
+            })
+            .await
+            .unwrap();
+        let alarm = store
+            .source_job_register(
+                &actor,
+                &target,
+                "child-timer",
+                &format!("{target}/t:1"),
+                &SourceCondition::Alarm { at: 0 },
+                None,
+                None,
+            )
+            .unwrap();
+        let cursor = lifecycle_page(&store, &actor, &target, EventReadAfter::Now).next;
         (
             parent.id,
             relation.child_session_id,
             relation.delegation_root_id.unwrap(),
             actor,
+            target,
+            cursor,
+            alarm,
         )
     };
 
@@ -6832,6 +7426,48 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
     assert_eq!(root.active_children, 0);
     assert_eq!(root.model_attempts_started, 1);
     assert_eq!(root.model_attempts_finished, 0);
+    // Interrupting the delegation and accounting for its slot does not
+    // establish quiescence of the original worker or model attempt.
+    let closing = reopened.agent_get(&actor, &target).unwrap();
+    assert_eq!(closing.lifecycle, AgentLifecycle::Closing);
+    assert_eq!(closing.admission, AgentAdmission::Held);
+    // Recovery can stop scheduling. It cannot adopt the creator or mark the deadline met.
+    assert!(reopened
+        .source_clock_delay(&actor, &target)
+        .unwrap()
+        .is_none());
+    assert_eq!(reopened.source_jobs_tick(&actor, &target, 8).unwrap(), 0);
+    assert_eq!(
+        reopened
+            .source_job_get(&actor, &target, &alarm.job_ref)
+            .unwrap()
+            .unwrap()
+            .state,
+        SourceJobState::Waiting
+    );
+    drop(reopened);
+    let reopened = SessionStore::open(&temp.0).unwrap();
+    let page = lifecycle_page(
+        &reopened,
+        &actor,
+        &target,
+        EventReadAfter::Checkpoint(cursor),
+    );
+    assert_eq!(
+        reopened.agent_get(&actor, &target).unwrap().lifecycle,
+        AgentLifecycle::Closing
+    );
+    // The interrupted child Run also publishes its own result, not Agent settlement.
+    let [event, result] = page.events.as_slice() else {
+        panic!("expected one recovery transition and one Turn result");
+    };
+    assert!(result.subject.ends_with(".e:result"));
+    assert_eq!(result.turn, Some(1));
+    assert_eq!(result.actor.as_deref(), Some(actor.as_str()));
+    assert!(event.subject.ends_with(".e:changed"));
+    assert_eq!(event.data, Some(serde_json::json!({"aspect":"lifecycle"})));
+    assert_eq!(event.actor, None);
+    assert_eq!(event.turn, None);
 }
 
 #[cfg(unix)]
@@ -8890,10 +9526,23 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
             .unwrap()
     };
     assert!(idle_blocked());
+    let target = store
+        .branch_agent_snapshot(&actor, &sid, &bid)
+        .unwrap()
+        .canonical_ref;
+    store.agent_request_close(&actor, &target, None).unwrap();
+    assert!(matches!(
+        store.agent_finish_close(&actor, &target),
+        Err(Error::Conflict(_))
+    ));
     h.acknowledge("manually inspected this workspace".into())
         .await
         .unwrap();
     assert!(!idle_blocked());
+    assert_eq!(
+        store.agent_finish_close(&actor, &target).unwrap().lifecycle,
+        AgentLifecycle::Closed
+    );
     assert!(
         !store
             .activate(&actor, &other.id, &branch.id)
@@ -9593,6 +10242,11 @@ async fn foreground_turn_cancel_rechecks_control_and_original_writer_before_sign
     let live = |token: &CancellationToken| Some((web.run_id, token.clone()));
     let refused = CancellationToken::new();
     let lookup = |key| store.host_operation_get(caller, origin, key);
+    let retired = AgentStateOrigin::new(origin, Some(epoch + 1));
+    assert!(matches!(
+        store.agent_cancel_prepare(caller, retired, &turn, "stop", None),
+        Err(Error::Conflict(_))
+    ));
     let revoked = prepare("revoked")?;
     let prior_grant = prepare("prior-grant")?;
     rights(false);
@@ -9677,6 +10331,10 @@ async fn foreground_turn_cancel_rechecks_control_and_original_writer_before_sign
     assert!(journal
         .cancel_foreground_turn(stale, epoch, live(&refused))
         .is_err());
+    assert!(matches!(
+        store.agent_cancel_prepare(caller, retired, &turn, "stop", None)?,
+        AgentCancelStart::Replay(receipt) if receipt == accepted
+    ));
     assert_eq!(
         lookup("stop")?,
         Some(HostOperationReceipt::Cancel {
@@ -10673,9 +11331,13 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
     let store = SessionStore::open(&temp.0)?;
     let (agent, _, _) = agent();
     let owner = agent.actor();
-    let origin_binding = create_turn_page_caller(&store, owner);
-    let origin = origin_binding.canonical_ref();
     let (s, b) = store.create(owner, "guarded cancel", binding())?;
+    let workspace = store.create_workspace(owner, None, "cancellation-origin")?;
+    let (parent, root) =
+        store.create_in_workspace(owner, "origin", binding(), None, Some(&workspace.id), None)?;
+    let origin_binding = turn_children_owner(&store.agent_binding(owner, &parent.id, &root.id)?);
+    let origin = origin_binding.canonical_ref();
+    assert_ne!(s.workspace_id, workspace.id);
     let bound = store.agent_binding(owner, &s.id, &b.id)?;
     let reference = format!(
         "/d:{}/i:{}/p:{}/a:{}",
@@ -10861,6 +11523,65 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         message_id: claim.message_id + 1,
         action: ActorControlAction::CancelTurn,
     };
+    // Only the origin writer changes. This same target is still live and
+    // its exact Input, Run, Control generation and Queue proof still match.
+    let original = store.workspace_writer(owner, None, &workspace.id)?;
+    let bound = AgentStateOrigin::new(origin, Some(original.writer_epoch));
+    let guarded_send = |source| {
+        store.agent_cancel_prepare_for_send(
+            &caller,
+            source,
+            &exact,
+            &"handoff".parse().unwrap(),
+            &id,
+            &metadata.proof,
+        )
+    };
+    let AgentCancelStart::Prepared(held) = guarded_send(bound)? else {
+        panic!("unexpected cancellation replay");
+    };
+    let away = store.failover_workspace_writer(
+        owner,
+        None,
+        &workspace.id,
+        original.writer_epoch,
+        &routed_writer_peer(&store, owner),
+        "transfer origin",
+    )?;
+    let current = store.failover_workspace_writer(
+        owner,
+        None,
+        &workspace.id,
+        away.writer_epoch,
+        &original.writer_node_id,
+        "return origin",
+    )?;
+    let attempt = ActorControlAdmission {
+        request_id: held.request_id().into(),
+        ..control.clone()
+    };
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &held, attempt.clone()),
+        Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+    ));
+    assert!(matches!(guarded_send(bound), Err(Error::Conflict(_))));
+    assert!(matches!(
+        store.agent_cancel_prepare_for_input_at_member_scope(
+            &caller, bound, &turn, "cancel", &id, &member
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store
+        .host_operation_get(&caller, origin, "handoff")?
+        .is_none());
+    let rebound = AgentStateOrigin::new(origin, Some(current.writer_epoch));
+    let AgentCancelStart::Prepared(reselected) = guarded_send(rebound)? else {
+        panic!("failed preflight consumed the key");
+    };
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &reselected, ActorControlAdmission {writer_epoch: epoch+1, ..attempt.clone()}),
+        Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+    ));
     assert!(matches!(
         store.actor_control_prepare_host(owner, &wrong, control.clone()),
         Err(Error::Denied(_))
@@ -10871,6 +11592,47 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         .is_none());
     assert!(store.agent_cancel_replay(&right)?.is_none());
     let before_control = temp.0.join("before-control.db");
+    // A handoff after the irreversible intent must not return a signal
+    // permit. The retained Prepared fact still blocks replay.
+    let fault = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+    fault.execute_batch(&format!(
+        "CREATE TRIGGER transfer_after_claim AFTER INSERT ON audit
+         WHEN NEW.action='actor.control' AND json_extract(NEW.data_json,'$.state')='prepared'
+         BEGIN UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1 WHERE workspace_id='{}'; END;",
+        workspace.id
+    )).unwrap();
+    assert!(matches!(
+        store.actor_control_prepare_host(owner, &reselected, attempt.clone()),
+        Err(Error::Transport(_))
+    ));
+    fault
+        .execute_batch("DROP TRIGGER transfer_after_claim")
+        .unwrap();
+    drop(fault);
+    assert!(
+        matches!(guarded_send(rebound), Err(Error::Conflict(message)) if message.contains("unresolved"))
+    );
+    assert!(matches!(
+        store.host_operation_get(&caller, origin, "handoff")?,
+        Some(HostOperationReceipt::Cancel {receipt, ..}) if receipt.state == ActorControlState::Prepared
+    ));
+    store.actor_control_inspect(
+        owner,
+        &s.id,
+        &attempt.request_id,
+        epoch,
+        "fixture stopped before delivery",
+    )?;
+    let control = ActorControlAdmission {
+        message_id: attempt.message_id + 1,
+        ..control
+    };
+    let prior_controls = store.actor_control_list(owner, &s.id)?;
+    let AgentCancelStart::Prepared(before_restore) =
+        store.agent_cancel_prepare(&caller, origin, &turn, "before-restore", None)?
+    else {
+        panic!("new plain cancellation unexpectedly replayed");
+    };
     store.backup(&before_control)?;
     assert!(matches!(
         store.actor_control_prepare_host(owner, &right, control.clone())?,
@@ -10957,7 +11719,11 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         store.actor_control_prepare_host(owner, &right, control),
         Err(Error::Conflict(STALE))
     ));
-    assert!(store.actor_control_list(owner, &s.id)?.is_empty());
+    assert!(matches!(
+        store.agent_cancel_replay(&before_restore),
+        Err(Error::Conflict(STALE))
+    ));
+    assert_eq!(store.actor_control_list(owner, &s.id)?, prior_controls);
     assert!(store
         .host_operation_get(&caller, origin, "cancel")?
         .is_none());
@@ -11139,6 +11905,18 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
         let list = reopened.actor_control_list(&actor, &session_id).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].admission.request_id, "control2");
+        let target = reopened
+            .branch_agent_snapshot(&actor, &session_id, &control.branch_id)
+            .unwrap()
+            .canonical_ref;
+        reopened.agent_request_close(&actor, &target, None).unwrap();
+        let finish = || reopened.agent_finish_close(&actor, &target);
+        assert!(matches!(
+            finish(),
+            Err(Error::Conflict(
+                "uncertain Actor Control forbids queue delivery"
+            ))
+        ));
         let done = reopened
             .actor_control_inspect(
                 &actor,
@@ -11149,6 +11927,20 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             )
             .unwrap();
         assert_eq!(done.state, ActorControlState::Inspected);
+        assert!(matches!(
+            finish(),
+            Err(Error::Conflict("Agent still has outstanding Input custody"))
+        ));
+        reopened
+            .actor_input_inspect(
+                &actor,
+                &session_id,
+                "req_paid",
+                control.writer_epoch,
+                "inspected original after interruption",
+            )
+            .unwrap();
+        assert_eq!(finish().unwrap().lifecycle, AgentLifecycle::Closed);
         assert_eq!(
             reopened
                 .actor_control_fact(&actor, &session_id, "control2")
@@ -14244,6 +15036,20 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
                 participant: None,
             };
             let prepared = store.authority_steer_prepare(owner, request, "private update")?;
+            // A split live adapter can reach the Step between stage and commit.
+            assert!(matches!(
+                journal
+                    .append(
+                        1,
+                        JournalEntry::AuthoritySegmentStarted {
+                            segment: segment.clone()
+                        }
+                    )
+                    .await,
+                Err(Error::Denied(
+                    "steering receipt differs from journal segment"
+                ))
+            ));
             let accepted = store.authority_steer_accept(owner, &prepared, &segment)?;
             if id == "uncertain" {
                 let read = |fact| store.authority_steer_payload(owner, fact);
@@ -14258,15 +15064,38 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
                     assert!(read(&accepted).is_err());
                 });
                 assert_eq!(read(&accepted)?.payload.as_str(), "private update");
-                unknown =
-                    Some(store.authority_steer_mark_unknown(owner, &accepted, "receipt lost")?);
             }
             prior_acceptances.push(accepted);
         }
         journal
             .append(1, JournalEntry::AuthoritySegmentStarted { segment })
             .await?;
+        if id == "uncertain" {
+            unknown = Some(store.authority_steer_mark_unknown(
+                owner,
+                &prior_acceptances[0],
+                "receipt lost",
+            )?);
+        }
     }
+    assert!(matches!(
+        finalize(),
+        Err(Error::Conflict("AuthoritySteer Turn is still running"))
+    ));
+    let mut missing = prior_acceptances[1].request.clone();
+    missing.request_id = "not-delivered".into();
+    let prepared = store.authority_steer_prepare(owner, missing, "not delivered")?;
+    let missing = store.authority_steer_accept(
+        owner,
+        &prepared,
+        &AuthoritySegment {
+            ordinal: 4,
+            boundary: AuthorityBoundaryKind::Steer,
+            boundary_id: prepared.request.request_id.clone(),
+            fingerprint: [4; 32],
+            evidence: None,
+        },
+    )?;
     journal
         .finish(Turn {
             id: 1,
@@ -14284,10 +15113,20 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
             needs_reconciliation: false,
         })
         .await?;
-    finalize()?;
+    // The missing boundary must not roll back independent applications.
     let fact = |id| store.authority_steer_fact(owner, &session.id, id);
+    for _ in 0..2 {
+        assert!(matches!(
+            finalize(),
+            Err(Error::Conflict(
+                "accepted AuthoritySteer lacks matching TurnJournal segment"
+            ))
+        ));
+        assert_eq!(fact("not-delivered")?, missing);
+        assert_eq!(fact("confirmed")?.state, AuthoritySteerState::Applied);
+    }
     assert_eq!(fact("uncertain")?, unknown.unwrap());
-    assert_eq!(fact("confirmed")?.state, AuthoritySteerState::Applied);
+    store.authority_steer_mark_unknown(owner, &missing, "no journal confirmation")?;
     for old in prior_acceptances {
         assert!(matches!(
             store.authority_steer_payload(owner, &old),
@@ -14305,6 +15144,123 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
         applied, 1,
         "repeat finalization must not append another Applied receipt"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_steer_recovers_only_the_original_writer_segment_after_failback() -> Result<()>
+{
+    use aw_store_api::SessionBackend as _;
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (agent, calls, _) = agent();
+    let owner = agent.actor();
+    let (session, branch) = store.create(owner, "recover control", binding())?;
+    let target = store
+        .agent_binding(owner, &session.id, &branch.id)?
+        .canonical_ref();
+    let writer = store.workspace_writer(owner, None, &session.workspace_id)?;
+    let (_, journal) = store.activate(owner, &session.id, &branch.id)?;
+    journal
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "recover control".into(),
+            identity: agent.default_identity()?,
+        })
+        .await?;
+    let mut segment = AuthoritySegment {
+        ordinal: 1,
+        boundary: AuthorityBoundaryKind::Input,
+        boundary_id: "input".into(),
+        fingerprint: [1; 32],
+        evidence: None,
+    };
+    journal
+        .append(
+            1,
+            JournalEntry::AuthoritySegmentStarted {
+                segment: segment.clone(),
+            },
+        )
+        .await?;
+    let request = |id: &str, epoch| AuthoritySteerRequest {
+        request_id: id.into(),
+        session_id: session.id.clone(),
+        branch_id: branch.id.clone(),
+        writer_epoch: epoch,
+        turn_id: 1,
+        canonical_target: format!("{target}/t:1"),
+        participant: None,
+    };
+    segment.ordinal = 2;
+    segment.boundary = AuthorityBoundaryKind::Interrupt;
+    segment.boundary_id = "accepted".into();
+    segment.fingerprint = [2; 32];
+    let prepared = store.authority_steer_prepare(
+        owner,
+        request("accepted", writer.writer_epoch),
+        "private update",
+    )?;
+    let accepted = store.authority_steer_accept(owner, &prepared, &segment)?;
+    journal
+        .append(1, JournalEntry::AuthoritySegmentStarted { segment })
+        .await?;
+    let away = store.failover_workspace_writer(
+        owner,
+        None,
+        &session.workspace_id,
+        writer.writer_epoch,
+        &routed_writer_peer(&store, owner),
+        "move",
+    )?;
+    let back = store.failover_workspace_writer(
+        owner,
+        None,
+        &session.workspace_id,
+        away.writer_epoch,
+        &writer.writer_node_id,
+        "return",
+    )?;
+    assert!(matches!(
+        store.authority_steer_prepare(owner, request("late", back.writer_epoch), "new writer"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store
+        .authority_steer_fact(owner, &session.id, "late")
+        .is_err());
+    store.agent_request_close(owner, &target, None)?;
+    drop(journal);
+    drop(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    let fact = || store.authority_steer_fact(owner, &session.id, "accepted");
+    let finalize =
+        |epoch| store.authority_steer_finalize_turn(owner, &session.id, &branch.id, epoch, 1);
+    assert_eq!(fact()?, accepted);
+    assert!(matches!(
+        finalize(writer.writer_epoch),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.agent_finish_close(owner, &target),
+        Err(Error::Conflict(
+            "Agent still has outstanding steering custody"
+        ))
+    ));
+    without_vault_material(&temp, || {
+        finalize(back.writer_epoch).unwrap();
+        finalize(back.writer_epoch).unwrap();
+    });
+    let applied = fact()?;
+    assert_eq!(applied.request, accepted.request);
+    assert_eq!(applied.state, AuthoritySteerState::Applied);
+    assert_eq!(applied.revision, accepted.revision + 1);
+    assert_eq!(
+        store.agent_finish_close(owner, &target)?.lifecycle,
+        AgentLifecycle::Closed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -14387,9 +15343,17 @@ async fn prepared_steer_cannot_be_accepted_for_a_later_turn() -> Result<()> {
         store.authority_steer_fact(&actor, &session.id, &request.request_id)?,
         prepared
     );
+    store.agent_request_close(&actor, binding.canonical_ref(), None)?;
+    assert!(matches!(
+        store.agent_finish_close(&actor, binding.canonical_ref()),
+        Err(Error::Conflict(
+            "Agent still has outstanding steering custody"
+        ))
+    ));
     let rejected =
         store.authority_steer_reject_prepared(&actor, &prepared, "not staged in Runtime")?;
     assert_eq!(rejected.state, AuthoritySteerState::Rejected);
+    store.agent_finish_close(&actor, binding.canonical_ref())?;
     Ok(())
 }
 

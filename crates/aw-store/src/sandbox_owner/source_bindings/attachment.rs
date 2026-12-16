@@ -8,7 +8,7 @@ use super::{
 use crate::{
     construction_receipt::{
         self, ConstructionCandidate, ConstructionOperation, ConstructionPreparation,
-        PreparationState,
+        PreparationState, SourceInvocation, SourceRecovery,
     },
     db, id, sandbox_owner,
     store_scope::StoreScope,
@@ -118,8 +118,38 @@ impl AttachmentBoundary {
         Ok(())
     }
 
+    fn require_publishable(&self, store: &SessionStore, writer_epoch: u64) -> Result<()> {
+        crate::workspace_writer::require_epoch(writer_epoch, self.writer_epoch)?;
+        store
+            .source_set_limit()
+            .admit(self.bindings.len() + usize::from(!self.replace))
+    }
+
+    // Check the original layout, not a fresh setter: its own source and
+    // first-layout reservations must remain held during recovery.
+    fn preflight_recovery_in(
+        &self,
+        store: &SessionStore,
+        c: &Connection,
+        actor: &PrincipalId,
+        sandbox: &str,
+    ) -> Result<()> {
+        let current = observe_managed_in(store, c, actor, sandbox, Some(self.expected_rev))?;
+        self.require_publishable(store, current.writer_epoch)?;
+        self.require_layout(&current.snapshot, &current.bindings)
+    }
+
     pub(crate) fn unpublished_in(&self, c: &Connection, sandbox: &str) -> Result<SandboxSnapshot> {
         let (snapshot, bindings) = retained_in(c, sandbox)?;
+        self.require_layout(&snapshot, &bindings)?;
+        Ok(snapshot)
+    }
+
+    fn require_layout(
+        &self,
+        snapshot: &SandboxSnapshot,
+        bindings: &[VersionedSourceBinding],
+    ) -> Result<()> {
         if snapshot.lifecycle != SandboxLifecycle::Open
             || snapshot.rev != self.expected_rev
             || snapshot.project_ref != self.project_ref
@@ -128,7 +158,7 @@ impl AttachmentBoundary {
         {
             return Err(Error::Conflict("unpublished attachment layout changed"));
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     pub(crate) fn require_published_in(
@@ -185,6 +215,26 @@ impl AttachmentBoundary {
     }
 }
 
+impl ManagedMutation {
+    // Only retained scopes are known before independent policy selects an
+    // incoming version. Never probe a request-supplied origin for leases.
+    fn preflight_attachment(
+        &self,
+        store: &SessionStore,
+        c: &Connection,
+        replace: bool,
+    ) -> Result<()> {
+        if replace && self.bindings.is_empty() {
+            return Err(Error::Conflict("replacement requires a retained source"));
+        }
+        store
+            .source_set_limit()
+            .admit(self.bindings.len() + usize::from(!replace))?;
+        include_first_layout(&self.snapshot, &self.bindings, self.source_set()?)?
+            .require_unleased_in(c)
+    }
+}
+
 // First-source receipts have an empty old set. Their exact immutable
 // layout/revision is already validated, so recover the same layout
 // scopes from that observation; older nonempty receipts remain unchanged.
@@ -194,6 +244,14 @@ fn mutation_set(
     anchor: &SourceAnchor,
 ) -> Result<SourceMutationSet> {
     let set = SourceMutationSet::with_incoming_anchor(bindings.iter().map(|b| &b.binding), anchor)?;
+    include_first_layout(snapshot, bindings, set)
+}
+
+fn include_first_layout(
+    snapshot: &SandboxSnapshot,
+    bindings: &[VersionedSourceBinding],
+    set: SourceMutationSet,
+) -> Result<SourceMutationSet> {
     if bindings.is_empty() {
         let root = snapshot
             .tool_root
@@ -332,6 +390,22 @@ fn fingerprint(sandbox: &str, rev: u64, anchor: &SourceAnchor, replace: bool) ->
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Offline operation before private policy supplies the original CAS and anchor.
+#[derive(Clone, Copy)]
+pub enum SandboxAttachmentIntent {
+    Fresh,
+    Recover,
+    Abandon,
+}
+
+enum AttachmentSelection<'a> {
+    Approved {
+        anchor: &'a SourceAnchor,
+        replace: bool,
+    },
+    Binding(SourceBindingSelection<'a>),
+}
+
 /// Exact semantic identity for explicit inspection/abandonment. Unlike
 /// a fresh Project baseline, the incoming anchor and revision are request
 /// inputs, not a later host-selected configuration.
@@ -369,7 +443,6 @@ fn prior(
     request_id: &str,
 ) -> Result<(String, Option<ConstructionPreparation>)> {
     let key = sandbox_owner::parse_sandbox_ref(sandbox)?;
-    sandbox_owner::authorize_project(c, actor, &key.project, false)?;
     if key.canonical() != sandbox {
         return Err(Error::Denied("attachment requires canonical Sandbox"));
     }
@@ -383,7 +456,6 @@ fn prior(
         return Err(Error::Conflict("source setter ID used for removal"));
     }
     if let Some(receipt) = &receipt {
-        receipt.require_actor(c, actor)?;
         if !matches!(&receipt.candidate, ConstructionCandidate::SandboxAttachment { sandbox: original, .. } if original == sandbox)
         {
             return Err(Error::Conflict(
@@ -391,6 +463,7 @@ fn prior(
             ));
         }
     }
+    sandbox_owner::construction::authorize_request(c, &creator, &key.project, receipt.as_ref())?;
     Ok((creator, receipt))
 }
 
@@ -451,11 +524,17 @@ impl<'a> PreparedSandboxAttachment<'a> {
         )?;
         let boundary = self.boundary();
         let sandbox = &self.observation.snapshot().canonical_ref;
-        let current =
-            observe_managed_in(self.store, tx, &self.actor, sandbox, boundary.expected_rev)?;
-        if current != self.observation.layout
-            || (publication && current.writer_epoch != boundary.writer_epoch)
-        {
+        let current = observe_managed_in(
+            self.store,
+            tx,
+            &self.actor,
+            sandbox,
+            Some(boundary.expected_rev),
+        )?;
+        if publication {
+            boundary.require_publishable(self.store, current.writer_epoch)?;
+        }
+        if current != self.observation.layout {
             return Err(Error::Conflict(
                 "attachment authority or retained layout changed",
             ));
@@ -621,12 +700,25 @@ impl InspectedSandboxAttachment<'_> {
             )
         })();
         match result {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(snapshot) => {
+                attach.store.signal_event_wake();
+                Ok(snapshot)
+            }
             Err(error) => {
                 self.attach.mark_unknown()?;
                 Err(error)
             }
         }
+    }
+}
+
+fn require_abandonable(state: Option<PreparationState>) -> Result<()> {
+    match state {
+        None => Err(Error::Denied("original attachment unavailable")),
+        Some(PreparationState::Applied) => {
+            Err(Error::Conflict("published attachment cannot be abandoned"))
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -644,6 +736,52 @@ fn rejected_attachment_in(c: &Connection, receipt: &ConstructionPreparation) -> 
 }
 
 impl SessionStore {
+    /// Reject impossible offline requests before reading private policy.
+    /// No replay result or custody: the caller must still match the approved
+    /// revision, anchor and fingerprint in the original receipt owner.
+    pub fn sandbox_preflight_attachment(
+        &self,
+        actor: &PrincipalId,
+        sandbox: &str,
+        request_id: &str,
+        replace: bool,
+        intent: SandboxAttachmentIntent,
+    ) -> Result<()> {
+        owner(self)?;
+        self.read_agent_snapshot(|tx| {
+            let (_, receipt) = prior(tx, actor, sandbox, request_id)?;
+            let state = receipt.as_ref().map(|r| r.state);
+            match intent {
+                SandboxAttachmentIntent::Fresh => SourceInvocation::Fresh.require_state(state),
+                SandboxAttachmentIntent::Recover => SourceInvocation::Recover.require_state(state),
+                SandboxAttachmentIntent::Abandon => require_abandonable(state),
+            }?;
+            let Some(receipt) = receipt else {
+                // No CAS until policy is read. Observe only; never submit this revision.
+                return observe_managed_in(self, tx, actor, sandbox, None)?
+                    .preflight_attachment(self, tx, replace);
+            };
+            let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
+            else {
+                return Err(Error::Storage("attachment boundary unavailable"));
+            };
+            if boundary.replace != replace {
+                return Err(Error::Conflict("attachment request differs from original"));
+            }
+            // Terminal replay needs disclosure, not the old layout or writer.
+            if receipt.state.unresolved() {
+                if matches!(intent, SandboxAttachmentIntent::Recover) {
+                    boundary.preflight_recovery_in(self, tx, actor, sandbox)?;
+                } else {
+                    // Cleanup needs today's writer, not the old admission cap.
+                    boundary.authorize(tx, actor, sandbox)?;
+                    boundary.unpublished_in(tx, sandbox)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn sandbox_replay_attachment(
         &self,
         actor: &PrincipalId,
@@ -652,9 +790,17 @@ impl SessionStore {
         request_id: &str,
         anchor: &SourceAnchor,
     ) -> Result<Option<SandboxSnapshot>> {
-        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
-            !original.replace && original.anchor() == anchor
-        })
+        self.replay_materialization(
+            actor.into(),
+            sandbox,
+            expected_rev,
+            request_id,
+            SourceInvocation::Fresh,
+            AttachmentSelection::Approved {
+                anchor,
+                replace: false,
+            },
+        )
     }
 
     pub fn sandbox_replay_replacement(
@@ -665,63 +811,117 @@ impl SessionStore {
         request_id: &str,
         anchor: &SourceAnchor,
     ) -> Result<Option<SandboxSnapshot>> {
-        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
-            original.replace && original.anchor() == anchor
-        })
+        self.replay_materialization(
+            actor.into(),
+            sandbox,
+            expected_rev,
+            request_id,
+            SourceInvocation::Fresh,
+            AttachmentSelection::Approved {
+                anchor,
+                replace: true,
+            },
+        )
     }
 
     /// Host sources.set selects a binding, not the private retained version
-    /// or attach/replace mode. Resolve both from the original claim only.
-    pub fn sandbox_replay_source_binding(
+    /// or attach/replace mode. Replay resolves both from the original claim.
+    /// A miss checks the requested layout before the host reads private policy.
+    pub fn sandbox_replay_source_binding<'p>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<crate::SourceCaller<'p>>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
         selection: SourceBindingSelection<'_>,
     ) -> Result<Option<SandboxSnapshot>> {
-        self.replay_materialization(actor, sandbox, expected_rev, request_id, |original| {
-            original.anchor().selection() == selection
-        })
+        self.replay_materialization(
+            actor.into(),
+            sandbox,
+            expected_rev,
+            request_id,
+            SourceInvocation::Fresh,
+            AttachmentSelection::Binding(selection),
+        )
+    }
+
+    /// Reject missing, abandoned or mismatched attachment/replacement
+    /// requests before selecting a driver for explicit recovery.
+    pub fn sandbox_replay_recovered_attachment(
+        &self,
+        actor: &PrincipalId,
+        sandbox: &str,
+        request_id: &str,
+        request: SandboxMaterializationRequest<'_>,
+    ) -> Result<Option<SandboxSnapshot>> {
+        self.replay_materialization(
+            actor.into(),
+            sandbox,
+            request.expected_rev,
+            request_id,
+            SourceInvocation::Recover,
+            AttachmentSelection::Approved {
+                anchor: request.anchor,
+                replace: request.replace,
+            },
+        )
     }
 
     fn replay_materialization(
         &self,
-        actor: &PrincipalId,
+        caller: crate::SourceCaller<'_>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
-        matches: impl FnOnce(&AttachmentBoundary) -> bool,
+        invocation: SourceInvocation,
+        selection: AttachmentSelection<'_>,
     ) -> Result<Option<SandboxSnapshot>> {
+        let actor = caller.actor();
         owner(self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         let (_, receipt) = prior(&tx, actor, sandbox, request_id)?;
-        let result = match receipt {
-            None => None,
-            Some(receipt) => {
-                let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
-                else {
-                    return Err(Error::Storage("attachment boundary unavailable"));
-                };
-                if expected_rev != boundary.expected_rev || !matches(boundary) {
-                    return Err(Error::Conflict("attachment request differs from original"));
+        if let Some(receipt) = &receipt {
+            let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
+            else {
+                return Err(Error::Storage("attachment boundary unavailable"));
+            };
+            let matches = match selection {
+                AttachmentSelection::Approved { anchor, replace } => {
+                    boundary.replace == replace && boundary.anchor() == anchor
                 }
-                SandboxMaterializationRequest {
-                    expected_rev,
-                    anchor: boundary.anchor(),
-                    replace: boundary.replace,
-                }
-                .require_original(sandbox, &receipt)?;
-                if receipt.state != PreparationState::Applied
-                    || receipt.result_ref.as_deref() != Some(sandbox)
-                {
-                    return Err(Error::Conflict(
-                        "attachment already claimed; inspect or abandon",
-                    ));
-                }
-                Some(sandbox_owner::snapshot_with_sources(&tx, sandbox)?)
+                AttachmentSelection::Binding(binding) => boundary.anchor().selection() == binding,
+            };
+            if expected_rev != boundary.expected_rev || !matches {
+                return Err(Error::Conflict("attachment request differs from original"));
             }
+            SandboxMaterializationRequest {
+                expected_rev,
+                anchor: boundary.anchor(),
+                replace: boundary.replace,
+            }
+            .require_original(sandbox, receipt)?;
+            if matches!(invocation, SourceInvocation::Recover) && receipt.state.unresolved() {
+                boundary.preflight_recovery_in(self, &tx, actor, sandbox)?;
+            }
+        } else if let AttachmentSelection::Binding(binding) = selection {
+            // A new keyed setter supplies the name and CAS, but neither
+            // the private version nor authority to replace the old one.
+            let layout = observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?;
+            caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
+            let replace = layout
+                .bindings
+                .iter()
+                .any(|b| &b.binding.name == binding.name);
+            layout.preflight_attachment(self, &tx, replace)?;
+        }
+        let result = if let Some(receipt) = invocation.applied(receipt.as_ref())? {
+            if receipt.result_ref.as_deref() != Some(sandbox) {
+                return Err(Error::Storage("published attachment Sandbox changed"));
+            }
+            Some(sandbox_owner::snapshot_with_sources(&tx, sandbox)?)
+        } else {
+            None
         };
         db(tx.commit())?;
         Ok(result)
@@ -732,9 +932,9 @@ impl SessionStore {
     /// Agent. Read-only plan under
     /// independent authority; persist Prepared and the complete source claim
     /// (plus exact layout reservation for an empty Sandbox) together.
-    pub fn sandbox_prepare_attachment(
+    pub fn sandbox_prepare_attachment<'p>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<crate::SourceCaller<'p>>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
@@ -742,7 +942,7 @@ impl SessionStore {
         plan: impl FnOnce(&SandboxAttachment, &str) -> Result<PreparedSourceOperation>,
     ) -> Result<PreparedSandboxAttachment<'_>> {
         self.prepare_materialization(
-            actor,
+            actor.into(),
             sandbox,
             expected_rev,
             request_id,
@@ -755,9 +955,9 @@ impl SessionStore {
     /// receipt, in an unused layout or one exact held, quiescent Agent.
     /// The trusted host must reconcile disposal of the old exact descriptor
     /// and hold its proof together with the incoming proof.
-    pub fn sandbox_prepare_replacement(
+    pub fn sandbox_prepare_replacement<'p>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<crate::SourceCaller<'p>>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
@@ -765,7 +965,7 @@ impl SessionStore {
         plan: impl FnOnce(&SandboxAttachment, &str) -> Result<PreparedSourceOperation>,
     ) -> Result<PreparedSandboxAttachment<'_>> {
         self.prepare_materialization(
-            actor,
+            actor.into(),
             sandbox,
             expected_rev,
             request_id,
@@ -776,13 +976,14 @@ impl SessionStore {
 
     fn prepare_materialization(
         &self,
-        actor: &PrincipalId,
+        caller: crate::SourceCaller<'_>,
         sandbox: &str,
         expected_rev: u64,
         request_id: &str,
         selection: (SourceAnchor, bool),
         plan: impl FnOnce(&SandboxAttachment, &str) -> Result<PreparedSourceOperation>,
     ) -> Result<PreparedSandboxAttachment<'_>> {
+        let actor = caller.actor();
         let (anchor, replace) = selection;
         owner(self)?;
         anchor.validate()?;
@@ -790,7 +991,8 @@ impl SessionStore {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let creator = new_request(&tx, actor, sandbox, request_id)?;
-            let layout = observe_managed_in(self, &tx, actor, sandbox, expected_rev)?;
+            let layout = observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?;
+            caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
             self.source_set_limit()
                 .admit(layout.bindings.len() + usize::from(!replace))?;
             if layout
@@ -864,7 +1066,8 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if StoreScope::load(&tx)? != scope
             || new_request(&tx, actor, sandbox, request_id)? != receipt.creator
-            || observe_managed_in(self, &tx, actor, sandbox, expected_rev)? != observation.layout
+            || observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?
+                != observation.layout
         {
             return Err(Error::Conflict("attachment changed during planning"));
         }
@@ -901,10 +1104,8 @@ impl SessionStore {
         let (_, receipt) = prior(&tx, actor, sandbox, request_id)?;
         let receipt = receipt.ok_or(Error::Denied("original attachment unavailable"))?;
         request.require_original(sandbox, &receipt)?;
+        require_abandonable(Some(receipt.state))?;
         let rejected = rejected_attachment_in(&tx, &receipt)?;
-        if !rejected && !receipt.state.unresolved() {
-            return Err(Error::Conflict("published attachment cannot be abandoned"));
-        }
         db(tx.commit())?;
         Ok(rejected)
     }
@@ -914,7 +1115,7 @@ impl SessionStore {
         actor: &PrincipalId,
         sandbox: &str,
         request_id: &str,
-        abandon: bool,
+        intent: SourceRecovery<()>,
         exact: Option<SandboxMaterializationRequest<'_>>,
     ) -> Result<Option<PreparedSandboxAttachment<'_>>> {
         owner(self)?;
@@ -925,7 +1126,7 @@ impl SessionStore {
         if let Some(request) = exact {
             request.require_original(sandbox, &receipt)?;
         }
-        if abandon && rejected_attachment_in(&tx, &receipt)? {
+        if matches!(intent, SourceRecovery::Abandon) && rejected_attachment_in(&tx, &receipt)? {
             return Ok(None);
         }
         if !receipt.state.unresolved() {
@@ -935,7 +1136,10 @@ impl SessionStore {
             return Err(Error::Storage("attachment boundary unavailable"));
         };
         receipt.candidate.require_absent_in(&tx)?;
-        let layout = observe_managed_in(self, &tx, actor, sandbox, boundary.expected_rev)?;
+        let layout = observe_managed_in(self, &tx, actor, sandbox, Some(boundary.expected_rev))?;
+        if matches!(intent, SourceRecovery::Publish(())) {
+            boundary.require_publishable(self, layout.writer_epoch)?;
+        }
         let registry = self.inner.source_drivers.reader()?;
         boundary.require_compatible(&registry)?;
         receipt.require_compatible(&registry, None)?;
@@ -959,6 +1163,27 @@ impl SessionStore {
         }))
     }
 
+    /// Reclaim only a publishable attachment or replacement. Keep
+    /// inspection and authorized cleanup available across writer changes.
+    pub fn sandbox_resume_attachment(
+        &self,
+        actor: &PrincipalId,
+        sandbox: &str,
+        request_id: &str,
+        exact: Option<SandboxMaterializationRequest<'_>>,
+    ) -> Result<PreparedSandboxAttachment<'_>> {
+        self.resume_attachment(
+            actor,
+            sandbox,
+            request_id,
+            SourceRecovery::Publish(()),
+            exact,
+        )?
+        .ok_or(Error::Conflict(
+            "materialization has no unresolved candidate",
+        ))
+    }
+
     /// Reclaim the original Prepared owner for explicit driver recovery.
     /// This is not permission to repeat an uncertain materialization.
     /// A continuation must prove exact absence of surviving effects first.
@@ -968,7 +1193,7 @@ impl SessionStore {
         sandbox: &str,
         request_id: &str,
     ) -> Result<PreparedSandboxAttachment<'_>> {
-        self.resume_attachment(actor, sandbox, request_id, false, None)?
+        self.resume_attachment(actor, sandbox, request_id, SourceRecovery::Inspect, None)?
             .ok_or(Error::Conflict(
                 "materialization has no unresolved candidate",
             ))
@@ -998,10 +1223,16 @@ impl SessionStore {
         request_id: &str,
         request: SandboxMaterializationRequest<'_>,
     ) -> Result<PreparedSandboxAttachment<'_>> {
-        self.resume_attachment(actor, sandbox, request_id, false, Some(request))?
-            .ok_or(Error::Conflict(
-                "materialization has no unresolved candidate",
-            ))
+        self.resume_attachment(
+            actor,
+            sandbox,
+            request_id,
+            SourceRecovery::Inspect,
+            Some(request),
+        )?
+        .ok_or(Error::Conflict(
+            "materialization has no unresolved candidate",
+        ))
     }
 
     /// Recover only the original semantic attachment request, before
@@ -1036,7 +1267,13 @@ impl SessionStore {
             &PreparedSourceOperation,
         ) -> Result<F>,
     ) -> Result<()> {
-        match self.resume_attachment(actor, sandbox, request_id, true, Some(request))? {
+        match self.resume_attachment(
+            actor,
+            sandbox,
+            request_id,
+            SourceRecovery::Abandon,
+            Some(request),
+        )? {
             Some(prepared) => prepared.abandon(reconcile),
             None => Ok(()),
         }
@@ -1053,7 +1290,7 @@ impl SessionStore {
             &PreparedSourceOperation,
         ) -> Result<F>,
     ) -> Result<()> {
-        match self.resume_attachment(actor, sandbox, request_id, true, None)? {
+        match self.resume_attachment(actor, sandbox, request_id, SourceRecovery::Abandon, None)? {
             Some(prepared) => prepared.abandon(reconcile),
             None => Ok(()),
         }

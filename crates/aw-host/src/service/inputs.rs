@@ -27,6 +27,21 @@ pub trait InputOwner {
     fn stage(&self, control: &AgentInputSendControl) -> Result<AuthoritySegment>;
 
     fn withdraw(&self, control: &AgentInputSendControl, segment: &AuthoritySegment) -> Result<()>;
+
+    /// A concurrent Step must not consume the update before Store acceptance.
+    /// Serialize staging and commit, or override this with the Runtime's
+    /// committed admission. Only a provisional segment needs withdrawal.
+    fn publish_control<T>(
+        &self,
+        control: &AgentInputSendControl,
+        commit: impl FnOnce(&AuthoritySegment) -> Result<T>,
+    ) -> std::result::Result<T, (Error, Option<AuthoritySegment>)>
+    where
+        Self: Sized,
+    {
+        let segment = self.stage(control).map_err(|error| (error, None))?;
+        commit(&segment).map_err(|error| (error, Some(segment)))
+    }
 }
 
 /// Narrow host routing for the original live Input owner.
@@ -66,17 +81,26 @@ pub trait InputRuntime {
     fn wake(&self, canonical_ref: &str) -> Result<()>;
 }
 
-/// Borrowed staged Input operations over one Store and its live host route.
+/// Borrowed staged Input operations. Only Send needs a live host route.
 ///
 /// Mutations preserve the existing Input request identities, revision checks,
 /// replay and uncertain-outcome behavior. The keyed methods use the shared
 /// caller/origin/key namespace and return compact original mutation receipts.
-pub struct Inputs<'a, R: InputRuntime + ?Sized> {
+pub struct Inputs<'a, R: ?Sized> {
     store: &'a SessionStore,
     runtime: &'a R,
 }
 
 impl Service {
+    /// Read and edit the original plan without binding a runtime. This
+    /// handle has no Send methods; it cannot publish, drive or wake work.
+    pub fn drafts(&self) -> Inputs<'_, ()> {
+        Inputs {
+            store: &self.store,
+            runtime: &(),
+        }
+    }
+
     /// Compose staged Inputs with the host's existing live runtime route.
     ///
     /// This borrows both owners without allocating, cloning the runtime, or
@@ -90,7 +114,7 @@ impl Service {
     }
 }
 
-impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
+impl<R: ?Sized> Inputs<'_, R> {
     /// Inspect the complete bounded plan metadata without loading payloads.
     pub fn plan<'c>(
         &self,
@@ -140,7 +164,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.host_inputs_add(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             operation_key,
             items,
@@ -160,7 +184,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.host_inputs_edit(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             operation_key,
             id,
@@ -180,44 +204,11 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = context.into().enter()?.origin;
         self.store.host_inputs_delete(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             operation_key,
             ids,
             expected_rev,
-        )
-    }
-
-    /// Send once through original custody; replay never resolves or wakes a route.
-    pub fn send_keyed<'c>(
-        &self,
-        context: impl Into<ScopedCall<'c>>,
-        operation_key: &str,
-        reference: &str,
-        ids: Option<&[String]>,
-        expected_rev: u64,
-    ) -> Result<AgentInputMutationReceipt> {
-        let call = context.into().enter()?;
-        let context = call.origin;
-        let canonical = context.resolve_agent(reference)?;
-        let prepared = match self.store.host_inputs_prepare_send(
-            context.caller,
-            context.current_agent_ref,
-            canonical,
-            operation_key,
-            ids,
-            expected_rev,
-        )? {
-            HostAgentInputSendStart::Replay(receipt) => return Ok(receipt),
-            HostAgentInputSendStart::Prepared(prepared) => *prepared,
-        };
-        self.publish_send(
-            call,
-            canonical,
-            prepared,
-            |store, actor, prepared, segment| {
-                store.host_inputs_commit_send(actor, prepared, segment)
-            },
         )
     }
 
@@ -229,7 +220,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             .resolve_agent(reference)
             .map_err(|_| Error::Denied("invalid Agent input ref"))?;
         Ok(aw_store::AgentInputTarget::bound(
-            context.current_agent_ref,
+            context.state_origin(),
             reference,
         ))
     }
@@ -300,6 +291,41 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             expected_rev,
         )
     }
+}
+
+impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
+    /// Send once through original custody; replay never resolves or wakes a route.
+    pub fn send_keyed<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        reference: &str,
+        ids: Option<&[String]>,
+        expected_rev: u64,
+    ) -> Result<AgentInputMutationReceipt> {
+        let call = context.into().enter()?;
+        let context = call.origin;
+        let canonical = context.resolve_agent(reference)?;
+        let prepared = match self.store.host_inputs_prepare_send(
+            context.caller,
+            context.state_origin(),
+            canonical,
+            operation_key,
+            ids,
+            expected_rev,
+        )? {
+            HostAgentInputSendStart::Replay(receipt) => return Ok(receipt),
+            HostAgentInputSendStart::Prepared(prepared) => *prepared,
+        };
+        self.publish_send(
+            call,
+            canonical,
+            prepared,
+            |store, actor, prepared, segment| {
+                store.host_inputs_commit_send(actor, prepared, segment)
+            },
+        )
+    }
 
     /// Publish staged Inputs through their existing live and durable owners.
     ///
@@ -361,40 +387,23 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let context = call.origin;
         let bound = binding.bind(context.caller, prepared)?;
 
-        let segment = if let Some(control) = bound.control() {
-            match live.stage(control) {
-                Ok(segment) => Some(segment),
-                Err(error) => {
-                    let _ = self.store.agent_inputs_abort_send(
-                        &bound,
-                        false,
-                        &format!("live Runtime rejected staged Send control: {error}"),
-                    );
-                    return Err(error);
-                }
-            }
-        } else {
-            // Followup-only binding has not published a receipt or live control.
-            call.check()?;
-            None
-        };
-
-        match commit(self.store, context.caller, &bound, segment.as_ref()) {
-            Ok(snapshot) => {
-                let _ = self.runtime.wake(canonical);
-                Ok(snapshot)
-            }
-            Err(error) => {
-                if let (Some(control), Some(segment)) = (bound.control(), segment.as_ref()) {
+        let result = if let Some(control) = bound.control() {
+            match live.publish_control(control, |segment| {
+                commit(self.store, context.caller, &bound, Some(segment))
+            }) {
+                Ok(result) => result,
+                Err((error, provisional)) => {
                     bound.require_unpublished_control()?;
-                    let uncertain = live.withdraw(control, segment).is_err();
+                    let uncertain = provisional
+                        .as_ref()
+                        .is_some_and(|segment| live.withdraw(control, segment).is_err());
                     let _ = self.store.agent_inputs_abort_send(
                         &bound,
                         uncertain,
                         if uncertain {
                             "Send publication failed and live control withdrawal was uncertain"
                         } else {
-                            "Send publication failed; live control was withdrawn"
+                            "Send publication failed without a live control"
                         },
                     );
                     if uncertain {
@@ -402,9 +411,14 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
                             "Agent input Send outcome is unknown; inspect before retry",
                         ));
                     }
+                    return Err(error);
                 }
-                Err(error)
             }
-        }
+        } else {
+            call.check()?;
+            commit(self.store, context.caller, &bound, None)?
+        };
+        let _ = self.runtime.wake(canonical);
+        Ok(result)
     }
 }

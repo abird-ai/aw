@@ -1,7 +1,9 @@
 //! A host-approved, keyed publication. No child-supplied source, data or identity.
 use super::*;
 use crate::{AgentLifecycle, WeakSessionStore};
-use aw_agent_core::{CancellationToken, EventKey, EventTypeRegistry, EventTypeRegistryReader};
+use aw_agent_core::{
+    CancellationToken, EventKey, EventPayload, EventTypeRegistry, EventTypeRegistryReader,
+};
 use aw_control::{AgentRef, OperationKey};
 use serde_json::Value;
 use tokio::{sync::oneshot, time::Instant};
@@ -36,13 +38,19 @@ impl TypedInput {
 #[derive(PartialEq, Eq)]
 struct Source {
     scope: StoreScope,
+    writer_epoch: u64,
     generation: [u8; 32],
     revision: u64,
     head: String,
 }
 
 impl Source {
-    fn current(tx: &Connection, actor: &PrincipalId, agent: &str) -> Result<Self> {
+    fn current(
+        tx: &Connection,
+        actor: &PrincipalId,
+        origin: crate::AgentStateOrigin<'_>,
+    ) -> Result<Self> {
+        let agent = origin.reference;
         let source = crate::agent_host::snapshot_in(tx, actor, agent)?;
         if !source.caller_permissions.control
             || source.lifecycle != AgentLifecycle::Open
@@ -52,8 +60,14 @@ impl Source {
                 "host Event needs control of an idle open Agent",
             ));
         }
+        let (session, _) = agent_owner::key_for_ref(tx, agent)?;
+        let writer = crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+        if let Some(epoch) = origin.writer_epoch {
+            writer.require_epoch(epoch)?;
+        }
         Ok(Self {
             scope: StoreScope::load(tx)?,
+            writer_epoch: writer.writer_epoch,
             generation: source.access_generation,
             revision: source.rev,
             head: source.history_head,
@@ -61,39 +75,139 @@ impl Source {
     }
 }
 
+enum Payload<'a, T> {
+    Process(Value),
+    Native(&'a T, Window<'a>),
+}
+
+// A retained invocation observed before native encoding may only be read,
+// never converted into a new effect if the Store is restored under the codec.
+enum Selection {
+    Fresh(Source),
+    Prior(StoreScope),
+}
+
 /// Standalone host publication, not a model or delivery capability. The host
 /// must authorize these exact public bytes for the source and chosen callback.
 /// Preparation does not reserve the operation key or keep the Store open.
-pub struct PreparedEventPublication {
+pub struct PreparedEventPublication<T = Value> {
     store: WeakSessionStore,
     caller: PrincipalId,
     subject: EventSubject,
     operation: OperationKey,
-    source: Source,
+    selection: Selection,
     reader: EventTypeRegistryReader,
-    key: EventKey<Value>,
+    key: EventKey<T>,
     data: Value,
     input: TypedInput,
 }
 
 impl SessionStore {
-    pub fn prepare_event_publication(
+    pub fn prepare_event_publication<'a>(
         &self,
         caller: &PrincipalId,
-        agent: &AgentRef,
+        agent: impl Into<crate::AgentStateOrigin<'a>>,
         operation: OperationKey,
         registry: &EventTypeRegistry,
         key: &EventKey<Value>,
-        mut data: Value,
+        data: Value,
     ) -> Result<PreparedEventPublication> {
+        self.prepare_keyed_event(
+            caller,
+            agent.into(),
+            operation,
+            registry,
+            key,
+            Payload::Process(data),
+        )
+    }
+
+    /// Publish approved public metadata as the authenticated origin. Returns
+    /// (original Event ID, newly committed); only a new commit needs a wake.
+    #[allow(clippy::too_many_arguments)]
+    pub fn host_events_publish_typed<'a, T: EventPayload>(
+        &self,
+        caller: &PrincipalId,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
+        operation: &OperationKey,
+        registry: &EventTypeRegistry,
+        key: &EventKey<T>,
+        value: &T,
+        deadline: Option<Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(String, bool)> {
+        let window = Window {
+            deadline,
+            cancel,
+            reply: None,
+        };
+        window.check()?;
+        let prepared = self.prepare_keyed_event(
+            caller,
+            origin.into(),
+            operation.clone(),
+            registry,
+            key,
+            Payload::Native(value, window),
+        )?;
+        Call {
+            prepared: &prepared,
+            window,
+        }
+        .publish()
+    }
+
+    fn prepare_keyed_event<T: EventPayload>(
+        &self,
+        caller: &PrincipalId,
+        agent: crate::AgentStateOrigin<'_>,
+        operation: OperationKey,
+        registry: &EventTypeRegistry,
+        key: &EventKey<T>,
+        payload: Payload<'_, T>,
+    ) -> Result<PreparedEventPublication<T>> {
+        let selection = self.read_agent_snapshot(|tx| {
+            if let Some((session, locator)) =
+                origin_locator_in(tx, caller, agent.reference, operation.as_str())?
+            {
+                locator.authorize_conflict_in(tx, caller, &session)?;
+                if matches!(payload, Payload::Process(_))
+                    || locator.kind != HostOperationKind::EventsPublish
+                    || locator.target_session != session
+                    || locator.target_branch != locator.origin_branch
+                {
+                    return Err(Error::Conflict(
+                        "prior invocation; inspect the original operation",
+                    ));
+                }
+                // Require disclosure before running a native codec on a retry.
+                if !matches!(read_in(tx, caller, &session, &locator, None)?,
+                    Fact::Publish(p) if p.typed.is_some())
+                {
+                    return Err(Error::Conflict("operation is not typed Event publication"));
+                }
+                return Ok(Selection::Prior(StoreScope::load(tx)?));
+            }
+            Source::current(tx, caller, agent).map(Selection::Fresh)
+        })?;
         let reader = registry.reader()?;
         reader.revalidate(key)?;
         let version = key
             .component_version()
             .ok_or(Error::Denied("host Event requires a pinned type"))?;
-        let subject = EventSubject::from_resource_ref(agent.as_str(), key.event())
+        let subject = EventSubject::from_resource_ref(agent.reference, key.event())
             .map_err(|_| Error::Denied("invalid host Event subject"))?;
-        crate::event_authority::validate_data(&data)?;
+        // Source selected before application code; no Store or registry lock held.
+        let mut data = match payload {
+            Payload::Process(data) => {
+                crate::event_authority::validate_data(&data)?;
+                data
+            }
+            Payload::Native(value, window) => {
+                window.check()?;
+                crate::event_publish::encode_typed(value)?
+            }
+        };
         data.sort_all_objects();
         let bytes =
             serde_json::to_vec(&data).map_err(|_| Error::Protocol("invalid host Event data"))?;
@@ -101,23 +215,12 @@ impl SessionStore {
             revision: version.implementation_revision().to_owned(),
             data_digest: hash_parts(b"aw-event-data-v1", &[&bytes]),
         };
-        let source = self.read_agent_snapshot(|tx| {
-            if let Some((session, locator)) =
-                origin_locator_in(tx, caller, agent.as_str(), operation.as_str())?
-            {
-                locator.authorize_conflict_in(tx, caller, &session)?;
-                return Err(Error::Conflict(
-                    "prior invocation; inspect the original operation",
-                ));
-            }
-            Source::current(tx, caller, agent.as_str())
-        })?;
         Ok(PreparedEventPublication {
             store: self.downgrade(),
             caller: caller.clone(),
             subject,
             operation,
-            source,
+            selection,
             reader,
             key: key.clone(),
             data,
@@ -167,13 +270,15 @@ impl PreparedEventPublication {
         let cancel = cancel.clone();
         let (sender, receiver) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let call = PublicationCall {
+            let call = Call {
                 prepared: &self,
-                deadline,
-                cancel: &cancel,
-                reply: &sender,
+                window: Window {
+                    deadline: Some(deadline),
+                    cancel: Some(&cancel),
+                    reply: Some(&sender),
+                },
             };
-            let result = call.publish();
+            let result = call.publish().map(|(id, _)| id);
             let _ = sender.send(result);
         });
         receiver.await.map_err(|_| {
@@ -183,65 +288,103 @@ impl PreparedEventPublication {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PublicationCall<'a> {
-    prepared: &'a PreparedEventPublication,
-    deadline: Instant,
-    cancel: &'a CancellationToken,
-    reply: &'a oneshot::Sender<Result<String>>,
+struct Window<'a> {
+    deadline: Option<Instant>,
+    cancel: Option<&'a CancellationToken>,
+    reply: Option<&'a oneshot::Sender<Result<String>>>,
 }
 
-impl PublicationCall<'_> {
-    fn check(&self) -> Result<()> {
-        if self.reply.is_closed() || self.cancel.is_cancelled() {
+impl Window<'_> {
+    fn check(self) -> Result<()> {
+        if self.reply.is_some_and(oneshot::Sender::is_closed)
+            || self.cancel.is_some_and(CancellationToken::is_cancelled)
+        {
             return Err(Error::Cancelled);
         }
-        if Instant::now() >= self.deadline {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(Error::Timeout);
         }
         Ok(())
     }
+}
 
-    fn publish(self) -> Result<String> {
-        self.check()?;
+// Keep the exact Rust key through commit, without specializing the entire
+// Event transaction for every payload type.
+pub(super) trait PublicationCall {
+    fn identity(&self) -> (HostOperationKind, &str, String);
+    fn authorize(&self, tx: &Connection, replay: bool) -> Result<()>;
+    fn apply(&self, tx: &Connection) -> Result<Fact>;
+    fn commit(&self, tx: rusqlite::Transaction<'_>) -> Result<()>;
+}
+
+struct Call<'a, T> {
+    prepared: &'a PreparedEventPublication<T>,
+    window: Window<'a>,
+}
+
+impl<T: EventPayload> Call<'_, T> {
+    fn publish(&self) -> Result<(String, bool)> {
+        self.window.check()?;
         let p = self.prepared;
         let store = p.store.upgrade().ok_or(Error::Unavailable(
             "original Event publication Store closed",
         ))?;
-        let fact = store.apply_event_change(
+        let (fact, fresh) = store.apply_event_change(
             &p.caller,
-            p.subject.source_ref(),
+            p.subject.source_ref().into(),
             p.operation.as_str(),
             Change::Typed(self),
         )?;
         if let Fact::Publish(publication) = fact {
             if let EventPublishOutcome::Published(event) = publication.outcome {
-                return event
+                let id = event
                     .id
-                    .ok_or(Error::Storage("typed publication lost its Event ID"));
+                    .ok_or(Error::Storage("typed publication lost its Event ID"))?;
+                return Ok((id, fresh));
             }
         }
         Err(Error::Storage("invalid typed publication receipt"))
     }
+}
 
-    pub(super) fn authorize(&self, tx: &Connection) -> Result<()> {
-        self.check()?;
+impl<T: EventPayload> PublicationCall for Call<'_, T> {
+    fn identity(&self) -> (HostOperationKind, &str, String) {
+        let p = self.prepared;
+        (
+            HostOperationKind::EventsPublish,
+            p.subject.source_ref(),
+            p.input.fingerprint(&p.subject, &p.key.schema()),
+        )
+    }
+
+    fn authorize(&self, tx: &Connection, replay: bool) -> Result<()> {
+        self.window.check()?;
         let p = self.prepared;
         p.reader.revalidate(&p.key)?;
-        if Source::current(tx, &p.caller, p.subject.source_ref())? != p.source {
+        let current = match &p.selection {
+            Selection::Fresh(source) => {
+                Source::current(tx, &p.caller, p.subject.source_ref().into())? == *source
+            }
+            Selection::Prior(scope) => replay && StoreScope::load(tx)? == *scope,
+        };
+        if !current {
             return Err(Error::Denied("original Event publication source changed"));
         }
         Ok(())
     }
 
-    pub(super) fn commit(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+    fn commit(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
         let p = self.prepared;
         p.reader.try_while_registered(&p.key, || {
-            self.check()?;
+            self.window.check()?;
             db(tx.commit())
         })
     }
 
-    pub(super) fn apply(self, tx: &Connection) -> Result<Fact> {
+    fn apply(&self, tx: &Connection) -> Result<Fact> {
         let p = self.prepared;
         let (outcome, manifest) = SessionStore::publish_host_event_in(
             tx,
@@ -259,16 +402,5 @@ impl PublicationCall<'_> {
             typed: Some(p.input.clone()),
         };
         Ok(Fact::Publish(Box::new(publication)))
-    }
-}
-
-impl<'a> PublicationCall<'a> {
-    pub(super) fn identity(&self) -> (HostOperationKind, &'a str, String) {
-        let p = self.prepared;
-        (
-            HostOperationKind::EventsPublish,
-            p.subject.source_ref(),
-            p.input.fingerprint(&p.subject, &p.key.schema()),
-        )
     }
 }

@@ -165,9 +165,9 @@ impl<'a> GitCheckpointCaptureHost<'a> {
 
     /// After literal replay preflight. A concurrent claim refuses before
     /// planning. The authorization owner sees the exact Store-resolved Agent.
-    pub fn capture_new<F: GitSourceFence>(
+    pub fn capture_new<'p, F: GitSourceFence>(
         &self,
-        actor: &PrincipalId,
+        actor: impl Into<aw_store::SourceCaller<'p>>,
         scope: Option<aw_store::CheckpointCreateScope<'_>>,
         request: CheckpointCaptureRequest<'_>,
         request_id: &str,
@@ -320,10 +320,8 @@ impl<'a> GitCheckpointCaptureHost<'a> {
         authorize: impl FnOnce(&SourceSet) -> Result<F>,
     ) -> Result<()> {
         reconcile_retired_with(
-            self.store,
-            actor,
-            checkpoint,
-            || self.store.source_driver(self.driver),
+            self.store.checkpoint_retention(actor, checkpoint, None)?,
+            |store| store.source_driver(self.driver),
             authorize,
         )
     }
@@ -396,11 +394,20 @@ pub fn reconcile_retired_git<F: GitSourceFence>(
     checkpoint: &str,
     authorize: impl FnOnce(&SourceSet) -> Result<F>,
 ) -> Result<()> {
+    reconcile_preflighted_git(
+        store.checkpoint_retention(actor, checkpoint, None)?,
+        authorize,
+    )
+}
+
+/// Continue an exact Store preflight across independent host policy lookup.
+pub fn reconcile_preflighted_git<F: GitSourceFence>(
+    retention: aw_store::CheckpointRetention<'_>,
+    authorize: impl FnOnce(&SourceSet) -> Result<F>,
+) -> Result<()> {
     reconcile_retired_with(
-        store,
-        actor,
-        checkpoint,
-        || {
+        retention,
+        |store| {
             let handle = store.source_driver_handle::<GitSourceDriver>(
                 &aw_agent_core::DriverKey::builtin("git")?,
             )?;
@@ -411,16 +418,12 @@ pub fn reconcile_retired_git<F: GitSourceFence>(
 }
 
 fn reconcile_retired_with<F: GitSourceFence>(
-    store: &SessionStore,
-    actor: &PrincipalId,
-    checkpoint: &str,
-    resolve: impl FnOnce() -> Result<std::sync::Arc<GitSourceDriver>>,
+    retention: aw_store::CheckpointRetention<'_>,
+    resolve: impl FnOnce(&SessionStore) -> Result<std::sync::Arc<GitSourceDriver>>,
     authorize: impl FnOnce(&SourceSet) -> Result<F>,
 ) -> Result<()> {
-    store.checkpoint_reconcile_retired_sources_fenced(
-        actor,
-        checkpoint,
-        |set| {
+    retention.reconcile(
+        |store, set| {
             let fence = authorize(set)?;
             let locations = fence.locations();
             if locations.len() != set.anchors.len()
@@ -433,7 +436,7 @@ fn reconcile_retired_with<F: GitSourceFence>(
                     "Git retention approval must cover every retired anchor",
                 ));
             }
-            let driver = resolve()?;
+            let driver = resolve(store)?;
             let anchors = set
                 .anchors
                 .iter()

@@ -72,6 +72,18 @@ pub(crate) fn descendant_event_scope(
             "causal Event source Agent is unavailable from authoritative owner",
         ));
     };
+    descendant_from_turn(connection, &session, &branch, turn, Some(actor))
+}
+
+/// Resolve the actual originating Turn, which need not belong to the
+/// resource whose state changed (e.g. a parent closing its child).
+pub(crate) fn descendant_from_turn(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    turn: u64,
+    actor: Option<&PrincipalId>,
+) -> Result<DescendantEventScope> {
     let row: Option<(Option<String>, Option<u64>)> = db(connection
         .query_row(
             "SELECT event_causal_root,event_causal_parent_hop
@@ -92,7 +104,7 @@ pub(crate) fn descendant_event_scope(
             event_hop: parent_hop + 1,
         }),
         (Some(root), Some(16)) => {
-            record_exhausted_attention(connection, &root, "hop_limit", actor, &session)?;
+            record_exhausted_attention(connection, &root, "hop_limit", actor, session)?;
             Ok(DescendantEventScope::Exhausted { root })
         }
         _ => Err(Error::Storage(
@@ -119,11 +131,11 @@ pub(crate) fn observe_event_hop(connection: &Connection, root: &str, event_hop: 
     Ok(())
 }
 
-pub(crate) fn record_exhausted_attention(
+pub(crate) fn record_exhausted_attention<'a>(
     connection: &Connection,
     root: &str,
     reason: &str,
-    actor: &PrincipalId,
+    actor: impl Into<Option<&'a PrincipalId>>,
     session: &str,
 ) -> Result<bool> {
     if !matches!(reason, "delivery_limit" | "hop_limit") {
@@ -145,7 +157,7 @@ pub(crate) fn record_exhausted_attention(
         "event.causal_exhausted",
         "event_causal_root",
         &entity_id,
-        Some(actor),
+        actor.into(),
         serde_json::json!({
             "session_id": session,
             "causal_root": root,

@@ -7,7 +7,8 @@
 //! APIs into the bounded v2 contract without owning an attached transport.
 //!
 //! [`CallContext::for_request`] borrows trusted limits for Agent lifecycle/state,
-//! Inputs, exact Turns, harnesses, Sandbox listing, operation lookup and observations.
+//! Inputs, exact Turns, harnesses, metadata, logical Sandbox and Checkpoint operations,
+//! Vault inspection and withdrawal, operation lookup and observations.
 //! Each public call spends one owner admission, not one per internal Store read
 //! or wake. [`ScopedCall::narrow_deadline`] preserves the same cancellation and
 //! budget. Reads can withhold a late result; an entered mutation returns the
@@ -18,7 +19,12 @@
 //! facts) or [`ScopedCall::admit_port`] immediately before original effect
 //! entry. The port's exact authority and settlement are still required.
 
+pub use aw_agent_core::view::{TextViews, WithViews};
+#[cfg(feature = "process-views")]
+use aw_agent_core::ViewHandle;
 use aw_agent_core::{Error, PrincipalId, Result};
+#[cfg(feature = "process-views")]
+use aw_extensions::{ProcessAgentView, ProcessViewRequest};
 use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
@@ -28,18 +34,21 @@ pub mod execution;
 pub mod harnesses;
 pub mod inputs;
 pub mod lifecycle;
+pub mod metadata;
 pub mod operations;
 mod request;
 pub mod sources;
 pub use request::ScopedCall;
 
 pub use aw_store::{
-    ActorControlState, ActorQueueView, AgentAccessEntry, AgentAccessSnapshot, AgentAdmission,
-    AgentCancelReceipt, AgentCreateAccess, AgentCreateAccessGrant, AgentCreateRequest,
-    AgentInputAdd, AgentInputEdit, AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot,
-    AgentInputSendControl, AgentLifecycle, AgentPermissions, AgentSandboxSelection, AgentSnapshot,
-    AgentStateChange, PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget,
-    SendReceiptMetadata, SessionBinding,
+    ActorControlState, ActorQueueView, AgentAccessEntry, AgentAccessInspection,
+    AgentAccessSnapshot, AgentAdmission, AgentAudienceSummary, AgentCancelReceipt,
+    AgentCreateAccess, AgentCreateAccessGrant, AgentCreateRequest, AgentInputAdd, AgentInputEdit,
+    AgentInputIntent, AgentInputPlanItem, AgentInputPlanSnapshot, AgentInputPlanSummary,
+    AgentInputSendControl, AgentInspection, AgentLifecycle, AgentPermissions,
+    AgentSandboxSelection, AgentSnapshot, AgentStateChange, GroupChange, GroupRevision,
+    PreparedAgentCancel, PreparedAgentSend, QueueState, QueueTarget, SendReceiptMetadata,
+    SessionBinding, VaultGrantStatus, VaultGrantSummary, VaultSetOutcome, VaultSetRequest,
 };
 pub use aw_store::{
     AgentCreateReceipt, AgentCreateState, AgentTurnResult, AgentTurnView, HostOperationReceipt,
@@ -50,11 +59,15 @@ pub use aw_store::{
     AgentInputPlanView, AgentInputSummary, AgentInputText,
 };
 pub use control::{Control, HarnessActivator};
-pub use execution::{AgentExecutionOwner, Jobs};
+pub use execution::{ActionInput, ActionSendStart, AgentExecutionOwner, Jobs, PreparedActionSend};
 pub use harnesses::{HarnessResolver, Harnesses, NativeHarnessPreparation};
 pub use inputs::{InputOwner, InputOwnerBinding, InputRuntime, Inputs};
 pub use lifecycle::{
     AgentActivator, AgentCloseRuntime, AgentCreateConfig, AgentCreator, ChildWorkerOwner,
+};
+pub use metadata::{
+    CheckpointDeleteOutcome, CheckpointMetadata, Checkpoints, Metadata, SandboxMetadata,
+    SourceCoverage, SourceDescription,
 };
 pub use operations::Operations;
 
@@ -76,6 +89,23 @@ impl Service {
     #[inline]
     pub fn agents(&self) -> Agents<'_> {
         Agents { store: &self.store }
+    }
+
+    /// One admitted group mutation. Bind the trusted origin, not a client-selected
+    /// actor or epoch. The receipt discloses only the original group ref and revision.
+    pub fn change_group_keyed<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request_id: &str,
+        change: GroupChange<'_>,
+    ) -> Result<Option<GroupRevision>> {
+        let context = context.into().enter()?.origin;
+        self.store.group_change_keyed(
+            context.caller,
+            Some(context.state_origin()),
+            request_id,
+            change,
+        )
     }
 
     pub fn sandboxes(&self) -> Sandboxes<'_> {
@@ -117,6 +147,7 @@ pub struct CallContext<'a> {
     caller: &'a PrincipalId,
     current_agent_ref: &'a str,
     current_project_ref: &'a str,
+    state_writer_epoch: Option<u64>,
 }
 
 impl<'a> CallContext<'a> {
@@ -145,7 +176,33 @@ impl<'a> CallContext<'a> {
             caller,
             current_agent_ref,
             current_project_ref,
+            state_writer_epoch: None,
         })
+    }
+
+    /// Fence Agent creation and activation, state, group, Input (including
+    /// Send), exact Turn and finite Job controls, Event publication/subscription, Vault,
+    /// Checkpoint and Sandbox changes against the origin Actor's epoch, never
+    /// a client-supplied value. Vault maintenance and logical Checkpoint
+    /// and Sandbox mutations require this binding even to request replay.
+    /// This does not grant execution or change reads and receipt identity.
+    #[must_use]
+    pub fn with_agent_state_writer_epoch(mut self, epoch: u64) -> Self {
+        self.state_writer_epoch = Some(epoch);
+        self
+    }
+
+    /// Compare the selected live Actor with the optional trusted origin fence.
+    /// This is not a Store writer check or permission to dispatch.
+    pub fn matches_agent_writer(&self, epoch: u64) -> bool {
+        epoch != 0
+            && self
+                .state_writer_epoch
+                .is_none_or(|expected| expected == epoch)
+    }
+
+    fn state_origin(&self) -> aw_store::AgentStateOrigin<'a> {
+        aw_store::AgentStateOrigin::new(self.current_agent_ref, self.state_writer_epoch)
     }
 
     pub fn caller(&self) -> &PrincipalId {
@@ -218,6 +275,89 @@ impl Agents<'_> {
         })
     }
 
+    /// Read the exact Agent, staged plan summary and caller-visible Job activity
+    /// in one request. No draft text, Turn result, Queue entries or execution.
+    pub fn get_with_summaries<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+    ) -> Result<AgentInspection> {
+        context.into().read(|context| {
+            self.store.host_agent_get_with_summaries(
+                context.caller,
+                context.current_agent_ref,
+                context.resolve_agent(reference)?,
+            )
+        })
+    }
+
+    /// Present the exact caller-visible Agent, without reading Queue or draft summaries.
+    pub fn get_with_views<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+        views: TextViews<'_, AgentSnapshot>,
+    ) -> Result<WithViews<AgentSnapshot>> {
+        let call = context.into();
+        views.read(self.get(call, reference)?, || call.check())
+    }
+
+    /// Read the same public Agent projection as Control, then ask the trusted
+    /// host which exact Process handles may see this snapshot's presentation
+    /// fields. An include name alone never selects a recipient.
+    ///
+    /// The shared View deadline may expire without losing the core. The
+    /// outer request window still governs the whole read, including release.
+    #[cfg(feature = "process-views")]
+    pub async fn get_with_process_views<'c, 'v>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+        registry: &aw_agent_core::ExtensionRegistry,
+        names: &[&str],
+        view_deadline: tokio::time::Instant,
+        approve: impl FnOnce(&aw_control::AgentView) -> &'v [ViewHandle<ProcessAgentView>],
+    ) -> Result<WithViews<aw_control::AgentView>> {
+        aw_agent_core::view::validate_included_names(names)?;
+        let call = context.into();
+        let core = control::agent_view(self.get(call, reference)?)?;
+        let mut extensions = std::collections::BTreeMap::new();
+        if !names.is_empty() {
+            let approved = approve(&core);
+            let deadline = call
+                .deadline()
+                .map_or(view_deadline, |d| d.min(view_deadline));
+            let cancellation = call.cancellation().cloned().unwrap_or_default();
+            for &name in names {
+                call.check()?;
+                let query = ProcessViewRequest {
+                    deadline,
+                    cancellation: cancellation.clone(),
+                };
+                // Resolve the approved handle immediately before each release.
+                // The ABI owner enforces its encoded text limit and sole dispatch.
+                let value = registry
+                    .read_included_view(approved, name, &core, query)
+                    .await
+                    .map(String::into_boxed_str);
+                extensions.insert(name.to_owned(), value);
+            }
+        }
+        call.check()?;
+        Ok(WithViews { core, extensions })
+    }
+
+    /// Approve distinct handles for the richer inspection, including any visible work.
+    pub fn inspect_with_views<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+        views: TextViews<'_, AgentInspection>,
+    ) -> Result<WithViews<AgentInspection>> {
+        let call = context.into();
+        views.read(self.get_with_summaries(call, reference)?, || call.check())
+    }
+
     /// Replay-safe state change for a host with stable authenticated IDs.
     /// None acknowledges a settled change without disclosing protected state.
     /// The ordinary methods and Control CAS requests remain unkeyed.
@@ -234,7 +374,7 @@ impl Agents<'_> {
         }
         self.store.host_agent_change_keyed(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             reference,
             change,
             request_id,
@@ -252,7 +392,7 @@ impl Agents<'_> {
         let context = context.into().enter()?.origin;
         self.store.host_agent_edit(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             expected_rev,
             title,
@@ -272,10 +412,49 @@ impl Agents<'_> {
         let context = context.into().enter()?.origin;
         self.store.host_agent_admission(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             state,
             expected_rev,
+        )
+    }
+
+    /// Redacted bindings of the trusted current Agent only. The Host must
+    /// independently authorize this exact caller and Agent and return a
+    /// guard covering the complete read. The Store separately checks Manage.
+    pub fn vault_list<'c, G>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        authorize_metadata: impl FnOnce(&PrincipalId, &str) -> Result<G>,
+    ) -> Result<Vec<VaultGrantSummary>> {
+        context.into().read(|origin| {
+            self.store
+                .agent_vault_list(origin.caller, origin.current_agent_ref, authorize_metadata)
+        })
+    }
+
+    /// Withdraw future access or inspect an exact prior set. Supply the
+    /// original authenticated request ID, literal ref and Actor writer epoch.
+    /// No provider: a non-null binding can only recover a receipt.
+    pub fn vault_maintain_keyed<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request_id: &str,
+        request: &VaultSetRequest,
+    ) -> Result<VaultSetOutcome> {
+        let origin = context.into().enter()?.origin;
+        let epoch = origin
+            .state_writer_epoch
+            .filter(|epoch| *epoch != 0)
+            .ok_or(Error::Denied(
+                "Vault maintenance requires the bound Actor writer epoch",
+            ))?;
+        self.store.agent_vault_maintain_host(
+            origin.caller,
+            origin.current_agent_ref,
+            request,
+            request_id,
+            epoch,
         )
     }
 
@@ -293,6 +472,21 @@ impl Agents<'_> {
         })
     }
 
+    /// Include the current audience without disclosing member identities or
+    /// counting private groups. Requires origin View and target Manage.
+    pub fn access_list_with_audience<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+    ) -> Result<AgentAccessInspection> {
+        context.into().read(|context| {
+            self.store.agent_access_with_audience(
+                aw_store::MetadataCaller::bound(context.caller, context.current_agent_ref),
+                context.resolve_agent(reference)?,
+            )
+        })
+    }
+
     /// Set or revoke a grant using the original Agent revision comparison.
     pub fn access_set<'c>(
         &self,
@@ -305,7 +499,7 @@ impl Agents<'_> {
         let context = context.into().enter()?.origin;
         self.store.host_agent_access_set(
             context.caller,
-            context.current_agent_ref,
+            context.state_origin(),
             context.resolve_agent(reference)?,
             principal,
             permissions,

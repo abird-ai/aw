@@ -22,7 +22,7 @@ use aw_host::{
 use aw_routing::{target as routing_target, RoutingMode};
 use aw_store::{
     DelegationLimits, PolicyAdmissionRequest, PolicyAdmissionState, PolicyAdmissionSubject,
-    QueueState, SessionParticipationAction, SessionStore, SubagentInfo, SubagentMode,
+    SessionParticipationAction, SessionStore, SubagentInfo, SubagentMode,
 };
 #[cfg(feature = "routing")]
 use aw_store::{RoutingSelectionSource, RoutingStrategyRevisionInfo};
@@ -339,14 +339,6 @@ fn unix_micros() -> i64 {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpawnArgs {
-    task: String,
-    #[serde(default)]
-    title: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentSpawnArgs {
     task: String,
     #[serde(default)]
@@ -364,36 +356,25 @@ struct AgentConstructor {
     service: Service,
 }
 
-#[derive(Clone)]
-struct PolicyGateSpec {
-    tool: Arc<dyn Tool>,
-    name: String,
-    effect: ToolEffect,
+enum ChildRole<'a> {
+    Agent {
+        mode: SubagentMode,
+        fingerprint: &'a str,
+        selection: aw_store::DelegatedAgentSelection<'a>,
+    },
+    Policy(Arc<DelegatedOriginalTool>),
 }
 
-struct PrepareRequest {
-    args: SpawnArgs,
-    mode: SubagentMode,
-    attach_legacy_child_actor: bool,
-    constructor_fingerprint: Option<String>,
-    history_from: Option<String>,
-    harness_revision: Option<aw_control::HarnessRevisionRef>,
-    tool_mode_override: Option<ToolMode>,
-    allow_recursive_tools: bool,
-    policy_gate: Option<PolicyGateSpec>,
-}
-
-#[derive(Clone)]
 struct DelegatedOriginalTool {
     gate: Arc<DelegatedExecutionGate>,
-    name: String,
+    name: &'static str,
     effect: ToolEffect,
 }
 
 impl Tool for DelegatedOriginalTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: self.name.clone(),
+            name: self.name.to_owned(),
             description: "Execute exactly the prepared original trusted operation once. This tool takes no arguments; its factual ToolOutput is owned by the original executor, not by this delegate Agent.".into(),
             parameters: json!({
                 "type":"object",
@@ -1485,63 +1466,77 @@ impl DelegateAgentPort for PolicyDelegatePort {
             // The delegate tool still accepts no arguments and routes only to
             // the already-prepared original executor, so Graph arguments stay
             // opaque without inventing a new child capability name.
-            let name = operation.model_name().to_owned();
-            let gate_spec = PolicyGateSpec {
-                tool: Arc::new(DelegatedOriginalTool {
-                    gate: gate.clone(),
-                    name: name.clone(),
-                    effect: effect.clone(),
-                }),
-                name: name.clone(),
-                effect: effect.clone(),
-            };
+            let name = operation.model_name();
+            let tool = Arc::new(DelegatedOriginalTool {
+                gate: gate.clone(),
+                name,
+                effect,
+            });
             let task = format!(
                 "You are the operation-scoped execution delegate for {}. You have exactly one tool named {}. Decide whether to execute the already-prepared operation, and if executing, invoke that tool exactly once. Do not invent arguments, do not call unrelated tools, and do not treat your prose as the operation result. The parent receives only the factual ToolOutput produced by that tool.",
                 operation.semantic_name(),
                 name,
             );
-            let prepared = self
+            let mut prepared = self
                 .service
                 .prepare(
                     &self.parent_context,
-                    PrepareRequest {
-                        args: SpawnArgs {
-                            task: task.clone(),
-                            title: Some(format!("Delegate: {}", operation.semantic_name())),
-                        },
-                        mode: SubagentMode::Foreground,
-                        attach_legacy_child_actor: true,
-                        constructor_fingerprint: None,
-                        history_from: None,
-                        harness_revision: None,
-                        tool_mode_override: Some(ToolMode::Off),
-                        allow_recursive_tools: false,
-                        policy_gate: Some(gate_spec),
-                    },
+                    task,
+                    Some(format!("Delegate: {}", operation.semantic_name())),
+                    ChildRole::Policy(tool),
                 )
                 .await?;
-            if prepared.actor_lease.is_none() {
-                let _ = self.service.inner.store.settle_subagent(
-                    &prepared.resource_owner,
-                    &prepared.info.id,
-                    "failed",
-                    Some("policy delegation requires the authenticated child Actor runtime"),
-                );
-                return Err(Error::Denied(
-                    "policy delegation requires the authenticated child Actor runtime",
-                ));
-            }
-
+            let lease = prepared.actor_lease.as_ref().ok_or(Error::Denied(
+                "policy delegation requires the authenticated child Actor runtime",
+            ))?;
             let authority = prepared.agent.tool_binding_authority();
-            gate.bind_delegate_tool(&authority, &self.parent_context.actor, &name)?;
+            gate.bind_delegate_tool(&authority, &self.parent_context.actor, name)?;
 
-            let result = Service::run_prepared(
-                self.service.inner.clone(),
-                prepared,
-                self.parent_context.cancellation.clone(),
-            )
-            .await;
-            result.map(|_| ())
+            // The original gate owns the only operation receipt. Child prose
+            // and internal Session locators never form a second ToolOutput.
+            let store = &self.service.inner.store;
+            let owner = &prepared.resource_owner;
+            let id = &prepared.info.id;
+            match lease
+                .run_once(
+                    &mut prepared.agent,
+                    &prepared.selection,
+                    self.parent_context.cancellation.clone(),
+                )
+                .await
+            {
+                Ok(turn) => {
+                    use aw::conversation::Outcome;
+                    let failure = Some(
+                        turn.error
+                            .as_deref()
+                            .unwrap_or("subagent did not complete successfully"),
+                    );
+                    let (state, detail) = match turn.outcome {
+                        Outcome::Completed => ("completed", None),
+                        Outcome::Cancelled => ("cancelled", failure),
+                        Outcome::Incomplete | Outcome::Failed => ("failed", failure),
+                    };
+                    store.settle_subagent(owner, id, state, detail)?;
+                    lease.observe_settled(turn.needs_reconciliation)
+                }
+                Err(error) => {
+                    let state = if matches!(error, Error::Cancelled) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    let detail: String = error.to_string().chars().take(2048).collect();
+                    if store
+                        .settle_subagent(owner, id, state, Some(&detail))
+                        .is_ok()
+                    {
+                        // A lost provider/effect outcome still needs inspection.
+                        let _ = lease.observe_settled(true);
+                    }
+                    Err(error)
+                }
+            }
         })
     }
 }
@@ -2177,43 +2172,6 @@ impl Service {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    async fn prepare_agent(
-        &self,
-        ctx: &ToolContext,
-        args: AgentSpawnArgs,
-        canonical_from: Option<String>,
-        constructor_fingerprint: &str,
-    ) -> Result<(Prepared, bool)> {
-        let background = args.background;
-        let spawn = SpawnArgs {
-            task: args.task,
-            title: args.title,
-        };
-        let mode = if background {
-            SubagentMode::Background
-        } else {
-            SubagentMode::Foreground
-        };
-        Ok((
-            self.prepare(
-                ctx,
-                PrepareRequest {
-                    args: spawn,
-                    mode,
-                    attach_legacy_child_actor: false,
-                    constructor_fingerprint: Some(constructor_fingerprint.to_owned()),
-                    history_from: canonical_from,
-                    harness_revision: args.harness_revision,
-                    tool_mode_override: None,
-                    allow_recursive_tools: true,
-                    policy_gate: None,
-                },
-            )
-            .await?,
-            background,
-        ))
-    }
-
     fn reserve_background(inner: &Arc<Inner>) -> Result<ActiveBackground> {
         loop {
             let current = inner.active_background.load(Ordering::Acquire);
@@ -2362,21 +2320,26 @@ impl Service {
         }
     }
 
-    async fn prepare(&self, ctx: &ToolContext, request: PrepareRequest) -> Result<Prepared> {
-        let PrepareRequest {
-            args,
-            mode,
-            attach_legacy_child_actor,
-            constructor_fingerprint,
-            history_from,
-            harness_revision,
-            tool_mode_override,
-            allow_recursive_tools,
-            policy_gate,
-        } = request;
-        let constructor_fingerprint = constructor_fingerprint.as_deref();
+    async fn prepare(
+        &self,
+        ctx: &ToolContext,
+        task: String,
+        title: Option<String>,
+        role: ChildRole<'_>,
+    ) -> Result<Prepared> {
         let inner = &self.inner;
-        let child_tool_mode = tool_mode_override.unwrap_or(inner.child_tool_mode);
+        let (mode, policy_gate, harness_revision) = match &role {
+            ChildRole::Agent {
+                mode, selection, ..
+            } => (*mode, None, selection.harness_revision),
+            ChildRole::Policy(gate) => (SubagentMode::Foreground, Some(gate), None),
+        };
+        let stable_agent = policy_gate.is_none();
+        let child_tool_mode = if stable_agent {
+            inner.child_tool_mode
+        } else {
+            ToolMode::Off
+        };
         ctx.check_cancellation()?;
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "subagents require a durable parent Session/branch",
@@ -2410,11 +2373,8 @@ impl Service {
 
         let parent_selection = inner.accounts.select_exact(&ctx.actor, &ctx.identity)?;
 
-        let title = args
-            .title
-            .clone()
-            .unwrap_or_else(|| Self::default_title(&args.task));
-        let task_sha256 = format!("{:x}", Sha256::digest(args.task.as_bytes()));
+        let title = title.unwrap_or_else(|| Self::default_title(&task));
+        let task_sha256 = format!("{:x}", Sha256::digest(task.as_bytes()));
         let (root, allocation) = if let Some(lineage) = &self.lineage {
             if lineage.depth >= inner.budget.limits.max_depth {
                 return Err(Error::Limit("delegation recursive depth limit reached"));
@@ -2444,7 +2404,7 @@ impl Service {
         let selected_result = if policy_gate.is_some() {
             Ok(parent_selection)
         } else {
-            self.select_child_target(ctx, &root, &allocation, parent_selection, &args.task)
+            self.select_child_target(ctx, &root, &allocation, parent_selection, &task)
                 .await
         };
         let selected = match selected_result {
@@ -2479,7 +2439,12 @@ impl Service {
             }
         };
         let tool_mode = child_tool_mode.storage_label().to_owned();
-        let creation = if let Some(fingerprint) = constructor_fingerprint {
+        let creation = if let ChildRole::Agent {
+            fingerprint,
+            selection,
+            ..
+        } = &role
+        {
             inner.store.create_agent_job_session(
                 &resource_owner,
                 &scope.session_id,
@@ -2496,10 +2461,7 @@ impl Service {
                 mode,
                 &ctx.call_id,
                 fingerprint,
-                aw_store::DelegatedAgentSelection {
-                    history_from: history_from.as_deref(),
-                    harness_revision: harness_revision.as_ref(),
-                },
+                *selection,
             )
         } else if participant_policy_delegate {
             inner.store.create_participant_policy_delegate_session(
@@ -2562,24 +2524,24 @@ impl Service {
             }
             ToolMode::Trusted => unreachable!("constructor rejects trusted child tools"),
         };
-        let recursive_scope = if !allow_recursive_tools {
+        let recursive_scope = if !stable_agent {
             "You cannot create or delegate to another Agent in this operation-scoped child."
                 .to_owned()
         } else if allocation.depth < root.limits.max_depth {
             format!(
-                "You may delegate bounded sub-tasks through the subagent tool. Descendants share this root's limits and you cannot choose their provider/model/root/tool authority. Current depth {}/{}.",
+                "You may delegate bounded sub-tasks through the agent tool. Descendants share this root's limits and you cannot choose their provider/model/root/tool authority. Current depth {}/{}.",
                 allocation.depth, root.limits.max_depth
             )
         } else {
             format!(
-                "You are at the delegation depth limit {}/{} and cannot spawn subagents.",
+                "You are at the delegation depth limit {}/{} and cannot create child Agents.",
                 allocation.depth, root.limits.max_depth
             )
         };
         options.system_prompt = format!(
             "{}
 
-You are a bounded aw subagent in an isolated child Session. Complete only the delegated task.              Return a concise result for the parent Agent. Do not assume access to the parent transcript.              {child_scope} {recursive_scope} You have no shell/Git/network management authority.",
+You are a bounded child Agent. Complete only the delegated task. Return a concise result for the parent Agent. Do not assume access to the parent transcript. {child_scope} {recursive_scope} You have no shell/Git/network management authority.",
             inner.settings.system_prompt
         );
         let remaining_micros = root.deadline_at.saturating_sub(unix_micros());
@@ -2625,7 +2587,6 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 Agent::builder_from_selection(selected.clone(), options)
             };
             let mut job_runtime = None;
-            let stable_agent = !attach_legacy_child_actor;
             let visible_subscribe = stable_agent && selected.supports_tools();
             if child_tool_mode != ToolMode::Off || visible_subscribe {
                 let mut child_tools =
@@ -2679,23 +2640,17 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                     &ToolEffect::Control,
                 )?;
             }
-            if let Some(gate) = policy_gate.as_ref() {
-                agent.register_host_tool(gate.tool.clone())?;
+            if let Some(gate) = policy_gate {
+                agent.register_host_tool(gate.clone())?;
                 if participant_policy_delegate {
-                    agent.permit_registered_host_tool(ctx.actor.clone(), &gate.name)?;
+                    agent.permit_registered_host_tool(ctx.actor.clone(), gate.name)?;
                 }
             }
-            if allow_recursive_tools && allocation.depth < root.limits.max_depth {
+            if stable_agent && allocation.depth < root.limits.max_depth {
                 let descendant_service =
                     self.for_child(root.id.clone(), allocation.id.clone(), allocation.depth);
-                if !attach_legacy_child_actor {
-                    // Stable Agents inherit only the same already-bound router
-                    // and delegation root. This adds no provider/root/tool
-                    // authority and legacy one-shot subagents keep their exact
-                    // historical tool surface until hard cutover.
-                    let _ = descendant_service.agent_jobs_router()?;
-                    agent.register_host_tool(descendant_service.agent_tool())?;
-                }
+                let _ = descendant_service.agent_jobs_router()?;
+                agent.register_host_tool(descendant_service.agent_tool())?;
             }
             let (view, handle) =
                 inner
@@ -2710,7 +2665,7 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             agent.bind_execution_owner(execution.into_execution_binding()?)?;
             if harness_revision.is_some() {
                 aw::agent_lifecycle::install_creation_harness(
-                    &inner.store, &resource_owner, &selected, harness_revision.as_ref(),
+                    &inner.store, &resource_owner, &selected, harness_revision,
                     &ceiling, &mut agent,
                 )?;
             }
@@ -2731,40 +2686,36 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             }
         };
 
-        let actor_lease = if attach_legacy_child_actor {
-            if let Some(service) = &inner.child_actors {
-                let turn = agent.next_turn_id();
-                let attached = if let Some(gate) = policy_gate.as_ref() {
+        let actor_lease = if let Some(gate) = policy_gate {
+            let attached = inner
+                .child_actors
+                .as_ref()
+                .ok_or(Error::Denied(
+                    "policy delegation requires the authenticated child Actor runtime",
+                ))
+                .and_then(|service| {
                     service.attach_delegated(crate::child_actors::DelegatedAttachRequest {
                         durable: &info,
                         agent: &agent,
                         selected: &selected,
-                        task: &args.task,
-                        next_turn: turn,
-                        gate_name: &gate.name,
+                        task: &task,
+                        next_turn: agent.next_turn_id(),
+                        gate_name: gate.name,
                         gate_effect: kernel_effect(&gate.effect),
                     })
-                } else {
-                    service.attach(&info, &agent, &selected, &args.task, turn)
-                };
-                match attached {
-                    Ok(lease) => Some(lease),
-                    Err(error) => {
-                        // The normal SessionStore remains the owner of lifecycle
-                        // facts. No unbound Actor may silently execute a child.
-                        let note = error.to_string();
-                        let bounded = note.chars().take(2048).collect::<String>();
-                        let _ = inner.store.settle_subagent(
-                            &resource_owner,
-                            &info.id,
-                            "failed",
-                            Some(&bounded),
-                        );
-                        return Err(error);
-                    }
+                });
+            match attached {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    let bounded: String = error.to_string().chars().take(2048).collect();
+                    let _ = inner.store.settle_subagent(
+                        &resource_owner,
+                        &info.id,
+                        "failed",
+                        Some(&bounded),
+                    );
+                    return Err(error);
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -2774,22 +2725,26 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             resource_owner,
             agent,
             selection: selected,
-            task: args.task,
+            task,
             actor_lease,
             execution_lease,
             job_runtime,
         })
     }
 
-    fn bounded_answer(answer: &str) -> (String, bool) {
-        if answer.len() <= MAX_TOOL_ANSWER_BYTES {
-            return (answer.to_owned(), false);
-        }
-        let mut end = MAX_TOOL_ANSWER_BYTES;
+    fn initial_turn_output(mut text: String, answer: &str, truncated: bool) -> ToolOutput {
+        let mut end = answer.len().min(MAX_TOOL_ANSWER_BYTES);
         while !answer.is_char_boundary(end) {
             end -= 1;
         }
-        (answer[..end].to_owned(), true)
+        if end != 0 {
+            text.push('\n');
+            text.push_str(&answer[..end]);
+        }
+        if truncated || end < answer.len() {
+            text.push_str("\n[answer truncated]");
+        }
+        ToolOutput::text(text)
     }
 
     fn replay_agent_constructor(
@@ -2823,24 +2778,22 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             Err(error) => return Err(error),
         };
         let canonical = binding.canonical_ref();
-        let revision = self.inner.store.agent_public_revision(
-            &ctx.actor,
-            &binding.session_id,
-            &binding.branch_id,
-        )?;
-        if relation.state != "running" {
+        let snapshot = store.agent_get(&ctx.actor, &canonical)?;
+        let revision = snapshot.rev;
+        if snapshot.lifecycle != aw_store::AgentLifecycle::Open {
+            let state = if snapshot.lifecycle == aw_store::AgentLifecycle::Closed {
+                "closed"
+            } else {
+                "closing"
+            };
             return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent closed rev={revision} unchanged"
+                "{canonical} agent {state} rev={revision} unchanged"
             ))));
         }
-        if self
-            .inner
-            .store
-            .subagent_close_requested(&ctx.actor, &binding.session_id)?
-        {
-            return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent closing rev={revision} unchanged"
-            ))));
+        if relation.state != "running" {
+            return Err(Error::Conflict(
+                "Agent constructor has no running delegation",
+            ));
         }
         let activity =
             store.agent_branch_activity(&ctx.actor, &binding.session_id, &binding.branch_id)?;
@@ -2902,18 +2855,13 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             | aw_store::TurnStatus::Incomplete
             | aw_store::TurnStatus::Interrupted => "unknown",
         };
-        let (answer, truncated) = Self::bounded_answer(&result.answer);
-        let mut text = format!(
-            "{canonical} agent {state} rev={revision} turn=t:{id} outcome={outcome} unchanged"
-        );
-        if !answer.is_empty() {
-            text.push('\n');
-            text.push_str(&answer);
-        }
-        if truncated || result.answer_truncated {
-            text.push_str("\n[answer truncated]");
-        }
-        Ok(Some(ToolOutput::text(text)))
+        Ok(Some(Self::initial_turn_output(
+            format!(
+                "{canonical} agent {state} rev={revision} turn=t:{id} outcome={outcome} unchanged"
+            ),
+            &result.answer,
+            result.answer_truncated,
+        )))
     }
 
     fn attach_stable_agent_runtime(&self, prepared: &Prepared) -> Result<StableAgentRuntime> {
@@ -3018,28 +2966,8 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
         reason: &str,
     ) -> Result<()> {
         runtime.control.request_close()?;
-        let (_principal, session, branch, _site, _epoch) = runtime.owner.bound_peer_scope();
-        for fact in runtime.owner.queue_list()? {
-            if fact.state != QueueState::Pending {
-                continue;
-            }
-            let request_id = fact.request.request_id.clone();
-            runtime
-                .owner
-                .operate(aw::actor_owner::ActorOperation::DeleteQueue {
-                    request_id: request_id.clone(),
-                })?;
-            if request_id.starts_with("jc_") {
-                // Queue custody is already deleted. A failed budget-release
-                // audit leaks capacity conservatively but can never resurrect
-                // runnable work or permit overspend.
-                let _ = inner.store.cancel_delegation_continuation(
-                    &prepared.resource_owner,
-                    session,
-                    &request_id,
-                );
-            }
-        }
+        let (_, session, branch, _, epoch) = runtime.owner.bound_peer_scope();
+        let pending = runtime.owner.retire_pending_inputs_for_close();
         if let Some(job_runtime) = &prepared.job_runtime {
             job_runtime
                 .close_owner(Some(&aw_agent_core::InvocationScope {
@@ -3048,10 +2976,13 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
                 }))
                 .await?;
         }
-        inner.store.settle_agent_job(
+        pending?;
+        runtime.owner.wait_turn_quiescent().await?;
+        inner.store.settle_agent_job_at_epoch(
             &prepared.resource_owner,
             &prepared.info.id,
             branch,
+            epoch,
             "cancelled",
             Some(reason),
         )?;
@@ -3068,11 +2999,12 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
         detail: &str,
     ) {
         let bounded = detail.chars().take(2048).collect::<String>();
-        let (_principal, _session, branch, _site, _epoch) = runtime.owner.bound_peer_scope();
-        let _ = inner.store.settle_agent_job(
+        let (_, _, branch, _, epoch) = runtime.owner.bound_peer_scope();
+        let _ = inner.store.settle_agent_job_at_epoch(
             &prepared.resource_owner,
             &prepared.info.id,
             branch,
+            epoch,
             "failed",
             Some(&bounded),
         );
@@ -3289,10 +3221,11 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
         if let Err(error) = spawn {
             let detail = format!("cannot spawn stable Agent worker: {error}");
             let bounded = detail.chars().take(2048).collect::<String>();
-            let _ = cleanup_inner.store.settle_agent_job(
+            let _ = cleanup_inner.store.settle_agent_job_at_epoch(
                 &cleanup_actor,
                 &cleanup_id,
                 &cleanup_branch,
+                cleanup_owner.bound_peer_scope().4,
                 "failed",
                 Some(&bounded),
             );
@@ -3305,96 +3238,6 @@ You are a bounded aw subagent in an isolated child Session. Complete only the de
             Err(_) => Err(Error::Storage(
                 "stable Agent worker ended before first-Turn admission",
             )),
-        }
-    }
-
-    async fn run_prepared(
-        inner: Arc<Inner>,
-        mut prepared: Prepared,
-        cancellation: CancellationToken,
-    ) -> Result<ToolOutput> {
-        let actor = prepared.resource_owner.clone();
-        let result = if let Some(lease) = prepared.actor_lease.as_ref() {
-            lease
-                .run_once(&mut prepared.agent, &prepared.selection, cancellation)
-                .await
-        } else {
-            prepared
-                .agent
-                .prompt_as(
-                    &prepared.selection,
-                    prepared.task,
-                    cancellation.cancelled(),
-                    |_| Ok(()),
-                )
-                .await
-        };
-
-        match result {
-            Ok(turn) if turn.outcome == aw::conversation::Outcome::Completed => {
-                inner
-                    .store
-                    .settle_subagent(&actor, &prepared.info.id, "completed", None)?;
-                if let Some(lease) = &prepared.actor_lease {
-                    lease.observe_settled(turn.needs_reconciliation)?;
-                }
-                let (answer, truncated) = Self::bounded_answer(&turn.answer);
-                let body = json!({
-                    "subagent_id": prepared.info.id,
-                    "session_id": prepared.info.child_session_id,
-                    "state": "completed",
-                    "answer": answer,
-                    "answer_truncated": truncated,
-                });
-                Ok(ToolOutput::text(body.to_string()))
-            }
-            Ok(turn) => {
-                let state = if turn.outcome == aw::conversation::Outcome::Cancelled {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                let detail = turn
-                    .error
-                    .as_deref()
-                    .unwrap_or("subagent did not complete successfully");
-                inner
-                    .store
-                    .settle_subagent(&actor, &prepared.info.id, state, Some(detail))?;
-                if let Some(lease) = &prepared.actor_lease {
-                    lease.observe_settled(turn.needs_reconciliation)?;
-                }
-                Ok(ToolOutput::error(
-                    json!({
-                        "subagent_id": prepared.info.id,
-                        "session_id": prepared.info.child_session_id,
-                        "state": state,
-                        "error": detail,
-                    })
-                    .to_string(),
-                ))
-            }
-            Err(error) => {
-                let state = if matches!(error, Error::Cancelled) {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                let detail = error.to_string();
-                let bounded = detail.chars().take(2048).collect::<String>();
-                let settled =
-                    inner
-                        .store
-                        .settle_subagent(&actor, &prepared.info.id, state, Some(&bounded));
-                if settled.is_ok() {
-                    if let Some(lease) = &prepared.actor_lease {
-                        // Aborted provider/effect may be unknown, never
-                        // misreported as an independently settled Actor.
-                        let _ = lease.observe_settled(true);
-                    }
-                }
-                Err(error)
-            }
         }
     }
 }
@@ -3466,9 +3309,22 @@ impl Tool for AgentConstructor {
             // Reserve the live-worker slot before creating any child Session.
             // A constructor that cannot retain the Agent must fail pre-effect.
             let active = Service::reserve_background(&self.service.inner)?;
-            let (mut prepared, background) = self
+            let background = args.background;
+            let role = ChildRole::Agent {
+                mode: if background {
+                    SubagentMode::Background
+                } else {
+                    SubagentMode::Foreground
+                },
+                fingerprint: &fingerprint,
+                selection: aw_store::DelegatedAgentSelection {
+                    history_from: canonical_from.as_deref(),
+                    harness_revision: args.harness_revision.as_ref(),
+                },
+            };
+            let mut prepared = self
                 .service
-                .prepare_agent(&ctx, args, canonical_from, &fingerprint)
+                .prepare(&ctx, args.task, args.title, role)
                 .await?;
             let runtime_state = match self.service.attach_stable_agent_runtime(&prepared) {
                 Ok(runtime) => runtime,
@@ -3552,19 +3408,14 @@ impl Tool for AgentConstructor {
                         aw::conversation::Outcome::Incomplete => "unknown",
                         aw::conversation::Outcome::Failed => "fail",
                     };
-                    let (answer, truncated) = Service::bounded_answer(&turn.answer);
-                    let mut text = format!(
-                        "{canonical} agent {state} rev={revision} turn=t:{} outcome={outcome}",
-                        turn.id
-                    );
-                    if !answer.is_empty() {
-                        text.push('\n');
-                        text.push_str(&answer);
-                    }
-                    if truncated {
-                        text.push_str("\n[answer truncated]");
-                    }
-                    ToolOutput::text(text)
+                    Service::initial_turn_output(
+                        format!(
+                            "{canonical} agent {state} rev={revision} turn=t:{} outcome={outcome}",
+                            turn.id
+                        ),
+                        &turn.answer,
+                        false,
+                    )
                 }
                 Err(error) => ToolOutput::error(format!(
                     "{canonical} agent blocked rev={revision} initial_turn_error={error}"

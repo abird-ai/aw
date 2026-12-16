@@ -3,6 +3,7 @@
 use crate::private_approval::ApprovalLease;
 pub(crate) use crate::private_approval::{
     canonical_private_directory, lock_private_approval, open_private_approval, overlaps,
+    require_existing_store,
 };
 use aw::{Error, Result};
 use aw_agent_core::{validate_source_set_hard_limit, CheckpointPolicy, SourceCoverage, SourceSet};
@@ -86,13 +87,6 @@ pub(crate) fn require_store_scope(
             "Git maintenance approval differs from current Store",
         ));
     }
-    Ok(())
-}
-
-/// Do not initialize a missing Store through a maintenance command.
-pub(crate) fn require_existing_store(path: &Path) -> Result<()> {
-    canonical_private_directory(path)?;
-    aw_platform::open_private_existing(&path.join("sessions.sqlite3"), false)?;
     Ok(())
 }
 

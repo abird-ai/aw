@@ -144,6 +144,10 @@ fn root_ref(binding: &AgentBindingInfo) -> String {
 }
 
 fn validate_ref(binding: &AgentBindingInfo, canonical_ref: &str) -> Result<()> {
+    validate_owner_ref(binding, &binding.agent_handle, canonical_ref)
+}
+
+fn validate_owner_ref(project: &AgentBindingInfo, owner: &str, canonical_ref: &str) -> Result<()> {
     let parsed = ExecutionRef::parse(canonical_ref)
         .map_err(|_| Error::Denied("invalid finite Job exposure ref"))?;
     if !parsed.is_canonical() {
@@ -153,10 +157,10 @@ fn validate_ref(binding: &AgentBindingInfo, canonical_ref: &str) -> Result<()> {
         .resolve(None, None)
         .map_err(|_| Error::Denied("invalid canonical finite Job exposure ref"))?;
     let agent = resolved.agent_ref();
-    if agent.domain.as_str() != binding.domain_handle
-        || agent.identity.as_str() != binding.identity_handle
-        || agent.project.as_str() != binding.project_handle
-        || agent.agent.as_str() != binding.agent_handle
+    if agent.domain.as_str() != project.domain_handle
+        || agent.identity.as_str() != project.identity_handle
+        || agent.project.as_str() != project.project_handle
+        || agent.agent.as_str() != owner
         || !matches!(
             resolved.suffix(),
             [ExecutionSegment::Turn(_), ExecutionSegment::Job(_)]
@@ -672,18 +676,50 @@ fn latest(
     .transpose()
 }
 
+/// Finite roots own exactly one terminal Event transition. Use its source
+/// watermark, not a retained projection row or disappearance of the runtime.
+/// A single source counter cannot disambiguate two published generations.
+pub(crate) fn require_settled_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+) -> Result<()> {
+    let pending: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_exposure_current e
+         LEFT JOIN event_sources_current s ON s.source_ref=e.canonical_ref
+         WHERE e.kind='finite' AND e.session_id=?1 AND e.branch_id=?2
+           AND e.state<>'released'
+         GROUP BY e.canonical_ref
+         HAVING COUNT(*)<>1 OR MIN(e.state)='reserved' OR COALESCE(MAX(s.next_event_rev),1)=1)",
+        params![agent.session, agent.branch],
+        |row| row.get(0),
+    ))?;
+    if pending {
+        return Err(Error::Conflict("Agent finite work requires settlement"));
+    }
+    Ok(())
+}
+
 fn authoritative_binding(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     binding: &AgentBindingInfo,
 ) -> Result<AgentBindingInfo> {
-    let actual = agent_binding_in(c, actor, &binding.session_id, &binding.branch_id)?;
+    authoritative_view(c, actor, binding).map(|(actual, _)| actual)
+}
+
+fn authoritative_view(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    binding: &AgentBindingInfo,
+) -> Result<(AgentBindingInfo, [u8; 32])> {
+    let (actual, view) =
+        crate::agent_binding_view_in(c, actor, &binding.session_id, &binding.branch_id)?;
     if &actual != binding {
         return Err(Error::Denied(
             "finite Job exposure Agent binding changed before publication",
         ));
     }
-    Ok(actual)
+    Ok((actual, view))
 }
 
 fn reservation_provenance(
@@ -750,13 +786,15 @@ struct SelectedRoot {
     view: [u8; 32],
     // Agent state revision, or current workspace writer epoch for a finite host.
     owner_epoch: u64,
+    reservation_writer: Option<u64>,
     producer: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 struct RootRange<'a> {
     cancel: Option<&'a aw_agent_core::CancellationToken>,
-    before: Option<u64>,
+    // Only the raw seek excludes an entire position rather than one tuple.
+    before: Option<(u64, Option<&'a str>)>,
     // None only for the raw reservation-position seek.
     published_through: Option<StorePos>,
 }
@@ -801,10 +839,17 @@ fn visible_projection_page(
     limit: usize,
 ) -> Result<Vec<SelectedRoot>> {
     let actor_user = crate::user_for_principal(c, actor)?;
-    let mut ceiling = range
-        .before
-        .map_or(Ok(i64::MAX), |p| i64::try_from(p).map(|p| p - 1))
-        .map_err(|_| Error::Denied("invalid mixed Job exposure page cursor"))?;
+    let (mut ceiling, mut after) = match range.before {
+        Some((position, reference)) => {
+            let position = i64::try_from(position)
+                .map_err(|_| Error::Denied("invalid mixed Job exposure page cursor"))?;
+            (
+                position - i64::from(reference.is_none()),
+                reference.map(str::to_owned),
+            )
+        }
+        None => (i64::MAX, None),
+    };
     let through = range.published_through.map(StorePos::get);
     if let Some(head) = through {
         ceiling = ceiling.min(head as i64);
@@ -816,7 +861,9 @@ fn visible_projection_page(
         SELECT e.canonical_ref,e.page_position,e.session_id,e.branch_id,
                 CASE WHEN e.kind='agent' THEN a.rev ELSE (
                     SELECT w.writer_epoch FROM sessions s JOIN workspace_writer_state w ON w.workspace_id=s.workspace_id WHERE s.id=e.session_id
-                ) END,e.producer
+                ) END,e.producer,e.writer_epoch,
+                a.domain_handle=e.domain_handle AND a.identity_handle=e.identity_handle
+                    AND a.project_handle=e.project_handle, a.agent_handle
              FROM exposure e
              JOIN agent_state_current a
                ON a.session_id=e.session_id AND a.branch_id=e.branch_id
@@ -826,6 +873,7 @@ fn visible_projection_page(
                AND e.kind=?4 AND e.generation=?5 AND e.state='published'
                AND e.position<=?6
                AND e.page_position<=?6
+               AND (e.page_position<?6 OR ?9 IS NULL OR e.canonical_ref>?9)
                AND ?7 IS NOT NULL
                AND (
                     (a.owner_kind='user' AND a.owner_handle=?7)
@@ -888,6 +936,7 @@ fn visible_projection_page(
                 ceiling,
                 actor_user,
                 batch as i64,
+                after,
             ],
             |row| {
                 Ok((
@@ -897,18 +946,33 @@ fn visible_projection_page(
                     row.get::<_, String>(3)?,
                     row.get::<_, u64>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<u64>>(6)?,
+                    row.get::<_, bool>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             },
         ))?;
         let mut fetched = 0usize;
-        let mut last_position = None;
         for row in rows {
             if range.cancel.is_some_and(|c| c.is_cancelled()) {
                 return Err(Error::Cancelled);
             }
-            let (canonical_ref, position, session_id, branch_id, owner_epoch, producer) = db(row)?;
+            let (
+                canonical_ref,
+                position,
+                session_id,
+                branch_id,
+                owner_epoch,
+                producer,
+                reservation_writer,
+                project_matches,
+                agent,
+            ) = db(row)?;
             fetched += 1;
-            last_position = Some(position);
+            if fetched == batch {
+                ceiling = position as i64;
+                after = Some(canonical_ref.clone());
+            }
             match crate::agent_owner::authorize_access(
                 c,
                 actor,
@@ -916,8 +980,20 @@ fn visible_projection_page(
                 crate::SessionParticipationAction::View,
             ) {
                 Ok(access) => {
-                    if (kind == "finite") != producer.is_some() {
-                        return Err(Error::Storage("invalid mixed Job reservation actor"));
+                    if !project_matches || (kind == "finite") != producer.is_some() {
+                        return Err(Error::Storage("invalid mixed Job exposure owner"));
+                    }
+                    if kind == "finite" {
+                        validate_owner_ref(binding, &agent, &canonical_ref)?;
+                    } else if canonical_ref
+                        != agent_ref(
+                            &binding.domain_handle,
+                            &binding.identity_handle,
+                            &binding.project_handle,
+                            &agent,
+                        )
+                    {
+                        return Err(Error::Storage("Agent exposure does not match its owner"));
                     }
                     out.push(SelectedRoot {
                         item: JobExposureListItem {
@@ -928,10 +1004,13 @@ fn visible_projection_page(
                         branch: branch_id,
                         view: access.access_generation,
                         owner_epoch,
+                        reservation_writer,
                         producer,
                     });
                 }
-                Err(Error::Denied(_)) => {}
+                // As for direct children, a per-target disclosure bound
+                // cannot distinguish a private Agent from an absent one.
+                Err(Error::Denied(_) | Error::Limit(_)) => {}
                 Err(error) => return Err(error),
             }
             if out.len() == limit {
@@ -941,10 +1020,6 @@ fn visible_projection_page(
         if out.len() == limit || fetched < batch {
             break;
         }
-        let Some(position) = last_position else {
-            break;
-        };
-        ceiling = position as i64 - 1;
     }
     Ok(out)
 }
@@ -961,8 +1036,12 @@ fn mixed_projection_page(
     rows.extend(visible_projection_page(
         tx, actor, actual, "finite", generation, range, limit,
     )?);
-    // The exposure index enforces unique Store positions.
-    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.item.position));
+    rows.sort_unstable_by(|a, b| {
+        b.item
+            .position
+            .cmp(&a.item.position)
+            .then_with(|| a.item.canonical_ref.cmp(&b.item.canonical_ref))
+    });
     rows.truncate(limit);
     Ok(rows)
 }
@@ -1014,7 +1093,7 @@ impl SessionStore {
             &actual,
             generation,
             RootRange {
-                before,
+                before: before.map(|position| (position, None)),
                 published_through: None,
                 cancel: None,
             },
@@ -1097,6 +1176,10 @@ impl SessionStore {
             };
         }
 
+        let agent = crate::agent_owner::AgentKey::new(&actual.session_id, &actual.branch_id);
+        if crate::agent_owner::lifecycle(&tx, agent)?.0 != "open" {
+            return Err(Error::Denied("Agent is closing or closed"));
+        }
         let active: u64 = db(tx.query_row(
             "SELECT COUNT(*) FROM job_exposure_current
              WHERE kind='finite' AND generation=?1
@@ -1315,6 +1398,8 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Live Project seek in reservation order, filtered by each owning
+    /// Agent's current View. A caller binding is not a Project-wide grant.
     pub fn finite_job_exposures(
         &self,
         actor: &PrincipalId,
@@ -1326,69 +1411,40 @@ impl SessionStore {
         if limit == 0 || limit > MAX_EXPOSURES {
             return Err(Error::Limit("invalid finite Job exposure list limit"));
         }
-        let connection = self.connection()?;
-        let actual = authoritative_binding(&connection, actor, binding)?;
-        let mut query = db(connection.prepare(
-            "SELECT canonical_ref,position,state,generation,domain_handle,identity_handle,
-                    project_handle,session_id,branch_id,writer_epoch
-             FROM job_exposure_current
-             WHERE kind='finite' AND generation=?1
-               AND domain_handle=?2 AND identity_handle=?3 AND project_handle=?4
-               AND state='published'
-             ORDER BY position DESC,canonical_ref ASC
-             LIMIT ?5",
-        ))?;
-        let rows = db(query.query_map(
-            params![
+        self.read_agent_snapshot(|tx| {
+            let actual = authoritative_binding(tx, actor, binding)?;
+            let rows = visible_projection_page(
+                tx,
+                actor,
+                &actual,
+                "finite",
                 generation,
-                actual.domain_handle,
-                actual.identity_handle,
-                actual.project_handle,
-                limit as i64,
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, u64>(9)?,
-                ))
-            },
-        ))?;
-        let mut result = Vec::new();
-        for row in rows {
-            let (
-                canonical_ref,
-                position,
-                state,
-                generation,
-                domain_handle,
-                identity_handle,
-                project_handle,
-                session_id,
-                branch_id,
-                writer_epoch,
-            ) = db(row)?;
-            result.push(FiniteExposure {
-                canonical_ref,
-                position,
-                state: projection_state(&state)?,
-                generation,
-                domain_handle,
-                identity_handle,
-                project_handle,
-                session_id,
-                branch_id,
-                writer_epoch,
-            });
-        }
-        Ok(result)
+                RootRange {
+                    before: None,
+                    published_through: None,
+                    cancel: None,
+                },
+                limit,
+            )?;
+            rows.into_iter()
+                .map(|row| {
+                    Ok(FiniteExposure {
+                        canonical_ref: row.item.canonical_ref,
+                        position: row.item.position,
+                        state: FiniteExposureState::Published,
+                        generation: generation.to_owned(),
+                        domain_handle: actual.domain_handle.clone(),
+                        identity_handle: actual.identity_handle.clone(),
+                        project_handle: actual.project_handle.clone(),
+                        session_id: row.session,
+                        branch_id: row.branch,
+                        writer_epoch: row
+                            .reservation_writer
+                            .ok_or(Error::Storage("missing finite Job reservation writer"))?,
+                    })
+                })
+                .collect()
+        })
     }
 
     pub fn agent_job_exposure_position(
@@ -1396,20 +1452,21 @@ impl SessionStore {
         actor: &PrincipalId,
         binding: &AgentBindingInfo,
     ) -> Result<u64> {
-        let connection = self.connection()?;
-        let actual = authoritative_binding(&connection, actor, binding)?;
-        let position: Option<u64> = db(connection
-            .query_row(
-                "SELECT position FROM job_exposure_current
+        self.read_agent_snapshot(|tx| {
+            let actual = authoritative_binding(tx, actor, binding)?;
+            db(tx
+                .query_row(
+                    "SELECT position FROM job_exposure_current
                  WHERE kind='agent' AND generation='' AND state='published'
-                   AND session_id=?1 AND branch_id=?2",
-                params![actual.session_id, actual.branch_id],
-                |row| row.get(0),
-            )
-            .optional())?;
-        position.ok_or(Error::Storage(
-            "Agent creation exposure position is unavailable",
-        ))
+                   AND canonical_ref=?1 AND session_id=?2 AND branch_id=?3",
+                    params![root_ref(&actual), actual.session_id, actual.branch_id],
+                    |row| row.get(0),
+                )
+                .optional())?
+            .ok_or(Error::Storage(
+                "Agent creation exposure position is unavailable",
+            ))
+        })
     }
 }
 
@@ -1429,6 +1486,42 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn close_requires_original_finite_settlement_across_reservation_and_publication() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let (session, branch) = store.create(&actor, "finite close", binding()).unwrap();
+        let binding = store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap();
+        let agent = root_ref(&binding);
+        let job = format!("{agent}/t:1/j:owned");
+        let finish = || store.agent_finish_close(&actor, &agent);
+        store
+            .finite_job_exposure_reserve_new(&actor, &binding, "host", &job, 8)
+            .unwrap();
+        store.agent_request_close(&actor, &agent, None).unwrap();
+        assert!(matches!(finish(), Err(Error::Conflict(_))));
+        assert!(matches!(
+            store.finite_job_exposure_reserve_new(
+                &actor,
+                &binding,
+                "host",
+                &format!("{agent}/t:1/j:late"),
+                8
+            ),
+            Err(Error::Denied(_))
+        ));
+        store
+            .finite_job_exposure_publish(&actor, &binding, "host", &job)
+            .unwrap();
+        assert!(matches!(finish(), Err(Error::Conflict(_))));
+        store
+            .finite_job_events_settled(&actor, &binding, "host", &job)
+            .unwrap();
+        assert_eq!(finish().unwrap().lifecycle, crate::AgentLifecycle::Closed);
     }
 
     #[test]
@@ -1492,6 +1585,22 @@ mod tests {
             .event_subscription_deliver(&source_ref, &subject, 16)
             .unwrap();
         assert_eq!((own.accepted, own.skipped), (0, 1));
+
+        // Two exposure generations share a canonical source. The earlier
+        // terminal pair must not certify the later publication.
+        store
+            .finite_job_exposure_reserve_new(&actor, &source, "replacement", &job, 8)
+            .unwrap();
+        store
+            .finite_job_exposure_publish(&actor, &source, "replacement", &job)
+            .unwrap();
+        store
+            .agent_request_close(&actor, &source_ref, None)
+            .unwrap();
+        assert!(matches!(
+            store.agent_finish_close(&actor, &source_ref),
+            Err(Error::Conflict(_))
+        ));
 
         let connection = store.connection().unwrap();
         let mut projection = connection.prepare(
@@ -1567,6 +1676,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.agent_get(&actor, &first_ref),
+            Err(Error::Storage(_))
+        ));
+        assert!(matches!(
+            store.job_exposure_page(&actor, &second_binding, "rebuild-generation", None, 8),
             Err(Error::Storage(_))
         ));
         let repair = {

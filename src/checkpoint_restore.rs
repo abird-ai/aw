@@ -8,7 +8,7 @@ use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
 use aw_agent_core::{DriverKey, SourceSet};
 use aw_git::source_driver::{GitSourceAnchor, GitSourceDriver, GitSourceLocation};
-use aw_host::source_checkpoint::GitCheckpointRestoreHost;
+use aw_host::source_checkpoint::{GitCheckpointRestoreHost, GitRetentionStatus};
 use aw_store::{
     AgentHistoryForkAccess, CheckpointRestoreLayout, CheckpointRestoreRequest,
     CheckpointRestoreResult, SessionBinding, SessionStore,
@@ -100,6 +100,20 @@ impl Approval {
         request: &CheckpointRestoreRequest,
         path: &Path,
     ) -> Result<Self> {
+        // First cross-Project host cut: one Domain and Store, private
+        // destination. History Share, destination writer/owner, and exact
+        // canonical Project validation remain with the original Store
+        // constructor before planning and again at publication.
+        if let Some(project) = &request.project {
+            let checkpoint = store.checkpoint_get_metadata(actor, &request.checkpoint)?;
+            let domain = checkpoint
+                .source_agent_ref
+                .split_once("/i:")
+                .map(|(d, _)| d);
+            if domain.is_none() || project.split_once("/i:").map(|(d, _)| d) != domain {
+                return Err(Error::Denied("cross-Domain captured restore unavailable"));
+            }
+        }
         let directory = path
             .parent()
             .ok_or(Error::Denied("restore approval directory required"))?;
@@ -125,20 +139,6 @@ impl Approval {
             &config.store_id,
             config.store_generation,
         )?;
-        // First cross-Project host cut: one Domain and Store, private
-        // destination. History Share, destination writer/owner, and exact
-        // canonical Project validation remain with the original Store
-        // constructor before planning and again at publication.
-        if let Some(project) = &config.destination_project {
-            let checkpoint = store.checkpoint_get_metadata(actor, &request.checkpoint)?;
-            let domain = checkpoint
-                .source_agent_ref
-                .split_once("/i:")
-                .map(|(d, _)| d);
-            if domain.is_none() || project.split_once("/i:").map(|(d, _)| d) != domain {
-                return Err(Error::Denied("cross-Domain captured restore unavailable"));
-            }
-        }
         require_named_destination(
             &config.binding.tool_root,
             &config.binding.working_directory,
@@ -222,23 +222,78 @@ fn require_offline_request(request: &CheckpointRestoreRequest) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn restore(
+/// The existing V1 captured restore approval, never a destination baseline
+/// or a retired-checkpoint cleanup approval. No invocation ID or claim.
+pub(crate) fn verify_retention(
     store: &SessionStore,
     actor: &PrincipalId,
+    path: &Path,
+    checkpoint: String,
+    project: Option<String>,
+) -> Result<GitRetentionStatus> {
+    let request = CheckpointRestoreRequest {
+        checkpoint,
+        project,
+        title: None,
+        access: AgentHistoryForkAccess::Private,
+        task: None,
+    };
+    store.checkpoint_preflight_restore(actor, &request)?;
+    let approval = Approval::open(store, actor, &request, path)?;
+    if approval.config.baseline.is_some() {
+        return Err(Error::Denied(
+            "retention verification requires captured sources",
+        ));
+    }
+    let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
+    GitCheckpointRestoreHost::new(store, &handle).verify_retention(
+        actor,
+        &request,
+        &approval.config.binding,
+        |layout, anchors| approval.fence(layout, anchors, false),
+    )
+}
+
+pub(crate) fn verify(
+    state_dir: &Path,
+    approval: &Path,
+    checkpoint: String,
+    project: Option<String>,
+) -> Result<u8> {
+    require_existing_store(state_dir)?;
+    let actor = PrincipalId::new(aw_platform::local_principal()?)?;
+    let store = aw::sessions::open_sqlite_owner(state_dir)?;
+    let status = verify_retention(&store, &actor, approval, checkpoint, project)?;
+    super::print_json(&serde_json::json!({"status": status}))?;
+    Ok(match status {
+        GitRetentionStatus::Verified => 0,
+        GitRetentionStatus::Damaged => 3,
+    })
+}
+
+pub(crate) fn restore<'p>(
+    store: &SessionStore,
+    caller: impl Into<aw_store::SourceCaller<'p>>,
     path: &Path,
     request: &CheckpointRestoreRequest,
     request_id: &str,
     recover: bool,
 ) -> Result<CheckpointRestoreResult> {
+    let caller = caller.into();
+    let actor = caller.actor();
     require_offline_request(request)?;
     // Applied replay requires neither physical approval nor Git lookup.
     // Incomplete operations never become new invocations.
-    match store.checkpoint_replay_restore(actor, request, request_id) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) if recover => return Err(Error::Denied("original prepared restore unavailable")),
-        Ok(None) => (),
-        Err(Error::Conflict(_)) if recover => (), // exact original owner checks again
-        Err(error) => return Err(error),
+    let replay = if recover {
+        store.checkpoint_replay_recovered_restore(actor, request, request_id)?
+    } else {
+        store.checkpoint_replay_restore(actor, request, request_id)?
+    };
+    if let Some(result) = replay {
+        return Ok(result);
+    }
+    if !recover {
+        store.checkpoint_preflight_restore(caller, request)?;
     }
     let approval = Approval::open(store, actor, request, path)?;
     let handle = store.source_driver_handle::<GitSourceDriver>(&DriverKey::builtin("git")?)?;
@@ -253,7 +308,7 @@ pub(crate) fn restore(
         )
     } else if let Some(baseline) = &approval.config.baseline {
         host.restore_versioned_baseline(
-            actor,
+            caller,
             request,
             request_id,
             "local",
@@ -262,7 +317,7 @@ pub(crate) fn restore(
         )
     } else {
         host.restore(
-            actor,
+            caller,
             request,
             request_id,
             "local",

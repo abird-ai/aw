@@ -336,22 +336,8 @@ impl Service {
             &stored.id,
         )
     }
-    /// Bind only AFTER the original SessionStore has committed child creation
-    /// and Running lifecycle. Tool-enabled children with a different execution
-    /// site are REJECTED until a separately authorized cross-site Actor bridge
-    /// exists; they continue to use the unchanged existing child path when
-    /// this opt-in service is absent.
-    pub fn attach(
-        &self,
-        durable: &SubagentInfo,
-        agent: &Agent,
-        selected: &ProviderSelection,
-        task: &str,
-        next_turn: u64,
-    ) -> Result<ChildLease> {
-        self.attach_inner(durable, agent, selected, task, next_turn, None)
-    }
-
+    /// Only operation-scoped policy delegates use this one-Turn Actor.
+    /// Stable children attach through the normal Agent owner.
     pub(crate) fn attach_delegated(
         &self,
         request: DelegatedAttachRequest<'_>,
@@ -373,27 +359,8 @@ impl Service {
         {
             return Err(Error::Denied("invalid delegated operation gate name"));
         }
-        self.attach_inner(
-            durable,
-            agent,
-            selected,
-            task,
-            next_turn,
-            Some((gate_name, gate_effect)),
-        )
-    }
-
-    fn attach_inner(
-        &self,
-        durable: &SubagentInfo,
-        agent: &Agent,
-        selected: &ProviderSelection,
-        task: &str,
-        next_turn: u64,
-        delegated_gate: Option<(&str, Effect)>,
-    ) -> Result<ChildLease> {
         selected.revalidate()?;
-        let participant = delegated_gate.is_some() && selected.identity().actor != self.inner.owner;
+        let participant = selected.identity().actor != self.inner.owner;
         if participant {
             let participation = self.inner.store.authorize_session_participation(
                 &selected.identity().actor,
@@ -420,7 +387,6 @@ impl Service {
             || info.delegation_root_id != durable.delegation_root_id
             || info.delegation_allocation_id != durable.delegation_allocation_id
             || info.identity != *selected.identity()
-            || (delegated_gate.is_none() && info.identity.actor != self.inner.owner)
             || agent.actor() != &self.inner.owner
             || (participant && agent.has_default_account())
             || (!participant && info.identity != agent.default_identity()?)
@@ -499,37 +465,17 @@ impl Service {
             ));
         }
         let grants = agent.requested_tool_envelope_grants()?;
-        // A local child Actor is not a general network-capable capability
-        // container. Pin to the *existing, audited* subagent tool taxonomy;
-        // a registered host/MCP extension cannot smuggle remote I/O into a
-        // narrower Network::Deny Envelope merely by claiming Effect::Read.
-        if let Some((gate_name, gate_effect)) = delegated_gate {
-            if grants.len() != 1
-                || grants.iter().any(|grant| {
-                    grant.kind != SourceKind::Host
-                        || grant.source != "trusted-host"
-                        || grant.source_epoch != 1
-                        || grant.name != gate_name
-                        || grant.effect != gate_effect
-                })
-            {
-                return Err(Error::Denied(
-                    "policy delegate Actor permits exactly one mapped original operation gate",
-                ));
-            }
-        } else if grants.iter().any(|grant| {
-            grant.kind != SourceKind::Host
-                || grant.source != "trusted-host"
-                || grant.source_epoch != 1
-                || !matches!(
-                    (grant.name.as_str(), grant.effect),
-                    ("read", Effect::Read)
-                        | ("write" | "edit", Effect::Write)
-                        | ("subagent", Effect::Process)
-                )
-        }) {
+        if grants.len() != 1
+            || grants.iter().any(|grant| {
+                grant.kind != SourceKind::Host
+                    || grant.source != "trusted-host"
+                    || grant.source_epoch != 1
+                    || grant.name != gate_name
+                    || grant.effect != gate_effect
+            })
+        {
             return Err(Error::Denied(
-                "child Actor permits only original exact host read/write/edit/delegation tools",
+                "policy delegate Actor permits exactly one mapped original operation gate",
             ));
         }
         if grants.iter().any(|grant| !ceiling.allows(grant)) {

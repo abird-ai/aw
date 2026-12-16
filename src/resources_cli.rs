@@ -1,5 +1,6 @@
 use aw::{config, context::ExecutionContext, sessions, Error, Result};
-use aw_store::SessionStore;
+use aw_control::wire::{AgentRef, PrincipalRef, ProjectRef};
+use aw_store::{AgentStateChange, SessionStore};
 use aw_store_api::{SessionBackend, StoreCapability};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 #[cfg(any(feature = "net", feature = "oidc"))]
@@ -11,6 +12,8 @@ use std::{
     path::PathBuf,
 };
 use zeroize::Zeroizing;
+
+mod inputs;
 
 #[derive(Clone, Debug, ClapArgs)]
 pub(crate) struct StoreArgs {
@@ -34,6 +37,472 @@ fn store_and_actor(opts: &StoreArgs) -> Result<(SessionStore, aw::PrincipalId)> 
     let dir = store_dir(opts)?;
     let ctx = ExecutionContext::capture(std::path::Path::new("."))?;
     Ok((SessionStore::open(&dir)?, sessions::actor(&ctx, false)?))
+}
+
+/// Offline operations use an existing Store without an implicit target or provider.
+#[derive(Debug, ClapArgs)]
+pub(crate) struct InspectionArgs {
+    /// Existing private SQLite state directory.
+    #[arg(long, env = "AW_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+    /// Machine-readable output.
+    #[arg(long)]
+    json: bool,
+}
+
+impl InspectionArgs {
+    fn open(&self) -> Result<(SessionStore, aw::PrincipalId)> {
+        let dir = self
+            .state_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(sessions::default_directory)?;
+        crate::private_approval::require_existing_store(&dir)?;
+        let actor = aw::PrincipalId::new(aw_platform::local_principal()?)?;
+        Ok((sessions::open_sqlite_owner(&dir)?, actor))
+    }
+}
+
+pub(crate) const DEFAULT_PAGE: usize = 64;
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ProjectCommand {
+    /// List your active Project refs without provisioning any resources.
+    List {
+        #[command(flatten)]
+        options: InspectionArgs,
+        /// Narrow to your own canonical Principal ref in one Domain.
+        #[arg(long = "project-principal")]
+        principal: Option<PrincipalRef>,
+        /// Resume after this page's last canonical Project ref.
+        #[arg(long)]
+        cursor: Option<ProjectRef>,
+        /// Maximum number of Projects (1–256).
+        #[arg(long, default_value_t = DEFAULT_PAGE)]
+        limit: usize,
+    },
+    /// Inspect one caller-owned Project by canonical ref.
+    Get {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "PROJECT_REF")]
+        reference: ProjectRef,
+    },
+}
+
+pub(crate) fn project(command: ProjectCommand) -> Result<u8> {
+    match command {
+        ProjectCommand::List {
+            options,
+            principal,
+            cursor,
+            limit,
+        } => {
+            let (store, actor) = options.open()?;
+            let items = store.project_list_for(
+                &actor,
+                principal.as_ref(),
+                cursor.as_ref().map(ProjectRef::as_str),
+                limit,
+            )?;
+            print_page(&items, limit, |item| &item.canonical_ref, options.json)?;
+        }
+        ProjectCommand::Get { options, reference } => {
+            let (store, actor) = options.open()?;
+            print(
+                &store.project_get(&actor, reference.as_str())?,
+                options.json,
+            )?;
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum PrincipalCommand {
+    /// List visible entries in one Domain, without member rosters.
+    List {
+        #[command(flatten)]
+        options: InspectionArgs,
+        /// Exact Domain ID, not a display name or /d: ref.
+        #[arg(long)]
+        domain: String,
+        /// Resume after the last canonical Principal ref in this list.
+        #[arg(long)]
+        cursor: Option<PrincipalRef>,
+        /// Maximum number of entries (1–256).
+        #[arg(long, default_value_t = DEFAULT_PAGE)]
+        limit: usize,
+    },
+    /// Inspect one canonical /d:DOMAIN/i:PRINCIPAL ref.
+    Get {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "PRINCIPAL_REF")]
+        reference: PrincipalRef,
+    },
+}
+
+fn print_page<T: serde::Serialize>(
+    items: &[T],
+    limit: usize,
+    reference: impl FnOnce(&T) -> &str,
+    json: bool,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Page<'a, T> {
+        items: &'a [T],
+        next_cursor: Option<&'a str>,
+    }
+    let next_cursor = items.last().filter(|_| items.len() == limit).map(reference);
+    print(&Page { items, next_cursor }, json)
+}
+
+#[derive(serde::Serialize)]
+struct PrincipalMetadata<'a> {
+    #[serde(rename = "ref")]
+    reference: &'a str,
+    kind: &'a str,
+    name: &'a str,
+}
+
+fn principal_value(item: &aw_store::DomainPrincipalInfo) -> PrincipalMetadata<'_> {
+    PrincipalMetadata {
+        reference: &item.reference,
+        kind: &item.kind,
+        name: &item.display_name,
+    }
+}
+
+#[derive(Debug, ClapArgs)]
+pub(crate) struct GroupRequestArgs {
+    #[command(flatten)]
+    options: InspectionArgs,
+    /// New ID for this operation. Keep the same ID and arguments on retry.
+    #[arg(long = "group-request-id", value_name = "ID")]
+    request_id: aw_control::RequestId,
+}
+
+impl GroupRequestArgs {
+    fn apply(&self, change: aw_store::GroupChange<'_>) -> Result<u8> {
+        let (store, actor) = self.options.open()?;
+        let id = format!("cli:group:{}", self.request_id);
+        match store.group_change_keyed(&actor, None, &id, change)? {
+            Some(receipt) => print(&receipt, self.options.json)?,
+            None => print(
+                &serde_json::json!({"status":"prior_invocation"}),
+                self.options.json,
+            )?,
+        }
+        Ok(0)
+    }
+}
+
+#[derive(Debug, ClapArgs)]
+pub(crate) struct GroupTarget {
+    #[command(flatten)]
+    request: GroupRequestArgs,
+    /// Canonical /d:DOMAIN/i:GROUP ref, not a display name.
+    #[arg(value_name = "GROUP_REF")]
+    reference: PrincipalRef,
+    /// Observed group revision, not an Agent or ACL revision.
+    #[arg(long = "group-rev", value_parser = clap::value_parser!(u64).range(1..))]
+    rev: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct GroupMembers(Vec<PrincipalRef>);
+
+fn group_members(value: &str) -> std::result::Result<GroupMembers, serde_json::Error> {
+    serde_json::from_str(value)
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum GroupCommand {
+    #[command(flatten)]
+    Read(PrincipalCommand),
+    /// Create a group as Domain owner or admin. Does not register new users.
+    Create {
+        #[command(flatten)]
+        request: GroupRequestArgs,
+        /// Exact Domain ID, not a display name or /d: ref.
+        #[arg(long = "domain-id")]
+        domain: String,
+        #[arg(long = "group-name")]
+        name: String,
+        /// JSON array of existing user Principal refs in this Domain (default: []).
+        #[arg(long = "group-members", value_name = "JSON", value_parser = group_members)]
+        members: Option<GroupMembers>,
+    },
+    /// Rename a group or replace its entire membership as owner or Domain admin.
+    Edit {
+        #[command(flatten)]
+        target: GroupTarget,
+        #[arg(long = "group-name", required_unless_present = "members")]
+        name: Option<String>,
+        /// Complete JSON array of user Principal refs. [] clears; omission preserves.
+        #[arg(long = "group-members", value_name = "JSON", value_parser = group_members)]
+        members: Option<GroupMembers>,
+    },
+    /// Tombstone a group only after removing all live authority references.
+    Delete(GroupTarget),
+}
+
+pub(crate) fn group(command: GroupCommand) -> Result<u8> {
+    use aw_store::GroupChange;
+    match command {
+        GroupCommand::Read(command) => principals(command, PrincipalView::Groups),
+        GroupCommand::Create {
+            request,
+            domain,
+            name,
+            members,
+        } => request.apply(GroupChange::Create {
+            domain: &domain,
+            name: &name,
+            members: members.as_ref().map_or(&[], |m| m.0.as_slice()),
+        }),
+        GroupCommand::Edit {
+            target,
+            name,
+            members,
+        } => target.request.apply(GroupChange::Edit {
+            reference: &target.reference,
+            rev: target.rev,
+            name: name.as_deref(),
+            members: members.as_ref().map(|m| m.0.as_slice()),
+        }),
+        GroupCommand::Delete(target) => target.request.apply(GroupChange::Delete {
+            reference: &target.reference,
+            rev: target.rev,
+        }),
+    }
+}
+
+pub(crate) enum PrincipalView {
+    Metadata,
+    Groups,
+}
+
+pub(crate) fn principals(command: PrincipalCommand, view: PrincipalView) -> Result<u8> {
+    match command {
+        PrincipalCommand::List {
+            options,
+            domain,
+            cursor,
+            limit,
+        } => {
+            let (store, actor) = options.open()?;
+            match view {
+                PrincipalView::Metadata => {
+                    let items = store.principal_list(&actor, &domain, cursor.as_ref(), limit)?;
+                    let entries: Vec<_> = items.iter().map(principal_value).collect();
+                    print_page(&entries, limit, |item| item.reference, options.json)?;
+                }
+                PrincipalView::Groups => {
+                    let items = store.group_list(&actor, &domain, cursor.as_ref(), limit)?;
+                    print_page(&items, limit, |item| &item.reference, options.json)?;
+                }
+            }
+        }
+        PrincipalCommand::Get { options, reference } => {
+            let (store, actor) = options.open()?;
+            match view {
+                PrincipalView::Metadata => {
+                    let item = store.principal_get(&actor, &reference)?;
+                    print(&principal_value(&item), options.json)?;
+                }
+                PrincipalView::Groups => {
+                    let group = store.group_get(&actor, &reference)?;
+                    print(
+                        &serde_json::json!({
+                            "ref":group.reference,"name":group.name,"rev":group.rev,
+                            "members":group.member_refs().collect::<Vec<_>>(),
+                        }),
+                        options.json,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Debug, ClapArgs)]
+pub(crate) struct AgentMutationArgs {
+    #[command(flatten)]
+    options: InspectionArgs,
+    #[arg(value_name = "AGENT_REF")]
+    reference: AgentRef,
+    /// Observed Agent revision, not the ACL revision.
+    #[arg(long = "agent-rev", value_parser = clap::value_parser!(u64).range(1..))]
+    rev: u64,
+    /// New ID for this operation. Retry with the same ID and arguments.
+    #[arg(long = "agent-request-id", value_name = "ID")]
+    request_id: aw_control::RequestId,
+}
+
+impl AgentMutationArgs {
+    fn apply(&self, change: AgentStateChange<'_>) -> Result<()> {
+        let (store, actor) = self.options.open()?;
+        let id = format!("cli:agent:{}", self.request_id);
+        let snapshot = store.agent_change_keyed(&actor, &self.reference, change, &id)?;
+        print(
+            &crate::agent_change_value(snapshot.as_ref()),
+            self.options.json,
+        )
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum AgentCommand {
+    /// List visible Agents in one Project. Use 'aw project list' for Project refs.
+    List {
+        #[command(flatten)]
+        options: InspectionArgs,
+        /// Canonical Project ref.
+        #[arg(long = "agent-project")]
+        project: ProjectRef,
+        /// Resume after this Project's last returned Agent ref.
+        #[arg(long)]
+        cursor: Option<AgentRef>,
+        /// Maximum number of Agents (1–256).
+        #[arg(long, default_value_t = DEFAULT_PAGE)]
+        limit: usize,
+    },
+    /// Inspect one visible Agent by canonical ref without activating it.
+    Get {
+        #[command(flatten)]
+        options: InspectionArgs,
+        /// Include staged Input counts and caller-visible Job activity.
+        #[arg(long)]
+        summaries: bool,
+        #[arg(value_name = "AGENT_REF")]
+        reference: AgentRef,
+    },
+    /// Inspect and edit staged Inputs without submitting work or starting an Agent.
+    Inputs {
+        #[command(subcommand)]
+        command: inputs::Command,
+    },
+    /// Hold or open future admission. Requires Manage. Does not run or cancel work.
+    Admission {
+        #[command(flatten)]
+        target: AgentMutationArgs,
+        #[arg(long = "agent-state", value_parser = ["open", "held"])]
+        state: String,
+    },
+    /// Inspect or change the Agent's access grants. Requires Manage.
+    Access {
+        #[command(subcommand)]
+        command: AgentAccessCommand,
+    },
+    /// Rename one Agent at its observed revision. Requires Manage and the local writer.
+    Edit {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "AGENT_REF")]
+        reference: AgentRef,
+        #[arg(long = "agent-rev")]
+        rev: u64,
+        #[arg(long = "agent-title")]
+        title: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum AgentAccessCommand {
+    /// Replace or remove one direct grant. Requires Manage and the local writer.
+    Set {
+        #[command(flatten)]
+        target: AgentMutationArgs,
+        /// Existing user or group in the Agent's Domain.
+        #[arg(long = "agent-principal", value_name = "PRINCIPAL_REF")]
+        principal: PrincipalRef,
+        /// Complete JSON array including "view", e.g. '["view","submit"]', or null to remove.
+        #[arg(long = "agent-permissions", value_name = "JSON", value_parser = str::parse::<serde_json::Value>)]
+        permissions: serde_json::Value,
+    },
+    /// List direct grants and the caller-visible audience of one Agent.
+    List {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "AGENT_REF")]
+        reference: AgentRef,
+    },
+}
+
+pub(crate) fn agent(command: AgentCommand) -> Result<u8> {
+    match command {
+        AgentCommand::Inputs { command } => command.run()?,
+        AgentCommand::Admission { target, state } => target.apply(AgentStateChange::Admission {
+            state: crate::parse_agent_admission(Some(&state))?,
+            rev: Some(target.rev),
+        })?,
+        AgentCommand::Access {
+            command:
+                AgentAccessCommand::Set {
+                    target,
+                    principal,
+                    permissions,
+                },
+        } => target.apply(AgentStateChange::AccessSet {
+            principal: principal.as_str(),
+            permissions: crate::parse_agent_grant(&permissions)?,
+            rev: target.rev,
+        })?,
+        AgentCommand::Access {
+            command: AgentAccessCommand::List { options, reference },
+        } => {
+            let (store, actor) = options.open()?;
+            let detail = store.agent_access_with_audience(&actor, reference.as_str())?;
+            print(&crate::agent_access_inspection_value(&detail), options.json)?;
+        }
+        AgentCommand::List {
+            options,
+            project,
+            cursor,
+            limit,
+        } => {
+            let (store, actor) = options.open()?;
+            let items = store.agent_list(
+                &actor,
+                project.as_str(),
+                cursor.as_ref().map(AgentRef::as_str),
+                limit,
+            )?;
+            print(
+                &crate::agent_page_value(project.as_str(), &items, limit),
+                options.json,
+            )?;
+        }
+        AgentCommand::Edit {
+            options,
+            reference,
+            rev,
+            title,
+        } => {
+            let (store, actor) = options.open()?;
+            let snapshot = store.agent_edit(&actor, reference.as_str(), rev, &title)?;
+            print(&crate::agent_snapshot_value(&snapshot), options.json)?;
+        }
+        AgentCommand::Get {
+            options,
+            reference,
+            summaries,
+        } => {
+            let (store, actor) = options.open()?;
+            let value = if summaries {
+                crate::agent_inspection_value(
+                    &store.agent_get_with_summaries(&actor, reference.as_str())?,
+                )
+            } else {
+                crate::agent_snapshot_value(&store.agent_get(&actor, reference.as_str())?)
+            };
+            print(&value, options.json)?;
+        }
+    }
+    Ok(0)
 }
 
 #[derive(Clone, Debug, ClapArgs)]
@@ -1311,6 +1780,25 @@ pub(crate) fn workspace(command: WorkspaceCommand) -> Result<u8> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum DomainCommand {
+    /// Page through active Domain refs without provisioning a default.
+    Discover {
+        #[command(flatten)]
+        options: InspectionArgs,
+        /// Resume after the last canonical /d:DOMAIN ref.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum number of Domains (1–256).
+        #[arg(long, default_value_t = DEFAULT_PAGE)]
+        limit: usize,
+    },
+    /// Inspect an active Domain by canonical ref, without name lookup or enrollment.
+    Get {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "DOMAIN_REF")]
+        reference: String,
+    },
+    /// Administrative list; may provision defaults. Use discover for read-only pages.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
@@ -1530,6 +2018,19 @@ pub(crate) enum DomainCommand {
 }
 pub(crate) fn domain(command: DomainCommand) -> Result<u8> {
     match command {
+        DomainCommand::Discover {
+            options,
+            cursor,
+            limit,
+        } => {
+            let (store, actor) = options.open()?;
+            let items = store.domain_list(&actor, cursor.as_deref(), limit)?;
+            print_page(&items, limit, |item| &item.canonical_ref, options.json)?;
+        }
+        DomainCommand::Get { options, reference } => {
+            let (store, actor) = options.open()?;
+            print(&store.domain_get(&actor, &reference)?, options.json)?;
+        }
         DomainCommand::List { store: o } => {
             let (s, a) = store_and_actor(&o)?;
             print(&s.domains(&a)?, o.json)?;
@@ -2297,6 +2798,7 @@ pub(crate) enum SessionCommand {
         #[command(flatten)]
         store: SessionStoreArgs,
     },
+    /// Locate saved histories for recovery or JSONL navigation. For Agents use 'aw agent list'.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
@@ -2305,6 +2807,7 @@ pub(crate) enum SessionCommand {
         #[arg(long)]
         workspace: Option<String>,
     },
+    /// Read private history for an exact saved locator. For Agent status use 'aw agent get'.
     Show {
         id: String,
         #[arg(long, default_value = "main")]
@@ -2312,7 +2815,7 @@ pub(crate) enum SessionCommand {
         #[command(flatten)]
         store: SessionStoreArgs,
     },
-    /// Set the durable display title for one Session.
+    /// Set a JSONL file's title. For SQLite use 'aw agent edit'.
     Title {
         id: String,
         title: String,
@@ -2470,6 +2973,11 @@ pub(crate) fn session(command: SessionCommand) -> Result<u8> {
             title,
             store: options,
         } => {
+            if options.backend != SessionStoreBackendArg::Jsonl {
+                return Err(Error::Config(
+                    "SQLite titles belong to Agents; use aw agent edit AGENT_REF --agent-rev REV --agent-title TITLE".into(),
+                ));
+            }
             let (store, actor) = session_store_and_actor(&options)?;
             let info = store.backend().set_title(&actor, &id, &title)?;
             print(&info, options.json)?;

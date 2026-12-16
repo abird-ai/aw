@@ -8,7 +8,7 @@
 
 mod create;
 mod events;
-pub use events::PreparedEventPublication;
+pub use events::{EventWake, PreparedEventPublication};
 mod finite;
 mod finite_ack;
 mod finite_cancel;
@@ -41,7 +41,10 @@ use crate::{
     actor_control, actor_queue, agent_owner, audit_with_security_metadata, db, user_for_principal,
     ActorControlFact, ActorControlState, ActorQueueView, AgentPermission, SessionStore,
 };
-use aw_agent_core::{Error, PrincipalId, Result};
+use aw_agent_core::{
+    extension_registry::authoring::{Action, ActionHandle, DefinitionName},
+    Error, ExtensionRegistrySnapshot, PrincipalId, Result,
+};
 use aw_tools::execution_ref::{ExecutionRef, ExecutionSegment};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -188,6 +191,15 @@ pub struct PreparedAgentSend {
     pub(crate) text: Zeroizing<String>,
     submit_generation: [u8; 32],
     store_generation: Option<u64>,
+    pub(crate) writers: crate::workspace_writer::InputWriters,
+    action: Option<std::sync::Arc<dyn Send + Sync>>,
+}
+
+// The receipt binds stable component identity. Only a fresh handoff needs
+// the live registration and original writer, never a serialized pointer.
+struct ActionSource<'a> {
+    definition: &'a DefinitionName,
+    pin: &'a dyn Fn() -> Result<std::sync::Arc<dyn Send + Sync>>,
 }
 
 impl PreparedAgentSend {
@@ -202,6 +214,27 @@ impl PreparedAgentSend {
     }
     pub fn request_id(&self) -> &str {
         &self.operation.locator.request_id
+    }
+
+    /// A released Action input also cannot cross restore or
+    /// revocation and regrant while its callback is running.
+    pub(crate) fn require_submission(
+        &self,
+        connection: &Connection,
+        store_generation: Option<u64>,
+    ) -> Result<()> {
+        let grant = self
+            .operation
+            .authorize_generation_in(connection, AgentPermission::Submit)?;
+        if self.action.is_some() {
+            if self.store_generation != store_generation {
+                return Err(Error::Conflict("Action input owner changed"));
+            }
+            if self.submit_generation != grant {
+                return Err(Error::Denied("Action input Submit authority changed"));
+            }
+        }
+        Ok(())
     }
 
     /// Reauthorize the original owner at foreground acceptance and claim.
@@ -227,6 +260,7 @@ impl PreparedAgentSend {
             || self.session_id() != session
             || self.branch_id() != branch
             || op.paired.is_some()
+            || self.action.is_some()
         {
             return Err(Error::Denied(
                 "direct send requires the caller's own bound Agent",
@@ -254,6 +288,7 @@ pub struct PendingChildSend {
     operation: HostOperation,
     origin_ref: String,
     creation_key: aw_control::OperationKey,
+    origin_writer_epoch: Option<u64>,
     original: crate::ActorQueueFact,
     submit_generation: [u8; 32],
     store_generation: u64,
@@ -290,6 +325,13 @@ impl PendingChildSend {
             return Err(Error::Denied(
                 "pending child send belongs to another live receiver",
             ));
+        }
+        if let Some(epoch) = self.origin_writer_epoch {
+            crate::workspace_writer::verify_writer_epoch_for_session(
+                connection,
+                &operation.origin_session,
+                epoch,
+            )?;
         }
         let child = created_child_in(
             connection,
@@ -348,11 +390,12 @@ pub struct PreparedAgentCancel {
     pub(crate) operation: HostOperation,
     turn_id: u64,
     control_generation: [u8; 32],
+    scope: StoreScope,
+    writers: crate::workspace_writer::InputWriters,
     input_guard: Option<CancelInputGuard>,
 }
 
 struct CancelInputGuard {
-    scope: StoreScope,
     expected_input_request_id: String,
     // The selected child Queue must still be Accepted at the original Actor's write fence.
     child_queue_id: Option<String>,
@@ -375,9 +418,7 @@ impl PreparedAgentCancel {
     // Both the read-only recheck and the IMMEDIATE control transaction must
     // fence a restore before trusting even an exact-key factual replay.
     pub(crate) fn replay_in(&self, connection: &Connection) -> Result<Option<AgentCancelReceipt>> {
-        if let Some(guard) = &self.input_guard {
-            require_cancel_scope_in(connection, &guard.scope)?;
-        }
+        require_cancel_scope_in(connection, &self.scope)?;
         self.operation
             .authorize_in(connection, AgentPermission::View)?;
         self.operation.control_replay_in(
@@ -390,7 +431,13 @@ impl PreparedAgentCancel {
     }
 
     /// An unchanged grant and revision must authorize each new cancellation handoff.
-    pub(crate) fn authorize_control_in(&self, connection: &Connection) -> Result<()> {
+    pub(crate) fn authorize_control_in(
+        &self,
+        connection: &Connection,
+        live_epoch: u64,
+    ) -> Result<()> {
+        require_cancel_scope_in(connection, &self.scope)?;
+        self.writers.require_live_in(connection, live_epoch)?;
         if self
             .operation
             .authorize_generation_in(connection, AgentPermission::Control)?
@@ -754,6 +801,22 @@ impl HostOperation {
         Ok(operation)
     }
 
+    fn attribute_to_action(&mut self, name: &DefinitionName) {
+        // Never namespace the operation key by Action: another Action,
+        // a changed version or a plain Send must collide, not enqueue.
+        self.locator.fingerprint = hash_parts(
+            b"aw-host-action-send-v1\0",
+            &[
+                self.locator.fingerprint.as_bytes(),
+                self.caller.as_str().as_bytes(),
+                name.extension.as_bytes(),
+                name.id.as_bytes(),
+                name.version.implementation_revision().as_bytes(),
+                &name.version.contract_version().to_be_bytes(),
+            ],
+        );
+    }
+
     pub(crate) fn require_store(&self, store: &SessionStore) -> Result<()> {
         if !self.store.shares_owner(store) {
             return Err(Error::Denied(
@@ -870,6 +933,7 @@ impl HostOperation {
     fn cancel_start_in(
         self,
         connection: &Connection,
+        origin: crate::AgentStateOrigin<'_>,
         turn_id: u64,
         input_guard: Option<CancelInputGuard>,
         active: Result<()>,
@@ -886,7 +950,15 @@ impl HostOperation {
             self.authorize_generation_in(connection, AgentPermission::Control)?;
         self.require_revision_in(connection)?;
         self.require_capacity_in(connection)?;
+        let writers = crate::workspace_writer::InputWriters::capture(
+            connection,
+            &self.locator.target_session,
+            &self.agent_ref,
+            Some(origin),
+        )?;
         Ok(AgentCancelStart::Prepared(PreparedAgentCancel {
+            writers,
+            scope: StoreScope::load(connection)?,
             operation: self,
             turn_id,
             control_generation,
@@ -1261,10 +1333,10 @@ impl SessionStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn agent_send_prepare(
+    pub fn agent_send_prepare<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         agent_ref: &str,
         operation_key: &str,
         text: &str,
@@ -1272,33 +1344,100 @@ impl SessionStore {
     ) -> Result<AgentSendStart> {
         self.send_prepare(
             caller,
-            origin_ref,
+            origin.into(),
             agent_ref,
             operation_key,
             text,
             expected_rev,
+            None,
             |_| Ok(None),
         )
     }
 
-    /// Check the immutable child publication alongside normal send admission and keyed replay.
-    pub fn child_send_prepare(
+    /// Trusted native host: one approved text for the caller's current Agent.
+    /// A matching Send is factual replay, even after the Action is withdrawn.
+    /// A new handoff pins its exact implementation until acceptance or drop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn action_send_prepare<A: Action>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        current: &str,
+        operation_key: &aw_control::OperationKey,
+        text: &str,
+        expected_rev: Option<u64>,
+        writer_epoch: Option<u64>,
+        snapshot: &ExtensionRegistrySnapshot,
+        action: &ActionHandle<A>,
+    ) -> Result<AgentSendStart> {
+        self.send_prepare(
+            caller,
+            crate::AgentStateOrigin::new(current, writer_epoch),
+            current,
+            operation_key.as_str(),
+            text,
+            expected_rev,
+            Some(ActionSource {
+                definition: action.name(),
+                pin: &|| Ok(snapshot.action(action)?),
+            }),
+            |_| Ok(None),
+        )
+    }
+
+    /// Verify a supplied Action identity against original Send custody,
+    /// even on a cold host with no Extension registry or live Agent.
+    pub fn action_send_receipt(
+        &self,
+        caller: &PrincipalId,
+        current: &str,
+        operation_key: &aw_control::OperationKey,
+        text: &str,
+        expected_rev: Option<u64>,
+        action: &DefinitionName,
+    ) -> Result<Option<ActorQueueView>> {
+        aw_agent_core::extension_registry::validate_extension_id(&action.extension)?;
+        aw_agent_core::extension_registry::validate_local_id(&action.id)?;
+        let canonical = send_target(current, text)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let mut operation = HostOperation::prepare(
+            self,
+            &tx,
+            caller,
+            current,
+            canonical,
+            current,
+            operation_key.as_str(),
+            text,
+            expected_rev,
+            HostOperationKind::Send,
+        )?;
+        operation.attribute_to_action(action);
+        let receipt = operation.queue_replay_in(&tx)?;
+        db(tx.commit())?;
+        Ok(receipt)
+    }
+
+    /// Check the immutable child publication alongside normal send admission and keyed replay.
+    pub fn child_send_prepare<'a>(
+        &self,
+        caller: &PrincipalId,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         creation_key: &aw_control::OperationKey,
         send_key: &aw_control::OperationKey,
         request: &aw_control::SendTextRequest,
     ) -> Result<AgentSendStart> {
+        let origin = origin.into();
         self.send_prepare(
             caller,
-            origin_ref,
+            origin,
             request.agent_ref.as_str(),
             send_key.as_str(),
             &request.text,
             request.expected_revision.map(aw_control::DecimalU64::get),
+            None,
             |connection| {
-                if created_child_in(connection, caller, origin_ref, creation_key)?
+                if created_child_in(connection, caller, origin.reference, creation_key)?
                     != request.agent_ref
                 {
                     return Err(Error::Denied("send targets a different child"));
@@ -1310,14 +1449,16 @@ impl SessionStore {
 
     /// Recover a private child's original send for an explicit drive. Missing sends
     /// are never created. A claimed or terminal Input has no further drive authority.
-    pub fn pending_child_send(
+    pub fn pending_child_send<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         creation_key: &aw_control::OperationKey,
         send_key: &aw_control::OperationKey,
         request: &aw_control::SendTextRequest,
     ) -> Result<(ActorQueueView, Option<PendingChildSend>)> {
+        let origin = origin.into();
+        let origin_ref = origin.reference;
         let canonical = send_target(request.agent_ref.as_str(), &request.text)?;
         let mut connection = self.connection()?;
         let generation = connection.process.as_ref().map(|p| p.store_generation);
@@ -1352,7 +1493,15 @@ impl SessionStore {
             if latest != first {
                 return Err(Error::Conflict("original pending child Input changed"));
             }
+            if let Some(epoch) = origin.writer_epoch {
+                crate::workspace_writer::verify_writer_epoch_for_session(
+                    &tx,
+                    &operation.origin_session,
+                    epoch,
+                )?;
+            }
             Some(PendingChildSend {
+                origin_writer_epoch: origin.writer_epoch,
                 submit_generation: operation
                     .authorize_generation_in(&tx, AgentPermission::Submit)?,
                 store_generation: generation
@@ -1373,11 +1522,12 @@ impl SessionStore {
     fn send_prepare(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: crate::AgentStateOrigin<'_>,
         agent_ref: &str,
         operation_key: &str,
         text: &str,
         expected_rev: Option<u64>,
+        action: Option<ActionSource<'_>>,
         preflight: impl FnOnce(&Connection) -> Result<Option<Box<paired::PreparedMembership>>>,
     ) -> Result<AgentSendStart> {
         let canonical = send_target(agent_ref, text)?;
@@ -1387,7 +1537,7 @@ impl SessionStore {
             self,
             &tx,
             caller,
-            origin_ref,
+            origin.reference,
             canonical,
             agent_ref,
             operation_key,
@@ -1395,6 +1545,9 @@ impl SessionStore {
             expected_rev,
             HostOperationKind::Send,
         )?;
+        if let Some(source) = &action {
+            operation.attribute_to_action(source.definition);
+        }
         operation.paired = preflight(&tx)?;
         if let Some(receipt) = operation.queue_replay_in(&tx)? {
             db(tx.commit())?;
@@ -1403,8 +1556,17 @@ impl SessionStore {
         let submit_generation = operation.authorize_generation_in(&tx, AgentPermission::Submit)?;
         operation.require_revision_in(&tx)?;
         operation.require_capacity_in(&tx)?;
+        let writers = crate::workspace_writer::InputWriters::capture(
+            &tx,
+            &operation.locator.target_session,
+            &operation.agent_ref,
+            Some(origin),
+        )?;
+        let action = action.map(|source| (source.pin)()).transpose()?;
         db(tx.commit())?;
         Ok(AgentSendStart::Prepared(PreparedAgentSend {
+            action,
+            writers,
             operation,
             text: Zeroizing::new(text.to_owned()),
             submit_generation,
@@ -1412,17 +1574,17 @@ impl SessionStore {
         }))
     }
 
-    pub fn agent_cancel_prepare(
+    pub fn agent_cancel_prepare<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         canonical_turn_ref: &str,
         operation_key: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentCancelStart> {
         self.agent_cancel_prepare_inner(
             caller,
-            origin_ref,
+            origin.into(),
             canonical_turn_ref,
             operation_key,
             expected_rev,
@@ -1434,10 +1596,10 @@ impl SessionStore {
     /// only the Store scope of the caller's membership read, not membership or Control
     /// authority. Exact terminal replay needs View; fresh admission rechecks Control,
     /// the same Store scope and the queue-derived Input before authorizing delivery.
-    pub fn agent_cancel_prepare_for_input_at_member_scope(
+    pub fn agent_cancel_prepare_for_input_at_member_scope<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         canonical_turn_ref: &str,
         operation_key: &str,
         queue_request_id: &str,
@@ -1448,7 +1610,7 @@ impl SessionStore {
         }
         self.agent_cancel_prepare_inner(
             caller,
-            origin_ref,
+            origin.into(),
             canonical_turn_ref,
             operation_key,
             None,
@@ -1460,10 +1622,10 @@ impl SessionStore {
     }
 
     /// Guard a cancellation by the original direct send's Queue custody and exact Turn.
-    pub fn agent_cancel_prepare_for_send(
+    pub fn agent_cancel_prepare_for_send<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         turn: &aw_control::TurnRef,
         key: &aw_control::OperationKey,
         request_id: &str,
@@ -1474,7 +1636,7 @@ impl SessionStore {
         }
         self.agent_cancel_prepare_inner(
             caller,
-            origin_ref,
+            origin.into(),
             turn.as_str(),
             key.as_str(),
             None,
@@ -1487,19 +1649,20 @@ impl SessionStore {
 
     /// Prepare cancellation against a private child's original constructor or send Input.
     /// The independent cancellation key belongs to the original caller and parent.
-    pub fn child_cancel_prepare(
+    pub fn child_cancel_prepare<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         keys: crate::ChildTurnKeys<'_>,
         cancel_key: &aw_control::OperationKey,
         turn: &aw_control::TurnRef,
         expected_rev: Option<u64>,
     ) -> Result<AgentCancelStart> {
+        let origin = origin.into();
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         let (original, input) =
-            child_input_turn_in(&tx, caller, origin_ref, keys, ChildInputUse::Cancel)?;
+            child_input_turn_in(&tx, caller, origin.reference, keys, ChildInputUse::Cancel)?;
         if original != *turn {
             return Err(Error::Denied("cancellation targets a different child Turn"));
         }
@@ -1507,7 +1670,7 @@ impl SessionStore {
             self,
             &tx,
             caller,
-            origin_ref,
+            origin.reference,
             turn.agent_ref().to_owned(),
             turn.as_str(),
             cancel_key.as_str(),
@@ -1516,7 +1679,6 @@ impl SessionStore {
             HostOperationKind::Cancel,
         )?;
         let guard = CancelInputGuard {
-            scope: StoreScope::load(&tx)?,
             expected_input_request_id: actor_queue::queued_input_request_id(
                 &operation.locator.target_session,
                 &input.request_id,
@@ -1526,7 +1688,7 @@ impl SessionStore {
         let active = (input.state == aw_control::QueueState::Accepted)
             .then_some(())
             .ok_or(Error::Denied("original child Input is no longer active"));
-        let start = operation.cancel_start_in(&tx, turn.turn_id(), Some(guard), active)?;
+        let start = operation.cancel_start_in(&tx, origin, turn.turn_id(), Some(guard), active)?;
         db(tx.commit())?;
         Ok(start)
     }
@@ -1534,7 +1696,7 @@ impl SessionStore {
     fn agent_cancel_prepare_inner(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: crate::AgentStateOrigin<'_>,
         canonical_turn_ref: &str,
         operation_key: &str,
         expected_rev: Option<u64>,
@@ -1560,7 +1722,7 @@ impl SessionStore {
             self,
             &tx,
             caller,
-            origin_ref,
+            origin.reference,
             agent_ref,
             canonical_turn_ref,
             operation_key,
@@ -1570,7 +1732,7 @@ impl SessionStore {
         )?;
         let (guard, can_signal) = match input {
             None => (None, true),
-            Some(CancelInput::Member { id, scope }) => (Some((id, scope.clone())), true),
+            Some(CancelInput::Member { id, .. }) => (Some(id), true),
             Some(CancelInput::Send { id, proof }) => {
                 // Same snapshot as preflight. Only the original owner may turn this
                 // Queue claim into a signal for its matching Dispatching Actor Input.
@@ -1592,11 +1754,10 @@ impl SessionStore {
                     receipt.state,
                     crate::QueueState::Claimed | crate::QueueState::Accepted
                 );
-                (Some((id, StoreScope::load(&tx)?)), live)
+                (Some(id), live)
             }
         };
-        let guard = guard.map(|(id, scope)| CancelInputGuard {
-            scope,
+        let guard = guard.map(|id| CancelInputGuard {
             expected_input_request_id: actor_queue::queued_input_request_id(
                 &operation.locator.target_session,
                 id,
@@ -1606,7 +1767,7 @@ impl SessionStore {
         let active = can_signal
             .then_some(())
             .ok_or(Error::Conflict("original direct send is no longer active"));
-        let start = operation.cancel_start_in(&tx, turn_id, guard, active)?;
+        let start = operation.cancel_start_in(&tx, origin, turn_id, guard, active)?;
         db(tx.commit())?;
         Ok(start)
     }
@@ -2012,6 +2173,15 @@ mod tests {
             .unwrap();
         let recover =
             || store.pending_child_send(&owner, &origin_ref, &creation, &send_key, &request);
+        let stale_parent = crate::AgentStateOrigin::new(&origin_ref, Some(epoch + 1));
+        assert!(matches!(
+            store.child_send_prepare(&owner, stale_parent, &creation, &send_key, &request),
+            Ok(AgentSendStart::Replay(view)) if view == accepted
+        ));
+        assert!(matches!(
+            store.pending_child_send(&owner, stale_parent, &creation, &send_key, &request),
+            Err(Error::Conflict(_))
+        ));
         let (receipt, proof) = recover().unwrap();
         assert_eq!(receipt, accepted);
         let proof = proof.unwrap();
@@ -2074,14 +2244,81 @@ mod tests {
             )
         };
         authorize().unwrap();
+
+        // The Action has no foreground drive right. Regrant and a restored
+        // copy of the original grant cannot accept an outstanding release.
+        struct Post;
+        impl Action for Post {
+            type Context<'a> = ();
+            type Input = ();
+            type Output = ();
+            async fn run<'a>(&'a self, _: (), _: ()) -> Result<()> {
+                unreachable!("Store must not invoke an Action")
+            }
+        }
+        let registry = aw_agent_core::ExtensionRegistry::new();
+        let post = registry
+            .register("fixture", None, |r| {
+                r.action(
+                    "post",
+                    aw_agent_core::ComponentVersion::new("v1", 1)?,
+                    "Post",
+                    "",
+                    std::sync::Arc::new(Post),
+                )
+            })
+            .unwrap();
+        let release = |key: &str| {
+            store.action_send_prepare(
+                &caller,
+                &origin_ref,
+                &key.parse().unwrap(),
+                "message",
+                None,
+                Some(epoch),
+                &registry.snapshot().unwrap(),
+                &post,
+            )
+        };
+        let AgentSendStart::Prepared(pending) = release("pending").unwrap() else {
+            panic!("new Action send");
+        };
+        let accept = |send| store.agent_send_accept(&owner, send, queue_request(send));
+        let AgentSendStart::Prepared(sent) = release("sent").unwrap() else {
+            panic!("new Action send");
+        };
+        let original = accept(&sent).unwrap();
         let snapshot = temp.0.join("bound.sqlite3");
         store.backup(&snapshot).unwrap();
+        grant(&origin_ref, AgentPermissions::default());
+        assert!(matches!(release("sent"), Err(Error::Denied(_))));
         grant(&origin_ref, AgentPermissions::VIEW_ONLY);
         assert!(matches!(authorize(), Err(Error::Denied(_))));
+        assert!(matches!(release("sent"), Ok(AgentSendStart::Replay(r)) if r == original));
+        assert!(matches!(release("new"), Err(Error::Denied(_))));
         grant(&origin_ref, permissions);
         assert!(matches!(authorize(), Err(Error::Denied(_))));
+        assert!(matches!(accept(&pending), Err(Error::Denied(_))));
         store.restore_backup(&snapshot).unwrap();
         assert!(matches!(authorize(), Err(Error::Conflict(_))));
+        assert!(matches!(accept(&pending), Err(Error::Conflict(_))));
+        let verify = |version| {
+            store.action_send_receipt(
+                &caller,
+                &origin_ref,
+                &"sent".parse().unwrap(),
+                "message",
+                None,
+                &DefinitionName {
+                    extension: "fixture".into(),
+                    id: "post".into(),
+                    version: aw_agent_core::ComponentVersion::new("v1", version).unwrap(),
+                },
+            )
+        };
+        assert_eq!(verify(1).unwrap(), Some(original));
+        assert!(matches!(verify(2), Err(Error::Conflict(_))));
+        assert!(store.agent_send_replay(&pending).unwrap().is_none());
         assert_eq!(store.agent_send_replay(&bound).unwrap(), Some(receipt));
 
         // Deliberately broken retained facts must be errors, never an absent

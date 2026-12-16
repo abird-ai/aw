@@ -194,12 +194,14 @@ impl ApprovalFile {
 
     pub(crate) fn apply(
         &self,
-        store: &SessionStore,
-        actor: &PrincipalId,
-        project: &str,
+        state: &super::StdioSandboxPort,
         request_id: &str,
         params: Value,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<SandboxSnapshot> {
+        let store = &state.store;
+        let caller = state.source_caller();
+        let project = state.current_project_ref.as_str();
         let id = sandbox_source_attach::rpc_invocation_id(request_id)?;
         let request: Request = serde_json::from_value(params)
             .map_err(|_| Error::Protocol("invalid sandbox_sources_set parameters"))?;
@@ -230,10 +232,10 @@ impl ApprovalFile {
         let replay = match selected {
             Some(selection) => {
                 selection.driver.validate()?;
-                store.sandbox_replay_source_binding(actor, sandbox, rev, &id, selection)?
+                store.sandbox_replay_source_binding(caller, sandbox, rev, &id, selection)?
             }
             None => store.sandbox_replay_source_release(
-                actor,
+                caller,
                 sandbox,
                 &request.name,
                 SandboxReleaseIntent::Request {
@@ -246,12 +248,13 @@ impl ApprovalFile {
             return Ok(snapshot);
         }
 
+        admit()?;
         let protected = self
             .protected
             .iter()
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
-        match (selected, self.read(store, actor, project)?) {
+        match (selected, self.read(store, caller.actor(), project)?) {
             (Some(selection), Approval::Materialize(approval)) => {
                 let c = approval.config();
                 if sandbox != c.sandbox || rev != c.sandbox_rev || selection != c.anchor.selection()
@@ -260,7 +263,7 @@ impl ApprovalFile {
                         "source request differs from the independent approved selection",
                     ));
                 }
-                approval.materialize(store, actor, &id, MaterializationMode::Fresh, &protected)
+                approval.materialize(store, caller, &id, MaterializationMode::Fresh, &protected)
             }
             (None, Approval::Release(approval)) => {
                 let c = approval.config();
@@ -272,7 +275,7 @@ impl ApprovalFile {
                         "source request differs from the independent removal approval",
                     ));
                 }
-                approval.release(store, sandbox, Some(&id), &protected)
+                approval.release(store, caller, sandbox, Some(&id), &protected)
             }
             _ => Err(Error::Denied(
                 "source request differs from approved operation",
@@ -413,6 +416,36 @@ mod tests {
         let sandbox = store
             .sandbox_create_fresh(&actor, &project, &layout)
             .unwrap();
+        use aw_control::events::{
+            EventPattern, EventReadResult, EventSubject, ReadAfter, ReadEventsRequest,
+        };
+        use aw_store::{EventReadAfter as After, EventReadOutcome};
+        let subject = EventSubject::from_resource_ref(&sandbox.canonical_ref, "changed").unwrap();
+        let read = |store: &SessionStore, after| {
+            let EventReadOutcome::Page(page) = store
+                .events_read_page(&actor, subject.as_str(), after, 8)
+                .unwrap()
+            else {
+                panic!("expected authorized Sandbox Event page");
+            };
+            page
+        };
+        let start = read(&store, After::Now).next;
+        let runtime = crate::runtime().unwrap();
+        let bound = aw_host::CallContext::from_trusted_host(&actor, &reference, &project).unwrap();
+        let markers = |store: &SessionStore, after| {
+            let service = aw_host::Service::from_store(store.clone());
+            let request = ReadEventsRequest::new(
+                EventPattern::parse_absolute(subject.as_str()).unwrap(),
+                after,
+            );
+            runtime
+                .block_on(service.events().read(&bound, &request))
+                .unwrap()
+        };
+        let EventReadResult::Page { next, .. } = markers(&store, ReadAfter::Now) else {
+            panic!("expected bound Sandbox baseline");
+        };
         let location = GitSourceLocation {
             name: name.clone(),
             repository: repo.clone(),
@@ -613,6 +646,17 @@ mod tests {
             b"second"
         );
         let busy = crate::private_approval::lock_private_approval(&path).unwrap();
+        // A fresh setter checks the requested layout, not the policy file's.
+        assert!(matches!(
+            host.sandbox_sources_set("stale", params.clone()),
+            Err(Error::Conflict("Sandbox revision or lifecycle changed"))
+        ));
+        let mut absent = release_params.clone();
+        absent["name"] = json!("missing");
+        assert!(matches!(
+            host.sandbox_sources_set("absent", absent),
+            Err(Error::Conflict("original source is not retained"))
+        ));
         let refused = serve(&mut host, vec![frame("fresh", release_params.clone())]);
         assert_eq!(response(&refused, "fresh")["type"], "error");
         drop(busy);
@@ -682,6 +726,18 @@ mod tests {
             store.sandbox_get(&actor, &sandbox.canonical_ref).unwrap(),
             released
         );
+        // Prepared/Unknown custody isn't publication. Only the three applied
+        // binding changes have durable, redacted invalidations.
+        let applied = read(&store, After::Checkpoint(start.clone()));
+        assert_eq!(applied.events.len(), 3);
+        for (event, rev) in applied
+            .events
+            .iter()
+            .zip([attached.rev, replaced.rev, released.rev])
+        {
+            assert_eq!(event.data, Some(json!({"aspect":"sources","rev":rev})));
+            assert_eq!(event.actor, None);
+        }
         drop(host);
         drop(store);
         let store =
@@ -691,9 +747,26 @@ mod tests {
                 .unwrap();
         let mut host = make_host(&store);
         host.attach_rpc_sandbox_source(&path).unwrap();
-        // The new approval is unavailable for fresh work. Observe all
-        // four settled mutations without retargeting the current binding.
+        // The old Actor loses fresh admission but not disclosure of prior results.
+        let (local, epoch) = crate::transfer_fixture_writer(&store, &actor, &session.workspace_id);
         let _busy = crate::private_approval::lock_private_approval(&path).unwrap();
+        assert!(host
+            .sandbox_sources_set("release", release_params.clone())
+            .is_ok());
+        store
+            .failover_workspace_writer(
+                &actor,
+                None,
+                &session.workspace_id,
+                epoch,
+                &local,
+                "fixture return",
+            )
+            .unwrap();
+        assert!(matches!(
+            host.sandbox_sources_set("new", request(recovered.rev, &anchor)),
+            Err(Error::Conflict(reason)) if reason.starts_with("Workspace writer epoch changed")
+        ));
         let replays = serve(
             &mut host,
             vec![
@@ -717,6 +790,33 @@ mod tests {
             store.sandbox_get(&actor, &sandbox.canonical_ref).unwrap(),
             recovered
         );
+        let recovered_page = read(&store, After::Checkpoint(applied.next));
+        assert_eq!(recovered_page.events.len(), 1);
+        assert_eq!(
+            recovered_page.events[0].data,
+            Some(json!({"aspect":"sources","rev":recovered.rev}))
+        );
+        // The bound Host projects only markers for the same immutable Events.
+        assert_eq!(
+            markers(&store, ReadAfter::Checkpoint(start.try_into().unwrap())),
+            EventReadResult::CheckpointStale {}
+        );
+        let EventReadResult::Page { events, .. } = markers(&store, ReadAfter::Checkpoint(next))
+        else {
+            panic!("expected resumed Host markers");
+        };
+        assert_eq!(events.len(), 4);
+        for (index, (marker, event)) in events
+            .iter()
+            .zip(applied.events.iter().chain(&recovered_page.events))
+            .enumerate()
+        {
+            assert_eq!(marker.id, event.id);
+            assert_eq!(marker.subject, subject);
+            assert_eq!(marker.event_rev.get(), index as u64 + 1);
+            assert_eq!(event.event_rev, marker.event_rev.get());
+            assert_eq!(marker.data, None);
+        }
         assert_eq!(store.agent_get(&actor, &reference).unwrap(), before);
         assert!(store
             .actor_queue_list(&actor, &session.id)

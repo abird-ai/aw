@@ -440,12 +440,18 @@ impl SessionStore {
                     "capture receipt has no exact recovery boundary",
                 ))?
                 .mutation_set()?;
+            let writer_epoch = crate::workspace_writer::require_workspace_writer_for_session(
+                &tx,
+                receipt.origin().session,
+            )?
+            .writer_epoch;
             let barrier = self.recover_source_mutation_barrier_in(&tx, &set, checkpoint)?;
             db(tx.commit())?;
             Ok(Some(PreparedCheckpointCapture {
                 store: self,
                 actor: actor.clone(),
                 receipt,
+                writer_epoch,
                 barrier,
             }))
         }

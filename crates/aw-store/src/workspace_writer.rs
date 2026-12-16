@@ -111,12 +111,108 @@ pub(crate) fn verify_writer_epoch_for_session(
     expected_epoch: u64,
 ) -> Result<WorkspaceWriterInfo> {
     let writer = require_workspace_writer_for_session(c, session_id)?;
-    if writer.writer_epoch != expected_epoch {
+    writer.require_epoch(expected_epoch)?;
+    Ok(writer)
+}
+
+impl WorkspaceWriterInfo {
+    pub(crate) fn require_epoch(&self, expected: u64) -> Result<()> {
+        require_epoch(self.writer_epoch, expected)
+    }
+}
+
+pub(crate) fn require_epoch(current: u64, expected: u64) -> Result<()> {
+    if current != expected {
         return Err(Error::Conflict(
             "Workspace writer epoch changed; preserve the result and reload instead of rebasing",
         ));
     }
-    Ok(writer)
+    Ok(())
+}
+
+/// In-memory Input or Turn control preflight, never part of receipt identity. The live
+/// recipient must match this cut, even if a replacement is now local.
+pub(crate) struct InputWriters {
+    pub(crate) recipient: u64,
+    other_origin: Option<(String, u64)>,
+}
+
+impl InputWriters {
+    pub(crate) fn capture(
+        c: &Connection,
+        session: &str,
+        recipient: &str,
+        origin: Option<crate::AgentStateOrigin<'_>>,
+    ) -> Result<Self> {
+        let writer = require_workspace_writer_for_session(c, session)?;
+        let mut other_origin = None;
+        if let Some(crate::AgentStateOrigin {
+            reference,
+            writer_epoch: Some(epoch),
+        }) = origin
+        {
+            if reference == recipient {
+                writer.require_epoch(epoch)?;
+            } else {
+                let (origin_session, _) = crate::agent_owner::key_for_ref(c, reference)?;
+                verify_writer_epoch_for_session(c, &origin_session, epoch)?;
+                other_origin = Some((origin_session, epoch));
+            }
+        }
+        Ok(Self {
+            recipient: writer.writer_epoch,
+            other_origin,
+        })
+    }
+
+    /// The Queue, staged Input or Control owner verifies the live recipient in this transaction.
+    pub(crate) fn require_live_in(&self, c: &Connection, live_epoch: u64) -> Result<()> {
+        require_epoch(live_epoch, self.recipient)?;
+        if let Some((session, epoch)) = &self.other_origin {
+            verify_writer_epoch_for_session(c, session, *epoch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Authenticated source mutation caller. A bound port narrows fresh admission
+/// to the original Project writer; it never changes receipt identity or ACLs.
+#[derive(Clone, Copy)]
+pub struct SourceCaller<'a> {
+    actor: &'a PrincipalId,
+    writer: Option<(&'a str, u64)>,
+}
+
+impl<'a> From<&'a PrincipalId> for SourceCaller<'a> {
+    fn from(actor: &'a PrincipalId) -> Self {
+        Self {
+            actor,
+            writer: None,
+        }
+    }
+}
+
+impl<'a> SourceCaller<'a> {
+    pub fn bound(actor: &'a PrincipalId, project: &'a str, epoch: u64) -> Self {
+        Self {
+            actor,
+            writer: Some((project, epoch)),
+        }
+    }
+
+    pub fn actor(self) -> &'a PrincipalId {
+        self.actor
+    }
+
+    pub(crate) fn check_writer(self, project: &str, epoch: u64) -> Result<()> {
+        if let Some((original, expected)) = self.writer {
+            if original != project {
+                return Err(Error::Denied("source mutation belongs to another Project"));
+            }
+            require_epoch(epoch, expected)?;
+        }
+        Ok(())
+    }
 }
 
 impl SessionStore {

@@ -3,16 +3,21 @@
 //! Source-bearing execution stays held until realization is admitted.
 use super::{history_head_in, row_in, sources_in, CheckpointLifecycle};
 use crate::{
-    agent_host::{authorize_project_create, parse_project_ref, snapshot_in},
+    agent_host::snapshot_in,
     agent_owner::{self, AgentKey, AgentPermission},
     construction_receipt::{
         self, require_matching_sources, validate_inspected_bindings, ConstructionCandidate,
         ConstructionOperation, ConstructionPreparation, InitialTask, PreparationState,
+        SourceRecovery,
     },
-    db, history_owner, id, label, resources, sandbox_owner, stable_user_principal,
+    db, history_owner, id, label, resources,
+    resources::project::{
+        authorize_project_create, parse_project_ref, require_active_agent_project, ProjectRef,
+    },
+    sandbox_owner, stable_user_principal,
     store_scope::StoreScope,
-    user_for_principal, workspace_writer, AgentHistoryForkAccess, AgentSnapshot, Error, Result,
-    SessionBinding, SessionStore, SourceMutationBarrier, SourceMutationSet,
+    user_for_principal, AgentHistoryForkAccess, AgentSnapshot, Error, Result, SessionBinding,
+    SessionStore, SourceMutationBarrier, SourceMutationSet,
 };
 use aw_agent_core::{
     ExternalEvidence, PreparedSourceSet, PrincipalId, RecoveryInspection, SourceBinding,
@@ -54,9 +59,11 @@ pub struct CheckpointRestoreLayout<'a> {
 }
 
 impl CheckpointRestoreLayout<'_> {
-    fn canonicalize(&mut self, limit: SourceSetLimit) -> Result<()> {
+    fn canonicalize(&mut self) -> Result<()> {
         if let Some(baseline) = &mut self.baseline {
-            limit.admit(baseline.anchors.len())?;
+            // Retained evidence must remain comparable after a lower host
+            // limit. Fresh planning and publication use observe_prepared_in.
+            aw_agent_core::validate_source_set_hard_limit(baseline.anchors.len())?;
             baseline
                 .anchors
                 .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
@@ -110,6 +117,10 @@ pub(crate) struct RestoreBoundary {
 }
 
 impl RestoreBoundary {
+    fn check_writer(&self, caller: crate::SourceCaller<'_>) -> Result<()> {
+        caller.check_writer(&self.destination_project, self.destination_writer_epoch)
+    }
+
     pub(crate) fn has_baseline_selection(&self) -> bool {
         self.baseline_digest.is_some()
     }
@@ -216,16 +227,11 @@ impl RestoreBoundary {
         }
     }
 
-    /// Resolve the exact immutable materialization inputs. Captured sources
-    /// belong to the checkpoint; independently selected baseline versions
-    /// belong to the original operation receipt. Retired history is never
-    /// authority to publish a new Agent.
-    pub(crate) fn materialization_sources_in(
+    fn require_checkpoint(
         &self,
-        connection: &Connection,
+        row: &super::CheckpointRow,
         receipt: &ConstructionPreparation,
-    ) -> Result<SourceSet> {
-        let row = row_in(connection, &self.checkpoint)?;
+    ) -> Result<()> {
         let snapshot = &row.snapshot;
         if receipt.origin() != AgentKey::new(&row.session, &row.branch)
             || snapshot.source_agent_ref != self.source_agent_ref
@@ -237,6 +243,20 @@ impl RestoreBoundary {
                 "restore receipt no longer matches its retained checkpoint",
             ));
         }
+        Ok(())
+    }
+
+    /// Resolve the exact immutable materialization inputs. Captured sources
+    /// belong to the checkpoint; independently selected baseline versions
+    /// belong to the original operation receipt. Retired history is never
+    /// authority to publish a new Agent.
+    pub(crate) fn materialization_sources_in(
+        &self,
+        connection: &Connection,
+        receipt: &ConstructionPreparation,
+    ) -> Result<SourceSet> {
+        let row = row_in(connection, &self.checkpoint)?;
+        self.require_checkpoint(&row, receipt)?;
         let (set, _) = sources_in(connection, &self.checkpoint, self.coverage)?;
         if source_set_digest(&set)? != self.source_set_digest {
             return Err(Error::Storage("restore checkpoint source set changed"));
@@ -293,6 +313,7 @@ fn require_versioned_baseline(coverage: SourceCoverage, baseline: &SourceSet) ->
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
 struct RestoreObservation {
     session: String,
     branch: String,
@@ -310,18 +331,21 @@ impl RestoreObservation {
     }
 }
 
-fn observe_in(
+fn authorize_restore_in(
     connection: &Connection,
     actor: &PrincipalId,
     request: &CheckpointRestoreRequest,
-    binding_digest: &str,
-    limit: SourceSetLimit,
-    registry: &SourceDriverRegistryReader,
-) -> Result<RestoreObservation> {
-    let row = row_in(connection, &request.checkpoint)?;
+    row: &super::CheckpointRow,
+    scope: Option<EmptyBaselineScope<'_>>,
+) -> Result<(
+    ProjectRef,
+    crate::WorkspaceWriterInfo,
+    history_owner::ResolvedHistorySource,
+)> {
     let origin = AgentKey::new(&row.session, &row.branch);
     agent_owner::authorize_permission(connection, actor, origin, AgentPermission::View)?;
-    let snapshot = row.snapshot;
+    require_active_agent_project(connection, origin)?;
+    let snapshot = &row.snapshot;
     if snapshot.lifecycle != CheckpointLifecycle::Live
         || agent_owner::canonical_ref(connection, origin)? != snapshot.source_agent_ref
         || history_head_in(connection, &snapshot.history_base_id)? != snapshot.history_head
@@ -337,8 +361,12 @@ fn observe_in(
             .ok_or(Error::Storage(
                 "checkpoint source Agent has invalid identity",
             ))?;
-    let project = parse_project_ref(request.project.as_deref().unwrap_or(source_project))?;
-    authorize_project_create(connection, actor, &project)?;
+    let destination = request.project.as_deref().unwrap_or(source_project);
+    if let Some(scope) = scope {
+        scope.require_projects(source_project, destination)?;
+    }
+    let project = parse_project_ref(destination)?;
+    let writer = authorize_project_create(connection, actor, &project)?;
     // Group handles are Domain-scoped. Do not reinterpret inherited ACL
     // identities in a different Domain.
     if request.access == AgentHistoryForkAccess::Inherit
@@ -348,14 +376,13 @@ fn observe_in(
             "inherited checkpoint access requires the source Domain",
         ));
     }
-    let writer = workspace_writer::writer_row(connection, &project.project)?;
     let source = history_owner::resolve_retained_history_source_in(
         connection,
         actor,
         origin,
         &snapshot.history_base_id,
     )?;
-    history_owner::preflight_resolved_history_in_project(
+    let acl = history_owner::preflight_resolved_history_in_project(
         connection,
         actor,
         &source,
@@ -364,6 +391,30 @@ fn observe_in(
         &project.project,
     )?;
 
+    if matches!(scope, Some(EmptyBaselineScope::InheritViewers { .. }))
+        && acl
+            .iter()
+            .any(|(_, _, permissions)| *permissions != crate::AgentPermissions::VIEW_ONLY)
+    {
+        return Err(Error::Denied(
+            "history import requires a View-only direct ACL",
+        ));
+    }
+    Ok((project, writer, source))
+}
+
+fn observe_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    request: &CheckpointRestoreRequest,
+    binding_digest: &str,
+    limit: SourceSetLimit,
+    registry: &SourceDriverRegistryReader,
+    scope: Option<EmptyBaselineScope<'_>>,
+) -> Result<RestoreObservation> {
+    let row = row_in(connection, &request.checkpoint)?;
+    let (project, writer, source) = authorize_restore_in(connection, actor, request, &row, scope)?;
+    let snapshot = row.snapshot;
     let (sources, _) = sources_in(connection, &request.checkpoint, snapshot.source_coverage)?;
     sources.admit(limit)?;
     for anchor in &sources.anchors {
@@ -407,7 +458,15 @@ fn observe_prepared_in(
     registry: &SourceDriverRegistryReader,
     baseline: Option<&SourceSet>,
 ) -> Result<RestoreObservation> {
-    let mut observed = observe_in(connection, actor, request, layout_digest, limit, registry)?;
+    let mut observed = observe_in(
+        connection,
+        actor,
+        request,
+        layout_digest,
+        limit,
+        registry,
+        None,
+    )?;
     if let Some(baseline) = baseline {
         if !observed.sources.anchors.is_empty() {
             return Err(Error::Conflict(
@@ -816,13 +875,13 @@ fn publish_restored_agent_in(
     ))
 }
 
-fn inspection_sources_in(
-    tx: &Transaction<'_>,
+// Inspection and cleanup need current disclosure and a local destination
+// writer, not permission to fork history or publish at a new epoch.
+fn inspection_authority_in<'a>(
+    tx: &Connection,
     actor: &PrincipalId,
-    receipt: &ConstructionPreparation,
-    registry: &SourceDriverRegistryReader,
-) -> Result<SourceSet> {
-    receipt.require_actor(tx, actor)?;
+    receipt: &'a ConstructionPreparation,
+) -> Result<&'a RestoreBoundary> {
     if receipt.operation != ConstructionOperation::CheckpointRestore || !receipt.state.unresolved()
     {
         return Err(Error::Conflict("checkpoint restore is not unresolved"));
@@ -840,6 +899,18 @@ fn inspection_sources_in(
         actor,
         &parse_project_ref(&boundary.destination_project)?,
     )?;
+    require_candidate_absent(tx, &receipt.candidate)?;
+    Ok(boundary)
+}
+
+fn inspection_sources_in(
+    tx: &Transaction<'_>,
+    actor: &PrincipalId,
+    receipt: &ConstructionPreparation,
+    registry: &SourceDriverRegistryReader,
+) -> Result<SourceSet> {
+    receipt.require_actor(tx, actor)?;
+    let boundary = inspection_authority_in(tx, actor, receipt)?;
     let anchors = boundary.materialization_sources_in(tx, receipt)?;
     if boundary.baseline_sources.is_none() {
         for anchor in &anchors.anchors {
@@ -850,7 +921,6 @@ fn inspection_sources_in(
         }
     }
     receipt.require_compatible(registry, Some(&anchors))?;
-    require_candidate_absent(tx, &receipt.candidate)?;
     Ok(anchors)
 }
 
@@ -882,26 +952,41 @@ fn restore_fingerprint(request: &CheckpointRestoreRequest, request_id: &str) -> 
     }
 }
 
-fn require_source_receipt(
-    receipt: &ConstructionPreparation,
+fn require_source_receipt<'a>(
+    receipt: &'a ConstructionPreparation,
     fingerprint: &str,
     layout: Option<(&str, Option<&SourceSet>)>,
-) -> Result<()> {
+) -> Result<(&'a RestoreBoundary, &'a PreparedSourceSet)> {
+    const MISMATCH: Error =
+        Error::Denied("source restore request or layout differs from original semantics");
+    let boundary = receipt.restore_boundary.as_ref().ok_or(MISMATCH)?;
     if receipt.fingerprint != fingerprint
-        || receipt.sources.is_none()
-        || receipt.restore_boundary.as_ref().is_none_or(|boundary| {
-            boundary.has_baseline_selection()
-                || layout.is_some_and(|(digest, baseline)| {
-                    boundary.binding_digest != digest
-                        || boundary.baseline_sources.as_ref() != baseline
-                })
+        || boundary.has_baseline_selection()
+        || layout.is_some_and(|(digest, baseline)| {
+            boundary.binding_digest != digest || boundary.baseline_sources.as_ref() != baseline
         })
     {
-        return Err(Error::Denied(
-            "source restore request or layout differs from original semantics",
-        ));
+        return Err(MISMATCH);
     }
-    Ok(())
+    Ok((boundary, receipt.sources.as_ref().ok_or(MISMATCH)?))
+}
+
+fn recovery_receipt_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    request_id: &str,
+) -> Result<ConstructionPreparation> {
+    let creator = user_for_principal(connection, actor)?
+        .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
+    let receipt = construction_receipt::lookup_in(
+        connection,
+        ConstructionOperation::CheckpointRestore,
+        &creator,
+        request_id,
+    )?
+    .ok_or(Error::Denied("checkpoint restore receipt unavailable"))?;
+    receipt.require_creator(Some(&creator))?;
+    Ok(receipt)
 }
 
 fn replay_restore_in(
@@ -910,7 +995,7 @@ fn replay_restore_in(
     creator: &str,
     request_id: &str,
     fingerprint: &str,
-    empty_task_scope: Option<EmptyBaselineScope<'_>>,
+    empty_scope: Option<EmptyBaselineScope<'_>>,
 ) -> Result<Option<CheckpointRestoreResult>> {
     let Some(receipt) = construction_receipt::lookup_in(
         connection,
@@ -926,8 +1011,8 @@ fn replay_restore_in(
             "checkpoint restore request identity reused with different semantics",
         ));
     }
-    if let Some(scope) = empty_task_scope {
-        scope.require_empty_task_receipt(&receipt)?;
+    if let Some(scope) = empty_scope {
+        scope.require_empty_receipt(&receipt)?;
     }
     applied_restore_in(connection, actor, &receipt).map(Some)
 }
@@ -987,11 +1072,12 @@ fn baseline_digest(sources: &[SourceBinding]) -> Result<String> {
 
 fn observe_baseline_in(
     store: &SessionStore,
-    tx: &Transaction<'_>,
+    tx: &Connection,
     actor: &PrincipalId,
     request: &CheckpointRestoreRequest,
     binding: &SessionBinding,
     sources: &[SourceBinding],
+    scope: Option<EmptyBaselineScope<'_>>,
 ) -> Result<RestoreObservation> {
     let registry = store.inner.source_drivers.reader()?;
     let observed = observe_in(
@@ -1001,6 +1087,7 @@ fn observe_baseline_in(
         &binding_digest(binding)?,
         store.inner.source_limit,
         &registry,
+        scope,
     )?;
     if !observed.sources.anchors.is_empty() {
         return Err(Error::Conflict(
@@ -1055,6 +1142,12 @@ pub enum EmptyBaselineScope<'a> {
         checkpoint: &'a str,
         task_sha256: Option<&'a str>,
     },
+    /// Taskless, same owner and Domain. Copy the complete current direct
+    /// ACL only if it grants no authority beyond View.
+    InheritViewers {
+        destination: &'a str,
+        checkpoint: &'a str,
+    },
 }
 
 impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for EmptyBaselineScope<'a> {
@@ -1065,26 +1158,54 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for EmptyBaselineScope<'a> {
 
 impl EmptyBaselineScope<'_> {
     pub fn require_request(self, request: &CheckpointRestoreRequest) -> Result<()> {
-        if let Self::HistoryImport {
-            destination,
-            checkpoint,
-            task_sha256,
-        } = self
-        {
-            if request.project.as_deref() != Some(destination)
-                || request.checkpoint != checkpoint
-                || request.access != AgentHistoryForkAccess::Private
-                || request
-                    .task
-                    .as_ref()
-                    .map(|t| crate::actor_queue::hash_payload(t.as_bytes()))
-                    .as_deref()
-                    != task_sha256
-            {
-                return Err(Error::Denied(
-                    "restore differs from approved history import",
-                ));
+        if matches!(self, Self::Project(_)) {
+            return Ok(());
+        }
+        self.require_selection(
+            request.project.as_deref(),
+            &request.checkpoint,
+            &request.access,
+            request
+                .task
+                .as_ref()
+                .map(|t| crate::actor_queue::hash_payload(t.as_bytes()))
+                .as_deref(),
+        )
+    }
+
+    fn require_selection(
+        self,
+        project: Option<&str>,
+        id: &str,
+        access: &AgentHistoryForkAccess,
+        task: Option<&str>,
+    ) -> Result<()> {
+        let allowed = match self {
+            Self::Project(_) => true,
+            Self::HistoryImport {
+                destination,
+                checkpoint,
+                task_sha256,
+            } => {
+                project == Some(destination)
+                    && id == checkpoint
+                    && matches!(access, AgentHistoryForkAccess::Private)
+                    && task == task_sha256
             }
+            Self::InheritViewers {
+                destination,
+                checkpoint,
+            } => {
+                project == Some(destination)
+                    && id == checkpoint
+                    && matches!(access, AgentHistoryForkAccess::Inherit)
+                    && task.is_none()
+            }
+        };
+        if !allowed {
+            return Err(Error::Denied(
+                "restore differs from approved history import",
+            ));
         }
         Ok(())
     }
@@ -1095,9 +1216,17 @@ impl EmptyBaselineScope<'_> {
             Self::HistoryImport {
                 destination: approved,
                 ..
+            }
+            | Self::InheritViewers {
+                destination: approved,
+                ..
             } => {
+                let from = parse_project_ref(source)?;
+                let to = parse_project_ref(destination)?;
                 destination == approved
-                    && parse_project_ref(source)?.domain == parse_project_ref(destination)?.domain
+                    && from.domain == to.domain
+                    && (!matches!(self, Self::InheritViewers { .. })
+                        || from.identity == to.identity)
             }
         };
         if !allowed {
@@ -1108,7 +1237,7 @@ impl EmptyBaselineScope<'_> {
         Ok(())
     }
 
-    fn require_empty_task_receipt(self, receipt: &ConstructionPreparation) -> Result<()> {
+    fn require_empty_receipt(self, receipt: &ConstructionPreparation) -> Result<()> {
         let boundary = receipt
             .restore_boundary
             .as_ref()
@@ -1118,17 +1247,24 @@ impl EmptyBaselineScope<'_> {
             .rsplit_once("/a:")
             .ok_or(Error::Storage("checkpoint source Agent identity invalid"))?;
         self.require_projects(source, &boundary.destination_project)?;
-        let task = receipt.initial_task()?;
         if receipt.sources.is_some()
             || boundary.baseline_sources.is_some()
-            || boundary.baseline_digest.as_deref() != Some(baseline_digest(&[])?.as_str())
-            || matches!(self, Self::HistoryImport { checkpoint, task_sha256, .. } if checkpoint != boundary.checkpoint || task_sha256 != Some(task.payload_sha256.as_str()))
+            || (receipt.task.is_some()
+                && boundary.baseline_digest.as_deref() != Some(baseline_digest(&[])?.as_str()))
         {
             return Err(Error::Denied(
                 "empty baseline restore differs from original selection",
             ));
         }
-        Ok(())
+        self.require_selection(
+            Some(&boundary.destination_project),
+            &boundary.checkpoint,
+            &boundary.access,
+            receipt
+                .task
+                .as_ref()
+                .map(|task| task.payload_sha256.as_str()),
+        )
     }
 }
 
@@ -1138,7 +1274,7 @@ fn require_exact_empty_task_baseline(
     scope: EmptyBaselineScope<'_>,
 ) -> Result<()> {
     scope.require_request(request)?;
-    scope.require_empty_task_receipt(receipt)?;
+    scope.require_empty_receipt(receipt)?;
     if receipt.fingerprint != restore_fingerprint(request, &receipt.request_id)? {
         return Err(Error::Denied(
             "empty baseline restore differs from original request",
@@ -1166,8 +1302,15 @@ fn publish_task_baseline(
         .restore_boundary
         .as_ref()
         .ok_or(Error::Storage("baseline restore lost its boundary"))?;
-    let mut observed =
-        observe_baseline_in(store, &tx, actor, &boundary.request(), binding, sources)?;
+    let mut observed = observe_baseline_in(
+        store,
+        &tx,
+        actor,
+        &boundary.request(),
+        binding,
+        sources,
+        None,
+    )?;
     observed.boundary.baseline_digest = Some(baseline_digest(sources)?);
     if observed.boundary != *boundary
         || receipt.origin() != AgentKey::new(&observed.session, &observed.branch)
@@ -1235,8 +1378,40 @@ impl SessionStore {
         self.replay_restore(actor, request, request_id, None)
     }
 
-    /// Check the current host selection before disclosing an original task
-    /// receipt. No layout inspection or new task admission on Applied replay.
+    /// Explicit physical recovery. Only the original pending source receipt
+    /// may proceed to approval; Applied still uses current destination View.
+    pub fn checkpoint_replay_recovered_restore(
+        &self,
+        actor: &PrincipalId,
+        request: &CheckpointRestoreRequest,
+        request_id: &str,
+    ) -> Result<Option<CheckpointRestoreResult>> {
+        require_baseline_owner(self)?;
+        let fingerprint = restore_fingerprint(request, request_id)?;
+        self.read_agent_snapshot(|tx| {
+            let receipt = recovery_receipt_in(tx, actor, request_id)?;
+            let (boundary, sources) = require_source_receipt(&receipt, &fingerprint, None)?;
+            if construction_receipt::SourceInvocation::Recover
+                .applied(Some(&receipt))?
+                .is_some()
+            {
+                return applied_restore_in(tx, actor, &receipt).map(Some);
+            }
+            let row = row_in(tx, &request.checkpoint)?;
+            boundary.require_checkpoint(&row, &receipt)?;
+            let (project, writer, _) = authorize_restore_in(tx, actor, request, &row, None)?;
+            if project.canonical() != boundary.destination_project {
+                return Err(Error::Conflict("checkpoint restore destination changed"));
+            }
+            writer.require_epoch(boundary.destination_writer_epoch)?;
+            sources.admit(self.source_set_limit())?;
+            require_candidate_absent(tx, &receipt.candidate)?;
+            Ok(None)
+        })
+    }
+
+    /// Check the original empty restore selection even on taskless replay.
+    /// No layout inspection, fresh ACL copy or task admission on replay.
     pub fn checkpoint_replay_empty_baseline(
         &self,
         actor: &PrincipalId,
@@ -1245,12 +1420,7 @@ impl SessionStore {
         scope: EmptyBaselineScope<'_>,
     ) -> Result<Option<CheckpointRestoreResult>> {
         scope.require_request(request)?;
-        self.replay_restore(
-            actor,
-            request,
-            request_id,
-            request.task.as_ref().map(|_| scope),
-        )
+        self.replay_restore(actor, request, request_id, Some(scope))
     }
 
     fn replay_restore(
@@ -1270,19 +1440,85 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// After a replay miss, check the live checkpoint, history audience and
+    /// destination writer before reading private host policy. No layout,
+    /// external grant or claim; preparation and publication check again.
+    pub fn checkpoint_preflight_restore<'p>(
+        &self,
+        caller: impl Into<crate::SourceCaller<'p>>,
+        request: &CheckpointRestoreRequest,
+    ) -> Result<()> {
+        let caller = caller.into();
+        let actor = caller.actor();
+        require_baseline_owner(self)?;
+        label(&request.checkpoint, 128)?;
+        request.access.validate()?;
+        self.read_agent_snapshot(|tx| {
+            let row = row_in(tx, &request.checkpoint)?;
+            let (project, writer, _) = authorize_restore_in(tx, actor, request, &row, None)?;
+            caller.check_writer(&project.canonical(), writer.writer_epoch)
+        })
+    }
+
     /// Check logical admission before the host inspects a private empty layout.
     /// No candidate, task, receipt or physical authority. Publication rechecks.
-    pub fn checkpoint_preflight_empty_baseline(
+    pub fn checkpoint_preflight_empty_baseline<'p>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         request: &CheckpointRestoreRequest,
         binding: &SessionBinding,
     ) -> Result<()> {
+        let caller = caller.into();
+        let actor = caller.actor();
         require_baseline_owner(self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        observe_baseline_in(self, &tx, actor, request, binding, &[])?;
+        let observed = observe_baseline_in(self, &tx, actor, request, binding, &[], None)?;
+        observed.boundary.check_writer(caller)?;
         db(tx.commit())
+    }
+
+    /// Scope replay and fresh publication to the same trusted selection.
+    /// Acquire the physical fence only on a miss, outside the Store lock.
+    pub fn checkpoint_restore_empty_baseline<F>(
+        &self,
+        caller: crate::SourceCaller<'_>,
+        request: &CheckpointRestoreRequest,
+        binding: &SessionBinding,
+        scope: EmptyBaselineScope<'_>,
+        request_id: &str,
+        execution_site: &str,
+        protect: impl FnOnce() -> Result<F>,
+    ) -> Result<CheckpointRestoreResult> {
+        scope.require_request(request)?;
+        let actor = caller.actor();
+        let fingerprint = restore_fingerprint(request, request_id)?;
+        require_baseline_owner(self)?;
+        if let Some(result) = self.read_agent_snapshot(|tx| {
+            let creator = user_for_principal(tx, actor)?
+                .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
+            let prior =
+                replay_restore_in(tx, actor, &creator, request_id, &fingerprint, Some(scope))?;
+            if prior.is_none() {
+                let observed =
+                    observe_baseline_in(self, tx, actor, request, binding, &[], Some(scope))?;
+                observed.boundary.check_writer(caller)?;
+            }
+            Ok(prior)
+        })? {
+            return Ok(result);
+        }
+        let _fence = protect()?;
+        self.restore_baseline(
+            caller,
+            request,
+            binding,
+            &[],
+            request_id,
+            execution_site,
+            Some(scope),
+            fingerprint,
+        )
     }
 
     /// Restore history into an independently authorized fresh baseline.
@@ -1290,29 +1526,53 @@ impl SessionStore {
     /// effects. An optional initial task uses ordinary encrypted custody.
     /// The trusted host keeps the complete physical baseline authority
     /// through publication, including on explicit recovery.
-    pub fn checkpoint_restore_baseline(
+    pub fn checkpoint_restore_baseline<'p>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         request: &CheckpointRestoreRequest,
         binding: &SessionBinding,
         baseline_sources: &[SourceBinding],
         request_id: &str,
         execution_site: &str,
     ) -> Result<CheckpointRestoreResult> {
-        let fingerprint = restore_fingerprint(request, request_id)?;
+        self.restore_baseline(
+            caller.into(),
+            request,
+            binding,
+            baseline_sources,
+            request_id,
+            execution_site,
+            None,
+            restore_fingerprint(request, request_id)?,
+        )
+    }
+
+    fn restore_baseline(
+        &self,
+        caller: crate::SourceCaller<'_>,
+        request: &CheckpointRestoreRequest,
+        binding: &SessionBinding,
+        baseline_sources: &[SourceBinding],
+        request_id: &str,
+        execution_site: &str,
+        scope: Option<EmptyBaselineScope<'_>>,
+        fingerprint: String,
+    ) -> Result<CheckpointRestoreResult> {
+        let actor = caller.actor();
         require_baseline_owner(self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let creator = user_for_principal(&tx, actor)?
             .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
         if let Some(result) =
-            replay_restore_in(&tx, actor, &creator, request_id, &fingerprint, None)?
+            replay_restore_in(&tx, actor, &creator, request_id, &fingerprint, scope)?
         {
             db(tx.commit())?;
             return Ok(result);
         }
         let mut observed =
-            observe_baseline_in(self, &tx, actor, request, binding, baseline_sources)?;
+            observe_baseline_in(self, &tx, actor, request, binding, baseline_sources, scope)?;
+        observed.boundary.check_writer(caller)?;
         let ids = resources::mint_session_candidate_ids()?;
         let task = request
             .task
@@ -1565,26 +1825,91 @@ impl SessionStore {
         )
     }
 
+    fn restore_plan_in(
+        &self,
+        c: &Connection,
+        caller: crate::SourceCaller<'_>,
+        request: &CheckpointRestoreRequest,
+        layout: &CheckpointRestoreLayout<'_>,
+    ) -> Result<(RestoreObservation, StoreScope)> {
+        let observed = observe_prepared_in(
+            c,
+            caller.actor(),
+            request,
+            &binding_digest(layout.binding)?,
+            self.inner.source_limit,
+            &self.inner.source_drivers.reader()?,
+            layout.baseline.as_ref(),
+        )?;
+        observed.boundary.check_writer(caller)?;
+        sandbox_owner::require_fresh_layout_in(
+            c,
+            &observed.boundary.destination_project,
+            layout.binding,
+        )?;
+        SourceMutationSet::from_anchors(&observed.materialization_sources().anchors)?
+            .require_unleased_in(c)?;
+        Ok((observed, StoreScope::load(c)?))
+    }
+
+    /// Read-only inspection of the live captured set under restore authority.
+    /// The trusted host protects every approved source through the final
+    /// disclosure check. No external effect, claim, task or candidate.
+    pub fn checkpoint_inspect_live_sources<'p, F, T>(
+        &self,
+        caller: impl Into<crate::SourceCaller<'p>>,
+        request: &CheckpointRestoreRequest,
+        binding: &SessionBinding,
+        protect: impl FnOnce(&SourceSet) -> Result<F>,
+        inspect: impl FnOnce(&SourceSet, &F) -> Result<T>,
+    ) -> Result<T> {
+        let caller = caller.into();
+        require_baseline_owner(self)?;
+        label(&request.checkpoint, 128)?;
+        request.access.validate()?;
+        if request.task.is_some() {
+            return Err(Error::Denied("checkpoint inspection cannot accept a task"));
+        }
+        let layout = CheckpointRestoreLayout {
+            binding,
+            baseline: None,
+        };
+        let observe = |c: &Connection| {
+            let user = user_for_principal(c, caller.actor())?
+                .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
+            Ok((user, self.restore_plan_in(c, caller, request, &layout)?))
+        };
+        let (user, (before, scope)) = self.read_agent_snapshot(observe)?;
+        let guard = protect(&before.sources)?;
+        let result = inspect(&before.sources, &guard);
+        let (current_user, (after, current_scope)) = self.read_agent_snapshot(observe)?;
+        if current_user != user || current_scope != scope || after != before {
+            return Err(Error::Conflict(
+                "checkpoint changed during retention inspection",
+            ));
+        }
+        drop(guard);
+        result
+    }
+
     /// The same Prepared constructor for captured sources or independently
     /// selected immutable destination baseline versions. A host must retain
     /// those versions independently and authorize their materialization.
     /// No baseline source is added to the historical checkpoint.
-    pub fn checkpoint_prepare_restore_with_layout(
+    pub fn checkpoint_prepare_restore_with_layout<'p>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<crate::SourceCaller<'p>>,
         request: &CheckpointRestoreRequest,
         mut layout: CheckpointRestoreLayout<'_>,
         request_id: &str,
         execution_site: &str,
         plan: impl FnOnce(&str, &str, &SourceSet) -> Result<PreparedSourceSet>,
     ) -> Result<PreparedCheckpointRestore<'_>> {
+        let caller = caller.into();
+        let actor = caller.actor();
         let fingerprint = restore_fingerprint(request, request_id)?;
         let binding = layout.binding;
-        if self.inner.mode != crate::StoreMode::OwnerLock {
-            return Err(Error::Denied(
-                "checkpoint restore requires the exclusive persistent Store owner",
-            ));
-        }
+        require_baseline_owner(self)?;
         let limit = self.inner.source_limit;
         let (creator, observed, store_scope) = {
             let mut connection = self.connection()?;
@@ -1592,25 +1917,8 @@ impl SessionStore {
             let creator = user_for_principal(&tx, actor)?
                 .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
             require_new_request(&tx, &creator, request_id, &fingerprint)?;
-            layout.canonicalize(limit)?;
-            let registry = self.inner.source_drivers.reader()?;
-            let observed = observe_prepared_in(
-                &tx,
-                actor,
-                request,
-                &binding_digest(binding)?,
-                limit,
-                &registry,
-                layout.baseline.as_ref(),
-            )?;
-            sandbox_owner::require_fresh_layout_in(
-                &tx,
-                &observed.boundary.destination_project,
-                binding,
-            )?;
-            SourceMutationSet::from_anchors(&observed.materialization_sources().anchors)?
-                .require_unleased_in(&tx)?;
-            let store_scope = StoreScope::load(&tx)?;
+            layout.canonicalize()?;
+            let (observed, store_scope) = self.restore_plan_in(&tx, caller, request, &layout)?;
             db(tx.commit())?;
             (creator, observed, store_scope)
         };
@@ -1713,6 +2021,29 @@ impl SessionStore {
         Ok(restore)
     }
 
+    /// Reclaim for publication only at the original destination. By ID
+    /// the receipt supplies the sources; an independent selection must
+    /// also match the exact request. Never repeat a materialization.
+    pub fn checkpoint_resume_restore(
+        &self,
+        actor: &PrincipalId,
+        request_id: &str,
+        binding: &SessionBinding,
+        exact: Option<(&CheckpointRestoreRequest, Option<SourceSet>)>,
+    ) -> Result<PreparedCheckpointRestore<'_>> {
+        self.recover_checkpoint_restore(
+            actor,
+            request_id,
+            SourceRecovery::Publish(binding),
+            exact.map(|(request, baseline)| {
+                (request, CheckpointRestoreLayout { binding, baseline })
+            }),
+        )?
+        .ok_or(Error::Conflict(
+            "checkpoint restore candidate already reconciled",
+        ))
+    }
+
     /// Recover only the original operation's exact hazard set and inspect
     /// its retained descriptors. Never create a new candidate on retry.
     pub fn checkpoint_inspect_restore(
@@ -1725,7 +2056,7 @@ impl SessionStore {
             &PreparedSourceSet,
         ) -> Result<Vec<RecoveryInspection<SourceBinding>>>,
     ) -> Result<InspectedCheckpointRestore<'_>> {
-        self.recover_checkpoint_restore(actor, request_id, None)?
+        self.recover_checkpoint_restore(actor, request_id, SourceRecovery::Inspect, None)?
             .ok_or(Error::Conflict(
                 "checkpoint restore candidate already reconciled",
             ))?
@@ -1771,7 +2102,7 @@ impl SessionStore {
         request_id: &str,
         reconcile: impl FnOnce(&SourceDriverRegistryReader, &SourceSet, &PreparedSourceSet) -> Result<F>,
     ) -> Result<()> {
-        match self.recover_checkpoint_restore(actor, request_id, None)? {
+        match self.recover_checkpoint_restore(actor, request_id, SourceRecovery::Abandon, None)? {
             Some(restore) => restore.abandon(reconcile),
             None => Ok(()),
         }
@@ -1808,37 +2139,26 @@ impl SessionStore {
         captured_only: bool,
     ) -> Result<bool> {
         let fingerprint = restore_fingerprint(request, request_id)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        let creator = user_for_principal(&tx, actor)?
-            .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
-        let receipt = construction_receipt::lookup_in(
-            &tx,
-            ConstructionOperation::CheckpointRestore,
-            &creator,
-            request_id,
-        )?
-        .ok_or(Error::Denied("checkpoint restore receipt unavailable"))?;
-        require_source_receipt(&receipt, &fingerprint, None)?;
-        if captured_only
-            && receipt
-                .restore_boundary
-                .as_ref()
-                .is_some_and(|b| b.baseline_sources.is_some())
-        {
-            return Err(Error::Denied(
-                "captured restore cannot select a destination baseline",
-            ));
-        }
-        receipt.require_actor(&tx, actor)?;
-        let reconciled = construction_receipt::is_reconciled_in(&tx, &receipt)?;
-        if !reconciled && !receipt.state.unresolved() {
-            return Err(Error::Conflict(
-                "published checkpoint restore cannot be abandoned",
-            ));
-        }
-        db(tx.commit())?;
-        Ok(reconciled)
+        self.read_agent_snapshot(|tx| {
+            let receipt = recovery_receipt_in(tx, actor, request_id)?;
+            let (boundary, _) = require_source_receipt(&receipt, &fingerprint, None)?;
+            if captured_only && boundary.baseline_sources.is_some() {
+                return Err(Error::Denied(
+                    "captured restore cannot select a destination baseline",
+                ));
+            }
+            if construction_receipt::is_reconciled_in(tx, &receipt)? {
+                return Ok(true);
+            }
+            if !receipt.state.unresolved() {
+                return Err(Error::Conflict(
+                    "published checkpoint restore cannot be abandoned",
+                ));
+            }
+            require_baseline_owner(self)?;
+            inspection_authority_in(tx, actor, &receipt)?;
+            Ok(false)
+        })
     }
 
     /// Reconcile only the original captured-source request and exact layout.
@@ -1872,15 +2192,13 @@ impl SessionStore {
         actor: &PrincipalId,
         request: &CheckpointRestoreRequest,
         request_id: &str,
-        mut layout: CheckpointRestoreLayout<'_>,
+        layout: CheckpointRestoreLayout<'_>,
     ) -> Result<Option<PreparedCheckpointRestore<'_>>> {
-        let fingerprint = restore_fingerprint(request, request_id)?;
-        let digest = binding_digest(layout.binding)?;
-        layout.canonicalize(self.inner.source_limit)?;
         self.recover_checkpoint_restore(
             actor,
             request_id,
-            Some((&fingerprint, &digest, layout.baseline.as_ref())),
+            SourceRecovery::Inspect,
+            Some((request, layout)),
         )
     }
 
@@ -1888,8 +2206,18 @@ impl SessionStore {
         &self,
         actor: &PrincipalId,
         request_id: &str,
-        exact: Option<(&str, &str, Option<&SourceSet>)>,
+        intent: SourceRecovery<&SessionBinding>,
+        exact: Option<(&CheckpointRestoreRequest, CheckpointRestoreLayout<'_>)>,
     ) -> Result<Option<PreparedCheckpointRestore<'_>>> {
+        let exact = match exact {
+            Some((request, mut layout)) => {
+                let fingerprint = restore_fingerprint(request, request_id)?;
+                let digest = binding_digest(layout.binding)?;
+                layout.canonicalize()?;
+                Some((fingerprint, digest, layout.baseline))
+            }
+            None => None,
+        };
         label(request_id, 256)?;
         if self.inner.mode != crate::StoreMode::OwnerLock {
             return Err(Error::Denied(
@@ -1899,17 +2227,9 @@ impl SessionStore {
         {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let creator = user_for_principal(&tx, actor)?
-                .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
-            let receipt = construction_receipt::lookup_in(
-                &tx,
-                ConstructionOperation::CheckpointRestore,
-                &creator,
-                request_id,
-            )?
-            .ok_or(Error::Denied("checkpoint restore receipt unavailable"))?;
+            let receipt = recovery_receipt_in(&tx, actor, request_id)?;
             if let Some((fingerprint, digest, baseline)) = exact {
-                require_source_receipt(&receipt, fingerprint, Some((digest, baseline)))?;
+                require_source_receipt(&receipt, &fingerprint, Some((&digest, baseline.as_ref())))?;
             }
             if construction_receipt::is_reconciled_in(&tx, &receipt)? {
                 return Ok(None);
@@ -1919,14 +2239,18 @@ impl SessionStore {
             let set = SourceMutationSet::from_anchors(&anchors.anchors)?;
             let barrier =
                 self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
-            db(tx.commit())?;
-            Ok(Some(PreparedCheckpointRestore {
+            let prepared = PreparedCheckpointRestore {
                 store: self,
                 actor: actor.clone(),
                 receipt,
                 anchors,
                 barrier,
-            }))
+            };
+            if let SourceRecovery::Publish(binding) = intent {
+                prepared.require_current_boundary_in(&tx, binding, &registry)?;
+            }
+            db(tx.commit())?;
+            Ok(Some(prepared))
         }
     }
 }
@@ -1981,6 +2305,137 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>>>()?,
         })
+    }
+
+    #[test]
+    fn cross_project_restore_rechecks_the_source_after_preflight() {
+        let temp = PrivateTemp(std::env::temp_dir().join(id("aw-restore-scope").unwrap()));
+        let store = SessionStore::open(&temp.0).unwrap();
+        let actor = PrincipalId::new("internal:fixture:restore-scope").unwrap();
+        let source = store.create_workspace(&actor, None, "Source").unwrap();
+        let destination = store.create_workspace(&actor, None, "Destination").unwrap();
+        let layout = |name: &str| SessionBinding {
+            working_directory: temp.0.join(name),
+            tool_root: temp.0.join(name),
+            system_prompt: "fixture".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "fixture".into(),
+            destination_fingerprint: "0".repeat(64),
+        };
+        let (session, branch) = store
+            .create_in_workspace(
+                &actor,
+                "source",
+                layout("from"),
+                None,
+                Some(&source.id),
+                None,
+            )
+            .unwrap();
+        let reference = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            AgentKey::new(&session.id, &branch.id),
+        )
+        .unwrap();
+        let checkpoint = store
+            .checkpoint_create_history_only(&actor, &reference, None, "host:source")
+            .unwrap();
+        let project = format!(
+            "{}/p:{}",
+            reference.split_once("/p:").unwrap().0,
+            destination.id
+        );
+        let request = CheckpointRestoreRequest {
+            checkpoint: checkpoint.id,
+            project: Some(project.clone()),
+            title: None,
+            access: AgentHistoryForkAccess::Private,
+            task: None,
+        };
+        let binding = layout("to");
+        store
+            .checkpoint_preflight_empty_baseline(&actor, &request, &binding)
+            .unwrap();
+        // The host can lose its reviewed audience between preflight and
+        // publication. Never trim stronger permissions or publish them.
+        let viewers = EmptyBaselineScope::InheritViewers {
+            destination: &project,
+            checkpoint: &request.checkpoint,
+        };
+        let inherit = CheckpointRestoreRequest {
+            access: AgentHistoryForkAccess::Inherit,
+            ..request.clone()
+        };
+        let group = store
+            .create_principal_group(&actor, None, "readers", &[])
+            .unwrap();
+        let source_rev = store.agent_get(&actor, &reference).unwrap().rev;
+        let result = store.checkpoint_restore_empty_baseline(
+            (&actor).into(),
+            &inherit,
+            &binding,
+            viewers,
+            "host:inherit",
+            "local",
+            || {
+                store
+                    .agent_access_set_ref(
+                        &actor,
+                        &reference,
+                        &group.reference,
+                        Some(crate::AgentPermissions {
+                            submit: true,
+                            ..crate::AgentPermissions::VIEW_ONLY
+                        }),
+                        source_rev,
+                    )
+                    .map(drop)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Denied(
+                "history import requires a View-only direct ACL"
+            ))
+        ));
+        let source_project = reference.rsplit_once("/a:").unwrap().0;
+        let retired = store
+            .checkpoint_create_history_only(&actor, &reference, None, "host:retire-source")
+            .unwrap();
+        let replay = || store.checkpoint_delete_host(&actor, source_project, &retired.id, "retire");
+        assert_eq!(replay().unwrap(), crate::CheckpointDeleteOutcome::Retired);
+        store.archive_workspace(&actor, None, &source.id).unwrap();
+        assert_eq!(
+            replay().unwrap(),
+            crate::CheckpointDeleteOutcome::PriorInvocation
+        );
+        assert!(matches!(
+            store.checkpoint_delete(&actor, &request.checkpoint),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.checkpoint_preflight_restore(&actor, &request),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.checkpoint_restore_baseline(
+                &actor,
+                &request,
+                &binding,
+                &[],
+                "host:restore",
+                "local"
+            ),
+            Err(Error::Denied(_))
+        ));
+        assert!(store
+            .agent_list(&actor, &project, None, 1)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .sandbox_list(&actor, &project, None, 1)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -3302,7 +3757,37 @@ mod tests {
                 "Applied restore cannot be abandoned"
             ))
             .is_err());
-        store.checkpoint_delete(&actor, &checkpoint).unwrap();
+        // A delayed health report cannot outlive its live checkpoint.
+        // Retirement in the inspection callback also requires that the
+        // Store release its connection before physical work.
+        let check = CheckpointRestoreRequest {
+            task: None,
+            ..request.clone()
+        };
+        let unused = temp.0.join("retention-check");
+        let check_layout = SessionBinding {
+            working_directory: unused.clone(),
+            tool_root: unused,
+            ..layout.clone()
+        };
+        let result = store.checkpoint_inspect_live_sources(
+            &actor,
+            &check,
+            &check_layout,
+            |_| Ok(()),
+            |selected, _| {
+                assert_eq!(selected, &anchors);
+                store.checkpoint_delete(&actor, &checkpoint)
+            },
+        );
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert_eq!(
+            store
+                .checkpoint_get_metadata(&actor, &checkpoint)
+                .unwrap()
+                .lifecycle,
+            CheckpointLifecycle::Retired
+        );
         assert!(store
             .checkpoint_prepare_restore(
                 &actor,
@@ -3447,6 +3932,10 @@ mod tests {
         assert_eq!(closed.sources, before.sources);
         assert!(store.sandbox_restore_preparation(&actor, &sandbox).is_err());
         assert_eq!(store.sandbox_close(&actor, &sandbox, None).unwrap(), closed);
+        let ack = store
+            .sandbox_close_host(&actor, &closed.project_ref, &sandbox, None, "close-ack")
+            .unwrap();
+        assert_eq!(ack.as_ref(), Some(&closed));
         assert!(store
             .sandbox_close(&actor, &sandbox, Some(before.rev))
             .is_err());
@@ -3694,6 +4183,12 @@ mod tests {
         drop(store);
         let store = SessionStore::open_with_sources(&temp.0, registry, limit).unwrap();
         assert_eq!(store.sandbox_get(&actor, &sandbox).unwrap(), released);
+        crate::event_read::tests::assert_sandbox_changes(
+            &store,
+            &actor,
+            &sandbox,
+            &[("lifecycle", closed.rev), ("sources", released.rev)],
+        );
         assert!(store.activate(&actor, &ids.session, &ids.branch).is_err());
         assert!(store.activate(&actor, &fresh.id, &fresh_branch.id).is_ok());
     }

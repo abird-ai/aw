@@ -73,15 +73,9 @@ impl Approval {
     }
 
     fn reconcile(&self, store: &SessionStore) -> Result<()> {
-        self.reconcile_protected(store, &[])
-    }
-
-    fn reconcile_protected(&self, store: &SessionStore, protected: &[&Path]) -> Result<()> {
         let c = &self.config;
         require_store_scope(store, &c.store_directory, &c.store_id, c.store_generation)?;
-        reconcile_retired_git(store, &c.manager, &c.checkpoint, |set| {
-            self.fence(set, protected)
-        })
+        reconcile_retired_git(store, &c.manager, &c.checkpoint, |set| self.fence(set, &[]))
     }
 
     fn fence(&self, set: &SourceSet, protected: &[&Path]) -> Result<Fence<'_>> {
@@ -132,23 +126,22 @@ pub(crate) fn reconcile_configured(
     store: &SessionStore,
     manager: &PrincipalId,
     path: &Path,
-    project: &str,
+    writer: (&str, u64),
     checkpoint: &str,
     protected: &[&Path],
+    admit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let retention = store.checkpoint_retention(manager, checkpoint, Some(writer))?;
     let approval = Approval::open(path, manager)?;
     let c = &approval.config;
     if c.checkpoint != checkpoint {
         return Err(Error::Denied("retention approval names another checkpoint"));
     }
     require_store_scope(store, &c.store_directory, &c.store_id, c.store_generation)?;
-    let snapshot = store.checkpoint_get_metadata(manager, checkpoint)?;
-    if snapshot.source_agent_ref.rsplit_once("/a:").map(|(p, _)| p) != Some(project) {
-        return Err(Error::Denied(
-            "cross-Project checkpoint retention unavailable",
-        ));
-    }
-    approval.reconcile_protected(store, protected)
+    aw_host::source_checkpoint::reconcile_preflighted_git(retention, |set| {
+        admit()?;
+        approval.fence(set, protected)
+    })
 }
 
 pub(crate) fn run(path: &Path) -> Result<u8> {
@@ -252,6 +245,10 @@ mod tests {
             destination_fingerprint: "0".repeat(64),
         };
         let (session, branch) = store.create(&actor, "fixture", layout(&initial)).unwrap();
+        let writer_epoch = store
+            .workspace_writer(&actor, None, &session.workspace_id)
+            .unwrap()
+            .writer_epoch;
         let info = store
             .agent_binding(&actor, &session.id, &branch.id)
             .unwrap();
@@ -363,6 +360,10 @@ mod tests {
         use aw::headless::{CheckpointCreatePort, CheckpointRestorePort};
         let construction_state = |store: &SessionStore| {
             std::sync::Arc::new(crate::StdioAgentStatePort {
+                writer_epoch: store
+                    .workspace_writer(&actor, None, &session.workspace_id)
+                    .unwrap()
+                    .writer_epoch,
                 store: store.clone(),
                 caller: actor.clone(),
                 current_project_ref: agent_before.project_ref.clone(),
@@ -490,8 +491,10 @@ mod tests {
         let metadata =
             Arc::new(crate::view_projection::SourceView::install(&definitions, file).unwrap());
         let sandbox_port = |store: &SessionStore, approval: bool| crate::StdioSandboxPort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
+            current_agent_ref: agent_ref.clone(),
             current_project_ref: project.clone(),
             source_metadata: approval.then(|| metadata.clone()),
         };
@@ -502,6 +505,7 @@ mod tests {
             |store: &SessionStore, approval: bool, method: &str, params: serde_json::Value| {
                 CheckpointReadPort::apply(
                     &crate::StdioAgentStatePort {
+                        writer_epoch,
                         store: store.clone(),
                         caller: actor.clone(),
                         current_project_ref: project.clone(),
@@ -517,6 +521,26 @@ mod tests {
         };
         let redacted = metadata_sandbox(&store, false, "sandbox_get").unwrap();
         assert!(redacted["sources"][0].get("source").is_none());
+        // Even with a live stdio lease, the native presentation seam
+        // receives only the public source kinds, never the approved identities.
+        {
+            let service = aw_host::Service::from_store(store.clone());
+            let context =
+                aw_host::CallContext::from_trusted_host(&actor, agent_ref, project).unwrap();
+            let target = aw_control::SandboxRef::new(&sandbox.canonical_ref).unwrap();
+            assert_eq!(
+                json!(service.sandboxes().get(&context, &target).unwrap()),
+                redacted
+            );
+            let public = get_checkpoint(&store, false, &fresh.id).unwrap();
+            assert_eq!(
+                json!(service.checkpoints().get(&context, &fresh.id).unwrap()),
+                public
+            );
+            assert!(public.get("created_by").is_none());
+            assert!(public["sources"][0].get("driver").is_none());
+            assert_eq!(public["sources"][0]["kind"], "git");
+        }
         let visible = metadata_sandbox(&store, true, "sandbox_sources_list").unwrap();
         assert_eq!(visible["sources"][0]["source"], binding_identity);
         assert_eq!(
@@ -689,6 +713,23 @@ mod tests {
             driver
                 .execute_capture(&prepared.sources().sources[0].prepared)
                 .unwrap();
+            // A completed Git effect cannot publish through a replacement writer.
+            let (local, epoch) =
+                crate::transfer_fixture_writer(store, &actor, &session.workspace_id);
+            store
+                .failover_workspace_writer(
+                    &actor,
+                    None,
+                    &session.workspace_id,
+                    epoch,
+                    &local,
+                    "fixture return",
+                )
+                .unwrap();
+            assert!(matches!(
+                prepared.revalidate(),
+                Err(Error::Conflict(reason)) if reason.starts_with("Workspace writer epoch changed")
+            ));
             prepared.mark_unknown().unwrap();
             candidate
         };
@@ -751,6 +792,56 @@ mod tests {
         )
         .is_err());
         let capture_candidate = interrupt_capture(&store, "fixture:abandon-capture");
+        // No private policy while the writer is away. On return, cleanup is
+        // eligible but a destination cannot publish under a replacement epoch.
+        let check_recovery_writer =
+            |store: &SessionStore,
+             path: &Path,
+             creates_destination: bool,
+             recover: &dyn Fn() -> Result<()>,
+             abandon: &dyn Fn() -> Result<()>| {
+                let _held = lock_private_approval(path).unwrap();
+                let (local, epoch) =
+                    crate::transfer_fixture_writer(store, &actor, &session.workspace_id);
+                for result in [recover(), abandon()] {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(Error::Denied(
+                                "this AwNode does not own the current Workspace writer epoch"
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                }
+                let writer = store
+                    .failover_workspace_writer(
+                        &actor,
+                        None,
+                        &session.workspace_id,
+                        epoch,
+                        &local,
+                        "restore local writer",
+                    )
+                    .unwrap();
+                if creates_destination {
+                    assert!(
+                        matches!(recover(), Err(Error::Conflict(s)) if s.starts_with("Workspace writer epoch changed"))
+                    );
+                }
+                assert!(matches!(
+                    abandon(),
+                    Err(Error::Conflict("host approval is busy"))
+                ));
+                writer.writer_epoch
+            };
+        check_recovery_writer(
+            &store,
+            &native_path,
+            false,
+            &|| invoke(&store, &approvals, "fixture:abandon-capture", true).map(drop),
+            &|| abandon_capture(&store, &approvals, "fixture:abandon-capture"),
+        );
         let private_ref = format!("refs/aw/checkpoints/{capture_candidate}/code");
         let original_oid = git(&executable, &repo, &["rev-parse", &private_ref]);
         assert!(store
@@ -1110,6 +1201,13 @@ mod tests {
                 |_, _, _| panic!("wrong cleanup layout reached provider")
             )
             .is_err());
+        let writer_epoch = check_recovery_writer(
+            &store,
+            &restore_path,
+            true,
+            &|| invoke_restore(&store, &restore_path, "fixture:abandon-restore", true).map(drop),
+            &|| abandon_restore(&store, &restore_path, "fixture:abandon-restore"),
+        );
         let changed = abandon_root.join("code/tracked");
         fs::write(&changed, b"independent edit").unwrap();
         assert!(abandon_restore(&store, &restore_path, "fixture:abandon-restore").is_err());
@@ -1125,6 +1223,17 @@ mod tests {
         assert_eq!(fs::read_dir(&abandon_root).unwrap().count(), 0);
         assert!(store.sandbox_get(&actor, &abandoned_sandbox).is_err());
         assert!(invoke_restore(&store, &restore_path, "fixture:abandon-restore", false).is_err());
+        // A rejected receipt is terminal even with explicit recovery. The
+        // absent private file must not mask that outcome.
+        assert!(matches!(
+            invoke_restore(
+                &store,
+                &root.join("absent-approval"),
+                "fixture:abandon-restore",
+                true
+            ),
+            Err(Error::Conflict(_))
+        ));
         assert!(store
             .checkpoint_replay_abandoned_captured_restore(
                 &actor,
@@ -1170,9 +1279,12 @@ mod tests {
             .unwrap();
         drop(file);
         use aw::headless::SourceRetention;
+        let admit = || Ok(());
         let retention_state = |store: &SessionStore| crate::StdioSandboxPort {
+            writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
+            current_agent_ref: agent_ref.clone(),
             current_project_ref: project.clone(),
             source_metadata: None,
         };
@@ -1186,30 +1298,37 @@ mod tests {
                 &retention_state(store),
                 &layout(&initial),
                 json!({"id":capture.id}),
+                admit,
             )
         };
-        assert!(
-            reconcile_checkpoint_rpc(&store).is_err(),
-            "live checkpoint is not cleanup authority"
-        );
-        assert!(
-            retention_approval
-                .reconcile(
-                    SourceRetention::Checkpoint,
-                    &retention_state(&store),
-                    &layout(&initial),
-                    json!({"id":fresh.id}),
-                )
-                .is_err(),
-            "independent approval names a different checkpoint"
-        );
         let approval = Approval::open(&path, &actor).unwrap();
+        assert!(
+            matches!(
+                reconcile_checkpoint_rpc(&store),
+                Err(Error::Conflict(
+                    "checkpoint retention cleanup requires retirement"
+                ))
+            ),
+            "live checkpoint must be refused before opening the held approval"
+        );
         assert!(Approval::open(&path, &actor).is_err());
         assert!(
             approval.reconcile(&store).is_err(),
             "live checkpoint must not release"
         );
         store.checkpoint_delete(&actor, &capture.id).unwrap();
+        assert!(matches!(
+            reconcile_checkpoint_rpc(&store),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        let mut stale = retention_state(&store);
+        stale.writer_epoch += 1;
+        assert!(matches!(
+            retention_approval.reconcile(
+                SourceRetention::Checkpoint, &stale, &layout(&initial), json!({"id":capture.id}), admit),
+            Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+        ));
+        drop(stale);
         assert_eq!(
             get_checkpoint(&store, true, &capture.id).unwrap()["sources"],
             json!([])
@@ -1226,6 +1345,7 @@ mod tests {
                 &retention_state(&store),
                 &layout(&repo),
                 json!({"id":capture.id}),
+                admit
             )
             .is_err());
         let controller_alias = root.join("controller-alias");
@@ -1236,6 +1356,7 @@ mod tests {
                 &retention_state(&store),
                 &layout(&controller_alias),
                 json!({"id":capture.id}),
+                admit
             )
             .is_err());
         let mut wrong_project = retention_state(&store);
@@ -1246,6 +1367,7 @@ mod tests {
                 &wrong_project,
                 &layout(&initial),
                 json!({"id":capture.id}),
+                admit
             )
             .is_err());
         drop(wrong_project);
@@ -1254,6 +1376,13 @@ mod tests {
             captured
         );
         // Reject a substituted approval before a new cleanup claim.
+        let mut wrong = config.clone();
+        wrong["checkpoint"] = json!(fresh.id);
+        fs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(matches!(
+            reconcile_checkpoint_rpc(&store),
+            Err(Error::Denied("retention approval names another checkpoint"))
+        ));
         let mut wrong = config.clone();
         wrong["repositories"][0]["repository_identity"] = json!([0, 0]);
         fs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
@@ -1301,6 +1430,12 @@ mod tests {
         );
         // Same resource operation is a factual no-op, with no second
         // physical inspection. The original approval remains necessary.
+        let held = lock_private_approval(&path).unwrap();
+        assert!(matches!(
+            reconcile_checkpoint_rpc(&store),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        drop(held);
         assert_eq!(
             reconcile_checkpoint_rpc(&store).unwrap(),
             json!({"status":"settled"})
@@ -1356,6 +1491,7 @@ mod tests {
                 &retention_state(store),
                 &layout(&initial),
                 json!({"ref":sandbox_ref,"rev":open_sandbox.rev+1}),
+                admit,
             )
         };
         let reconcile_sandbox = |store: &SessionStore| {
@@ -1380,6 +1516,7 @@ mod tests {
                 &retention_state(&store),
                 &layout(&destination),
                 json!({"ref":sandbox_ref,"rev":closed.rev}),
+                admit
             )
             .is_err());
         assert!(sandbox_retention_approval
@@ -1388,6 +1525,7 @@ mod tests {
                 &retention_state(&store),
                 &layout(&initial),
                 json!({"ref":sandbox_ref,"rev":closed.rev+1}),
+                admit
             )
             .is_err());
         assert!(sandbox_retention_approval
@@ -1396,6 +1534,7 @@ mod tests {
                 &retention_state(&store),
                 &layout(&initial),
                 json!({"ref":"/d:foreign/i:foreign/p:foreign/s:foreign","rev":closed.rev}),
+                admit
             )
             .is_err());
         let mut stale = sandbox_config.clone();
@@ -1545,8 +1684,13 @@ mod tests {
         assert_eq!(fs::read(&foreign).unwrap(), b"keep");
         fs::remove_file(foreign).unwrap();
         let sandbox_port = |store: &SessionStore| crate::StdioSandboxPort {
+            writer_epoch: store
+                .workspace_writer(&actor, None, &session.workspace_id)
+                .unwrap()
+                .writer_epoch,
             store: store.clone(),
             caller: actor.clone(),
+            current_agent_ref: agent_ref.clone(),
             current_project_ref: project.clone(),
             source_metadata: None,
         };
@@ -1559,17 +1703,19 @@ mod tests {
             .create_sandbox(
                 &sandbox_port(&store),
                 "cross-project",
-                json!({"from":"/d:foreign/i:foreign/p:foreign/s:foreign"})
+                json!({"from":"/d:foreign/i:foreign/p:foreign/s:foreign"}),
+                admit
             )
             .is_err());
         assert!(derive_approval
-            .create_sandbox(&sandbox_port(&store), "wrong-mode", json!({}))
+            .create_sandbox(&sandbox_port(&store), "wrong-mode", json!({}), admit)
             .is_err());
         let derived_rpc = derive_approval
             .create_sandbox(
                 &sandbox_port(&store),
                 "fixture-derive",
                 derive_params.clone(),
+                admit,
             )
             .unwrap();
         let child = derive(
@@ -1588,7 +1734,12 @@ mod tests {
         };
         assert_eq!(
             absent_derive
-                .create_sandbox(&sandbox_port(&store), "fixture-derive", derive_params)
+                .create_sandbox(
+                    &sandbox_port(&store),
+                    "fixture-derive",
+                    derive_params,
+                    || panic!("replay must not readmit the Actor")
+                )
                 .unwrap(),
             derived_rpc
         );
@@ -1719,7 +1870,8 @@ mod tests {
             .create_sandbox(
                 &sandbox_port(&store),
                 "fixture-derive-pending",
-                json!({"from":parent.canonical_ref})
+                json!({"from":parent.canonical_ref}),
+                admit
             )
             .is_err());
         let recovery_id = crate::source_construction_rpc::Operation::SandboxDerive
@@ -1738,6 +1890,13 @@ mod tests {
             serde_json::to_vec(&derive_config(&store, &discard_root)).unwrap(),
         )
         .unwrap();
+        check_recovery_writer(
+            &store,
+            &derive_path,
+            true,
+            &|| derive(&store, &derive_path, "fixture:derive-discard", true).map(drop),
+            &|| abandon_derive(&store, &derive_path, "fixture:derive-discard"),
+        );
         let changed = discard_root.join("code/tracked");
         fs::write(&changed, b"independent edit").unwrap();
         assert!(abandon_derive(&store, &derive_path, "fixture:derive-discard").is_err());
@@ -1859,11 +2018,17 @@ mod tests {
             .create_sandbox(
                 &sandbox_port(&store),
                 "foreign",
-                json!({"project":"/d:foreign/i:foreign/p:foreign"})
+                json!({"project":"/d:foreign/i:foreign/p:foreign"}),
+                admit
             )
             .is_err());
         let baseline_rpc = baseline_approval
-            .create_sandbox(&sandbox_port(&store), "fixture-baseline-create", json!({}))
+            .create_sandbox(
+                &sandbox_port(&store),
+                "fixture-baseline-create",
+                json!({}),
+                admit,
+            )
             .unwrap();
         let standalone = create_baseline(
             &store,
@@ -1884,7 +2049,8 @@ mod tests {
                 .create_sandbox(
                     &sandbox_port(&store),
                     "fixture-baseline-create",
-                    json!({"project":project})
+                    json!({"project":project}),
+                    admit
                 )
                 .unwrap(),
             baseline_rpc
@@ -1897,7 +2063,8 @@ mod tests {
             .create_sandbox(
                 &sandbox_port(&store),
                 "fixture-baseline-create",
-                json!({"from":parent.canonical_ref})
+                json!({"from":parent.canonical_ref}),
+                admit
             )
             .is_err());
         assert!(standalone.parent_sandbox_ref.is_none());
@@ -1993,6 +2160,16 @@ mod tests {
                 |_, _, _| panic!("changed baseline layout reached inspector")
             )
             .is_err());
+        // A pending baseline is not a pending derive, even at the same Project.
+        assert!(matches!(
+            derive(
+                &store,
+                &root.join("absent-approval"),
+                "fixture:baseline-pending",
+                true
+            ),
+            Err(Error::Conflict(_))
+        ));
         let mut wrong = pending_config.clone();
         wrong["baseline"]["anchors"][0]["identity"] = json!(head);
         fs::write(&baseline_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
@@ -2065,6 +2242,17 @@ mod tests {
         let empty = store
             .sandbox_create_fresh(&actor, project, &layout(&attach_root))
             .unwrap();
+        assert!(matches!(
+            absent_derive.create_sandbox(
+                &sandbox_port(&store),
+                "empty-parent",
+                json!({"from":empty.canonical_ref}),
+                admit
+            ),
+            Err(Error::Denied(
+                "effectful derivation requires nonempty all-required parent sources"
+            ))
+        ));
         let pending_empty = store
             .sandbox_create_fresh(&actor, project, &layout(&attach_pending_root))
             .unwrap();
@@ -2108,14 +2296,27 @@ mod tests {
         .is_err());
         fs::write(&attach_path, serde_json::to_vec(&config).unwrap()).unwrap();
         let held = lock_private_approval(&attach_path).unwrap();
-        assert!(attach(
-            &store,
-            &attach_path,
-            &empty.canonical_ref,
-            "fixture:attach",
-            false
-        )
-        .is_err());
+        let attempt = |recover| {
+            attach(
+                &store,
+                &attach_path,
+                &empty.canonical_ref,
+                "fixture:attach",
+                recover,
+            )
+        };
+        assert!(matches!(
+            attempt(false),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        assert!(matches!(
+            attempt(true),
+            Err(Error::Denied("original source preparation unavailable"))
+        ));
+        assert!(matches!(
+            abandon_attach(&store, &attach_path, &empty.canonical_ref, "fixture:attach"),
+            Err(Error::Denied("original attachment unavailable"))
+        ));
         drop(held);
         let foreign = attach_root.join("foreign");
         fs::write(&foreign, b"keep").unwrap();
@@ -2170,6 +2371,39 @@ mod tests {
                 prepared.mark_unknown().unwrap();
             };
         interrupt_attach(&store, &empty, "fixture:attach-abandon");
+        // A new ID cannot step over a reserved first-source layout. Only
+        // inspection of the original operation should need private policy.
+        let held = lock_private_approval(&attach_path).unwrap();
+        let attempt = |id, recover| attach(&store, &attach_path, &empty.canonical_ref, id, recover);
+        assert!(matches!(
+            attempt("fixture:attach", false),
+            Err(Error::Conflict(
+                "source mutation is active or requires reconciliation"
+            ))
+        ));
+        assert!(matches!(
+            attempt("fixture:attach-abandon", false),
+            Err(Error::Conflict("source construction is non-retryable"))
+        ));
+        assert!(matches!(
+            attempt("fixture:attach-abandon", true),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        drop(held);
+        check_recovery_writer(
+            &store,
+            &attach_path,
+            true,
+            &|| attempt("fixture:attach-abandon", true).map(drop),
+            &|| {
+                abandon_attach(
+                    &store,
+                    &attach_path,
+                    &empty.canonical_ref,
+                    "fixture:attach-abandon",
+                )
+            },
+        );
         let edited = attach_root.join("code/tracked");
         fs::write(&edited, b"independent edit").unwrap();
         assert!(abandon_attach(
@@ -2242,9 +2476,23 @@ mod tests {
             .unwrap(),
             attached
         );
-        assert!(
-            abandon_attach(&store, &attach_path, &empty.canonical_ref, "fixture:attach").is_err()
-        );
+        let held = lock_private_approval(&attach_path).unwrap();
+        assert!(matches!(
+            abandon_attach(&store, &attach_path, &empty.canonical_ref, "fixture:attach"),
+            Err(Error::Conflict("published attachment cannot be abandoned"))
+        ));
+        // Offline even a published request still needs its exact anchor and CAS.
+        assert!(matches!(
+            attach(
+                &store,
+                &attach_path,
+                &empty.canonical_ref,
+                "fixture:attach",
+                true
+            ),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        drop(held);
 
         interrupt_attach(&store, &pending_empty, "fixture:attach-pending");
         let mut wrong = anchor.clone();
@@ -2515,6 +2763,51 @@ mod tests {
             prepared.mark_unknown().unwrap();
         };
         interrupt_replacement(&store, &attached, "fixture:replace-abandon", false);
+        let held = lock_private_approval(&replacement_path).unwrap();
+        assert!(matches!(
+            attach(
+                &store,
+                &replacement_path,
+                &attached.canonical_ref,
+                "fixture:replace-abandon",
+                true
+            ),
+            Err(Error::Conflict("attachment request differs from original"))
+        ));
+        assert!(matches!(
+            replace(
+                &store,
+                &replacement_path,
+                &attached.canonical_ref,
+                "fixture:replace-abandon",
+                Continue
+            ),
+            Err(Error::Conflict("host approval is busy"))
+        ));
+        drop(held);
+        check_recovery_writer(
+            &store,
+            &replacement_path,
+            true,
+            &|| {
+                replace(
+                    &store,
+                    &replacement_path,
+                    &attached.canonical_ref,
+                    "fixture:replace-abandon",
+                    Continue,
+                )
+                .map(drop)
+            },
+            &|| {
+                abandon_replacement(
+                    &store,
+                    &replacement_path,
+                    &attached.canonical_ref,
+                    "fixture:replace-abandon",
+                )
+            },
+        );
         let mut permitted = config.clone();
         permitted["allow_continuation"] = json!(true);
         fs::write(&replacement_path, serde_json::to_vec(&permitted).unwrap()).unwrap();
@@ -3113,7 +3406,7 @@ mod tests {
                 project,
                 &layout(&initial),
             )?
-            .apply(store, &actor, project, id, params.clone())
+            .apply(&sandbox_port(store), id, params.clone(), admit)
         };
         let add_params = json!({
             "ref":bound.canonical_ref,"rev":bound_replaced.rev,"name":data_name,
@@ -3669,5 +3962,81 @@ mod tests {
             .unwrap()
             .reconcile(&store)
             .unwrap();
+
+        // Move only the disposable Store's writer. Fresh requests must fail
+        // before the missing file or driver; replay needs neither writer.
+        crate::transfer_fixture_writer(&store, &actor, &session.workspace_id);
+        let missing = root.join("absent-approval");
+        for error in [
+            invoke_restore(&store, &missing, "fixture:no-writer", false).unwrap_err(),
+            create_baseline(&store, &missing, "fixture:no-writer", false).unwrap_err(),
+            derive(&store, &missing, "fixture:no-writer-derive", false).unwrap_err(),
+            attach(
+                &store,
+                &missing,
+                &empty.canonical_ref,
+                "fixture:no-writer-attach",
+                false,
+            )
+            .unwrap_err(),
+            replace(
+                &store,
+                &missing,
+                &empty.canonical_ref,
+                "fixture:no-writer-replace",
+                Fresh,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    Error::Denied("this AwNode does not own the current Workspace writer epoch")
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            attach(
+                &store,
+                &attach_path,
+                &empty.canonical_ref,
+                "fixture:attach",
+                true
+            )
+            .unwrap()
+            .rev,
+            reattached.rev
+        );
+        abandon_replacement(
+            &store,
+            &replacement_path,
+            &empty.canonical_ref,
+            "fixture:replace-abandon",
+        )
+        .unwrap();
+        assert_eq!(
+            invoke_restore(
+                &store,
+                &missing,
+                "rpc:stdio:checkpoint-restore:fixture-restore",
+                false
+            )
+            .unwrap()
+            .agent
+            .canonical_ref,
+            published.agent.canonical_ref
+        );
+        assert_eq!(
+            derive(
+                &store,
+                &missing,
+                "rpc:stdio:sandbox-create:fixture-derive",
+                false
+            )
+            .unwrap()
+            .canonical_ref,
+            child.canonical_ref
+        );
     }
 }

@@ -75,13 +75,26 @@ impl Reader {
     /// projection. It returns no history and does not relax strict read fences.
     /// Tree authorization conservatively checks all derived/source releases.
     pub fn authorize(&self, target: &Target) -> Result<()> {
+        self.authorized_title(target).map(drop)
+    }
+
+    /// Refresh the displayed title under the same live-view authorization.
+    pub fn authorized_title(&self, target: &Target) -> Result<String> {
         self.check_store(target)?;
         self.check_local(target)?;
         let branches = self.store.branches(&self.actor, &target.session_id)?;
         if !branches.iter().any(|branch| branch.id == target.branch_id) {
             return Err(Error::Denied("Agent view branch is unavailable"));
         }
-        self.check_store(target)
+        self.title(target)
+    }
+
+    fn title(&self, target: &Target) -> Result<String> {
+        let agent =
+            self.store
+                .branch_agent_snapshot(&self.actor, &target.session_id, &target.branch_id)?;
+        self.check_store(target)?;
+        Ok(crate::terminal::safe_text(&agent.title))
     }
 
     /// Every refresh rechecks current policy even when head/revision is equal.
@@ -92,7 +105,7 @@ impl Reader {
         let view =
             self.store
                 .read_branch_view(&self.actor, &target.session_id, &target.branch_id)?;
-        self.check_store(target)?;
+        let title = self.title(target)?;
         let mut turns = view.history.turns;
         for turn in &mut turns {
             turn.prompt = crate::terminal::safe_text(&turn.prompt);
@@ -120,7 +133,6 @@ impl Reader {
         for block in &mut context_blocks {
             block.text = crate::terminal::safe_text(&block.text);
         }
-        let title = crate::terminal::safe_text(&view.session.title);
         let branch_name = crate::terminal::safe_text(&view.branch.name);
         let retained_bytes = serde_json::to_vec(&(
             &target.store_id,
@@ -316,8 +328,36 @@ mod tests {
             .grant(&owner.actor, &target.session_id, &member, Some(false))
             .unwrap();
         let reader = Reader::new(owner.store.clone(), member.clone()).unwrap();
+        // Legacy Session membership alone does not disclose the Agent.
+        assert!(reader.read(&target).is_err());
+        assert!(reader.authorize(&target).is_err());
+        let original = owner
+            .store
+            .branch_agent_snapshot(&owner.actor, &target.session_id, &target.branch_id)
+            .unwrap();
+        let rev = owner
+            .store
+            .set_agent_collaboration_access(
+                &owner.actor,
+                &target.session_id,
+                &target.branch_id,
+                &member,
+                aw_store::SessionParticipationPermissions::VIEW_ONLY,
+                original.rev,
+            )
+            .unwrap();
         let before = reader.read(&target).unwrap();
-        reader.authorize(&target).unwrap();
+        owner
+            .store
+            .agent_edit(
+                &owner.actor,
+                &original.canonical_ref,
+                rev,
+                "New Agent title",
+            )
+            .unwrap();
+        assert_eq!(reader.authorized_title(&target).unwrap(), "New Agent title");
+        assert_eq!(reader.read(&target).unwrap().title, "New Agent title");
         owner
             .store
             .grant(&owner.actor, &target.session_id, &member, None)

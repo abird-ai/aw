@@ -60,6 +60,7 @@ pub struct Snapshot {
     pub session: Option<String>,
     pub branch_id: Option<String>,
     pub session_title: Option<String>,
+    pub title_target: Option<Arc<aw_store::AgentSnapshot>>,
     pub branch: String,
     pub model: String,
     pub profile: String,
@@ -107,6 +108,7 @@ impl Snapshot {
             session: None,
             branch_id: None,
             session_title: None,
+            title_target: None,
             branch: "main".into(),
             model: host
                 .settings
@@ -207,7 +209,7 @@ pub enum Command {
     },
     Switch(String),
     New,
-    Title(String),
+    Title(Arc<aw_store::AgentSnapshot>, crate::TitleEdit),
     SetSessionsArchived {
         sessions: Vec<String>,
         archived: bool,
@@ -220,7 +222,6 @@ pub enum Command {
     Model(String),
     Think(aw::config::ReasoningEffort),
     Side(String),
-    GenerateTitle,
     PersistUiWake,
     Acknowledge(String),
     GitIndex(super::git::IndexRequest),
@@ -510,8 +511,14 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
     if let Ok(mut published) = view.branch_reader.lock() {
         *published = reader;
     }
+    let title_target = match (&host.persistent, &current) {
+        (Some(p), Some(Ok(_))) => p.agent_snapshot().ok().map(Arc::new),
+        _ => None,
+    };
     let agent_root = host.tools.root.canonicalize().ok();
     view.change(|s| {
+        s.session_title = title_target.as_ref().map(|target| target.title.clone());
+        s.title_target = title_target;
         s.store_id = store_id;
         s.model = host
             .settings
@@ -538,7 +545,6 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         if let Some(Ok(v)) = &current {
             s.session = Some(v.session.id.clone());
             s.branch_id = Some(v.branch.id.clone());
-            s.session_title = Some(v.session.title.clone());
             s.branch = v.branch.name.clone();
             if host.agent.is_none() {
                 s.turns = Arc::new(v.history.turns.clone());
@@ -558,7 +564,6 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         if host.persistent.is_none() {
             s.branch_id = None;
             s.session = None;
-            s.session_title = None;
             s.branch = "memory / main".into();
         }
         if s.event_rail
@@ -884,13 +889,18 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             });
             refresh(host, view, true);
         }
-        Command::Title(title) => {
-            let info = host.stored()?.set_title(&title)?;
+        Command::Title(target, edit) => {
+            if matches!(edit, crate::TitleEdit::Generate) {
+                view.change(|s| {
+                    s.busy = true;
+                    s.turn_started = Some(std::time::Instant::now());
+                    s.status = "Generating Agent title · tool-free".into();
+                });
+            }
+            let title = host.edit_title(&target, edit)?;
             view.change(|s| {
-                s.session_title = Some(info.title.clone());
-                s.status = format!("Agent title set: {}", info.title);
+                s.status = format!("Agent title set: {}", crate::terminal::safe_text(&title))
             });
-            refresh(host, view, true);
         }
         Command::SetSessionsArchived { sessions, archived } => {
             if sessions.is_empty() {
@@ -991,30 +1001,13 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.status = "Running BTW · tool-free and out-of-band".into();
             });
             let prompt = aw::presentation::side_prompt(&question);
-            let answer = host.auxiliary_inference(aw_agent_core::AuxiliaryKind::Side, &prompt)?;
+            let answer = host.side_inference(&prompt)?;
             view.change(|s| {
                 s.auxiliary_output = Some(aw::presentation::safe_text(&answer));
                 s.status = "BTW answer completed · not added to Agent history".into();
             });
         }
         Command::PersistUiWake => {}
-        Command::GenerateTitle => {
-            view.change(|s| {
-                s.busy = true;
-                s.turn_started = Some(std::time::Instant::now());
-                s.status = "Generating Agent title · tool-free".into();
-            });
-            let generated = host.auxiliary_inference(
-                aw_agent_core::AuxiliaryKind::Title,
-                "Generate a concise title for this Agent session from the conversation context. Return only the title, with no quotes, prefix, markdown, or explanation. Keep it under 100 characters.",
-            )?;
-            let title = crate::tui::commands::normalize_generated_title(&generated)?;
-            let info = host.stored()?.set_title(&title)?;
-            view.change(|s| {
-                s.session_title = Some(info.title.clone());
-                s.status = format!("Generated Agent title: {}", info.title);
-            });
-        }
         Command::Acknowledge(note) => {
             host.ensure(false, "Inspection acknowledgement")?;
             if host.runtime.is_none() {
@@ -1211,7 +1204,31 @@ mod branch_reader_tests {
             assert!(host.persistent.is_none() && host.agent.is_none());
             host.resume_session(&session_id, &branch_id).unwrap();
             host.ensure(false, "Existing Agent").unwrap();
+            refresh(&mut host, &view, false);
+            let original = view.snapshot().title_target.unwrap();
+            execute(
+                &mut host,
+                &view,
+                Command::Title(original.clone(), crate::TitleEdit::Set("Agent only".into())),
+            )
+            .unwrap();
+            refresh(&mut host, &view, false);
+            assert_eq!(view.snapshot().session_title.as_deref(), Some("Agent only"));
+            assert_eq!(reader.read(&target).unwrap().title, "Agent only");
+            assert!(execute(
+                &mut host,
+                &view,
+                Command::Title(original, crate::TitleEdit::Generate)
+            )
+            .is_err());
+            let selected = view.snapshot().title_target.unwrap();
             execute(&mut host, &view, Command::New).unwrap();
+            assert!(execute(
+                &mut host,
+                &view,
+                Command::Title(selected, crate::TitleEdit::Set("misdirected".into()))
+            )
+            .is_err());
             assert_ne!(
                 host.persistent.as_ref().unwrap().handle.session_id(),
                 session_id
@@ -1237,6 +1254,11 @@ mod branch_reader_tests {
             let actor = aw::sessions::actor(&host.context, false).unwrap();
             assert_eq!(host.sqlite_store().unwrap().list(&actor).unwrap().len(), 1);
             host.ensure(false, "Explicit first Agent").unwrap();
+            refresh(&mut host, &view, false);
+            assert_eq!(
+                view.snapshot().session_title.as_deref(),
+                Some("Explicit first Agent")
+            );
             assert_ne!(
                 host.persistent.as_ref().unwrap().handle.session_id(),
                 old_session

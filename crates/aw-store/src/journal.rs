@@ -1817,36 +1817,34 @@ impl SessionHandle {
                         context::ModelContextScope::Admitted,
                     )?;
                 }
-                if matches!(&entry, JournalEntry::AuthoritySegmentStarted { .. }) {
-                    match segment.boundary {
-                        AuthorityBoundaryKind::Input => {
-                            participant_segment_input_in(
-                                &tx,
-                                crate::agent_owner::AgentKey::new(&self.session, &branch.id),
-                                &run,
-                                turn_id,
-                                admitted_epoch,
-                                segment,
-                            )?;
-                        }
-                        AuthorityBoundaryKind::Steer | AuthorityBoundaryKind::Interrupt => {
-                            crate::actor_authority_steer::require_accepted_segment_in(
-                                &tx,
-                                &self.session,
-                                &branch.id,
-                                turn_id,
-                                segment,
-                            )?;
-                        }
-                    }
+                if matches!(&entry, JournalEntry::AuthoritySegmentStarted { .. })
+                    && segment.boundary == AuthorityBoundaryKind::Input
+                {
+                    participant_segment_input_in(
+                        &tx,
+                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                        &run,
+                        turn_id,
+                        admitted_epoch,
+                        segment,
+                    )?;
                 }
             } else if actor != self.actor {
-                // The owner-bound participant path must never fall back to
-                // an unpinned legacy segment. Separate same-actor legacy
-                // journal routes retain their existing contract.
                 return Err(Error::Denied(
                     "participant journal effect requires exact Agent access evidence",
                 ));
+            }
+            if let JournalEntry::AuthoritySegmentStarted { segment } = &entry {
+                if segment.boundary != AuthorityBoundaryKind::Input {
+                    crate::actor_authority_steer::require_accepted_segment_in(
+                        &tx,
+                        &self.session,
+                        &branch.id,
+                        turn_id,
+                        admitted_epoch,
+                        segment,
+                    )?;
+                }
             }
             if let Some(source) = source.as_ref() {
                 source.require_in(&tx, &actor, &self.session, &branch.id, false)?;
@@ -3087,7 +3085,7 @@ fn phase34_after_result_commit_crash_hook() {
 fn phase34_after_result_commit_crash_hook() {}
 
 /// Read the original receipt projection under the same settlement transaction.
-fn original_run_receipts(
+pub(crate) fn original_run_receipts(
     c: &Connection,
     run: &str,
 ) -> Result<aw_agent_core::journal::OriginalRunReceipts> {
@@ -3231,8 +3229,7 @@ fn validate_original_context_projection(
                         crate::AuthoritySteerState::Accepted | crate::AuthoritySteerState::Applied
                     )
                     || fact.payload_sha256 != payload_sha256
-                    || fact.segment_ordinal != Some(segment.ordinal)
-                    || fact.segment_fingerprint != Some(segment.fingerprint)
+                    || !fact.matches_segment(segment)?
                 {
                     return Err(Error::Denied(
                         "same-Turn User context differs from steer custody/segment evidence",

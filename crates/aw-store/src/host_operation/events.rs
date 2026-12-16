@@ -17,15 +17,51 @@ struct TurnInput {
     data_digest: String,
 }
 
+/// A host-selected automatic recipient. Selection alone grants no delivery.
+/// Existing references must already belong to this Store. A live selection
+/// is persisted only with an effective subscription change.
+pub enum EventWake {
+    Existing(String),
+    Selected {
+        admission: Box<crate::AgentJobWakeAdmission>,
+        writer_epoch: u64,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+struct SubscriptionSelection {
+    scope: StoreScope,
+    writer_epoch: u64,
+    access: [u8; 32],
+}
+
+impl SubscriptionSelection {
+    fn capture(
+        c: &Connection,
+        caller: &PrincipalId,
+        recipient: agent_owner::AgentKey<'_>,
+    ) -> Result<Self> {
+        let (access, _) = crate::event_subscription::authorize_management(c, caller, recipient)?;
+        let writer =
+            crate::workspace_writer::require_workspace_writer_for_session(c, recipient.session)?;
+        Ok(Self {
+            scope: StoreScope::load(c)?,
+            writer_epoch: writer.writer_epoch,
+            access: access.access_generation,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SubscriptionAuthority<'a> {
+    Routed(&'a SubscriptionSelection, Option<&'a EventWake>),
     Host,
     Wake(&'a str),
     DirectoryWatch(&'a [u8; 32]),
 }
 
 enum Change<'a> {
-    Typed(typed::PublicationCall<'a>),
+    Typed(&'a dyn typed::PublicationCall),
     Subscribe(&'a SubscribeEventsRequest, SubscriptionAuthority<'a>),
     Publish(
         &'a EventSubject,
@@ -50,7 +86,7 @@ fn publication_fingerprint(subject: &EventSubject, input: Option<&TurnInput>) ->
 impl<'a> Change<'a> {
     fn identity(&self) -> (HostOperationKind, &'a str, String) {
         match self {
-            Self::Typed(call) => call.identity(),
+            Self::Typed(call) => (*call).identity(),
             Self::Subscribe(req, _) => (
                 HostOperationKind::EventsSubscribe,
                 req.recipient_ref.as_str(),
@@ -84,37 +120,79 @@ impl<'a> Change<'a> {
         match self {
             Self::Typed(call) => call.apply(tx),
             Self::Subscribe(req, authority) => {
-                let update = match authority {
-                    SubscriptionAuthority::Wake(wake) => {
+                let recipient = req.recipient_ref.as_str();
+                let subscribe = |wake: Option<&str>| {
+                    if let Some(reference) = wake {
                         SessionStore::subscribe_events_with_wake_in(
                             tx,
                             caller,
                             req.subject.as_str(),
-                            req.recipient_ref.as_str(),
+                            recipient,
                             req.enabled,
                             req.once,
-                            wake,
+                            reference,
+                        )
+                    } else {
+                        SessionStore::subscribe_events_in(
+                            tx,
+                            caller,
+                            req.subject.as_str(),
+                            recipient,
+                            req.enabled,
+                            req.once,
                         )
                     }
+                };
+                let update = match authority {
+                    SubscriptionAuthority::Host => subscribe(None),
+                    SubscriptionAuthority::Wake(reference) => subscribe(Some(reference)),
                     SubscriptionAuthority::DirectoryWatch(_) => {
                         SessionStore::subscribe_events_with_authority_in(
                             tx,
                             caller,
                             req.subject.as_str(),
-                            req.recipient_ref.as_str(),
+                            recipient,
                             req.enabled,
                             req.once,
                             crate::event_subscription::DIRECTORY_WATCH_AUTHORITY,
                         )
                     }
-                    SubscriptionAuthority::Host => SessionStore::subscribe_events_in(
-                        tx,
-                        caller,
-                        req.subject.as_str(),
-                        req.recipient_ref.as_str(),
-                        req.enabled,
-                        req.once,
-                    ),
+                    SubscriptionAuthority::Routed(selection, wake) => {
+                        if SubscriptionSelection::capture(tx, caller, target)? != *selection {
+                            return Err(Error::Conflict(
+                                "Event recipient changed during wake selection",
+                            ));
+                        }
+                        match wake {
+                            Some(EventWake::Selected {
+                                admission,
+                                writer_epoch,
+                            }) => {
+                                crate::workspace_writer::require_epoch(
+                                    selection.writer_epoch,
+                                    *writer_epoch,
+                                )?;
+                                crate::event_subscription::require_subscription_wake(
+                                    admission, caller, recipient,
+                                )?;
+                                let update = SessionStore::subscribe_events_with_authority_in(
+                                    tx,
+                                    caller,
+                                    req.subject.as_str(),
+                                    recipient,
+                                    req.enabled,
+                                    req.once,
+                                    &admission.authority_ref,
+                                )?;
+                                if update.changed {
+                                    SessionStore::store_wake_admission_in(tx, admission)?;
+                                }
+                                Ok(update)
+                            }
+                            Some(EventWake::Existing(reference)) => subscribe(Some(reference)),
+                            None => subscribe(None),
+                        }
+                    }
                 }?;
                 Ok(Fact::Subscribe(SubscriptionUpdate {
                     subscription: req.clone(),
@@ -283,41 +361,94 @@ impl Fact {
 const APPLIED: &str = "events.host.applied";
 
 impl SessionStore {
-    pub fn host_events_subscribe(
+    /// Resolve automatic delivery outside the Store lock and only after
+    /// checking for a previously committed subscription. The commit repeats
+    /// the receipt check in case a same-key caller won during selection.
+    pub fn host_events_subscribe_routed(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: crate::AgentStateOrigin<'_>,
+        key: &str,
+        request: &SubscribeEventsRequest,
+        select: impl FnOnce() -> Result<Option<EventWake>>,
+    ) -> Result<SubscriptionUpdate> {
+        use std::ops::ControlFlow;
+        let admission = self.read_agent_snapshot(|tx| {
+            if let Some((session, locator)) = origin_locator_in(tx, caller, origin.reference, key)?
+            {
+                locator.authorize_conflict_in(tx, caller, &session)?;
+                if locator.kind == HostOperationKind::EventsSubscribe {
+                    if let Fact::Subscribe(update) =
+                        read_in(tx, caller, &session, &locator, Some(false))?
+                    {
+                        if update.subscription == *request {
+                            return Ok(ControlFlow::Break(update));
+                        }
+                    }
+                }
+                return Err(Error::Conflict(
+                    "host operation key was reused with changed semantics",
+                ));
+            }
+            origin.authorize_in(tx, caller)?;
+            let (session, branch) = agent_owner::key_for_ref(tx, request.recipient_ref.as_str())?;
+            let recipient = agent_owner::AgentKey::new(&session, &branch);
+            SubscriptionSelection::capture(tx, caller, recipient).map(ControlFlow::Continue)
+        })?;
+        let selection = match admission {
+            ControlFlow::Continue(selection) => selection,
+            ControlFlow::Break(replay) => return Ok(replay),
+        };
+        let wake = select()?;
+        if !request.enabled && wake.is_some() {
+            return Err(Error::Denied(
+                "disabled Event subscription cannot issue a wake",
+            ));
+        }
+        self.update_subscription(
+            caller,
+            origin,
+            key,
+            request,
+            SubscriptionAuthority::Routed(&selection, wake.as_ref()),
+        )
+    }
+
+    pub fn host_events_subscribe<'a>(
+        &self,
+        caller: &PrincipalId,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         key: &str,
         request: &SubscribeEventsRequest,
     ) -> Result<SubscriptionUpdate> {
-        self.host_events_subscribe_with_wake(caller, origin_ref, key, request, None)
+        self.host_events_subscribe_with_wake(caller, origin, key, request, None)
     }
 
     /// A model subscription may carry the invocation's exact, host-issued wake grant.
-    pub fn host_events_subscribe_with_wake(
+    pub fn host_events_subscribe_with_wake<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         key: &str,
         request: &SubscribeEventsRequest,
         wake: Option<&str>,
     ) -> Result<SubscriptionUpdate> {
         let authority = wake.map_or(SubscriptionAuthority::Host, SubscriptionAuthority::Wake);
-        self.update_subscription(caller, origin_ref, key, request, authority)
+        self.update_subscription(caller, origin.into(), key, request, authority)
     }
 
     /// Native watch owner holds the original file grant until receipt and rule commit.
-    pub fn subscribe_directory_watch(
+    pub fn subscribe_directory_watch<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         key: &str,
         request: &SubscribeEventsRequest,
         binding: &[u8; 32],
     ) -> Result<SubscriptionUpdate> {
         self.update_subscription(
             caller,
-            origin_ref,
+            origin.into(),
             key,
             request,
             SubscriptionAuthority::DirectoryWatch(binding),
@@ -327,39 +458,46 @@ impl SessionStore {
     fn update_subscription(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: crate::AgentStateOrigin<'_>,
         key: &str,
         request: &SubscribeEventsRequest,
         authority: SubscriptionAuthority<'_>,
     ) -> Result<SubscriptionUpdate> {
-        match self.apply_event_change(
-            caller,
-            origin_ref,
-            key,
-            Change::Subscribe(request, authority),
-        )? {
-            Fact::Subscribe(update) => Ok(update),
+        match self.apply_event_change(caller, origin, key, Change::Subscribe(request, authority))? {
+            (Fact::Subscribe(update), _) => Ok(update),
             _ => Err(Error::Storage("invalid Event subscription receipt")),
         }
     }
 
-    pub fn host_events_publish(
+    pub fn host_events_publish<'a>(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
         key: &str,
         request: &PublishEventRequest,
     ) -> Result<EventPublication> {
+        self.host_events_publish_with_status(caller, origin.into(), key, request)
+            .map(|(marker, _)| marker)
+    }
+
+    /// Only a newly emitted Event needs a live delivery notification.
+    pub fn host_events_publish_with_status(
+        &self,
+        caller: &PrincipalId,
+        origin: crate::AgentStateOrigin<'_>,
+        key: &str,
+        request: &PublishEventRequest,
+    ) -> Result<(EventPublication, bool)> {
         request
             .validate()
             .map_err(|_| Error::Protocol("invalid custom Event marker"))?;
         match self.apply_event_change(
             caller,
-            origin_ref,
+            origin,
             key,
             Change::Publish(&request.subject, None),
         )? {
-            Fact::Publish(publication) => Ok(publication.marker()),
+            (Fact::Publish(publication), fresh) => Ok((publication.marker(), fresh)),
             _ => Err(Error::Storage("invalid Event publication receipt")),
         }
     }
@@ -374,6 +512,19 @@ impl SessionStore {
         event: &str,
         data: Option<&serde_json::Value>,
     ) -> Result<EventPublishOutcome> {
+        self.model_events_publish_with_status(caller, origin_ref, key, turn, event, data)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub fn model_events_publish_with_status(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        key: &str,
+        turn: u64,
+        event: &str,
+        data: Option<&serde_json::Value>,
+    ) -> Result<(EventPublishOutcome, bool)> {
         let subject = EventSubject::from_resource_ref(origin_ref, event)
             .map_err(|_| Error::Protocol("invalid custom Event subject"))?;
         PublishEventRequest {
@@ -392,11 +543,11 @@ impl SessionStore {
         };
         match self.apply_event_change(
             caller,
-            origin_ref,
+            origin_ref.into(),
             key,
             Change::Publish(&subject, Some((input, data))),
         )? {
-            Fact::Publish(publication) => Ok(publication.outcome),
+            (Fact::Publish(publication), fresh) => Ok((publication.outcome, fresh)),
             _ => Err(Error::Storage("invalid Event publication receipt")),
         }
     }
@@ -404,10 +555,11 @@ impl SessionStore {
     fn apply_event_change(
         &self,
         caller: &PrincipalId,
-        origin_ref: &str,
+        origin: crate::AgentStateOrigin<'_>,
         key: &str,
         change: Change<'_>,
-    ) -> Result<Fact> {
+    ) -> Result<(Fact, bool)> {
+        let origin_ref = origin.reference;
         canonical_target(origin_ref, false)?;
         let (kind, target, fingerprint) = change.identity();
         let mut connection = self.connection()?;
@@ -465,19 +617,22 @@ impl SessionStore {
                 Some(settled_watch_enable.is_some()),
             )?;
             if let Some(call) = typed {
-                call.authorize(&tx)?;
+                call.authorize(&tx, true)?;
                 call.commit(tx)?;
             } else {
                 db(tx.commit())?;
             }
-            return Ok(fact);
+            return Ok((fact, false));
         }
 
+        if let Some(epoch) = origin.writer_epoch {
+            crate::workspace_writer::verify_writer_epoch_for_session(&tx, &origin_session, epoch)?;
+        }
         if settled_watch_enable == Some(true) {
             return Err(Error::Conflict("directory watch has settled"));
         }
         if let Some(call) = typed {
-            call.authorize(&tx)?;
+            call.authorize(&tx, false)?;
         }
         let fact = change.apply(
             &tx,
@@ -504,11 +659,11 @@ impl SessionStore {
         } else {
             db(tx.commit())?;
         }
-        if matches!(&fact, Fact::Publish(p) if matches!(p.outcome, EventPublishOutcome::Published(_)))
-        {
+        let published = matches!(&fact, Fact::Publish(p) if matches!(p.outcome, EventPublishOutcome::Published(_)));
+        if published {
             self.signal_event_wake();
         }
-        Ok(fact)
+        Ok((fact, published))
     }
 }
 

@@ -100,6 +100,7 @@ pub struct Control<R: ?Sized> {
     caller: PrincipalId,
     origin_agent_ref: AgentRef,
     origin_project_ref: String,
+    state_writer_epoch: Option<u64>,
     runtime: Arc<R>,
     finite_jobs: Option<Arc<dyn super::execution::FiniteJobsRuntime>>,
     creator: Option<Arc<dyn AgentCreator>>,
@@ -128,6 +129,7 @@ impl<R: ?Sized> Clone for Control<R> {
             caller: self.caller.clone(),
             origin_agent_ref: self.origin_agent_ref.clone(),
             origin_project_ref: self.origin_project_ref.clone(),
+            state_writer_epoch: self.state_writer_epoch,
             runtime: self.runtime.clone(),
             finite_jobs: self.finite_jobs.clone(),
             creator: self.creator.clone(),
@@ -175,6 +177,7 @@ where
             caller,
             origin_agent_ref,
             origin_project_ref,
+            state_writer_epoch: None,
             runtime,
             finite_jobs,
             creator: None,
@@ -302,13 +305,17 @@ where
     /// origin. It owns provider selection and activation; neither is supplied by
     /// wire fields. Creation is advertised only after this capability is bound.
     pub fn with_creator(mut self, creator: Arc<dyn AgentCreator>) -> Result<Self> {
+        let epoch = creator.origin_writer_epoch();
         if creator.caller() != &self.caller
             || creator.current_agent_ref() != self.origin_agent_ref.as_str()
+            || ((self.state_writer_epoch.is_some() || self.closer.is_some())
+                && epoch != self.state_writer_epoch)
         {
             return Err(Error::Denied(
                 "Agent creator binding differs from control origin",
             ));
         }
+        self.state_writer_epoch = epoch;
         self.creator = Some(creator);
         Ok(self)
     }
@@ -374,6 +381,15 @@ where
                 "Agent closer binding differs from control origin",
             ));
         }
+        let epoch = closer.origin_writer_epoch();
+        if (self.state_writer_epoch.is_some() || self.creator.is_some())
+            && epoch != self.state_writer_epoch
+        {
+            return Err(Error::Denied(
+                "Agent creator and closer have different writer bindings",
+            ));
+        }
+        self.state_writer_epoch = epoch;
         self.closer = Some(closer);
         Ok(self)
     }
@@ -509,8 +525,8 @@ where
             .service
             .store
             .agent_cancel_prepare_for_send(
-                &self.caller,
-                self.origin_agent_ref(),
+                call.origin.caller,
+                call.origin.state_origin(),
                 turn,
                 cancel_key,
                 request_id,
@@ -587,9 +603,9 @@ where
             .map_err(|error| host_error(error, EffectState::NotStarted))?;
         let owner = self.runtime.source_runtime().ok_or_else(unsupported)?;
         let result = if alarm {
-            owner.cancel_alarm(caller, origin, key, job, revision)
+            owner.cancel_alarm(store, context.origin, key, job, revision)
         } else {
-            owner.cancel_file_change(caller, origin, key, job, revision)
+            owner.cancel_file_change(store, context.origin, key, job, revision)
         };
         result.map_err(|error| {
             let effect = match error {
@@ -787,7 +803,7 @@ where
                 .store
                 .child_send_prepare(
                     context.origin.caller,
-                    context.origin.current_agent_ref,
+                    context.origin.state_origin(),
                     creation_key,
                     key,
                     params,
@@ -838,7 +854,7 @@ where
                 .store
                 .pending_child_send(
                     context.origin.caller,
-                    context.origin.current_agent_ref,
+                    context.origin.state_origin(),
                     creation_key,
                     send_key,
                     params,
@@ -909,7 +925,7 @@ where
                 .store
                 .child_cancel_prepare(
                     context.origin.caller,
-                    context.origin.current_agent_ref,
+                    context.origin.state_origin(),
                     ChildTurnKeys {
                         creation: creation_key,
                         send: send_key,
@@ -1321,6 +1337,7 @@ where
             caller: &self.caller,
             current_agent_ref: self.origin_agent_ref.as_str(),
             current_project_ref: &self.origin_project_ref,
+            state_writer_epoch: self.state_writer_epoch,
         }
     }
 
@@ -1373,8 +1390,8 @@ where
                 .map_err(|e| host_error(e, EffectState::NotStarted))?;
             handler
                 .register(
-                    &self.caller,
-                    self.origin_agent_ref.as_str(),
+                    &self.service.store,
+                    context.origin,
                     key,
                     parent,
                     &condition,
@@ -1967,7 +1984,7 @@ where
     }
 }
 
-fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
+pub(super) fn agent_view(snapshot: aw_store::AgentSnapshot) -> Result<AgentView> {
     Ok(AgentView {
         agent_ref: AgentRef::new(snapshot.canonical_ref)
             .map_err(|_| Error::Storage("original Agent has an invalid canonical ref"))?,

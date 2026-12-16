@@ -14,7 +14,7 @@ use aw_agent_core::{
     NamedSourceAccess, PrincipalId, SandboxDriverDescriptor, SandboxDriverHandle,
     SandboxDriverRegistryReader, SourceAccess, ToolCall,
 };
-use rusqlite::{params, Transaction, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 
@@ -713,7 +713,7 @@ impl SandboxEffectLease {
         let mut connection = self.barrier.store().connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         match self.settle_in(&tx, outcome, recovery) {
-            Ok(()) => db(tx.commit()),
+            Ok(changed) => self.barrier.store().commit_sandbox(tx, changed),
             Err(error) => {
                 db(tx.rollback())?;
                 drop(connection);
@@ -728,7 +728,7 @@ impl SandboxEffectLease {
         tx: &Transaction<'_>,
         outcome: SandboxEffectOutcome,
         recovery: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(intent) = &self.intent {
             if outcome != SandboxEffectOutcome::Unknown {
                 journal::release_in(tx, intent, &self.actor, outcome, recovery)?;
@@ -739,18 +739,25 @@ impl SandboxEffectLease {
 
     // Only after the original direct or node release fact has committed
     // within this transaction. Physical revision/custody is shared.
-    fn settle_sources_in(&self, tx: &Transaction<'_>, outcome: SandboxEffectOutcome) -> Result<()> {
-        if outcome == SandboxEffectOutcome::Settled && self.write_capable {
-            let changed = db(tx.execute(
-                "UPDATE sandboxes_current SET rev=rev+1,updated_at=?1
-                 WHERE sandbox_id=?2 AND lifecycle='open' AND rev<9223372036854775807",
-                params![now(), self.sandbox],
+    fn settle_sources_in(
+        &self,
+        tx: &Transaction<'_>,
+        outcome: SandboxEffectOutcome,
+    ) -> Result<bool> {
+        let changed = outcome == SandboxEffectOutcome::Settled && self.write_capable;
+        if changed {
+            let rev: u64 = db(tx
+                .query_row(
+                    "UPDATE sandboxes_current SET rev=rev+1,updated_at=?1
+                 WHERE sandbox_id=?2 AND lifecycle='open' AND rev<9223372036854775807
+                 RETURNING rev",
+                    params![now(), self.sandbox],
+                    |row| row.get(0),
+                )
+                .optional())?
+            .ok_or(Error::Conflict(
+                "source effect Sandbox revision unavailable",
             ))?;
-            if changed != 1 {
-                return Err(Error::Conflict(
-                    "source effect Sandbox revision unavailable",
-                ));
-            }
             durability::commit_event(
                 tx,
                 &durability::tx_id()?,
@@ -760,6 +767,20 @@ impl SandboxEffectLease {
                 Some(&self.actor),
                 serde_json::json!({"sync_scope":"local","aspect":"sources","effect_id":self.effect_id}),
             )?;
+            // Recovery settles the original Tool/Graph effect, not a new Turn.
+            let origin = match &self.intent {
+                Some(intent) => crate::event_source::SystemOrigin::Scoped(
+                    Some(&self.actor),
+                    crate::event_causal::descendant_event_scope(
+                        tx,
+                        &intent.agent_ref,
+                        Some(intent.turn_id),
+                        &self.actor,
+                    )?,
+                ),
+                None => (&self.actor).into(),
+            };
+            super::emit_sources_changed(tx, &self.sandbox, origin, rev)?;
         }
         self.barrier.settle_in(
             tx,
@@ -768,7 +789,8 @@ impl SandboxEffectLease {
             } else {
                 SourceMutationOutcome::Settled
             },
-        )
+        )?;
+        Ok(changed)
     }
 }
 
@@ -1172,5 +1194,11 @@ mod tests {
             sandbox_before.rev + 1
         );
         assert!(store.activate(&actor, &session.id, &branch.id).is_err());
+        crate::event_read::tests::assert_sandbox_changes(
+            &store,
+            &actor,
+            &sandbox,
+            &[("sources", sandbox_before.rev + 1)],
+        );
     }
 }

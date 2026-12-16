@@ -853,10 +853,6 @@ impl Ui {
                     self.snapshot.pending_prompt.clone(),
                     self.snapshot.live.clone(),
                     self.snapshot.live_tools.clone(),
-                    self.snapshot
-                        .session_title
-                        .clone()
-                        .unwrap_or_else(|| "Agent".into()),
                     self.snapshot.branch.clone(),
                 )
             });
@@ -872,8 +868,8 @@ impl Ui {
                 let remote_result: Option<std::result::Result<ViewCache, ViewError>> = None;
                 let result = if let Some(result) = remote_result {
                     result
-                } else if let (Some(reader), Some((turns, resources, pending, answer, tools, title, branch))) = (reader.as_ref(), live_data) {
-                    reader.authorize(&branch_target).map_err(|error| ViewError::Other(error.to_string())).map(|()| {
+                } else if let (Some(reader), Some((turns, resources, pending, answer, tools, branch))) = (reader.as_ref(), live_data) {
+                    reader.authorized_title(&branch_target).map_err(|error| ViewError::Other(error.to_string())).map(|title| {
                         let (turns, limited) = bounded_turns(&turns);
                         let pending = aw::presentation::tail_text(&pending, 8 * 1024);
                         let answer = aw::presentation::tail_text(&answer, 16 * 1024);
@@ -1169,6 +1165,18 @@ mod tests {
             .unwrap();
         store
             .grant(owner, &session.id, member, Some(false))
+            .unwrap();
+        store
+            .set_agent_collaboration_access(
+                owner,
+                &session.id,
+                &branch.id,
+                member,
+                aw_store::SessionParticipationPermissions::VIEW_ONLY,
+                store
+                    .agent_public_revision(owner, &session.id, &branch.id)
+                    .unwrap(),
+            )
             .unwrap();
         Target::AgentView {
             store_id: store.store_id().unwrap(),

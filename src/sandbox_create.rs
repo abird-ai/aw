@@ -122,22 +122,25 @@ impl Approval {
     }
 }
 
-pub(crate) fn create(
+pub(crate) fn create<'p>(
     store: &SessionStore,
-    actor: &PrincipalId,
+    caller: impl Into<aw_store::SourceCaller<'p>>,
     path: &Path,
     project: &str,
     request_id: &str,
     recover: bool,
 ) -> Result<SandboxSnapshot> {
+    let caller = caller.into();
+    let actor = caller.actor();
     // The approved baseline and destination are trusted host choices.
     // The semantic request is still the original Project/from=None identity.
-    match store.sandbox_replay_create(actor, project, None, request_id) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) if recover => return Err(Error::Denied("original prepared baseline unavailable")),
-        Ok(None) => (),
-        Err(Error::Conflict(_)) if recover => (),
-        Err(error) => return Err(error),
+    let replay = if recover {
+        store.sandbox_replay_recovered_create(actor, project, None, request_id)?
+    } else {
+        store.sandbox_replay_create(caller, project, None, request_id)?
+    };
+    if let Some(result) = replay {
+        return Ok(result);
     }
     let approval = Approval::open(store, actor, project, path)?;
     let c = &approval.config;
@@ -154,7 +157,7 @@ pub(crate) fn create(
         )
     } else {
         host.create_sandbox_from_baseline(
-            actor,
+            caller,
             project,
             request_id,
             || Ok((c.binding.clone(), c.baseline.clone())),

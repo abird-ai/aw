@@ -1,12 +1,128 @@
-//! Independently authorized presentation of exact durable source identities.
+//! Redacted resource snapshots and independently approved source identities.
 //! No materialization, retention locator, grant, driver effect or new owner.
 use crate::{label, store_scope::StoreScope, user_for_principal, Error, PrincipalId, Result};
 use aw_agent_core::{
-    validate_source_set_hard_limit, DriverKey, SourceAnchor, SourceBinding, SourceName,
+    validate_source_set_hard_limit, CheckpointPolicy, DriverKey, SourceAccess, SourceAnchor,
+    SourceBinding, SourceCoverage, SourceName,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// The public part of a binding or captured source. A binding revision is
+/// not a source identity; immutable anchors have no binding revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceDescription {
+    pub name: SourceName,
+    pub kind: String,
+    #[serde(serialize_with = "serialize_access")]
+    pub access: SourceAccess,
+    pub checkpoint_policy: CheckpointPolicy,
+    pub compatibility: crate::SourceCompatibility,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_rev: Option<u64>,
+}
+
+fn serialize_access<S: serde::Serializer>(
+    access: &SourceAccess,
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    out.serialize_str(match access {
+        SourceAccess::ReadOnly => "ro",
+        SourceAccess::ReadWrite => "rw",
+    })
+}
+
+fn source_kind(driver: &DriverKey) -> String {
+    match &driver.namespace {
+        aw_agent_core::source_driver::DriverNamespace::Builtin => driver.local_id.clone(),
+        aw_agent_core::source_driver::DriverNamespace::Extension(_) => "extension".into(),
+    }
+}
+
+/// Logical layout-free metadata. A brief list row carries just the count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SandboxMetadata {
+    #[serde(rename = "ref")]
+    pub canonical_ref: String,
+    #[serde(rename = "project")]
+    pub project_ref: String,
+    pub rev: u64,
+    pub lifecycle: crate::SandboxLifecycle,
+    #[serde(rename = "parent")]
+    pub parent_sandbox_ref: Option<String>,
+    pub source_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<SourceDescription>>,
+}
+
+impl crate::SandboxSnapshot {
+    pub fn metadata(&self, include_sources: bool) -> SandboxMetadata {
+        SandboxMetadata {
+            canonical_ref: self.canonical_ref.clone(),
+            project_ref: self.project_ref.clone(),
+            rev: self.rev,
+            lifecycle: self.lifecycle,
+            parent_sandbox_ref: self.parent_sandbox_ref.clone(),
+            source_count: self.sources.len(),
+            sources: include_sources.then(|| {
+                self.sources
+                    .iter()
+                    .map(|s| SourceDescription {
+                        name: s.name.clone(),
+                        kind: source_kind(&s.driver),
+                        access: s.access,
+                        checkpoint_policy: s.checkpoint_policy,
+                        compatibility: s.compatibility,
+                        binding_rev: Some(s.binding_rev),
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// Exact history boundary, not the creator, history contents or retained
+/// source versions. A retired tombstone no longer describes its sources.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckpointMetadata {
+    pub id: String,
+    pub source_agent_ref: String,
+    pub history_base_id: String,
+    pub history_head: String,
+    pub source_coverage: SourceCoverage,
+    pub lifecycle: crate::CheckpointLifecycle,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub sources: Vec<SourceDescription>,
+}
+
+impl crate::CheckpointSnapshot {
+    pub fn metadata(&self) -> CheckpointMetadata {
+        CheckpointMetadata {
+            id: self.id.clone(),
+            source_agent_ref: self.source_agent_ref.clone(),
+            history_base_id: self.history_base_id.clone(),
+            history_head: self.history_head.clone(),
+            source_coverage: self.source_coverage,
+            lifecycle: self.lifecycle,
+            note: self.note.clone(),
+            created_at: self.created_at,
+            sources: self
+                .sources
+                .iter()
+                .map(|s| SourceDescription {
+                    name: s.name.clone(),
+                    kind: source_kind(&s.driver),
+                    access: s.access,
+                    checkpoint_policy: s.checkpoint_policy,
+                    compatibility: s.compatibility,
+                    binding_rev: None,
+                })
+                .collect(),
+        }
+    }
+}
 
 /// Only the bounded identity projection, not the raw binding/anchor or
 /// provider-specific recovery fields. Versions are immutable anchor identities.

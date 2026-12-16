@@ -5,7 +5,7 @@
 //! EventInputs, run delivery workers or acknowledge EventHandlers.
 
 use crate::{
-    agent_owner, db, event_authority, event_input,
+    agent_owner, db, event_authority, event_cutover, event_input,
     event_placement::{self, EventSelectorPlacement},
     event_projection, event_retention,
     event_scan::{self, EventAuthorization, EventScanFence, EventScanResult, MAX_EVENT_SCAN_ROWS},
@@ -23,7 +23,7 @@ pub(crate) const DIRECTORY_WATCH_AUTHORITY: &str = "host:directory-watch-input";
 
 enum Delivery<'a> {
     Scheduler,
-    Wake(&'a EventSubscriptionView),
+    Wake(&'a EventSubscriptionView, Option<StorePos>, Option<u64>),
     DirectoryWatch {
         caller: &'a PrincipalId,
         job: &'a str,
@@ -107,6 +107,24 @@ pub(crate) struct StoredSubscription {
     authority_ref: String,
 }
 
+pub(crate) fn require_subscription_wake(
+    receipt: &crate::AgentJobWakeAdmission,
+    actor: &PrincipalId,
+    recipient_ref: &str,
+) -> Result<()> {
+    if receipt.recipient_ref != recipient_ref
+        || receipt.actor != actor.as_str()
+        || receipt.tool_name != "events_subscribe"
+        || receipt.effect != "control"
+        || !receipt.visible
+    {
+        return Err(Error::Denied(
+            "Event wake admission differs from subscription",
+        ));
+    }
+    Ok(())
+}
+
 impl SessionStore {
     /// Enable or disable one durable future-only Event subscription.
     ///
@@ -139,15 +157,7 @@ impl SessionStore {
     ) -> Result<EventSubscriptionUpdate> {
         let receipt = crate::agent_job_events::wake_admission_in(tx, wake)?
             .ok_or(Error::Denied("Event wake admission is unavailable"))?;
-        if receipt.recipient_ref != recipient_ref
-            || receipt.actor != actor.as_str()
-            || receipt.tool_name != "events_subscribe"
-            || !receipt.visible
-        {
-            return Err(Error::Denied(
-                "Event wake admission differs from subscription",
-            ));
-        }
+        require_subscription_wake(&receipt, actor, recipient_ref)?;
         Self::subscribe_events_with_authority_in(
             tx,
             actor,
@@ -241,6 +251,7 @@ impl SessionStore {
         let (recipient_session, recipient_branch) = agent_owner::key_for_ref(tx, recipient_ref)?;
         let recipient = agent_owner::AgentKey::new(&recipient_session, &recipient_branch);
         let (evidence, permission) = authorize_management(tx, actor, recipient)?;
+        crate::workspace_writer::require_workspace_writer_for_session(tx, &recipient_session)?;
 
         if enabled {
             let (lifecycle, _) = agent_owner::lifecycle(tx, recipient)?;
@@ -292,6 +303,7 @@ impl SessionStore {
             if changed != 1 {
                 return Err(Error::Conflict("Event subscription changed concurrently"));
             }
+            event_cutover::retire_translation_in(tx, recipient_ref, Some(pattern.as_str()))?;
             return Ok(update(
                 recipient_ref,
                 pattern.as_str(),
@@ -343,6 +355,7 @@ impl SessionStore {
         let baseline = projection.indexed_through.get();
 
         if existing.is_some() {
+            event_cutover::retire_translation_in(tx, recipient_ref, Some(pattern.as_str()))?;
             db(tx.execute(
                 "DELETE FROM event_one_shot_subscriptions
                  WHERE recipient_ref=?1 AND subject=?2 AND delivery_id IS NULL",
@@ -505,6 +518,11 @@ impl SessionStore {
             actor,
             agent_owner::AgentKey::new(&session, &branch),
         )?;
+        if agent_owner::lifecycle(&connection, agent_owner::AgentKey::new(&session, &branch))?.0
+            != "open"
+        {
+            return Ok(Vec::new());
+        }
         let (subject, generation) = after.unwrap_or(("", 0));
         let mut query = db(connection.prepare(
             "SELECT s.subject,s.generation,s.state,s.created_by,s.authority_ref,s.created_at,o.generation IS NOT NULL
@@ -540,6 +558,18 @@ impl SessionStore {
         after: u64,
         limit: usize,
     ) -> Result<(Vec<EventReadyInput>, Option<u64>)> {
+        self.pending_event_wakes_through(actor, rule, after, i64::MAX as u64, limit, None)
+    }
+
+    fn pending_event_wakes_through(
+        &self,
+        actor: &PrincipalId,
+        rule: &EventSubscriptionView,
+        after: u64,
+        through: u64,
+        limit: usize,
+        writer_epoch: Option<u64>,
+    ) -> Result<(Vec<EventReadyInput>, Option<u64>)> {
         if limit == 0 || limit > 256 {
             return Err(Error::Limit("invalid pending EventInput page limit"));
         }
@@ -547,6 +577,13 @@ impl SessionStore {
         let (session, branch) = agent_owner::key_for_ref(&connection, &rule.recipient_ref)?;
         let recipient = agent_owner::AgentKey::new(&session, &branch);
         authorize_management(&connection, actor, recipient)?;
+        // Fulfilled one-shots retain their Inputs, not permission to wake a closed Agent.
+        if agent_owner::lifecycle(&connection, recipient)?.0 != "open" {
+            return Ok((Vec::new(), None));
+        }
+        if let Some(epoch) = writer_epoch {
+            crate::workspace_writer::verify_writer_epoch_for_session(&connection, &session, epoch)?;
+        }
         if rule.authority_ref == DIRECTORY_WATCH_AUTHORITY {
             return Err(Error::Denied(
                 "directory watch inputs do not authorize automatic Turns",
@@ -571,7 +608,8 @@ impl SessionStore {
                  OR EXISTS(SELECT 1 FROM event_one_shot_subscriptions o
                            WHERE o.delivery_id=i.delivery_id AND o.authority_ref=?4 AND o.created_by=?5)
                )
-               AND i.event_position>?6 AND i.recipient_access_generation=?8
+               AND i.event_position>?6 AND i.event_position<=?9 AND i.recipient_access_generation=?8
+               AND i.recipient_session_id=?10 AND i.recipient_branch_id=?11
                AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.event_input_delivery_id=i.delivery_id)
                AND NOT EXISTS(SELECT 1 FROM event_legacy_input_compat l WHERE l.delivery_id=i.delivery_id)
              ORDER BY i.event_position LIMIT ?7"
@@ -585,7 +623,10 @@ impl SessionStore {
                 actor.as_str(),
                 after,
                 limit as i64,
-                recipient_access.access_generation.as_slice()
+                recipient_access.access_generation.as_slice(),
+                through,
+                session,
+                branch
             ],
             |r| {
                 Ok((
@@ -676,8 +717,100 @@ impl SessionStore {
             &rule.recipient_ref,
             &rule.subject,
             limit,
-            Delivery::Wake(rule),
+            Delivery::Wake(rule, None, None),
         )
+    }
+
+    /// Catch up one captured rule in separate bounded writer transactions.
+    pub fn catch_up_event_wake(&self, rule: &EventSubscriptionView, limit: usize) -> Result<()> {
+        self.sweep_event_wake(rule, limit, None, || Ok(()), |_| Ok(()))
+    }
+
+    /// Recover unconsumed Inputs as each window commits, including previously
+    /// accepted work after a missed signal. Recheck the live binding before
+    /// each scan and Queue projection. Neither callback holds the Store lock.
+    pub fn reconcile_event_wake(
+        &self,
+        actor: &PrincipalId,
+        rule: &EventSubscriptionView,
+        limit: usize,
+        check: impl Fn() -> Result<()>,
+        project: impl FnMut(&EventReadyInput) -> Result<()>,
+    ) -> Result<()> {
+        self.reconcile_event_wake_with_epoch(actor, rule, limit, None, check, project)
+    }
+
+    /// An attached driver supplies its immutable epoch for every scan commit.
+    pub fn reconcile_event_wake_with_epoch(
+        &self,
+        actor: &PrincipalId,
+        rule: &EventSubscriptionView,
+        limit: usize,
+        writer_epoch: Option<u64>,
+        check: impl Fn() -> Result<()>,
+        mut project: impl FnMut(&EventReadyInput) -> Result<()>,
+    ) -> Result<()> {
+        if actor.as_str() != rule.created_by {
+            return Err(Error::Denied("Event wake actor differs from subscription"));
+        }
+        let mut after = 0;
+        let mut recover = |through| {
+            while after < through {
+                let (inputs, next) = self.pending_event_wakes_through(
+                    actor,
+                    rule,
+                    after,
+                    through,
+                    limit,
+                    writer_epoch,
+                )?;
+                for input in &inputs {
+                    check()?;
+                    project(input)?;
+                }
+                // Even a partial or entirely hidden page exhausts this range.
+                // A later wake starts over; this is not a durable ACK.
+                after = next.unwrap_or(through);
+            }
+            Ok(())
+        };
+        if rule.state == EventSubscriptionState::Fulfilled {
+            // Only recover the accepted one-shot; never scan its replacement.
+            check()?;
+            return recover(self.event_wake_tail()?.get());
+        }
+        self.sweep_event_wake(rule, limit, writer_epoch, &check, recover)
+    }
+
+    fn event_wake_tail(&self) -> Result<StorePos> {
+        let connection = self.connection()?;
+        Ok(event_projection::snapshot(&connection)?.indexed_through)
+    }
+
+    fn sweep_event_wake(
+        &self,
+        rule: &EventSubscriptionView,
+        limit: usize,
+        writer_epoch: Option<u64>,
+        check: impl Fn() -> Result<()>,
+        mut recover: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let tail = self.event_wake_tail()?;
+        loop {
+            check()?;
+            let run = self.deliver_subscription(
+                &rule.recipient_ref,
+                &rule.subject,
+                limit,
+                Delivery::Wake(rule, Some(tail), writer_epoch),
+            )?;
+            if !run.more || run.through >= tail.get() {
+                // Another sweeper may have fulfilled a one-shot. Its original
+                // Input is recoverable even when this scan made no progress.
+                return recover(tail.get());
+            }
+            recover(run.through)?;
+        }
     }
 
     /// Check the Store tail so quiet streams can advance past unrelated Events before retention.
@@ -782,13 +915,16 @@ impl SessionStore {
             }
             _ => {}
         }
-        if let Delivery::Wake(rule) = delivery {
-            let matches: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event_subscriptions_current
-                 WHERE recipient_ref=?1 AND subject=?2 AND generation=?3 AND authority_ref=?4 AND state='active')",
-                params![recipient_ref, subject, rule.generation, rule.authority_ref], |row| row.get(0),
-            ))?;
-            if !matches {
+        if let Delivery::Wake(rule, _, epoch) = delivery {
+            if let Some(epoch) = epoch {
+                let (session, _) = agent_owner::key_for_ref(tx, recipient_ref)?;
+                crate::workspace_writer::verify_writer_epoch_for_session(tx, &session, epoch)?;
+            }
+            if subscription.generation != rule.generation
+                || subscription.authority_ref != rule.authority_ref
+                || subscription.created_by != rule.created_by
+                || subscription.state != "active"
+            {
                 // A racing sweeper may already have accepted this one-shot.
                 // Let the caller recover that exact input without scanning a
                 // newer generation that reused the subject.
@@ -861,21 +997,32 @@ impl SessionStore {
             return Ok(run);
         }
 
+        use event_input::DeliveryRoute::{Native, Translated};
         let once = is_once(tx, &subscription)?;
-        let legacy_shadow = !once
-            && event_input::has_legacy_shadow(
-                tx,
-                &subscription.recipient_ref,
-                &subscription.subject,
-            )?;
-        let fence = EventScanFence::capture(tx)?;
+        // The immediate writer transaction pins both routes for this scan.
+        let translation = if once {
+            None
+        } else {
+            event_input::legacy_compat(tx, &subscription)?
+        };
+        // Give an authorized translated wake its original scheduling hint
+        // when both routes name one Input. Native still checks its own grant.
+        let (primary, secondary) = match translation.as_ref() {
+            None => (Native(None), None),
+            Some(rule) if rule.shadow_existing => (Translated(rule), Some(Native(Some(rule)))),
+            Some(rule) => (Translated(rule), None),
+        };
+        let mut fence = EventScanFence::capture(tx)?;
+        if let Delivery::Wake(_, ceiling, _) = delivery {
+            fence.ceiling = ceiling;
+        }
         let mut position = start;
         let mut examined = 0usize;
         let mut terminal = 0usize;
         let mut authority_cache =
             HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
 
-        while terminal < limit && examined < MAX_EVENT_SCAN_ROWS {
+        'scan: while terminal < limit && examined < MAX_EVENT_SCAN_ROWS {
             let remaining = MAX_EVENT_SCAN_ROWS - examined;
             let result = event_scan::scan_events(
                 tx,
@@ -908,50 +1055,41 @@ impl SessionStore {
                         source_evidence,
                         candidate_evidence,
                     } = *candidate;
-                    let primary = event_input::admit_subscription_candidate(
-                        tx,
-                        &subscription,
-                        &event,
-                        &source_evidence,
-                        &candidate_evidence,
-                        once,
-                    )?;
-                    match record_admission(&mut run, primary) {
-                        AdmissionProgress::Terminal => {}
-                        AdmissionProgress::Blocked => {
-                            run.blocked = true;
-                            break;
-                        }
-                        AdmissionProgress::Stale => {
-                            lag_subscription_in(tx, &subscription, "placement_stale")?;
-                            run.lagged = true;
-                            break;
-                        }
-                    }
-                    if once && !run.ready_inputs.is_empty() {
+                    // A native cursor (including a wildcard) can predate cutover.
+                    // Only the migration may bridge a revision owned by the old book.
+                    if crate::event_source::delivery_cutover_revision(tx, &event.source.reference)?
+                        .is_some_and(|first| event.event_rev < first)
+                    {
+                        run.skipped += 1;
+                        terminal += 1;
                         position = event.position;
-                        break;
+                        continue;
                     }
-                    if legacy_shadow {
-                        let shadow = event_input::admit_legacy_shadow_candidate(
+                    for route in std::iter::once(primary).chain(secondary) {
+                        let admission = event_input::admit_subscription_candidate(
                             tx,
                             &subscription,
                             &event,
                             &source_evidence,
                             &candidate_evidence,
+                            route,
                         )?;
-                        match record_admission(&mut run, shadow) {
+                        match record_admission(&mut run, admission) {
                             AdmissionProgress::Terminal => {}
                             AdmissionProgress::Blocked => {
                                 run.blocked = true;
-                                break;
+                                break 'scan;
                             }
                             AdmissionProgress::Stale => {
                                 lag_subscription_in(tx, &subscription, "placement_stale")?;
                                 run.lagged = true;
-                                break;
+                                break 'scan;
                             }
                         }
+                    }
+                    if once && !run.ready_inputs.is_empty() {
+                        position = event.position;
+                        break;
                     }
                     terminal += 1;
                     position = event.position;
@@ -1016,8 +1154,8 @@ impl SessionStore {
     }
 }
 
-fn subscription_view(
-    recipient_ref: &str,
+pub(crate) fn subscription_view(
+    recipient_ref: impl Into<String>,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<EventSubscriptionView> {
     let state: String = row.get(2)?;
@@ -1034,7 +1172,7 @@ fn subscription_view(
         }
     };
     Ok(EventSubscriptionView {
-        recipient_ref: recipient_ref.to_owned(),
+        recipient_ref: recipient_ref.into(),
         subject: row.get(0)?,
         generation: row.get(1)?,
         state,
@@ -1071,7 +1209,9 @@ fn record_admission(
         }
         event_input::EventInputAdmission::Deduplicated { delivery_id } => {
             run.deduplicated += 1;
-            run.ready_inputs.push(delivery_id);
+            if run.ready_inputs.last() != Some(&delivery_id) {
+                run.ready_inputs.push(delivery_id);
+            }
             AdmissionProgress::Terminal
         }
         event_input::EventInputAdmission::ProvenDenied => {
@@ -1139,7 +1279,11 @@ fn lag_subscription_in(
             "Event subscription lag state changed concurrently",
         ));
     }
-    Ok(())
+    event_cutover::retire_translation_in(
+        connection,
+        &subscription.recipient_ref,
+        Some(&subscription.subject),
+    )
 }
 
 /// Recipient lifecycle fence used by the Agent close owners.
@@ -1151,6 +1295,7 @@ pub(crate) fn disable_recipient_in(
     connection: &rusqlite::Connection,
     recipient_ref: &str,
 ) -> Result<usize> {
+    event_cutover::retire_translation_in(connection, recipient_ref, None)?;
     db(connection.execute(
         "UPDATE event_subscriptions_current
          SET state='disabled',lag_reason=NULL,updated_at=?1
@@ -1269,5 +1414,100 @@ fn update(
         changed,
         generation,
         state,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_read::tests::create_agent;
+
+    #[test]
+    fn wake_catch_up_fences_both_delivery_and_pending_recovery() -> Result<()> {
+        let store = SessionStore::in_memory()?;
+        let actor = PrincipalId::new("local")?;
+        let agent = || create_agent(&store, &actor, std::path::Path::new("/tmp"));
+        let source = agent();
+        let recipient = agent();
+        let subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&source, "#ready").unwrap();
+        store.events_subscribe(&actor, subject.as_str(), &recipient, true)?;
+        let rule = store
+            .event_wake_rules(&actor, &recipient, None, 1)?
+            .remove(0);
+        let publish = || store.events_publish(&actor, &source, "#ready", None);
+
+        // One previously accepted Input without a signal, then two scan windows.
+        publish()?;
+        assert!(matches!(
+            store.reconcile_event_wake_with_epoch(
+                &actor,
+                &rule,
+                2,
+                Some(u64::MAX),
+                || Ok(()),
+                |_| panic!("stale projection")
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(store.pending_event_wakes(&actor, &rule, 0, 2)?.0.is_empty());
+        let lost = store.deliver_event_wake(&rule, 2)?;
+        for _ in 0..3 {
+            publish()?;
+        }
+        let mut ids = Vec::new();
+        store.reconcile_event_wake(
+            &actor,
+            &rule,
+            2,
+            || Ok(()),
+            |input| {
+                if ids.is_empty() {
+                    publish()?; // Reenter the Store before the next scan window.
+                }
+                ids.push(input.delivery_id.clone());
+                Ok(())
+            },
+        )?;
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], lost.ready_inputs[0]);
+        let later = store.deliver_event_wake(&rule, 2)?;
+        assert_eq!(
+            later.accepted, 1,
+            "the next wake still owns the later Event"
+        );
+        ids.extend(later.ready_inputs);
+
+        // Another scanner accepts an Input between recovery pages. It must
+        // not extend this wake, and its cursor must not be rewound.
+        for _ in 0..3 {
+            publish()?;
+        }
+        let mut replay = Vec::new();
+        store.reconcile_event_wake(
+            &actor,
+            &rule,
+            2,
+            || Ok(()),
+            |input| {
+                if replay.is_empty() {
+                    publish()?;
+                    assert_eq!(store.deliver_event_wake(&rule, 2)?.accepted, 2);
+                }
+                replay.push(input.delivery_id.clone());
+                Ok(())
+            },
+        )?;
+        assert_eq!(replay.len(), 8);
+        assert!(replay.starts_with(&ids));
+        let (pending, _) = store.pending_event_wakes(&actor, &rule, 0, 16)?;
+        assert_eq!(pending.len(), 9);
+        assert!(pending
+            .iter()
+            .take(8)
+            .map(|input| &input.delivery_id)
+            .eq(&replay));
+        assert!(store.deliver_event_wake(&rule, 2)?.ready_inputs.is_empty());
+        Ok(())
     }
 }

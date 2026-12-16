@@ -595,6 +595,18 @@ fn turn_selection_in(
             .optional())
 }
 
+fn binding_read_scope(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    target_ref: &str,
+) -> Result<harness::Scope> {
+    if origin_ref != target_ref {
+        harness::authorize_origin(connection, caller, origin_ref, false)?;
+    }
+    harness::authorize_origin(connection, caller, target_ref, false)
+}
+
 /// Called after the original Agent/Turn disclosure check, in the same transaction.
 /// A private candidate may be inaccessible to a caller who can still view the job.
 pub(crate) fn job_harness_in(
@@ -607,8 +619,7 @@ pub(crate) fn job_harness_in(
     missing_turn: bool,
 ) -> Result<(aw_control::HarnessSelection, Option<[u8; 32]>)> {
     let read = || {
-        harness::authorize_origin(connection, caller, origin_ref, false)?;
-        let scope = harness::authorize_origin(connection, caller, agent_ref, false)?;
+        let scope = binding_read_scope(connection, caller, origin_ref, agent_ref)?;
         let selection = match turn_id {
             Some(_) if missing_turn => None,
             Some(turn) => turn_selection_in(connection, authority, turn)?,
@@ -1044,10 +1055,7 @@ fn native_binding_scope(
     origin_ref: &str,
     target_ref: &str,
 ) -> Result<harness::Scope> {
-    if origin_ref != target_ref {
-        harness::authorize_origin(connection, caller, origin_ref, false)?;
-    }
-    let scope = harness::authorize_origin(connection, caller, target_ref, false)?;
+    let scope = binding_read_scope(connection, caller, origin_ref, target_ref)?;
     agent_owner::authorize_permission(
         connection,
         caller,
@@ -1384,8 +1392,7 @@ impl SessionStore {
     ) -> Result<Option<HarnessBinding>> {
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
-        harness::authorize_origin(&transaction, caller, origin_ref, false)?;
-        let scope = harness::authorize_origin(&transaction, caller, target_ref, false)?;
+        let scope = binding_read_scope(&transaction, caller, origin_ref, target_ref)?;
         let result = current_pin_in(&transaction, caller, &scope)?
             .map(|pin| HarnessBinding::from_pin(target_ref.to_owned(), pin));
         db(transaction.commit())?;
@@ -1406,8 +1413,7 @@ impl SessionStore {
         let transaction = db(connection.transaction())?;
         let authority =
             turn_observation::authorize_read_in(&transaction, caller, origin_ref, &target_ref)?;
-        harness::authorize_origin(&transaction, caller, origin_ref, false)?;
-        let scope = harness::authorize_origin(&transaction, caller, &target_ref, false)?;
+        let scope = binding_read_scope(&transaction, caller, origin_ref, &target_ref)?;
         if turn_observation::metadata_in(&transaction, caller, &authority, turn_id)?.is_none() {
             db(transaction.commit())?;
             return Ok(None);
@@ -1839,9 +1845,12 @@ pub(crate) mod tests {
             } => cursor,
             other => panic!("expected unbound baseline, got {other:?}"),
         };
+        let (_, stock) = store.select_local_agent(&owner, &reference, None).unwrap();
         let binding = store
             .host_harness_bind_native(&owner, &reference, &reference, &pin.revision, &pin.digest)
             .unwrap();
+        assert!(store.activate_local_agent(&owner, &stock).is_err());
+        assert!(store.select_local_agent(&owner, &reference, None).is_err());
         assert!(matches!(
             store.observation_read(crate::SnapshotContent::Full,&owner, &reference, &reference, Some(&baseline)).unwrap(),
             crate::ObservationOutcome::Snapshot { value: crate::ObservationValue::Agent { selected_harness: aw_control::HarnessSelection::Bound(ref selected), .. }, .. }

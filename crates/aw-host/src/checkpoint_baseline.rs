@@ -3,8 +3,8 @@
 //! and replay. No directory creation, source materialization or activation.
 use aw_agent_core::{Error, PrincipalId, Result};
 use aw_store::{
-    AgentHistoryForkAccess, CheckpointLifecycle, CheckpointRestoreRequest, CheckpointRestoreResult,
-    EmptyBaselineScope, SessionBinding, SessionStore,
+    AgentHistoryForkAccess, CheckpointRestoreRequest, CheckpointRestoreResult, EmptyBaselineScope,
+    SessionBinding, SessionStore,
 };
 use std::path::PathBuf;
 
@@ -17,10 +17,16 @@ pub struct EmptyCheckpointRestore {
     store: SessionStore,
     actor: PrincipalId,
     project: String,
+    writer_epoch: Option<u64>,
     template: SessionBinding,
     root: PathBuf,
     initial_task_allowed: bool,
-    history_import: Option<(String, Option<String>)>,
+    history_import: Option<(String, HistoryAccess)>,
+}
+
+enum HistoryAccess {
+    Private { task_sha256: Option<String> },
+    InheritViewers,
 }
 
 impl EmptyCheckpointRestore {
@@ -38,10 +44,24 @@ impl EmptyCheckpointRestore {
             store,
             actor,
             project,
+            writer_epoch: None,
             template,
             root,
             initial_task_allowed: true,
             history_import: None,
+        }
+    }
+
+    /// Bind fresh admission to the controller, not to a later local writer.
+    pub fn with_writer_epoch(mut self, epoch: u64) -> Self {
+        self.writer_epoch = Some(epoch);
+        self
+    }
+
+    fn caller(&self) -> aw_store::SourceCaller<'_> {
+        match self.writer_epoch {
+            Some(epoch) => aw_store::SourceCaller::bound(&self.actor, &self.project, epoch),
+            None => (&self.actor).into(),
         }
     }
 
@@ -56,23 +76,43 @@ impl EmptyCheckpointRestore {
     /// Independently selected checkpoint, not an RPC argument. Narrows this
     /// port to private taskless import into its explicitly named Project.
     pub fn for_history_import(mut self, checkpoint: String) -> Self {
-        self.history_import = Some((checkpoint, None));
+        self.history_import = Some((checkpoint, HistoryAccess::Private { task_sha256: None }));
         self
     }
 
     /// Restrict a trusted history import to these exact initial task bytes.
     pub fn for_history_task_import(mut self, checkpoint: String, task_sha256: String) -> Self {
-        self.history_import = Some((checkpoint, Some(task_sha256)));
+        self.history_import = Some((
+            checkpoint,
+            HistoryAccess::Private {
+                task_sha256: Some(task_sha256),
+            },
+        ));
+        self
+    }
+
+    /// Select taskless history only, for the same owner in the same Domain.
+    /// Reject rather than trim a direct ACL with permissions beyond View.
+    pub fn for_history_viewers(mut self, checkpoint: String) -> Self {
+        self.history_import = Some((checkpoint, HistoryAccess::InheritViewers));
         self
     }
 
     fn scope(&self) -> EmptyBaselineScope<'_> {
         match &self.history_import {
-            Some((checkpoint, digest)) => EmptyBaselineScope::HistoryImport {
-                destination: &self.project,
-                checkpoint,
-                task_sha256: digest.as_deref(),
-            },
+            Some((checkpoint, HistoryAccess::Private { task_sha256 })) => {
+                EmptyBaselineScope::HistoryImport {
+                    destination: &self.project,
+                    checkpoint,
+                    task_sha256: task_sha256.as_deref(),
+                }
+            }
+            Some((checkpoint, HistoryAccess::InheritViewers)) => {
+                EmptyBaselineScope::InheritViewers {
+                    destination: &self.project,
+                    checkpoint,
+                }
+            }
             None => EmptyBaselineScope::Project(&self.project),
         }
     }
@@ -141,32 +181,11 @@ impl EmptyCheckpointRestore {
         Ok(())
     }
 
-    fn select_empty_layout(
-        &self,
-        request: &CheckpointRestoreRequest,
-    ) -> Result<(SessionBinding, aw_platform::DirectoryIdentity)> {
-        let checkpoint = self
-            .store
-            .checkpoint_get_metadata(&self.actor, &request.checkpoint)?;
-        let (source_project, _) = checkpoint
-            .source_agent_ref
-            .rsplit_once("/a:")
-            .ok_or(Error::Storage("checkpoint source Agent identity invalid"))?;
-        self.scope().require_projects(
-            source_project,
-            request.project.as_deref().unwrap_or(source_project),
-        )?;
-        if checkpoint.lifecycle != CheckpointLifecycle::Live || !checkpoint.sources.is_empty() {
-            return Err(Error::Conflict(
-                "restore requires a live checkpoint with no captured sources",
-            ));
-        }
+    fn empty_layout(&self) -> SessionBinding {
         let mut binding = self.template.clone();
-        binding.tool_root = self.root.clone();
-        binding.working_directory = self.root.clone();
-        self.store
-            .checkpoint_preflight_empty_baseline(&self.actor, request, &binding)?;
-        Ok((binding, self.pin_empty_root()?))
+        binding.tool_root.clone_from(&self.root);
+        binding.working_directory.clone_from(&self.root);
+        binding
     }
 
     /// The original baseline constructor, optionally with one encrypted
@@ -177,36 +196,25 @@ impl EmptyCheckpointRestore {
         request: &CheckpointRestoreRequest,
         request_id: &str,
     ) -> Result<CheckpointRestoreResult> {
-        if let Some(result) = self.store.checkpoint_replay_empty_baseline(
-            &self.actor,
+        self.store.checkpoint_restore_empty_baseline(
+            self.caller(),
             request,
-            request_id,
+            &self.empty_layout(),
             self.scope(),
-        )? {
-            self.require_project(&result.agent.project_ref)?;
-            return Ok(result);
-        }
-        if request.task.is_some() {
-            self.require_task_request(request)?;
-            if !self.initial_task_allowed {
-                return Err(Error::Denied(
-                    "empty-baseline task restore requires the saved controller template",
-                ));
-            }
-        }
-        let (binding, pin) = self.select_empty_layout(request)?;
-        let result = self.store.checkpoint_restore_baseline(
-            &self.actor,
-            request,
-            &binding,
-            &[],
             request_id,
             "local",
-        );
-        drop(pin);
-        let result = result?;
-        self.require_project(&result.agent.project_ref)?;
-        Ok(result)
+            || {
+                if request.task.is_some() {
+                    self.require_task_request(request)?;
+                    if !self.initial_task_allowed {
+                        return Err(Error::Denied(
+                            "empty-baseline task restore requires the saved controller template",
+                        ));
+                    }
+                }
+                self.pin_empty_root()
+            },
+        )
     }
 
     /// Explicit inspection only: never recreate the task or layout.
@@ -225,7 +233,10 @@ impl EmptyCheckpointRestore {
         )? {
             return Ok(result);
         }
-        let (binding, pin) = self.select_empty_layout(request)?;
+        let binding = self.empty_layout();
+        self.store
+            .checkpoint_preflight_empty_baseline(self.caller(), request, &binding)?;
+        let pin = self.pin_empty_root()?;
         let result = self.store.checkpoint_resume_empty_baseline_task(
             &self.actor,
             request,

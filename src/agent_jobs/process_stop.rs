@@ -136,7 +136,7 @@ impl PreparedProcessStop<'_> {
 
 impl FinitePublication<'_> {
     fn cancel_grant(&self) -> Result<aw_tools_adapter::job_runtime::FiniteCancelGrant<'_>> {
-        let (_, _, _, site, _) = self.owner.bound_peer_scope();
+        let (site, _) = self.control_scope()?;
         self.host
             .finite_cancel_grant(&self.authority, self.context.caller(), site)
     }

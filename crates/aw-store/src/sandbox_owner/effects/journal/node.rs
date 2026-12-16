@@ -61,7 +61,7 @@ pub(super) fn graph_process(graph: &Graph) -> Result<Option<OperationId>> {
     Ok(process)
 }
 
-fn node_effect(tool: NodeTool) -> (ToolEffect, ToolClaimRoute) {
+pub(super) fn effect_route(tool: NodeTool) -> (ToolEffect, ToolClaimRoute) {
     if tool.is_shell() {
         (ToolEffect::Process, ToolClaimRoute::ProcessSourceV1)
     } else if tool
@@ -194,7 +194,7 @@ pub(in crate::sandbox_owner::effects) fn admit_in(
     require_binding(&graph, graph.fingerprint(), task, node.binding())?;
     let plan = node.plan();
     let step = &graph.steps()[node.binding().coordinate - 1];
-    let (effect, marker) = node_effect(step.tool);
+    let (effect, marker) = effect_route(step.tool);
     if (marker == ToolClaimRoute::NativeSourceV1
         && driver != &DriverKey::builtin("native-filesystem")?)
         || (marker == ToolClaimRoute::ProcessSourceV1
@@ -273,7 +273,7 @@ fn node_claim(
             "Graph source claim differs from original node",
         ));
     }
-    let (effect, marker) = node_effect(graph.steps()[coordinate - 1].tool);
+    let (effect, marker) = effect_route(graph.steps()[coordinate - 1].tool);
     let native_driver = DriverKey::builtin("native-filesystem")?;
     if (marker == ToolClaimRoute::NativeSourceV1 && claim.driver != native_driver)
         || (marker == ToolClaimRoute::ProcessSourceV1 && claim.driver == native_driver)
@@ -386,24 +386,6 @@ pub(super) fn released(
     Ok(Some(release.outcome))
 }
 
-// Graph claims are always on the original complete named source set.
-pub(super) fn verify_complete_claim(
-    c: &Connection,
-    claim: &Claim,
-    sandbox: &crate::SandboxSnapshot,
-) -> Result<()> {
-    if claim.sandbox_ref != sandbox.canonical_ref || claim.sources.len() != sandbox.sources.len() {
-        return Err(Error::Conflict(
-            "Graph node source set differs from original Sandbox",
-        ));
-    }
-    verify_claim_bindings(
-        claim,
-        crate::sandbox_owner::source_bindings::versioned_bindings_in(c, &sandbox.canonical_ref)?,
-    )?;
-    Ok(())
-}
-
 fn scan(
     c: &Connection,
     observed: &Observation,
@@ -486,7 +468,7 @@ pub(super) fn require_unclaimed_graph(c: &Connection, observed: &Observation) ->
 pub(super) fn require_graph_releases(
     c: &Connection,
     observed: &Observation,
-    sandbox: &crate::SandboxSnapshot,
+    verify: impl Fn(&Claim) -> Result<()>,
 ) -> Result<(usize, usize)> {
     if observed.active {
         return Err(Error::Denied("Graph Run is still active"));
@@ -494,7 +476,7 @@ pub(super) fn require_graph_releases(
     let (_, terminal) = terminal_in(c, observed)?;
     let counts = scan(c, observed, |_, claim| {
         if let Some(claim) = claim {
-            verify_complete_claim(c, claim, sandbox)?;
+            verify(claim)?;
             if released(c, observed, claim)?.is_none() {
                 return Err(Error::Conflict(
                     "original Graph node has no positive source release",
@@ -537,7 +519,7 @@ fn require_release_boundary(
     let (session, branch) = agent_owner::key_for_ref(tx, &observed.intent.agent_ref)?;
     require_current_sandbox_in(tx, AgentKey::new(&session, &branch), claim)?;
     let sandbox = crate::sandbox_owner::snapshot_with_sources(tx, &claim.sandbox_ref)?;
-    verify_complete_claim(tx, claim, &sandbox)
+    claim.verify_complete_in(tx, &sandbox)
 }
 
 fn append_node_release(
@@ -571,7 +553,7 @@ fn release_node_in(
     claim: &Claim,
     terminal: SandboxToolTerminalRef,
     outcome: SandboxEffectOutcome,
-) -> Result<()> {
+) -> Result<bool> {
     require_release_boundary(tx, observed, claim)?;
     let sources = recovery_sources_in(store, tx, claim)?;
     let lease = reclaim_in(store, tx, actor, claim.intent.clone(), claim, &sources)?;
@@ -689,7 +671,7 @@ impl SessionStore {
             return Ok(());
         };
         require_outcome_status(outcome, status.primary)?;
-        release_node_in(
+        let changed = release_node_in(
             self,
             &tx,
             actor,
@@ -698,6 +680,6 @@ impl SessionStore {
             SandboxToolTerminalRef::GraphNode(transition),
             outcome,
         )?;
-        db(tx.commit())
+        self.commit_sandbox(tx, changed)
     }
 }

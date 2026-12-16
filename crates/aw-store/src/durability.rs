@@ -340,6 +340,17 @@ pub(crate) fn semantic_materialization_authority(
     Ok((domain_id, user))
 }
 
+pub(crate) fn request_digest(
+    domain: &[u8],
+    value: &impl Serialize,
+) -> Result<sha2::digest::Output<Sha256>> {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    serde_json::to_writer(&mut hash, value)
+        .map_err(|_| Error::Storage("cannot encode request identity"))?;
+    Ok(hash.finalize())
+}
+
 /// Indexed commit-log identity. Keep the operation's durable prefix and
 /// hash domain; the target and other request semantics belong in the fact.
 pub(crate) fn request_event_id(
@@ -348,11 +359,8 @@ pub(crate) fn request_event_id(
     user: &str,
     request_id: &str,
 ) -> Result<String> {
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    serde_json::to_writer(&mut hash, &(user, request_id))
-        .map_err(|_| Error::Storage("cannot encode request identity"))?;
-    Ok(format!("{prefix}:{:x}", hash.finalize()))
+    let digest = request_digest(domain, &(user, request_id))?;
+    Ok(format!("{prefix}:{digest:x}"))
 }
 
 pub(crate) fn tx_id() -> Result<String> {

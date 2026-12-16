@@ -1,6 +1,6 @@
-//! Explicit offline recovery of one original native Git-backed tool effect.
-//! Logical Turn/queue/hazard disposition remains with their original owners.
-//! The operator independently guarantees permanent native worker quiescence
+//! Offline native Git effect recovery and logical source Turn disposition.
+//! Only physical recovery takes an approval. For that step, the operator
+//! independently guarantees permanent native worker quiescence
 //! and original artifact namespace custody, excluding external writers,
 //! aliases, mounts and other Stores throughout recovery. Pins and the
 //! exclusive Store/approval lock are not a kernel containment proof.
@@ -242,16 +242,33 @@ pub(crate) fn run(path: &Path) -> Result<u8> {
     })
 }
 
-/// No physical approval needed for this purely factual original-owner
-/// disposition: each source effect must already have its own release.
-pub(crate) fn reconcile_turn(state_dir: &Path, agent: &str, turn: u64) -> Result<u8> {
-    require_existing_store(state_dir)?;
-    let manager = PrincipalId::new(aw_platform::local_principal()?)?;
-    let store = aw::sessions::open_sqlite_owner(state_dir)?;
-    let result = store.reconcile_native_turn(&manager, agent, turn)?;
-    super::print_json(
-        &serde_json::to_value(result)
-            .map_err(|_| Error::Storage("invalid native reconciliation result"))?,
-    )?;
-    Ok(0)
+#[derive(clap::Args, Debug)]
+pub(crate) struct Turn {
+    /// Existing private Store directory.
+    #[arg(long = "state-dir")]
+    state_dir: PathBuf,
+    /// Exact canonical original Agent.
+    agent: String,
+    /// Original terminal Turn number.
+    turn: u64,
+}
+
+impl Turn {
+    /// The command selects one Store method. Never retry under a broader scope.
+    pub(crate) fn reconcile(
+        self,
+        method: impl FnOnce(
+            &SessionStore,
+            &PrincipalId,
+            &str,
+            u64,
+        ) -> Result<aw_store::SourceTurnReconciliation>,
+    ) -> Result<u8> {
+        require_existing_store(&self.state_dir)?;
+        let manager = PrincipalId::new(aw_platform::local_principal()?)?;
+        let store = aw::sessions::open_sqlite_owner(&self.state_dir)?;
+        let result = method(&store, &manager, &self.agent, self.turn)?;
+        super::print_json(&result)?;
+        Ok(0)
+    }
 }

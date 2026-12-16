@@ -75,7 +75,7 @@ fn fleet_workspace_is_virtual_and_pins_fleet_target() {
         .create_fleet_workspace(&actor, Some(&domain.id), "gpu-dev", &fleet.id)
         .unwrap();
     assert_eq!(ws.kind, WorkspaceKind::FleetVirtual);
-    let (session, _) = store
+    let (session, branch) = store
         .create_in_workspace(
             &actor,
             "fleet task",
@@ -85,6 +85,12 @@ fn fleet_workspace_is_virtual_and_pins_fleet_target() {
             None,
         )
         .unwrap();
+    let target = store
+        .branch_agent_snapshot(&actor, &session.id, &branch.id)
+        .unwrap();
+    assert!(store
+        .select_local_agent(&actor, &target.canonical_ref, None)
+        .is_err());
     match store.session_target(&actor, &session.id).unwrap() {
         aw_store::SessionExecutionTarget::Fleet {
             fleet_id,
@@ -1789,6 +1795,8 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
 
 #[test]
 fn domain_authority_quorum_fences_control_writes_and_remote_double_votes() {
+    use aw_agent_core::Error;
+
     let a = SessionStore::in_memory().unwrap();
     let b = SessionStore::in_memory().unwrap();
     let actor = actor();
@@ -1825,6 +1833,9 @@ fn domain_authority_quorum_fences_control_writes_and_remote_double_votes() {
     assert!(a
         .create_workspace(&actor, Some(&domain.id), "blocked-without-quorum")
         .is_err());
+
+    let create_group = || a.group_create_host(&actor, &domain.id, "Reviewers", &[], "create");
+    assert!(matches!(create_group(), Err(Error::Denied(_))));
 
     let bundle = a
         .domain_authority_grant_bundle(&actor, Some(&domain.id))
@@ -1875,6 +1886,21 @@ fn domain_authority_quorum_fences_control_writes_and_remote_double_votes() {
     assert!(active.expires_at.is_some());
     a.create_workspace(&actor, Some(&domain.id), "allowed-with-quorum")
         .unwrap();
+    let created = create_group().unwrap().unwrap();
+    let rename = |id, rev| {
+        a.group_change_keyed(
+            &actor,
+            None,
+            id,
+            aw_store::GroupChange::Edit {
+                reference: &created,
+                name: Some("Approved"),
+                members: None,
+                rev,
+            },
+        )
+    };
+    let approved = rename("rename", 1).unwrap().unwrap();
 
     let federation = a
         .create_domain_federation(
@@ -1913,6 +1939,29 @@ fn domain_authority_quorum_fences_control_writes_and_remote_double_votes() {
     assert!(a
         .create_workspace(&actor, Some(&domain.id), "blocked-after-quorum-loss")
         .is_err());
+    assert_eq!(create_group().unwrap().as_ref(), Some(&created));
+    assert_eq!(rename("rename", 1).unwrap(), Some(approved.clone()));
+    assert!(matches!(
+        rename("after", approved.rev),
+        Err(Error::Denied(_))
+    ));
+    let scope = Some(domain.id.as_str());
+    let group = a.principal_groups(&actor, scope).unwrap().pop().unwrap();
+    assert!(matches!(
+        a.edit_principal_group(
+            &actor,
+            scope,
+            &group.principal_handle,
+            None,
+            Some(std::slice::from_ref(&actor)),
+            group.rev
+        ),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        a.delete_principal_group(&actor, scope, &group.principal_handle, group.rev),
+        Err(Error::Denied(_))
+    ));
     assert!(a
         .validate_federation_lease(&admitted.id, &node_b, "sessions.read")
         .is_ok());

@@ -55,11 +55,14 @@ fn turn_disclosure(
     Ok(generation)
 }
 
-/// Captured View and Control of one exact finite target in the original Store.
+/// Captured View, Control and writer of one finite target. A reopen or
+/// restore cannot renew this preflight, even under the same durable Store ID.
 #[derive(PartialEq, Eq)]
 pub struct FiniteControlAuthority {
     caller: PrincipalId,
     reference: FiniteRef,
+    store: crate::WeakSessionStore,
+    writer_epoch: u64,
     scope: StoreScope,
     control: [u8; 32],
     disclosure: [u8; 32],
@@ -88,6 +91,7 @@ impl SessionStore {
         let tx = db(connection.transaction())?;
         let (session, branch) = finite_owner(&tx, origin, reference)?;
         FiniteControlAuthority::capture(
+            self,
             &tx,
             caller,
             agent_owner::AgentKey::new(&session, &branch),
@@ -131,7 +135,7 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (session, branch) = finite_owner(&tx, origin, node)?;
         let owner = agent_owner::AgentKey::new(&session, &branch);
-        let current = FiniteControlAuthority::capture(&tx, caller, owner, node)?;
+        let current = FiniteControlAuthority::capture(self, &tx, caller, owner, node)?;
         if current != authority {
             return Err(Error::Denied("original finite delivery authority changed"));
         }
@@ -160,6 +164,7 @@ fn finite_owner(c: &Connection, origin: &str, reference: &FiniteRef) -> Result<(
 
 impl FiniteControlAuthority {
     fn capture(
+        store: &SessionStore,
         c: &Connection,
         caller: &PrincipalId,
         owner: agent_owner::AgentKey<'_>,
@@ -168,6 +173,10 @@ impl FiniteControlAuthority {
         Ok(Self {
             caller: caller.clone(),
             reference: reference.clone(),
+            store: store.downgrade(),
+            // Observation is not a claim. Only the active local writer may commit.
+            writer_epoch: crate::workspace_writer::workspace_writer_for_session(c, owner.session)?
+                .writer_epoch,
             scope: StoreScope::load(c)?,
             control: agent_owner::authorize_permission(c, caller, owner, AgentPermission::Control)?
                 .access_generation,
@@ -181,7 +190,7 @@ pub(super) struct FiniteFence {
     generation: String,
     scope: StoreScope,
     control_generation: [u8; 32],
-    prior_disclosure: Option<[u8; 32]>,
+    disclosure: [u8; 32],
 }
 
 pub(super) enum Handoff<T> {
@@ -208,6 +217,8 @@ impl FiniteFence {
         if let Some(prior) = &admitted {
             if prior.caller != op.caller
                 || &prior.reference != target(&op.locator, &op.caller)?
+                || prior.store != op.store.downgrade()
+                || prior.writer_epoch != epoch
                 || prior.scope != scope
                 || prior.control != control_generation
                 || prior.disclosure != disclosure
@@ -221,7 +232,7 @@ impl FiniteFence {
             generation: generation.to_owned(),
             scope,
             control_generation,
-            prior_disclosure: admitted.map(|prior| prior.disclosure),
+            disclosure,
         })
     }
 
@@ -284,9 +295,7 @@ impl FiniteFence {
     ) -> Result<Handoff<T>> {
         self.check_custody(tx, op)?;
         match authorize_receipt(tx, &op.caller, &op.origin_session, &op.locator) {
-            Ok(current) if self.prior_disclosure.is_some_and(|prior| prior != current) => {
-                return Ok(Handoff::Refused(None))
-            }
+            Ok(current) if current != self.disclosure => return Ok(Handoff::Refused(None)),
             Ok(_) => (),
             Err(error @ (Error::Denied(_) | Error::Conflict(_))) => {
                 return Ok(Handoff::Refused(Some(error)))

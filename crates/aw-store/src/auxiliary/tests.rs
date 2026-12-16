@@ -628,7 +628,28 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     );
 
     control.mode.store(0, Ordering::SeqCst);
-    let title_journal = new_journal();
+    let before_title = store.agent_get(&owner, &reference).unwrap();
+    let epoch = workspace_writer::require_workspace_writer_for_session(
+        &store.connection().unwrap(),
+        &session.id,
+    )
+    .unwrap()
+    .writer_epoch;
+    let title_request = |rev, writer| {
+        AuxiliaryJournalHandle::for_agent_title(&handle, &reference, rev, writer).unwrap()
+    };
+    for stale in [
+        title_request(before_title.rev + 1, epoch),
+        title_request(before_title.rev, epoch + 1),
+    ] {
+        assert!(original_executor
+            .execute(&selected, &title_input, &stale, std::future::pending(),)
+            .await
+            .is_err());
+        assert!(stale.operation.lock().unwrap().is_none());
+    }
+    assert!(invocations.lock().unwrap().is_empty());
+    let title_journal = title_request(before_title.rev, epoch);
     let denied_journal = new_journal();
     let mut side = Box::pin(original_executor.execute(
         &selected,
@@ -659,6 +680,10 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             result = &mut side => panic!("side never reached the provider: {result:?}"),
             _ = provider.entered.notified() => {}
         }
+        // Presentation may change while an already approved call is in flight.
+        store
+            .agent_edit(&owner, &reference, before_title.rev, "Manual title")
+            .unwrap();
         assert_state_overlap_refused(&store, &owner, &activation);
         let HarnessActivationStart::Prepared(change) = store
             .host_harness_activate_prepare(&owner, &reference, "auxiliary-overlap", &activation)
@@ -701,6 +726,14 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     let future_executor = native_agent.auxiliary_executor().unwrap();
     assert_eq!(title.outcome, Outcome::Completed);
     assert_eq!(title.text, "Concise native title");
+    assert!(matches!(
+        store.agent_edit(&owner, &reference, before_title.rev, &title.text),
+        Err(Error::Conflict("stale Agent revision"))
+    ));
+    assert_eq!(
+        store.agent_get(&owner, &reference).unwrap().title,
+        "Manual title"
+    );
     assert_eq!(
         store.session(&owner, &session.id).unwrap().title,
         session.title,

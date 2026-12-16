@@ -1,8 +1,11 @@
 //! Durable Event delivery and replayable reads through the original Store.
 use super::{CallContext, ScopedCall, Service};
-use aw_agent_core::{Error, Result};
+use aw_agent_core::{
+    Error, EventKey, EventPayload, EventTypeRegistry, EventTypeRegistryReader, Result,
+};
 use aw_control::{events::*, AgentRef, Disposition, OperationKey, OperationReceipt, OperationRef};
-use aw_store::{EventReadAfter, EventReadOutcome, SessionStore};
+pub use aw_store::{EventReadAfter, EventReadOutcome, EventReadPage, TypedEvent};
+use aw_store::{SessionStore, TypedEventCaller};
 
 /// Host-owned automatic delivery. Durable publications and subscriptions
 /// remain usable by an explicitly driven scheduler when this is absent.
@@ -12,6 +15,18 @@ pub trait EventRuntime: Send + Sync {
         caller: &aw_agent_core::PrincipalId,
         recipient: &str,
     ) -> Result<Option<String>>;
+    /// Select without installing a new grant. Legacy runtimes may return a
+    /// previously issued reference. The Store commits a new selection with the rule.
+    fn select_subscription_wake(
+        &self,
+        _store: &SessionStore,
+        caller: &aw_agent_core::PrincipalId,
+        recipient: &str,
+    ) -> Result<Option<aw_store::EventWake>> {
+        Ok(self
+            .subscription_wake(caller, recipient)?
+            .map(aw_store::EventWake::Existing))
+    }
     fn published(&self);
     /// Release protected file Event detail only while the current native grant is held.
     fn with_file_event_binding(
@@ -39,6 +54,13 @@ impl Service {
             store: &self.store,
             runtime,
         }
+    }
+}
+
+impl CallContext<'_> {
+    pub(super) fn event_origin(&self) -> Result<AgentRef> {
+        AgentRef::new(self.current_agent_ref)
+            .map_err(|_| Error::Protocol("invalid Event operation origin"))
     }
 }
 
@@ -105,6 +127,57 @@ impl Events<'_> {
         Ok(value)
     }
 
+    /// One authorized page for an exact Agent and registered Event schema.
+    /// The caller supplies a live reader and key, not a wire subject or a grant.
+    pub fn read_typed_page<'a, T: EventPayload>(
+        &self,
+        call: impl Into<ScopedCall<'a>>,
+        registry: &EventTypeRegistryReader,
+        key: &EventKey<T>,
+        agent: &AgentRef,
+        after: EventReadAfter,
+        limit: usize,
+    ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        let call = call.into();
+        call.read(|origin| {
+            self.store.events_read_typed_page(
+                registry,
+                key,
+                TypedEventCaller::bound(origin.caller, origin.current_agent_ref, &|| call.check())?,
+                agent,
+                after,
+                limit,
+            )
+        })
+    }
+
+    /// Same checkpoint as `read_typed_page`. Charge once for the whole wait;
+    /// the Store reauthorizes the origin on every read through the final timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_typed<'a, T: EventPayload>(
+        &self,
+        call: impl Into<ScopedCall<'a>>,
+        registry: &mut EventTypeRegistryReader,
+        key: &EventKey<T>,
+        agent: &AgentRef,
+        after: EventReadAfter,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventReadOutcome<TypedEvent<T>>> {
+        let call = call.into();
+        let origin = call.origin;
+        call.watch(self.store.events_read_typed(
+            registry,
+            key,
+            TypedEventCaller::bound(origin.caller, origin.current_agent_ref, &|| call.check())?,
+            agent,
+            after,
+            limit,
+            wait_ms,
+        ))
+        .await
+    }
+
     fn project_file_changes(
         &self,
         ctx: CallContext<'_>,
@@ -155,20 +228,33 @@ impl Events<'_> {
         key: &OperationKey,
         req: &SubscribeEventsRequest,
     ) -> Result<OperationReceipt<SubscriptionUpdate>> {
-        let origin = call.into().enter()?.origin;
-        let wake = if let (true, Some(runtime)) = (req.enabled, self.runtime) {
-            runtime.subscription_wake(origin.caller, req.recipient_ref.as_str())?
-        } else {
-            None
+        let call = call.into().enter()?;
+        let origin = call.origin;
+        let value = match (req.enabled, self.runtime) {
+            (true, Some(runtime)) => self.store.host_events_subscribe_routed(
+                origin.caller,
+                origin.state_origin(),
+                key.as_str(),
+                req,
+                || {
+                    call.check()?;
+                    let wake = runtime.select_subscription_wake(
+                        self.store,
+                        origin.caller,
+                        req.recipient_ref.as_str(),
+                    )?;
+                    call.check()?;
+                    Ok(wake)
+                },
+            )?,
+            _ => self.store.host_events_subscribe(
+                origin.caller,
+                origin.state_origin(),
+                key.as_str(),
+                req,
+            )?,
         };
-        let value = self.store.host_events_subscribe_with_wake(
-            origin.caller,
-            origin.current_agent_ref,
-            key.as_str(),
-            req,
-            wake.as_deref(),
-        )?;
-        receipt(origin.current_agent_ref, key, value)
+        Ok(receipt(origin.event_origin()?, key, value))
     }
 
     pub(super) fn subscribe_directory_watch<'a>(
@@ -188,7 +274,7 @@ impl Events<'_> {
             &mut |binding| {
                 update = Some(self.store.subscribe_directory_watch(
                     origin.caller,
-                    origin.current_agent_ref,
+                    origin.state_origin(),
                     key.as_str(),
                     req,
                     binding,
@@ -196,11 +282,42 @@ impl Events<'_> {
                 Ok(())
             },
         )?;
-        receipt(
-            origin.current_agent_ref,
+        Ok(receipt(
+            origin.event_origin()?,
             key,
             update.ok_or(Error::Denied("original watch unavailable"))?,
-        )
+        ))
+    }
+
+    /// Publish standalone public metadata approved for this exact Agent.
+    /// Not a Turn, Handler or Process port. A replay returns the original ID
+    /// without notifying subscribers again. Use [`super::Operations::published_event_id`]
+    /// after reply loss or registration withdrawal.
+    pub fn publish_typed<'a, T: EventPayload>(
+        &self,
+        call: impl Into<ScopedCall<'a>>,
+        operation: &OperationKey,
+        registry: &EventTypeRegistry,
+        key: &EventKey<T>,
+        data: &T,
+    ) -> Result<OperationReceipt<String>> {
+        let call = call.into().enter()?;
+        let origin = call.origin;
+        let agent = origin.event_origin()?;
+        let (id, fresh) = self.store.host_events_publish_typed(
+            origin.caller,
+            origin.state_origin(),
+            operation,
+            registry,
+            key,
+            data,
+            call.deadline(),
+            call.cancellation(),
+        )?;
+        if let (true, Some(runtime)) = (fresh, self.runtime) {
+            runtime.published();
+        }
+        Ok(receipt(agent, operation, id))
     }
 
     pub fn publish<'a>(
@@ -212,29 +329,28 @@ impl Events<'_> {
         req.validate()
             .map_err(|_| Error::Denied("invalid custom Event publication"))?;
         let origin = call.into().enter()?.origin;
-        let value = self.store.host_events_publish(
+        let (value, fresh) = self.store.host_events_publish_with_status(
             origin.caller,
-            origin.current_agent_ref,
+            origin.state_origin(),
             key.as_str(),
             req,
         )?;
-        if let Some(runtime) = self.runtime {
+        if let (true, Some(runtime)) = (fresh, self.runtime) {
             runtime.published();
         }
-        receipt(origin.current_agent_ref, key, value)
+        Ok(receipt(origin.event_origin()?, key, value))
     }
 }
 
-fn receipt<T>(origin: &str, key: &OperationKey, value: T) -> Result<OperationReceipt<T>> {
-    Ok(OperationReceipt {
+fn receipt<T>(origin_agent_ref: AgentRef, key: &OperationKey, value: T) -> OperationReceipt<T> {
+    OperationReceipt {
         operation_ref: OperationRef {
-            origin_agent_ref: AgentRef::new(origin)
-                .map_err(|_| Error::Protocol("invalid Event operation origin"))?,
+            origin_agent_ref,
             operation_key: key.clone(),
         },
         disposition: Disposition::Applied,
         value: Some(value),
         execution_ref: None,
         observation: None,
-    })
+    }
 }

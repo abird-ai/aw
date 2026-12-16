@@ -4,7 +4,7 @@ use super::*;
 use crate::store_scope::StoreId;
 use crate::{host_operation, store_scope::StorePos, turn_observation};
 use aw_agent_core::CancellationToken;
-use turn_children::{authorize_prefix, inherited_prefix, prefix_generation};
+use turn_children::{authorize_prefix, inherited_prefix};
 
 const MAX_TURNS: usize = 256;
 const MAX_SESSION_RUNS: usize = 1024;
@@ -321,11 +321,11 @@ impl Coverage<'_> {
         let Some(prefix) = prefix else { return Ok(()) };
         let published = published.filter(|seq| *seq > created).ok_or(UNAVAILABLE)?;
         let at_cut = published <= self.cut.get();
-        let grant = authorize_prefix(self.c, self.actor, self.dest, &prefix, self.check)?;
+        let generation = authorize_prefix(self.c, self.actor, self.dest, &prefix, self.check)?;
         if let Some(hash) = self.witness.as_mut().filter(|_| at_cut) {
             hash.update([1]);
             hash.update(published.to_be_bytes());
-            hash.update(prefix_generation(self.c, &prefix, grant)?);
+            hash.update(generation);
         }
         for span in inherited_span_chain_checked(self.c, &prefix.base.id, self.check)? {
             (self.check)()?;

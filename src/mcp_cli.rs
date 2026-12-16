@@ -104,15 +104,17 @@ pub(crate) struct ServeArgs {
     /// Serve MCP over stdin/stdout; diagnostics use stderr.
     #[arg(long, required = true)]
     stdio: bool,
-    /// Select the tools exported over this connection.
-    #[arg(long = "mcp-profile", value_enum, default_value_t = ExportProfile::default())]
-    mcp_profile: ExportProfile,
+    /// Required with --agent-ref. Otherwise defaults to work.
+    #[arg(long = "mcp-profile", value_enum)]
+    mcp_profile: Option<ExportProfile>,
     #[command(flatten)]
     provider: crate::ProviderCliArgs,
     #[command(flatten)]
     local: crate::LocalToolSelection,
     #[command(flatten)]
     target: crate::TargetCliArgs,
+    #[command(flatten)]
+    startup: crate::AgentStartupArgs,
 }
 
 #[cfg(feature = "mcp-server")]
@@ -135,7 +137,24 @@ impl ServeArgs {
         {
             return Err(Error::Denied("MCP serving requires durable SQLite state"));
         }
-        if self.mcp_profile == ExportProfile::Inspect
+        let profile = match self.mcp_profile {
+            Some(profile) => profile,
+            None if self.startup.agent_ref.is_some() => {
+                return Err(Error::Denied(
+                    "--agent-ref requires an explicit --mcp-profile",
+                ));
+            }
+            None => ExportProfile::default(),
+        };
+        if profile == ExportProfile::Inspect
+            && self.startup.agent_ref.is_some()
+            && self.target.account.is_some()
+        {
+            return Err(Error::Denied(
+                "Agent inspection cannot bind a provider account",
+            ));
+        }
+        if profile == ExportProfile::Inspect
             && (self.local.tools != aw::ToolMode::Off
                 || !self.local.tool_allow.is_empty()
                 || self.local.process_input)
@@ -164,9 +183,43 @@ impl ServeArgs {
             false,
             false,
         );
-        run.mcp_profile = Some(self.mcp_profile);
+        run.agent_ref = self.startup.agent_ref;
+        run.mcp_profile = Some(profile);
         Ok(run)
     }
+}
+
+/// Bind only the existing Store read routes. A live Actor registration can
+/// reconcile retained inputs even without installing a Queue driver.
+#[cfg(feature = "mcp-server")]
+pub(crate) fn serve_agent_inspect(
+    store: aw_store::SessionStore,
+    actor: aw::PrincipalId,
+    startup: &aw_store::LocalAgentStartup,
+    binding: &aw_store::SessionBinding,
+    capacity: usize,
+) -> Result<u8> {
+    use std::sync::Arc;
+    let saved = store.local_agent_startup_binding(&actor, startup)?;
+    aw::sessions::check_binding(binding, &saved, false)?;
+    let origin = aw_control::AgentRef::new(startup.binding().canonical_ref())
+        .map_err(|_| Error::Denied("invalid MCP Agent origin"))?;
+    let project = origin.project_ref().to_owned();
+    let router = aw::agent_jobs::Router::new(store.clone(), actor.clone(), capacity)?;
+    let control = aw_host::Control::new(
+        aw_host::Service::from_store(store),
+        actor,
+        origin.into_string(),
+        project,
+        Arc::new(router),
+    )?
+    .without_finite_jobs()
+    .with_sandbox_list();
+    crate::runtime()?.block_on(aw_mcp::server::serve_stdio_with_profile(
+        Arc::new(control),
+        ExportProfile::Inspect,
+    ))?;
+    Ok(0)
 }
 
 pub(crate) fn inspect(

@@ -161,7 +161,7 @@ pub(super) fn candidate_with_authority_in(
 pub(super) fn creation_candidate_in(
     connection: &Connection,
     caller: &PrincipalId,
-    project: &crate::agent_host::ProjectRef,
+    project: &crate::resources::project::ProjectRef,
     revision: &HarnessRevisionRef,
 ) -> Result<Candidate> {
     let user = user_for_principal(connection, caller)?

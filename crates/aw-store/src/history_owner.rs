@@ -384,91 +384,40 @@ fn dependency_manifest(connection: &Connection, head: &str) -> Result<String> {
         }
     }
 
+    // A queued Input joins history only via a committed prompt in this
+    // ancestry. Keep the original fold order and per-origin bounds: the
+    // manifest digest participates in immutable HistoryBase identities.
     let mut manifest = manifest_from_entries(connection, &entries)?;
-    let mut query = db(connection.prepare(
-        "WITH RECURSIVE ancestry(id,parent_id) AS (
-             SELECT id,parent_id FROM nodes WHERE id=?1
-             UNION ALL
-             SELECT n.id,n.parent_id FROM nodes n
-             JOIN ancestry a ON a.parent_id=n.id
-         )
-         SELECT DISTINCT i.disclosure_manifest
-         FROM ancestry a
-         JOIN runs r ON r.prompt_node=a.id
-         JOIN agent_event_inputs i ON i.delivery_id=r.event_input_delivery_id
-         WHERE i.disclosure_manifest IS NOT NULL
-         ORDER BY i.disclosure_manifest
-         LIMIT ?2",
-    ))?;
-    let rows = db(
-        query.query_map(params![head, (MAX_MANIFEST_INPUTS + 1) as i64], |row| {
-            row.get::<_, String>(0)
-        }),
-    )?;
-    let inherited = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if inherited.len() > MAX_MANIFEST_INPUTS {
-        return Err(Error::Limit(
-            "EventInput disclosure manifest bound exceeded",
-        ));
-    }
-    for inherited in inherited {
-        manifest = union_manifests(connection, &manifest, &inherited)?;
-    }
-
-    let mut query = db(connection.prepare(
-        "WITH RECURSIVE ancestry(id,parent_id) AS (
-             SELECT id,parent_id FROM nodes WHERE id=?1
-             UNION ALL
-             SELECT n.id,n.parent_id FROM nodes n
-             JOIN ancestry a ON a.parent_id=n.id
-         )
-         SELECT DISTINCT c.manifest_digest
-         FROM ancestry a
-         JOIN runs r ON r.prompt_node=a.id
-         JOIN legacy_event_input_compat c
-           ON c.session_id=r.session_id
-          AND c.branch_id=r.branch_id
-          AND c.turn_id=r.turn_id
-         ORDER BY c.manifest_digest
-         LIMIT ?2",
-    ))?;
-    let rows = db(
-        query.query_map(params![head, (MAX_MANIFEST_INPUTS + 1) as i64], |row| {
-            row.get::<_, String>(0)
-        }),
-    )?;
-    let legacy = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if legacy.len() > MAX_MANIFEST_INPUTS {
-        return Err(Error::Limit(
-            "legacy Event Input disclosure manifest bound exceeded",
-        ));
-    }
-    for legacy in legacy {
-        manifest = union_manifests(connection, &manifest, &legacy)?;
-    }
-    // Keep the original protected context provenance through all causal
-    // ancestors, including blocks hidden by a later compaction.
     let mut query = db(connection.prepare_cached(
         "WITH RECURSIVE ancestry(id,parent_id) AS (
              SELECT id,parent_id FROM nodes WHERE id=?1
              UNION ALL SELECT n.id,n.parent_id FROM nodes n
              JOIN ancestry a ON a.parent_id=n.id
+         ), prompts AS (
+             SELECT r.session_id,r.branch_id,r.turn_id,r.event_input_delivery_id
+             FROM ancestry a JOIN runs r ON r.prompt_node=a.id
          )
-         SELECT DISTINCT d.manifest_digest FROM ancestry a
+         SELECT 0 AS origin,i.disclosure_manifest AS digest
+         FROM prompts r JOIN agent_event_inputs i ON i.delivery_id=r.event_input_delivery_id
+         UNION
+         SELECT 1,c.manifest_digest FROM prompts r
+         JOIN legacy_event_input_compat c USING(session_id,branch_id,turn_id)
+         UNION
+         SELECT 2,d.manifest_digest FROM ancestry a
          JOIN node_context_disclosure d ON d.node_id=a.id
-         ORDER BY d.manifest_digest LIMIT ?2",
+         ORDER BY origin,digest LIMIT ?2",
     ))?;
-    let carried = db(db(
-        query.query_map(params![head, MAX_MANIFEST_INPUTS + 1], |row| {
-            row.get::<_, String>(0)
-        }),
-    )?
-    .collect::<rusqlite::Result<Vec<_>>>())?;
-    if carried.len() > MAX_MANIFEST_INPUTS {
-        return Err(Error::Limit("context disclosure manifest bound exceeded"));
-    }
-    for carried in carried {
-        manifest = union_manifests(connection, &manifest, &carried)?;
+    let mut rows = db(query.query(params![head, 3 * MAX_MANIFEST_INPUTS + 1]))?;
+    let mut counts = [0usize; 3];
+    while let Some(row) = db(rows.next())? {
+        let count = &mut counts[db(row.get::<_, usize>(0))?];
+        *count += 1;
+        if *count > MAX_MANIFEST_INPUTS {
+            return Err(Error::Limit("history disclosure manifest bound exceeded"));
+        }
+        let digest = db(row.get::<_, Option<String>>(1))?
+            .ok_or(Error::Storage("EventInput lacks disclosure provenance"))?;
+        manifest = union_manifests(connection, &manifest, &digest)?;
     }
     source::add_history_claims(connection, head, manifest)
 }
@@ -1390,63 +1339,56 @@ fn manifest_authority_roots_requiring(
 
 fn manifest_authority_roots_checked(
     connection: &Connection,
-    mut stack: Vec<String>,
+    stack: Vec<String>,
     required: &BTreeSet<String>,
     checkpoint: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<(String, String, String, String)>> {
+    if stack.len() > MAX_MANIFEST_INPUTS {
+        return Err(Error::Limit("disclosure manifest input bound exceeded"));
+    }
+    // Shared subgraphs count once, including nodes waiting to be visited.
+    // Bound the frontier on discovery, not only after a potentially deep descent.
+    let mut pending: BTreeSet<_> = stack.into_iter().collect();
     let mut visited = BTreeSet::new();
     let mut roots = BTreeSet::new();
-    while let Some(node) = stack.pop() {
+    let mut nodes = db(connection
+        .prepare_cached("SELECT node_kind FROM disclosure_manifest_nodes WHERE node_digest=?1"))?;
+    let mut leaves = db(connection.prepare_cached(
+        "SELECT entry_ref FROM disclosure_manifest_entries
+         WHERE node_digest=?1 AND entry_kind='authority_root' ORDER BY ordinal LIMIT ?2",
+    ))?;
+    let mut branches = db(connection.prepare_cached(
+        "SELECT child_digest FROM disclosure_manifest_children
+         WHERE node_digest=?1 ORDER BY ordinal LIMIT ?2",
+    ))?;
+    while let Some(node) = pending.pop_last() {
         checkpoint()?;
-        if !visited.insert(node.clone()) {
-            continue;
-        }
-        if visited.len() > MAX_MANIFEST_WALK_NODES {
-            return Err(Error::Limit("disclosure manifest walk bound exceeded"));
-        }
-        let kind: String = db(connection.query_row(
-            "SELECT node_kind FROM disclosure_manifest_nodes WHERE node_digest=?1",
-            [&node],
-            |row| row.get(0),
-        ))?;
-        match kind.as_str() {
-            "leaf" => {
-                let mut query = db(connection.prepare(
-                    "SELECT entry_ref FROM disclosure_manifest_entries
-                     WHERE node_digest=?1 AND entry_kind='authority_root'
-                     ORDER BY ordinal LIMIT ?2",
-                ))?;
-                let rows = db(query
-                    .query_map(params![node, (MANIFEST_FANOUT + 1) as i64], |row| {
-                        row.get::<_, String>(0)
-                    }))?;
-                let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-                if rows.len() > MANIFEST_FANOUT {
-                    return Err(Error::Storage("disclosure manifest leaf fanout corrupted"));
-                }
-                roots.extend(rows);
+        let kind: String = db(nodes.query_row([&node], |row| row.get(0)))?;
+        let query = match kind.as_str() {
+            "leaf" => &mut leaves,
+            "branch" => &mut branches,
+            _ => return Err(Error::Storage("unknown disclosure manifest node kind")),
+        };
+        let rows = db(query.query_map(params![node, MANIFEST_FANOUT + 1], |row| {
+            row.get::<_, String>(0)
+        }))?;
+        visited.insert(node);
+        for (index, row) in rows.enumerate() {
+            if index == MANIFEST_FANOUT {
+                return Err(Error::Storage("disclosure manifest fanout corrupted"));
+            }
+            let entry = db(row)?;
+            if kind == "leaf" {
+                roots.insert(entry);
                 if roots.len() > MAX_MANIFEST_INPUTS {
                     return Err(Error::Limit("disclosure authority root bound exceeded"));
                 }
-            }
-            "branch" => {
-                let mut query = db(connection.prepare(
-                    "SELECT child_digest FROM disclosure_manifest_children
-                     WHERE node_digest=?1 ORDER BY ordinal LIMIT ?2",
-                ))?;
-                let rows = db(query
-                    .query_map(params![node, (MANIFEST_FANOUT + 1) as i64], |row| {
-                        row.get::<_, String>(0)
-                    }))?;
-                let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-                if rows.len() > MANIFEST_FANOUT {
-                    return Err(Error::Storage(
-                        "disclosure manifest branch fanout corrupted",
-                    ));
+            } else if !visited.contains(&entry) {
+                pending.insert(entry);
+                if visited.len() + pending.len() > MAX_MANIFEST_WALK_NODES {
+                    return Err(Error::Limit("disclosure manifest walk bound exceeded"));
                 }
-                stack.extend(rows.into_iter().rev());
             }
-            _ => return Err(Error::Storage("unknown disclosure manifest node kind")),
         }
     }
     if !required.is_subset(&visited) {
@@ -1454,16 +1396,16 @@ fn manifest_authority_roots_checked(
             "context manifest lost its original inherited closure",
         ));
     }
+    let mut evidence = db(connection.prepare_cached(
+        "SELECT kind,stable_key,evidence_json FROM disclosure_authority_roots WHERE root_digest=?1",
+    ))?;
     roots
         .into_iter()
         .map(|root| {
             checkpoint()?;
-            db(connection.query_row(
-                "SELECT kind,stable_key,evidence_json
-                 FROM disclosure_authority_roots WHERE root_digest=?1",
-                [&root],
-                |row| Ok((root.clone(), row.get(0)?, row.get(1)?, row.get(2)?)),
-            ))
+            let (kind, key, json) =
+                db(evidence.query_row([&root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))))?;
+            Ok((root, kind, key, json))
         })
         .collect()
 }
@@ -1484,34 +1426,42 @@ fn grant_covers(
     ))
 }
 
-// Reader coverage only. HistoryGrant records a group principal, not a
-// snapshot of its members. This is not authority to expand an audience.
-fn grant_covers_reader(
+enum GrantReader {
+    User,
+    Group(String, u64),
+}
+
+/// Bind the same live membership that authorized this exact HistoryGrant.
+/// An Agent ACL or an earlier group roster is not a substitute.
+fn grant_reader(
     connection: &Connection,
     grant: &str,
     domain: &str,
     user: &str,
-) -> Result<bool> {
-    if grant_covers(connection, grant, "user", user)? {
-        return Ok(true);
+) -> Result<Option<GrantReader>> {
+    if crate::principal_groups::active_reader_epoch(connection, domain, user)?.is_none() {
+        return Ok(None);
     }
-    // Same live group identity/membership checks as Agent View, but against
-    // this exact HistoryGrant's principals rather than the current Agent ACL.
+    if grant_covers(connection, grant, "user", user)? {
+        return Ok(Some(GrantReader::User));
+    }
     db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM history_grant_principals h
-             JOIN domain_principals p ON p.domain_id=?2 AND p.principal_handle=h.principal_handle
-             JOIN principal_groups g ON g.domain_id=p.domain_id AND g.principal_handle=p.principal_handle
-             JOIN principal_group_members m ON m.domain_id=g.domain_id AND m.group_handle=g.principal_handle
-             WHERE h.grant_id=?1 AND h.principal_kind='group'
-               AND p.kind='group' AND p.status='active' AND g.deleted_at IS NULL
-               AND m.member_handle=?3 AND m.state='active'
-         )",
-        params![grant, domain, user], |r| r.get(0),
-    ))
+        "SELECT g.principal_handle,g.rev FROM history_grant_principals h
+         JOIN domain_principals p ON p.domain_id=?2 AND p.principal_handle=h.principal_handle
+         JOIN principal_groups g ON g.domain_id=p.domain_id AND g.principal_handle=p.principal_handle
+         JOIN principal_group_members m ON m.domain_id=g.domain_id AND m.group_handle=g.principal_handle
+         WHERE h.grant_id=?1 AND h.principal_kind='group'
+           AND p.kind='group' AND p.status='active' AND g.deleted_at IS NULL
+           AND m.member_handle=?3 AND m.state='active'
+         ORDER BY h.principal_handle LIMIT 1",
+        params![grant, domain, user],
+        |row| Ok(GrantReader::Group(row.get(0)?, row.get(1)?)),
+    ).optional())
 }
 
-fn current_agent_audience(
+/// Current View principals including the owner. Keep live groups unexpanded
+/// for every disclosure and HistoryGrant decision.
+pub(crate) fn current_agent_audience(
     connection: &Connection,
     agent: agent_owner::AgentKey<'_>,
 ) -> Result<BTreeSet<(String, String)>> {
@@ -1717,6 +1667,61 @@ fn validate_manifest_expansion(
 ) -> Result<()> {
     for root in requirements(connection, manifest)? {
         root.authorize_principal(connection, actor, principal_kind, principal_handle, None)?;
+    }
+    Ok(())
+}
+
+/// Accepted Inputs constrain a new viewer before there is even a Turn.
+/// A prior grant covers its exact prompts, not later Inputs to the same Agent.
+fn validate_input_expansion(
+    connection: &Connection,
+    actor: &PrincipalId,
+    agent: agent_owner::AgentKey<'_>,
+    kind: &str,
+    handle: &str,
+    covered_grant: Option<&str>,
+) -> Result<()> {
+    let mut query = db(connection.prepare_cached(
+        "WITH covered AS (
+             SELECT r.session_id,r.branch_id,r.turn_id,r.event_input_delivery_id
+             FROM history_grants g JOIN history_bases b ON b.base_id=g.base_id
+             JOIN history_span_nodes n ON n.span_id=b.local_span_id
+             JOIN runs r ON r.prompt_node=n.node_id WHERE g.grant_id=?5
+         )
+         SELECT i.disclosure_manifest FROM agent_event_inputs i
+         WHERE i.recipient_session_id=?1 AND i.recipient_branch_id=?2
+           AND NOT EXISTS(SELECT 1 FROM agent_event_input_audience a
+               WHERE a.delivery_id=i.delivery_id AND a.principal_kind=?3 AND a.principal_handle=?4)
+           AND NOT EXISTS(SELECT 1 FROM covered c WHERE c.event_input_delivery_id=i.delivery_id)
+         UNION
+         SELECT i.manifest_digest FROM legacy_event_input_compat i
+         WHERE i.session_id=?1 AND i.branch_id=?2
+           AND NOT EXISTS(SELECT 1 FROM legacy_event_input_compat_audience a
+               WHERE a.input_request_id=i.input_request_id AND a.principal_kind=?3 AND a.principal_handle=?4)
+           AND NOT EXISTS(SELECT 1 FROM covered c
+               WHERE c.session_id=?1 AND c.branch_id=?2 AND c.turn_id=i.turn_id)
+         LIMIT ?6",
+    ))?;
+    let rows = db(query.query_map(
+        params![
+            agent.session,
+            agent.branch,
+            kind,
+            handle,
+            covered_grant,
+            MAX_MANIFEST_INPUTS + 1
+        ],
+        |row| row.get::<_, Option<String>>(0),
+    ))?;
+    let mut manifests = Vec::new();
+    for row in rows {
+        manifests.push(db(row)?.ok_or(Error::Denied("EventInput lacks disclosure provenance"))?);
+    }
+    if !manifests.is_empty() {
+        let roots = manifest_authority_roots_from(connection, manifests)?;
+        for root in decode_requirements(connection, roots, &|| Ok(()))? {
+            root.authorize_principal(connection, actor, kind, handle, None)?;
+        }
     }
     Ok(())
 }
@@ -2074,10 +2079,22 @@ pub(crate) fn prepare_disclosure_expansion(
             params![agent.session, agent.branch],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ))?;
-    if let Some(grant) = current_grant.as_deref() {
-        if grant_covers(connection, grant, principal_kind, principal_handle)? {
-            return Ok(None);
+    let covered = match current_grant.as_deref() {
+        Some(grant) if grant_covers(connection, grant, principal_kind, principal_handle)? => {
+            Some(grant)
         }
+        _ => None,
+    };
+    validate_input_expansion(
+        connection,
+        actor,
+        agent,
+        principal_kind,
+        principal_handle,
+        covered,
+    )?;
+    if covered.is_some() {
+        return Ok(None);
     }
 
     let session = session_in(connection, agent.session)?;
@@ -2426,7 +2443,7 @@ pub(crate) fn preflight_resolved_history_in_project(
     access: &AgentHistoryForkAccess,
     destination_owner: &PrincipalId,
     destination_workspace: &str,
-) -> Result<()> {
+) -> Result<crate::agent_host::InitialAcl> {
     let destination_user = authorize_fork_destination_in(
         connection,
         actor,
@@ -2439,7 +2456,7 @@ pub(crate) fn preflight_resolved_history_in_project(
         [destination_workspace],
         |row| row.get(0),
     ))?;
-    fork_audience_in(
+    let audience = fork_audience_in(
         connection,
         actor,
         source,
@@ -2447,7 +2464,7 @@ pub(crate) fn preflight_resolved_history_in_project(
         &domain,
         access,
     )?;
-    Ok(())
+    Ok(audience.acl)
 }
 
 pub(crate) fn create_agent_from_resolved_history_with_ids_in(
@@ -2735,6 +2752,8 @@ mod tests {
 
     #[tokio::test]
     async fn turn_children_sealed_group_grant_follows_live_membership() {
+        use aw_store_api::SessionBackend as _;
+
         let store = SessionStore::in_memory().unwrap();
         let owner = PrincipalId::new("internal:fixture:turn-group-owner").unwrap();
         let reader = PrincipalId::new("internal:fixture:turn-group-reader").unwrap();
@@ -2788,7 +2807,9 @@ mod tests {
             let c = store.connection().unwrap();
             assert!(grant_covers(&c, &grant, "group", &group.principal_handle).unwrap());
             assert!(!grant_covers(&c, &grant, "user", &user).unwrap());
-            assert!(!grant_covers_reader(&c, &grant, "other-domain", &user).unwrap());
+            assert!(grant_reader(&c, &grant, "other-domain", &user)
+                .unwrap()
+                .is_none());
         }
         let (local, before) = children_origin(&store, &reader, &fork, 1).unwrap();
         assert!(!local);
@@ -2796,19 +2817,92 @@ mod tests {
         let removed = set_members(&[], added);
         assert!(children_origin(&store, &reader, &fork, 1).is_err());
         // Independently check the disclosure gate, not just loss of Agent View.
-        assert!(!grant_covers_reader(
-            &store.connection().unwrap(),
-            &grant,
-            &group.domain_handle,
-            &user
-        )
-        .unwrap());
+        let covered = || {
+            grant_reader(
+                &store.connection().unwrap(),
+                &grant,
+                &group.domain_handle,
+                &user,
+            )
+            .unwrap()
+            .is_some()
+        };
+        assert!(!covered());
         set_members(member, removed);
         assert_eq!(grant, current_grant());
         let (local, after) = children_origin(&store, &reader, &fork, 1).unwrap();
         assert!(!local);
         assert_ne!(before, after, "regrant cannot release an old empty result");
         assert!(children_origin(&store, &reader, &main, 1).is_err());
+
+        // The group still contains this user. Neither the exact Agent View
+        // nor its independent, immutable grant can use a withdrawn principal.
+        let view = || store.agent_binding(&reader, &dest.id, &fork.id);
+        assert!(covered() && view().is_ok());
+        assert_eq!(store.connection().unwrap().execute(
+            "UPDATE domain_principals SET status='deleted' WHERE domain_id=?1 AND principal_handle=?2",
+            params![group.domain_handle, user],
+        ).unwrap(), 1);
+        assert!(!covered());
+        assert!(matches!(view(), Err(Error::Denied(_))));
+        assert!(children_origin(&store, &reader, &fork, 1).is_err());
+
+        // Removing the direct ACL does not retire the independent live grant.
+        let target = store
+            .branch_agent_snapshot(&owner, &dest.id, &fork.id)
+            .unwrap();
+        store
+            .agent_access_set_ref(
+                &owner,
+                &target.canonical_ref,
+                &group.reference,
+                None,
+                target.rev,
+            )
+            .unwrap();
+        let rev = store
+            .principal_group(&owner, None, &group.principal_handle)
+            .unwrap()
+            .rev;
+        assert!(matches!(
+            store.delete_principal_group(&owner, None, &group.principal_handle, rev),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(grant, current_grant());
+
+        // An immutable grant not selected by the destination is not a live reference.
+        let old = store
+            .create_principal_group(&owner, None, "Old readers", &[])
+            .unwrap();
+        let retained = {
+            let c = store.connection().unwrap();
+            let base: String = c
+                .query_row(
+                    "SELECT base_id FROM history_grants WHERE grant_id=?1",
+                    [&grant],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            mint_destination_grant(
+                &c,
+                &owner,
+                &base_row(&c, &base).unwrap(),
+                &target.canonical_ref,
+                &target.canonical_ref,
+                &BTreeSet::from([("group".into(), old.principal_handle.clone())]),
+            )
+            .unwrap()
+        };
+        store
+            .delete_principal_group(&owner, None, &old.principal_handle, old.rev)
+            .unwrap();
+        assert!(grant_covers(
+            &store.connection().unwrap(),
+            &retained,
+            "group",
+            &old.principal_handle
+        )
+        .unwrap());
     }
 
     #[tokio::test]
@@ -2983,6 +3077,34 @@ mod tests {
         let rev0 = store
             .agent_public_revision(&owner, &session.id, &branch.id)
             .unwrap();
+        // A known user alone is not a registered Domain principal. The offline
+        // path must not perform the compatibility adapter's enrollment below.
+        let target = aw_control::AgentRef::new(
+            store
+                .branch_agent_snapshot(&owner, &session.id, &branch.id)
+                .unwrap()
+                .canonical_ref,
+        )
+        .unwrap();
+        let grant = |who: &PrincipalId, principal: &str, rev| {
+            store.agent_change_keyed(
+                who,
+                &target,
+                crate::AgentStateChange::AccessSet {
+                    principal,
+                    permissions: Some(crate::AgentPermissions::VIEW_ONLY),
+                    rev,
+                },
+                "offline-view",
+            )
+        };
+        assert!(matches!(
+            grant(&owner, &manager_ref, rev0),
+            Err(Error::Denied("principal unavailable"))
+        ));
+        assert!(store
+            .principal_get(&owner, &manager_ref.parse().unwrap())
+            .is_err());
         let rev1 = store
             .agent_access_set(
                 &owner,
@@ -3087,6 +3209,53 @@ mod tests {
             rev4,
             "failed new disclosure cannot advance Agent revision"
         );
+
+        // The same grant predates an Input accepted while Bob was absent.
+        store
+            .agent_access_set(&manager, &session.id, &branch.id, &bob_ref, None, rev4)
+            .unwrap();
+        let (origin, other) = store.create(&owner, "private Events", binding()).unwrap();
+        let (source, recipient) = {
+            let c = store.connection().unwrap();
+            (
+                agent_owner::canonical_ref(&c, agent_owner::AgentKey::new(&origin.id, &other.id))
+                    .unwrap(),
+                agent_owner::canonical_ref(&c, agent_owner::AgentKey::new(&session.id, &branch.id))
+                    .unwrap(),
+            )
+        };
+        let subject =
+            aw_tools::event_subject::EventSubject::from_resource_ref(&source, "#ready").unwrap();
+        store
+            .events_subscribe(&owner, subject.as_str(), &recipient, true)
+            .unwrap();
+        store
+            .events_publish(&owner, &source, "#ready", None)
+            .unwrap();
+        let run = store
+            .event_subscription_deliver(&recipient, subject.as_str(), 1)
+            .unwrap();
+        assert_eq!(run.accepted, 1);
+        let rev = store
+            .agent_public_revision(&owner, &session.id, &branch.id)
+            .unwrap();
+        let restore = |actor| {
+            store.agent_access_set(
+                actor,
+                &session.id,
+                &branch.id,
+                &bob_ref,
+                Some(bob_permissions),
+                rev,
+            )
+        };
+        assert!(matches!(
+            grant(&manager, &bob_ref, rev),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(restore(&manager), Err(Error::Denied(_))));
+        restore(&owner).expect("current source Share covers the new Input");
+        assert_eq!(grant_pointer().as_deref(), Some(second_grant.as_str()));
     }
 
     #[test]

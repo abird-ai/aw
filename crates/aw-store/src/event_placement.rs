@@ -6,17 +6,25 @@
 
 use crate::{
     agent_owner,
-    event_scan::{EventPlacement, EventSource},
-    resources,
-    store_scope::StoreScope,
+    event_scan::{EventPlacement, EventSource, EventSourceKind},
+    principal_groups, resources, sandbox_owner,
+    store_scope::{StoreId, StoreScope},
     Error, PrincipalId, Result, SessionParticipationAction,
 };
-use aw_tools::event_subject::EventPattern;
+use aw_control::{PrincipalRef, SandboxRef};
+use aw_tools::event_subject::{EventPattern, EventSubject};
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EventSelectorPlacement {
+    /// Exact metadata only. Neither kind is a persisted delivery route.
+    Group {
+        reference: PrincipalRef,
+    },
+    Sandbox {
+        reference: SandboxRef,
+    },
     Agent {
         reference: String,
     },
@@ -34,6 +42,26 @@ pub(crate) enum EventSelectorPlacement {
 }
 
 impl EventSelectorPlacement {
+    pub(crate) fn for_read(pattern: &EventPattern) -> Result<Self> {
+        Self::from_pattern(pattern).or_else(|error| {
+            let Some(subject) = EventSubject::parse(pattern.as_str())
+                .ok()
+                .filter(|subject| subject.event_name() == "changed")
+            else {
+                return Err(error);
+            };
+            let source = subject.source_ref();
+            if let Ok(reference) = SandboxRef::new(source) {
+                Ok(Self::Sandbox { reference })
+            } else {
+                PrincipalRef::new(source)
+                    .map(|reference| Self::Group { reference })
+                    .map_err(|_| error)
+            }
+        })
+    }
+
+    /// Only placement kinds supported by persisted consumers.
     pub(crate) fn from_pattern(pattern: &EventPattern) -> Result<Self> {
         if let Some(reference) = pattern.exact_agent_ref() {
             return Ok(Self::Agent { reference });
@@ -55,6 +83,8 @@ impl EventSelectorPlacement {
 
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
+            Self::Group { .. } => "group",
+            Self::Sandbox { .. } => "sandbox",
             Self::Agent { .. } => "agent",
             Self::Project { .. } => "project",
             Self::Universe { .. } => "universe",
@@ -63,6 +93,8 @@ impl EventSelectorPlacement {
 
     pub(crate) fn reference(&self) -> &str {
         match self {
+            Self::Group { reference } => reference.as_str(),
+            Self::Sandbox { reference } => reference.as_str(),
             Self::Agent { reference }
             | Self::Project { reference }
             | Self::Universe { reference, .. } => reference,
@@ -92,6 +124,8 @@ impl EventSelectorPlacement {
     pub(crate) fn token(&self, scope: &StoreScope) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(match self {
+            Self::Group { .. } => b"aw-event-group-placement-v1\0".as_slice(),
+            Self::Sandbox { .. } => b"aw-event-sandbox-placement-v1\0".as_slice(),
             Self::Agent { .. } => b"aw-event-agent-placement-v1\0".as_slice(),
             Self::Project { .. } => b"aw-event-project-placement-v1\0".as_slice(),
             Self::Universe { .. } => b"aw-event-universe-placement-v1\0".as_slice(),
@@ -111,6 +145,7 @@ impl EventSelectorPlacement {
         agent_ref: &str,
     ) -> Result<bool> {
         match self {
+            Self::Group { .. } | Self::Sandbox { .. } => Ok(false),
             Self::Agent { reference } => Ok(agent_ref == reference),
             Self::Project { reference } => {
                 let (domain, identity, workspace) = project_coordinates(reference)?;
@@ -143,8 +178,18 @@ impl EventSelectorPlacement {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EventPlacementSnapshot {
-    Agent { session: String, branch: String },
-    Project { domain: String, workspace: String },
+    Metadata {
+        kind: EventSourceKind,
+        visible: bool,
+    },
+    Agent {
+        session: String,
+        branch: String,
+    },
+    Project {
+        domain: String,
+        workspace: String,
+    },
     Universe,
 }
 
@@ -159,6 +204,16 @@ pub(crate) fn admit(
     placement: &EventSelectorPlacement,
 ) -> Result<EventPlacementSnapshot> {
     match placement {
+        EventSelectorPlacement::Group { .. } | EventSelectorPlacement::Sandbox { .. } => {
+            match snapshot(connection, actor, placement)? {
+                Some(current @ EventPlacementSnapshot::Metadata { visible: true, .. }) => {
+                    Ok(current)
+                }
+                _ => Err(Error::Denied(
+                    "Event selector unavailable or not authorized",
+                )),
+            }
+        }
         EventSelectorPlacement::Agent { reference } => {
             let Some((session, branch)) = agent_owner::key_for_ref_optional(connection, reference)?
             else {
@@ -229,6 +284,25 @@ pub(crate) fn snapshot(
     placement: &EventSelectorPlacement,
 ) -> Result<Option<EventPlacementSnapshot>> {
     match placement {
+        EventSelectorPlacement::Group { reference } => metadata_snapshot(
+            connection,
+            EventSourceKind::Principal,
+            principal_groups::group_event_store(connection, actor, reference)?,
+        ),
+        EventSelectorPlacement::Sandbox { reference } => {
+            let location = sandbox_owner::event_location(connection, actor, reference)?;
+            let owner = if let Some((owner, workspace)) = location {
+                if resources::active_local_hosted_workspace_exact_in(connection, &workspace)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                Some(owner)
+            } else {
+                None
+            };
+            metadata_snapshot(connection, EventSourceKind::Sandbox, owner)
+        }
         EventSelectorPlacement::Agent { reference } => {
             Ok(agent_owner::key_for_ref_optional(connection, reference)?
                 .map(|(session, branch)| EventPlacementSnapshot::Agent { session, branch }))
@@ -255,6 +329,24 @@ pub(crate) fn snapshot(
             )
         }
     }
+}
+
+// Revocation hides unread rows. Only a visible remote authority
+// invalidates the caller's one-Store placement.
+fn metadata_snapshot(
+    connection: &Connection,
+    kind: EventSourceKind,
+    owner: Option<String>,
+) -> Result<Option<EventPlacementSnapshot>> {
+    if let Some(owner) = &owner {
+        if owner != StoreId::load(connection)?.as_str() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(EventPlacementSnapshot::Metadata {
+        kind,
+        visible: owner.is_some(),
+    }))
 }
 
 pub(crate) fn state(
@@ -329,8 +421,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn authorized_same_store_universe_is_complete_and_remote_scope_stales_all_consumers() {
+    #[tokio::test]
+    async fn authorized_same_store_universe_is_complete_and_remote_scope_stales_all_consumers() {
         let store = SessionStore::in_memory().unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let (session, branch) = store.create(&actor, "universe source", binding()).unwrap();
@@ -524,6 +616,58 @@ mod tests {
             .unwrap();
         let outstanding = delivery("still-local");
 
+        // Metadata placement is exact and read-only even for a manager of both endpoints.
+        let group = store
+            .create_principal_group(&actor, Some(&second_domain.id), "reviewers", &[])
+            .unwrap();
+        let sandbox = store
+            .agent_get(&actor, &second_agent_ref)
+            .unwrap()
+            .sandbox_ref
+            .unwrap();
+        let sandbox_subject = EventSubject::from_resource_ref(&sandbox, "changed").unwrap();
+        assert!(matches!(
+            store
+                .host_events_read(
+                    &actor,
+                    &agent_ref,
+                    sandbox_subject.as_str(),
+                    EventReadAfter::Now,
+                    1,
+                    0
+                )
+                .await,
+            Err(Error::Denied("Sandbox outside the bound Project"))
+        ));
+        let metadata = [
+            (
+                "members",
+                EventSubject::from_resource_ref(&group.reference, "changed").unwrap(),
+            ),
+            ("sources", sandbox_subject),
+        ]
+        .map(|(name, subject)| {
+            let baseline = store
+                .events_read_page(&actor, subject.as_str(), EventReadAfter::Now, 1)
+                .unwrap();
+            assert!(matches!(
+                store.events_subscribe(&actor, subject.as_str(), &second_agent_ref, true),
+                Err(Error::Denied(_))
+            ));
+            let key = registry
+                .register("fixture", name, subject.as_str(), 1, ())
+                .unwrap();
+            assert!(matches!(
+                store.events_handler_activate(
+                    &key.descriptor(),
+                    &authority,
+                    EventHandlerStart::Now
+                ),
+                Err(Error::Denied(_))
+            ));
+            (subject, crate::event_read::tests::page(baseline).next)
+        });
+
         // Once one Domain actually authorized for this actor moves to another
         // Event authority store, every ordered consumer must reject the partial
         // world instead of silently continuing on this Store.
@@ -536,6 +680,50 @@ mod tests {
                     [&second_domain.id],
                 )
                 .unwrap();
+        }
+
+        for (subject, cursor) in metadata {
+            let read = |after| store.events_read_page(&actor, subject.as_str(), after, 1);
+            assert_eq!(
+                read(EventReadAfter::Checkpoint(cursor)).unwrap(),
+                EventReadOutcome::CheckpointStale
+            );
+            assert!(matches!(read(EventReadAfter::Now), Err(Error::Denied(_))));
+        }
+        assert!(matches!(
+            store.edit_principal_group(
+                &actor,
+                Some(&second_domain.id),
+                &group.principal_handle,
+                None,
+                Some(std::slice::from_ref(&actor)),
+                group.rev
+            ),
+            Err(Error::Denied("group membership authority is not local"))
+        ));
+
+        let remote_group = aw_control::PrincipalRef::new(&group.reference).unwrap();
+        for change in [
+            crate::GroupChange::Create {
+                domain: &second_domain.id,
+                name: "Remote",
+                members: &[],
+            },
+            crate::GroupChange::Edit {
+                reference: &remote_group,
+                rev: group.rev,
+                name: Some("Remote"),
+                members: None,
+            },
+            crate::GroupChange::Delete {
+                reference: &remote_group,
+                rev: group.rev,
+            },
+        ] {
+            assert!(matches!(
+                store.group_change_keyed(&actor, None, "remote", change),
+                Err(Error::Denied(_))
+            ));
         }
 
         // The pending Event itself is still local. ACK must recheck completeness

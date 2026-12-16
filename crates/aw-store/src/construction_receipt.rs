@@ -66,6 +66,43 @@ pub(crate) enum PreparationState {
     Unknown,
 }
 
+/// Recovery never admits a new effect. Check publication authority in
+/// the reclaim transaction only for a host intending to publish.
+pub(crate) enum SourceRecovery<T> {
+    Inspect,
+    Publish(T),
+    Abandon,
+}
+
+/// A missing receipt permits fresh planning, never recovery. An unresolved
+/// receipt permits inspection, never a second materialization.
+#[derive(Clone, Copy)]
+pub(crate) enum SourceInvocation {
+    Fresh,
+    Recover,
+}
+
+impl SourceInvocation {
+    // A preliminary selector can rule out an invocation, never prove replay.
+    pub(crate) fn require_state(self, state: Option<PreparationState>) -> Result<()> {
+        match (self, state) {
+            (_, Some(PreparationState::Applied)) | (Self::Fresh, None) => Ok(()),
+            (Self::Recover, None) => Err(Error::Denied("original source preparation unavailable")),
+            (Self::Recover, Some(state)) if state.unresolved() => Ok(()),
+            (_, Some(_)) => Err(Error::Conflict("source construction is non-retryable")),
+        }
+    }
+
+    /// Return a result only after authentication and full semantic matching.
+    pub(crate) fn applied(
+        self,
+        receipt: Option<&ConstructionPreparation>,
+    ) -> Result<Option<&ConstructionPreparation>> {
+        self.require_state(receipt.map(|r| r.state))?;
+        Ok(receipt.filter(|r| r.state == PreparationState::Applied))
+    }
+}
+
 impl PreparationState {
     pub(crate) fn unresolved(self) -> bool {
         matches!(self, Self::Prepared | Self::Unknown)
@@ -316,7 +353,11 @@ impl ConstructionPreparation {
     }
 
     pub(crate) fn require_actor(&self, connection: &Connection, actor: &PrincipalId) -> Result<()> {
-        if user_for_principal(connection, actor)?.as_deref() != Some(&self.creator) {
+        self.require_creator(user_for_principal(connection, actor)?.as_deref())
+    }
+
+    pub(crate) fn require_creator(&self, user: Option<&str>) -> Result<()> {
+        if user != Some(self.creator.as_str()) {
             return Err(Error::Denied(
                 "prior construction invocation is non-retryable; result unavailable",
             ));

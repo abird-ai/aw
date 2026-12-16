@@ -3,17 +3,18 @@
 use super::{
     agent_edges::{direct_agent_children, exact_edge, MAX_RELATIONS},
     agent_page::{child_status, ChildrenAuthority},
-    check_cancelled, db, exact_view_binding, root_ref,
+    check_cancelled, db, exact_view_binding, merge_children, root_ref,
     turn_page::finite_publications,
-    AgentBindingInfo, AgentExecutionBinding, CancellationToken, Digest, Error, JobExposureListItem,
-    JobListRequest, JobRootPager, PrincipalId, Result, SessionStore, Sha256, StorePos,
+    AgentBindingInfo, AgentExecutionBinding, CancellationToken, ChildKey, ChildRange, ChildRow,
+    Digest, Error, JobListRequest, JobRootPager, PrincipalId, Result, SessionStore, Sha256,
+    StorePos,
 };
 use aw_tools::{
     execution_ref::MAX_REF_BYTES,
     filesystem::job_manager::MAX_JOB_LIST_PAGE,
     jobs_list::{AgentTreeItem, AgentTreePage, MAX_AGENT_TREE_DEPTH},
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Ordinary pages: logical candidate visits, not physical reads: one per probed relation
@@ -23,12 +24,13 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CANDIDATES: usize = 65_536;
 const UNAVAILABLE: Error = Error::Denied("Agent tree path unavailable");
 const WORK_LIMIT: Error = Error::Limit("Agent tree page exceeds scan bound");
-const DOMAIN: &[u8] = b"aw-agent-tree-v1\0";
+const DOMAIN: &[u8] = b"aw-agent-tree-v2\0";
 
 struct Gate {
     binding: AgentBindingInfo,
     reference: String,
     creation: u64,
+    admission: u64,
     chain: [u8; 32],
 }
 
@@ -38,6 +40,7 @@ impl Gate {
             reference: root_ref(&binding),
             binding,
             creation: 0,
+            admission: 0,
             chain: scope,
         }
     }
@@ -72,6 +75,7 @@ impl Gate {
             binding,
             reference: reference.to_owned(),
             creation: edge.creation,
+            admission: edge.admission,
             chain: hash.finalize().into(),
         }))
     }
@@ -84,19 +88,17 @@ fn page_proof(scope: &[u8; 32]) -> Sha256 {
     hash
 }
 
-type Sibling = (JobExposureListItem, bool);
-
 struct Frame {
     gate: Gate,
-    ceiling: u64,
-    siblings: Option<std::vec::IntoIter<Sibling>>,
+    range: ChildRange,
+    siblings: Option<std::vec::IntoIter<ChildRow>>,
 }
 
 impl Frame {
     fn new(gate: Gate, through: StorePos) -> Self {
         Self {
             gate,
-            ceiling: through.get(),
+            range: ChildRange::through(through.get()),
             siblings: None,
         }
     }
@@ -182,8 +184,13 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn siblings(&mut self, parent: &Gate, ceiling: u64, take: usize) -> Result<Vec<Sibling>> {
-        if ceiling == 0 {
+    fn siblings(
+        &mut self,
+        parent: &Gate,
+        range: &ChildRange,
+        take: usize,
+    ) -> Result<Vec<ChildRow>> {
+        if range.ceiling == 0 {
             return Ok(Vec::new());
         }
         let agents = direct_agent_children(
@@ -191,7 +198,7 @@ impl Walk<'_, '_> {
             self.viewer,
             &parent.binding,
             self.through,
-            ceiling,
+            range,
             take,
             self.cancel,
             None,
@@ -203,19 +210,11 @@ impl Walk<'_, '_> {
             &parent.binding,
             self.pager.generation(),
             None,
-            ceiling,
+            range,
             take,
             || check_cancelled(self.cancel, None),
         )?;
-        let mut rows: Vec<_> = agents
-            .into_iter()
-            .map(|r| (r, true))
-            .chain(finite.into_iter().map(|r| (r, false)))
-            .collect();
-        // A Session creation and a finite publication cannot share a commit seq.
-        rows.sort_unstable_by_key(|(row, _)| std::cmp::Reverse(row.position));
-        rows.truncate(take);
-        Ok(rows)
+        Ok(merge_children(agents, finite, take))
     }
 
     // Return an exact finite replay expectation only if *all* its gates survived.
@@ -225,55 +224,55 @@ impl Walk<'_, '_> {
         &self,
         stack: &mut Vec<Frame>,
         ancestors: Vec<u64>,
-        position: u64,
-        agent: bool,
+        key: ChildKey,
         inclusive: bool,
-    ) -> Result<Option<u64>> {
-        if ancestors.len() + usize::from(agent) > MAX_AGENT_TREE_DEPTH || (inclusive && agent) {
+    ) -> Result<Option<ChildKey>> {
+        if ancestors.len() + usize::from(key.is_agent()) > MAX_AGENT_TREE_DEPTH
+            || (inclusive && key.is_agent())
+        {
             return Err(Error::Denied("invalid Agent tree frontier"));
         }
-        for pos in ancestors.into_iter().chain(agent.then_some(position)) {
+        for admission in ancestors
+            .into_iter()
+            .chain(key.is_agent().then_some(key.identity))
+        {
             check_cancelled(self.cancel, None)?;
             let parent = stack.last_mut().expect("tree root frame");
-            parent.ceiling = pos - 1; // codec checks 0 < pos <= through
-            let reference: Option<String> = db(self.tx.query_row(
-                "SELECT canonical_ref FROM job_exposure_current WHERE position=?1 AND kind='agent'
-                    AND generation='' AND state='published'", [pos], |r| r.get(0)).optional())?;
-            let Some(reference) = reference else {
-                return Ok(None);
-            };
-            let Some(child) = parent
-                .gate
-                .child(self.tx, self.viewer, &reference, self.through)?
+            // Keep the exact sibling seek even if this gate is now hidden.
+            parent.range = ChildRange::after_agent(self.tx, admission)?;
+            if admission == key.identity && parent.range.ceiling != key.position {
+                return Err(UNAVAILABLE);
+            }
+            let Some(child) =
+                parent
+                    .gate
+                    .child(self.tx, self.viewer, &parent.range.reference, self.through)?
             else {
                 return Ok(None);
             };
-            if child.creation != pos {
+            if child.creation != parent.range.ceiling || child.admission != admission {
                 return Err(UNAVAILABLE);
             }
             stack.push(Frame::new(child, self.through));
         }
-        if !agent {
-            stack.last_mut().expect("tree root frame").ceiling =
-                if inclusive { position } else { position - 1 };
+        if !key.is_agent() {
+            stack.last_mut().expect("tree root frame").range = key.seek(self.tx, inclusive)?;
         }
-        Ok(inclusive.then_some(position))
+        Ok(inclusive.then_some(key))
     }
 
     fn page(
         &mut self,
         root: Gate,
         limit: usize,
-        frontier: Option<(Vec<u64>, u64, bool)>,
+        frontier: Option<(Vec<u64>, ChildKey)>,
         inclusive: bool,
     ) -> Result<AgentTreePage> {
         let scope = root.chain;
         let mut proof = page_proof(&scope);
         let mut stack = vec![Frame::new(root, self.through)];
         let mut expected = match frontier {
-            Some((ancestors, pos, agent)) => {
-                self.resume(&mut stack, ancestors, pos, agent, inclusive)?
-            }
+            Some((ancestors, key)) => self.resume(&mut stack, ancestors, key, inclusive)?,
             None => None,
         };
         let mut replayed = false;
@@ -284,29 +283,30 @@ impl Walk<'_, '_> {
             if parent.siblings.is_none() {
                 // Every sibling itself contributes a row; this one batch suffices
                 // even if none of their subtrees contributes another row.
-                let batch = self.siblings(&parent.gate, parent.ceiling, take - items.len())?;
+                let batch = self.siblings(&parent.gate, &parent.range, take - items.len())?;
                 parent.siblings = Some(batch.into_iter());
             }
             let next = parent.siblings.as_mut().unwrap().next();
-            if let Some(pos) = expected.take() {
+            if let Some(key) = expected.take() {
                 if !next
                     .as_ref()
-                    .is_some_and(|(row, agent)| !agent && row.position == pos)
+                    .is_some_and(|row| row.key == key && parent.range.matches(row))
                 {
                     return Err(Error::Denied("Agent tree resume publication unavailable"));
                 }
                 replayed = true;
             }
-            let Some((row, agent)) = next else {
+            let Some(row) = next else {
                 stack.pop();
                 continue;
             };
+            let agent = row.key.is_agent();
             let child = if agent {
                 let child = parent
                     .gate
                     .child(self.tx, self.viewer, &row.canonical_ref, self.through)?
                     .ok_or(UNAVAILABLE)?;
-                if child.creation != row.position {
+                if child.creation != row.key.position || child.admission != row.key.identity {
                     return Err(UNAVAILABLE);
                 }
                 Some(child)
@@ -314,7 +314,7 @@ impl Walk<'_, '_> {
                 None
             };
             proof.update(child.as_ref().unwrap_or(&parent.gate).chain);
-            let ancestors: Vec<_> = stack.iter().skip(1).map(|f| f.gate.creation).collect();
+            let ancestors: Vec<_> = stack.iter().skip(1).map(|f| f.gate.admission).collect();
             let mut path: Vec<_> = stack
                 .iter()
                 .skip(1)
@@ -335,8 +335,7 @@ impl Walk<'_, '_> {
                     &scope,
                     self.through,
                     &ancestors,
-                    row.position,
-                    agent,
+                    row.key,
                 )?,
                 path,
                 status,
@@ -396,8 +395,8 @@ impl JobRootPager {
         )?;
         let scope = hash.finalize().into();
         let (through, frontier) = if let Some(cursor) = &request.cursor {
-            let (through, ancestors, pos, agent) = self.decode_agent_tree(&scope, cursor)?;
-            (through, Some((ancestors, pos, agent)))
+            let (through, ancestors, key) = self.decode_agent_tree(&scope, cursor)?;
+            (through, Some((ancestors, key)))
         } else {
             (StorePos::tail(&tx)?, None)
         };
@@ -555,24 +554,48 @@ fn finite_project_slice_is_charged_per_scan_not_per_match() {
         },
         project_sizes: BTreeMap::new(),
     };
+    // Probe both sides of the real publication at the same position,
+    // without changing the log or manufacturing tied commits.
+    let finite = |range: &ChildRange| {
+        finite_publications(&tx, &binding, pager.generation(), None, range, 1, || Ok(())).unwrap()
+    };
+    let row = finite(&ChildRange::through(through.get())).pop().unwrap();
+    let mut range = row.key.seek(&tx, false).unwrap();
+    assert_eq!(range.reference, job);
+    assert!(finite(&range).is_empty());
+    range.inclusive = true;
+    assert_eq!(finite(&range), [row.clone()]);
+    range.inclusive = false;
+    range.reference.pop();
+    assert_eq!(finite(&range), [row]);
+    range.reference = format!("{job}z");
+    assert!(finite(&range).is_empty());
     let root = Gate::root(binding, [0; 32]);
-    assert!(walk.siblings(&root, 1, 1).unwrap().is_empty()); // outside ceiling
+    assert!(walk
+        .siblings(&root, &ChildRange::through(1), 1)
+        .unwrap()
+        .is_empty()); // outside ceiling
     assert!(matches!(
-        walk.siblings(&root, through.get(), 1),
+        walk.siblings(&root, &ChildRange::through(through.get()), 1),
         Err(Error::Limit(_))
     ));
     walk.project_sizes.clear(); // same refusal with cold accounting cache
     assert!(matches!(
-        walk.siblings(&root, through.get(), 1),
+        walk.siblings(&root, &ChildRange::through(through.get()), 1),
         Err(Error::Limit(_))
     ));
     walk.budget = ScanBudget::new(1);
     for _ in 0..MIN_PAGE_FRAMES {
-        assert_eq!(walk.siblings(&root, through.get(), 1).unwrap().len(), 1);
+        assert_eq!(
+            walk.siblings(&root, &ChildRange::through(through.get()), 1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
     assert!(walk.project_sizes.is_empty()); // never needs the extra count pass
     assert!(matches!(
-        walk.siblings(&root, through.get(), 1),
+        walk.siblings(&root, &ChildRange::through(through.get()), 1),
         Err(Error::Limit(_))
     ));
 }

@@ -3,6 +3,7 @@
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
     db, durability,
+    resources::project::require_active_agent_project,
     store_scope::StoreScope,
     user_for_principal, workspace_writer, Error, Result, SessionStore, StoreMode,
 };
@@ -309,8 +310,55 @@ pub(crate) fn require_projection_in(
     let grant = grant_in(c, key, &target.agent_ref, &target.name)?
         .filter(|grant| grant.rev == expected_grant_rev && grant.policy == *policy)
         .ok_or(Error::Denied("Vault grant unavailable or changed"))?;
+    require_active_agent_project(c, key)?;
     grant.require_current(c, key)?;
     authority.authorize_use()
+}
+
+fn require_binding_owner(store: &SessionStore) -> Result<()> {
+    if store.inner.mode != StoreMode::OwnerLock {
+        return Err(Error::Denied(
+            "Vault binding requires the exclusive Store owner",
+        ));
+    }
+    Ok(())
+}
+
+// A bound Actor cannot follow a writer handoff, even back to this node.
+fn require_writer(
+    c: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    owner_epoch: Option<u64>,
+) -> Result<()> {
+    match owner_epoch {
+        Some(epoch) => crate::actor_admission::require_owner_epoch_in(c, actor, session, epoch),
+        None => workspace_writer::require_workspace_writer_for_session(c, session).map(drop),
+    }
+}
+
+/// Reject before provider lookup; repeat under the publication transaction.
+/// Held admission is not closure. Removal needs neither an open Agent nor a live Project.
+fn require_set_in(
+    c: &Connection,
+    manager: &PrincipalId,
+    key: AgentKey<'_>,
+    expected_rev: u64,
+    owner_epoch: Option<u64>,
+    attach: bool,
+) -> Result<()> {
+    agent_owner::authorize_permission(c, manager, key, AgentPermission::Manage)?;
+    if agent_owner::revision(c, key)? != expected_rev {
+        return Err(Error::Conflict("stale Agent revision"));
+    }
+    require_writer(c, manager, key.session, owner_epoch)?;
+    if attach {
+        require_active_agent_project(c, key)?;
+        if agent_owner::lifecycle(c, key)?.0 != "open" {
+            return Err(Error::Denied("Vault attach requires an open Agent"));
+        }
+    }
+    Ok(())
 }
 
 fn set_in(
@@ -319,17 +367,13 @@ fn set_in(
     key: AgentKey<'_>,
     reference: &str,
     name: &SourceName,
-    expected_rev: u64,
+    before: u64,
+    owner_epoch: Option<u64>,
     authority: Option<(&VaultProviderRegistryReader, &dyn VaultGrantAuthority)>,
 ) -> Result<u64> {
+    require_set_in(tx, manager, key, before, owner_epoch, authority.is_some())?;
     let session = key.session;
     let branch = key.branch;
-    agent_owner::authorize_permission(tx, manager, key, AgentPermission::Manage)?;
-    let before = agent_owner::revision(tx, key)?;
-    if before != expected_rev {
-        return Err(Error::Conflict("stale Agent revision"));
-    }
-    workspace_writer::require_workspace_writer_for_session(tx, session)?;
     let current = grant_in(tx, key, reference, name)?;
     if current.as_ref().is_some_and(|grant| grant.rev > before) {
         return Err(Error::Storage(
@@ -341,9 +385,6 @@ fn set_in(
         .filter(|v| *v <= i64::MAX as u64)
         .ok_or(Error::Limit("Agent revision exhausted"))?;
     if let Some((registry, authority)) = authority {
-        if agent_owner::lifecycle(tx, key)?.0 != "open" {
-            return Err(Error::Denied("Vault attach requires an open Agent"));
-        }
         let policy = authority.policy();
         policy.validate()?;
         registry.require_projection(&policy.target.entry, policy.target.projection)?;
@@ -445,6 +486,7 @@ struct SetFact {
 pub(crate) struct HostVaultSet<'a> {
     pub manager: &'a PrincipalId,
     pub current_ref: &'a str,
+    pub owner_epoch: Option<u64>,
     pub request: &'a VaultSetRequest,
     pub request_id: &'a str,
 }
@@ -521,20 +563,23 @@ impl HostVaultSet<'_> {
 
     /// Before provider selection/lookup and fresh authority acquisition.
     pub(crate) fn replay(&self, store: &SessionStore) -> Result<Option<VaultSetOutcome>> {
-        let mut c = store.connection()?;
-        let tx = db(c.transaction())?;
-        let (event_id, fingerprint) = self.identity(&tx)?;
-        let outcome = self.replay_in(&tx, &event_id, &fingerprint)?;
-        if outcome.is_none() {
-            let (session, branch) = self.fresh_key(&tx)?;
-            let key = AgentKey::new(&session, &branch);
-            agent_owner::authorize_permission(&tx, self.manager, key, AgentPermission::Manage)?;
-            if agent_owner::revision(&tx, key)? != self.request.rev {
-                return Err(Error::Conflict("stale Agent revision"));
+        store.read_agent_snapshot(|tx| {
+            let (event_id, fingerprint) = self.identity(tx)?;
+            if let Some(outcome) = self.replay_in(tx, &event_id, &fingerprint)? {
+                return Ok(Some(outcome));
             }
-        }
-        db(tx.commit())?;
-        Ok(outcome)
+            require_binding_owner(store)?;
+            let (session, branch) = self.fresh_key(tx)?;
+            require_set_in(
+                tx,
+                self.manager,
+                AgentKey::new(&session, &branch),
+                self.request.rev,
+                self.owner_epoch,
+                self.request.binding.is_some(),
+            )?;
+            Ok(None)
+        })
     }
 
     fn fresh_key(&self, c: &Connection) -> Result<(String, String)> {
@@ -551,11 +596,7 @@ impl HostVaultSet<'_> {
         store: &SessionStore,
         authority: Option<(&VaultProviderRegistryReader, &dyn VaultGrantAuthority)>,
     ) -> Result<VaultSetOutcome> {
-        if store.inner.mode != StoreMode::OwnerLock {
-            return Err(Error::Denied(
-                "Vault binding requires the exclusive Store owner",
-            ));
-        }
+        require_binding_owner(store)?;
         let mut c = store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (event_id, fingerprint) = self.identity(&tx)?;
@@ -582,6 +623,7 @@ impl HostVaultSet<'_> {
             self.current_ref,
             &request.name,
             request.rev,
+            self.owner_epoch,
             authority,
         )?;
         // The original indexed commit-log fact retains even an accepted no-op
@@ -630,6 +672,54 @@ impl SessionStore {
         Ok(policy)
     }
 
+    pub(crate) fn preflight_vault_attach(
+        &self,
+        manager: &PrincipalId,
+        reference: &str,
+        name: &SourceName,
+        expected_rev: u64,
+    ) -> Result<()> {
+        require_binding_owner(self)?;
+        name.validate()?;
+        self.read_agent_snapshot(|tx| {
+            let (session, branch) = exact_key(tx, reference)?;
+            require_set_in(
+                tx,
+                manager,
+                AgentKey::new(&session, &branch),
+                expected_rev,
+                None,
+                true,
+            )
+        })
+    }
+
+    /// Exact-Agent maintenance without a provider. A matching receipt
+    /// discloses only the prior outcome. Only a null binding can commit
+    /// a fresh change, under the original Actor owner and writer epoch.
+    pub fn agent_vault_maintain_host(
+        &self,
+        manager: &PrincipalId,
+        current_ref: &str,
+        request: &VaultSetRequest,
+        request_id: &str,
+        writer_epoch: u64,
+    ) -> Result<VaultSetOutcome> {
+        let operation = HostVaultSet {
+            manager,
+            current_ref,
+            owner_epoch: Some(writer_epoch),
+            request,
+            request_id,
+        };
+        if request.binding.is_some() {
+            return operation
+                .replay(self)?
+                .ok_or(Error::Denied("Vault attachment requires a live provider"));
+        }
+        operation.apply(self, None)
+    }
+
     /// Agent Manage plus the independent live provider attach decision.
     /// Null removes future authority even for closing/closed Agents.
     /// The Agent revision mints grant generations, so remove/re-add cannot
@@ -642,11 +732,7 @@ impl SessionStore {
         expected_rev: u64,
         authority: Option<(&VaultProviderRegistryReader, &dyn VaultGrantAuthority)>,
     ) -> Result<u64> {
-        if self.inner.mode != StoreMode::OwnerLock {
-            return Err(Error::Denied(
-                "Vault binding requires the exclusive Store owner",
-            ));
-        }
+        require_binding_owner(self)?;
         name.validate()?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -658,6 +744,7 @@ impl SessionStore {
             reference,
             name,
             expected_rev,
+            None,
             authority,
         )?;
         db(tx.commit())?;
@@ -667,11 +754,6 @@ impl SessionStore {
         Ok(rev)
     }
 
-    /// Trusted metadata boundary; authorize_metadata independently
-    /// authorizes this manager's complete Agent binding metadata and returns
-    /// its live guard. Acquire external authority before the Store transaction
-    /// (no protected disclosure or effects in that callback). Even then, this
-    /// lower view redacts provider identities.
     /// Read exact attached Vault grant dependencies, even for an absent
     /// provider. Definition withdrawal is not grant or key retirement.
     pub fn vault_provider_dependencies(
@@ -705,6 +787,11 @@ impl SessionStore {
         Ok(result)
     }
 
+    /// Trusted metadata boundary; authorize_metadata independently
+    /// authorizes this manager's complete Agent binding metadata and returns
+    /// its live guard. Acquire external authority before the Store transaction
+    /// (no protected disclosure or effects in that callback). Even then, this
+    /// lower view redacts provider identities.
     pub fn agent_vault_list<F>(
         &self,
         manager: &PrincipalId,
@@ -726,7 +813,9 @@ impl SessionStore {
         authorize_metadata: impl FnOnce(&PrincipalId, &str) -> Result<F>,
         mut project: impl FnMut(&str, &VaultGrantPolicy, VaultGrantSummary) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let fence = authorize_metadata(manager, reference)?;
+        // Declared first: even guard cleanup may reenter the Store. Release
+        // the connection before the external guard on every exit.
+        let _fence = authorize_metadata(manager, reference)?;
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
         let (session, branch) = exact_key(&tx, reference)?;
@@ -749,7 +838,12 @@ impl SessionStore {
         if names.len() > MAX_GRANTS {
             return Err(Error::Limit("Vault binding list bound exceeded"));
         }
-        let open = agent_owner::lifecycle(&tx, key)?.0 == "open";
+        let open = agent_owner::lifecycle(&tx, key)?.0 == "open"
+            && match require_active_agent_project(&tx, key) {
+                Ok(()) => true,
+                Err(Error::Denied(_)) => false,
+                Err(error) => return Err(error),
+            };
         let mut result = Vec::with_capacity(names.len());
         for name in names {
             let name = SourceName::new(name)?;
@@ -776,7 +870,6 @@ impl SessionStore {
             )?);
         }
         db(tx.commit())?;
-        drop(fence);
         Ok(result)
     }
 
@@ -798,6 +891,7 @@ impl SessionStore {
         let (session, branch) = exact_key(&tx, &policy.target.agent_ref)?;
         let key = AgentKey::new(&session, &branch);
         policy.actor_generation_in(&tx, key)?;
+        require_active_agent_project(&tx, key)?;
         agent_owner::require_open_admission(&tx, key)?;
         crate::actor_admission::require_owner_epoch_in(
             &tx,
@@ -860,11 +954,7 @@ impl SessionStore {
         let (session, branch) = exact_key(&tx, &target.agent_ref)?;
         let key = AgentKey::new(&session, &branch);
         agent_owner::require_future_admission(&tx, key)?;
-        if let Some(epoch) = writer_epoch {
-            crate::actor_admission::require_owner_epoch_in(&tx, actor, &session, epoch)?;
-        } else {
-            workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
-        }
+        require_writer(&tx, actor, &session, writer_epoch)?;
         require_projection_in(
             &tx,
             registry,
