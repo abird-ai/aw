@@ -1128,6 +1128,15 @@ impl ManagedJob {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
+    // Both journal transitions and control reservations advance the
+    // public revision. Stream notifications alone never advance it.
+    fn advance_revision(&mut self) -> Option<u64> {
+        self.revision = self.revision.checked_add(1)?;
+        #[cfg(feature = "async")]
+        self.signal();
+        Some(self.revision)
+    }
+
     fn writers_quiesced(&self) -> bool {
         self.outputs
             .values()
@@ -1757,8 +1766,7 @@ impl JobManager {
         if expected.is_some_and(|expected| expected != managed.revision) {
             return Err(Error::Job(JobError::StaleGeneration));
         }
-        managed.revision = managed.revision.checked_add(1).ok_or(Error::Capacity)?;
-        Ok(managed.revision)
+        managed.advance_revision().ok_or(Error::Capacity)
     }
 
     fn snapshot(id: &str, managed: &ManagedJob) -> Snapshot {
@@ -2049,6 +2057,29 @@ impl JobManager {
 
     pub fn get(&self, id: &str) -> Result<Snapshot, Error> {
         self.with_exposed(id, |managed| Self::snapshot(id, managed))
+    }
+
+    /// After subscribing, sample the exposed owner under one lock. With a
+    /// baseline, even a node observes the Job revision. Without one, wait for
+    /// the selected root or node to settle. Journal uncertainty ends either
+    /// wait. Output-only wakes need no snapshot allocation.
+    pub fn poll_snapshot(
+        &self,
+        id: &str,
+        node: Option<usize>,
+        observed: Option<u64>,
+    ) -> Result<Option<Snapshot>, Error> {
+        self.with_exposed(id, |managed| {
+            let settled = match node {
+                Some(n) => matches!(
+                    managed.job.state(n).ok_or(Error::InvalidPlans)?,
+                    NodeState::Terminal { .. }
+                ),
+                None => managed.job.lifecycle() == Lifecycle::Terminal,
+            };
+            let ready = observed.map_or(settled, |rev| rev != managed.revision);
+            Ok((ready || managed.job.journal_ambiguous()).then(|| Self::snapshot(id, managed)))
+        })?
     }
 
     /// Capture identity and status from the same entry as its change receiver.
@@ -2351,27 +2382,18 @@ impl JobManager {
         }
         match outcome {
             Ok(Ok(())) => {
-                let applied = {
-                    let managed = state.jobs.get_mut(id).expect("checked manager entry");
-                    let result = managed.job.apply_committed(proposal);
-                    managed.transition_inflight = None;
-                    if result.is_ok() {
-                        managed.revision = managed
-                            .revision
-                            .checked_add(1)
-                            .ok_or(JobError::InvalidSequence)?;
-                    }
-                    result
-                };
+                let managed = state.jobs.get_mut(id).expect("checked manager entry");
+                let applied = managed.job.apply_committed(proposal);
+                managed.transition_inflight = None;
                 if applied.is_err() {
-                    let managed = state.jobs.get_mut(id).expect("checked manager entry");
                     managed.job.fence_journal_unknown();
                     #[cfg(feature = "async")]
                     managed.signal();
                     return Err(Error::Job(JobError::JournalUnknown));
                 }
-                #[cfg(feature = "async")]
-                state.jobs.get(id).expect("checked manager entry").signal();
+                managed
+                    .advance_revision()
+                    .ok_or(JobError::InvalidSequence)?;
                 if release_permit_on_commit {
                     state.active_nodes = state.active_nodes.saturating_sub(1);
                 }
@@ -7614,6 +7636,7 @@ mod tests {
     fn one_job_change_watch_covers_late_stream_attach_bytes_and_terminal() {
         let (manager, owner) = claimed_output_job("watch-events", 1024);
         let mut changes = manager.subscribe_changes("watch-events").unwrap();
+        let revision = manager.get("watch-events").unwrap().sequence;
         let initial = *changes.borrow_and_update();
         manager
             .attach_output_memory("watch-events", 1, OutputStream::Stdout, [owner])
@@ -7638,6 +7661,10 @@ mod tests {
             "EOF must notify even without bytes"
         );
         changes.borrow_and_update();
+        assert!(manager
+            .poll_snapshot("watch-events", None, Some(revision))
+            .unwrap()
+            .is_none());
         manager
             .start(
                 "watch-events",
@@ -7657,7 +7684,11 @@ mod tests {
         );
         changes.borrow_and_update();
         assert_eq!(
-            manager.get("watch-events").unwrap().lifecycle,
+            manager
+                .poll_snapshot("watch-events", None, Some(revision))
+                .unwrap()
+                .unwrap()
+                .lifecycle,
             Lifecycle::Running
         );
         manager

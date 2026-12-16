@@ -8,8 +8,21 @@ The transport-neutral filesystem engine is in
 crates/aw-tools. AW selects rw+async+durable; the shared default
 is synchronous read-only for future dotlink reuse. Durable replay authority still belongs to AW's original Session/Turn journal;
 `aw-tools::JobManager` is bounded live-session state, not a second durable
-database. Direct filesystem tools remain synchronous/foreground; `batch`,
-`job_start` and trusted shells may expose the same live Job for explicit `job_*` control.
+database. Direct filesystem tools remain synchronous/foreground. Use
+`background: true` with `batch` or a prepared shell to expose the live Job.
+Use its `ref` with `jobs_list`, `jobs_get`, `jobs_read`, `jobs_ack`, `jobs_send`
+or `jobs_cancel`. There is no model restart operation.
+
+With `rev`, native `jobs_get` compares the Agent (including its Turns), Process
+or Graph revision and returns compact status. Use `wait_ms` to bound the wait.
+Without `rev`, a finite wait observes root or node settlement. For Agent, Turn
+and durable source snapshots, pass `after` instead to compare visible changes.
+For output, wait on the stream offset with `jobs_read`.
+
+For native finite control use `JobRuntime::send_finite` or `cancel_finite` with
+the original Control context. A successful input receipt reports the revision
+reserved for that write or EOF, not a later output or settlement revision.
+Cancellation records intent. Never resubmit an uncertain effect automatically.
 
 `LocalToolOptions` is the single trusted runtime configuration boundary for the AW
 adapter. `LocalToolLimits` may only narrow the adapter's reviewed defaults and feeds
@@ -85,8 +98,9 @@ rw/full. Old recursive ls fields are no longer model-visible.
   patch, cp, mv, rm, bwrite, bedit.
 - full (trusted accepted for compatibility): rw plus an explicitly selected
   UNSANDBOXED host native bash or PowerShell.
-- `--tools-allow` intersects, never widens, those tool sets. A selected Job-backed producer may also expose the bounded `job_*` controls required to observe/cancel/restart that same execution; this does not add another node/tool capability. Child agents
-  retain their original narrower read/read-write-edit subsets.
+- `--tools-allow` intersects, never widens, those tool sets. Jobs operations
+  do not grant node execution or `process.input`. Child agents retain their
+  original narrower read/read-write-edit subsets.
 - AW's TurnMachine admits concurrent calls **only** for adjacent, explicitly
   model-selected `parallel:true` reads or already-granted trusted Process
   calls. Writes remain barriers. No execution in tool metadata or discoverers.
@@ -264,7 +278,7 @@ AW handles original Agent/ToolPolicy/TurnJournal, tool invocation,
 compatibility and provider-oriented error rendering.
 
 The canonical `JobManager` is now bound to AW through one live `JobRuntime`.
-Model-facing `batch`, `job_start`, `job_list/get/output/ack/cancel/restart` and
+Model-facing `batch`, the six `jobs_*` tools and
 direct trusted shells all use that same runtime, the original ToolPolicy/live
 binding generations, outer TurnJournal replay fence, and existing `PipeProcess`
 custody. Per-node Graph state remains intentionally live-session-only rather

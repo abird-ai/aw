@@ -487,24 +487,27 @@ impl JobSendControl<'_> {
         coordinate: usize,
         revision: Option<u64>,
         bytes: Option<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         self.check()?;
         let ctx = self.scope.ctx;
         let prepared = tokio::select! {
             biased;
             _ = ctx.cancelled() => return Err(Error::Cancelled),
-            prepared = self.scope.host.prepare_send_control(&ctx.actor, id, coordinate, bytes) => prepared?,
+            prepared = self.scope.host.prepare_send_control_with(
+                &ctx.actor, id, coordinate, bytes, |producer| ctx.authorize_peer_tool(producer)
+            ) => prepared?,
         };
         prepared.check(&ctx.actor)?;
         self.check()?;
         let node_binding = prepared.binding.clone();
+        let bindings = [&self.scope.binding, &node_binding];
         let mut outcome = None;
         let guarded = self.scope.runtime.authority.with_revalidated_authority(
             &ctx.actor,
-            &[&self.scope.binding, &node_binding],
+            &bindings,
             &[&self.capability],
             || {
-                ctx.with_peer_tool_commit(&self.scope.binding, || {
+                ctx.with_peer_tool_commits(&bindings, || {
                     outcome =
                         Some((|| {
                             // Admission checks authority under state. Avoid waiting
@@ -2142,10 +2145,10 @@ impl JobRuntime {
         Ok(StartDecision::New(StartedJob { id, host, task }))
     }
 
-    pub fn cancel(&self, ctx: &ToolContext, id: &str) -> Result<(bool, Snapshot)> {
+    // Local runner cleanup only. Public cancellation goes through cancel_finite.
+    pub(crate) fn cancel_runner(&self, ctx: &ToolContext, id: &str) -> Result<()> {
         let (_, host) = self.current_host(ctx)?;
-        let before = host
-            .manager()
+        host.manager()
             .get(id)
             .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
         host.cancel(id)?;
@@ -2159,23 +2162,7 @@ impl JobRuntime {
         if let Some(token) = token {
             token.cancel();
         }
-        let after = host
-            .manager()
-            .get(id)
-            .map_err(|_| Error::Protocol("Job disappeared after cancellation"))?;
-        Ok((after.sequence != before.sequence, after))
-    }
-
-    pub async fn cancel_checked(
-        &self,
-        ctx: &ToolContext,
-        id: &str,
-        expected_revision: Option<u64>,
-    ) -> Result<(bool, Snapshot)> {
-        let (_, host) = self.current_host(ctx)?;
-        self.cancel_control_scope(ctx, &host)?
-            .cancel(id, expected_revision)
-            .await
+        Ok(())
     }
 
     pub fn restart_graph(
@@ -3393,7 +3380,7 @@ mod tests {
             .unwrap();
         let id = started.id.clone();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        runtime.cancel(&ctx, &id).unwrap();
+        runtime.cancel_runner(&ctx, &id).unwrap();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), started.task)
             .await
             .expect("cancelled shell runner must settle")
@@ -3731,7 +3718,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        runtime.cancel(&ctx, &started.id).unwrap();
+        runtime.cancel_runner(&ctx, &started.id).unwrap();
         let snapshot = started.task.await.unwrap().unwrap();
         assert_eq!(
             snapshot.stop_reason,

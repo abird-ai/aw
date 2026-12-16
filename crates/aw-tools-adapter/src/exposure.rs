@@ -145,8 +145,9 @@ impl HistoryCursors {
 /// Opening the wrapper does not validate the Store cut or authorize disclosure.
 pub(crate) struct TreeCursors<const MAX_INNER: usize>(hmac::Hmac<sha2::Sha256>);
 
-// Turn v1 carries a 59-character Store row seal. Agent trees carry a padded path.
-pub(crate) type TurnTreeCursors = TreeCursors<64>;
+// A Turn row seal carries the cut, publication and reference identity (70
+// characters). Agent trees also carry a fixed-width private path.
+pub(crate) type TurnTreeCursors = TreeCursors<72>;
 pub(crate) type AgentTreeCursors = TreeCursors<160>;
 
 pub(crate) struct TurnTreeFrontier {
@@ -642,7 +643,7 @@ mod tests {
     fn turn_tree_requires_bounded_canonical_framing_even_with_a_valid_tag() {
         let scope = TurnTreeCursors::new(&[1; 32], "t:1", &[2; 32]);
         let max = "!".repeat(TurnTreeCursors::MAX_INNER);
-        assert_eq!(TurnTreeCursors::MAX_ENCODED, 179);
+        assert_eq!(TurnTreeCursors::MAX_ENCODED, 190);
         let token = scope.encode(&max, Some(0), "graph").unwrap();
         assert_eq!(token.len(), TurnTreeCursors::MAX_ENCODED);
         assert!(scope.decode(&token).is_ok());

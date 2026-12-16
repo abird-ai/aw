@@ -1,5 +1,5 @@
 //! Model-facing projections over the one live `JobRuntime`.
-//! `batch`, direct shells and `job_start` all construct the same bounded Graph;
+//! `batch` and direct shells construct Graph and Process Jobs respectively;
 //! execution always goes through `JobHost`, never recursive public-tool dispatch.
 use crate::{
     job_runtime::{JobRuntime, StartDecision},
@@ -7,11 +7,9 @@ use crate::{
 };
 use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_tools::{
-    budget::SerializedResultBytes,
     filesystem::{
-        batch::{self},
-        job::Lifecycle,
-        job_manager::{FiniteJobKind, JobReadEncoding, OutputStream, MAX_JOB_LIST_PAGE},
+        batch,
+        job_manager::{FiniteJobKind, OutputStream},
         status::Primary,
     },
     job_event::EventRuleSet,
@@ -342,7 +340,7 @@ impl Tool for JobShell {
                 result = &mut started.task => result,
                 _ = ctx.cancellation.cancelled() => {
                     handoff.expose()?;
-                    let _ = runtime.cancel(&ctx, &started.id)?;
+                    runtime.cancel_runner(&ctx, &started.id)?;
                     return Err(Error::Cancelled);
                 },
             };
@@ -597,7 +595,7 @@ impl Tool for Batch {
                 result = &mut started.task => result,
                 _ = ctx.cancellation.cancelled() => {
                     handoff.expose()?;
-                    let _ = runtime.cancel(&ctx, &started.id)?;
+                    runtime.cancel_runner(&ctx, &started.id)?;
                     return Err(Error::Cancelled);
                 },
             };
@@ -663,525 +661,6 @@ impl Tool for Batch {
     }
 }
 
-/// Control schemas are defined here before the registration gate so the final
-/// surface can be measured/tested without prematurely advertising `job_start`.
-pub fn job_list_parameters() -> Value {
-    job_list_parameters_with_limit(MAX_JOB_LIST_PAGE)
-}
-fn job_list_parameters_with_limit(max_limit: usize) -> Value {
-    let max_limit = max_limit.clamp(1, MAX_JOB_LIST_PAGE);
-    let default_limit = 64.min(max_limit);
-    json!({"type":"object","properties":{
-        "offset":{"type":"integer","minimum":0,"default":0},
-        "limit":{"type":"integer","minimum":1,"maximum":max_limit,"default":default_limit}
-    },"additionalProperties":false})
-}
-pub fn job_id_parameters() -> Value {
-    json!({"type":"object","properties":{
-        "id":{"type":"string","minLength":1,"maxLength":256}
-    },"required":["id"],"additionalProperties":false})
-}
-pub fn job_output_parameters() -> Value {
-    job_output_parameters_with_limit(aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE)
-}
-fn job_output_parameters_with_limit(result_limit: usize) -> Value {
-    let max_raw = result_limit.clamp(1, aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE);
-    json!({"type":"object","properties":{
-        "id":{"type":"string","minLength":1,"maxLength":256},
-        "node":{"type":["integer","null"],"minimum":1,"maximum":64},
-        "stream":{"type":["string","null"],"enum":["result","stdout","stderr",null]},
-        "offset":{"type":"integer","minimum":0,"default":0},
-        "max_output_bytes":{"type":["integer","null"],"minimum":1,"maximum":max_raw},
-        "encoding":{"type":"string","enum":["text","base64"],"default":"text"}
-    },"required":["id"],"additionalProperties":false})
-}
-pub fn job_ack_parameters() -> Value {
-    json!({"type":"object","properties":{
-        "id":{"type":"string","minLength":1,"maxLength":256},
-        "node":{"type":["integer","null"],"minimum":1,"maximum":64},
-        "stream":{"type":["string","null"],"enum":["result","stdout","stderr",null]},
-        "offset":{"type":"integer","minimum":0}
-    },"required":["id","offset"],"additionalProperties":false})
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobToolKind {
-    Start,
-    List,
-    Get,
-    Output,
-    Ack,
-    Cancel,
-    Restart,
-}
-
-#[derive(Clone)]
-pub struct JobControl {
-    runtime: Arc<JobRuntime>,
-    kind: JobToolKind,
-}
-impl JobControl {
-    pub fn new(runtime: Arc<JobRuntime>, kind: JobToolKind) -> Self {
-        Self { runtime, kind }
-    }
-
-    fn id(value: &Value) -> Result<&str> {
-        let id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or(Error::Denied("Job control requires id"))?;
-        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
-            return Err(Error::Denied("invalid Job id"));
-        }
-        Ok(id)
-    }
-
-    fn node(
-        manager: &aw_tools::filesystem::job_manager::JobManager,
-        id: &str,
-        value: &Value,
-    ) -> Result<usize> {
-        let snapshot = manager
-            .get(id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        let requested = value.get("node").and_then(Value::as_u64);
-        let coordinate = match (snapshot.total, requested) {
-            (1, None) => 1,
-            (1, Some(1)) => 1,
-            (1, Some(_)) => return Err(Error::Denied("one-node Job has only node 1")),
-            (_, None) => return Err(Error::Denied("multi-node Job requires node")),
-            (_, Some(node)) => usize::try_from(node)
-                .ok()
-                .filter(|node| (1..=snapshot.total).contains(node))
-                .ok_or(Error::Denied("Job node is out of range"))?,
-        };
-        Ok(coordinate)
-    }
-
-    fn stream(
-        manager: &aw_tools::filesystem::job_manager::JobManager,
-        id: &str,
-        node: usize,
-        value: &Value,
-    ) -> Result<OutputStream> {
-        let plans = manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?;
-        let shell = plans
-            .get(node.saturating_sub(1))
-            .ok_or(Error::Denied("Job node is out of range"))?
-            .tool()
-            .is_shell();
-        match value.get("stream").and_then(Value::as_str) {
-            None if shell => Ok(OutputStream::Stdout),
-            None => Ok(OutputStream::Result),
-            Some("result") => Ok(OutputStream::Result),
-            Some("stdout") if shell => Ok(OutputStream::Stdout),
-            Some("stderr") if shell => Ok(OutputStream::Stderr),
-            Some("stdout" | "stderr") => Err(Error::Denied(
-                "native Job nodes expose only the result stream",
-            )),
-            _ => Err(Error::Denied("invalid Job output stream")),
-        }
-    }
-
-    fn render_list_page(
-        page: aw_tools::filesystem::job_manager::ListPage,
-        offset: usize,
-        budget: usize,
-    ) -> Result<String> {
-        let rows = page
-            .jobs
-            .iter()
-            .map(|job| job.list_row())
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            return Ok(String::new());
-        }
-        let mut selected = Vec::<String>::new();
-        for row in rows.iter() {
-            let consumed = selected.len() + 1;
-            let more = consumed < rows.len() || page.next_offset.is_some();
-            let mut candidate = selected.clone();
-            candidate.push(row.clone());
-            if more {
-                candidate.push(format!("more offset={}", offset + consumed));
-            }
-            let rendered = candidate.join("\n");
-            if rendered.len() > budget {
-                break;
-            }
-            selected.push(row.clone());
-        }
-        if selected.is_empty() {
-            return Err(Error::Limit(
-                "one job_list row cannot fit configured result ceiling",
-            ));
-        }
-        let consumed = selected.len();
-        if consumed < rows.len() || page.next_offset.is_some() {
-            selected.push(format!("more offset={}", offset + consumed));
-        }
-        Ok(selected.join("\n"))
-    }
-
-    fn validate_object(arguments: &Value, allowed: &[&str]) -> Result<()> {
-        let object = arguments
-            .as_object()
-            .ok_or(Error::Denied("Job control arguments must be an object"))?;
-        if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-            return Err(Error::Denied("unknown Job control argument"));
-        }
-        Ok(())
-    }
-}
-
-impl Tool for JobControl {
-    fn spec(&self) -> ToolSpec {
-        let (name, description, parameters, effect) = match self.kind {
-            JobToolKind::Start => (
-                "job_start",
-                "Start the same bounded Graph as batch and expose its live Job id immediately. Eligible native tools and prepared shell interpreters use the same Job runtime.",
-                batch::parameters_for(self.runtime.node_tools()),
-                ToolEffect::Control,
-            ),
-            JobToolKind::List => (
-                "job_list",
-                "List recent exposed Jobs newest first. Use offset/limit for live logical paging; rows contain compact status only, never bulk output.",
-                job_list_parameters_with_limit(self.runtime.job_list_limit()),
-                ToolEffect::Read,
-            ),
-            JobToolKind::Get => (
-                "job_get",
-                "Get compact status for one exposed Job. This never acknowledges or deletes retained output.",
-                job_id_parameters(),
-                ToolEffect::Read,
-            ),
-            JobToolKind::Output => (
-                "job_output",
-                "Read one retained Job node stream by raw byte offset. Text is UTF-8-lossy; base64 is byte-exact. Reading never advances cleanup.",
-                job_output_parameters_with_limit(self.runtime.result_limit()),
-                ToolEffect::Read,
-            ),
-            JobToolKind::Ack => (
-                "job_ack",
-                "Acknowledge a raw retained-byte offset after safe receipt. Cleanup occurs only after every owner releases that prefix.",
-                job_ack_parameters(),
-                ToolEffect::Control,
-            ),
-            JobToolKind::Cancel => (
-                "job_cancel",
-                "Idempotently request cancellation of one exposed live Job. Pending nodes skip; already-started native effects settle safely.",
-                job_id_parameters(),
-                ToolEffect::Control,
-            ),
-            JobToolKind::Restart => (
-                "job_restart",
-                "Explicitly create a fresh Job from one retained terminal Graph after full current schema/authority revalidation. This may repeat side effects.",
-                job_id_parameters(),
-                ToolEffect::Control,
-            ),
-        };
-        ToolSpec {
-            name: name.into(),
-            description: description.into(),
-            parameters,
-            effect,
-        }
-    }
-
-    fn validate(&self, arguments: &Value) -> Result<()> {
-        match self.kind {
-            JobToolKind::Start => self.runtime.validate_graph(arguments),
-            JobToolKind::List => {
-                Self::validate_object(arguments, &["offset", "limit"])?;
-                let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0);
-                let max_limit = self.runtime.job_list_limit() as u64;
-                let limit = arguments
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(64.min(max_limit));
-                if usize::try_from(offset).is_err() || !(1..=max_limit).contains(&limit) {
-                    return Err(Error::Denied("invalid job_list offset/limit"));
-                }
-                Ok(())
-            }
-            JobToolKind::Get | JobToolKind::Cancel | JobToolKind::Restart => {
-                Self::validate_object(arguments, &["id"])?;
-                Self::id(arguments).map(|_| ())
-            }
-            JobToolKind::Output => {
-                Self::validate_object(
-                    arguments,
-                    &[
-                        "id",
-                        "node",
-                        "stream",
-                        "offset",
-                        "max_output_bytes",
-                        "encoding",
-                    ],
-                )?;
-                Self::id(arguments)?;
-                if arguments.get("offset").and_then(Value::as_u64).is_none()
-                    && arguments.get("offset").is_some()
-                {
-                    return Err(Error::Denied("invalid job_output offset"));
-                }
-                if let Some(limit) = arguments.get("max_output_bytes") {
-                    if !limit.is_null()
-                        && !limit.as_u64().is_some_and(|value| {
-                            (1..=self
-                                .runtime
-                                .result_limit()
-                                .min(aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE)
-                                as u64)
-                                .contains(&value)
-                        })
-                    {
-                        return Err(Error::Denied("invalid job_output byte limit"));
-                    }
-                }
-                if let Some(node) = arguments.get("node") {
-                    if !node.is_null()
-                        && !node.as_u64().is_some_and(|value| (1..=64).contains(&value))
-                    {
-                        return Err(Error::Denied("invalid Job node"));
-                    }
-                }
-                if let Some(stream) = arguments.get("stream") {
-                    if !stream.is_null()
-                        && !stream
-                            .as_str()
-                            .is_some_and(|value| matches!(value, "result" | "stdout" | "stderr"))
-                    {
-                        return Err(Error::Denied("invalid Job stream"));
-                    }
-                }
-                if let Some(encoding) = arguments.get("encoding") {
-                    if !encoding
-                        .as_str()
-                        .is_some_and(|value| matches!(value, "text" | "base64"))
-                    {
-                        return Err(Error::Denied("invalid job_output encoding"));
-                    }
-                }
-                Ok(())
-            }
-            JobToolKind::Ack => {
-                Self::validate_object(arguments, &["id", "node", "stream", "offset"])?;
-                Self::id(arguments)?;
-                if arguments.get("offset").and_then(Value::as_u64).is_none() {
-                    return Err(Error::Denied("job_ack requires non-negative offset"));
-                }
-                if let Some(node) = arguments.get("node") {
-                    if !node.is_null()
-                        && !node.as_u64().is_some_and(|value| (1..=64).contains(&value))
-                    {
-                        return Err(Error::Denied("invalid Job node"));
-                    }
-                }
-                if let Some(stream) = arguments.get("stream") {
-                    if !stream.is_null()
-                        && !stream
-                            .as_str()
-                            .is_some_and(|value| matches!(value, "result" | "stdout" | "stderr"))
-                    {
-                        return Err(Error::Denied("invalid Job stream"));
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
-        Box::pin(async move {
-            self.validate(arguments)?;
-            let direct_budget = ctx.result_budget(self.runtime.result_limit())?;
-            match self.kind {
-                JobToolKind::Start => {
-                    let (id, host, task) = match self.runtime.start_replay(&ctx, arguments, true)? {
-                        StartDecision::New(started) => {
-                            (started.id, started.host, Some(started.task))
-                        }
-                        StartDecision::Existing { id, host } => (id, host, None),
-                        StartDecision::Unknown => {
-                            return Ok(ToolOutput::error(
-                                "unknown job_start admission; do not retry automatically",
-                            ));
-                        }
-                    };
-                    let snapshot = host
-                        .manager()
-                        .get(&id)
-                        .map_err(|_| Error::Protocol("new Job status unavailable"))?;
-                    if let Some(task) = task {
-                        drop(task);
-                    }
-                    let output = if snapshot.lifecycle == Lifecycle::Terminal {
-                        ToolOutput::text(snapshot.list_row())
-                    } else {
-                        ToolOutput::text(format!(
-                            "running {id} {}/{}",
-                            snapshot.finished, snapshot.total
-                        ))
-                    };
-                    output.validate()?;
-                    Ok(output)
-                }
-                JobToolKind::List => {
-                    let host = self.runtime.host_for(&ctx)?;
-                    let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0);
-                    let offset = usize::try_from(offset)
-                        .map_err(|_| Error::Denied("job_list offset too large"))?;
-                    let limit = arguments
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| 64.min(self.runtime.job_list_limit() as u64));
-                    let limit = usize::try_from(limit)
-                        .map_err(|_| Error::Denied("job_list limit too large"))?;
-                    let page = host
-                        .manager()
-                        .list(offset, limit)
-                        .map_err(|_| Error::Denied("cannot list live Jobs"))?;
-                    let content = Self::render_list_page(page, offset, direct_budget)?;
-                    let output = ToolOutput::text(content);
-                    output.validate()?;
-                    Ok(output)
-                }
-                JobToolKind::Get => {
-                    let host = self.runtime.host_for(&ctx)?;
-                    let content = host
-                        .manager()
-                        .render_job_status(Self::id(arguments)?)
-                        .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-                    if content.len() > direct_budget {
-                        return Err(Error::Limit(
-                            "complete Job status exceeds current result budget; retry job_get alone",
-                        ));
-                    }
-                    let output = ToolOutput::text(content);
-                    output.validate()?;
-                    Ok(output)
-                }
-                JobToolKind::Output => {
-                    let host = self.runtime.host_for(&ctx)?;
-                    let id = Self::id(arguments)?;
-                    if !host.payload_authorized(&ctx.actor, id) {
-                        return Err(Error::Denied(
-                            "Job payload authority is no longer live; status/control only",
-                        ));
-                    }
-                    let node = Self::node(host.manager(), id, arguments)?;
-                    let stream = Self::stream(host.manager(), id, node, arguments)?;
-                    let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0);
-                    let limit = arguments
-                        .get("max_output_bytes")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| {
-                            self.runtime
-                                .result_limit()
-                                .min(aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE)
-                                as u64
-                        }) as usize;
-                    let page = host
-                        .manager()
-                        .output_page(id, node, stream, offset, limit)
-                        .map_err(|_| Error::Denied("requested Job output is unavailable"))?;
-                    let encoding = match arguments.get("encoding").and_then(Value::as_str) {
-                        Some("base64") => JobReadEncoding::Base64,
-                        _ => JobReadEncoding::Text,
-                    };
-                    let budget = SerializedResultBytes::new(direct_budget)
-                        .expect("validated ToolContext result budget is non-zero");
-                    let (content, _) = page.render(encoding, budget).map_err(Error::Limit)?;
-                    let output = ToolOutput::text(content);
-                    output.validate()?;
-                    Ok(output)
-                }
-                JobToolKind::Ack => {
-                    let host = self.runtime.host_for(&ctx)?;
-                    let id = Self::id(arguments)?;
-                    if !host.payload_authorized(&ctx.actor, id) {
-                        return Err(Error::Denied(
-                            "Job payload authority is no longer live; status/control only",
-                        ));
-                    }
-                    let node = Self::node(host.manager(), id, arguments)?;
-                    let stream = Self::stream(host.manager(), id, node, arguments)?;
-                    let through = arguments
-                        .get("offset")
-                        .and_then(Value::as_u64)
-                        .ok_or(Error::Denied("job_ack requires offset"))?;
-                    let owner = host
-                        .manager()
-                        .job_output_owner(id)
-                        .map_err(|_| Error::Denied("Job output owner unavailable"))?;
-                    let ack = host
-                        .manager()
-                        .acknowledge_output(id, node, stream, owner, through)
-                        .map_err(|_| Error::Denied("Job acknowledgement refused"))?;
-                    let reference = host.job_ref(id, Some(node))?;
-                    let content = aw_tools::receipt::render_plain(
-                        aw_tools::receipt::Receipt::Ack {
-                            reference: &reference,
-                            mode: aw_tools::receipt::AckMode::Through(through),
-                            changed: ack.changed,
-                            released: ack.released,
-                        },
-                        direct_budget,
-                    )
-                    .map_err(|error| match error {
-                        aw_tools::toolset::ToolsetError::ResultLimit => {
-                            Error::Limit("Job ACK receipt exceeds current result budget")
-                        }
-                        _ => Error::Protocol("cannot render typed Job ACK receipt"),
-                    })?;
-                    Ok(ToolOutput::text(content))
-                }
-                JobToolKind::Cancel => {
-                    let id = Self::id(arguments)?;
-                    let (changed, snapshot) = self.runtime.cancel(&ctx, id)?;
-                    let host = self.runtime.host_for(&ctx)?;
-                    let reference = host.job_ref(id, None)?;
-                    let content = aw_tools::receipt::render_plain(
-                        aw_tools::receipt::Receipt::Cancel {
-                            reference: &reference,
-                            revision: snapshot.sequence,
-                            changed,
-                        },
-                        direct_budget,
-                    )
-                    .map_err(|error| match error {
-                        aw_tools::toolset::ToolsetError::ResultLimit => {
-                            Error::Limit("Job cancellation receipt exceeds current result budget")
-                        }
-                        _ => Error::Protocol("cannot render typed Job cancellation receipt"),
-                    })?;
-                    Ok(ToolOutput::text(content))
-                }
-                JobToolKind::Restart => {
-                    let source = Self::id(arguments)?;
-                    let (decision, started) = self.runtime.restart_graph(&ctx, source)?;
-                    match decision {
-                        crate::job_host::AdmissionDecision::New(id)
-                        | crate::job_host::AdmissionDecision::Existing(id) => {
-                            if let Some(started) = started {
-                                drop(started.task);
-                            }
-                            Ok(ToolOutput::text(format!("running {id}")))
-                        }
-                        crate::job_host::AdmissionDecision::Unknown => Ok(ToolOutput::error(
-                            "unknown restart; do not retry automatically",
-                        )),
-                    }
-                }
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     mod turn_list;
@@ -1192,59 +671,19 @@ mod tests {
     };
     use crate::job_host::FiniteJobProvenance;
     use crate::job_runtime::AgentListHost;
+    use crate::jobs_tools::{JobsKind, JobsTool};
     use crate::{configure, LocalToolOptions, ToolMode};
     use aw_agent_core::{
         Agent, AgentOptions, CancellationToken, CompletionFuture, DeltaSink, Message, PrincipalId,
         Provider, ToolSource,
     };
-    use aw_tools::filesystem::job_manager::Limits;
     use aw_tools::jobs_list::{AgentTreeItem, AgentTreePage};
+    use aw_tools::{
+        budget::SerializedResultBytes,
+        filesystem::job_manager::{JobReadEncoding, Limits},
+    };
     use base64::Engine as _;
     use std::{fs, path::PathBuf};
-
-    #[test]
-    fn job_list_rows_fit_atomically_and_advance_live_offset() {
-        use aw_tools::filesystem::{
-            job::Lifecycle,
-            job_manager::{ListPage, Snapshot},
-        };
-        let row = |id: &str| Snapshot {
-            id: id.into(),
-            label: "graph".into(),
-            lifecycle: Lifecycle::Running,
-            stop_reason: None,
-            journal_unknown: false,
-            sequence: 1,
-            finished: 1,
-            total: 4,
-            summary: None,
-            detail: None,
-        };
-        let first = row("j11111111111111111111111111111111");
-        let second = row("j22222222222222222222222222222222");
-        let first_line = first.list_row();
-        let budget = first_line.len() + "\nmore offset=8".len();
-        let rendered = JobControl::render_list_page(
-            ListPage {
-                jobs: vec![first, second],
-                next_offset: Some(9),
-            },
-            7,
-            budget,
-        )
-        .unwrap();
-        assert_eq!(rendered, format!("{first_line}\nmore offset=8"));
-        assert!(rendered.len() <= budget);
-        assert!(JobControl::render_list_page(
-            ListPage {
-                jobs: vec![row("j33333333333333333333333333333333")],
-                next_offset: Some(1),
-            },
-            0,
-            1,
-        )
-        .is_err());
-    }
 
     #[test]
     fn job_output_projection_fits_budget_and_keeps_raw_offsets() {
@@ -1276,9 +715,6 @@ mod tests {
             lines.next(),
             Some(format!("more offset={}", raw.len()).as_str())
         );
-
-        let schema = job_output_parameters_with_limit(4096);
-        assert_eq!(schema["properties"]["max_output_bytes"]["maximum"], 4096);
     }
 
     fn handoff_job_id(content: &str) -> &str {
@@ -1579,7 +1015,6 @@ mod tests {
         );
         // The background finite constructor and a multi-node Graph both retain
         // exact no-launch facts under the original Job and output owners.
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
         let host = runtime.host_for(&ctx).unwrap();
         let strict_binding = shell.runtime_binding().unwrap();
         let graph = Batch::new(runtime.clone());
@@ -1607,7 +1042,7 @@ mod tests {
             .unwrap();
         for (receipt, nodes) in [(finite, 1), (batch, 2)] {
             let id = handoff_job_id(&receipt.content).to_owned();
-            let _ = wait_terminal(&get, ctx.clone(), &id).await;
+            wait_terminal(&runtime, &ctx, &format!("j:{id}")).await;
             let snapshot = host.manager().runtime_snapshot(&id).unwrap();
             assert_eq!(snapshot.summary.unwrap().0, Primary::Fail);
             assert_eq!(snapshot.finished, nodes);
@@ -1653,20 +1088,15 @@ mod tests {
             cancel.cancel();
         });
         assert!(matches!(result, Err(Error::Cancelled)));
-        let list = JobControl::new(runtime.clone(), JobToolKind::List)
-            .execute(ctx.clone(), &json!({}))
+        let mut observer = ctx;
+        observer.cancellation = CancellationToken::new();
+        let list = runtime
+            .list_jobs(&observer, Default::default())
             .await
             .unwrap();
-        let id = list
-            .content
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().next())
-            .expect("cancelled direct shell must expose its Job")
-            .to_owned();
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let rendered = wait_terminal(&get, ctx.clone(), &id).await;
-        assert!(rendered.starts_with("cancelled bash "));
+        let reference = list.content.split_whitespace().next().unwrap();
+        let rendered = wait_terminal(&runtime, &observer, reference).await;
+        assert!(rendered.starts_with(&format!("{reference} bash cancelled ")));
         assert!(rendered.contains("stop=cancelled"));
         let _ = fs::remove_dir_all(root);
     }
@@ -1686,24 +1116,12 @@ mod tests {
             timed.is_err(),
             "fixture must abandon the tool future before process exit"
         );
-        let list = JobControl::new(runtime.clone(), JobToolKind::List)
-            .execute(ctx.clone(), &json!({}))
-            .await
-            .unwrap();
-        let id = list
-            .content
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().next())
-            .expect("abandoned direct shell must expose its Job")
-            .to_owned();
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        assert_eq!(
-            wait_terminal(&get, ctx.clone(), &id).await,
-            "ok bash exit=0"
-        );
-        let stdout = JobControl::new(runtime.clone(), JobToolKind::Output)
-            .execute(ctx.clone(), &json!({"id":id}))
+        let list = runtime.list_jobs(&ctx, Default::default()).await.unwrap();
+        let reference = list.content.split_whitespace().next().unwrap();
+        let status = wait_terminal(&runtime, &ctx, reference).await;
+        assert!(status.contains("outcome=ok exit=0"));
+        let stdout = JobsTool::new(runtime, JobsKind::Read)
+            .execute(ctx, &json!({"ref":reference}))
             .await
             .unwrap();
         assert_eq!(stdout.content, "done");
@@ -1712,94 +1130,67 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn job_start_and_restart_accept_shellnodes_with_stdout_default() {
+    async fn background_shell_node_keeps_terminal_status_after_ack_and_host_restart() {
         let (root, _agent, runtime, mut ctx, _shell) = shell_fixture();
         ctx.call_id = "shell-start".into();
-        let start = JobControl::new(runtime.clone(), JobToolKind::Start);
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output);
-        let ack = JobControl::new(runtime.clone(), JobToolKind::Ack);
-        let restart = JobControl::new(runtime.clone(), JobToolKind::Restart);
-        let started = start
+        let started = Batch::new(runtime.clone())
             .execute(
                 ctx.clone(),
-                &json!({"ops":[["bash",{"command":"printf shell-start"}]]}),
+                &json!({"ops":[["bash",{"command":"printf shell-start"}]],"background":true}),
             )
             .await
             .unwrap();
-        let id = started
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        assert_eq!(
-            wait_terminal(&get, ctx.clone(), &id).await,
-            "ok bash exit=0"
-        );
-        assert_eq!(
-            output
-                .execute(ctx.clone(), &json!({"id":id}))
-                .await
-                .unwrap()
-                .content,
-            "shell-start"
-        );
-        let result = output
-            .execute(ctx.clone(), &json!({"id":id,"stream":"result"}))
+        let id = handoff_job_id(&started.content);
+        let reference = format!("j:{id}");
+        let node = format!("{reference}/n:1");
+        let status = wait_terminal(&runtime, &ctx, &reference).await;
+        assert!(status.contains("outcome=ok exit=0"));
+        let read = JobsTool::new(runtime.clone(), JobsKind::Read);
+        let stdout = read
+            .execute(ctx.clone(), &json!({"ref":node,"view":"stdout"}))
+            .await
+            .unwrap();
+        assert_eq!(stdout.content, "shell-start");
+        let result = read
+            .execute(ctx.clone(), &json!({"ref":node}))
             .await
             .unwrap();
         assert!(result.content.starts_with("ok exit=0"));
-        let acknowledged = ack
+        ctx.call_id = "shell-ack".into();
+        ctx.effect = ToolEffect::Control;
+        let ack = JobsTool::new(runtime.clone(), JobsKind::Ack)
             .execute(
                 ctx.clone(),
-                &json!({"id":id,"stream":"result","offset":result.content.len()}),
+                &json!({"ref":node, "offset":result.content.len()}),
             )
             .await
             .unwrap();
-        assert!(acknowledged.content.starts_with("j:"));
-        assert!(acknowledged.content.contains(" ok ack="));
-        assert!(output
-            .execute(ctx.clone(), &json!({"id":id,"stream":"result"}))
+        assert!(ack.content.starts_with(&node) && ack.content.contains(" ok ack="));
+        assert!(read
+            .execute(ctx.clone(), &json!({"ref":node}))
             .await
             .is_err());
-        assert_eq!(
-            wait_terminal(&get, ctx.clone(), &id).await,
-            "ok bash exit=0",
-            "process terminal metadata must survive result payload ACK"
-        );
+        assert!(wait_terminal(&runtime, &ctx, &reference)
+            .await
+            .contains("outcome=ok exit=0"));
 
+        // Explicit trusted-host restart, never a model operation.
         ctx.call_id = "shell-restart".into();
         ctx.effect = ToolEffect::Write;
-        let restarted = restart
-            .execute(ctx.clone(), &json!({"id":id}))
+        let (_, restarted) = runtime.restart_graph(&ctx, id).unwrap();
+        let restarted = restarted.unwrap();
+        assert_ne!(restarted.id, id);
+        let host = &restarted.host;
+        for job in [id, &restarted.id] {
+            assert_eq!(host.manager().finite_kind(job), Ok(FiniteJobKind::Graph));
+        }
+        restarted.task.await.unwrap().unwrap();
+        let node = host.job_ref(&restarted.id, Some(1)).unwrap().to_string();
+        let stdout = read
+            .execute(ctx, &json!({"ref":node,"view":"stdout"}))
             .await
             .unwrap();
-        let restarted_id = restarted
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        assert_ne!(restarted_id, id);
-        let host = runtime.host_for(&ctx).unwrap();
-        assert_eq!(host.manager().finite_kind(&id), Ok(FiniteJobKind::Graph));
-        assert_eq!(
-            host.manager().finite_kind(&restarted_id),
-            Ok(FiniteJobKind::Graph)
-        );
-        assert_eq!(
-            wait_terminal(&get, ctx.clone(), &restarted_id).await,
-            "ok bash exit=0"
-        );
-        assert_eq!(
-            output
-                .execute(ctx, &json!({"id":restarted_id}))
-                .await
-                .unwrap()
-                .content,
-            "shell-start"
-        );
+        assert_eq!(stdout.content, "shell-start");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1844,17 +1235,18 @@ mod tests {
             output.content
         );
         assert!(output.content.len() <= tool_limits.result_bytes);
-        let id = handoff_job_id(&output.content).to_owned();
-        let stdout = JobControl::new(runtime.clone(), JobToolKind::Output)
-            .execute(ctx.clone(), &json!({"id":id,"stream":"stdout"}))
-            .await
-            .unwrap();
-        assert_eq!(stdout.content.len(), 6000);
-        let stderr = JobControl::new(runtime, JobToolKind::Output)
-            .execute(ctx, &json!({"id":id,"stream":"stderr"}))
-            .await
-            .unwrap();
-        assert_eq!(stderr.content.len(), 6000);
+        let reference = output.content.split_whitespace().next().unwrap();
+        let read = JobsTool::new(runtime, JobsKind::Read);
+        for view in ["stdout", "stderr"] {
+            let page = read
+                .execute(
+                    ctx.clone(),
+                    &json!({"ref":reference,"view":view,"limit":8192}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.content.len(), 6000);
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2019,10 +1411,10 @@ mod tests {
         let host = runtime.host_for(&ctx).unwrap();
         let status = host.manager().get(&id).unwrap();
         assert_eq!(status.summary, Some((Primary::Ok, false, false)));
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output)
+        let output = JobsTool::new(runtime.clone(), JobsKind::Read)
             .execute(
                 ctx,
-                &json!({"id":id,"node":1,"max_output_bytes":aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE,"encoding":"text"}),
+                &json!({"ref":format!("j:{id}/n:1"),"limit":32768,"encoding":"text"}),
             )
             .await
             .unwrap();
@@ -2061,17 +1453,15 @@ mod tests {
             .unwrap();
         assert_eq!(retained.bytes, expected.as_bytes());
 
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output);
+        let output = JobsTool::new(runtime.clone(), JobsKind::Read);
+        let node = host.job_ref(&id, Some(1)).unwrap().to_string();
         let mut offset = 0u64;
         let mut reconstructed = String::new();
         loop {
             let page = output
                 .execute(
                     ctx.clone(),
-                    &json!({
-                        "id":id,"node":1,"offset":offset,
-                        "max_output_bytes":4096,"encoding":"text"
-                    }),
+                    &json!({"ref":node,"offset":offset,"limit":4096}),
                 )
                 .await
                 .unwrap();
@@ -2100,35 +1490,34 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    async fn wait_terminal(tool: &JobControl, mut ctx: ToolContext, id: &str) -> String {
-        ctx.call_id = format!("get-{id}");
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let output = tool.execute(ctx.clone(), &json!({"id":id})).await.unwrap();
-                if !output.content.starts_with("running ")
-                    && !output.content.starts_with("cancelling ")
-                    && !output.content.starts_with("revoking ")
-                {
-                    return output.content;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("Job did not settle before the bounded test deadline")
+    async fn wait_terminal(runtime: &JobRuntime, ctx: &ToolContext, reference: &str) -> String {
+        use crate::finite_job_get::FiniteJobGet;
+        let output = runtime
+            .get_finite(
+                ctx,
+                FiniteJobGet {
+                    tail: Some(0),
+                    wait_ms: 2_000,
+                    ..FiniteJobGet::new(reference)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains(" outcome="), "{}", output.content);
+        output.content
     }
 
     #[tokio::test]
-    async fn memory_job_start_duplicate_delivery_returns_same_job_id() {
+    async fn memory_background_batch_duplicate_delivery_returns_same_job_id() {
         let (root, _agent, runtime, mut ctx) = fixture();
         ctx.call_id = "same-start".into();
-        let start = JobControl::new(runtime.clone(), JobToolKind::Start);
-        let args = json!({"ops":[["read",{"path":"a.txt","numbered":false}]]});
+        let start = Batch::new(runtime.clone());
+        let args = json!({"ops":[["read",{"path":"a.txt","numbered":false}]],"background":true});
         let first = start.execute(ctx.clone(), &args).await.unwrap();
         let second = start.execute(ctx.clone(), &args).await.unwrap();
-        let first_id = first.content.split_whitespace().nth(1).unwrap();
-        let second_id = second.content.split_whitespace().nth(1).unwrap();
-        assert_eq!(first_id, second_id);
+        let id = handoff_job_id(&first.content);
+        assert_eq!(id, handoff_job_id(&second.content));
+        wait_terminal(&runtime, &ctx, &format!("j:{id}")).await;
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2365,43 +1754,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn finite_jobs_get_waits_for_settlement_not_output_or_revision() {
-        let (root, _agent, runtime, mut ctx, shell) = shell_fixture();
-        ctx.call_id = "wait-settlement".into();
-        let handoff = JobShell::new(runtime.clone(), shell)
-            .execute(
-                ctx.clone(),
-                &json!({"command":"printf early; sleep 0.30; printf late", "background":true}),
-            )
-            .await
+    async fn finite_jobs_get_wakes_on_control_revision_before_process_settlement() {
+        use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
+
+        let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
+        agent
+            .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
             .unwrap();
-        let id = handoff_job_id(&handoff.content).to_owned();
-        let host = runtime.host_for(&ctx).unwrap();
-        let reference = host.execution_ref(&id, None).unwrap().canonical();
+        let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
+        let initial = host.manager().get(&id).unwrap().sequence;
         let get =
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Get);
-        // A short deadline returns the current status, even if output arrived
-        // and the original rev=1 is stale. It is not a revision wait.
-        let deadline = get
-            .execute(
-                ctx.clone(),
-                &json!({"ref":reference,"rev":1,"wait_ms":35,"tail":0}),
-            )
-            .await
-            .unwrap();
-        assert!(deadline.content.contains("running"), "{}", deadline.content);
+        let args = json!({"ref":reference,"rev":initial,"wait_ms":2000,"tail":0});
+        let mut waiting = get.execute(ctx.clone(), &args);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
 
-        let settled = get
-            .execute(
-                ctx.clone(),
-                &json!({"ref":reference,"rev":1,"wait_ms":1500,"tail":0}),
+        // Empty stdin advances the public revision without output or EOF.
+        ctx.call_id = "wake-get".into();
+        let sent = runtime
+            .send_finite(
+                &ctx,
+                FiniteJobSend::new(&reference, FiniteJobInput::Text("")),
             )
             .await
             .unwrap();
-        assert!(settled.content.contains("settled"), "{}", settled.content);
-        assert_eq!(
-            host.manager().get(&id).unwrap().lifecycle,
-            aw_tools::filesystem::job::Lifecycle::Terminal
+        assert!(!sent.is_error, "{}", sent.content);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("control revision must wake Get without a lifecycle change")
+            .unwrap();
+        assert!(
+            status
+                .content
+                .contains(&format!("running rev={}", initial + 1)),
+            "{}",
+            status.content
+        );
+        assert!(
+            finish_send_process(&runtime, &mut ctx, &host, &id, &reference)
+                .await
+                .is_empty()
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -2513,7 +1905,7 @@ mod tests {
             .execute(
                 ctx.clone(),
                 &json!({
-                    "ref":node,"rev":1,"wait_ms":1500,"tail":0
+                    "ref":node,"wait_ms":1500,"tail":0
                 }),
             )
             .await
@@ -2524,12 +1916,19 @@ mod tests {
             aw_tools::filesystem::job::Lifecycle::Running,
             "a settled node should not require unrelated sibling settlement"
         );
+        // The first node has already advanced the Graph revision.
+        let stale = get
+            .execute(
+                ctx.clone(),
+                &json!({"ref":root_ref,"rev":1,"wait_ms":1500,"tail":0}),
+            )
+            .await
+            .unwrap();
+        assert!(stale.content.contains("running"), "{}", stale.content);
         let whole = get
             .execute(
                 ctx.clone(),
-                &json!({
-                    "ref":root_ref,"rev":1,"wait_ms":1500,"tail":0
-                }),
+                &json!({"ref":root_ref,"wait_ms":1500,"tail":0}),
             )
             .await
             .unwrap();
@@ -3086,8 +2485,7 @@ mod tests {
             _ = tokio::task::yield_now() => {}
         }
         fs::write(root.join("release"), "").unwrap();
-        let legacy = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let _ = wait_terminal(&legacy, ctx.clone(), &id).await;
+        wait_terminal(&runtime, &ctx, &reference).await;
         runtime.close_owner(Some(&first)).await.unwrap();
         runtime.replace_scope(Some(&first), Some(&second)).unwrap();
         runtime.replace_scope(Some(&second), Some(&first)).unwrap();
@@ -3556,8 +2954,7 @@ mod tests {
         let id = handoff_job_id(&handoff.content).to_owned();
         let host = runtime.host_for(&ctx).unwrap();
         let reference = host.job_ref(&id, None).unwrap().to_string();
-        let legacy = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let _ = wait_terminal(&legacy, ctx.clone(), &id).await;
+        wait_terminal(&runtime, &ctx, &reference).await;
         ctx.live_step_gate = Some(Arc::new(ChangeOnRead(std::sync::Mutex::new(None))));
         let metadata = runtime
             .get_finite(
@@ -3683,10 +3080,12 @@ mod tests {
         };
 
         ctx.call_id = "send-final-eof".into();
-        runtime
-            .send_finite(ctx, FiniteJobSend::new(reference, FiniteJobInput::Eof))
-            .await
-            .unwrap();
+        let send = runtime.send_finite(ctx, FiniteJobSend::new(reference, FiniteJobInput::Eof));
+        tokio::pin!(send);
+        // Park the caller after enqueue. Let the real Process settle before
+        // observing the writer reply, so current status is newer than EOF.
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let reserved = host.manager().get(id).unwrap().sequence;
         runtime
             .get_finite(
                 ctx,
@@ -3698,7 +3097,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(host.manager().get(id).unwrap().is_known_terminal());
+        let terminal = host.manager().get(id).unwrap();
+        assert!(terminal.is_known_terminal() && terminal.sequence > reserved);
+        let receipt = send.await.unwrap();
+        assert!(
+            receipt
+                .content
+                .starts_with(&format!("{reference} rev={reserved} ok")),
+            "EOF reserved {reserved}, got {}",
+            receipt.content
+        );
         host.manager()
             .output_page(id, 1, OutputStream::Stdout, 0, 4096)
             .unwrap()
@@ -3726,7 +3134,7 @@ mod tests {
         // Process cannot yet write or confirm anything before the reader exits.
         event_loop().block_on(async {
             let prepared = host
-                .prepare_send_control(&ctx.actor, &id, 1, Some(b"once\n".to_vec()))
+                .prepare_send_control_with(&ctx.actor, &id, 1, Some(b"once\n".to_vec()), |_| Ok(()))
                 .await
                 .unwrap();
             let (completion, _gate) = prepared
@@ -3753,7 +3161,13 @@ mod tests {
     async fn finite_send_queued_control_revalidates_grants_and_cancellation() {
         use crate::finite_job_send::{FiniteJobInput, FiniteJobSend};
 
-        for change in ["jobs_send", "process.input", "invocation", "causal"] {
+        for change in [
+            "jobs_send",
+            "process.input",
+            "producer",
+            "invocation",
+            "causal",
+        ] {
             let (root, mut agent, runtime, mut ctx, shell) = shell_fixture();
             agent
                 .permit_host_capability(ctx.actor.clone(), "process.input", &ToolEffect::Control)
@@ -3762,6 +3176,10 @@ mod tests {
             ctx.call_id = format!("send-queued-{change}");
             let mut observer = ctx.clone();
             observer.cancellation = CancellationToken::new();
+            let producer = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            if change == "producer" {
+                observer.live_step_gate = Some(Arc::new(SendGate::Producer(producer.clone())));
+            }
             let cancellation = if change == "causal" {
                 let scope = aw_agent_core::ExecutionOwnershipScope::from_trusted_host(
                     "/d:0/i:0/p:0/a:0/t:1/j:observer/n:1",
@@ -3816,6 +3234,7 @@ mod tests {
                             )
                             .unwrap();
                     }
+                    "producer" => producer.store(false, std::sync::atomic::Ordering::Release),
                     _ => cancellation.cancel(),
                 }
                 drop(lock);
@@ -4052,10 +3471,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct CancelAfterSend(CancellationToken);
+    enum SendGate {
+        Producer(Arc<std::sync::atomic::AtomicBool>),
+        CancelAfter(CancellationToken),
+        FailAfter,
+    }
 
     #[cfg(unix)]
-    impl aw_agent_core::control::AgentStepGate for CancelAfterSend {
+    impl aw_agent_core::control::AgentStepGate for SendGate {
         fn checkpoint<'a>(
             &'a self,
             _: u64,
@@ -4069,16 +3492,26 @@ mod tests {
             Ok(())
         }
 
-        fn with_authorized_tool_commit(
+        fn with_authorized_tool_commits(
             &self,
-            name: &str,
-            _: &ToolSource,
-            _: &ToolEffect,
+            bindings: &[&aw_agent_core::tool::ToolBindingSnapshot],
             commit: &mut dyn FnMut() -> aw_agent_core::Result<()>,
         ) -> aw_agent_core::Result<()> {
+            let [send, shell] = bindings else {
+                panic!("missing original producer")
+            };
+            assert_eq!(send.name, "jobs_send");
+            assert_eq!(shell.name, "bash");
+            assert_eq!(shell.effect, ToolEffect::Process);
+            if matches!(self, Self::Producer(live) if !live.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(Error::Denied("shell producer withdrawn"));
+            }
             commit()?;
-            if name == "jobs_send" {
-                self.0.cancel();
+            match self {
+                Self::CancelAfter(token) => token.cancel(),
+                Self::FailAfter => return Err(Error::Denied("injected post-Send gate failure")),
+                Self::Producer(_) => {}
             }
             Ok(())
         }
@@ -4098,8 +3531,9 @@ mod tests {
         let mut interrupted = ctx.clone();
         interrupted.call_id = "send-interrupted-after-handoff".into();
         interrupted.cancellation = CancellationToken::new();
-        interrupted.live_step_gate =
-            Some(Arc::new(CancelAfterSend(interrupted.cancellation.clone())));
+        interrupted.live_step_gate = Some(Arc::new(SendGate::CancelAfter(
+            interrupted.cancellation.clone(),
+        )));
         let request = FiniteJobSend::new(&reference, FiniteJobInput::Text("submitted-once\n"));
         // This current-thread runtime cannot run the Process receiver between
         // the synchronous handoff and the gate's cancellation. The reply is
@@ -4168,10 +3602,7 @@ mod tests {
             let (host, id, reference) = interactive_send_job(&runtime, &mut ctx, shell).await;
             ctx.call_id = "send-factual-completion".into();
             if fail_gate {
-                ctx.live_step_gate = Some(Arc::new(ChangeOnCancel {
-                    change: std::sync::Mutex::new(None),
-                    fail_after: true,
-                }));
+                ctx.live_step_gate = Some(Arc::new(SendGate::FailAfter));
             } else {
                 ctx.result_budget_bytes = 512;
             }
@@ -5652,262 +5083,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_controls_cover_start_list_get_output_ack_cancel_and_restart() {
+    async fn graph_controls_keep_exact_node_delivery_and_original_job_on_host_restart() {
         let (root, _agent, runtime, mut ctx) = fixture();
-        ctx.call_id = "start-call".into();
-        let start = JobControl::new(runtime.clone(), JobToolKind::Start);
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let list = JobControl::new(runtime.clone(), JobToolKind::List);
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output);
-        let ack = JobControl::new(runtime.clone(), JobToolKind::Ack);
-        let cancel = JobControl::new(runtime.clone(), JobToolKind::Cancel);
-        let restart = JobControl::new(runtime.clone(), JobToolKind::Restart);
-
-        let started = start
-            .execute(
-                ctx.clone(),
-                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
-            )
-            .await
-            .unwrap();
-        assert!(started.content.starts_with("running j"));
-        let id = started
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-
-        let terminal = wait_terminal(&get, ctx.clone(), &id).await;
-        assert_eq!(terminal, "ok read");
-        let listed = list.execute(ctx.clone(), &json!({})).await.unwrap();
-        assert!(listed
-            .content
-            .lines()
-            .any(|line| line == format!("{id} read ok")));
-
-        let page = output
-            .execute(
-                ctx.clone(),
-                &json!({"id":id,"encoding":"text","max_output_bytes":64}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(page.content, "a\n");
-        let encoded = output
-            .execute(
-                ctx.clone(),
-                &json!({"id":id,"encoding":"base64","max_output_bytes":64}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(encoded.content, "YQo=");
-        let acked = ack
-            .execute(ctx.clone(), &json!({"id":id,"offset":2}))
-            .await
-            .unwrap();
-        assert!(acked.content.starts_with("j:"));
-        assert!(acked.content.contains(" ok ack="));
+        let id = settled_list_job(&runtime, &mut ctx, "start-call").await;
+        let reference = format!("j:{id}");
+        let node = format!("{reference}/n:1");
+        let list = runtime.list_jobs(&ctx, Default::default()).await.unwrap();
         assert_eq!(
-            runtime
-                .host_for(&ctx)
-                .unwrap()
-                .manager()
-                .spool_usage()
-                .unwrap()
-                .0,
-            0
+            list.content.split_whitespace().next(),
+            Some(reference.as_str())
         );
 
-        let unchanged = cancel
-            .execute(ctx.clone(), &json!({"id":id}))
+        let read = JobsTool::new(runtime.clone(), JobsKind::Read);
+        for (encoding, expected) in [("text", "a\n"), ("base64", "YQo=")] {
+            let page = read
+                .execute(
+                    ctx.clone(),
+                    &json!({"ref":node,"encoding":encoding,"limit":64}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.content, expected);
+        }
+        ctx.effect = ToolEffect::Control;
+        ctx.call_id = "ack-call".into();
+        let ack = JobsTool::new(runtime.clone(), JobsKind::Ack)
+            .execute(ctx.clone(), &json!({"ref":node,"offset":2}))
             .await
             .unwrap();
-        assert!(unchanged.content.starts_with("j:"));
+        assert!(ack.content.starts_with(&node) && ack.content.contains(" ok ack="));
+        let host = runtime.host_for(&ctx).unwrap();
+        assert_eq!(host.manager().spool_usage().unwrap().0, 0);
+        ctx.call_id = "cancel-call".into();
+        let unchanged = JobsTool::new(runtime.clone(), JobsKind::Cancel)
+            .execute(ctx.clone(), &json!({"ref":reference}))
+            .await
+            .unwrap();
+        assert!(unchanged.content.starts_with(&reference));
         assert!(unchanged.content.contains(" cancel=unchanged"));
 
-        let mut restart_ctx = ctx.clone();
-        restart_ctx.call_id = "restart-call".into();
-        restart_ctx.effect = ToolEffect::Write;
-        let restarted = restart
-            .execute(restart_ctx.clone(), &json!({"id":id}))
-            .await
-            .unwrap();
-        let restarted_id = restarted
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        assert_ne!(restarted_id, id);
+        ctx.call_id = "restart-call".into();
+        ctx.effect = ToolEffect::Write;
+        let (_, restarted) = runtime.restart_graph(&ctx, &id).unwrap();
+        let restarted = restarted.unwrap();
+        assert_ne!(restarted.id, id);
         assert_eq!(
-            wait_terminal(&get, restart_ctx.clone(), &restarted_id).await,
-            "ok read"
+            restarted.task.await.unwrap().unwrap().summary.unwrap().0,
+            Primary::Ok
         );
-        // Duplicate delivery of the same restart call resolves to the same new Job.
-        let duplicate = restart
-            .execute(restart_ctx, &json!({"id":id}))
+        let (duplicate, task) = runtime.restart_graph(&ctx, &id).unwrap();
+        assert!(
+            matches!(duplicate, crate::job_host::AdmissionDecision::Existing(job) if job == restarted.id)
+        );
+        assert!(task.is_none());
+        assert!(wait_terminal(&runtime, &ctx, &reference)
             .await
-            .unwrap();
-        assert_eq!(duplicate.content, format!("running {restarted_id}"));
-        assert_eq!(wait_terminal(&get, ctx.clone(), &id).await, "ok read");
+            .contains("outcome=ok"));
         let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn multi_node_output_requires_explicit_node_and_list_pages() {
+    async fn multi_node_graph_separates_aggregate_and_exact_node_output() {
         let (root, _agent, runtime, mut ctx) = fixture();
         fs::write(root.join("b.txt"), "b\n").unwrap();
         ctx.call_id = "multi-start".into();
-        let start = JobControl::new(runtime.clone(), JobToolKind::Start);
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output);
-        let list = JobControl::new(runtime.clone(), JobToolKind::List);
-        let started = start
+        let started = Batch::new(runtime.clone())
             .execute(
                 ctx.clone(),
-                &json!({"ops":[
+                &json!({"background":true,"ops":[
                     ["read",{"path":"a.txt","numbered":false},"*"],
                     ["read",{"path":"b.txt","numbered":false},"*"]
                 ]}),
             )
             .await
             .unwrap();
-        let id = started
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        let status = wait_terminal(&get, ctx.clone(), &id).await;
-        assert!(status.starts_with("ok graph 2/2"));
-        assert!(output
-            .execute(ctx.clone(), &json!({"id":id}))
-            .await
-            .is_err());
-        assert_eq!(
-            output
-                .execute(
-                    ctx.clone(),
-                    &json!({"id":id,"node":2,"max_output_bytes":64})
-                )
-                .await
-                .unwrap()
-                .content,
-            "b\n"
-        );
-        let page = list
-            .execute(ctx, &json!({"offset":0,"limit":1}))
+        let reference = started.content.split_whitespace().next().unwrap();
+        let status = wait_terminal(&runtime, &ctx, reference).await;
+        assert!(status.contains("graph settled") && status.contains("outcome=ok"));
+        let read = JobsTool::new(runtime, JobsKind::Read);
+        let graph = read
+            .execute(ctx.clone(), &json!({"ref":reference}))
             .await
             .unwrap();
-        assert!(page.content.contains("more offset=1") || page.content.lines().count() == 1);
+        assert!(
+            graph.content.contains("a\n") && graph.content.contains("b\n"),
+            "{}",
+            graph.content
+        );
+        let page = read
+            .execute(ctx, &json!({"ref":format!("{reference}/n:2"),"limit":64}))
+            .await
+            .unwrap();
+        assert_eq!(page.content, "b\n");
         let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn revoked_then_regranted_tool_keeps_status_but_denies_old_payload() {
         let (root, mut agent, runtime, mut ctx) = fixture();
-        ctx.call_id = "revocation-start".into();
-        let start = JobControl::new(runtime.clone(), JobToolKind::Start);
-        let get = JobControl::new(runtime.clone(), JobToolKind::Get);
-        let output = JobControl::new(runtime.clone(), JobToolKind::Output);
-        let started = start
-            .execute(
-                ctx.clone(),
-                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
-            )
-            .await
-            .unwrap();
-        let id = started
-            .content
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        assert_eq!(wait_terminal(&get, ctx.clone(), &id).await, "ok read");
-        assert_eq!(
-            output
-                .execute(ctx.clone(), &json!({"id":id,"max_output_bytes":64}))
-                .await
-                .unwrap()
-                .content,
-            "a\n"
-        );
+        let id = settled_list_job(&runtime, &mut ctx, "revocation-start").await;
+        let reference = format!("j:{id}");
+        let read = JobsTool::new(runtime.clone(), JobsKind::Read);
+        let request = json!({"ref":format!("{reference}/n:1"),"limit":64});
+        let page = read.execute(ctx.clone(), &request).await.unwrap();
+        assert_eq!(page.content, "a\n");
 
         let actor = ctx.actor.clone();
         agent
             .revoke_registered_source_tool(&actor, "read", &ToolSource::trusted_host())
             .unwrap();
-        assert_eq!(wait_terminal(&get, ctx.clone(), &id).await, "ok read");
-        assert!(output
-            .execute(ctx.clone(), &json!({"id":id,"max_output_bytes":64}))
+        assert!(wait_terminal(&runtime, &ctx, &reference)
             .await
-            .is_err());
+            .contains("outcome=ok"));
+        assert!(read.execute(ctx.clone(), &request).await.is_err());
         agent.permit_registered_host_tool(actor, "read").unwrap();
         // Regrant is a new exact grant generation; old retained bytes stay closed.
-        assert!(output
-            .execute(ctx, &json!({"id":id,"max_output_bytes":64}))
-            .await
-            .is_err());
+        assert!(read.execute(ctx, &request).await.is_err());
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn shell_node_output_infers_stdout_and_accepts_explicit_streams() {
-        use aw_tools::filesystem::{
-            batch::{Graph, NodeTool},
-            footprint::Footprint,
-            job_manager::{
-                plan_graph, JobManager, Limits, NodePolicy, RuntimeAdmission, SemanticBudget,
-            },
-        };
-        let graph = Graph::compile_with(
-            &json!({"ops":[["bash",{"command":"true"}]]}),
-            |name| (name == "bash").then_some(NodeTool::Bash),
-            |_, args| args.is_object(),
-        )
-        .unwrap();
-        let plans = plan_graph(&graph, |_, _| {
-            Ok::<_, ()>(NodePolicy {
-                budget: SemanticBudget {
-                    work_bytes: 1,
-                    result_bytes: 1024,
-                },
-                footprint: Footprint::unknown(true, true),
-                registry_generation: 1,
-                authority_binding: [1; 32],
-                runtime_binding: [2; 32],
-                task_result_eligible: false,
-            })
-        })
-        .unwrap();
-        let manager = JobManager::new(Limits::default()).unwrap();
-        manager
-            .admit_runtime(
-                graph,
-                plans,
-                RuntimeAdmission {
-                    id: "shell",
-                    runtime_session: "session",
-                    epoch: 1,
-                    admission_sequence: 1,
-                    width: 1,
-                    exposed: true,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            JobControl::stream(&manager, "shell", 1, &json!({})).unwrap(),
-            OutputStream::Stdout
-        );
-        assert_eq!(
-            JobControl::stream(&manager, "shell", 1, &json!({"stream":"stderr"})).unwrap(),
-            OutputStream::Stderr
-        );
-        assert_eq!(
-            JobControl::stream(&manager, "shell", 1, &json!({"stream":"result"})).unwrap(),
-            OutputStream::Result
-        );
     }
 
     async fn settled_list_job(
@@ -5927,20 +5219,7 @@ mod tests {
             .await
             .unwrap();
         let id = handoff_job_id(&started.content).to_owned();
-        let host = runtime.host_for(ctx).unwrap();
-        let reference = host.job_ref(&id, None).unwrap().to_string();
-        runtime
-            .get_finite(
-                ctx,
-                crate::finite_job_get::FiniteJobGet {
-                    tail: Some(0),
-                    wait_ms: 2_000,
-                    ..crate::finite_job_get::FiniteJobGet::new(&reference)
-                },
-            )
-            .await
-            .unwrap();
-        assert!(host.manager().get(&id).unwrap().is_known_terminal());
+        wait_terminal(runtime, ctx, &format!("j:{id}")).await;
         id
     }
 
@@ -7370,7 +6649,9 @@ mod tests {
         const LAST: &str = "/d:0/i:0/p:0/a:b";
         let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
         let (root, mut agent, runtime, mut ctx) = list_slot_fixture(slot.clone());
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
         let id = settled_list_job(&runtime, &mut ctx, "agent-child").await;
+        slot.clear().unwrap();
         let host = runtime.host_for(&ctx).unwrap();
         let job = host.execution_ref(&id, None).unwrap().canonical();
         let wire =
@@ -7532,11 +6813,14 @@ mod tests {
     #[tokio::test]
     async fn agent_children_lookahead_is_proved_but_never_rendered() {
         use crate::jobs_list::JobsList;
-        const RETIRED: &str = "/d:0/i:0/p:0/a:0/t:1/j:retired";
         const CHILD: &str = "/d:0/i:0/p:0/a:child";
         const NEXT: &str = "/d:0/i:0/p:0/a:next";
-        let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
-        let (root, _agent, runtime, ctx) = list_slot_fixture(slot.clone());
+        let (root, _agent, runtime, mut ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
+        let id = settled_list_job(&runtime, &mut ctx, "retired").await;
+        let host = runtime.host_for(&ctx).unwrap();
+        let retired = host.execution_ref(&id, None).unwrap().canonical();
+        host.manager().expire_terminal(&id).unwrap();
         let list = || {
             runtime.list_agent_children(
                 &ctx,
@@ -7563,7 +6847,7 @@ mod tests {
         };
         let marker = "more cursor=list-after-1";
         for (first, agents, expected) in [
-            (RETIRED, &[NEXT][..], marker.to_owned()),
+            (retired.as_str(), &[NEXT][..], marker.to_owned()),
             (
                 CHILD,
                 &[CHILD, NEXT][..],
@@ -7574,7 +6858,7 @@ mod tests {
                 let mut router = page(first, NEXT, true);
                 router.expected_agents = Some(agents);
                 router.park = mode;
-                slot.replace(Arc::new(router)).unwrap();
+                router.install(&runtime);
                 let out = list().await;
                 if mode.is_some() {
                     assert!(matches!(out, Err(Error::Denied(_))));
@@ -7587,10 +6871,10 @@ mod tests {
             ("a:next", true),
             ("/d:0/i:0/p:0/a:0", true),
             (CHILD, true),
-            (RETIRED, true),
+            ("/d:0/i:0/p:0/a:0/t:1/j:invalid", true),
             (NEXT, false),
         ] {
-            slot.replace(Arc::new(page(CHILD, bad, more))).unwrap();
+            page(CHILD, bad, more).install(&runtime);
             assert!(matches!(list().await, Err(Error::Protocol(_))), "{bad}");
         }
         let _ = fs::remove_dir_all(root);
@@ -8158,8 +7442,8 @@ mod tests {
             .unwrap();
         assert!(!receipt.is_error, "{}", receipt.content);
         let id = handoff_job_id(&receipt.content);
-        let get = JobControl::new(producer.clone(), JobToolKind::Get);
-        assert_eq!(wait_terminal(&get, target_ctx, id).await, "ok bash exit=0");
+        let status = wait_terminal(&producer, &target_ctx, &format!("j:{id}")).await;
+        assert!(status.contains("outcome=ok exit=0"));
         let host = target.host().unwrap();
         let (root, _caller, runtime, ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
         check_foreign_finite_list_proofs(&runtime, &ctx, &target, id, "").await;
@@ -9722,31 +9006,23 @@ mod tests {
     #[tokio::test]
     async fn turn_children_store_errors_are_not_budget_stops_or_retirement() {
         use crate::jobs_list::JobsList;
-        let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
-        let (root, _agent, runtime, mut ctx) = list_slot_fixture(slot.clone());
+        let (root, _agent, runtime, mut ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
         ctx.turn_id = 7;
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
+        let id = settled_list_job(&runtime, &mut ctx, "turn-child").await;
+        let gone = settled_list_job(&runtime, &mut ctx, "retired").await;
         let host = runtime.host_for(&ctx).unwrap();
-        let prepared = host
-            .prepare(&ctx, &json!({"ops":[["read",{"path":"a.txt"}]]}))
-            .unwrap();
-        let id = host.admit_exposed(prepared).unwrap();
-        host.run_graph(&ctx, &id, CancellationToken::new())
-            .await
-            .unwrap();
         let live = host.execution_ref(&id, None).unwrap().canonical();
+        let retired = host.execution_ref(&gone, None).unwrap().canonical();
+        host.manager().expire_terminal(&gone).unwrap();
         for (stage, retire) in [
             (ListStage::Page, false),
             (ListStage::Row, false),
             (ListStage::Proof, false),
             (ListStage::Row, true),
         ] {
-            let mut router = ListRouterFixture::new(
-                vec![
-                    ("/d:0/i:0/p:0/a:0/t:7/j:retired".into(), None),
-                    (live.clone(), None),
-                ],
-                None,
-            );
+            let mut router =
+                ListRouterFixture::new(vec![(retired.clone(), None), (live.clone(), None)], None);
             let (manager, id) = (host.manager().clone(), id.clone());
             router.on_children = Box::new(move |s| {
                 if s != stage {
@@ -9761,7 +9037,7 @@ mod tests {
                     Err(Error::Denied("private Store detail"))
                 }
             });
-            slot.replace(Arc::new(router)).unwrap();
+            router.install(&runtime);
             let result = runtime.list_turn_children(&ctx, "t:7", JobsList::default());
             assert!(matches!(
                 result,
@@ -10180,7 +9456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_list_schema_and_default_narrow_to_runtime_retention_limit() {
+    async fn jobs_list_schema_and_default_narrow_to_runtime_retention_limit() {
         let (root, agent, _runtime, ctx) = fixture();
         let mut tool_limits = crate::LocalToolLimits::default();
         tool_limits.jobs.max_retained_jobs = 4;
@@ -10198,10 +9474,9 @@ mod tests {
             aw_tools::filesystem::schema::Tool::GRAPH_NATIVE.to_vec(),
         )
         .unwrap();
-        let tool = JobControl::new(runtime, JobToolKind::List);
-        let spec = tool.spec();
-        assert_eq!(spec.parameters["properties"]["limit"]["maximum"], 4);
-        assert_eq!(spec.parameters["properties"]["limit"]["default"], 4);
+        let tool = JobsTool::new(runtime, JobsKind::List);
+        assert_eq!(tool.spec().parameters["properties"]["limit"]["maximum"], 4);
+        assert!(tool.validate(&json!({"limit":5})).is_err());
         tool.validate(&json!({})).unwrap();
         let output = tool.execute(ctx, &json!({})).await.unwrap();
         assert!(output.content.is_empty());
@@ -10309,7 +9584,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_and_control_schemas_remain_small_and_strict() {
+    fn batch_schema_remains_small_and_strict() {
         let (_root, _agent, runtime, _ctx) = fixture();
         let spec = Batch::new(runtime).spec();
         assert_eq!(spec.name, "batch");
@@ -10324,7 +9599,5 @@ mod tests {
             )
         );
         assert!(serde_json::to_vec(&spec).unwrap().len() < 2048);
-        assert_eq!(job_list_parameters()["properties"]["limit"]["default"], 64);
-        assert_eq!(job_id_parameters()["required"][0], "id");
     }
 }

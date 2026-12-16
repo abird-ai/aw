@@ -36,7 +36,7 @@ separate acceptance gates.
 
 Build presets: `aw-tools` read-only, rw, full; the sealed Graph compiler,
 shared JobManager and advisory shell write-scope validation are present. AW
-registers `batch`, `job_start`, `job_*` and direct trusted shells through one
+registers `batch`, `jobs_*` and direct trusted shells through one
 live `JobRuntime` bound to its original outer journal and `PipeProcess` owner.
 Specialized read/write/
 binary/lifecycle/async/durable/sandbox. Feature selection never mints
@@ -125,7 +125,8 @@ process supervisor.
 | `rw` (`workspace` accepted as input compatibility) | read-only + `write`, `edit`, `patch`, `cp`, `mv`, `rm`, `bwrite`, `bedit` |
 | `full` (`trusted` accepted as input compatibility) | rw + explicitly prepared trusted `bash` (Unix) or `pwsh`/Windows PowerShell identity (Windows) |
 
-`--tools-allow` only narrows that set. A selected Job-backed producer may also expose the bounded `job_*` controls required to observe/cancel/restart that same execution; this does not add another node/tool capability. Native subagents retain their existing
+`--tools-allow` only narrows that set. Jobs operations do not grant a producer,
+Process input authority or model restart. Native subagents retain their existing
 narrower host-selected subsets; no saved Session can widen current host tool
 policy. Canonical filesystem arguments are the shared schemas below; AW may
 accept explicitly documented legacy fields only at its adapter/deserialization
@@ -145,9 +146,10 @@ boundary.
 | `bread` | `path,offset?,limit?,format=mcp|base64|hex?,parallel?` |
 | `bwrite` | `path,data,encoding=base64|hex?` |
 | `bedit` | `path,edits:[{offset,length?,data?,encoding?}],sha256?` |
-| `batch` / `job_start` | `ops:[[tool,args,when?],...]` |
-| `job_list/get/output/ack/cancel/restart` | one shared live Job ID namespace; `job_output`/`job_ack` select node/stream as required |
-| `bash` / `pwsh` | `command,dir?,stdin?,timeout_secs?,max_output_bytes?,parallel?,writes?` |
+| `batch` | `ops:[[tool,args,when?],...],background?` |
+| `jobs_list`, `jobs_get`, `jobs_read`, `jobs_ack` | Use the returned `ref`; select an exact Graph Node for stream reads and byte ACKs. |
+| `jobs_send`, `jobs_cancel` | For a Process root, send `input:{text}` or `input:{eof:true}`, or request cancellation. Optional `rev` fences the request. No OS signals. |
+| `bash` / `pwsh` | `command,dir?,stdin?,interactive?,background?,timeout_secs?,max_output_bytes?,parallel?,writes?` |
 
 `LocalToolConcurrency` is the single AW host snapshot for both top-level Agent
 waves and nested Graphs. `--tools-parallel off` therefore serializes Graph work
@@ -209,7 +211,7 @@ Filesystem semantics:
   Windows uses the matching invariant namespace/admission protocol. Concurrent
   reads do not take mutation locks. Opaque shell/external writers remain outside
   this cooperative transaction contract.
-- `batch`, `job_start`, all `job_*` controls and direct trusted shells share one
+- `batch`, the six `jobs_*` tools and direct trusted shells share one
   live `JobRuntime`/`JobManager`. NodePlans capture semantic budgets, live grant
   generations, runtime identity and conservative footprints before admission.
   The outer AW TurnJournal is the durable no-replay fence; internal Graph state
@@ -497,7 +499,10 @@ completion remain separate open gates. Source/evidence:
 tooling plan REVIEW-FIX-N20-2026-10-31.md.
 
 
-### Sealed DL-150 current validation (2026-10-31)
+### Sealed DL-150 validation (2026-10-31)
+
+The singular Job tool names below describe the historical DL-150 surface,
+not the current [AW tool catalog](#current-native-tool-surface--shared-awdotlink-semantics).
 
 Original pinned AW feature suites passed under the historical `aw-tools-core` name: read-only 41,
 rw 64, full 120; aw-tools 96; Unix platform 15; Agent 70 active;

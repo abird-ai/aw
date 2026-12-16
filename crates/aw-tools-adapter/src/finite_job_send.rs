@@ -221,27 +221,18 @@ impl JobRuntime {
             FiniteJobInput::Text(text) => Some(text.as_bytes().to_vec()),
             FiniteJobInput::Eof => None,
         };
-        if let Err(error) = control.send(&id, coordinate, request.revision, bytes).await {
-            // The runtime classifies every post-reservation/dispatch failure as
-            // uncertain, including an input-close error after a partial write.
-            return job_control::finish_control_error(self, key, Some(&canonical), error);
-        }
-
-        // The original Process replied successfully. No cancellation or fresh
-        // authority failure may erase that fact during receipt projection.
-        let snapshot = match host.manager().get(&id) {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                return self.finish_finite_send_receipt(
-                    key,
-                    canonical,
-                    ToolOutput::error(SNAPSHOT_UNAVAILABLE),
-                    Some(SNAPSHOT_UNAVAILABLE),
-                );
+        let revision = match control.send(&id, coordinate, request.revision, bytes).await {
+            Ok(revision) => revision,
+            Err(error) => {
+                // Post-handoff failures remain uncertain, including partial writes.
+                return job_control::finish_control_error(self, key, Some(&canonical), error);
             }
         };
+
+        // The writer confirmed this reservation. Output or settlement may
+        // already have advanced the live Job beyond it.
         let projected = (|| {
-            let mut content = format!("{canonical} rev={} ok", snapshot.sequence);
+            let mut content = format!("{canonical} rev={revision} ok");
             append_finite_provenance(host, &id, budget, &mut content)?;
             let output = ToolOutput::text(content);
             output.validate_with_limit(budget)?;

@@ -2,7 +2,7 @@
 //! JobManager/Process owner; they do not create a second scheduler or store.
 
 use crate::{
-    agent_jobs::{AgentJobCancel, AgentJobRead, AgentJobSend},
+    agent_jobs::{AgentJobCancel, AgentJobGet, AgentJobRead, AgentJobSend},
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::JobsGet,
@@ -154,7 +154,7 @@ impl JobsTool {
             },
             JobsKind::Get => ToolSpec {
                 name: "jobs_get".into(),
-                description: "Read Job status. Agents, Turns and durable clock/file Jobs return a snapshot version. Pass after to compare and wait_ms to bound that comparison. Process and Graph status use rev and optionally tail with output authority. Reads never acknowledge output.".into(),
+                description: "Read Job status. With rev, wait_ms waits for the Agent (including Turn), Process or Graph revision to change. Without rev, Process and Graph wait for settlement; optional tail requires output authority. Agent, Turn and durable clock/file snapshots use after to wait for visible changes. Reads never acknowledge output.".into(),
                 parameters: schema(JobMethod::Get),
                 effect: ToolEffect::Read,
             },
@@ -293,14 +293,30 @@ impl Tool for JobsTool {
                     if aw_control::job_contracts::uses_job_snapshot(reference)
                         .map_err(Error::Denied)?
                     {
-                        let router = self
-                            .runtime
-                            .agent_jobs_router()?
-                            .ok_or(Error::Denied("Job snapshot owner unavailable"))?;
-                        router
-                            .get_snapshot(&ctx, reference, after, wait_ms)
+                        let slot = self.runtime.list_router_slot();
+                        let (epoch, router) = slot.capture()?;
+                        let router =
+                            router.ok_or(Error::Denied("Job snapshot owner unavailable"))?;
+                        let status = self.runtime.status_read(&ctx, &host)?;
+                        let observation = match rev {
+                            Some(_) => router.get(
+                                &ctx,
+                                AgentJobGet {
+                                    reference: reference.to_owned(),
+                                    revision: rev,
+                                    wait_ms,
+                                },
+                            ),
+                            None => router.get_snapshot(&ctx, reference, after, wait_ms),
+                        };
+                        let output = observation
                             .await?
-                            .ok_or(Error::Denied("Job snapshot unavailable"))?
+                            .ok_or(Error::Denied("Job snapshot unavailable"))?;
+                        status.check()?;
+                        if !slot.matches(epoch, &router)? {
+                            return Err(Error::Denied("Agent Job router registration changed"));
+                        }
+                        output
                     } else {
                         self.runtime
                             .get_finite_with_host(

@@ -1,22 +1,19 @@
 //! Agent work trees. The Store proves every path at one cut; only a finite
 //! publication's original host can supply its status and immutable Graph width.
 use super::{
-    canonical_agent, check_scan,
+    agent_job, canonical_agent, check_scan,
     finite_children::TreeJob,
     on_store_worker,
     routed::{FiniteListHost, ListObserver},
-    turn_number, AgentJobRouter, AgentListHost, ChildPagePlan, FiniteJobProvenance, JobHost,
-    JobRuntime, JobsList, ListAnchor, ListOutput, ListRow, OwnerAnchor,
+    AgentJobRouter, AgentListHost, ChildPagePlan, FiniteJobProvenance, JobHost, JobRuntime,
+    JobsList, ListAnchor, ListOutput, ListRow, OwnerAnchor,
 };
 use crate::{
     exposure::{AgentTreeCursors, TurnTreeFrontier},
     Error, Result,
 };
 use aw_agent_core::{ToolContext, ToolOutput};
-use aw_tools::{
-    execution_ref::JobRef,
-    jobs_list::{AgentTreePage, MAX_AGENT_TREE_DEPTH},
-};
+use aw_tools::jobs_list::{AgentTreePage, MAX_AGENT_TREE_DEPTH};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -79,14 +76,7 @@ fn paths(
                     && s.canonical_ref == *owner
                     && item.reference == *owner
             }
-            None => item
-                .reference
-                .strip_prefix(owner.as_str())
-                .and_then(|s| s.strip_prefix("/t:"))
-                .and_then(|s| s.split_once('/'))
-                .is_some_and(|(t, j)| {
-                    turn_number(t).is_some() && JobRef::parse(j).is_ok_and(|r| r.node().is_none())
-                }),
+            None => agent_job(owner, &item.reference),
         };
         if !valid {
             return Err(UNAVAILABLE);

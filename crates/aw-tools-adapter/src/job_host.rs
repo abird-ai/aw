@@ -97,9 +97,16 @@ pub(crate) struct FiniteJobListPage {
 pub(crate) type FiniteProjection<T> =
     fn(&JobManager, &str) -> std::result::Result<T, JobManagerError>;
 
-enum ListRefSource {
-    Caller,
+enum JobLookup {
+    Direct,
+    ListAnchor,
     PublishedPage,
+}
+
+struct ProjectedJob<T> {
+    id: String,
+    node: Option<usize>,
+    value: T,
 }
 
 // A caller-selected anchor must not distinguish hidden from missing.
@@ -434,8 +441,8 @@ pub(crate) struct CommittedSendControl<'a> {
 }
 
 impl CommittedSendControl<'_> {
-    pub(crate) async fn wait(self) -> Result<()> {
-        self.completion.wait().await.map(drop)
+    pub(crate) async fn wait(self) -> Result<u64> {
+        self.completion.wait().await
     }
 }
 
@@ -1266,12 +1273,16 @@ impl JobHost {
             .is_list_publication(job.as_str(), self.finite_origin(reference, Some(epoch)))
     }
 
-    /// Store-authenticated lookahead only. A missing manager entry is retirement
-    /// only after proving the original publication, including its exact ref.
-    pub(crate) fn check_list_lookahead(&self, reference: &str, epoch: Option<u64>) -> Result<()> {
+    /// A missing manager row means retirement only on the host that published
+    /// this exact Store ref. Foreign routes also require their original epoch.
+    pub(crate) fn require_list_publication<'a>(
+        &self,
+        reference: &'a str,
+        epoch: Option<u64>,
+    ) -> Result<&'a str> {
         let (_, id) = reference
             .rsplit_once("/j:")
-            .ok_or(Error::Denied("invalid finite lookahead"))?;
+            .ok_or(Error::Denied("invalid finite publication"))?;
         if !self
             .exposure
             .is_list_publication(id, self.finite_origin(reference, epoch))?
@@ -1280,6 +1291,11 @@ impl JobHost {
                 "finite Job publication pending; retry page",
             ));
         }
+        Ok(id)
+    }
+
+    pub(crate) fn check_list_lookahead(&self, reference: &str, epoch: Option<u64>) -> Result<()> {
+        let id = self.require_list_publication(reference, epoch)?;
         match self.manager.check_exposed(id) {
             Ok(()) | Err(JobManagerError::NotFound) => Ok(()),
             Err(JobManagerError::NotExposed) => Err(Error::Conflict(
@@ -1379,70 +1395,26 @@ impl JobHost {
         })
     }
 
-    fn resolve_flat_job_ref(&self, requested: &JobRef) -> Result<(String, Option<usize>)> {
-        let id = requested.job().as_str().to_owned();
-        self.manager
-            .get(&id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        let node = requested.node().map(|node| node.get() as usize);
-        Ok((id, node))
-    }
-
     pub fn resolve_job_ref(&self, requested: &str) -> Result<(String, Option<usize>)> {
-        if let Ok(flat) = JobRef::parse(requested) {
-            return self.resolve_flat_job_ref(&flat);
-        }
-
-        // Compatibility for pre-flat AW contextual references and Agent-owned
-        // callers. New finite Jobs responses always render the typed flat form.
-        let parsed =
-            ExecutionRef::parse(requested).map_err(|_| Error::Denied("invalid execution ref"))?;
-        let owner = self.bound_agent_ref()?;
-        let resolved = parsed
-            .resolve(Some(&owner), None)
-            .map_err(|_| Error::Denied("execution ref needs unavailable context"))?;
-        if resolved.agent_ref() != &owner {
-            return Err(Error::Denied("Job ref is outside the current Agent"));
-        }
-        let suffix = resolved.suffix();
-        let (turn, job, node) = match suffix {
-            [ExecutionSegment::Turn(turn), ExecutionSegment::Job(job)] => (turn, job, None),
-            [ExecutionSegment::Turn(turn), ExecutionSegment::Job(job), ExecutionSegment::Node(node)] => {
-                (turn, job, Some(node.get() as usize))
-            }
-            _ => {
-                return Err(Error::Denied(
-                    "finite Job ref must be j:<job>[/n:<coordinate>]",
-                ))
-            }
-        };
-        let id = job.as_str().to_owned();
-        let task = self
-            .manager
-            .task_binding(&id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        if turn.as_str() != task.turn_id.to_string() {
-            return Err(Error::Denied("Job ref Turn does not match retained Job"));
-        }
-        self.manager
-            .get(&id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        Ok((id, node))
+        let job = self
+            .project_job(requested, JobLookup::Direct, JobManager::check_exposed)?
+            .ok_or(Error::Denied("Job is not exposed or missing"))?;
+        Ok((job.id, job.node))
     }
 
     /// Resolve a caller-selected finite anchor. A hidden Job appears missing.
     pub(crate) fn list_job_snapshot(&self, requested: &str) -> Result<Option<Snapshot>> {
         Ok(self
-            .list_projection(requested, ListRefSource::Caller, JobManager::get)?
-            .map(|(_, snapshot)| snapshot))
+            .project_job(requested, JobLookup::ListAnchor, JobManager::get)?
+            .map(|job| job.value))
     }
 
     /// Only for a finite row from an authorized Store page, never a caller's anchor.
     /// Publication can precede manager exposure; retry without consuming that row.
     pub(crate) fn list_published_job_snapshot(&self, reference: &str) -> Result<Option<Snapshot>> {
         Ok(self
-            .list_projection(reference, ListRefSource::PublishedPage, JobManager::get)?
-            .map(|(_, snapshot)| snapshot))
+            .project_job(reference, JobLookup::PublishedPage, JobManager::get)?
+            .map(|job| job.value))
     }
 
     /// Recover the original Task provenance for either an identity row or a status row.
@@ -1451,34 +1423,30 @@ impl JobHost {
         reference: &str,
         project: FiniteProjection<T>,
     ) -> Result<Option<(T, FiniteJobProvenance)>> {
-        let Some((id, row)) =
-            self.list_projection(reference, ListRefSource::PublishedPage, project)?
-        else {
+        let Some(job) = self.project_job(reference, JobLookup::PublishedPage, project)? else {
             return Ok(None);
         };
         Ok(self
-            .list_job_provenance(&id)?
-            .map(|provenance| (row, provenance)))
+            .list_job_provenance(&job.id)?
+            .map(|provenance| (job.value, provenance)))
     }
 
-    fn list_projection<T>(
+    // Flat handles are local. Qualified refs must also match the original
+    // Agent and Turn, but a hidden Task must never disclose a Turn mismatch.
+    fn project_job<T>(
         &self,
         requested: &str,
-        source: ListRefSource,
-        project: FiniteProjection<T>,
-    ) -> Result<Option<(String, T)>> {
-        let (id, expected_turn) = if let Ok(flat) = JobRef::parse(requested) {
-            if flat.node().is_some() {
-                return Err(Error::Protocol(
-                    "jobs_list durable index contains descendant ref",
-                ));
-            }
-            (flat.job().as_str().to_owned(), None)
+        source: JobLookup,
+        project: impl FnOnce(&JobManager, &str) -> std::result::Result<T, JobManagerError>,
+    ) -> Result<Option<ProjectedJob<T>>> {
+        let resolved;
+        let (id, node, expected_turn) = if let Ok((id, node)) = JobRef::parse_parts(requested) {
+            (id, node, None)
         } else {
             let parsed = ExecutionRef::parse(requested)
                 .map_err(|_| Error::Denied("invalid execution ref"))?;
             let owner = self.bound_agent_ref()?;
-            let resolved = parsed
+            resolved = parsed
                 .resolve(Some(&owner), None)
                 .map_err(|_| Error::Denied("execution ref needs unavailable context"))?;
             if resolved.agent_ref() != &owner {
@@ -1486,12 +1454,10 @@ impl JobHost {
             }
             match resolved.suffix() {
                 [ExecutionSegment::Turn(turn), ExecutionSegment::Job(job)] => {
-                    (job.as_str().to_owned(), Some(turn.as_str().to_owned()))
+                    (job.as_str(), None, Some(turn.as_str()))
                 }
-                [ExecutionSegment::Turn(_), ExecutionSegment::Job(_), ExecutionSegment::Node(_)] => {
-                    return Err(Error::Protocol(
-                        "jobs_list durable index contains descendant ref",
-                    ))
+                [ExecutionSegment::Turn(turn), ExecutionSegment::Job(job), ExecutionSegment::Node(node)] => {
+                    (job.as_str(), Some(*node), Some(turn.as_str()))
                 }
                 _ => {
                     return Err(Error::Denied(
@@ -1500,23 +1466,35 @@ impl JobHost {
                 }
             }
         };
-        let projection = match (source, project(&self.manager, &id)) {
+        if node.is_some() && !matches!(source, JobLookup::Direct) {
+            return Err(Error::Protocol(
+                "jobs_list durable index contains descendant ref",
+            ));
+        }
+        let projection = match (source, project(&self.manager, id)) {
             (_, Ok(value)) => Ok(value),
-            (ListRefSource::PublishedPage, Err(JobManagerError::NotExposed)) => Err(
-                Error::Conflict("published finite Job is not yet exposed; retry page"),
-            ),
+            (JobLookup::PublishedPage, Err(JobManagerError::NotExposed)) => Err(Error::Conflict(
+                "published finite Job is not yet exposed; retry page",
+            )),
+            (JobLookup::Direct, Err(_)) => {
+                return Err(Error::Denied("Job is not exposed or missing"))
+            }
             (_, Err(error)) => return listed_owner(Err(error)),
         };
-        // Verify even a pending publication belongs to the referenced Turn.
+        // Verify even a pending Store publication belongs to the referenced Turn.
         if let Some(expected_turn) = expected_turn {
-            let Some(task) = listed_owner(self.manager.task_binding(&id))? else {
+            let Some(task) = listed_owner(self.manager.task_binding(id))? else {
                 return Ok(None);
             };
             if expected_turn != task.turn_id.to_string() {
                 return Err(Error::Denied("Job ref Turn does not match retained Job"));
             }
         }
-        projection.map(|value| Some((id, value)))
+        Ok(Some(ProjectedJob {
+            id: id.to_owned(),
+            node: node.map(|n| n.get() as usize),
+            value: projection?,
+        }))
     }
 
     pub(crate) fn agent_tree_cursors(
@@ -1639,17 +1617,6 @@ impl JobHost {
         self.current_binding(actor, id, plan).ok_or(UNAVAILABLE)
     }
 
-    pub(crate) async fn prepare_send_control(
-        &self,
-        actor: &PrincipalId,
-        id: &str,
-        coordinate: usize,
-        bytes: Option<Vec<u8>>,
-    ) -> Result<PreparedSendControl<'_>> {
-        self.prepare_send_control_with(actor, id, coordinate, bytes, |_| Ok(()))
-            .await
-    }
-
     pub(crate) async fn prepare_send_control_with(
         &self,
         actor: &PrincipalId,
@@ -1679,35 +1646,6 @@ impl JobHost {
             prepared,
             control,
         })
-    }
-
-    pub async fn send_process_input(
-        &self,
-        actor: &PrincipalId,
-        id: &str,
-        coordinate: usize,
-        expected_revision: Option<u64>,
-        bytes: Option<Vec<u8>>,
-        close: bool,
-    ) -> Result<()> {
-        if bytes.is_some() == close {
-            return Err(Error::Denied(
-                "process input requires exactly one of bytes or close",
-            ));
-        }
-        let capability = input_capability(&self.authority, actor)?;
-        let prepared = self
-            .prepare_send_control(actor, id, coordinate, bytes)
-            .await?;
-        prepared.check(actor)?;
-        let binding = prepared.binding.clone();
-        let committed = self.authority.with_revalidated_authority(
-            actor,
-            &[&binding],
-            &[&capability],
-            || prepared.commit(expected_revision),
-        )?;
-        committed.wait().await
     }
 
     fn task_identity(&self, ctx: &ToolContext) -> Result<TaskIdentity> {
@@ -4166,7 +4104,7 @@ impl JobHost {
         }
     }
 
-    pub fn cancel(&self, id: &str) -> Result<()> {
+    pub(crate) fn cancel(&self, id: &str) -> Result<()> {
         let _gate = self
             .transition_gate
             .lock()
@@ -4175,18 +4113,6 @@ impl JobHost {
         self.manager
             .cancel(id, sequence, |_, _| Ok(()))
             .map_err(|_| Error::Protocol("Job cancellation intent failed"))
-    }
-
-    /// Model/SDK control path: compare public revision and reserve a fresh
-    /// revision before cancellation intent can leave this live Job owner.
-    pub async fn cancel_control(
-        &self,
-        id: &str,
-        expected_revision: Option<u64>,
-    ) -> Result<(bool, Snapshot)> {
-        self.prepare_cancel_control()
-            .await
-            .commit(id, expected_revision, || {})
     }
 
     pub(crate) async fn prepare_cancel_control(&self) -> PreparedCancelControl<'_> {
@@ -4927,7 +4853,12 @@ mod tests {
 
         ctx.effect = ToolEffect::Read;
         let flat = host.job_ref(&id, None).unwrap().to_string();
-        for reference in [row.as_str(), &flat, "j:missing"] {
+        let other_turn = row.replace("/t:1/", "/t:2/");
+        for reference in [row.as_str(), &flat, &other_turn, "j:missing"] {
+            assert!(matches!(
+                host.resolve_job_ref(reference),
+                Err(Error::Denied("Job is not exposed or missing"))
+            ));
             assert!(host.list_job_snapshot(reference).unwrap().is_none());
             assert!(matches!(
                 runtime.list_finite_children(&ctx, reference, Default::default()),
@@ -4935,6 +4866,10 @@ mod tests {
             ));
         }
         host.manager.expose(&id).unwrap();
+        assert!(matches!(
+            host.resolve_job_ref(&other_turn),
+            Err(Error::Denied("Job ref Turn does not match retained Job"))
+        ));
         route.check_lookahead(row).unwrap();
         assert_eq!(
             host.list_published_job_snapshot(row).unwrap().unwrap().id,

@@ -391,7 +391,7 @@ impl JobRuntime {
             read.check_current().map_err(private_anchor)?;
             return result;
         }
-        let target = if JobRef::parse(reference).is_ok() {
+        let target = if JobRef::parse_parts(reference).is_ok() {
             None
         } else {
             let origin = caller.bind_execution_owner(ctx)?;

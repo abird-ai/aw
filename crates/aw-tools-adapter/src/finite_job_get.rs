@@ -16,12 +16,13 @@ use aw_tools::filesystem::{
 };
 use std::sync::Arc;
 
-/// A typed jobs_get baseline, with optional Process/Graph status selectors.
-/// Agent, Turn and durable source references use a baseline with no finite selectors.
+/// Native jobs_get. Agent and Turn share the Agent revision. Durable
+/// source Jobs support immediate status only through this typed request.
 #[derive(Clone, Copy, Debug)]
 pub struct JobsGet<'a> {
     pub reference: &'a str,
-    /// Process/Graph status revision. A finite wait ends on settlement or deadline.
+    /// Observed owner revision. Without it a positive finite wait
+    /// selects root/node settlement instead.
     pub revision: Option<u64>,
     pub wait_ms: u64,
     /// Combined raw stdout/stderr bytes. None uses the host default; zero

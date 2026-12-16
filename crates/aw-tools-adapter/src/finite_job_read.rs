@@ -398,64 +398,50 @@ fn graph_result_page(
     Ok(page.render(encoding, budget).map_err(Error::Limit)?.0)
 }
 
-/// Finite Job waits are settle-or-deadline, never revision-triggered.
-/// Subscribe before reading; the watch generation is an invalidation
-/// signal only. The JobManager remains the source of truth.
+/// The watch is only an invalidation hint. Register before comparing and
+/// reread the original owner on timeout or loss of the notification source.
 pub(crate) async fn conditional_snapshot(
-    host: &crate::job_host::JobHost,
+    host: &JobHost,
     id: &str,
     node: Option<usize>,
-    _observed: Option<u64>,
+    observed: Option<u64>,
     wait_ms: u64,
     ctx: &ToolContext,
 ) -> Result<Snapshot> {
+    const UNAVAILABLE: Error = Error::Denied("Job is not exposed or missing");
     let manager = host.manager();
     ctx.check_cancellation()?;
     if wait_ms == 0 {
-        return manager
-            .get(id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"));
+        return manager.get(id).map_err(|_| UNAVAILABLE);
     }
-    let mut changes = manager
-        .subscribe_changes(id)
-        .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let deadline = tokio::time::sleep(Duration::from_millis(wait_ms));
+    tokio::pin!(deadline);
+    let mut changes = manager.subscribe_changes(id).map_err(|_| UNAVAILABLE)?;
     loop {
         ctx.check_cancellation()?;
-        let _ = *changes.borrow_and_update();
-        let snapshot = manager
-            .get(id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        let settled = if let Some(node) = node {
-            match manager.node_state(id, node) {
-                Ok(aw_tools::filesystem::job::NodeState::Terminal { .. }) => true,
-                Ok(_) => false,
-                Err(_) => return Err(Error::Denied("Job node is unavailable")),
-            }
-        } else {
-            snapshot.lifecycle == aw_tools::filesystem::job::Lifecycle::Terminal
-        };
-        // A journal-unknown Job cannot publish trustworthy new lifecycle
-        // transitions until its original host reconciles the journal.
-        // End observation promptly, without claiming execution terminality.
-        if settled || snapshot.journal_unknown || tokio::time::Instant::now() >= deadline {
+        let ready = manager
+            .poll_snapshot(id, node, observed)
+            .map_err(|error| match error {
+                aw_tools::filesystem::job_manager::Error::InvalidPlans => {
+                    Error::Denied("Job node is unavailable")
+                }
+                _ => UNAVAILABLE,
+            })?;
+        if let Some(snapshot) = ready {
             return Ok(snapshot);
         }
         tokio::select! {
             biased;
             _ = ctx.cancelled() => return Err(Error::Cancelled),
+            _ = &mut deadline => break,
             changed = changes.changed() => {
                 if changed.is_err() {
-                    return Err(Error::Protocol("Job notification source closed"));
+                    break;
                 }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                return manager.get(id).map_err(|_| Error::Denied(
-                    "Job is not exposed or missing"
-                ));
             }
         }
     }
+    manager.get(id).map_err(|_| UNAVAILABLE)
 }
 
 /// Byte-aware finite-stream observation. A revision alone never completes

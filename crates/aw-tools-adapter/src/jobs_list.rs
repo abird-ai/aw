@@ -95,7 +95,7 @@ impl<'a> ListAnchor<'a> {
     fn classify(reference: &'a str, traversal: FiniteTraversal) -> Result<Self> {
         const INVALID: Error =
             Error::Denied("jobs_list requires an Agent, Turn or finite Job root");
-        if JobRef::parse(reference).is_ok_and(|r| r.node().is_none()) {
+        if matches!(JobRef::parse_parts(reference), Ok((_, None))) {
             return Ok(Self::Finite(reference, traversal));
         }
         let parsed = ExecutionRef::parse(reference).map_err(|_| INVALID)?;
@@ -134,7 +134,17 @@ fn turn_job(anchor: &str, reference: &str) -> bool {
     reference
         .strip_prefix(anchor)
         .and_then(|suffix| suffix.strip_prefix('/'))
-        .is_some_and(|r| JobRef::parse(r).is_ok_and(|job| job.node().is_none()))
+        .is_some_and(|r| matches!(JobRef::parse_parts(r), Ok((_, None))))
+}
+
+fn agent_job(owner: &str, reference: &str) -> bool {
+    reference
+        .strip_prefix(owner)
+        .and_then(|suffix| suffix.strip_prefix("/t:"))
+        .and_then(|relative| relative.split_once('/'))
+        .is_some_and(|(turn, job)| {
+            turn_number(turn).is_some() && matches!(JobRef::parse_parts(job), Ok((_, None)))
+        })
 }
 
 // Classify every row, even beyond a budget stop. Bare Agent refs need the
@@ -149,7 +159,6 @@ fn validate_child_page<'a>(
     if page.items.len() > limit {
         return Err(Error::Protocol("child page exceeds requested limit"));
     }
-    let prefix = format!("{anchor}/");
     let mut agents = Vec::new();
     let mut refs = HashSet::new();
     let mut cursors = HashSet::new();
@@ -157,14 +166,8 @@ fn validate_child_page<'a>(
         let reference = item.reference.as_str();
         let valid = if is_turn {
             turn_job(anchor, reference)
-        } else if let Some(relative) = reference.strip_prefix(&prefix) {
-            relative
-                .strip_prefix("t:")
-                .and_then(|r| r.split_once('/'))
-                .is_some_and(|(turn, job)| {
-                    turn_number(turn).is_some()
-                        && JobRef::parse(job).is_ok_and(|j| j.node().is_none())
-                })
+        } else if agent_job(anchor, reference) {
+            true
         } else if reference != anchor && canonical_agent(reference) {
             agents.push(reference);
             true
@@ -484,15 +487,17 @@ impl ChildPagePlan {
         if turn.zip(extra).is_some_and(|(turn, r)| !turn_job(turn, r)) {
             return Err(Error::Protocol("invalid Turn child lookahead"));
         }
-        if let Some(route) = route {
-            for r in page
-                .items
-                .iter()
-                .map(|i| i.reference.as_str())
-                .filter(|r| !canonical_agent(r))
-            {
+        // validate_child_page has already classified every ref. A replacement
+        // manager cannot turn a retained child into an empty page or marker.
+        for item in &page.items {
+            if item.reference.contains("/j:") {
                 check()?;
-                route.check_publication(r)?;
+                match route {
+                    Some(route) => route.check_publication(&item.reference)?,
+                    None => {
+                        host.require_list_publication(&item.reference, None)?;
+                    }
+                }
             }
         }
         if let Some(r) = extra {
