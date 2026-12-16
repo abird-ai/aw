@@ -371,7 +371,16 @@ fn status_selectors_belong_to_their_resource_owner() {
     ] {
         assert!(parse(json!({"ref":reference})));
         assert!(parse(json!({"ref":reference,"after":"job1.v","wait_ms":1})));
-        for field in [json!({"rev":1}), json!({"tail":0}), json!({"wait_ms":1})] {
+        assert_eq!(
+            parse(json!({"ref":reference,"rev":1,"wait_ms":1})),
+            !reference.ends_with(source),
+            "{reference}"
+        );
+        for field in [
+            json!({"rev":1,"after":"job1.v"}),
+            json!({"tail":0}),
+            json!({"wait_ms":1}),
+        ] {
             let mut bad = field;
             bad["ref"] = json!(reference);
             assert!(!parse(bad), "{reference}");

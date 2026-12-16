@@ -43,8 +43,8 @@ impl TryFrom<String> for FiniteRef {
         }
         let (turn, _) = value.rsplit_once("/j:").ok_or(invalid)?;
         TurnRef::new(turn)?;
-        let job = JobRef::parse(&value[turn.len() + 1..]).map_err(|_| invalid)?;
-        if crate::SourceJobRef::is_source_handle(job.job().as_str()) {
+        let (job, _) = JobRef::parse_parts(&value[turn.len() + 1..]).map_err(|_| invalid)?;
+        if crate::SourceJobRef::is_source_handle(job) {
             return Err(invalid);
         }
         Ok(Self(value))

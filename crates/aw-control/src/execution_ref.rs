@@ -19,6 +19,11 @@ pub struct Handle(String);
 impl Handle {
     pub fn new(value: impl Into<String>) -> Result<Self, RefError> {
         let value = value.into();
+        Self::validate(&value)?;
+        Ok(Self(value))
+    }
+
+    fn validate(value: &str) -> Result<(), RefError> {
         let bytes = value.as_bytes();
         if bytes.is_empty()
             || bytes.len() > MAX_HANDLE_BYTES
@@ -29,7 +34,7 @@ impl Handle {
         {
             return Err(RefError::InvalidHandle);
         }
-        Ok(Self(value))
+        Ok(())
     }
 
     pub fn zero() -> Self {
@@ -103,6 +108,12 @@ impl JobRef {
     }
 
     pub fn parse(input: &str) -> Result<Self, RefError> {
+        let (job, node) = Self::parse_parts(input)?;
+        Ok(Self::new(Handle(job.to_owned()), node))
+    }
+
+    /// Validate a local Job or Node without allocating an owned handle.
+    pub fn parse_parts(input: &str) -> Result<(&str, Option<NodeCoordinate>), RefError> {
         if input.is_empty() {
             return Err(RefError::InvalidSyntax);
         }
@@ -134,10 +145,8 @@ impl JobRef {
                 (body, None)
             }
         };
-        Ok(Self {
-            job: Handle::new(job)?,
-            node,
-        })
+        Handle::validate(job)?;
+        Ok((job, node))
     }
 
     pub fn job(&self) -> &Handle {
@@ -521,13 +530,9 @@ impl ExecutionRef {
             }
         }
 
+        let [domain, identity, project, agent] = values;
         ResolvedExecutionRef::new(
-            AgentRef::new(
-                values[0].clone(),
-                values[1].clone(),
-                values[2].clone(),
-                values[3].clone(),
-            ),
+            AgentRef::new(domain, identity, project, agent),
             self.suffix.clone(),
         )
     }

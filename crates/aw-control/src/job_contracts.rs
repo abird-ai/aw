@@ -253,20 +253,33 @@ pub enum JobParams<'a> {
     },
 }
 
-/// Select the status protocol from the requested resource shape. Resolution and
-/// disclosure still belong to the captured Agent or finite Job owner.
+enum StatusOwner {
+    Agent,
+    Source,
+    Finite,
+}
+
+/// Does the reference use the durable status router rather than the live JobManager?
 pub fn uses_job_snapshot(reference: &str) -> Result<bool, &'static str> {
+    Ok(!matches!(status_owner(reference)?, StatusOwner::Finite))
+}
+
+fn status_owner(reference: &str) -> Result<StatusOwner, &'static str> {
     use crate::execution_ref::{ExecutionRef, ExecutionSegment};
     let parsed = ExecutionRef::parse(reference).map_err(|_| "invalid Job status reference")?;
     match parsed.suffix() {
-        [] | [ExecutionSegment::Turn(_)] => Ok(true),
+        [] | [ExecutionSegment::Turn(_)] => Ok(StatusOwner::Agent),
         [ExecutionSegment::Job(h)] | [ExecutionSegment::Turn(_), ExecutionSegment::Job(h)] => {
-            Ok(crate::SourceJobRef::is_source_handle(h.as_str()))
+            Ok(if crate::SourceJobRef::is_source_handle(h.as_str()) {
+                StatusOwner::Source
+            } else {
+                StatusOwner::Finite
+            })
         }
         [.., ExecutionSegment::Job(h), ExecutionSegment::Node(_)]
             if !crate::SourceJobRef::is_source_handle(h.as_str()) =>
         {
-            Ok(false)
+            Ok(StatusOwner::Finite)
         }
         _ => Err("invalid Job status reference"),
     }
@@ -370,7 +383,7 @@ impl JobMethod {
                 json!({"ref":reference,"scope":{"type":"string","enum":["children","tree","turns"],"description":"turns lists the selected Agent Turn timeline, newest admission first. children is the default for an explicit ref. tree visits each visible work subtree before the next sibling, excluding the anchor and all Turns. With tree or turns alone the anchor is the current Agent."}, "cursor":cursor, "limit":range(1,limits.list_items as u64)})
             }
             Self::Get => {
-                json!({"ref":reference,"rev":rev,"after":{"type":["string","null"],"minLength":1,"maxLength":crate::MAX_JOB_VERSION_BYTES,"description":"Agent, Turn or durable source snapshot version returned by jobs_get. Required for a positive snapshot wait."},"wait_ms":range(0, limits.get_wait_ms),"tail":range(0,limits.tail_bytes as u64)})
+                json!({"ref":reference,"rev":rev,"after":{"type":["string","null"],"minLength":1,"maxLength":crate::MAX_JOB_VERSION_BYTES,"description":"Agent, Turn or durable source snapshot version from jobs_get. Use instead of rev for visible snapshot changes."},"wait_ms":range(0, limits.get_wait_ms),"tail":range(0,limits.tail_bytes as u64)})
             }
             Self::Read => {
                 json!({"ref":reference,"view":{"type":["string","null"],"enum":["result","stdout","stderr","messages","tool_calls","tool_outputs","trace",null]},
@@ -464,14 +477,20 @@ impl JobMethod {
                 let tail = bounded(optional(args, "tail")?, 0, limits.tail_bytes)?;
                 let reference = reference.unwrap_or(".");
                 let wait_ms = wait(limits.get_wait_ms)?;
-                if uses_job_snapshot(reference).map_err(ValidationError)? {
-                    if rev.is_some() || tail.is_some() {
+                let owner = status_owner(reference).map_err(ValidationError)?;
+                if !matches!(owner, StatusOwner::Finite) {
+                    if tail.is_some() {
+                        return Err(ValidationError("tail requires a Process or Graph"));
+                    }
+                    if rev.is_some() && (after.is_some() || matches!(owner, StatusOwner::Source)) {
                         return Err(ValidationError(
-                            "snapshot targets use after; rev and tail require a Process or Graph",
+                            "rev cannot select a source Job or combine with after",
                         ));
                     }
-                    if wait_ms > 0 && after.is_none() {
-                        return Err(ValidationError("waiting for a snapshot requires after"));
+                    if wait_ms > 0 && after.is_none() && rev.is_none() {
+                        return Err(ValidationError(
+                            "waiting requires a revision or snapshot version",
+                        ));
                     }
                     if wait_ms > u64::from(crate::MAX_JOB_WAIT_MS) {
                         return Err(ValidationError("snapshot wait exceeds its bound"));

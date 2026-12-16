@@ -488,7 +488,9 @@ impl JobSnapshot {
         }
     }
 
-    pub(super) fn validate_for(&self, request: &GetJobRequest) -> Result<(), ValidationError> {
+    /// Check target and comparison correlation, not authority or value validity.
+    /// Use alongside `validate` when accepting an external observation.
+    pub fn validate_for(&self, request: &GetJobRequest) -> Result<(), ValidationError> {
         let target = &request.target;
         let after = request.after.as_ref();
         match self {
