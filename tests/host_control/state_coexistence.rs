@@ -264,6 +264,59 @@ async fn cancel_parked_old_turn_preserves_both_state_writes_and_usage() -> Resul
 }
 
 #[tokio::test]
+async fn busy_state_refuses_snapshot_and_swap_without_holding_up_the_actor() -> Result<()> {
+    let (captured, held) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let mut p = Pair::new(Behavior::HoldSnapshot { captured, release })?;
+    let base = p.state.current()?;
+    let mut old = Box::pin(p.old.owner.run_once(&mut p.old.agent, |_| Ok(())));
+    tokio::select! {
+        signal = held => signal.expect("R1 must snapshot before contention"),
+        ended = &mut old => panic!("R1 finished before snapshot: {ended:?}"),
+    }
+
+    // Keep the service publisher occupied across R1's CAS and R2's initial read.
+    // Bound the hold independently of the Actor executor, even on regression.
+    let (acquired, busy) = oneshot::channel();
+    let (done, finish) = std::sync::mpsc::channel();
+    let service = p.state.clone();
+    let blocker = tokio::task::spawn_blocking(move || {
+        service.try_with_current(&base, || {
+            acquired.send(()).unwrap();
+            finish
+                .recv_timeout(Duration::from_secs(12))
+                .map_err(|_| Error::Timeout)
+        })
+    });
+    busy.await.unwrap();
+    resume.send(()).unwrap();
+    let first = old.await;
+    let second = p.new.owner.run_once(&mut p.new.agent, |_| Ok(())).await;
+    done.send(())
+        .expect("both Writers must refuse before the service releases");
+    blocker.await.unwrap()?;
+    assert_needs_inspection(first);
+    assert_needs_inspection(second);
+    for lane in [&p.old, &p.new] {
+        let turn = p.check_journal(lane, TurnOutcome::Failed, ToolStatus::Interrupted, 1)?;
+        assert!(turn.needs_reconciliation);
+        assert!(turn
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("publication is busy"));
+        assert_eq!(
+            lane.owner.queue_fact(&lane.input)?.state,
+            QueueState::Accepted
+        );
+        assert!(lane.owner.admit_next_queued(&lane.agent).is_err());
+    }
+    let unchanged = p.state.current()?;
+    assert_eq!((unchanged.generation, unchanged.value), (0, 40));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_old_snapshot_cannot_overwrite_new_revision_or_retry_the_write() -> Result<()> {
     let (captured, held) = oneshot::channel();
     let (resume, release) = oneshot::channel();
