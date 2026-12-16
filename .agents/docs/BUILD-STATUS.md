@@ -62,9 +62,18 @@ node --test tests/web_model.test.mjs tests/web_workspace.test.mjs \
 
 Keep other Cargo writers out of the same target directory through the end
 of rustdoc. A second build can replace libraries while doctests use them.
+On Linux, set `AW_GIT`, `AW_BASH` and `AW_NODE` to absolute executables.
+If personal Git settings require a signing agent, isolate the synthetic
+repositories with `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null`
+**on the test command only**. Do not give fixtures the signing agent.
 For the optional local dotlink stdio test, set `AW_DOTLINK_STDIO_TEST_BIN`
 to the absolute executable path. Without it, a passing test does not
 establish peer contact.
+
+Linux owner fixtures exercise real pathname sockets. Use a short, absolute,
+writable `TMPDIR` with enough free space. The 100-byte limit includes the
+private fixture directory and socket name; a symlink is not a shorter real
+path. Do not relax the production socket checks for CI.
 
 A source check is not a compile result. A cross-built executable is not a native
 execution result, and a local run cannot establish missing Windows/macOS hosts,

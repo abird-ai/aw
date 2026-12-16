@@ -936,10 +936,17 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let temp = Temp(
-            std::env::temp_dir().join(format!("aw-resume-native-{}", random_token().unwrap())),
-        );
-        aw_platform::ensure_private_dir(&temp.0).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        // Leave room for the Nix shell's TMPDIR in the 100-byte socket path.
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("aw-{}", &random_token().unwrap()[..24]));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let temp = Temp(path);
         let uid = aw_client::local::effective_uid().unwrap();
         let actor = PrincipalId::new(format!("unix:{uid}")).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1031,7 +1038,7 @@ mod tests {
             attach(&app, &agent);
         }
         // Exercise the actual framed socket and SDK capability negotiation.
-        let socket = temp.0.join("owner.sock");
+        let socket = temp.0.join("s");
         let bound = BoundSocket::bind(&socket).unwrap();
         let server = tokio::spawn(serve(app.clone(), bound, LocalControlOptions::default()));
         let mut client = aw_client::Client::connect(&socket).await.unwrap();
