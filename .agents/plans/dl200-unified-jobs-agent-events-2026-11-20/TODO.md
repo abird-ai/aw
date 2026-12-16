@@ -2,44 +2,75 @@
 
 Base: `f035a00031b8f5879f4d77f3fd14bfe02b89305c`
 
-Status (2026-12-14): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phases 3–7 underway locally.**
+Status (2026-12-15): **R6 sealed and promoted. Phase 0B and scoped 1–2 published. Phase 4 qualified locally. Phases 3, 5–6 and 7 remain partial.**
 
 - **3:** Retained Git history baselines, exact recovery and abandonment
   (`72009f9a`) and opt-in foreground native Graphs on approved Git roots.
-  Semantic driver upgrades, exact hazard attribution and protected
-  source View selection are covered below. Broader dispatch, binding
-  changes, protected restore and Vault work remain. Strong containment,
-  production approval and Project retention issuance are not implied.
+  Native Turn reconciliation covers mixed direct and Graph calls over
+  named Git roots. Fixed Process-only, mixed and Graph routes share
+  the Host Git checks and original Process recovery owner. For those
+  Runs use `source-turn-reconcile` after release, not the native-only
+  command. A Host can finish a missed Process release from recorded
+  quiescence only. No general shell or containment approval.
+  Configured mutations keep the Actor's original writer epoch. Settled
+  requests recheck disclosure. Git resume checks publication authority
+  when reclaiming the operation, before physical approval. Writer transfer
+  and lower source limits do not discard cleanup evidence.
+  Taskless history import can inherit the current View-only ACL across
+  the same owner's Projects in one Domain. Provider-free Vault maintenance
+  covers redacted metadata, withdrawal and receipt replay. Live Git
+  retention can be verified under the original captured-restore policy.
+  Broader audiences, dispatch and structural changes remain. No production
+  containment, cleanup approval or Project retention issuance is implied.
 - **4:** Fixed-cut pages, ancestor rechecks, repair catch-up and bounded
-  shared disclosure (`865e2564`) are qualified in the scopes below. Positive
-  finite `jobs_get` still waits for settlement, unlike R6's revision rule.
-  Resolve that contract before changing either implementation or SPEC.
+  shared disclosure (`865e2564`) are qualified in the scopes below.
+  Native status and versioned reads now share disclosure checks
+  (`297f651f`). Local changes recheck active principals, scope mixed
+  cursors to the caller and writer, retain exact child and tree ordering
+  keys, and recover keyed group creation.
+  Native `jobs_get` compares the owning Agent, Process or Graph revision
+  per §§6, 12 and 27.2. Snapshot comparisons remain independent.
 - **5–6:** Atomic native binding (`d1c60f64`) and explicit ABI 3 Tool/gate
   dispatch (`68c05049`) reuse the original Agent and Process. Hosts can
   supervise Handler loss, pull Agent Views and publish typed mixed offers
-  including semantic status. Scoped releases include Prompt narrowing,
-  a journaled native Read, run-local model selection, typed Event pages,
+  including semantic status. Local hosts can replace typed definitions
+  atomically or explicitly restart a retired Process, retaining the exact
+  inert keys in a mixed offer. Handler reattachment and fresh authority
+  remain separate. Native Actions support bounded typed completions and
+  one host-approved current-Agent Send. The original receipt verifies
+  the supplied Action identity without a live registry or runtime.
+  ABI 3 Actions support typed inputs and results. Explicit Tool views
+  reach Process gates and Actions. Scoped releases include Prompt
+  narrowing, a journaled native Read, run-local model selection, typed Event pages,
   keyed publication, UI and one Process stop. No general Tool dispatch
   or Process launch grant. Stock CLI ABI 3 remains discovery-only.
   Per-Agent durable State needs a storage decision; registered
   keys and process-local values are not durable CAS.
 - **7:** Model Send has no mode; only Send advances to interface 2.
-  See the cutover evidence below. Keep accepted Input provenance,
-  translated subscriptions, finite Job wakes, lower custody and historical
-  recovery. No schema contraction, pause conversion or dotlink repin.
+  Same-Turn steer and interrupt use host Inputs, not a Jobs grant.
+  Rust, stdio and MachineLink share the public Actor receipt projection.
+  Bound observations no longer reread unfiltered Queue or Notice facts.
+  The full CLI and inline UI use Project-scoped Agent discovery and
+  canonical snapshots. SQLite title edits use the selected Agent's
+  revision and authority. Preserve private history and v1 prompt locators.
+  Only live source rules translate; old native cursors skip pre-cutover
+  revisions. Replacement retires the wake. Identical Result/Settled Input
+  keys coalesce in both scan orders. New viewers need coverage of accepted
+  Inputs independently of committed history.
+  Preserve accepted Inputs, still-live translations, finite Job wakes,
+  lower custody and historical recovery. No schema contraction, pause
+  conversion or dotlink repin.
 
-**Owner-priority checkpoint (2026-12-10):** 37/43 entries checked. Resume
-this work after Workspace views; the wider harness is paused. Reconcile the
-six open rows against the actual later source and the [10 December
-handoff](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first) before implementing.
-Finish Phase 3 source-aware execution, physical recovery/retention, protected
-restore and Vault custody; Phase 4 ancestor-fenced Job traversal/disclosure;
-Phases 5–6 remaining typed leaves/dynamic Process using the existing registry
-and HP-6 contracts; Phase 7 proven compatibility retirement. Reuse qualified
-Git derivation, source/owner grants, shared Process, Jobs timeline, typed
-Control and exact receipts. The two overlapping verification entries are not
-new engines. No duplicated registry/runtime, unsafe generic credential
-projection, new schema, or thaw of generic mount/config-v13 work by implication.
+**Current scope (2026-12-15):** 39/43 entries checked. Three implementation
+rows and the overlapping Phase 3 verification row remain partial. The wider
+harness stays paused. See the [owner order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#103-following-priority--dl-200-r6)
+and the scoped results below.
+Finish source-aware execution, physical recovery/retention, protected
+restore and Vault custody (3), typed leaves and dynamic Process (5–6),
+then proven compatibility retirement (7). Reuse qualified Git derivation,
+source/owner grants, the shared Process, Jobs timeline, typed Control,
+registry, HP-6 contracts and exact receipts. No duplicate runtime, generic
+credential projection, new schema or thaw of mount/config-v13.
 
 Historical Phase 3 checkpoint: manifest-preserving private manual context transfer (local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
 
@@ -476,6 +507,176 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       contraction remains Phase 7 after cross-version drain/restart proof.
 - [~] **Phase 3 UNDERWAY** — one durable DriverKey and shared Prepared/ExternalEvidence contracts
       for bounded SourceSet capture/restore, checkpoint constructors and driver recovery.
+  - **[Agent creation after writer transfer](../../docs/SDK.md#creation-after-writer-transfer) (§§17.1, 25.3, 28.3):**
+    Stdio and Control retain the origin Actor epoch through provider
+    selection. Fresh publication checks origin View and writer. Initial
+    task custody also pins the independent destination writer. Activation
+    rechecks both before worker registration, including on exact retry.
+    A stale binding could read publication without waking the child.
+    19 focused tests and service-only Host passed, including transfer
+    away and back, revoked origin, rejection after preparation, lost
+    replies and one initial Input. No new receipt, grant or wire field.
+  - **[Sandbox change Events](../../docs/SDK.md#observe-sandbox-changes) (§§25.4, 26.1–2, 26.5–6):**
+    Effective binding changes, settled write-capable effects, close and
+    retained binding release emit redacted invalidations in their owning
+    transactions. No Agent fanout or duplicate on replay. Exact reads
+    check current Project visibility and local placement. Bound Host
+    markers keep origin-scoped checkpoints. Durable Sandbox routing
+    needs a migration decision; no storage, grant or wire change.
+    19 focused tests and service-only Host passed, including Git/stdio
+    recovery after Unknown, direct and Graph paths, closed retention,
+    revocation, hidden moves and visible remote refusal.
+  - **[Logical Checkpoint and Sandbox changes](../../docs/SDK.md#create-or-retire-a-checkpoint-and-close-a-sandbox) (§§17.1, 18.4, 18.7, 25.4):**
+    Bound Rust Host and stdio share history-only or empty Auto creation,
+    retirement and quiescent close. The original transaction now checks
+    origin View for other targets and for receipt disclosure.
+    A fresh request needs the original writer; an exact retry after
+    transfer returned the original Checkpoint and current tombstones.
+    15 focused tests and service-only Host passed, including revoked
+    View, delegated Manage, revision conflicts and configured Git/stdio.
+    No new physical operation, grant, storage or wire change.
+  - **[Recorded Process release](../../docs/SDK.md#release-a-recorded-process-effect):**
+    one exact claim, no inspector. After owner loss, direct release left
+    the Queue Accepted. A reaped Graph Process without proof stayed fenced
+    until independent recovery. Wrong selectors and a former viewer were
+    refused. Five focused Linux tests and scoped fmt/diff passed.
+  - **Offline source Runs (§§25.4, 25.11):** [source-turn-reconcile](../../docs/CLI.md#reconcile-a-process-capable-source-turn)
+    delegates to the original Store owner. No fallback from native-only
+    recovery or substitute for an effect release. The cold product Store
+    replayed direct and mixed Process dispositions and reconciled Graphs
+    after independent recovery or no-spawn. A former viewer was refused.
+    On native Runs both commands refused an unresolved write and replayed
+    one another’s disposition. Four focused Linux tests and scoped
+    fmt/diff passed. No CLI Process launch or physical inspection.
+  - **Live retention (§18.7):** [checkpoint-verify](../../docs/CLI.md#verify-a-live-git-checkpoint)
+    checks a live captured set under the same restore authority, without
+    preparing a candidate. Missing blob and missing ref each reported
+    damage without repair. The intact set verified with the destination
+    empty and index unchanged. Incomplete or substituted named approvals
+    failed. Retirement during inspection prevented returning a stale
+    result. Inconclusive checks are errors, not damage or cleanup grants.
+    Locked/offline Linux: 8/8 focused tests passed. Scoped fmt/diff passed.
+  - **Vault custody (§§25.5, 28.10):** [explicit maintenance](../../docs/CLI.md#maintain-vault-bindings-without-a-provider)
+    on the original local Actor lists redacted bindings, recovers prior
+    receipts and admits only removal. With provider files offline, stdio
+    replayed an attachment, refused replacement and withdrew the binding.
+    The original writer check survived failover; closed-Agent removal
+    advanced the revision once. A live Process received two broker replies,
+    then EOF after withdrawal and regrant of the same entry. Replaying the
+    withdrawal left the new grant intact. No new launch or projection kind.
+    Locked/offline Linux: 9 passed; the stdio fixture initially retained
+    the old Store through cloned tool routers. With fresh slots per host,
+    that test passed on rerun (10/10 total). Scoped fmt/diff passed.
+  - **Protected history import (§§18.6, 19.3):** [explicit viewer inheritance](../../docs/CLI.md#import-checkpoint-history-into-an-empty-sandbox)
+    checks the full current direct ACL before pinning the empty root and
+    again at publication. Adding Submit between checks prevented publication.
+    Stdio inherited a group added after capture, retained its independent
+    View after source withdrawal, and replayed without the root. A bare
+    Project port could not replay the import. No task or Sandbox grant.
+    Locked/offline Linux: 7/7 passed, including private task recovery,
+    protected history and metadata. Scoped fmt/diff passed.
+  - **Structural recovery (§§17.1, 25.4):** Git restore, Sandbox creation,
+    derivation, attachment and replacement check the original writer,
+    destination and full source limit in the reclaim transaction before
+    physical approval. Inspection and authorized cleanup remain distinct.
+    Wrong layouts and lowered limits preserved the original hazards;
+    writer transfer blocked attachment recovery and replacement continuation
+    before opening policy, not exact cleanup of intact candidates.
+    Locked/offline Linux: 6/6 passed (Store, Host, stdio and offline CLI).
+  - **Named Git Process dispatch and recovery (§25.4):** the registered
+    Process can run alone or alongside native peers with the same Git
+    fence. The Actor fixture used read-only `docs` under a writable
+    binding maximum, wrote only in `code` and refused activation without
+    the sibling. A reaped Graph Process with missing proof retained both
+    scopes. Incomplete and substituted checkout approvals failed; exact
+    Git pins plus independent quiescence allowed settlement without a new
+    execution approval. Recorded direct and node releases replayed without
+    the driver. The original Turn and next pending Input survived.
+    Locked/offline Linux: 5/5 passed (one Actor lifecycle, two Host
+    handoff/receipt and two native stdio tests). Scoped fmt/diff passed.
+    Fixed builtin fixture only; no general Process policy or CLI launch.
+  - **Native Graph Run recovery:** `native-turn-reconcile` checks the
+    original constructor, not just which nodes ran. Direct and node claims
+    share one transaction-local snapshot of the complete versioned layout.
+    A missing release blocks disposition unless exact claim-gated no-start
+    holds. No new effect, grant, receipt format or physical proof.
+    In `tests/native_source_rpc.rs` the named Git fixture lost the owner
+    after two Graph reads, a skipped write and an unresolved direct write.
+    The read-only sibling stayed fenced; partial approval and premature
+    reconciliation failed. Exact recovery then accounted for three claims
+    and one no-start, preserved the Turn and unknown provider outcome,
+    replayed without changes and ran only the next pending Input.
+    Locked/offline Linux: 9/9 passed (one Actor lifecycle, three native
+    stdio/maintenance, three Host Process/restore and two Store barrier
+    and effect tests). Scoped rustfmt and diff checks passed.
+  - **Configured source transports (§17.1):** stdio Sandbox creation,
+    derivation, close, attach, replace, release and checkpoint creation
+    and restore carry the bound Project writer into Store admission.
+    Capture also rechecks the live epoch through publication. Settled
+    requests survive failover under current disclosure. Replaying
+    retention cleanup still requires matching approval but skips Git.
+    All 12 focused fixtures passed, including writer transfer after Git
+    capture and explicit recovery of original custody.
+  - **Git recovery preflight (§17.1):** configured capture, restore and
+    Sandbox construction refuse a missing local writer before opening
+    private policy. Restore and construction cannot publish across a writer
+    epoch change. The current writer can still reconcile the original
+    unpublished candidate with exact approval. 11 focused tests passed,
+    including real Git, stdio, failover and recovery after restart.
+  - **Checkpoint retirement (§18.7):** fresh retirement and new tombstone
+    acknowledgements require the source writer. Exact replay rechecks
+    Manage and the live Project, not the writer. Configured Git cleanup
+    checks eligibility before opening approval and rechecks the original
+    set and writer before release. Writer transfer invalidated the old
+    stdio port even after return. Locked/offline: 9 Store, Host and CLI
+    tests passed, including Git recovery and configured maintenance.
+  - **Signing Vault (§§17.1, 28.10):** fresh attachments check Store
+    ownership, Manage, revision, writer, Project and lifecycle before
+    entry lookup and again at publication. A writer transfer away and
+    back invalidates the stdio port for changes, not authorized receipt
+    replay. Closed-Agent removal remains available. `job-3702-838`:
+    5 Store, CLI and Host tests passed, including Git and Process custody.
+  - **Sandbox setter preflight (§17.1):** reject impossible offline
+    attach, replace and recovery requests before private policy. Keyed
+    setter misses check the requested layout and retained leases. Only
+    approval supplies an offline anchor and CAS, even on settled replay.
+    Shared caller checks reuse the authenticated user in one snapshot.
+    Locked/offline: 13 focused tests passed; both Git and stdio cases
+    passed again after removing redundant caller and snapshot reads.
+  - **Git policy preflight:** after a replay miss, CLI/stdio check the
+    destination writer before opening private approval. Restore reuses
+    the live checkpoint and history audience checks; derivation checks
+    the complete quiescent parent and source leases. An empty parent and
+    transferred writer were refused despite a missing approval file.
+    Exact published restore and derivation still replayed without the
+    writer, file or driver. Archived source refused fresh preflight.
+    Locked/offline `job-3702-631`: 12 passed (3 CLI, 1 maintenance
+    stdio, 7 Store, 1 Git Host). No additional physical authority.
+  - **14 December, lower source limit after restart:** Sandbox creation,
+    derivation and attachment publication use the current whole-layout cap.
+    Exact restore compares retained evidence under the hard bound; failed
+    revalidation returns the live claim to Unknown. Reopening at 2 → 1
+    refused a second binding without changing its sibling; the original
+    claim published at 2. The same limited owner refused a two-source
+    versioned restore before physical inspection and then abandoned it
+    under exact approval. Locked/offline `job-3702-338`: 12 Store tests
+    and the local Git Host lifecycle passed, plus workspace format and
+    scoped diff. No new driver, cleanup authority or containment claim.
+  - **14 December, Project withdrawal and exact offline recovery:** share
+    the canonical user-backed Project check across Sandbox and Agent
+    construction. Capture, grant use and restore recheck the live Project;
+    an archived source cannot publish a cross-Project restore after preflight.
+    An unavailable Project blocks signing and attachment, redacts stale
+    Vault entries and still permits authorized removal. Sandbox get/list
+    read authority and bindings in one snapshot.
+    Offline recovery no longer catches arbitrary conflicts. Only a matching
+    Prepared/Unknown receipt proceeds to inspection; missing, changed and
+    rejected requests stop. Applied results still require disclosure.
+    Attach/replace reads its semantic revision and anchor before replay.
+    Locked/offline `job-3702-268`: 22 Store, 1 Git Host, 3 CLI and 3
+    native-source stdio tests passed; one SQLite opt-in deferred. Store
+    Clippy passed. The log ended during CLI Clippy; no combined success
+    claimed. These results precede the lowered-limit follow-up.
   - **13 December, stdio signing Vault:** the SQLite opener supplies
     the original native root to the selected port. Broker selection
     checks the exact Actor, writer, Store and provider before publication;
@@ -2237,15 +2438,19 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       activation/local binding RPCs, provider-authorized Vault entry metadata,
       independent source identity metadata and explicit local signing broker,
       offline Git capture/restore/exact
-      recovery/abandonment and narrow offline checkpoint/closed Sandbox
-      retention reconciliation, standalone Git derivation and retained-version
+      recovery/abandonment, live Git retention verification and narrow
+      retired checkpoint/closed Sandbox reconciliation, standalone Git derivation and retained-version
       baseline construction/recovery/abandonment and unused-Sandbox
       attachment/recovery/abandonment, replacement/recovery/continuation
       and exact named/final-source release, plus authenticated Git source setter
       and isolated held-Agent managed attachment/replacement/partial/final release
       and protected empty-layout reattachment are landed; do not repeat.
-      Remaining Vault production Process dispatch, raw credential projection and broader/interactive broker contracts, broader provider-specific protected metadata/Views, general physical retention authority/Project retention-admin authorization,
-      cross-Domain or non-private cross-Project empty-baseline restore, broader source capture/restore authority,
+      Vault maintenance does not require provider activation. Production
+      Process dispatch needs an approved consumer, containment, output
+      policy and live grants. Raw credentials and interactive brokers
+      are outside this signing profile and remain unauthorized.
+      Broader provider-specific protected metadata/Views, general physical retention authority/Project retention-admin authorization,
+      cross-Domain or broader-than-View cross-Project restore, custom import ACLs, broader source capture/restore authority,
       ambiguous/non-exact or changed-binding cleanup and remaining Sandbox/Vault host RPCs held.
       See [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md) §5 and CURRENT_HANDOFF for next cuts, limitations and acceptance. Schema v62.
       Last independently verified published AW main `0f9807f4`, dotlink main
@@ -2367,9 +2572,113 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **2026-12-11, SourceDriver maintenance after cold reopen:** reopened the same private Store under `owner.lock` with freshly registered compatible driver definitions. An unresolved source mutation had no enumerable driver pins, yet the Store refused both replacement and removal of an unrelated driver. Recovery with a different request ID failed. Only after the original set/request was recovered and explicitly settled did removal succeed at the unchanged registry revision. Maintenance, complete-set barrier and incompatible-binding restart tests passed 1/1 each; strict Store all-target Clippy and scoped format/diff passed. Store/registry qualification only: no driver effect replay, production proof of physical settlement, or new maintenance authority.
   - **Source Turn recovery with the Queue vault offline (#137):** after exclusive Store reopen, `reconcile_native_turn` verified the original journaled but unclaimed read. With the original master key offline, cleanup returned `Error::Io(_)`, but the Queue was already `Inspected` and a parked local status reader saw the Agent revision advance once. No replacement key appeared; the ciphertext remained. After restoring the key, exact reconciliation unlinked that item with `changed=false`. The immutable failed Turn, sibling pending Input, Sandbox and Git index remained intact. The shared `reconcile_source_turn` path signals only after a changed commit and opens existing custody only for cleanup. `job-3914-1620`, `DL200_RECOVERED_SOURCE_CUSTODY_EXIT=0`: 3/3 locked/offline (original source Actor lifecycle, staged Input Send/wake, offline Notice ACK); strict Store all-feature/all-target and CLI library/tests Clippy, scoped format/diff. The missing-key fault was exercised for the native read, not all Process or Graph effects. No new recovery authority, cross-process wake, physical containment proof or effect replay.
   - **Grouped source recovery (#119, `d5d92d62`):** `job-3914-1500` exited 0; 13/13 locked/offline tests passed. Four Git fixtures covered exact clean/dirty capture (including gitlinks), restoring the captured tree without exposing the synthetic HEAD, and reconciling an interrupted derive without replay. Seven Store tests covered checkpoint capture/restore/restart (4), named construction dependencies, complete-set mutation barriers and exclusive driver maintenance with unresolved custody. Both private stdio fixtures passed: configured construction/retention and, with `sqlite3` and explicit `--ignored`, recovery/abandonment of the original encrypted empty-baseline task. Strict Clippy passed for the Git source driver, Store and CLI stdio test. No production code changed. This qualifies local recovery under the existing approvals, not broader source-bearing/cross-Domain authority, Project retirement grants, Vault dispatch or physical containment.
-- [~] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
+- [x] **Phase 4** — Jobs consume the store-local position/cursor/projection helpers with
       their own high-water and ancestor-fenced tree traversal.
-  - **14 December, Job read authority (§§6, 24.5, 25.1):** native
+  - **Agent state after failover (§§17.1, 28.4–8):** bound edits, admission,
+    ACL changes and close require the origin Actor's original writer epoch,
+    independently of target authority. Returning the writer no longer revives
+    a stale stdio port. Transfer during routed close left the request ID
+    unused; settled replay still checks current View. 10 focused Store,
+    Host, CLI and attached Control tests passed.
+  - **Graph continuations (§5.4):** direct Agent and Turn child pages
+    verify the original host publication before treating a missing Job
+    as retired. An empty replacement manager on the same Session and
+    branch had returned false EOF. Actual expiry skipped the remaining
+    Nodes and reached the next Graph at the original cut. Locked/offline:
+    57 adapter, 8 journaled/attached CLI and 6 Store tests passed,
+    including hidden-ancestor pruning and registration changes.
+  - **Staged Input permissions (§§15.7, 28.9):** reuse current target
+    permissions and Turn bounds across each batch, never across transactions.
+    Mixed Send required Submit alongside Control; losing group Manage blocked
+    deletion and publication of another user's draft despite retained View.
+    Locked/offline: 5 Store and 5 CLI tests passed.
+  - **Staged Send after View withdrawal (§§15.7, 28.9):** live binding,
+    publication and receipt reads still require current access. The
+    original owner can settle an unpublished control against its exact
+    locator and selection without disclosing it. Regrant exposed the
+    original Unknown, not a retry. Closing blocked a bound follow-up
+    without consuming either draft or adding a Queue item.
+    Locked/offline: 4 Store and 3 CLI integration tests passed.
+  - **Child and tree cursors (§5.4):** direct Agent/Turn and tree pages
+    resume by publication descending, canonical ref ascending. The sealed
+    key pairs the publication with the original finite reservation or
+    delegation admission. Resolve refs independently of the last row's
+    exposure projection and View. Recheck each ancestor's exact edge and
+    View; prune the hidden subtree. Resuming inside a Graph still requires
+    that exact publication. Store row seals are 70 characters for children
+    and 156 for Agent trees; the public cursor limit stays 512.
+    Locked/offline `job-3702-650`: 50 passed (15 Store unit, 20 Store
+    integration, 11 adapter, 4 journaled Jobs). Covered equal-position
+    merge and boundary comparisons, missing projections, revoked ancestors,
+    restore and late admission. Actual creation/publication commits remain
+    distinct; no invented log entries or legacy Turn reconstruction.
+  - **14 December, Jobs disclosure and mixed cursors (§§5.4, 24.2–7):**
+    - Recheck the active Domain user principal for Agent access and
+      inherited HistoryGrant disclosure, including group paths. Seal the
+      same live group revision that authorized the reader. Project role,
+      roster and harness authority stay separate; no enrollment on read.
+      Bound the shared manifest frontier when scheduling nodes, deduplicate
+      pending work and reuse prepared statements through the walk.
+    - The native finite reservation seek now filters each owning Agent
+      under the same snapshot as the caller. Mixed rows check the exact
+      Project and owner, not merely View on the projected Session. The
+      Agent-position lookup checks the original ref in that snapshot.
+    - Mixed-root cursors retain the publication position and exact
+      Project-relative canonical ref, fixed-width and encrypted. Seek
+      position descending, ref ascending, with the original Store cut,
+      caller View and optional admitted writer epoch. No cursor adoption
+      after caller revoke/regrant or writer transfer. Distinct raw seeks
+      still order by reservation. Actual publications have unique
+      positions; no synthetic tied commits, schema change or legacy
+      Turn reconstruction.
+    - Locked/offline: after fixing a missing test trait import, 55
+      Store unit and 28 integration tests passed, including rebuild
+      catch-up, ancestor withdrawal and the 4,097-fact manifest. Kept
+      Project membership separate from Agent View; the overlapping
+      rerun passed 18 Store unit, 4 integration and 2 CLI library tests.
+      Five of six journaled Jobs cases passed. The original padded
+      root key put a row plus continuation over 512 bytes. Encode the
+      Turn number with its decimal width instead of padding a third
+      handle. No increase to the output budget.
+      Corrected focused rerun (`job-3702-455`): 7/7 passed (4 Store,
+      1 CLI library, 2 journaled Jobs), including the 512-byte listing
+      and foreign-manager continuation. Workspace formatting and scoped
+      diff passed. No full workspace rerun for this change.
+  - **Group creation and Domain authority (§§17.1, 24.6):** native
+    [`group_create_host`](../../docs/SDK.md#recover-a-group-after-a-lost-reply)
+    binds the stable caller and envelope ID to one indexed creation fact.
+    Compare exact Domain, name and user-ref set before fresh admission.
+    Replay returns only the original principal, even after deletion, or
+    `None` after disclosure loss. New group writes require Domain authority.
+    Principal/group lookups no longer enroll callers; default provisioning
+    cannot reactivate revoked membership. The unkeyed local constructor
+    can bootstrap the first Domain in the same transaction on an empty
+    Store without a selector. No new schema, transport, group Event API
+    or replay guarantee for that adapter.
+    Initial locked/offline `cargo test -p aw-store --all-features --lib
+    --test resources --no-fail-fast -j 2`: 374 library and 33 resource
+    passes, six Turn history failures on first-use creation. After the
+    bootstrap fix, 51 affected tests passed: 44 Store library, 4 resource
+    and 3 CLI library cases. Includes all six regressions, Store reopen,
+    revocation and quorum loss. Strict Store Clippy (`--all-features
+    --all-targets -- -D warnings`), workspace format and scoped diff passed.
+    No full workspace rerun for this change.
+  - **14 December, pending Job disclosure (§§6, 24.5):** device and
+    OIDC binding changes, applied identity snapshots and Workspace
+    archive signal the existing local Store wake after commit. Compare
+    origin and target independently; reuse the same View and harness
+    check for identical refs and the same ceiling for identical Sessions
+    within a read. No cache across transactions or Agent revision fanout.
+    Linking OIDC and archiving the origin Workspace each woke a parked
+    cross-Agent read with `Stale`. The archive hid the target harness;
+    a source requester's device change invalidated a retained Turn
+    version. Repeating verification sent no wake. Locked/offline
+    `cargo test -p aw-store --all-features --lib --test resources`
+    with observation, OIDC, auth session, harness binding and replica
+    identity filters: 14 passed. Strict Store Clippy (`--all-features
+    --all-targets -- -D warnings`), format and scoped diff passed.
+    No cross-process wake or finite-wait change.
+  - **14 December, Job read authority (`297f651f`, #186, §§6, 24.5, 25.1):** native
     Agent/Turn status and versioned reads share one Store projection.
     Group withdrawal woke both pending readers and denied access without
     advancing Agent rev. No owner Queue details for a group viewer.
@@ -2461,15 +2770,26 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     pager retained; no guessed legacy Turn, cursor or finite-wait change.
   - **2026-12-11, mixed-root publication order:** fixed-cut `jobs_list` pages rank a finite Job by its original publication commit, not its earlier reservation. Root/child queries use the same bounded first-closure probe. An old cursor omitted the late publication; fresh one-row pages returned Job → intervening Agent → original Agent. The separate raw Store seek retains reservation order. Current View, foreign manager, writer and Store generation fences remain. Locked/offline: mixed Store 3/3, exposure 12/12, Agent tree 4/4 (including hidden parent with directly visible grandchild), children 17/17, Turn tree 2/2, journaled foreign-manager consumer 1/1; strict Store all-target Clippy and scoped format/diff passed. No schema change or cross-store traversal. This does not close the rebuild/swap or all Phase 4 gates.
   - **2026-12-11, Agent exposure rebuild/swap:** compare the private replacement and projection in one read transaction. The final immediate transaction accepts it only for the same Store/restore generation and commit tail; a newer tail makes it recompute from the original Agent owner before replacing any rows. The Store fixture created a third Agent and published a previously reserved finite Job after the two-Agent snapshot. Both remained at their original positions, the earlier Agent state and finite exposure survived, and repair emitted no commit. Final interleaving 1/1, exposure suite 12/12, mixed Store pages 3/3 (including restored-generation cursor refusal), named backup fixture 1/1, strict Store Clippy and scoped format/diff passed. No new index, generation table or online service. This qualifies the Agent projection swap, not every Phase 4 surface.
-  - **2026-12-11, finite wait contract (open design decision):** SPEC §§6/27.2 require a native `rev` change to end `jobs_get`. Shipping native Process/Graph `jobs_get` waits for exact root/node settlement or deadline, even with a stale `rev`; journal uncertainty stops observation without asserting settlement. `jobs_read` waits for bytes/EOF. Six native tests passed (settlement, node independence, observer cancellation, bytes/EOF without ACK, unknown journal, status/tail grants). Attached SDK/MCP uses a different `after` token: its finite-root fixture passed 1/1, returning `unchanged` after a native sequence bump and `stale` after manager re-registration. Corrected the SDK comparison table. No runtime or sealed-spec change; an explicit compatibility decision is still needed before changing native waits or closing this gate.
+  - **Native revision waits (§§6, 12, 27.2):** model `rev` selects
+    compact status from the original Agent (including Turns), Process
+    or Graph owner. Compare after subscribing; recheck the original
+    registration, grant and disclosure before release. Both transitions
+    and control reservations signal the Job watch. Output alone does not
+    advance rev. Without `rev`, finite waits still observe settlement;
+    journal uncertainty returns promptly. Snapshot `after` compares
+    visible data, not native control reservations.
+    Locked/offline: 27 focused tests passed, including a running Process
+    woken by stdin alone, a stale Graph revision, journaled Turn status,
+    group withdrawal, cancellation, and unchanged attached SDK/MCP status.
+    Scoped formatting and diff checks passed.
   - **2026-12-11, Graph construction under node ownership:** direct `batch`, operation routing and the original `JobHost` Graph preparation all reject inherited node contexts. The actual node context could not prepare another Graph while a descendant held its lease or after the node settled; a retained context is not independent admission. Standalone Process work still held the scope until terminal. The journaled CLI fixture ran a Graph Agent and its depth-two child under one budget without advertising `batch` to either; after settlement a separate parent Turn ran its own read Graph. The positive case is the already-authorized parent, not a new grant to a child. Five named local fixtures passed, strict adapter/CLI Clippy and scoped format/diff passed. No new manager, grant, scope, or wait semantics.
   - **2026-12-11, inherited Turn without ghost Jobs:** the journaled source published a real two-node read Graph, then forked sealed history. The source could page its original Graph and Node. The group viewer could read the same immutable fact through destination `t:1` without source attribution; both children and tree were empty. The source cursor did not work at the destination, direct source traversal was denied, and neither node’s output was read or acknowledged. Extended sealed-timeline and local Turn-tree fixtures 2/2, strict CLI test Clippy and scoped format/diff passed. Qualification only; no reader, runtime or grant change.
-  - **2026-12-11, conditional Agent observation:** native Agent/Turn `jobs_get` uses `get_snapshot` → Host `status_snapshot` → Store `observation_watch`, not the router’s numeric revision wait. An edit committed after subscription but before the first authorized read returned immediately on that read. The Session/branch title setter now signals the same Store watch after commit; an already parked comparison returned the edited title before its 30s deadline. Revoking View while parked denied the reread; regrant did not revive the old version. Full journaled Jobs target at `7d2b480`: 22 passed/1 existing ignore. After the fix: Store conditional comparison, journaled Turn consumer and separate numeric revision waiter passed 1/1 each; strict Store all-target Clippy and scoped format/diff passed. No polling, extra notifier, output grant or native finite-wait change. Other processes may still require the deadline reread.
+  - **2026-12-11, conditional Agent observation:** native Agent/Turn `jobs_get` with `after` uses `get_snapshot` → Host `status_snapshot` → Store `observation_watch`. An edit committed after subscription but before the first authorized read returned immediately on that read. The Session/branch title setter now signals the same Store watch after commit; an already parked comparison returned the edited title before its 30s deadline. Revoking View while parked denied the reread; regrant did not revive the old version. Full journaled Jobs target at `7d2b480`: 22 passed/1 existing ignore. After the fix: Store conditional comparison, journaled Turn consumer and separate numeric revision waiter passed 1/1 each; strict Store all-target Clippy and scoped format/diff passed. No polling, extra notifier, output grant or native finite-wait change. Other processes may still require the deadline reread.
   - **2026-12-11, Store-local tree traversal:** two independent Stores each published a Graph under Turn 1 for the same principal and filesystem root. The router refused the other Store's live manager; the peer's canonical Turn was unavailable locally, and neither Store accepted the other's tree cursor. The peer resumed its own cursor at the original node without reading or acknowledging output. The fixture checks canonical Graph provenance separately from the local `j:…/n:1` display ref. Journaled Jobs: 22 passed by default; the separately built SDK consumer passed the 23rd (lost-ACK binary copy) explicitly. Original Store delegated-edge proof 1/1, strict Jobs test Clippy and scoped format/diff passed. No runtime change, federation or change to finite wait behavior.
   - **2026-12-11, staged Input Send wakes Agent status:** a parked status reader timed out at the fixture's three-second bound even though the follow-up Send had committed. Signal the existing Store watch after the queue, Agent revision and Applied receipt commit together. The same reader then saw queued count 0 → 1 and one revision increment, with no active Turn. An already prepared competing Send could not enqueue another item. Staged input replay, conditional observation, journaled Jobs branch/Turn attribution and uncertain host Send tests each passed 1/1; strict Store all-target Clippy and scoped format/diff passed. This does not claim execution, wake another process or change finite Job waits.
   - **Jobs tree continuation after ancestor regrant (#127):** a one-row Store page returned the parent with the grandchild next. After parent View was revoked, direct status still returned the grandchild under its own View, without a parent ref. The tree skipped to the older sibling. A new finite Job then published under that sibling; after parent View was restored, continuing from the **sibling’s** cursor returned only the oldest original Job. A fresh traversal included the restored subtree and both post-cut publications. `-1550` correctly refused an attempted sibling Turn before its original delegation was marked running; the fixture now uses the normal transition. `job-3914-1551` exited 0: Store tree 5/5, adapter tree 6/6, journaled CLI tree 1/1, strict Store test Clippy and scoped format/diff. The grant toggles ran at the Store boundary, not on a remote client. No runtime, cursor-format or access change.
   - **2026-12-11, direct Actor queue and Control status:** direct queue activity and Control mutations signal the existing Store watch after commit. A parked Turn reader saw `waiting` on its exact enqueue; a sibling claim changed the observed Agent to `blocked` without changing its queued count of two. A parked running Turn reader saw `cancelling` on the durable Prepared intent, before Runtime delivery. Reopening did not authorize applying or replaying that intent. Queue attribution, Control restart, encrypted queue restart/writer CAS and live owner cancellation each passed 1/1; strict Store all-target and CLI Jobs-test Clippy plus scoped format/diff passed. The first build lacked a fixture trait import; after three passes a missing incremental object interrupted the CLI lib build. The outstanding test and checks passed on an unchanged-code retry. No queue claim, ACK, execution, or cross-process notification is implied by waking a status reader.
-  - **2026-12-11, grouped local Jobs qualification (`081f0bd`):** 145/145 passed, none ignored: canonical model surface (1), full native `job_tools::tests` module (121), and CLI `jobs_list` target (23). The last ran with `--include-ignored` and the separately built `copy_finite` client: it resumed binary output after losing the original ACK reply. Coverage includes tree continuation after authority changes, cancelled reads without delivery credit, and uncertain Send without resubmission. Strict adapter all-target and CLI Jobs-test Clippy passed. The configured surface omits the retired Job names tested; this does not retire opt-in Host SDK model tools or settle the native finite-wait decision. Local Linux only; no production change.
+  - **2026-12-11, grouped local Jobs qualification (`081f0bd`):** 145/145 passed, none ignored: canonical model surface (1), full native `job_tools::tests` module (121), and CLI `jobs_list` target (23). The last ran with `--include-ignored` and the separately built `copy_finite` client: it resumed binary output after losing the original ACK reply. Coverage includes tree continuation after authority changes, cancelled reads without delivery credit, and uncertain Send without resubmission. Strict adapter all-target and CLI Jobs-test Clippy passed. The configured surface omits the retired Job names tested. Legacy Queue/hold installers are now test-only (`src/lib.rs`); recovery still reads their receipts. Local Linux only; no production change.
   - **2026-12-11, persisted holds (§§28.8, 28.11):** put canonical admission on hold during a Turn with an armed legacy pause. The current Turn settled normally. After cold reopen, canonical `open` did not release the legacy intent. With canonical admission held again, releasing that exact settled intent did not admit the next Actor Input or create a Prepared fact. Only after explicit canonical reopen did the same Input reach Prepared. The separate crash fixture kept an uncertain pause armed. Four Store tests passed (settled restart, uncertain restart, writer/owner release and host admission), plus strict Store all-target Clippy and scoped checks. This qualifies coexistence on Actor Input admission, not removal of either owner, a new Turn dispatch or automatic migration.
   - **2026-12-11, ordinary journal Turn admission (§28.8):** check the Agent owner's current lifecycle and admission when committing any fresh SQLite Turn, not only a Turn with a selected harness. A previously selected journal passed preflight; a later hold refused its start without changing the Agent snapshot or consuming Turn 1. Explicit reopen let the original Agent complete Turn 1. After close, another prompt made no provider call and did not consume Turn 2. Six named tests passed: retained journal, stale handle, branch Turn IDs, independent legacy pause, first Turn through shared Control, and configured native source stdio. Strict Store all-target Clippy and scoped checks passed. This is the final Turn-start fence, not a claim about earlier Prompt callbacks, Input acceptance or active Turn cancellation.
   - **2026-12-11, Actor Input acceptance and dispatch (§28.8):** the Store rechecks current admission in the same transaction as `Prepared → Accepted` and `Accepted → Dispatching`, including source-free Inputs. A hold at either transition preserved the original fact and Agent snapshot. After explicit reopen, acceptance woke a parked status reader with one new Agent revision and no active Turn. A later hold did not prevent recording `Dispatching → Unknown`; opening admission did not clear that hazard. Six named locked/offline tests passed: transition CAS/wake, cold reopen without replay, independent legacy pause, original Actor Turn, participant withdrawal and native-source stdio. Strict Store all-target Clippy and scoped checks passed. This covers durable transitions and a process-local wake, not Runtime delivery, automatic replay or cancellation of active work.
@@ -2495,6 +2815,214 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
   - **Grouped Jobs controls and custody (#121, `43ae8c8f`):** `job-3914-1513` exited 0; 28/28 locked/offline tests passed. Four Store fixtures covered cold admission without replay, Queue edits on Hold versus close, refusal to retarget a Prepared steer, and finalization preserving Unknown. The live Actor drove one original Accepted input to one Turn/receipt. All 23 `jobs_list` integration tests ran, including the separately built `copy_finite` client resuming after a lost ACK, interactive Send without duplicate bytes, exact cancellation receipts and foreign-manager traversal. Strict Clippy passed for the Store test, CLI library/Jobs target and copy client. Evidence only; native finite positive waits remain settle-only pending the compatibility decision. No new control authority, replay or Phase 4 closure.
 - [~] **Phases 5–6** — compose final typed leaf registries through one staging core;
       dynamic Extensions use the same shared Process owner.
+  - **[Bound Process Agent Views](../../docs/SDK.md#include-process-views-in-a-bound-agent-read) (§§25.7, 25.10, 28.2):**
+    One admitted Agent read, then independent approval for that public
+    snapshot. Node saw the original title across a concurrent edit.
+    Origin or target denial skipped approval. Stale handles and View
+    expiry preserved the core. No launch, new port or model disclosure.
+    11 focused tests passed; service-only Host checked without
+    `aw-extensions`.
+  - **[Attached Handler delivery](../../docs/SDK.md#poll-and-acknowledge-an-attached-handler) (§§25.7, 26.2):**
+    Native and Process executors now fence poll and explicit ACK at the
+    original Store commit. Removing a registration rolled back a fresh
+    receipt and refused an outstanding ACK. Compatible reattachment
+    preserved the pending Event; only the first accepted ACK advanced.
+    Rebaseline, restore and reopen did not revive an executor. Observed
+    Process loss refused delivery without suspending a sibling. Service
+    administration stays independent. 16 focused tests and lean
+    Process Handler Host passed. No new cursor, grant or wire change.
+  - **Native Action Input (§§17.1, 25.6):** [one approved text](../../docs/SDK.md#submit-one-agent-input-from-a-native-action)
+    goes through the original Send and ActorQueue. The same operation key
+    conflicts for a plain Send, another principal of the same user or a
+    different Extension, Action or version. Losing the callback reply
+    left one Input and one wake attempt. Regrant and Store restore did not
+    revive a pending release. Current View allowed factual replay after
+    withdrawal. A saved definition and submission verified against the
+    restored locator without a registry. The fingerprint cannot enumerate
+    names or prove callback completion. No wire, storage or authority
+    change. Five focused tests passed; both affected fixtures passed again
+    with read-only verification. Scoped fmt/diff passed.
+  - **Native Action help (§§25.6, 25.8):** [typed completions](../../docs/SDK.md#complete-a-native-action-without-invoking-it)
+    attach to the original Action, not a separate command catalog.
+    A displayed choice survived an unrelated publication, not identical
+    reinstall. UI withdrawal invalidated bound help only. Invalid choices
+    aborted the whole stage. The same Service rename choice worked only
+    while the caller had edit access. No callback during lookup,
+    automatic CLI binding or ABI change. Nine focused tests passed, plus three headless reruns.
+  - **Typed Action results (§§25.6, 25.10):** [`invoke_typed`](../../docs/SDK.md#invoke-a-pinned-abi-3-action)
+    compares the host-selected schema before disclosure and decodes under the
+    original dispatch lock. An incompatible Rust type retired the sibling too.
+    Invalid, pending, lossy or oversized JS results stopped queued work.
+    Node `counts@demo.6` needed a two-row release. Its structured summary
+    matched the earlier text peer's row IDs and total; both independently
+    salted checkpoints resumed at the same third Event. No new ABI or port.
+    After fixing TS inference, lint, the parser diagnostic and the fixture's
+    cursor comparison: 13 Rust and 19 Node tests passed, plus offline Deno
+    author checks, lean extension check and scoped fmt/diff.
+  - **Mixed restart (§§25.6, 25.10):** [the existing Process installation](../../docs/SDK.md#restart-one-retired-abi-3-member-set)
+    can stage inert definitions with callbacks. After loss, fresh describe
+    and the root revision fence protect the exact offer. A live Action pin
+    blocked publication. After release, Node `greeter@demo.2` kept the
+    original Resource, Event, ordinary Setting and State owner through one
+    Action/status update. Old UI bindings failed. Reinstalling an identical
+    Event blocked the next restart without changing the root. No migration,
+    release or replay. Locked/offline Linux: 10/10 passed including Handler
+    suspension and explicit resume; lean extension check and scoped fmt/diff passed.
+  - **Process Tool gates (§§25.6, 25.10):** [explicit Agent binding](../../docs/SDK.md#bind-abi-3-tools-agent-gates-and-views-from-a-rust-host)
+    releases one Tool view to a Prompt, proposal or result gate. Only
+    Prompt can also narrow visibility with a separate matching permit.
+    Node `scribe@demo.3` refused an ungranted Tool, hid it for one Prompt,
+    then observed one successful call and result on the same connection.
+    Revocation was effective on the next Prompt. A bare binding, foreign
+    permit, wrong view and Tool-stage restriction failed. No execution
+    grant or wire change. Locked/offline Linux: 17 Rust and 18 Node tests
+    passed; offline Deno check/lint and scoped formatting/diff passed.
+  - **Handler supervision (§25.10):** idle bytes or EOF now make the
+    shared Process unavailable. The existing reader wakes host supervision
+    even if the leader stays alive. A valid reply and the pending receipt
+    survive; busy is not loss. 14 focused tests passed, including explicit
+    restart and cancellation of the suspension wait.
+  - **VaultProvider withdrawal (§§25, 28.10):** a live provider pin
+    blocked the entire Extension update. Once idle, the provider and
+    sibling Event left in one generation. The Agent revision, grant and
+    provider key survived; reinstall required fresh authority. 6 focused
+    Core, Host and Store tests passed, including built-in isolation.
+  - **ABI 3 expiry (§25.10):** recheck the live callback chain before
+    each poll. A parked UI effect no longer resumes on the deadline;
+    the connection retires without replay. 13 focused tests passed,
+    including committed Event recovery and Handler suspension.
+  - **Native hook preflight (§25):** a ProcessHook panic escaped the
+    prepared launch. Both native preflights now turn unwinds into fixed
+    protocol errors. Process refusal releases launch pins; summary refusal
+    settles the original intent without inference. Locked/offline: 31 tests
+    passed, including payer/source withdrawal, reload and spawn fencing.
+  - **ABI 3 nested calls (§25.10):** synchronous SDK returns close the
+    context before queued microtasks. Child IDs advance across callbacks;
+    a duplicate fault no longer settles another invocation or admits queued
+    work. Locked/offline: 17 Node and 9 Rust tests passed; Deno checked
+    four modules. No protocol change or inherited grant.
+  - **[Native metadata Views](../../docs/SDK.md#include-optional-native-views) (§§24.7, 25.7):**
+    Domain, Principal and Project reads can include bounded synchronous
+    text from explicitly approved handles. One root resolution after
+    authorization, no Store lock during callbacks. Per-name failures
+    preserve the core and siblings; cancellation stops further release.
+    8 focused tests passed, including replacement, panic, size refusal,
+    Store reentry, wire and Process compatibility. Lean Core passed.
+    No roster release, wire change or model admission.
+  - **[Agent and Job Views](../../docs/SDK.md#enrich-exact-agent-and-job-reads) (§§6, 12, 25.7, 28.2):**
+    One admitted native read releases only the selected projection
+    after authorization and any wait. Plain exact Agent reads now share
+    active-source redaction with detailed reads and Jobs. No comparison
+    token, implicit result read, missing observation or stale/unchanged
+    reply reaches a callback. No change to wire, revision or wake owners.
+    19 focused tests and lean Core passed, including origin withdrawal,
+    hidden Queue, status versus answer, finite settlement and cancellation.
+  - **[Checkpoint and Sandbox reads](../../docs/SDK.md#inspect-checkpoints-and-sandboxes) (§§18.5, 25.4, 25.7):**
+    Rust Host and stdio share redacted metadata. Each read checks origin
+    View plus source Agent View or Sandbox Project authority in one Store
+    snapshot. Stdio rechecks both for approved identities; native Views
+    see only the public core. No layout, creator or protected identity
+    release, materialization, new grant or wire route. 14 focused tests
+    and service-only Host passed, including withdrawal, retired cursors,
+    exact View approval and the configured Git and stdio paths.
+  - **[Bound typed Event reads](../../docs/SDK.md#read-typed-events-from-a-bound-agent) (§§25.6–7, 26.2):**
+    The same checkpoint codec binds both origin and schema. Each Store
+    read rechecks origin View; one wait shares admission and scan budget.
+    Hidden sources skip privately. Cancellation between decoded rows
+    left the Handler receipt intact. No new wire, progress or grants.
+    16 focused tests and service-only Host passed, including origin
+    withdrawal, stale keys, replay, ordinary Control and Node releases.
+  - **[Keyed native Event publication](../../docs/SDK.md#publish-a-typed-event-from-a-bound-agent) (§§17.1, 25.6, 26.5):**
+    The bound Agent is the only source. Native payloads and Process
+    releases share the prepared publication, original operation and
+    registration fence. Reentrant serialization cannot replace the
+    selected source or key. A matching retry while busy or closing
+    returned the same ID without another wake. Cold lookup checks
+    Control and disclosure. No new wire, grant, receipt or Handler path.
+    12 focused tests and service-only Host passed, including cancellation,
+    key and data conflicts, typed readback, Control and real Node reply loss.
+  - **[Bound Vault maintenance](../../docs/SDK.md#inspect-and-withdraw-vault-bindings) (§§17.1, 25.5, 28.10):**
+    Native Host and provider-free stdio share the redacted binding
+    reader and original keyed withdrawal. The metadata guard is independent
+    of Manage and drops after Store unlock. Fresh work requires the bound
+    Actor epoch and Agent CAS. Exact replay never reapplies a removal.
+    7 focused tests and service-only Host passed: guard reentry and
+    cancellation, literal ref, origin, failover, no-op replay and cleanup
+    while held, closing and closed. Empty bindings; no provider or grant.
+  - **Typed View isolation (§25.7):** `read_included_view` catches unwinds
+    while constructing or polling the callback. An async panic after yielding
+    returned `ExecutionFailed`; the resource and sibling View stayed readable.
+    Locked/offline: 7 Core, Process and CLI tests passed, including wire bounds.
+  - **Status renderer restart (§25.10):** `install_with_status` takes
+    the exact UI declaration and host slot. Missing renderer or changed
+    ports left the original keys intact. One update replaced a reordered
+    Node offer including the renderer, Tool, Hook, View and Action.
+    The old UI key and Action binding failed; only the original slot
+    rendered the fresh text. No migration of host-owned definitions.
+    Locked/offline: five passes across four scenarios, including the
+    restart fixture with and without native UI and mixed Handler recovery.
+  - **Handler ACK after restore (§25.7):** a restored Store replayed the
+    same Event and activation number. New receipts bind Store ID and
+    restore generation; the prior ACK cannot advance the replay. Existing
+    receipts keep their IDs. Ordinary activation no longer rolls back the
+    registration or drops a pending receipt on a service, selector or
+    schema change. Poll and ACK share the same placement check.
+    Locked/offline: 4 Store and 3 Host tests passed, including placement
+    loss, compatible reinstall and independent Process Handler receipts.
+  - **Idle Process output (§25.10):** `job-3702-681` reproduced a sibling
+    Action accepting `"unsolicited"` from the previous callback's read-ahead.
+    Keep the valid first reply but retire that connection on trailing bytes.
+    Reject buffered tails at ABI 3 discovery. The shared Client checks for
+    immediately readable idle output or EOF before allocating another ID or
+    writing another top-level request. No change to nested scope or grants.
+    Locked/offline `job-3702-684`: 37 passed (11 unit, 15 Action, 3 Agent
+    members, 8 Host Handler), including partial output, original final
+    reply, restart and suspension. Boundary checks only, not a continuous
+    monitor or proof against output racing a write.
+  - **Native State contention (§25.6):** `job-3702-665` reproduced an
+    Actor blocked until the service publisher's safety timeout. Under the
+    Tool and Actor authorization locks, `NativeToolWrite` now refuses a busy
+    publisher on snapshot or exact-base CAS. The original publisher still
+    owns the value and sequence. Both journaled Writes returned before
+    release: unchanged generation/value, one model call each, interrupted
+    receipts and Accepted Inputs pending inspection, no replay. Locked/offline
+    `job-3702-668`: 23 passed (8 CLI integration, 13 Core, 2 Host), including
+    stale and successful publication, revocation and cold rebind refusal.
+    Process-local only; durable per-Agent State and migration remain open.
+  - **14 December, exact ABI 3 restart (§25.10):** a cached rejected
+    port Promise reproduced a stale `permission_denied` and a third
+    callback. The SDK now propagates only the latest request's own
+    refusal; a stale rejection ends dispatch with `unknown_outcome`.
+    `ProcessInstallation` keeps the executable offer's original typed
+    keys, declarations and weak connection identity. Confirm loss,
+    re-describe a pinned peer and publish the complete replacement with
+    one registry update. No replay, inherited releases or implicit grant.
+    The Node offer refused live/pinned replacement, reused epoch and
+    changed ports; reordered declarations restarted with a fresh Tool
+    epoch. Explicit Handler reattachment preserved the original pending
+    receipt and separate subscription. No implicit activation or ACK.
+    Local checks: `job-3702-520` passed 17 Node tests and four offline
+    Deno checks before a Handler borrow error. Owning the pin fixed it.
+    `-524` passed 10 adapter tests, then the Host fixture failed to
+    compile with a temporary descriptor. Retaining it fixed the test;
+    `-528` passed 8 Host tests, workspace format and scoped diff. No
+    automatic restart, host-bound offer migration, durable State CAS
+    or OS containment claim.
+  - **14 December, atomic native reload (§§25.6–7):** `ExtensionRegistry::update`
+    stages exact withdrawals, Tool replacements and ordinary additions for
+    one Extension at an expected root revision. Same leaf checks and one
+    publication; author callbacks still get additive access only. Caught
+    cross-namespace removal, stale root and retained native pins left the
+    original definitions intact. Replacing two Tools advanced the catalog
+    twice and root once; a retained selection blocked the second change,
+    and the previous epoch granted nothing. Reloading Event, Handler and
+    View together neither resumed nor ACKed a suspended delivery. Explicit
+    compatible activation recovered the original receipt and projection.
+    Frozen Host dependencies blocked combined Setting, Resource and Action
+    withdrawal until released. Locked/offline `job-3702-488`: 18/18 passed
+    (14 Core, 2 Store, 2 Host), workspace format and scoped diff passed.
+    No durable per-Agent State CAS/migration, driver removal, implicit
+    activation, general Tool dispatch or Process launch authority added.
   - **14 December, ABI 3 preflight:** check host-bound roles, wire
     declarations and schemas before spawning. An invalid Resource port
     and a non-compiling schema left the peer trace empty. Reuse compiled
@@ -2755,6 +3283,347 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
       semantics after proof, contract legacy cutover/provenance into normal owners, then
       sync final status/handoffs and run grouped cross-repo qualification. Normative document
       deduplication is an R6 design gate, not deferred runtime work.
+  - **[Local Agent discovery](../../docs/CLI.md#discover-local-agents) (§§24–25, 28):**
+    the full CLI replaces root `--session-list` with caller-owned Project
+    discovery and explicit Project-scoped Agent pages. Inline reads
+    recheck the selected branch without activating or switching it.
+    Agent cursors require current View; the CLI, UI and stdio share
+    one snapshot and page projection. Twelve focused tests passed
+    after correcting a fixture: a frozen non-primary Agent handle can
+    match its branch handle. Don't expose a separate raw locator or
+    rekey the ref. Includes exclusive-owner refusal, held status,
+    View filtering, pagination, branch selection, JSONL and CLI roles.
+    Private `session list/show` still serve history and exact recovery
+    clients.
+  - **[Local Agent startup](../../docs/CLI.md#start-a-local-agent-by-ref) (§§25.3, 28.11):**
+    Full local Agent, stdio and long-lived owner accept `--agent-ref`.
+    The [Store pin](../../docs/SDK.md#select-a-local-agent-for-startup)
+    requires the original owner and writer, not just View. No creation,
+    name fallback, default harness substitution or change to saved v1
+    recovery. 20 focused tests passed, including exact non-primary
+    selection, independent Actor opt-in, approved Git, archive, writer
+    turnover, held admission, native binding, Fleet and JSONL. Minimal
+    reported two unused provider helpers in `src/lib.rs`.
+  - **[Standalone MCP selection](../../docs/CLI.md#serve-an-existing-agent-over-mcp) (§§25.3, 28.11):**
+    A canonical origin needs an explicit profile. Inspect checks the
+    original startup pin without a journal handle, Actor registration
+    or driver. Driving profiles fence registration on that binding and
+    writer. 21 focused Rust tests and both loopback
+    [submission paths](../../../examples/sdk-mcp-tasks/README.md)
+    passed: non-primary origin, lost and delivered replies, sibling
+    isolation, private-pair compatibility, receipt and opaque Task
+    recovery with one fixture request per run. No attached protocol change.
+  - **[Offline Agent management](../../docs/CLI.md#change-admission-or-access-offline) (§§17.1, 28.6, 28.8, 28.11):**
+    Exact local admission and direct ACL changes use the [original receipt](../../docs/SDK.md#change-an-agent-offline),
+    Manage, writer, Agent CAS and disclosure checks. No Principal
+    registration, execution, Queue drive or legacy pause release.
+    After fixing CLI JSON parsing, 16 focused tests passed. Covered
+    Manage via group on a non-primary Agent without Session ownership,
+    self-revocation, replay, Pending custody, writer loss, HistoryGrants,
+    source refusal, stdio and Control.
+    No wire, storage or unkeyed client change.
+  - **[Group management](../../docs/CLI.md#manage-local-groups) (§§17.1, 24.6, 26):**
+    [Bound Host and offline changes](../../docs/SDK.md#change-a-group-by-principal-ref)
+    share the original Domain owner, CAS and commit facts. No enrollment,
+    name fallback, new grants, wire or schema change. Current HistoryGrants
+    block deletion even after ACL removal; retired provenance does not.
+    17 focused tests passed, including lost replies after tombstoning,
+    self-removal, exact membership Events, Domain placement, quorum loss,
+    original writer, inherited disclosure and executable commands.
+  - **[Staged Agent Inputs](../../docs/CLI.md#edit-staged-agent-inputs) (§§15, 17.1, 26, 28.9, 28.11):**
+    [Runtime-free drafts](../../docs/SDK.md#stage-inputs-without-a-runtime)
+    share metadata, encrypted reads, keyed batch add, edit/reorder and
+    selected deletion with the original owners. Fresh bound edits now
+    fence the origin epoch as well as the target writer. No redundant
+    local Queue editor found: admitted work, live Send, Control and
+    recovery still need their original paths. 21 focused tests passed,
+    including held non-primary CLI edits, creator/editor, stale CAS,
+    revocation, retries and uncertain Send. Built help and refusals passed.
+  - **[Direct and staged Send](../../docs/SDK.md#send-after-a-writer-transfer) (§§15, 17.1, 28.9, 28.11):**
+    Host, Control and stdio retain the bound origin epoch. Fresh Send
+    pins the independent recipient writer before live lookup and
+    rechecks both at admission, including encrypted steer preparation.
+    Authorized replay does not wake work. Pending child drive checks
+    the parent again at claim. 21 focused tests and service-only Host
+    passed, including independent failback, replacement Actor, stale
+    preparation, lost replies, Action and paired submissions, withdrawal
+    and Unknown custody. No new receipt, schema, wire field or grant.
+  - **[Event mutations](../../docs/SDK.md#event-mutations-after-a-writer-transfer) (§§17.1, 26.3–6):**
+    Fresh Host mutations check the original Actor and current source
+    or recipient writer. Keyed typed publication pins the source across
+    native encoding or Process preparation. Turn publication checks the
+    Run writer. Automatic selection follows receipt lookup; the stock
+    router persists the grant with the changed rule. Attached scans
+    fence the recipient writer. Replay neither notifies nor rearms.
+    23 focused tests and service-only Host passed, including independent
+    failback, grant rollback, lost replies, one-shot recovery, original
+    watches and v54 cutover. The stdio case passed again after removing
+    an unused test import. No new ledger, wire field or migration.
+  - **[Exact Turn cancellation](../../docs/SDK.md#cancel-an-exact-turn-after-a-writer-transfer) (§§9, 17.1, 27.6, 28.11):**
+    Fresh Host preparation pins the Store scope, original Actor writer
+    and independent target writer. The original Control owner rechecks
+    the exact Run, Input and authority before handing off a durable
+    intent. A transfer at that boundary left Prepared for inspection.
+    Model cancellation checks the canonical binding and any supplied
+    Agent revision at admission. No replay signal or inferred settlement.
+    22 focused tests and service-only Host passed, including independent
+    failback, restore, child, paired, foreground, stdio and MCP recovery.
+  - **[Agent close and settlement](../../docs/SDK.md#finish-an-agent-close) (§§17.1, 28.7, 28.11):**
+    The original controller and writers fence handoff. Pending cleanup
+    stays on the target branch. Terminal publication checks the Run,
+    hazards, Actor Input, Queue and Control custody, finite settlement
+    and journaled source releases. One terminal Event cannot certify
+    two published finite generations. Interrupted delegation holds the
+    child at `closing`, not `closed`. No inferred Process quiescence.
+    30 distinct focused tests passed across the grouped run and seven
+    affected reruns, plus service-only Host. Two older fixtures now
+    finish their child Turns with the original invocation receipts.
+  - **[Same-Turn steer and interrupt](../../docs/SDK.md#recover-a-same-turn-steer-or-interrupt) (§§15, 28.7–9, 28.11):**
+    Staged Send and participant Control commit before Step visibility.
+    Fresh acceptance requires the running Turn's writer. The current
+    owner can finalize proven original segments after failback without
+    decrypting text. A missing sibling segment leaves its own receipt
+    Accepted; Unknown stays Unknown. Prepared or Accepted steering
+    blocks terminal close independently of Actor Input inspection.
+    20 distinct focused tests and service-only Host passed across the
+    grouped run and affected Runtime and journal checks.
+  - **[Agent Input and work summaries](../../docs/SDK.md#inspect-staged-inputs-and-work) (§§15, 28.2):**
+    opt-in exact Rust and [local CLI](../../docs/CLI.md#inspect-staged-inputs-and-work)
+    reads combine bounded plan counts with original Job activity in one
+    snapshot. Agent View does not grant Queue access. Source revocation
+    hides active Turn and work together. 12 focused tests passed, including
+    missing draft payload, Send transfer, blocked sibling, origin
+    revocation and unchanged list, receipt and stdio projections.
+    The executable fixture now uses the canonical `--agent-summaries`
+    flag. No wire or storage change.
+  - **[Agent access and audience](../../docs/SDK.md#inspect-an-agents-audience) (§§19.5, 24, 28.6):**
+    Rust and [local CLI](../../docs/CLI.md#inspect-an-agents-audience)
+    read grants and current View principals under Manage. A distinct
+    active viewer count also needs Domain access and every roster.
+    No partial totals, expanded grants or wire changes. 13 focused
+    tests passed, including overlapping grants, membership changes,
+    suspension, private rosters, origin revocation and existing clients.
+  - **[Selected Agent titles](../../docs/CLI.md#rename-a-local-agent) (§§25.3, 28.4):**
+    offline `agent edit`, inline and Workspace use the existing Agent CAS.
+    Live edits retain the original writer epoch. Exact views use current
+    Agent View. Session recovery labels and JSONL remain separate.
+    A rename emits one native `changed` with `aspect=title`. Explicit
+    generation checks the selection before provider admission; a
+    concurrent edit wins without losing reported usage or retrying.
+    19 focused tests and two minimal tests passed, including mock
+    inference, sibling isolation, web and Workspace reads, and CLI stale
+    edit rejection. The Event test resumes a pre-edit checkpoint.
+    No live provider or signed peer trial.
+  - **[Agent change Events](../../docs/SDK.md#observe-agent-changes) (§§15, 24, 26):**
+    title, direct ACL and staged Inputs publish through one Agent helper
+    in the owner transaction. Drafts and Send share the plan CAS; only
+    transfer also advances Agent revision. Preserve the private plan fact,
+    ACL audit and original replay receipts. 24 focused tests passed,
+    including resumed reads, live subscription delivery, revocation,
+    no group fanout, uncertain Send and migration.
+  - **[Admission and close Events](../../docs/SDK.md#observe-agent-changes) (§§26, 28.7–8):**
+    Holds and reopen publish admission changes. Closing and terminal
+    close each publish one lifecycle change in the transition transaction.
+    Delegated Job settlement shares the terminal Event revision. The
+    private close audit pins the originating parent Tool Turn; recovery
+    supplies no actor. No Event from migration, no-op or replay.
+    21 focused tests passed, including live cancellation, delegated
+    causality, restart, Queue custody, recipient retirement and cutover.
+  - **[Group membership Events](../../docs/SDK.md#observe-a-group-membership-change) (§§24, 26):**
+    a changed member set publishes one Principal Event with group revision,
+    not a roster or editor login. The shared reader checks active Domain
+    membership and exact local group authority. Revocation skips privately;
+    visible relocation stales the checkpoint. 20 focused tests passed.
+    Durable Principal subscription and Handler placement require a migration
+    decision. No persisted placement or wire changes.
+  - **[Principal and group discovery](../../docs/SDK.md#inspect-principals-and-groups) (§§24.6–7):**
+    bounded Store and [offline CLI](../../docs/CLI.md#inspect-principals-and-groups)
+    reads check exact active Domain membership and reauthorize canonical
+    anchors. Group summaries and rosters require owner/admin authority.
+    14 focused tests passed, including rename, deletion, name collision,
+    revocation and executable inspection. No enrollment or new grants.
+  - **[Domain and Project metadata](../../docs/SDK.md#inspect-domains-and-projects) (§24.7):**
+    bounded active Domain pages, exact reads and optional caller Principal
+    filtering use existing membership and Workspace authority. Agent View
+    does not grant Project access. [Offline discovery](../../docs/CLI.md#inspect-domains-and-projects)
+    preserves the administrative Domain list and name selectors.
+    12 focused tests passed, including revoked anchors, name collision,
+    shared Agent access and the executable.
+  - **[Bound Host metadata](../../docs/SDK.md#read-metadata-from-a-bound-agent) (§§24.6–7):**
+    the Rust Host admits one read per operation. The same Store readers
+    check origin View, target authority and page anchors in one snapshot.
+    9 focused tests passed, including shared budgets, cancellation,
+    independent Domain access after origin revocation and offline clients.
+    No new wire route, permission or persistent state.
+  - **Bound Actor observers (§§25.3, 28.11):** [one projection](../../docs/SDK.md#inspect-a-bound-actor-receipt)
+    replaces raw Rust result serialization and duplicate stdio handlers.
+    The original owner filters one read by branch and applicable site
+    before the 128-row limit, checks dispositions before mutation and
+    rechecks the live Actor and writer before disclosure. A sibling site's
+    Pending item stayed private and could not be deleted. Cold stdio
+    queried an original settled Input, refused deletion via Query and
+    ran the next pending Input. 16 focused tests passed; scoped fmt/diff
+    passed. MachineLink request validation only, not a live peer trial.
+    Keep the attached v1 prompt's saved Session/branch pair for exact
+    recovery. Removing it needs a versioned target and receipt migration;
+    a current Agent ref cannot stand in for the original pair. No pause
+    translation, protocol or persisted fact change.
+  - **Delivery ownership and disclosure (§§19, 26.3, 26.7):** pending
+    JSON no longer installs rules. Only an admitted, matching source
+    generation may bridge below cutover. Native scans skip that interval.
+    Typed and historical Inputs enter the same bounded disclosure walk
+    before adding a viewer, even before a Turn or after an older grant.
+    Only committed prompt ancestry enters HistoryBase, in the original
+    digest order. Preserve live translations, scheduling receipts and the
+    v54 decoder for immutable historical roots. No storage changes.
+    42 focused Store tests passed after restoring the shared context
+    validator and checking translation before recipient custody. Includes
+    v44 migration, two on-disk cutovers and regrant after a later Input.
+  - **[Live wake catch-up](../../docs/SDK.md#migrating-older-model-tools) (§§26.3–4, 26.7, 28.11):**
+    Live and translated rules share the Store's bounded scan loop.
+    Each captured rule stops at its observed tail. Recovery visits
+    disjoint ranges of accepted Inputs without advancing a durable ACK.
+    In a 32-candidate window, 31 self-skips left one Input. The driver
+    signalled it once, then recovered the same ID on a later wake.
+    16 focused tests passed, including reentrant publication, racing
+    admission, one-shot rearm, both disk cutovers and source wake grants.
+  - **Translated wake backlog (§§26.7, 28.11):** a source wake now
+    follows bounded scans to the observed tail. The original recipient
+    recovers one ActorQueue window at a time. A disk migration with 33
+    queue Inputs and a steer hint preserved Pending IDs, skipped the
+    control and exposed the next Input after deletion. 10 focused Store
+    and CLI tests passed, including lost-ACK and child Agent recovery.
+  - **Agent and Job refs (§§25.3, 28.11):** direct and list lookups
+    now check exposure before reporting a wrong Turn. Only an authorized
+    publication can report pending exposure. Stable Agent creation and
+    replay share one answer formatter. Removed the discarded Session
+    receipt and unreachable non-Actor fallback for policy delegates.
+    72 focused tests passed, including hidden refs, keyed replay, Graph
+    delegation and attached Rust/MCP paging.
+  - **[Finite Job controls](../../docs/SDK.md#keep-finite-controls-on-the-original-owner) (§§8–9, 17.1, 27.4, 28.11):**
+    An attached mutation cannot borrow a replacement Actor's epoch.
+    Model stdin and EOF check the original shell and Send together.
+    Deferred Control requires the original open Store, restore generation
+    and writer. A disclosure change between claim and cancellation
+    prevents the signal. Lost replies recover under current disclosure;
+    unconfirmed input stays Unknown. 25 focused tests and service-only
+    Host passed, including Process/Graph, writer failback, Store reopen
+    and restore. The Node Action rerun confirms both old observations
+    go stale on publisher replacement; fresh snapshots verify settlement.
+  - **[Durable source Jobs](../../docs/SDK.md#close-an-agent-with-waiting-source-jobs) (§§9, 17.1, 26, 28.7):**
+    Closing could leave a wait with no eligible driver. Close now
+    retires this recipient and cancels its waiting sources in the same
+    transaction as terminal Job Events. Accepted Inputs and sibling
+    waits survive. Fresh attached mutations check the original writer;
+    model cancellation checks the invoking Run. 23 focused tests and
+    service-only Host passed, including rollback, cold reopen, clock
+    and Linux file monitors. Two fixture corrections: read after the
+    earliest checkpoint and distinguish the interrupted Turn’s result
+    from the lifecycle change. No physical release or old-row backfill.
+  - **Process control (§28.11):** EOF reserved revision 8 but reported
+    settlement revision 9. Canonical Send now uses the original writer's
+    confirmed revision. Retired the singular `job_*` adapter and unused
+    public input/cancel shortcuts; runner cleanup stays internal. No
+    automatic replay on uncertainty. `job-3702-928`: 143 adapter and
+    3 attached Send/Cancel tests passed, including Node Action stop.
+  - **Same-Turn control (§28.11):** Removed the unused public Jobs
+    steer/interrupt paths. Host staged Send now covers both intents in
+    the live Turn fixture, with one shared receipt lookup. `job-3702-810`:
+    9 CLI/Store tests passed, including keyed replay, private custody,
+    uncertainty, close, queued Send and exact cancellation. No rewrite
+    of historical controls, pause state or accepted Inputs.
+  - **Live Job wake overlap (§§26.4, 28.11):** `job-3702-696` reproduced
+    SQLite 2067 on Result-first scans with matching and distinct native
+    generations. A translated Input now records the canonical rule's
+    subject and original generation, not the first scanner's key. Check
+    both routes under their own authority before deduplication. Preserve
+    the translated scheduling hint on new shared Inputs and leave prior
+    facts and sidecars untouched. Both scan orders with a reopen between
+    scans produced one Input and causal charge per exact key, separate
+    receipts for distinct generations and no duplicate queue projection.
+    Locked/offline `job-3702-703`: 9 Store and 2 CLI tests passed, including
+    original receipt recovery, one-shot rearm and group withdrawal.
+  - **14 December, retire superseded Job wakes (§§26.4, 28.11):**
+    `job-3702-545` reproduced SQLite 2067 after unsubscribe, rearm
+    and reopen: the old shadow tried to admit the new generation's
+    Event again. Disable, lag, replacement and recipient close now
+    retire only translated rules within the subscription writer.
+    The Agent scheduler passes a captured rule to `deliver_event_wake`,
+    not a reusable recipient/subject pair. The Store resolves translation
+    once per scan; only migration can bridge below the cutover. Frozen
+    books, accepted Inputs, disclosure sidecars, pending receipts and
+    finite constructor wakes are not rewritten. The reopened fixture refused both
+    captured rules and accepted one native Result after rearm. No
+    inference about old shadows missing a lifecycle record. See the
+    later live-overlap check above for still-active rules.
+  - **14 December, consolidated Linux check (`job-3702-556`):**
+    pending R6 changes over `297f651f`, before the two CI corrections
+    below. Rust 1.95.0, four test threads, isolated synthetic Git config;
+    Cargo `-j 2 --locked --offline`. Workspace `test --workspace
+    --no-fail-fast`: 3,214 non-doc + 12 doctests passed, 0 failed,
+    21 ignored (41 rustdoc targets). Includes the on-disk wake regression
+    and real local dotlink stdio. Separately:
+    - Five exact CLI opt-ins passed (setting, journaled Read, Process
+      stop, lost-ACK copy and SQLite baseline custody), as did all four
+      Rust/MCP owner fixtures: copy, Turn, join/binding and harness.
+    - With `--include-ignored`: `aw-extensions --all-features --tests`
+      30 passed; `aw-host --features process-handler-events,native-ui,service
+      --test process_handler --test native_action` 11 passed. These groups
+      overlap default coverage; 13 workspace ignores matched later passes.
+      Four measurements, two Bubblewrap fixtures, a UID map and private
+      two-node fixture not run.
+    - Eight Python release checks, installed web dependency check, 188
+      Node tests (171 product, 17 SDK) and offline Deno checks for 19
+      Process modules passed. Workspace format and scoped diff passed.
+    - Strict all-target Clippy passed for default CLI and all-feature
+      Core, Store, Extensions and Host. Minimal, stateless and durable
+      CLI `check` passed with two existing dead-code warnings per cut.
+  - **14 December, read-only CI review:** GitHub main `533717a4`
+    [run 49215879658](https://github.com/abird-ai/aw/actions/runs/49215879658)
+    failed at the native replay test (socket path over 100 bytes) and
+    portable Linux build (`aw-tools-fs-unix` used libc statx bindings
+    unavailable on musl). The native Nix binary reported `aw 0.15.0`.
+    No runs for local `297f651f`; hosted results do not cover this tree.
+  - **15 December, CI corrections on local GNU/Linux (`job-3702-593`):**
+    shorter, exclusively created fixture directory; unchanged production
+    socket check. Linux metadata uses the already locked rustix 1.1.3
+    `statx` API with the pinned parent and no-follow flag. No dependency
+    version changed. Passed: 47 `aw-tools-fs-unix` tests including symlink
+    timestamps and 14 CLI `web::native::tests` under a longer private
+    `TMPDIR`, including owner reopen. Strict all-target Clippy for both,
+    workspace format, scoped diff and the three reduced CLI checks passed
+    (same warnings). Affected rerun only. No local musl standard library;
+    Nix prerequisites below still missing. No package, cross-target,
+    hosted rerun, downstream change, release or deployment claimed.
+  - **14 December, Linux qualification with the pending Store and Turn
+    example changes over `297f651f` (#185):** after an interrupted Store
+    run, `cargo fmt --all -- --check` and the full Git-isolated
+    `cargo test --workspace --locked --offline --no-fail-fast -j 2`
+    passed in one run: 3,211 non-doc + 12 doctests, 0 failed, 20 ignored,
+    41 rustdoc targets. Includes actual local dotlink stdio. Separately,
+    all 5 CLI and 12 all-feature Process opt-ins below passed. Four
+    `examples/sdk-client/test_owner_*.py` workflows passed: `copy`,
+    `turn`, `join_binding` and `harness` (lost replies, cancellation,
+    history resume, stale binding refusal and scoped child tools).
+    Not all ignores selected. No packaging or external qualification.
+  - **14 December, integrated replay at `297f651f` (#185):**
+    `cargo fmt --all -- --check` passed. Linux
+    `cargo test --workspace --locked --offline --no-fail-fast -j 3`
+    exited 101: 3,195 non-doc + 12 doctests passed, 15 failed, 20
+    ignored, 41 rustdoc targets. Actual dotlink stdio passed. All 15
+    failures were synthetic Git commits without a signing agent. With
+    [test-only isolation](../../docs/BUILD-STATUS.md#validate-the-current-candidate)
+    the same binaries passed the nine CLI cases and all 35 surfaces
+    tests, including the other six failures. Not a green single run.
+    Separate opt-ins passed: five CLI cases (setting, journaled Read,
+    Process stop, lost-ACK copy and baseline custody) and 12 Process
+    cases (`cargo test --locked --offline -j 2 -p aw-extensions
+    --all-features --tests -- --ignored`). Not all ignores selected.
+    Release Python (8), product Node (171), Process SDK Node (16) and
+    offline Deno passed. Stock owner copy and join-binding passed.
+    The Turn example caught an idle revision before admission; a
+    conditional reread while the provider was parked restored agreement
+    with the MCP resource. Cancellation and history recovery passed.
   - **14 December, integrated replay gate at `8b09472e`:**
     `cargo fmt --all -- --check` and serialized
     `cargo test --workspace --locked --offline --no-fail-fast` passed:
@@ -2783,13 +3652,13 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     packages. `python3 tests/release_output.test.py` (8), the six
     [product Node suites](../../docs/BUILD-STATUS.md#validate-the-current-candidate)
     (171), offline Deno check and Process SDK Node suite (16) passed.
-  - **Packaging remains open:** `nix build --offline .#aw --no-link
-    --print-out-paths --no-update-lock-file --cores 6 -L` at `d9c2d706`
-    stopped before AW: the tinycc bootstrap archive `cb41cbfe…` failed
-    fixed-output verification. The local file still fails its pinned hash;
-    stage0 is also missing. Restore verified inputs before retrying native
-    or portable packaging. The older native pass below is not this build.
-    No hash override, lock change, downstream repin or release.
+  - **Packaging remains open:** the native build at `d9c2d706` stopped
+    before AW on a tinycc bootstrap hash mismatch. At `297f651f` the
+    selected tinycc archive and stage0 source both verify against their
+    pins. Offline `nix build --dry-run --no-link` still needs 934 native
+    (`aw`) and 784 portable (`cross-linux-x86_64`) derivations. Both
+    need the gawk 5.4.1 archive; the local output is empty and invalid.
+    No package built here, hash override, lock change, repin or release.
   - **14 December, native `jobs_send` (§§8, 27.4):** no model `mode`
     (including null), Turn, Graph, Node or durable-source writes. Only
     `jobs_send` advances to `aw-jobs-v2`, interface 2. Agent text requires
@@ -2969,20 +3838,33 @@ the grouped phase gates in `IMPLEMENTATION.md` instead.
       16/16. Strict AW root + dotlink all-target/all-feature Clippy, test-graph checks, fmt/diff are
       green. Publication/repin is complete; real Bubblewrap and Windows-native qualification were
       explicitly deferred by the user and no longer block Phase 1.
-- [~] Phase 1/4: exclusive activation, indexed ownership, bounded shared disclosure,
+- [x] Phase 1/4: exclusive activation, indexed ownership, bounded shared disclosure,
       StoreScope-bound high-water pages, swap catch-up and ancestor rechecks qualified
-      above. Agent revision and finite settlement waits are distinct. Positive finite
-      `jobs_get` still needs a contract decision before full acceptance.
+      above. Mixed roots, direct children and tree frontiers retain both
+      ordering fields. Equal-position merge and seek boundaries tested;
+      no current Store publisher produces tied sibling positions.
+      Native revision observation qualified on Agent/Turn and running
+      Process/Graph Jobs. No-`rev` settlement and SDK `after` preserved.
 - [x] Phase 2: gap-free Event projection progress, authority-scoped EventStore affinity, same-store Event→Agent Input transaction boundary, source-first candidate-oblivious retryable auth-unavailable with external authority fence semantics, exact source-owner delivery cutover rev + legacy accepted-input provenance sidecars, subscription/admission race linearization and explicit cross-store refusal/rebaseline.
 - [~] Phase 3: see the scoped evidence above for driver compatibility,
       Git capture, restore, derivation, retained baselines, protected source
       identity, managed attachment/replacement, named and final release,
       protected reattachment, cleanup and exact source hazards, selected
-      native Tools/Graphs, signing Vault and broker.
+      native Tools/Graphs, signing Vault and broker, Project withdrawal,
+      exact offline recovery selection, configured Sandbox and checkpoint
+      replay, original-writer admission, mixed native Graph/direct Run
+      reconciliation, named Git Process dispatch/recovery with a fixed
+      driver, recorded-only Process effect release and separate offline
+      source Run disposition after release or no-start,
+      publication-bound Git recovery, retention preflight, live
+      Git retention verification under exact captured-restore approval,
+      same-owner taskless cross-Project inheritance of a View-only ACL,
+      provider-free Vault maintenance and live broker grant replacement.
       Still open: production approvals, containment, dispatch and physical
       recovery proof; broader Run hazards, never-managed ambient first
       attachment and other structural changes; partial/scratch cleanup
       and fresh baseline materialization; independent source/provider
-      authority and replay preflight; non-private cross-Project and
-      cross-Domain restore, Project retention issuance, remaining Vault
-      projections, dispatch and host RPCs.
+      authority; broader cross-Project audiences and cross-Domain restore;
+      Project retention issuance; broader host RPCs. The signing profile
+      covers derived Env, File, Socket and bounded Broker projections;
+      production use requires independent approval.

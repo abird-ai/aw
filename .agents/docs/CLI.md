@@ -17,6 +17,8 @@ For native model Tools, `jobs_send` accepts ordinary Agent text or interactive P
 
 An admission hold pauses future Turns; it does not freeze pending queue text. Closing the recipient Agent does: even a pending item at its current revision cannot receive replacement text after close begins. If explicit deletion reports a vault error, inspect the Queue receipt before taking further action: `Deleted` can already be committed even though its encrypted file remains.
 
+A [shared Agent change](SDK.md#observe-agent-changes) can report admission or lifecycle changes. Reread the Agent: `closing` means the request took effect, not that all work has stopped. Only `closed` is terminal.
+
 A host steer or interrupt targets one exact running Turn. If that Turn ends before acceptance, the update does not carry over to the next Turn. An `Unknown` receipt still needs inspection after the Turn ends; do not resend the update.
 
 A SQLite-only restore can show a staged Input without its text. Restore the matching SecretStore key and encrypted items before adding or sending Inputs; resubmitting the draft does not recover it.
@@ -51,7 +53,7 @@ qualifies FD-transfer refusal, not cross-user custody.
 For an existing local SQLite Agent, add these options to `aw rpc`:
 
 ```text
---agent-stdio --agent-actor-owner --session-id ID --session-branch BRANCH
+--agent-stdio --agent-actor-owner --agent-ref AGENT_REF
 --agent-native-source-root APPROVAL_DIR --agent-native-source-grant-rev REV
 --tools-mode rw --tools-allow read,write,batch
 ```
@@ -72,6 +74,53 @@ does not make `docs` writable. Known refusals are failed nodes. Inspect
 interrupted or uncertain work before doing anything else; do not resubmit
 the Graph. The live approval can be withdrawn with `native_source_withdraw`.
 
+### Recover an interrupted native Turn
+
+Stop the original owner and retain the private Store and artifact directory.
+
+1. If an effect still lacks a release, use `aw native-source-recover APPROVAL`
+   for the exact direct call or Graph node. Version 3 selects a node by
+   constructor call ID and one-based coordinate. Approval must cover the
+   original layout, including read-only siblings. Independently establish
+   worker quiescence and exclude other writers before physical inspection.
+   A release covers only that effect.
+2. Run `aw native-turn-reconcile --state-dir DIR AGENT_REF TURN`. The
+   exclusive owner checks every direct tool and native Graph node. Each
+   needs a matching release or proof that it could not have started.
+   Process routes are excluded. A missing release leaves the Run and
+   Input unresolved.
+3. Check `source_effects`, `unclaimed_no_start`, `input` and `queue`.
+   Inspected does not mean the Turn succeeded. Repeating the command
+   does not rerun work. Resume only pending Inputs under fresh authority.
+
+### Reconcile a Process-capable source Turn
+
+For a fixed foreground Process, a mixed native/Process Run or a
+Process-capable Graph, use the broader command explicitly:
+
+```sh
+aw source-turn-reconcile --state-dir DIR AGENT_REF TURN
+```
+
+Stop the previous owner. Use the original private Store, canonical Agent
+ref and terminal Turn number. The local principal needs Agent Manage,
+Project authority and the original active writer epoch. Only attached,
+direct owner Runs qualify. The command also accepts native Runs.
+`native-turn-reconcile` never falls back to it.
+
+Each claimed effect needs a release against the original complete source
+bindings. If the Process proof was recorded but its release was lost,
+use the [Host’s recorded-only method](SDK.md#release-a-recorded-process-effect)
+first. Without proof, independent physical recovery is required. A stopped
+owner or child exit alone is not a release. An unclaimed intent counts
+only when its original route proves it could not have started.
+
+The command can clear that Run’s hazard and mark its Input and Queue
+`inspected`. It cannot inspect workers, release source leases, change
+the Turn or resolve unknown provider usage. If Queue cleanup fails,
+check the original receipts. After restoring the original vault, repeat
+the exact command to finish cleanup, not the Input.
+
 ## Change a managed Git source
 
 A tool-free local SQLite Actor owner can opt into
@@ -87,7 +136,9 @@ the revision does not free an ID. Once the port is configured, an exact
 retry of a settled change reads its receipt before consulting the current
 approval. It returns the current redacted Sandbox snapshot, not the
 original private version or permission to remove a later attachment.
-Fresh work and offline recovery still require independent approval.
+On a miss, the Store checks the requested revision, writer, quiescent
+layout and retained leases before the port rereads policy. Fresh work
+and offline recovery still require independent approval.
 For an uncertain removal, inspect the original revision and release
 evidence. Only an independently authorized offline operator can reconcile
 it with `aw sandbox-source-release --state-dir STATE FILE SANDBOX NAME`.
@@ -97,7 +148,8 @@ an unkeyed historical release.
 
 ## Close a Sandbox
 
-Use `sandbox_close` with the canonical current-Project `ref` and
+Keep View of the bound Agent and independent Project access for both
+close and replay. Use `sandbox_close` with the canonical current-Project `ref` and
 optionally its observed `rev`. On reconnect, send the same request ID,
 ref and revision (including omission). A successful close or an
 acknowledgement of an already closed Sandbox consumes the ID. Exact
@@ -106,7 +158,19 @@ reflect later cleanup, or only `prior_invocation` if access was lost.
 New requests still check the supplied revision. Close requires quiescence;
 it never removes files. Historical unkeyed closes have no replay receipt.
 
+After writer transfer, reconnect before starting any new Sandbox or
+checkpoint change, even if the writer has returned to this node. Retry
+a settled request with its original ID and arguments. Disclosure still
+depends on current access. Retention commands use the exact resource
+and matching private approval, not a client request ID.
+
 ## Read approved source identities
+
+For Sandbox and Checkpoint reads, the bound Agent must still be visible.
+A Sandbox also requires Project access; a Checkpoint requires View of
+its source Agent. Both stay in the original Project. The [native Host
+reads](SDK.md#inspect-checkpoints-and-sandboxes) use the same redacted
+fields, not the stdio identity approval.
 
 A tool-free SQLite Actor owner can opt into
 `--agent-source-metadata-approval FILE`. Keep this private file and its
@@ -127,7 +191,7 @@ grants source use or exposes recovery locations.
 For an existing tool-free Agent, add these options to `aw rpc`:
 
 ```text
---agent-stdio --agent-actor-owner --session-id ID --session-branch BRANCH
+--agent-stdio --agent-actor-owner --agent-ref AGENT_REF
 --tools-mode off --agent-signing-vault-root PRIVATE_DIR
 ```
 
@@ -141,10 +205,52 @@ execution, extensions, subagents or MCP.
 `agent_vault_list` reports bindings, not key bytes. Entry references
 require separate metadata approval. Use `agent_vault_set` with the
 observed Agent revision and an authorized binding, or `null` to remove.
+A fresh attachment requires an open Agent. The host checks Manage, revision
+and its original writer epoch before entry lookup and again at publication.
+After writer transfer, reconnect before changing bindings, even if this
+node regains ownership. The original request ID and unchanged parameters
+can still recover a receipt under current disclosure. Closing or closed
+Agents permit removal, not attachment.
+
 Only `--agent-signing-broker-entry ENTRY` enables `signing_broker_sign`.
 A request supplies `grant_rev` and text `message`, not an entry or scope.
 A bad selection leaves no installed provider. Restart requires fresh
-authority; replaying the old binding receipt does not grant it.
+authority; replaying the old binding receipt does not grant it. If the
+Project becomes unavailable, the binding reports `stale` without the entry
+reference. Signing and attachment stop; an authorized manager can still
+remove the binding.
+
+## Maintain Vault bindings without a provider
+
+For the same tool-free local Actor, use `--agent-vault-maintenance`
+**instead of** the signing root and broker options. This explicitly enables
+redacted binding metadata for the selected Agent. It opens no provider.
+`agent_vault_list` requires Manage and omits entry references. To withdraw
+future access, use the current **Agent** revision, not the grant revision:
+
+```json
+{"v":1,"id":"remove-1","method":"agent_vault_set","params":{"ref":".","name":"signing","binding":null,"rev":12}}
+```
+
+After a lost reply, reconnect and repeat the original ID and parameters
+(including the same literal ref). This can recover an attachment receipt,
+but cannot attach or replace a grant. Removal neither deletes keys nor
+retrieves proofs already delivered to a Process.
+
+## Create a history-only checkpoint
+
+For `aw rpc --agent-stdio --agent-actor-owner`, enable
+`--agent-checkpoint-create` and send `checkpoint_create` with
+`{"sources":"none"}`. The source defaults to `.`; an explicit `ref`
+must name an Agent in the same Project. Both the bound Agent and the
+source must be visible. The result records the latest committed history,
+not work in progress. Without a capture root, `"sources":"auto"`
+(the default) requires an open binding with no required sources.
+
+After a lost reply, repeat the request ID, literal selector, coverage
+and optional note. A different current Agent cannot retarget the old
+request. Lost access does not permit a fresh ID. [Rust Host retries](SDK.md#create-or-retire-a-checkpoint-and-close-a-sandbox)
+use the same Store receipts.
 
 ## Capture a Git checkpoint
 
@@ -162,6 +268,70 @@ Repeat any `--agent-note` and named `--agent-source` selections. Use
 `--agent-abandon` instead only for authorized cleanup of the original
 unpublished candidate. Both require independent control of the original
 repositories, writers and retention refs; neither retries capture.
+The configured Git path checks the open Agent binding, Project writer
+and Submit permission before reading `git-native.json`. These checks
+do not grant access to any repository.
+
+## Verify a live Git checkpoint
+
+```text
+aw checkpoint-verify --state-dir STATE FILE CHECKPOINT
+```
+
+Use a version 1 [captured-restore approval](#restore-history-with-a-retained-git-baseline)
+and its private empty destination. Add `--agent-project PROJECT` only for
+an explicit destination in that file. The same exclusive Store, restore
+permissions and independent protection of the entire layout are required.
+
+- `{"status":"verified"}` (exit 0): the captured refs and required Git
+  objects were present. This does not reserve or guarantee a later restore.
+- `{"status":"damaged"}` (exit 3): an expected ref was missing or changed,
+  or Git reported missing snapshot objects.
+- An unavailable approval, retired checkpoint, incompatible driver or
+  inconclusive probe is an error, not a damage report.
+
+No request ID, task, worktree creation, ref repair or cleanup. A retained
+destination baseline or a retirement approval cannot substitute for the
+captured sources.
+
+## Retire a checkpoint
+
+`--agent-checkpoint-delete` enables logical retirement only. A new
+`checkpoint_delete` requires Manage on the source Agent, a live Project
+and the original stdio writer epoch. Reconnect after writer transfer.
+Retirement and replay also require View of the bound Agent. An exact
+retry can recover the original receipt without writer authority;
+loss of disclosure returns only `prior_invocation`.
+
+For explicit Git cleanup, use `--agent-checkpoint-retention-approval FILE`
+and `checkpoint_retention_reconcile` with the retired checkpoint ID.
+The Store checks eligibility before opening the file. A settled cleanup
+still requires the matching approval but does not inspect Git again.
+
+## Import checkpoint history into an empty Sandbox
+
+For a checkpoint without captured sources, start the destination controller
+with `aw rpc --agent-stdio --agent-actor-owner` and:
+
+```text
+--agent-checkpoint-restore-root ROOT --agent-checkpoint-restore-history CHECKPOINT
+```
+
+Use an existing private empty directory under independent host control.
+Send `checkpoint_restore` with the selected `id` and explicit destination
+`project`. The root alone permits only same-Project restore. The history
+selector defaults to a private, taskless import in the same Domain.
+
+- Add `--agent-checkpoint-restore-task-sha256 HEX` to select an exact private
+  initial task instead.
+- Or add `--agent-checkpoint-restore-inherit-viewers` and request
+  `"access":"inherit"`. Both Projects must have the same owner. The source
+  Agent's **current** direct ACL must grant only View. Stronger permissions
+  reject the entire restore. No task, custom ACL or source grant.
+
+After publication the two ACLs are independent; group membership stays live.
+For a lost response, repeat the original selection, request ID and parameters.
+Replay checks destination access without copying the source ACL again.
 
 ## Restore history with a retained Git baseline
 
@@ -183,6 +353,30 @@ inspect with the original invocation and `--agent-recover`, or reconcile
 an unpublished candidate with `--agent-abandon`. For stdio requests add
 `--agent-rpc-request`. Repeat the original title and exact task bytes via
 `--agent-task-stdin` if supplied. Never resubmit under a fresh ID to recover.
+
+For Git restore, Sandbox creation and derivation, an exact published result
+replays under current disclosure, even after writer transfer. Before opening
+the private approval for new work, the Store checks the destination writer,
+restore history and audience, or the complete mutable parent for derivation.
+For an unresolved restore, baseline creation or derivation, `--agent-recover`
+also requires the **original destination writer epoch**. Transferring the
+writer away and back does not let the new epoch publish that candidate.
+A current local writer can still use `--agent-abandon` with the original
+request, exact layout and independent cleanup approval. An abandoned
+request is terminal.
+
+For an interrupted attachment or replacement, `--agent-recover` and
+`--agent-continue` check the original writer epoch and the complete resulting
+layout before opening policy. Only a fresh request must clear the retained
+leases, including the first-source layout reservation. A new writer may
+request exact cleanup, not publication. If the old checkout has already
+been released, abandonment cannot prove it intact: keep the hazard.
+Even on settled offline replay the approval must supply the original
+revision and anchor.
+
+If the host lowers its source limit, it cannot publish a layout over the new
+limit. Keep the complete original source selection for authorized cleanup.
+Do not drop a source to make the request fit.
 
 ## R12 — machine-readable stdout and stdio RPC
 
@@ -220,7 +414,7 @@ For example, a schema can require a single string field with `{"type":"object","
 
 Image dimensions are limited to 16,384 pixels per side and 32 million pixels total. The schema ceiling is 64 KiB. Use a closed root object with all its properties required. Nested objects, arrays, scalar types, enums and nested `anyOf` are supported. Native Process Jobs such as `bash` need a bound owner. A memory-only schema/image Turn can use a granted file read. The private browser owner accepts both media and a final-answer schema on its keyed SQLite Actor Input. A Rust client can recover the structured result and the original Turn’s usage with `aw attach --server-socket PATH --attach-receipt REQUEST_ID`. Direct CLI media and schema flags use the in-memory path. [Durable browser workflow](BROWSER-WORKSPACE.md#request-a-structured-final-answer) [Runnable loopback check](../../examples/sdk-client/test_responses_input.py)
 
-Full binary stdio RPC, with provider, tool, model and Session flags after the RPC subcommand:
+Full binary stdio RPC, with provider, tool, model and target flags after the RPC subcommand:
 
     aw rpc --agent-stdio --provider-profile llama --model-id MODEL --provider-base-url URL --state-memory-only
     aw rpc --agent-stdio --provider-profile llama --model-id MODEL --state-backend jsonl --state-dir /private/aw --session-resume
@@ -229,7 +423,7 @@ JSONL-minimal binary, with existing global flags before the RPC subcommand:
 
     aw --provider-profile llama --model-id MODEL --provider-base-url URL --state-memory-only rpc --agent-stdio
 
-RPC stdin is one version-1 JSON request per line with a unique ID and typed params. Stdout starts with a versioned hello/capabilities record and then emits accepted, streamed AgentEvent records and settled, or typed errors. Never assume acceptance means execution finished. Broken pipes can mean uncertain paid/tool effects: reconnect using the exact prior Session ID and inspect state/messages, never automatically replay. Active abort signals the original Agent cooperatively and never undoes already-dispatched effects.
+RPC stdin is one version-1 JSON request per line with a unique ID and typed params. Stdout starts with a versioned hello/capabilities record and then emits accepted, streamed AgentEvent records and settled, or typed errors. Never assume acceptance means execution finished. Broken pipes can mean uncertain paid/tool effects: reconnect to the original Agent or JSONL history and inspect state/messages, never automatically replay. Active abort signals the original Agent cooperatively and never undoes already-dispatched effects.
 
 Read-only methods include get_state, get_messages (bounded recent public turns), and available_models (no implicit network discovery). Prompt and named prompt_template route through the existing Agent and R11 pinned source trust. JSONL new_session/open_session and compact use existing owner-bound journal and R10 compaction, and stateless model/effort changes require the currently approved profile. Direct privileged trusted_bash/extension_control RPC methods are deliberately unsupported.
 
@@ -559,6 +753,8 @@ Help/parsing is side-effect free: it does not open the store, create/migrate sta
 aw [RUN OPTIONS] [PROMPT...]
 
 aw workspace <VERB> ...
+aw project   list ...
+aw agent     list|get ...
 aw session   <VERB> ...
 aw domain    <VERB> ...
 aw machine   <VERB> ...
@@ -652,7 +848,8 @@ The canonical run flags are:
 | `--subagent-route ROUTE` | Optional actor-owned immutable routing strategy for child workers; strategy role must be `worker`. No flag preserves exact parent-model inheritance. |
 | `--subagent-route-revision REV` | Optional exact immutable child-route revision; requires `--subagent-route`. |
 | `--subagent-deadline-secs N` | Root delegation deadline from first child allocation; default 3600, hard max 86400. |
-| `--session-id ID` | Continue an existing Session instead of creating/selecting the ordinary current one. |
+| `--agent-ref AGENT_REF` | [Start one existing local SQLite Agent](#start-a-local-agent-by-ref) in the full binary. |
+| `--session-id ID` | Select saved history by ID for JSONL or private recovery. |
 | `--session-branch ID_OR_NAME` | Select a branch within an existing Session. |
 | `--output-print` | Run non-interactively and print the result. |
 | `--output-json` | Request machine-readable output/events where supported. |
@@ -665,7 +862,7 @@ aw --workspace-id aw-dev "fix the failing tests"
 aw -w aw-dev --workspace-target pvl-x2 "inspect the ROCm failure"
 aw -p coding "implement the parser"
 aw -p coding -m qwen3.5 "implement the parser"
-aw --session-id sess_123 "continue with the implementation"
+aw --agent-ref AGENT_REF "continue with the implementation"
 aw --subagent-enabled "delegate bounded research when useful"
 aw --subagent-enabled --subagent-tools workspace "delegate an isolated edit when useful"
 aw --subagent-enabled --subagent-route worker-route "delegate to permitted worker targets"
@@ -717,6 +914,8 @@ The current binary implements these primary resource verbs (use each namespace's
 
 ```text
 workspace  list create show archive writer-show writer-events writer-failover
+project    list
+agent      list get
 session    list show tree
             # `aw session open ID` is a canonical top-level compatibility path
 
@@ -806,19 +1005,305 @@ as Local. Existing local Agent and PTYs stay independently selectable.
 A failed remote read retires the affected scope; reopen explicitly.
 Remote Agent/member and broader offline/expiry handling remain open.
 
-### 4.2 Sessions
+### Discover local Agents
+
+With the full binary and an existing private SQLite directory:
+
+```bash
+aw project list --state-dir STATE
+aw agent list --state-dir STATE --agent-project PROJECT_REF
+aw agent get --state-dir STATE AGENT_REF
+```
+
+- Choose a Project's `ref`, then an Agent's `ref`. Project discovery lists
+  the local caller's active namespaces without creating a default. A known
+  shared Project ref can also be supplied directly. Only Agents you may
+  View appear. An empty list doesn't establish that a Project exists.
+- Outputs are JSON. Lists default to 64 rows (1–256). Pass `next_cursor`
+  to `--project-cursor` or `--agent-cursor` in the same scope. Set the
+  corresponding `--project-limit` or `--agent-limit`. A full last page
+  may need one more request. If access changes, restart from the first page.
+- Offline reads use the regular exclusive Store open, including startup
+  recovery. They never start a provider or Agent. No implicit Project,
+  current Agent (`.`), Session ID or Turn suffix. Don't mix owner flags
+  with a read. Bare `aw agent` and `aw serve` still start the owner.
+- In a local SQLite Agent UI, `/agent-list [CURSOR]` reads the selected
+  Project and `/agent-get [AGENT_REF]` defaults to the selected Agent.
+  Neither switches targets. `/status` shows the canonical ref, title and
+  revision. These reads replace SQLite `/sessions`, `/session` and the
+  full binary's root `--session-list`. JSONL keeps its own navigation.
+
+### Start a local Agent by ref
+
+Use the exact `ref` from [Agent discovery](#discover-local-agents).
+Supply the existing private SQLite directory by absolute canonical path
+and the original provider configuration. For example:
+
+```bash
+aw --state-dir STATE --agent-ref AGENT_REF
+aw rpc --agent-stdio --state-dir STATE --agent-ref AGENT_REF
+aw agent --state-dir STATE --agent-ref AGENT_REF
+```
+
+- The full binary selects that branch, even when it isn't `main`.
+  A missing or unavailable Agent fails; nothing is created in its place.
+  The last command starts the local owner (`serve` is its alias).
+- You must own the Agent and its saved history, with a local execution
+  target, active Project and current local writer. View alone doesn't
+  suffice. Restore archived history or reconcile unresolved work first.
+  An Agent with a selected native harness needs its prepared executor.
+- Ordinary startup needs open admission and the saved layout, system
+  instructions and destination. A ref grants no tools, Actor operations
+  or source access. For Actor RPC add `--agent-actor-owner` with tools off,
+  or follow the [approved Git procedure](#run-a-foreground-graph-on-approved-git-sources).
+  Only the latter can explicitly open held admission at startup.
+- Don't combine the ref with Session, branch, resume, Workspace, Domain,
+  target, transfer or management options. For inspection without starting
+  a runtime use `aw agent get`. JSONL and private recovery keep their own
+  selectors. An attached v1 saved prompt still needs its original
+  Session/branch pair, never the currently selected Agent.
+
+### Serve an existing Agent over MCP
+
+Use the [local startup requirements](#start-a-local-agent-by-ref) and
+choose a profile explicitly with `--agent-ref`:
+
+```bash
+aw mcp serve --stdio --state-dir STATE --agent-ref AGENT_REF --mcp-profile inspect
+aw mcp serve --stdio --state-dir STATE --agent-ref AGENT_REF --mcp-profile work
+```
+
+- **Inspect** reads the original Agent and receipts without registering
+  a live Actor, starting a Queue driver or configuring an executor.
+  No local tool grants or account selection. Read `aw://origin/agent`
+  to confirm the origin. This still opens the exclusive SQLite owner;
+  use `aw agent get` for metadata on a held or closed Agent.
+- **Work**, **Harness**, **Authoring** and **Tasks** start the selected
+  Agent's driver. Connecting and looking up a receipt don't submit a
+  Turn. A fresh Send can wake work and incur charges. Retain the same
+  caller, Store, origin and operation key when reconnecting.
+- Without `--agent-ref`, standalone serving still defaults to Work and
+  can create a Session if no history is selected. For an already running
+  Linux owner, use [MCP attachment](../../crates/aw-mcp/README.md#inspect-a-running-linux-owner-over-stdio)
+  with its saved origin instead. Attachment defaults to Inspect.
+
+### Inspect staged Inputs and work
+
+Use `aw agent get --agent-summaries --state-dir STATE AGENT_REF` or
+`/agent-get --summaries [AGENT_REF]` in the local SQLite UI. The exact
+read adds two fields to the usual JSON:
+
+- `inputs`: staged draft count (`staged`) and separate plan revision
+  (`inputs_rev`). No draft text or IDs.
+- `work`: Job `state`, branch `queued` count and `current_turn`. The
+  last two are decimal strings. When idle, the Turn coordinate is the
+  next allocation, not a running Turn.
+
+`work: null` means unavailable, not idle. Agent access alone doesn't
+reveal the owner's Queue. If the active Turn's source is unreadable,
+both plain and [detailed](SDK.md#inspect-staged-inputs-and-work) exact
+Agent reads hide `active_turn`. Neither command submits or starts work.
+
+### Edit staged Agent Inputs
+
+Use an [existing SQLite Store](#discover-local-agents) with no other
+owner. List first. With View, you get `agent_ref`, `inputs_rev` and the
+ordered IDs and intents. The local SQLite UI offers the same metadata
+with `/agent-inputs-list [AGENT_REF]` (default: the selected Agent).
+Add `--agent-include-text` to the CLI list only if it's safe to print
+**all** staged text, creator and last editor.
+
+```bash
+aw agent inputs list --state-dir STATE AGENT_REF --output-json
+aw agent inputs add --state-dir STATE AGENT_REF \
+  --agent-inputs-rev REV --agent-operation-key ADD_KEY < batch.json
+aw agent inputs edit --state-dir STATE AGENT_REF INPUT_ID \
+  --agent-inputs-rev REV --agent-operation-key EDIT_KEY < edit.json
+aw agent inputs delete --state-dir STATE AGENT_REF ID1 ID2 \
+  --agent-inputs-rev REV --agent-operation-key DELETE_KEY
+```
+
+- Supply private JSON on stdin (192 KiB maximum). Example batch:
+  `[{"text":"Check the tests","intent":{"kind":"followup"}}]`.
+  Each text is 1–65,536 UTF-8 bytes. A plan holds up to 256 drafts.
+- An edit can replace text or intent, reorder, or combine them:
+  `{"text":"Check the failing tests","before":"q:OTHER"}`. Use at
+  most one of `before` or `after` with another staged ID. Delete takes
+  one or more distinct IDs. Each command applies all changes or none.
+- Follow-ups require Contribute. Steer and interrupt require Control.
+  To stage either control, name the exact active Turn, for example
+  `{"kind":"steer","turn":7}`. An edit checks both old and new intent
+  permissions. Editing or deleting another user's draft also requires
+  Manage. A hold allows edits; closing freezes the plan.
+- Use the latest **plan** revision for each new change and a fresh
+  Host operation key (1–64 ASCII letters, digits or `._-:`). On a lost
+  reply repeat the exact command, revision, key and input. The
+  [original receipt](SDK.md#stage-inputs-without-a-runtime) includes
+  `input_ids` and `resulting_revision`, not a current plan. List again
+  before the next edit. Lost access doesn't mean the change failed.
+
+There is no offline Send. Staging neither starts a Turn nor edits
+already admitted Queue work.
+
+### Inspect an Agent's audience
+
+`aw agent access list --state-dir STATE AGENT_REF` requires Agent Manage.
+In the local SQLite UI use `/agent-access-list [AGENT_REF]` to inspect
+the selected Agent or an explicit target without switching.
+
+- The result includes the owner, direct grants to users and groups, your
+  effective permissions, Agent and ACL revisions and your access generation.
+- `audience.principals` counts the owner and distinct View principals,
+  not group members. `audience.active_viewers` counts active users once,
+  even across overlapping grants. It is `null` when the complete count is
+  [unavailable](SDK.md#inspect-an-agents-audience), not zero.
+- No roster, member counts per group or draft content. Group changes can
+  alter access without changing the Agent revision.
+
+### Change admission or access offline
+
+Use an [existing SQLite Store](#discover-local-agents) with no other owner.
+Read the exact Agent `ref` and `rev` first. These commands require Manage
+and the local Workspace writer, not permission to start the Agent.
+
+```bash
+aw agent admission --state-dir STATE AGENT_REF --agent-state held \
+  --agent-rev REV --agent-request-id HOLD_ID
+aw agent access set --state-dir STATE AGENT_REF --agent-principal PRINCIPAL_REF \
+  --agent-permissions '["view","submit"]' --agent-rev REV --agent-request-id GRANT_ID
+```
+
+- Use the current **Agent** revision for each new change, not `acl_rev`.
+  Choose a fresh request ID (1–64 ASCII letters, digits or `._-:`).
+  On a lost reply, repeat the same command with the original ID and
+  revision. A retry returns the current visible Agent or
+  `{"status":"prior_invocation"}` if disclosure was lost, including
+  after removing your own access. Don't retry with a new ID.
+- `held` blocks future Turns. `open` permits admission subject to the
+  other gates. Neither runs or cancels work, consumes pending Inputs,
+  releases a legacy pause or reopens a closing or closed Agent.
+  Source-backed reopening still needs approved execution.
+- Use an [existing user or group](#inspect-principals-and-groups) in
+  the Agent's Domain. The JSON array **replaces** that one direct grant.
+  Include `view` explicitly and any of `contribute`, `submit`, `control`,
+  `derive`, `share`, `manage` once each. To remove it use
+  `--agent-permissions null`, not `[]`. Other grants and group membership
+  still apply. The owner is implicit. Expanding the audience still
+  requires [disclosure checks](SDK.md#change-an-agent-offline).
+
+### Inspect Domains and Projects
+
+Use the existing private SQLite Store and the same offline owner checks
+as [Agent discovery](#discover-local-agents):
+
+```bash
+aw domain discover --state-dir STATE
+aw domain get --state-dir STATE DOMAIN_REF
+aw project list --state-dir STATE [--project-principal PRINCIPAL_REF]
+aw project get --state-dir STATE PROJECT_REF
+```
+
+- Results contain only `ref` and `name`. Copy a canonical `/d:DOMAIN`
+  or `/d:DOMAIN/i:PRINCIPAL/p:PROJECT` ref into `get`, not a name or bare ID.
+- Domain pages list current active memberships. Project pages cover your
+  own namespaces; `--project-principal` narrows them to your user ref in
+  one Domain. A shared Agent doesn't grant Project metadata access.
+- Use `--domain-limit` or `--project-limit` (1–256, default 64). Resume
+  with `next_cursor` as `--domain-cursor` or `--project-cursor` in the
+  same scope. Each page rechecks access. Restart if the anchor disappears.
+- These reads never enroll you or create defaults. The administrative
+  `aw domain list` / `ls` array and `aw domain show NAME` retain their
+  existing default provisioning and selector behavior.
+
+### Inspect Principals and groups
+
+Use the same [offline Store](#discover-local-agents). Supply the opaque
+Domain ID (the part after `/d:` in a Project ref), not a display name.
+Both kinds of Principal use `/d:DOMAIN/i:PRINCIPAL`.
+
+```bash
+aw principal list --state-dir STATE --domain-id DOMAIN
+aw principal get --state-dir STATE PRINCIPAL_REF
+aw group list --state-dir STATE --domain-id DOMAIN
+aw group get --state-dir STATE GROUP_REF
+```
+
+- Active Domain members can read Principal `ref`, `kind` and `name`.
+  Group membership and Agent View alone don't grant Domain access.
+- `group list` returns `ref`, `name` and `rev` only for groups you own
+  or administer. `group get` adds `members` as canonical user refs.
+- Lists return JSON `items` and `next_cursor`. Set `--principal-limit`
+  or `--group-limit` (1–256, default 64). Pass the last ref to
+  `--principal-cursor` or `--group-cursor` in the same Domain. A full
+  last page can be followed by an empty page. Restart if an anchor
+  disappears or access changes. No name lookup or enrollment.
+
+### Manage local groups
+
+Use an [existing SQLite Store](#discover-local-agents) with no other owner.
+Create as a Domain owner or admin. To edit or delete, you must be an active
+Domain member and own the group or administer the Domain.
+
+```bash
+aw group create --state-dir STATE --domain-id DOMAIN --group-name Reviewers \
+  --group-members '["/d:DOMAIN/i:USER"]' --group-request-id CREATE_ID
+aw group edit --state-dir STATE GROUP_REF --group-rev REV \
+  --group-name Editors --group-members '[]' --group-request-id EDIT_ID
+aw group delete --state-dir STATE GROUP_REF --group-rev REV --group-request-id DELETE_ID
+```
+
+- Use the opaque Domain ID for creation and the returned `/d:DOMAIN/i:GROUP`
+  ref thereafter. A rename never changes it. Before each new edit or
+  deletion, read the **group** revision with [`aw group get`](#inspect-principals-and-groups).
+- Supply a name, a complete replacement roster or both on edit. Omit
+  `--group-members` to preserve the roster; `[]` clears it. Creation
+  defaults to empty. Supply up to 512 existing active user refs in that
+  Domain. No nested groups or automatic enrollment.
+- Choose a new request ID per change (1–64 ASCII letters, digits or
+  `._-:`). On a lost reply, repeat the same command, ID and revision.
+  With `--output-json`, the [receipt](SDK.md#recover-a-group-after-a-lost-reply)
+  gives the original `ref` and `rev`, not a current snapshot, or
+  `{"status":"prior_invocation"}` if no longer visible.
+- Deletion permanently retires the handle. Remove live references first.
+  A retained Agent's current HistoryGrant can still block deletion after
+  the direct ACL entry is removed.
+
+### Rename a local Agent
+
+Read `ref` and `rev` with `aw agent get`, then use the same private Store:
+
+```bash
+aw agent edit --state-dir STATE AGENT_REF --agent-rev REV --agent-title "Readable title"
+```
+
+- Requires current Manage, the local writer and the observed Agent
+  revision. The offline command takes the exclusive Store, not a live
+  owner's connection. It returns the updated Agent snapshot.
+- In the full inline UI or Workspace, `/title` shows the selected Agent
+  title and `/title TITLE` edits it without a model call. Neither changes
+  sibling Agents or the private saved-history label. A new Agent starts
+  with its creation label (by default a bounded prompt prefix).
+- `/title-generate` is an explicit, potentially billable, tool-free request
+  on a selected SQLite Agent. It uses the current authorized account and
+  model. A stale result cannot overwrite a later edit. Read the current
+  title and inspect the original attempt before requesting another.
+- SQLite rejects `aw session title`. JSONL keeps file-local titles.
+
+### 4.2 Saved history and recovery
 
 ```bash
 aw session open SESSION_ID
 aw session list
 aw session ls
 aw session show SESSION_ID
-aw session title SESSION_ID "Readable title"
+aw session title --state-backend jsonl SESSION_ID "Readable title"
 aw session tree SESSION_ID
 aw session recovery SESSION_ID
 ```
 
-Normal users usually create Sessions by simply running `aw`; Session commands are primarily for navigation, inspection and recovery.
+Use these private locators for resume, branch recovery, import/export
+and JSONL navigation. `session show` includes history, not just status.
+An Agent ref is not a substitute for a saved Session/branch pair.
 
 Phase-42 child execution resources are managed separately:
 
@@ -840,11 +1325,12 @@ aw team-template show TEAM [--team-revision REV]
 
 Cleanup is owner-only, never a model tool, refuses running children, retains dirty work unless `--subagent-discard` is explicit, and never deletes child Session/history.
 
-Inside native Agent mode, `/title TITLE` renames only the current durable Session; `/title` shows it. It makes no model call. The reserved future `/title-generate` should be a separate explicit tool-free model operation, defaulting to the current Agent account/model unless Settings selects another already-authorized title model.
-
 Durable retry/recovery should normally surface through interactive hints rather than require users to manipulate attempt IDs manually.
 
 ### 4.3 Domains
+
+For nonprovisioning reads use [Domain discovery](#inspect-domains-and-projects).
+Administrative commands:
 
 ```bash
 aw domain list

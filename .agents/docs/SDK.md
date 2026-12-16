@@ -50,11 +50,152 @@ With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control ver
 
 `Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
+## Discover local Agents
+
+For an already-open trusted Store, `store.project_list(&caller, None, 64)?`
+returns the caller's active Project refs and names without enrolling the
+caller. Pass one `canonical_ref` to `store.agent_list(&caller, project, after, limit)?`
+and inspect an exact result with `store.agent_get(&caller, reference)?`.
+Page after the last visible ref in the same scope. A cursor is not authority.
+
+For a bound caller use `service.agents().list(&context, None, after, limit)?`
+and `service.agents().get(&context, ".")?`. These also recheck origin
+View. The [local CLI](CLI.md#discover-local-agents) and stdio share the
+caller-relative Agent projection, not raw journal or ACL records.
+
+## Select a local Agent for startup
+
+`store.agent_execution_binding(&caller, reference)?` resolves a visible
+Agent, not permission to start it. For a trusted [local owner](CLI.md#start-a-local-agent-by-ref),
+use `store.select_local_agent(&caller, reference, None)?`. It returns
+private configuration and a `LocalAgentStartup` pin for the original
+Store generation, branch and writer epoch. Keep the journal locators
+private. Selection neither activates a runtime nor runs a Turn.
+
+`PersistentSession::open_local_agent` uses `store.activate_local_agent`
+to recheck owner, disclosure, local target, archive state, admission and
+writer with the exact branch read, then checks the original destination
+and layout without transfer. A native harness selection cannot fall back
+to stock execution. A native open revision permits preflight of a held
+Agent, not activation. The approved Git host must still verify its live grant,
+open explicitly and activate through `activate_with_source`.
+
+For [standalone MCP Inspect](CLI.md#serve-an-existing-agent-over-mcp)
+with a canonical origin, `store.local_agent_startup_binding(&caller, &pin)?`
+rechecks the same branch, writer, history and Sandbox boundaries without
+issuing a journal handle. Compare the saved binding without transfer.
+The CLI uses the existing Control read routes with no live Actor, finite
+Job manager, Queue wake or harness activator. Every lookup still checks
+current disclosure. Driving profiles verify the exact Agent and writer
+before registering the live owner.
+
+The [submission example](../../examples/sdk-mcp-tasks/README.md) separates
+the saved origin (`--agent-ref`) from the expected target (`--agent`).
+Send and opaque Task polling use Tasks. Recovery by operation key uses
+Inspect with the original canonical origin, never another Send. A missing
+receipt is not proof that nothing happened.
+
+## Inspect staged Inputs and work
+
+For an exact Agent read, use
+`service.agents().get_with_summaries(&context, ".")?` or, in trusted
+direct mode, `store.agent_get_with_summaries(&caller, reference)?`.
+One Host admission covers one Store snapshot, including current origin
+and target View. The result is an `AgentInspection`:
+
+- `agent`: the caller's Agent snapshot. As in Jobs, losing access to the
+  active Turn's source hides both `active_turn` and `work`.
+- `inputs`: the staged plan's `inputs_rev` and `staged` count. Counting
+  reads no draft bodies, IDs or author identities. Editing a draft can
+  change this revision without changing the count or Agent `rev`.
+- `work`: the original `Option<AgentJobActivity>`. This requires the
+  original Session owner and readable Session tree, even for an Agent
+  manager. `None` is not an empty Queue. `queued` counts outstanding
+  Inputs for this branch, not staged drafts. `current_turn` is the
+  running Turn or the next Session allocation, not an admission.
+
+Use [Events](#observe-agent-changes) for plan invalidation and
+[Jobs](#discover-the-active-turn) for work observation. Neither summary
+is a permission or a replacement for an operation receipt. Lists, plain
+`get`, mutations and stdio keep their existing projections.
+
+## Inspect an Agent's audience
+
+Use `service.agents().access_list_with_audience(&context, ".")?` or
+`store.agent_access_with_audience(&caller, reference)?` for a trusted
+local read. The Host charges once and checks current origin View and
+target Manage in the same Store snapshot. `AgentAccessInspection`
+contains the exact `canonical_ref`, existing `access` snapshot and
+`audience`:
+
+- `principals` counts the owner and distinct View grantees. A group
+  counts once, even when empty. This is the unexpanded set used for
+  disclosure checks.
+- `active_viewers` counts distinct active users across those principals
+  under the original source ceiling. It requires active Domain membership
+  for the inspecting caller and [roster authority](#inspect-principals-and-groups)
+  for **every** group. A private roster or more than 4,096 membership
+  rows before deduplication yields `None`, never a partial count.
+  Agent viewers themselves need not be Domain members.
+
+Group edits can change the count without changing Agent `rev`, `acl_rev`
+or the manager's own `access_generation`. Refresh rather than treating
+any of these as a roster version. The count grants no access and never
+replaces the disclosure checks on a fork or ACL expansion. Plain
+`access_list`, Control and stdio do not expand rosters.
+
+## Change an Agent offline
+
+On the existing exclusive Store, use
+`store.agent_change_keyed(&caller, &reference, change, request_id)?`
+with the authenticated local caller, exact `aw_control::AgentRef` and
+`aw_store::AgentStateChange`. The Agent is both origin and target.
+This is not an Actor binding. Fresh changes require Manage, the current
+Workspace writer and an observed Agent revision.
+
+- `Admission { state, rev: Some(rev) }` changes future admission only.
+  No driver, Queue wake, legacy pause release or source execution grant.
+- `AccessSet { principal, permissions, rev }` requires an existing active
+  Domain Principal. `Some` replaces the direct grant with a nonempty
+  set including View. `None` removes it. No enrollment, owner change
+  or roster privilege. New disclosure still checks accepted Inputs,
+  source ceilings, HistoryGrants and Share where required.
+- The [offline commands](CLI.md#change-admission-or-access-offline) prefix
+  IDs with `cli:agent:` and use the [same receipt owner](#retry-an-agent-state-change)
+  as bound changes. Retry on the original interface. Even a successful
+  no-op binds the ID. Replay checks current disclosure without applying
+  the mutation or resolving the grantee again. `None` acknowledges a
+  committed operation without a visible snapshot.
+
+## Edit the selected Agent title
+
+Use `store.branch_agent_snapshot(&caller, session_id, branch_id)?` for an
+exact private journal selection, or `service.agents().get(&context, ".")?`
+for a bound caller. Keep that canonical ref and revision. Bind a live
+Actor's original writer epoch with `context.with_agent_state_writer_epoch(epoch)`.
+Then `service.agents().edit(&context, ".", snapshot.rev, title)?` checks
+Manage, writer and revision in the Store. A successful edit increments
+Agent revision once and emits `changed` with `{"aspect":"title"}`, not the
+title text. Reread the Agent under current View.
+
+For a user-approved generated edit, pass
+`AuxiliaryJournalHandle::for_agent_title(&handle, &snapshot.canonical_ref, snapshot.rev, epoch)?`
+to the ordinary tool-free title request. Admission checks the exact
+selection, Manage, revision and writer without replacing provider checks.
+Settlement and publication are separate. After a completed response,
+normalize the candidate and edit with the **original** context and revision.
+Do not refresh the revision to force a write or repeat a paid attempt.
+
 ## Discover the active Turn
 
 On a Linux owner with `--server-control --server-control-agent`, attach to the saved Agent ref and check `client.supports_agent_observation()`. Call `client.jobs_get(origin.clone())`. In a `JobSnapshotValue::Agent`, `agent.active_turn_ref()?` yields the exact `TurnRef` when a readable Turn is running. Save it for subsequent Turn-scoped requests. A conditional read using the Agent snapshot’s `version` can wait for a change while the Agent is idle. MCP Inspect and Work select this read with `--mcp-observe-agent`. Inspect also serves the current snapshot at `aw://origin/job`. [Runnable example](../../examples/sdk-client/README.md#discover-the-active-turn)
 
-Native Agent and Turn status uses the same disclosure checks as versioned snapshots. A group change can wake a pending read and revoke access without changing the Agent’s revision. Agent View alone does not reveal the owner’s Queue. Never use a saved revision or version as permission to read.
+For native `jobs_get`, choose one comparison:
+
+- `jobs_get({ref, rev, wait_ms})` returns compact status. Use the owning Agent’s numeric revision, even for a Turn. A different revision returns immediately. A later Turn can advance it without changing the earlier Turn’s outcome.
+- `jobs_get({ref, after, wait_ms})` compares a visible snapshot. Read without either selector to obtain the initial snapshot and `version`. Durable clock and file Jobs accept only this form of comparison. Attached clients always compare snapshots.
+
+Native Agent and Turn status uses the same disclosure checks as versioned snapshots. Group changes can revoke access without changing the Agent’s revision. A device or identity change can invalidate a version, even for a retained Turn whose source depends on another user. Archiving the origin Workspace can hide the target’s harness. These commits wake pending reads on the same Store. After `stale`, request a fresh snapshot without `after`. Neither a revision nor a version grants access. Agent View alone does not reveal the owner’s Queue.
 
 For native Jobs and model history-source navigation, `aw::agent_jobs::resolve_agent_reference` resolves `^` to the current Agent’s visible parent, never the parent of another branch in its Session. A history fork alone establishes no parent. Resolution does not authorize a subsequent read or operation; attached clients still use their canonical refs.
 
@@ -136,11 +277,17 @@ loop {
 
 Continue through an empty page if it carries `next_cursor`. With the same caller, origin and live host, the attached Rust client and MCP can resume each other's cursors. The host checks current access to both Agents, Turn history and the original Job publication before releasing each page. If an access grant changes or the target's manager registration is replaced, restart the listing with current authority. Use `events.read` with a committed checkpoint for a crash-recoverable Histate index.
 
+Use the canonical Turn/Job ref across clients. A bare `j:<id>` identifies a Job only on its original native host. A caller-selected hidden Job looks missing, even under a different Turn. An authorized listing can instead ask you to retry if publication preceded exposure.
+
 A finite snapshot reports the exact Job ref, its kind, state, settlement and finished/total node counts. A Job can finish with an unknown outcome. An unresolved journal transition can also report `unknown` while work is outstanding, so use `settled` to distinguish the two cases. To wait for visible status to change, pass the same ref, the returned `version` as `after`, and `wait_ms` up to 30,000. An `unchanged` response retains the version. After `stale`, request a fresh snapshot under current authority. The original manager must still serve the Job. A host restart can make the ref unavailable. Status reads preserve output delivery and acknowledgement credits.
 
-Native finite `jobs_get({ref, rev, wait_ms})` has a different wait condition. A positive wait observes settlement of the exact root or node, not new output or a change to `rev`; an older `rev` does not make it return early. At the deadline it returns current status. An unknown journal ends the wait without proving settlement. To wait for bytes or writer EOF, use `jobs_read` with an absolute offset. Cancelling an observation does not stop the Process.
+Native finite `jobs_get({ref, rev, wait_ms})` compares the Job’s numeric `rev`, shared by the root and its nodes. A different revision returns immediately, even while running. A control reservation can advance `rev` without changing the attached snapshot `version`. Omit `rev` to wait for the selected root or node to settle. At the deadline you get current status. An unknown journal ends either wait without proving settlement. Output alone does not advance `rev`; use `jobs_read` with an absolute offset for bytes or writer EOF. Cancelling an observation does not stop the Process.
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
+
+For mixed roots, `JobRootPager` fixes the publication cut on the first page. Resume with the same caller, View and, for an admitted caller, writer epoch. After a revoke/regrant or writer transfer, start a new listing. The lower `SessionStore::finite_job_exposures` seek returns currently visible Jobs in reservation order, not a fixed publication cut. Viewing the caller Agent alone does not reveal another Agent’s Jobs.
+
+Agent and Turn child pages order siblings by publication position (newest first), then canonical ref (ascending). The private cursor pairs the position with the original delegation admission or finite reservation to recover the exact ref. An exclusive resume does not require View on the last row. Resuming inside a Graph requires the exact publication and its original manager. If that manager expired the Graph, skip the remaining Nodes and continue with the next sibling. A replacement manager cannot prove expiry, even on the same Session and branch; the page fails rather than reporting an empty result.
 
 For a model or native Agent tree listing (`scope: "tree"`), continue with the cursor from the last page you received. If an ancestor becomes hidden, the next page skips its descendants even if you can still read one directly. Once a page has advanced to a sibling, regranting access does not rewind that cursor. Start a fresh listing to see the restored subtree and Jobs published since the original listing began.
 
@@ -188,6 +335,25 @@ Text is UTF-8, up to 64 KiB, and is written exactly as supplied. EOF closes the 
 
 After losing a reply, use `operations.get` with the saved key on the same Store, principal and Agent. A claimed request can report `unknown` while the OS writer is still running. A lost OS result can leave it `unknown` indefinitely, even if a prefix reached the child. Reusing the exact key cannot write the input again. Changing the target, text, EOF or revision conflicts with an existing claim. Requests denied before admission leave the key unused.
 
+### Keep finite controls on the original owner
+
+For an Actor-backed Rust host, set `CallContext::with_agent_state_writer_epoch`
+from the trusted Actor. A custom `FiniteJobsRuntime`, like the stock Router,
+must compare `matches_agent_writer` with the live owner before a fresh
+write, EOF, cancellation, delivery credit or ACK. Recheck the original
+publication, writer and grants at handoff.
+
+- Model stdin and EOF require `jobs_send` and the original shell together
+  at Actor commit, plus independent `process.input`. Custom Actor gates
+  must support `with_authorized_tool_commits` for both bindings.
+- A deferred approval cannot cross Store reopen, restore, writer transfer
+  or a change to Control or Turn disclosure. Replacing the publisher
+  invalidates a prepared Action stop even with the same JobManager.
+- If a comparison returns `Stale`, read the exact Job without `after`
+  to obtain a new observation. This does not renew approval. Recover
+  the original operation separately by key under current disclosure.
+  Never send more bytes or another stop request to resolve `unknown`.
+
 ## Read retained Job output
 
 On a host advertising `jobs.read`, pass a Process ref directly or select a Graph node by its one-based coordinate. For a Process, choose `stdout`, `stderr` or `result`. A native file operation exposes `result`. The original Agent must hold the `jobs_read` grant and the original producer grants must still authorize the output. A different Agent can have permission to see the Job’s status while its output stays private.
@@ -212,7 +378,7 @@ Use `next_offset` to continue through currently retained bytes. If it is absent 
 
 ## Read binary output
 
-For standalone RPC, bind the original SQLite Session at startup with `aw rpc --agent-stdio --state-dir STATE --session-id SESSION_ID` and the Agent’s existing tool configuration. The stdio owner offers binary reads in its greeting, and `client.supports_binary_read()` also checks the latest `jobs.read` advertisement. Reconnect if the host first enables the profile after attachment. Use `jobs_read_binary` for any retained byte range, including one that splits a UTF-8 character. Rust receives the decoded bytes directly.
+For standalone RPC, bind the original SQLite Agent at startup with `aw rpc --agent-stdio --state-dir STATE --agent-ref AGENT_REF` and the Agent’s existing tool configuration. The stdio owner offers binary reads in its greeting, and `client.supports_binary_read()` also checks the latest `jobs.read` advertisement. Reconnect if the host first enables the profile after attachment. Use `jobs_read_binary` for any retained byte range, including one that splits a UTF-8 character. Rust receives the decoded bytes directly.
 
 ```rust
 use aw_client::contracts::{ReadStreamRequest, Stream};
@@ -279,7 +445,7 @@ A trusted embedding can pass `origin.for_request(&stop, deadline, &charge)` inst
 
 ## Use the same operation from Rust, MCP or a model
 
-Discover the capabilities of the bound host with `system.describe`. `aw mcp attach` defaults to `inspect`. Standalone `aw mcp serve` defaults to `work` and supports additional profiles. For standalone serving, select `--mcp-profile harness` to add harness authoring, or `--mcp-profile authoring` for every available Control operation. The attached SDK sends typed Control calls. MCP uses flat arguments and the `aw_` prefix. A local durable Agent exposes the following additional model tools only when selected by its host. The same Store, caller and Agent authorize each operation.
+Discover the capabilities of the bound host with `system.describe`. `aw mcp attach` defaults to `inspect`. Standalone `aw mcp serve` requires an explicit profile with `--agent-ref`; otherwise it defaults to `work`. For standalone serving, select `--mcp-profile harness` to add harness authoring, or `--mcp-profile authoring` for every available Control operation. The attached SDK sends typed Control calls. MCP uses flat arguments and the `aw_` prefix. A local durable Agent exposes the following additional model tools only when selected by its host. The same Store, caller and Agent authorize each operation.
 
 | Intent | Attached Rust client | MCP | Model |
 |---|---|---|---|
@@ -292,7 +458,7 @@ Discover the capabilities of the bound host with `system.describe`. `aw mcp atta
 | Page the bound Agent’s Turn refs | `jobs_list_turns(ListTurnsRequest::new(origin, limit))` | `aw_jobs_list({scope: "turns", ref, cursor?, limit})` | `jobs_list({scope: "turns", ref, cursor?, limit})` under its model tool grant |
 | List a Turn’s direct finite Jobs | `jobs_list(ListChildrenRequest { turn, cursor, limit })` | `aw_jobs_list({ref, cursor?, limit})` | `jobs_list({ref, scope: "children", limit})` |
 | Read current Agent, Turn, durable source or finite Job state | `jobs_get(target)` | `aw_jobs_get` | `jobs_get({ref})` |
-| Wait for visible snapshot data to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. For a native finite Job, `jobs_get({ref, wait_ms})` waits for settlement instead. |
+| Wait for visible snapshot data to change | `jobs_get(GetJobRequest { target, after, wait_ms })` | `aw_jobs_get({ref, after, wait_ms})` | Agent, Turn or durable source: `jobs_get({ref, after, wait_ms})`. `jobs_get({ref, rev, wait_ms})` compares an Agent, Turn, Process or Graph owner revision instead. For finite Jobs omit `rev` to wait for settlement. |
 | Read retained Process or Graph-node output | `jobs_read(ReadStreamRequest { target, view, offset, limit })` | `aw_jobs_read({ref, view, offset, limit})` | `jobs_read({ref, view, offset, limit})` |
 | Deliver an exact node page for later ACK | `jobs_read_for_ack(request)` | `aw_jobs_read({ref, view, offset, limit, for_ack: true})` | `jobs_read({ref, view, offset, limit})` credits the native consumer |
 | Acknowledge a delivered prefix or finish a terminal node | `jobs_ack(key, AckNodeRequest { node, boundary })` | `aw_jobs_ack({ref, boundary, operation_key})` | `jobs_ack({ref, view, offset})` for Through, `jobs_ack({ref})` for Finish |
@@ -323,16 +489,57 @@ old grants onto new names.
   gaps or repeated bytes against the returned raw end, not encoded length.
   A tail read does not prove delivery of the prefix. Reading never ACKs;
   `jobs_ack` may release only proven output under its own authority.
+- A migrated Agent or Turn wake applies only to its original Event
+  subscription. Repeating the same active subscription preserves it.
+  Unsubscribing, changing one-shot behavior or establishing a new baseline
+  retires that wake. The new generation starts at the current tail and
+  needs its own authority. Previously accepted Inputs keep their identities;
+  inspect those receipts rather than replaying the Job.
+- A pending copy cannot restore a rule removed before migration. Even an
+  older native cursor skips revisions owned by the pre-cutover source book.
+  This fences delivery, not inspection of retained Events.
+- Adding a viewer checks disclosure for accepted Inputs even before they
+  start a Turn. Managing the recipient alone does not authorize sharing
+  another Agent’s content. Queued Inputs are not part of a fork’s history.
+- A migrated wake and an existing exact Event subscription each need
+  their own authorization. For coalesced Result and Settled wakes, the
+  original translated rule names the canonical Event regardless of scan
+  order. The same recipient, Event, subject and generation get one Input
+  and one causal charge. Distinct generations keep separate receipts.
+- Each live or translated rule catches up only to the Event tail observed
+  for that wake. Later publications wait for another pass. The live
+  driver rechecks its registration and grant before each scan and Queue
+  projection. It visits each eligible Input at most once per pass, even
+  when self-delivery skips leave a partial page. This is not an ACK:
+  a later wake can signal the same Pending ID after a lost notification.
+- For translated wakes, the original owner recovers up to one ActorQueue
+  window at a time on attachment and source transitions. A claim or
+  later disposition is not another enqueue. Historical steer and
+  interrupt hints remain inspectable, not automatic controls. Use
+  `legacy_event_inputs_for_recipient` for complete, limit-checked inspection,
+  not to size the queue.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
   explicit steer/interrupt. Use the plan's `inputs_rev` as `rev`, not the
   Agent revision. Only a blind append on the native or stdio plan API
   can omit it. A hold stops future Turns but permits draft changes.
-  Closing freezes the plan. A hold neither releases an older pause nor
-  cancels a Turn.
+  Closing freezes the plan, even for a follow-up already bound to a
+  live owner. A hold neither releases an older pause nor cancels a Turn.
+- Replace `actor_owner::Service::jobs_steer_text` and `jobs_interrupt_text`
+  with host `Inputs::add_keyed` and `send_keyed` for the exact active Turn.
+  A `jobs_send` grant is not control authority. For a single selected
+  control, the owner can inspect the Send receipt’s `control_fact` with
+  its original intent and Turn. Acceptance is not application. Never
+  redirect an unresolved control to a later Turn.
+- Withdrawing View blocks publication and receipt reads. The original
+  owner can still record a rejected or uncertain staged control against
+  its exact preparation. Restoring View permits inspection, not replay
+  of an uncertain Send.
 - Model `jobs_send` takes `input: {text}` for a new Agent submission
   (default ref `.`) or interactive Process stdin. Only a Process root
   takes `input: {eof: true}`. Process input needs the independent
   `process.input` grant. Optional `rev` compares before admission.
+  A confirmed Process write or EOF returns the revision reserved for that
+  input, even if the Job settles before the reply is read.
   No `mode`, Turn, Graph or Node writes. A submission is not a Turn
   start or a queue position. The host chooses scheduling.
 - Attached Control's typed Agent queue and Process requests, including
@@ -397,6 +604,28 @@ For a new Histate index, register the watch first, scan the directory, then repl
 
 **Schedules and external runs.** Use the producer’s Event subject. A pipeline schedule defined with `aw schedule define --event-agent <canonical-agent>` returns an `event_subject`. The `aw schedule run-due` driver records a marker for each occurrence, including overlap skips. For a CI run, the integration publishes its own completion Event after verifying the run and attempt.
 
+### Close an Agent with waiting source Jobs
+
+- The first authorized close cancels this Agent’s waiting alarms, file
+  predicates and directory watches. The Store disables its subscriptions
+  and commits each Job’s `result` and `settled` markers with the lifecycle
+  change under the original causal budget. A publication failure rolls
+  back the change. Completed Jobs and sibling Agents keep their outcomes.
+- Cancellation ends the logical wait. It does not mean the deadline passed,
+  the file changed or a native worker stopped. It creates no separate
+  `jobs.cancel` receipt. Recover the issued ref with the registration key
+  under current disclosure. Reading file details still needs the original
+  binding and live grant.
+- Previously accepted EventInputs remain recorded. A retired recipient
+  cannot resume delivery from a fulfilled one-shot. Restart can interrupt
+  a delegation and fence delivery without authority to cancel its waits.
+  The authorized terminal owner settles them before publishing `closed`.
+- A custom `SourceRuntime` must use the supplied Store and trusted
+  `CallContext`. Match the attached writer before handoff and carry the
+  driver’s epoch into the Store. Persist a selected wake in the fresh
+  registration transaction. Reattach to recover a monitor; replaying
+  registration does not start one.
+
 ## Create a private child on the running owner
 
 Select `agents.create` in the Linux owner's `--server-control-writes`. Persist `client.operation_ref(&key)` before calling `client.agents().create(&key, AgentSpec::new("Reviewer"))`. After a lost reply, attach again to the saved parent origin and call `client.agents().recover_create(&original)`. The applied receipt gives the published Agent ref. A selected MCP Work client uses `aw_agents_create` and reads the same receipt through `aw_operations_get`. This constructor starts an idle worker with an empty history. Child Turn observation and funded delegation require their own grants. [Runnable Rust and MCP example](../../examples/sdk-client/README.md#create-and-recover-a-private-child)
@@ -412,6 +641,414 @@ prove a live worker or a completed Turn. Use `create_keyed` for a Control
 operation receipt. Older taskless calls that recorded no ID cannot be
 recovered this way; inspect the original Agent list before retrying.
 
+### Creation after writer transfer
+
+Bind the origin Actor's original epoch with
+`CallContext::with_agent_state_writer_epoch`. Stdio keeps it when
+resolving provider settings again. An Actor-backed Control creator
+reports the same epoch as its closer via `origin_writer_epoch`.
+Do not pass the current Workspace epoch as a substitute.
+
+Fresh creation checks origin View and the bound writer. For an initial
+task, both that writer and the independently selected destination writer
+must still match after private payload preparation. A stale request
+before preparation consumes no key. If preparation already committed,
+inspect its original outcome instead of resubmitting with another ID.
+
+- `operations().get` reads a retained fact. An exact `publish_keyed`
+  retry can recover the current snapshot without a worker. Both need
+  current disclosure. Neither claims the initial Input.
+- `create` and `create_keyed` also request activation of an open child.
+  An old Actor cannot start it, even after the writer returns to this
+  machine. Reconnect under current authority and reuse the original
+  identity and arguments. A failure to activate does not undo publication.
+- A custom Actor route must implement `AgentActivator::activate_created`
+  and recheck the attached **child** epoch just before registering
+  its worker. The ordinary `activate` hook is for immediate dispatch.
+
+## Read metadata from a bound Agent
+
+With the Rust Host `service` feature, bind the trusted `CallContext` or
+its `ScopedCall`. Binding is free. Each method uses one request admission,
+checks origin Agent View and target access in one Store snapshot, then
+checks the request window again before returning.
+
+```rust
+let reads = service.metadata(&context);
+let domains = reads.domain_list(None, 64)?;
+let principals = reads.principal_list(None, None, 64)?;
+let groups = reads.group_list(None, None, 64)?;
+let projects = reads.project_list(None, None, 64)?;
+```
+
+- For Principal and group pages, `None` selects the **origin** Domain,
+  not a preferred Domain. Pass `Some("/d:DOMAIN")` to select another.
+  Project pages use the caller's own namespaces, optionally narrowed
+  by `Some(&principal)`. Cursors and limits follow the Store rules below.
+- Use `domain_get` and `project_get` with exact canonical refs;
+  `principal_get` and `group_get` take `&PrincipalRef`. Only the latter
+  returns a roster, with separate owner/admin checks.
+- A retained reader holds neither permissions nor a transaction. Losing
+  origin View prevents even reads of otherwise accessible targets.
+  No model tool, provider, enrollment or execution grant is involved.
+
+### Include optional native Views
+
+Use `domain_with_views`, `principal_with_views` or `project_with_views`
+on a bound reader. For example, given a registered Project label and
+a Host decision permitting that handle to see this Project:
+
+```rust
+use aw_host::service::metadata::TextViews;
+
+let mut views = TextViews::new(&registry, &["cards.label", "cards.other"])?;
+views.approve(&label)?;
+let result = service.metadata(&context).project_with_views(project_ref, views)?;
+let project = result.core;
+let label = &result.extensions["cards.label"];
+```
+
+- Approve only exact handles for this read. A name alone returns
+  `Unknown`, even if registered. A stale or replaced handle returns
+  `Unavailable`. The reader resolves one definition snapshot, releases
+  the Store before callbacks and never passes a group roster.
+- Use synchronous `View` implementations with the exact resource type
+  (`DomainSummary`, `DomainPrincipalInfo` or `ProjectSummary`), unit
+  query and `String` output. Up to 16 distinct requested names, 16
+  approvals and 32 KiB of UTF-8 per result. Invalid include lists fail
+  at construction. A panic that unwinds or oversized text gives that
+  name `ExecutionFailed`; the core and siblings remain available.
+- One request admission. Cancellation or deadline expiry can still
+  withhold the read. Synchronous callbacks must be short; the Host
+  checks between calls, not inside them. Presentation only, not model
+  context, durable State or an automatic Process release.
+
+### Enrich exact Agent and Job reads
+
+Use the same [bounded native Views](#include-optional-native-views).
+Approve a handle for **this caller, target and projection**. In
+particular, permission to see status does not cover the answer.
+
+```rust
+use aw_host::service::TextViews;
+
+let mut views = TextViews::new(&registry, &["cards.job"])?;
+views.approve(&status_label)?;
+let reply = service.jobs()
+    .status_snapshot_with_views(&context, &request, views).await?;
+let snapshot = reply.core; // original JobSnapshot, including its comparison result
+let label = reply.extensions.get("cards.job");
+```
+
+- `agents().get_with_views` gives the View the caller's `AgentSnapshot`.
+  `agents().inspect_with_views` takes separate `AgentInspection` handles
+  for [Input and work summaries](#inspect-staged-inputs-and-work).
+  Both hide an active Turn whose source is unreadable. Hidden work
+  remains absent, not a zero count.
+- `jobs().get_with_views` takes an exact Turn ref. Its core is
+  `Option<AgentTurnView>`; a retained Turn can include the public answer.
+- `jobs().snapshot_with_views` and `status_snapshot_with_views` pass
+  only the authorized `aw_control::JobSnapshotValue`, never the version.
+  The status path does not fetch the Turn result. Full reads can release
+  it. Use the original `GetJobRequest` and keep each projection's own
+  version for [conditional reads](#discover-the-active-turn).
+- No matching Turn or source observation, `Unchanged` or `Stale`:
+  the core is intact and `extensions` is empty. Waiting or inherited
+  activity alone is not a retained Turn. Denied reads run no Views.
+  A wait spends one admission and completes before callbacks. A View
+  change doesn't wake it or change the version. To refresh presentation
+  alone, read again without `after`.
+
+This is a Rust Host option, not automatic registration for stdio,
+Control or model tools.
+
+### Inspect Checkpoints and Sandboxes
+
+Use the original Agent context. Both reads recheck its View and the
+selected resource in one Store snapshot. Neither follows a redirect to
+another Project.
+
+```rust
+let checkpoints = service.checkpoints();
+let page = checkpoints.list(&context, ".", None, 16)?;
+if let Some(item) = page.first() {
+    let boundary = checkpoints.get(&context, &item.id)?;
+    println!("{}: {:?}", boundary.history_head, boundary.lifecycle);
+}
+
+let sandboxes = service.sandboxes();
+let page = sandboxes.list(&context, &aw_control::ListSandboxesRequest {
+    project: None, cursor: None, limit: 16,
+})?;
+if let Some(item) = page.items.first() {
+    let sandbox = sandboxes.get(&context, &item.sandbox_ref)?;
+    println!("{}: {} bindings", sandbox.canonical_ref, sandbox.source_count);
+}
+```
+
+- Checkpoints require View of the source Agent. Use `.` or an exact
+  same-Project Agent ref. Request 1–64 live entries,
+  ordered by creation time then ID. On a full page pass the final ID
+  as `after` for the same Agent. A retired cursor still works.
+  Lists omit retired Checkpoints; exact get can return a tombstone.
+  Its empty source list says nothing about the original capture.
+- Sandbox reads require independent Project access. An Agent grant
+  alone cannot list or inspect its Sandbox. The existing list returns
+  counts and `next_cursor` (limit 1–200). Exact get takes a
+  `&aw_control::SandboxRef` and includes named bindings and their revisions.
+- Both exact reads support `get_with_views(&context, target, views)`.
+  Approve [bounded text Views](#include-optional-native-views) on
+  `aw_host::service::CheckpointMetadata` or `SandboxMetadata`, not
+  private Store snapshots. One call spends one admission. Views run
+  after the Store read, never on denial.
+- The Checkpoint exposes its history boundary and note, not its creator.
+  Source descriptions include public kind, access, policy and compatibility.
+  Extension kinds say `extension`. Neither read exposes private paths,
+  extension driver IDs, source refs or retained versions. A separate
+  [stdio approval](CLI.md#read-approved-source-identities) does not pass
+  through to native Views. No physical verification or materialization.
+
+### Create or retire a Checkpoint and close a Sandbox
+
+Only expose these methods on an explicitly authorized Host port.
+Use the authenticated envelope's stable, namespaced ID (up to 256 bytes)
+for each operation. Bind the original Actor writer epoch, never a value
+from request parameters.
+
+```rust
+use aw_host::service::SourceCoverage;
+
+let bound = context.with_agent_state_writer_epoch(original_actor_epoch);
+let checkpoints = service.checkpoints();
+let saved = checkpoints.create_history_keyed(
+    &bound, create_id, ".", SourceCoverage::None, Some("before review"),
+)?;
+```
+
+- Creation needs View of the source Agent. `None` seals the latest
+  committed history, not an unresolved Turn. `AutoAllRequired` on a
+  fresh request requires an open binding with no required sources.
+  No fallback, selected capture or materialization. Retry with the same
+  literal selector, coverage and note. On an exact retry, `.` still
+  names the original result, even if a different Agent is now current.
+- `checkpoints.delete_keyed(&bound, delete_id, &saved.id)?` requires
+  Manage of the source Agent and a live Project. It returns
+  `CheckpointDeleteOutcome::Retired` for retirement or acknowledgement.
+  It does not rewrite history or release retention.
+- `service.sandboxes().close_keyed(&bound, close_id, &sandbox_ref, Some(rev))?`
+  takes a canonical `aw_control::SandboxRef` and requires independent
+  Project authority and quiescence. Repeat the observed revision or its
+  omission exactly. A closed snapshot includes the source count, not
+  binding details. Close never removes files.
+
+Every call spends one admission and requires a nonzero epoch. Fresh
+requests, including acknowledgements, require the original writer epoch
+to be current.
+Matching receipts survive writer transfer. Disclosure requires current
+View of the bound Agent and the original target authority in the same
+Project. Recovery can return a retired Checkpoint or a closed Sandbox
+with a later revision. If disclosure is lost, creation can return a
+non-retryable denial, deletion `PriorInvocation`, and close `None`.
+None of these permits a new request ID for the same work.
+
+### Inspect and withdraw Vault bindings
+
+Use the trusted current Agent. Listing and withdrawal are separate:
+
+```rust
+use aw_host::service::{VaultSetOutcome, VaultSetRequest};
+
+let agents = service.agents();
+let items = agents.vault_list(&context, authorize_metadata)?;
+let bound = context.with_agent_state_writer_epoch(original_actor_epoch);
+let request = VaultSetRequest {
+    reference: ".".into(),
+    name: binding_name,
+    binding: None,
+    rev: observed_agent_rev,
+};
+let outcome: VaultSetOutcome = agents.vault_maintain_keyed(&bound, request_id, &request)?;
+```
+
+- Listing requires current Manage **and** independent Host approval.
+  `authorize_metadata(caller, exact_agent_ref)` returns a live guard for
+  the complete binding list. Acquire it before the Store read, without
+  disclosing data or performing effects. Cleanup runs after the Store
+  unlocks. A cancelled read can withhold the result.
+- At most 128 `VaultGrantSummary` rows, ordered by name: `name`,
+  `projection`, `grant_rev` and `status`. Neither `Stale` nor
+  `RevalidationRequired` authorizes use. No provider or entry identity,
+  private policy, backend locator or secret.
+- Bind the original trusted Actor writer epoch, never a request field.
+  Fresh withdrawal requires exclusive Store ownership, current Manage,
+  that writer and the observed **Agent** revision, not `grant_rev`.
+  Removal advances the revision once; an absent binding records a no-op.
+  Cleanup works while held, closing or closed. A non-null binding can
+  only recover a prior receipt.
+- Keep the original authenticated request ID and every field, including
+  the literal `.` or exact current Agent ref. The [stdio maintenance
+  port](CLI.md#maintain-vault-bindings-without-a-provider) uses
+  `rpc:stdio:vault-set:{request_id}`. A matching retry after writer
+  turnover can return `VaultSetOutcome::Applied { rev }` with the original
+  revision. It does not remove a later grant. A different bound Agent or
+  lost Manage can yield `VaultSetOutcome::PriorInvocation`. Neither
+  outcome authorizes a new attempt or describes the current bindings.
+
+## Inspect Domains and Projects
+
+Use `store.domain_list(&caller, after, limit)?` and
+`store.domain_get(&caller, "/d:DOMAIN")?` for active memberships.
+`store.project_get(&caller, project_ref)?` returns the same summary as
+`project_list`. To narrow discovery, pass your own `PrincipalRef` to
+`store.project_list_for(&caller, Some(&principal), after, limit)?`.
+Another user's ref, a group or a cursor from a different Domain cannot
+select that scope. Agent View doesn't grant Project access.
+
+The [offline CLI](CLI.md#inspect-domains-and-projects) uses these same
+Store snapshots. Start with `None`, then pass `Some(&last.canonical_ref)`
+in the same scope. Page sizes are 1–256. Each read checks current access,
+including the anchor. Names don't affect ordering. The administrative
+`domains` and `domain` methods can provision defaults; don't use them
+as metadata readers.
+
+## Inspect Principals and groups
+
+On an open Store, supply an exact Domain ID and a page size of 1–256:
+
+- `store.principal_list(&caller, domain, after, limit)?` lists active
+  metadata in (kind, handle) order. `principal_get(&caller, &reference)`
+  returns the same metadata, not a roster.
+- `store.group_list(&caller, domain, after, limit)?` returns manageable
+  group summaries in handle order. `group_get(&caller, &reference)`
+  returns the revision and roster. Use `member_refs()` for canonical refs.
+  Both require current group ownership or Domain admin authority in
+  addition to active Domain membership.
+
+Use `None`, then `Some(&last_ref)` with an `aw_control::PrincipalRef`.
+Each page is a new read snapshot: it rechecks the caller and anchor.
+A rename cannot reorder results. These [offline reads](CLI.md#inspect-principals-and-groups)
+never resolve a missing ID as a name or provision a default Domain.
+The original one-shot selector APIs retain their separate lookup rules.
+
+## Change a group by Principal ref
+
+Use `aw_host::service::GroupChange` with the authenticated request ID:
+
+- `service.change_group_keyed(context, request_id, change)?` admits one
+  request. A fresh change checks origin Agent View and the bound writer
+  epoch when supplied. The origin need not be in the target Domain.
+- `store.group_change_keyed(&caller, None, request_id, change)?` is the
+  unbound local form. The [CLI](CLI.md#manage-local-groups) prefixes
+  IDs with `cli:group:`. Neither form starts a runtime or enrolls users.
+
+Fresh changes require active membership, local Domain authority and any
+required quorum. Use the exact Domain ID for `Create { domain, name, members }`
+as Domain owner/admin. Use a group `PrincipalRef` and its observed revision
+for `Edit { reference, rev, name, members }` or `Delete { reference, rev }`
+as group owner or Domain admin. Supply at least one edit. `Some(&[])`
+clears membership; `None` leaves it alone. Supply at most 512 existing
+active same-Domain user refs before deduplication. Group grants follow
+the [current set](#observe-a-group-membership-change), not an Agent revision.
+Agent View and inherited Turn disclosure still require a live user Principal
+in the granting Domain. Neither grants access to a Project's private harness.
+
+Deletion tombstones the handle. Current ownership, ACLs, namespace use
+and a retained Agent's selected HistoryGrant block it. Dropping a direct
+ACL need not retire that grant. Unselected historical grants do not block
+deletion. Projects, Sandbox execution grants and Vault grants currently
+bind users, not groups.
+
+## Recover a group after a lost reply
+
+Keep the original Store, stable caller, origin, operation, ID and arguments,
+including the original revision. Member order and duplicates don't matter.
+Changing the semantics conflicts. Even a no-op edit binds its ID. Matching
+retries read the original commit fact before writer, quorum or member
+resolution. They never reapply a change.
+
+- `Some(GroupRevision { reference, rev })` names the committed result,
+  even after later edits or deletion. It is not a roster or a current
+  fence. [Read the group again](#inspect-principals-and-groups) before
+  another change.
+- `None` acknowledges a committed change without disclosing it. Check
+  current Domain membership, bound origin View and, for edits or deletion,
+  management authority. A replacement can itself withdraw origin View.
+- The original `SessionStore::group_create_host` shares the unbound create
+  identity and returns only the optional ref. Unlike the strict API it
+  can register known users. The unkeyed `create_principal_group` adapter
+  can bootstrap a first Domain without a selector on an empty Store.
+  Neither restores revoked membership.
+
+## Observe a group membership change
+
+Use `EventSubject::from_resource_ref(group_ref, "changed")` with the
+[normal page checkpoint](#observe-agent-changes). The native Store
+returns `{"aspect":"members","rev":N}` once per changed member set.
+`rev` is the group revision. A rename can advance it without a membership
+Event. Group edits never publish a change on each referencing Agent.
+
+An exact read requires current Domain metadata access on the group's
+authority Store. Group membership or Agent View alone is insufficient.
+A revoked reader privately skips unread rows. A visible authority move
+makes the old checkpoint stale. Neither editor identity nor the roster
+is returned. Use [`group_get`](#inspect-principals-and-groups) with separate roster authority.
+
+Control returns the Event marker, not this native data. Principal
+wildcards, durable subscriptions and Handlers are not supported here.
+
+## Observe Sandbox changes
+
+Build the exact selector with
+`EventSubject::from_resource_ref(sandbox_ref, "changed")`.
+Use the [normal page checkpoint](#observe-agent-changes). Establish
+the baseline **before** reading the [Sandbox](#inspect-checkpoints-and-sandboxes)
+so a concurrent edit remains observable.
+
+- The native Store returns `{"aspect":"sources","rev":N}` for a binding
+  change, a settled AW-owned write-capable effect, or the release of
+  retained bindings after close. Closing emits
+  `{"aspect":"lifecycle","rev":N}`. These are Sandbox revisions, not
+  `event_rev`, binding revisions or proof of a particular file edit.
+- No Event for initial layout, grants, rejected or unchanged requests,
+  Prepared/Unknown custody, no-start, or replay. A later proven change
+  publishes once, subject to the normal causal hop limit. Reread
+  current state. The hint names no binding, driver, path, editor or
+  private receipt. It does not advance any sharing Agent's `rev`.
+- Reads require the Sandbox's current Project authority, a locally hosted
+  Workspace and local Domain authority. Agent access and execution grants
+  cannot substitute. Revoked access skips unread rows privately; a visible
+  move off this Store makes the checkpoint stale.
+- `service.events().read` also checks origin View and the bound Project.
+  It returns markers only. Keep its checkpoint separate from unbound
+  Store reads. No wildcard, subscription or Handler route for Sandboxes.
+
+## Observe Agent changes
+
+Use `EventSubject::from_resource_ref(agent_ref, "changed")` and save
+the `next` checkpoint from `events_read_page` with `EventReadAfter::Now`.
+Resume with `EventReadAfter::Checkpoint(next)`. Each read checks current
+View. The Event is a hint to reread state, not a grant or a receipt.
+
+- A direct ACL change emits `{"aspect":"access"}`. Read the current ACL
+  and use Agent `rev` for edits. Group membership changes do not publish
+  on referencing Agents.
+- A draft batch or staged Send emits one `{"aspect":"inputs","inputs_rev":N}`.
+  Use `inputs_rev` for the plan. Drafts leave Agent `rev` alone; Send also
+  advances it when custody transfers.
+- Changing admission emits `{"aspect":"admission"}`. Holding pauses
+  future Turns; it does not cancel a running Turn or discard Inputs.
+- Entering `closing` or `closed` emits `{"aspect":"lifecycle"}` once
+  per transition. The hold imposed by close emits no separate Event.
+  Reread the Agent: only `closed` is terminal. If a delegated Job also settles,
+  `settled` and `changed` have different IDs at the same Event revision.
+  A parent Tool's close carries its causal scope, not a Turn number
+  on the child. Owner restart can interrupt a delegated Agent without
+  a caller; the Event then has no actor. It does not prove that an
+  uncertain effect succeeded.
+- A title edit emits `{"aspect":"title"}`. Event data carries no title,
+  ACL entries or draft text. `event_rev` orders the source's Events; it
+  is not a mutation revision. Receipt replay emits nothing.
+
 ## Retry an Agent state change
 
 For `agent_edit`, `agent_admission` and `agent_access_set` on stock
@@ -420,6 +1057,14 @@ In Rust, use `service.agents().change_keyed(context, id, reference, change)`
 with `aw_host::service::AgentStateChange`. Each operation binds its ID
 for the authenticated caller, including when nothing changed. Do not
 switch between `.` and an explicit ref or add a revision on retry.
+
+An Actor-backed host binds `CallContext::with_agent_state_writer_epoch`
+to the origin Actor's original epoch. Supply the same immutable value via
+`AgentCloseRuntime::origin_writer_epoch` and check it through terminal
+settlement. Stock stdio and its attached Control do this for edits,
+admission, access changes and close. After writer transfer, reconnect for
+fresh changes even if the writer returns and Agent `rev` is unchanged.
+A target in another Project still needs its own writer and permissions.
 
 A replay returns the current authorized snapshot, not the old requested
 state. A lost hold cannot undo a later open. If access has been withdrawn,
@@ -437,6 +1082,63 @@ outstanding work before asking it to finish. Only `closed` is terminal.
 A Rust runtime must opt in via `AgentCloseRuntime::supports_keyed_close`
 for the same Store. Existing unkeyed ports provide no replay guarantee.
 
+### Finish an Agent close
+
+- A fresh routed close pins the target writer and Control generation
+  across controller selection. The stock router holds the original
+  registration. A retired driver cannot redirect the signal to its
+  replacement. Mutable Rust routers must implement
+  `AgentCloseRuntime::select_close_controller` with the same guarantee.
+- The live owner retires only `Pending` Queue entries on this branch.
+  An accepted EventInput remains a fact. A claim, acceptance or
+  unresolved Control still needs its original disposition. If the
+  mailbox withdrew an accepted Input before dispatch, verify the exact
+  `Rejected` fact and explicitly inspect that Queue entry. This is not
+  a settled Turn. Never repeat the Input or signal to recover a reply.
+- The live owner must settle the Turn, Hook custody and directly owned
+  finite work. `agent_finish_close` checks the durable Run, hazards,
+  Actor Input and Control receipts, finite exposures and journaled
+  source releases in the terminal transaction. Two published finite
+  generations with the same canonical ref cannot share one settlement
+  Event as proof. A missing Process is not evidence that it stopped.
+- A live delegation settles the child, allocation and lifecycle together.
+  After owner loss, `interrupted` ends the delegation attempt, not the
+  Agent. Recovery holds the Agent at `closing` and disables subscriptions.
+  Reopening the Store again is not proof of quiescence.
+
+### Stage Inputs without a runtime
+
+`Service::drafts()` exposes the read and draft methods of `Inputs`,
+without a Send route. Given a trusted context, a fresh Host operation
+key and an approved batch of `AgentInputAdd` values:
+
+```rust
+let drafts = service.drafts();
+let plan = drafts.plan(&context, target)?;
+let receipt = drafts.add_keyed(&context, key, target, &items, plan.revision)?;
+```
+
+- `plan` returns ordered IDs and intents without opening the vault.
+  `read` returns one UTF-8 window at the observed plan revision
+  (4–16,384 byte limit). `list` decrypts the full plan, including
+  creator and last editor. All require current origin and target View.
+- `add_keyed`, `edit_keyed` (including reorder) and `delete_keyed` use
+  the same caller/origin/key namespace and compact receipts as Control.
+  The [offline CLI](CLI.md#edit-staged-agent-inputs) uses the exact Agent
+  as both origin and target. To recover, keep the original arguments,
+  including revision. A matching reply describes the original operation
+  even if those IDs have since been deleted. It is not a new edit fence.
+- Fresh keyed changes require the target writer and plan revision.
+  Full-plan `add` also allows blind append, not blind insertion.
+  Bind an Actor's original epoch via `with_agent_state_writer_epoch`,
+  as stock stdio does. This additionally fences the origin, not a
+  different target's writer. A stale epoch blocks fresh changes, not
+  currently authorized reads or receipt recovery.
+- A draft mutation advances `inputs_rev` once and emits one `changed`
+  Event with `aspect: "inputs"`. Agent `rev` stays unchanged. Drafting
+  is not Submit. For staged Send use `service.inputs(runtime)` with
+  the original live owner.
+
 ### Staged Input retries
 
 For full-plan `Inputs` calls and stock stdio `agent_inputs_*`, retain the
@@ -451,6 +1153,92 @@ the live owner's Store, principal, Session, branch, site and writer epoch.
 Send publishes before rereading unselected drafts. A failed read does not
 withdraw an accepted steer. Check the original facts; acceptance is not
 delivery or Turn completion.
+
+### Send after a writer transfer
+
+Bind the sender's original Actor epoch with
+`CallContext::with_agent_state_writer_epoch`. Stock stdio retains it for
+Control and full-plan calls. Do not refresh it from the Store on retry.
+For a fresh direct or staged Send, the recipient's Workspace writer is
+selected independently, before live lookup. Neither a replacement Actor
+nor transfer back to the original node can update an existing preparation.
+
+- Direct Send checks both writers at Queue admission. Paired membership
+  still commits with its original Input. An Action also needs its original
+  registration and Submit authority.
+- Staged Send checks both writers at live binding, encrypted steer
+  preparation and atomic publication. If publication fails, inspect the
+  original facts. Withdraw a live segment only through its original
+  owner while both receipts are still Prepared. Never repeat an uncertain
+  handoff or treat a failed plan read as proof of non-acceptance.
+- Exact replay under current disclosure needs no live lookup or wake.
+  It cannot start a Turn. Explicit child resume separately checks the
+  origin writer and the original pending Input at claim.
+
+### Recover a same-Turn steer or interrupt
+
+- Use the exact canonical Turn on the original Session and branch.
+  Preparation and acceptance require the running Turn's writer epoch.
+  A hold allows same-Turn control; closing blocks both steps. A refused
+  target or authority check at preparation does not open the vault.
+- The stock `InputOwner::publish_control` commits the Send before the
+  Runtime exposes the update to a Step. Custom owners must exclude Steps
+  through publication or use `admit_committed_authority_update` with
+  only the Store commit in its callback. Never reenter the Runtime there.
+  A provisional segment cannot enter the journal as an accepted steer.
+- After cancellation or restart, the Session owner can call
+  `authority_steer_finalize_turn` with the **current** writer epoch
+  once the original Run stops running. It records `Applied` once per
+  `Accepted` request matching the original Run epoch, target, journal
+  ordinal, boundary ID, fingerprint and participant evidence. No vault
+  read, delivery or new grant. Participant retries also require the
+  journal to confirm steer versus interrupt.
+- A conflict can follow a successful disposition of other requests.
+  Inspect each original fact. Missing proof leaves `Accepted` unchanged;
+  `Prepared` and `Accepted` independently block terminal close.
+  Finalization never changes `Unknown`. Do not resend to another Turn.
+  The host-only `authority_steer_payload` read requires the exact current
+  `Accepted` receipt, its active writer and the original encrypted vault.
+
+### Cancel an exact Turn after a writer transfer
+
+Use `service.jobs().cancel` with the original canonical Turn ref and
+a distinct cancellation key. Bind the caller's original Actor epoch
+as for [Send](#send-after-a-writer-transfer). A new cancellation checks
+current Control, its generation, any expected Agent revision and both
+Workspace writers. Returning to the same node does not restore an old
+preparation.
+
+- Direct, Send-bound, child and paired calls use the original Actor's
+  active Turn and dispatching Input. A selected submission also binds
+  the cancellation to that Input, not a later Turn of the same Agent.
+  Foreground prompts require the exact journal and prompt receipt.
+- Inspect the original key with `service.operations().get` after a
+  lost reply. Current View can recover a terminal receipt without a
+  live controller. A durable `Prepared` or `Unknown` is not permission
+  to send another signal. Inspection does not retry it.
+- `Applied` means the controller accepted the signal. Observe the Turn
+  separately for settlement. Cancellation does not close the Agent,
+  undo effects or cancel a later Input.
+
+### Inspect a bound Actor receipt
+
+Use canonical Agent refs and `operations().get` for Control submissions.
+For the lower Actor receipts of an explicitly bound owner,
+`aw::actor_owner::ActorMetadata::query(&operation)?.apply(&owner)?`
+selects the same public fields as stdio `actor_query` and MachineLink
+`Query`. The transport must authenticate and authorize its own caller.
+
+- Use the original request ID. Branch and recipient site come from the
+  owner, not the request. More than 128 visible rows fails the list;
+  query an exact ID instead. No Session ID, payload digest, ciphertext
+  reference or process incarnation is part of the Input or Control reply.
+- `ActorOperationResult` retains trusted native facts in Rust. Serialization
+  now emits the public projection only. It no longer implements
+  `Deserialize`: a reply cannot reconstruct an admission or grant.
+- `ActorMetadata::disposition` requires separate authorization. It cannot
+  run live Turn Control or read a private Notice. If the reply is lost
+  or withheld, inspect the original fact rather than repeating the change.
 
 ## Select a new Agent’s first revision
 
@@ -498,6 +1286,8 @@ To watch without submitting work, call `client.watch_job(agent_or_turn, max_call
 
 On the native single-user CLI, use `--subagent-enabled --tools-allow harness` to let the parent model prepare a private revision and pass it to `agent` in `harness_revision`. Use `--subagent-tools off` for a model-only child and `--subagent-max-model-attempts 1` to allow one child provider attempt. The parent’s Tool call owns the allocation. The child’s original journal records its selected revision, account, payer and inference executor.
 
+The `agent` constructor returns the child’s Agent ref. An operation-scoped policy delegate is different: the original executor supplies the only Tool result, not the delegate’s prose or its internal Session ID.
+
 For a live child, a foreground replay of the original Tool call resolves the first child Input and its authorized Turn result. If the original result cannot be proven, replay reports the child’s current status. Keep the call identity, parent Turn and child reference if the application needs to correlate a later read. Read the delegation counters and original relation with `aw subagent list --output-json`. An embedding that drives an owner-delegated child calls `SessionHandle::start_delegated_invocation` before dispatch. It records the provider intent, reserves the original allocation’s model attempt and consumes any claimed continuation in one transaction. [Runnable consumer](../../examples/sdk-client/README.md#select-a-harness-for-an-owner-funded-child)
 
 ### Coordinate child work
@@ -530,11 +1320,13 @@ Direct Queue enqueue checks the current writer, recipient, requested revision an
 
 A Queue claim opens the existing vault only for a selected Input. An empty mailbox needs no key. If another driver holds the execution root, the Input stays pending; releasing that root does not grant access to its ciphertext. If the key is missing at claim time, the claim and root reservation do not commit. Restore the original material before trying to claim that pending Input again. This is not permission to replay an already claimed Input.
 
-`SessionStore::reconcile_native_turn` and `reconcile_source_turn` can commit an original Input and Queue disposition before returning an error from ciphertext cleanup. Inspect the original facts first. After restoring the original vault, exact reconciliation can finish the missed unlink without repeating the Turn. A changed Agent revision wakes local status readers on commit, independently of cleanup.
+`SessionStore::reconcile_native_turn` accepts direct native tools and foreground native Graphs in the same original Run. A Process-capable Graph requires `reconcile_source_turn` even if no shell ran. Both check the complete named bindings and original release or no-start evidence. Neither method supplies missing physical proof or retries a Tool. See [native Turn recovery](CLI.md#recover-an-interrupted-native-turn).
+
+Both methods can commit an original Input and Queue disposition before returning an error from ciphertext cleanup. Inspect the original facts first. After restoring the original vault, exact reconciliation can finish the missed unlink without repeating the Turn. A changed Agent revision wakes local status readers on commit, independently of cleanup.
 
 A SQLite backup retains draft IDs and revisions, not their encrypted text. With the vault unavailable, `host_inputs_list` can still identify the saved drafts; reading the text or adding another draft requires the original master key and items. Listing an empty plan does not initialize a vault.
 
-For same-Turn steer or interrupt, `AuthoritySteerRequest::canonical_target` must name the running Turn on the requested Session and branch. The Store checks the target and Agent lifecycle at preparation and again at acceptance. Holding admission permits same-Turn control; once close begins, neither new steer custody nor acceptance of a prepared steer is allowed. Inspect and settle earlier receipts separately. A refused preparation does not open the vault when the target or authority check fails. If the Turn has settled, inspect the original receipt; a `Prepared` receipt neither proves delivery nor authorizes sending the text to the next Turn. `authority_steer_finalize_turn` records `Applied` once, and only for a currently `Accepted` receipt with a matching journal segment. It does not reconcile `Unknown`. The host-only `authority_steer_payload` read needs the exact current `Accepted` receipt, its active writer and the original encrypted vault. A saved copy cannot read the text after `Applied` or `Unknown`.
+For [same-Turn recovery](#recover-a-same-turn-steer-or-interrupt), inspect steering receipts separately from the original Actor Input.
 
 New steer requests share a 4,096-record audit limit per Session. Preparation can return `Error::Limit` before the audit is full: each `Prepared` request still needs room for up to two more records, and each `Accepted` request needs one. Rejecting a prepared request can release unused capacity; it does not erase its records.
 
@@ -619,8 +1411,10 @@ Two independently bound Agents can share a counter in one process. Register the
 State as a direct dependency of each selected Toolset. Each Agent needs its own
 Write grant and `PreparedHarness::bind_state_writer`; never copy a writer from
 one Agent to the other. Inside the admitted Tool, `NativeToolWrite::snapshot`
-then `replace` publishes only against that exact base. A stale base conflicts;
-it is not permission to retry a journaled Write.
+then `replace` publishes only against that exact base. A stale base conflicts.
+If another writer holds the publisher, either operation returns
+`Conflict("publication is busy")` instead of waiting under the Tool and Actor
+authorization locks. Neither conflict permits replay of a journaled Write.
 
 The [two-revision fixture](../../tests/host_control/state_coexistence.rs) uses
 distinct physical Tool roots; sharing State does not relax the journal's root
@@ -716,6 +1510,111 @@ let builder = builder.shared_hook(registry.snapshot()?.hook(&key)?);
 
 The first line checks the selected native ID and revision and stages the unit's definitions in one root publication (`Some(0)` is the expected root generation). The second selects the exact callback for one Agent. The revision is a trusted publisher label, not code attestation or a per-Agent grant.
 
+### Complete a native Action without invoking it
+
+For a fixed set of suggestions, use the same registration as the Action.
+For example, if `Pick::Input` is a native `Face` enum:
+
+```rust,ignore
+let key = stage.action_with_completions(
+    "pick", version, "Pick card", "Use the released card", Arc::new(Pick),
+    [("Front", Face::Front), ("Back", Face::Back)],
+)?;
+```
+
+- Supply at most 32 distinct labels (1–128 UTF-8 bytes, no surrounding
+  whitespace). Titles must be nonblank and at most 128 bytes; descriptions
+  at most 512. All three reject controls and bidi overrides, embeddings
+  and isolates. A rejected contribution aborts the whole publication.
+  Plain `stage.action(...)` has no completions.
+- Use `snapshot.actions()` for host inventory. For a picker, first select
+  what its audience may see. Use `snapshot.action_help(&key)?` or, with
+  `native-ui`, `snapshot.bound_action_help(&binding)?` to check the exact
+  registrations. `help.descriptor().completions(prefix)` matches locally,
+  case-sensitively, in publisher order. Display `choice.label()` as text.
+  No callback runs or receives the prefix.
+- Keep a clone of each displayed choice on the host, not just its label
+  or index. Drop the snapshot while waiting. Resolve help again on a fresh
+  snapshot and use `help.input(&choice)?` for a borrowed typed preset.
+  Reinstalling even the same version and label invalidates that choice.
+  The host decides how to own the input; no Clone or serde bound is added.
+- Only register small, inert, non-secret presets. The bounds cover count
+  and display text, not the size of arbitrary Rust values. Never store
+  caller authority or live revisions there. [The Service example](../../crates/aw-host/tests/native_action.rs)
+  supplies the expected revision and authenticated caller separately.
+  Selection is not invocation, permission or a claim of availability.
+
+### Submit one Agent Input from a native Action
+
+Use `aw_host::service::ActionInput<'a>` as the Action's `Context<'a>`.
+The host approves the callback, its typed input and one exact text for
+the caller's **current Agent**. The callback can call `port.submit()?`
+once or drop the port. It cannot read or replace the text, change the
+target or key, steer a Turn or start inference through this port.
+
+For an Action returning `()`:
+
+```rust,ignore
+use aw_host::service::ActionSendStart;
+
+let start = service.agents().prepare_action_send(
+    &context, &key, text, expected_rev, &registry.snapshot()?, &action, &runtime,
+)?;
+match start {
+    ActionSendStart::Replay(receipt) => show_queue(receipt),
+    ActionSendStart::Ready(call) => call.run(input).await?,
+}
+```
+
+- Authenticate the caller, bind the original writer epoch for an Actor
+  and authorize the Action separately. Fresh preparation pins the exact
+  registration and live owner. Queue acceptance rechecks the Store,
+  writer, Submit grant generation and any required Agent revision.
+  Only new custody warrants a wake. See the [real owner test](../../tests/host_execution.rs).
+- Keep the key, approved text, expected revision and Action
+  `DefinitionName` (Extension, local ID and component version) available
+  privately. The original locator binds the exact submission and principal
+  to the ordinary user and Agent key scope. A plain Send or changed Action
+  under that key conflicts. Reinstalling the same component can recover
+  the receipt, not use a withdrawn handle for a new Send.
+- After a lost reply, use
+  `service.operations().action_send(&context, &key, text, expected_rev, &name)?`.
+  This verifies the supplied identity and returns current Queue custody
+  under current View, without a registry, live Agent or retry.
+  `operations().get` alone cannot identify the Action. Neither read
+  proves that edited text ran unchanged or that the callback finished.
+  No receipt is **not** permission to repeat an uncertain invocation.
+  The key covers this Send, not arbitrary callback inputs or other effects.
+
+### Reload selected native definitions together
+
+Use `ExtensionRegistry::update` for host maintenance. Pass an exact root
+revision and the original handles, not just their names. For example:
+
+```rust
+let (revision, replacements) = registry.update("cards", expected, |edit| {
+    edit.remove_action(&pick)?;
+    edit.remove_resource(&card)?;
+    author(edit.registration()) // same additive API as the original install
+})?;
+```
+
+- Release shared registry facades, snapshots and affected native pins first.
+  A stale root skips the callback. A failed edit, even if caught, discards
+  the whole candidate. Keep external effects out of the callback.
+- Only that Extension's exact registrations can change. Use `edit.replace_tool`
+  with a newer host epoch; no remove-and-readd shortcut. Select and authorize
+  replacements separately. Unchanged handles keep their identity.
+- Use `edit.remove_vault_provider(&handle)?` for an Extension-owned
+  provider. Outstanding readers, implementation pins (including weak
+  references) or a bound broker block the whole update. Withdrawal leaves
+  Agent grants and provider entries intact; reinstalling a signing provider
+  does not restore its old authority. Built-ins use the Vault leaf directly.
+- For a live Handler, suspend delivery separately before reload. Reattach
+  under current service authority and inspect any outstanding receipt.
+  Publication neither ACKs nor resets a cursor. It does not migrate State,
+  retire Source or Sandbox drivers, or clean up durable data.
+
 ### Migrate Agent and Runtime Hooks
 
 The Rust callback trait is `Hook`, not `Extension`. Change callback
@@ -754,11 +1653,11 @@ To replace a catalog registration, drop registry snapshots, bound Agents and ret
 
 ### Veto one tool-free summary request
 
-Register a native `extension_registry::authoring::ProviderHook` with `stage.provider_hook(id, version, hook)`. The host passes `registry.select_provider_hook(&key, &payer)?` to `SummaryExecutor::execute_with_provider_hook` for one request. The callback sees the selected model only, after the executor checks the journaled summary intent. It cannot change request bytes, obtain credentials or select another payer. `Continue` still requires live source and account authority; a veto settles the existing intent without calling the Provider. Ordinary `execute` and other inference paths do not install or inherit this hook.
+Register a native `extension_registry::authoring::ProviderHook` with `stage.provider_hook(id, version, hook)`. The host passes `registry.select_provider_hook(&key, &payer)?` to `SummaryExecutor::execute_with_provider_hook` for one request. The callback sees the selected model only, after the executor checks the journaled summary intent. It cannot change request bytes, obtain credentials or select another payer. The selection pins the hook until the request ends. After `Continue`, the executor rechecks source and payer authority. A veto or unwinding callback settles the existing intent as failed without a Provider call, candidate or reported usage. Ordinary `execute` and other inference paths do not install or inherit this hook.
 
 ### Veto one prepared pipe launch
 
-Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. `Veto` returns no prepared launch; `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
+Publish a native `extension_registry::authoring::ProcessHook` with `stage.process_hook(id, version, hook)`. A trusted host opts in with `launch.check_process_hook(&registry, &key)?` on an `aw_tools_adapter::process::PreparedPipeLaunch`. The hook sees only whether stdin is open, not the command, arguments, environment, pins or credentials. A veto or unwinding callback drops the preparation and its custody pins. A veto returns a denial; an unwind returns a fixed protocol error without the panic text. `Continue` returns the original preparation. The host must still journal intent and pass its usual authority, cancellation, containment and spawn checks. Publication alone affects no process. This is not the ABI 2 Agent Hook or a system-wide launch policy.
 
 ### Parse ABI 2 Tool input
 
@@ -801,21 +1700,87 @@ agent.permit_registered_source_tool(agent.actor().clone(), set.tools[0].name(), 
   reports the earliest limit only while polling inline work. It grants
   nothing and does not follow spawned tasks. Standalone Process stop and
   Event publication are refused inside these windows.
-- These Agent callbacks request **no ports**. No automatic restart, replay,
-  rebind or permission transfer. Treat lost replies as uncertain; inspect
-  the original Turn. Processes still run with OS-user authority. This is
-  explicit Rust-host selection, not stock CLI ABI 3 attachment.
+- Use the batch above for gates **without ports**. No automatic restart,
+  replay, rebind or permission transfer. Treat lost replies as uncertain;
+  inspect the original Turn. Processes still run with OS-user authority.
+  This is explicit Rust-host selection, not stock CLI ABI 3 attachment.
 
-Select optional Agent Views via `agent_views`. After the core read, pass
-only handles approved to see this particular `aw_control::AgentView`:
+For gates requesting Tool ports, bind the Tools first. Then authorize
+each gate separately on the intended Agent, **instead of** passing those
+Hook keys to `bind_agent_set`. A plain binding cannot dispatch such a gate.
+For example, to let a Prompt gate see and narrow one scoped Tool:
+
+```rust,ignore
+registry.bind_tool(&set.tools[0], &mut agent)?;
+let authority = agent.tool_binding_authority();
+let names = [set.tools[0].name()];
+let prompt = registry.snapshot()?.hook(&set.hooks[0])?;
+prompt.bind_tools(
+    &mut agent, authority.select_tools(&names)?, ToolView::Visible,
+    Some(authority.authorize_tool_visibility(&names)?),
+)?;
+```
+
+- With `tools_inspect` alone, pass `None` and one `ToolView`: `Registered`,
+  `Callable` or `Visible`. Prompt, Tool-call and Tool-result gates get
+  one request per matching callback. Only the selected view of versioned
+  Extension pins is released. Tool gates observe the originating model
+  invocation's declarations, not a new Prompt.
+- Only a Prompt gate may also request `tools_set_visible`. It must use
+  `Visible` and a separate permit for the same owner and registrations.
+  Two requests total; the first restriction attempt consumes the permit.
+  The gate can hide scoped Tools for this Prompt, never restore hidden
+  ones, change ToolPolicy or invoke a Tool. A new Prompt starts afresh.
+- The native Agent rechecks scope at dispatch and current callability
+  for callable/visible pins. A missing native port fails closed. Binding
+  approves disclosure on every matching callback for that Actor, not
+  just the first Turn. Authorize Tool use independently.
+
+### Include Process Views in a bound Agent read
+
+Enable `aw-host/process-views` and select `agent_views` at installation.
+The Host approves exact handles **after** checking the caller's current
+origin and target View. Approve this caller, snapshot and recipient, not
+a name supplied by the client.
+
+```rust
+let count = &installed.agent_views[0]; // the selected scribe.count handle
+let reply = service.agents().get_with_process_views(
+    request, ".", &registry, &["scribe.count"], view_deadline,
+    |agent| {
+        if may_release_to_scribe(agent) { std::slice::from_ref(count) } else { &[] }
+    },
+).await?;
+let agent = reply.core; // same public aw_control::AgentView as Control
+let label = reply.extensions.get("scribe.count");
+```
+
+- One admission and one snapshot. Approval runs outside the Store.
+  Only the approved peer gets the three presentation fields below.
+  No implicit launch, retry or new port.
+- Up to 16 distinct names and 16 approved handles. Each call resolves
+  the exact handle, never a replacement. Unapproved names are `Unknown`,
+  ambiguous approvals `Denied`, withdrawn handles `Unavailable`.
+- Use one absolute View deadline for the batch, within the ABI's ten-minute
+  limit. An expired View budget can leave the core and earlier results
+  intact. The outer request deadline and cancellation still apply during
+  and between callbacks and can withhold the whole read.
+
+For an independently authorized projection, the lower reader takes the
+same exact handles:
 
 ```rust
 let query = aw_extensions::ProcessViewRequest { deadline, cancellation };
 let facet = registry.read_included_view(&approved, "scribe.count", &agent_view, query).await;
 ```
 
-Return the core snapshot even on `ViewFailure`. The Process receives only
-`{title, lifecycle, admission}`, no locator, revision, ACL, Turn or port.
+Return the core snapshot and successful siblings even on `ViewFailure`.
+`read_included_view` maps an unwinding native callback to
+`ViewFailure::ExecutionFailed`, including after an async suspension.
+Calling the implementation directly bypasses that guard.
+
+The Process receives only `{title, lifecycle, admission}`, no locator,
+revision, ACL, Turn or port.
 The host must authorize both the underlying read and disclosure to the
 Process; a permission bit in a supplied struct is not proof. Output is
 presentation-only text (32 KiB including JSON quoting). Do not admit it
@@ -824,9 +1789,88 @@ to history or model context. `AsyncView` uses the same typed registry as
 live users before `registry.remove_view(key, Some(root_generation))`.
 A stale selection fails without resolving a replacement by name.
 
+Keep stdout quiet between callbacks. The host rejects trailing bytes
+buffered with an ABI 3 `describe` reply. After a validated callback reply,
+it keeps that result but retires the connection if it read past the reply.
+Before the next top-level request, it checks for immediately readable idle
+output or EOF under the I/O lock, before consuming an ID or sending input.
+This is a boundary check, not continuous monitoring. Nested `ctx.*` requests
+still need the live invocation scope. The TypeScript SDK closes a
+synchronous callback's ports on return and never reuses a `c:` request
+ID on that connection. A stale fault yields `unknown_outcome`, not a
+refusal of the current call.
+
+### Restart one retired ABI 3 member set
+
+Retain the original installation instead of withdrawing members
+individually. For a mixed offer, select the inert declarations before
+installation as described below.
+
+```rust
+let original = aw_extensions::ProcessInstallation::install(
+    &registry, expected, &options, selected,
+).await?;
+let keys = original.members(); // explicit bindings and grants, as above
+// After confirmed loss, receipt inspection, suspension and release of pins:
+let fresh = original.restart(&mut registry, current, &options, next_epoch).await?;
+```
+
+- `retired()?` checks this connection, not a name. Busy is not loss.
+  Before restart, inspect uncertain effects, suspend each attached Handler
+  and release snapshots, bound Agents and implementation pins. Failed
+  publication can still have started and described a candidate Process.
+- Supply pinned launch options again. Use `Some(newer_host_epoch)` with
+  Tools and `None` otherwise. The fresh offer must match **all** original
+  declarations, including schemas and requested ports, in any order.
+  Package pins are not executable attestation.
+- One root update replaces the exact Tool, Hook, Agent View, Action,
+  Handler and optional status registrations or none. Unrelated publications
+  do not invalidate the original keys. Select from `fresh.members()` in
+  fresh manifest order; nothing is replayed, rebound or granted. Reattach
+  each Handler explicitly under current authority; the selector and
+  delivery schema are unchanged.
+- With `aw-extensions/native-ui`, use `ProcessInstallation::install_with_status`
+  instead of `install` for one status renderer. Append the complete UI
+  declaration and host-selected slot to the same arguments. Restart keeps
+  that slot. Project with `fresh.status()` and authorize the text anew.
+  The old UI key and its Action bindings are stale.
+- This is an in-process restart path, not durable installation storage
+  or a watcher.
+
+For a restartable mixed offer, set `SelectedProcessMembers::inert` before
+`install` or `install_with_status`. For example, with one host Event codec
+and a sibling Action:
+
+```rust,ignore
+let mut event = None;
+let inert = SelectedInertDefinitions::new(&approved_inert, |stage| {
+    event = Some(stage.event_type::<Greeted>("greeted")?);
+    Ok(())
+});
+let selected = SelectedProcessMembers {
+    actions: &action_pins,
+    inert: Some(inert),
+    ..Default::default()
+};
+```
+
+Supply the complete Resource, Event, ordinary Setting and State
+declarations. Keep the status renderer separate. The closure runs once
+during initial staging; use its keys **only after** successful installation.
+A failed publication can leave tentative keys in caller variables.
+
+Restart describes the entire peer again, then checks every original
+inert handle in the registry snapshot fenced by the update revision.
+The candidate can already have started when this check fails. Removing
+and reinstalling even an identical Event invalidates restart. On success
+the same typed keys, host content, codecs and State owner survive, while
+the executable keys change together. No State migration or setting release.
+See the [mixed restart fixture](../../crates/aw-extensions/tests/actions.rs).
+
 ### Publish typed declarations and a status renderer
 
-Use `aw_extensions::install_process_offer` for a mixed offer. Supply the
+For a mixed offer without a restart selection, use
+`aw_extensions::install_process_offer`. Supply the
 usual member pins plus the **complete host-approved declarations** for
 Resources, Events, State, ordinary Settings and UI, including their schemas.
 The host checks these declarations and compiles their schemas before
@@ -861,7 +1905,28 @@ For a trusted host, `aw_extensions::install_process_actions(&registry, expected_
 
 To require individual Action pins as well as the package pin, call `install_process_callback_set(&registry, revision, &options, &action_pins, &[])`. Supply the complete nonempty Action set, in any order. Before startup, callback installation checks the selected package namespace and any explicitly selected Action or Handler IDs against the native registry’s naming rules. A valid wire label is not necessarily a valid registration ID. Names learned only from `describe` are still checked at installation. The host compares each owner, role, ID, revision and contract version before publication; a missing, extra or changed member installs nothing. Handles follow manifest order. Pins identify advertised versions, not executable contents or port grants.
 
-TypeScript authors can use `defineAction` and `serveActions` for object or scalar inputs. Supply the wire schema and a synchronous `parse` paired with the Action’s typed `run`; invalid or pending parses do not enter `run`. Results remain bounded text. The [Event page example](../../examples/process-extension-ts/event-counts.mts) (`--page-size`, `counts=demo.2`) accepts `{after, limit}` separately from its text-only `read` Action. An input row count is a request, not authorization to enlarge the host’s release.
+TypeScript authors can use `defineAction` and `serveActions` for object or scalar inputs. Supply the wire schema and a synchronous `parse` paired with the Action’s typed `run`; invalid or pending parses do not enter `run`. Results default to bounded text. The [Event page example](../../examples/process-extension-ts/event-counts.mts) (`--page-size`, `counts=demo.2`) accepts `{after, limit}` separately from its text-only `read` Action. An input row count is a request, not authorization to enlarge the host’s release.
+
+For structured output, pair `result_schema` with a pure, synchronous
+`parseResult(value)`. Its return type constrains `run` (sync or async).
+The SDK closes the invocation scope before parsing the result. The
+parser returns the plain JSON value to send; Rust independently validates
+it against the schema compiled at installation. Keep a new wire shape
+distinct from earlier text contracts.
+
+```rust,ignore
+let reply = action.invoke_typed::<Summary>(ctx, input, &approved_result_schema).await?;
+```
+
+Supply the expected schema as a host-owned `Body`. A different schema
+value refuses the call **before dispatch**. A successful reply is decoded
+into the host's Serde type under the original Process lock. Handle a
+correlated `Fault` separately. An invalid result, host decoding failure
+or `unknown_outcome` retires the connection for all siblings. Inspect
+effects through their owners; never use the return as a receipt or retry
+on missing output. The [Event page fixture](../../crates/aw-extensions/tests/event_page.rs)
+compares the text and structured summaries by row IDs and continuation,
+not opaque checkpoint bytes.
 
 Call the native `Action::run` with a bounded wire `Body` and `ActionInvocation { deadline, cancellation, nested_calls, setting }`. Authorize the input, audience and any effects first. To release one ordinary setting, supply `Some(&ReleasedSetting { key, value })` from already authorized configuration. A requested port does not read the configuration registry. The child must request `settings_get`, echo this invocation’s scope and ask for that exact key; other keys are denied. A released null means “unset”; `setting: None` releases no settings.
 
@@ -884,7 +1949,8 @@ to the peer separately. On each nested read, `ctx.tools.callable()` checks
 availability, Actor policy and the current Envelope. `ctx.tools.visible()`
 also checks this Prompt’s current restrictions or the originating Tool
 invocation’s declarations. Only pins are returned. A different view is
-denied; no Tool call, visibility write or Process Agent gate port is granted.
+denied; this Action or Handler release grants no Tool call, visibility
+write or separate Agent gate port.
 
 For one explicit Prompt restriction, pass the **two separate** native
 capabilities to `action.invoke_with_tool_visibility(invocation, input,
@@ -925,9 +1991,13 @@ If trusted host code awaits another ABI 3 callback while serving a port
 (for example a UI interaction), each Process needs its own explicit
 authorization. The same task shares **limits only**: root depth 0, at
 most 8 nested levels, the earliest deadline and every enclosing
-cancellation. Each `ctx.*` request, even a refusal, costs one credit at
-every level (at most 256 for the root). No inherited setting, Actor
-grant or port. Host Event publication and Process stop must remain standalone. Await
+cancellation. The host checks these limits before resuming a suspended
+port or transport exchange and before accepting the final reply. Expiry
+after dispatch retires the connection; it cannot undo a committed effect.
+Inspect the original receipt rather than retrying the callback.
+Each `ctx.*` request, even a refusal, costs one credit at every level
+(at most 256 for the root). No inherited setting, Actor grant or port.
+Host Event publication and Process stop must remain standalone. Await
 nested callbacks inline: a started child cannot resume outside that
 parent. Spawning a separate task is not a supported delegation mechanism;
 task-local limits do not grant or supervise detached work.
@@ -1062,21 +2132,63 @@ For two or more Handlers from one Process, `install_process_callback_set` takes 
 
 With `aw-host/process-handlers`, call `ProcessHandlerBinding::attach(&store, &registry, &key, &authority, start)`. First attachment establishes a baseline. Replacement requires a **suspended**, compatible cursor and a strictly newer Handler registration revision. The original service authority, placement, Store generation, baseline and outstanding receipt stay in force. An active cursor, a same-numbered registration from a restarted registry, or a changed schema is not a restart grant. Inspect a refused attachment; do not clear the receipt or silently rebaseline.
 
-For a direct executor attachment, pass the original Handler reader and typed key to `store.events_handler_attach_executor(&reader, &key, &authority, start)`, not just a descriptor. The Store rechecks that exact registration at commit. Withdrawing it after lookup prevents attachment even when a host still holds the live implementation. Unrelated publication does not invalidate the key. Withdrawal after attachment is not suspension.
+### Poll and acknowledge an attached Handler
+
+Use the executor returned by the original Store, not a descriptor:
+
+```rust
+let (active, executor) =
+    store.events_handler_attach_executor(&reader, &key, &authority, start)?;
+let poll = executor.poll(&authority)?;
+```
+
+For a Process use `binding.poll(&authority)?` instead. On `Delivery(item)`,
+inspect the Event and any earlier attempt. Only after independent acceptance
+call `executor.ack(&authority, &item.receipt)?` or the same method on
+`binding`. Repeating the last ACK returns `advanced: false`. Neither polling
+nor ACK invokes a callback. A pending receipt can be returned again; that
+does not make a second invocation safe.
+
+- Keep the Store and registry alive. Attachment, poll and ACK check the
+  exact registration at commit. An unrelated publication is harmless;
+  removing and reinstalling the same definition does not revive a handle.
+  A different activation, Store reopen or restore invalidates the executor.
+- Supply the current service authority each time. Delivery and fresh ACK
+  recheck the original Event's source and disclosure. A blocked pending
+  Event stays pending. Inspect placement and retention before recovering
+  a lagged cursor.
+- A Process binding refuses delivery and ACK after observed retirement
+  or a consumed suspension attempt. A liveness check is not a dispatch
+  guarantee. Withdrawal alone does not suspend the cursor.
+- Descriptor-based `events_handler_poll` and `events_handler_ack` remain
+  administrative operations under service authority. They can advance
+  durable state. Never use them as a fallback for a stale executor.
 
 To disable a live Handler deliberately, call `binding.suspend(&authority)?`. This consumes the binding and uses the same one-use Store target captured at attachment. A successful suspension stops durable delivery, preserves any pending receipt, and leaves sibling callbacks alone. It is not an ACK, cancellation of an in-flight callback, withdrawal of the definition, or proof that the Process exited. Dropping the binding alone does not suspend the cursor. On error, inspect the original cursor rather than suspending by name.
 
 For a Handler that also reads a typed Event page, `aw-host/process-handler-events` enables both `process-handlers` and `aw-extensions/store-events`. The [two-Agent example](../../crates/aw-host/tests/process_handler/event_page.rs) passes a checkpoint from an inbox delivery, then separately releases one page from the meter Agent. A receipt is not a View grant on the meter. The page cursor cannot advance the inbox receipt; ACK that receipt separately.
 
-Poll the original Store as the service principal. After authorizing disclosure and effects, pass only the released fields to `binding.handler().invoke(ctx, body)`; a success is not an ACK.
+After authorizing disclosure and effects, pass only the released fields to `binding.handler().invoke(ctx, body)`; a success is not an ACK.
 
-For automatic loss handling, drive `binding.suspend_on_retirement(&authority)` in the host’s task scope for each attachment. Dispatch concurrently through the same Handler obtained from `registry.snapshot()?.event_handler(&key)?`. A poisoned connection wakes supervision even when a sibling made the call. Unix child notifications (a timer on non-Unix) prompt an exact leader check; neither the notification nor a busy callback proves exit. Cancelling the wait retains the suspension target. An observation error requires host attention.
+For automatic loss handling, drive `binding.suspend_on_retirement(&authority)` in the host’s task scope for each attachment. Dispatch concurrently through the same Handler obtained from `registry.snapshot()?.event_handler(&key)?`. Attachment and liveness checks reject idle output or EOF, even with a live leader. While supervision is armed, the same reader wakes the host on idle output or closure, including after a sibling’s valid reply. That reply stands; the outstanding receipt still needs inspection. Unix child notifications (a timer on non-Unix) prompt an exact leader check; neither the notification nor a busy callback proves exit. Cancelling the wait retains the suspension target. An observation error requires host attention.
 
 Alternatively drive `binding.suspend_if_retired(&authority)` on host liveness checks. Neither attachment nor registration spawns a watcher. Both paths target only the captured activation. There is no implicit restart or permission to rerun the outstanding receipt. The [real-child example](../../crates/aw-host/tests/process_handler.rs) checks the old result before ACKing after explicit reload.
 
 TypeScript authors can use [`serveEventHandler`](../../examples/process-extension-ts/handlers.mts) with an input schema, a pure synchronous parser and a text-returning callback. The [ready example](../../examples/process-extension-ts/ready.mts) accepts just the released count, not the full Event or receipt ID. Its `Ready: 3` return is data; the host retains the receipt and ACK authority. For a mixed peer, `serveActionHandler` routes by role **and** local ID. The example’s `--with-action` mode advertises manifest `demo.2`: `report` as an Action takes text and requests a setting, while `report` as a Handler takes the released count and requests no ports.
 
 To give the Action a different input type, pass a `defineAction(...)` result in the mixed offer’s `actions` list. In `ready --typed-action` (`demo.5`), select Action `report@v2` for `{title}` and Handler `report@v1` for `{count}`. The host checks the selected schema; the child runs only that member’s parser. The Action still needs a separate `prefix` release, even when the Handler has a pending receipt.
+
+### Resume a durable Handler
+
+`events_handler_activate` uses `start` only on first activation. A compatible
+resume preserves the baseline and pending receipt. It cannot roll back the
+registration or change the service authority, selector or schema. Inspect
+outstanding effects before using `events_handler_rebaseline`: it explicitly
+replaces the cursor and discards its pending receipt.
+
+After restore, even a replay of the same Event at the same activation number
+gets a new receipt. ACK only the current delivery. Use the Event ID, not
+the receipt, for product idempotency.
 
 ### Suspend only the Handler activation you observed
 
@@ -1105,17 +2217,239 @@ To wait on a typed checkpoint in Rust, use `store.events_read_typed(&mut reader,
 
 For a native Handler, call `reader.decode(&key, delivery.event.schema.as_ref(), delivery.event.data.as_ref())?` on an authorized delivery. If application deserialization withdraws the selected Event type, decoding returns an error rather than the typed value. An unrelated registration does not invalidate the key. This check neither undoes effects inside trusted Rust code nor advances the pending receipt.
 
+### Event mutations after a writer transfer
+
+For an attached Actor, pass its **original** epoch via
+`CallContext::with_agent_state_writer_epoch`. For a Store-level
+[Process offer](#publish-one-host-prepared-event), pass
+`aw_store::AgentStateOrigin::new(agent.as_str(), Some(epoch))`
+instead of the unbound `&agent`. Never refresh an old Actor from
+the current Workspace writer.
+
+- A fresh marker needs the origin writer when bound and the current
+  writer of the exact open source. Keyed typed publication pins the
+  source writer across encoding or Process preparation. A running
+  Turn publishes under its recorded writer, not today's replacement.
+- Subscription changes require the recipient writer independently of
+  the bound origin. Automatic selection runs outside Store locks.
+  Implement `EventRuntime::select_subscription_wake` without side effects:
+  return a previously issued reference or a live selection and the
+  recipient Actor's epoch. The Store rechecks the recipient and commits
+  a new wake grant only with a changed rule. An unchanged active rule
+  keeps its generation, grant and backlog.
+- For Host calls, retry the same key under current disclosure. For a
+  Process offer, inspect the original operation instead of invoking
+  again. Receipt replay skips selection and notification. An old enable
+  cannot rearm a fulfilled or disabled rule. Use a fresh key and current
+  authority to rearm. Directory watches still require the original watch
+  writer and file grant. Recover accepted Inputs through the recipient,
+  not by republishing the Event.
+
+### Publish a typed Event from a bound Agent
+
+For standalone Host metadata, approve the public object for the **current
+Agent** before calling. Use the Host's authenticated operation key and
+a live `EventKey<T>` pinned with a `ComponentVersion`:
+
+```rust
+let types = registry.event_types();
+let receipt = service.events().publish_typed(
+    &context, &operation, &types, &accepted, &decision,
+)?;
+let id = receipt.value; // Some(original Store Event ID)
+```
+
+- The synchronous call spends one admission. A fresh publication
+  requires Control of the idle, open origin. The Store checks the
+  source before native serialization and again before commit, including
+  access generation, Agent revision, history head and Store generation.
+  It derives the subject and disclosure manifest. No source override.
+- The serializer runs without Store or registry locks. Use a deterministic
+  encoder without side effects. The 4,096-byte object and depth limits
+  apply to its output. Cancellation and deadline checks cannot preempt
+  trusted Rust code. A stop after commit does not undo the Event.
+- With `events_with_runtime(Some(runtime))`, only a new commit calls
+  `runtime.published()`. A matching retry returns the same ID even if
+  the Agent is now busy or closing. A different schema, implementation
+  revision, encoded object or ordinary marker conflicts. Retrying with
+  a live key runs serialization again; it does not publish again.
+- After a lost reply or key withdrawal, use
+  `service.operations().published_event_id(&context, &operation)?`.
+  The original caller and origin scope, current Control and manifest
+  disclosure still apply to this Host receipt. Lookup needs no registry.
+  The ID alone does not verify a payload or callback. A missing ID or
+  refusal is not permission to retry under another operation key.
+
+Keep Turn and Handler dependencies on their original paths. Do not
+publish protected or derived data through this standalone call.
+[Process Actions](#publish-one-host-prepared-event) still require their
+own one-use release. Control continues to expose a marker, not a payload.
+
+### Read typed Events from a bound Agent
+
+Given a live `EventKey<T>`, a registry reader, the trusted Host
+context and the source `aw_control::AgentRef`:
+
+```rust
+use aw_host::service::events::{EventReadAfter as After, EventReadOutcome as Read};
+
+let events = service.events();
+let start = events.read_typed_page(&context, &reader, &key, &source, After::Now, 32)?;
+if let Read::Page(baseline) = start {
+    let outcome = events.read_typed(
+        &context, &mut reader, &key, &source,
+        After::Checkpoint(baseline.next), 32, 5_000,
+    ).await?;
+    // Inspect `outcome` before adopting a new checkpoint.
+}
+```
+
+- Use `read_typed_page` for an immediate read, or `read_typed` with
+  0–30,000 ms and one mutable reader per wait. Both take limits of
+  1–256. `Now` and `Earliest` return an empty baseline. A wait shares
+  one admission and a 4,096-row scan budget across wakes.
+- Resume with `page.next`, even after an empty scan. Keep the same
+  caller, origin Agent, source Agent and schema. Another origin,
+  an ordinary Event reader or an unbound Store reader cannot resume
+  this checkpoint. A compatible reinstall needs a fresh key.
+- The Store rechecks origin View on every read, including at timeout.
+  A revoked origin fails the call. Losing source View denies a fresh
+  baseline; existing checkpoints privately skip hidden rows.
+  `AuthorizationUnavailable` returns no progress. Keep the previous
+  checkpoint for retry. On `CheckpointStale` or `CheckpointExpired`,
+  reread authoritative state and establish a new baseline.
+- Only schema-matched, disclosed rows reach native decoding, outside
+  Store and registry locks. Scoped cancellation and deadline checks
+  run between rows, not inside trusted code. A schema is not proof
+  of who published the Event. This API neither acknowledges Handler
+  deliveries nor releases data to a Process or model.
+
+## Restore history with its current viewers
+
+On a trusted `EmptyCheckpointRestore` bound to the destination writer, use
+`.for_history_viewers(checkpoint)` with `AgentHistoryForkAccess::Inherit`,
+the explicit destination Project and no task. This selects the existing
+history constructor, not a source sharing policy. The Store checks same
+owner and Domain, Derive, cross-Project Share, the disclosure dependencies
+and the complete View-only direct ACL before the host pins the empty root
+and again at publication. A private source ceiling still prevents sharing.
+See [CLI selection](CLI.md#import-checkpoint-history-into-an-empty-sandbox).
+
 ## Restore a versioned Git baseline
+
+For an Actor-bound host, pass `aw_store::SourceCaller::bound(&actor, project, epoch)`
+through Sandbox construction, close, source changes and cleanup, and through
+checkpoint creation and restore. Use the original authenticated Project and
+writer epoch, never values from the request. For `EmptyCheckpointRestore`
+use `.with_writer_epoch(epoch)`. Passing a bare principal is for trusted
+unbound hosts. The binding limits new work; it is not a grant or a replay key.
+
+Before reading private restore policy, call `SessionStore::checkpoint_replay_restore`.
+Only on `Ok(None)`, call `checkpoint_preflight_restore` to check the live
+source, history audience and destination writer. For Sandbox creation and
+derivation, `sandbox_replay_create` includes the fresh writer and parent
+checks on a miss. Neither check grants physical access or reserves a layout.
 
 Use `GitCheckpointRestoreHost::restore_versioned_baseline` for independently
 retained destination versions, not to replace captured checkpoint sources.
-On interruption use `resume_exact` or `abandon_exact` with the original
-`CheckpointRestoreRequest`, request ID and `CheckpointRestoreLayout`.
+After interruption, check `checkpoint_replay_recovered_restore` before
+opening approval for `resume_exact`, or `checkpoint_replay_abandoned_source_restore`
+before `abandon_exact`. Use the original `CheckpointRestoreRequest`, request
+ID and `CheckpointRestoreLayout`. For standalone Sandbox construction use
+`sandbox_replay_recovered_create` or `sandbox_replay_abandoned_create`.
 `baseline: Some(set)` must match every original anchor, including access and
-checkpoint policy; `None` selects only captured sources. Inspection never
-rematerializes. The host supplies a fresh whole-layout fence through final
-settlement. Abandonment releases only private worktrees, not baseline refs.
+checkpoint policy; `None` selects only captured sources.
+
+Git resume checks the original writer epoch, destination, full source limit
+and current authority when reclaiming the operation, before asking for a
+physical fence. This applies even when the receipt supplies the source
+selection. Publication checks again inside the commit. Inspection never
+rematerializes. The host holds a fresh whole-layout fence through settlement.
+Cleanup of an unpublished candidate requires the current writer, not the
+former epoch. Abandonment releases only private worktrees, not baseline refs.
 See [CLI approval and recovery](CLI.md#restore-history-with-a-retained-git-baseline).
+
+## Verify live Git retention
+
+Before opening private policy, call `checkpoint_preflight_restore` with
+the taskless restore request. Pass the same caller, request, fresh layout
+and whole-set approval callback to `GitCheckpointRestoreHost::verify_retention`.
+The Store checks the live history, writer, exact captured set and source
+leases before inspection and again under the physical fence before returning.
+Git runs outside SQLite. The aggregate `GitRetentionStatus` is an observation,
+not a stored compatibility flag or an instruction to recreate missing refs.
+See [CLI status and exit codes](CLI.md#verify-a-live-git-checkpoint).
+
+## Reconcile retired Git references
+
+A bound host passes its original writer epoch to
+`checkpoint_delete_host_with_epoch`. Retirement never releases a Git ref.
+Before opening private policy, call
+`store.checkpoint_retention(actor, id, Some((project, epoch)))`. Pass that
+observation to `aw_host::source_checkpoint::reconcile_preflighted_git`
+with the independent approval fence. The Store rechecks the retained set
+and writer at claim. An uncertain release preserves the original anchors
+for explicit reconciliation. Settled cleanup skips the driver.
+
+## Preflight a Sandbox source change
+
+For an offline attach or replacement, call `sandbox_preflight_attachment`
+with the original caller, Sandbox, request ID, replacement flag and
+`SandboxAttachmentIntent`. Use `Recover` for resume and explicit replacement
+continuation. For an unresolved request this checks the original writer,
+quiescent layout and size of the resulting set, including unchanged siblings.
+Use `Abandon` for cleanup. Success only permits proceeding to the independent
+policy check. Match the approved revision and anchor with the exact replay
+or recovery API; do not substitute the current revision.
+
+For a keyed setter, `sandbox_replay_source_binding` and
+`sandbox_replay_source_release` check the requested layout on a miss.
+No incoming source is probed for leases on a caller's word alone.
+Preparation still checks the approved selection and claims all scopes.
+See [managed Git sources](CLI.md#change-a-managed-git-source).
+
+## Run a fixed Process on named Git sources
+
+`GitNativeSourceHost::build_execution_with_process` accepts the registered
+foreground Process alone or with native peers. To add `batch`, use
+`build_execution_with_process_graph`. Both use the original Job runtime and
+recheck the approved Git layout, including read-only siblings. The parent
+is a path coordinate, not a granted working directory. The trusted driver
+must enforce every effective access mode and its physical containment policy.
+
+### Release a recorded Process effect
+
+After exclusive reopen, the trusted Host can finish a missed release
+without supplying a Process implementation or an inspection callback:
+
+```rust,ignore
+store.sandbox_recover_recorded_process(
+    &manager, &agent_ref, turn, &call_id, node, &sandbox_ref, &driver_key,
+)?;
+```
+
+Use the original call with `None` for a direct Process, or the constructor
+call with `Some(one_based_node)` for a Graph. Retain the original
+Sandbox driver's `DriverKey`, not a registration revision. The key selects
+a fact, not execution authority. The Store checks current Agent and Project
+authority, the original writer epoch, closed owner Run and complete named
+bindings even on replay. A fresh release also needs compatible SourceDrivers.
+
+A missing proof is a refusal before lease reclaim. Neither a child exit
+nor an interrupted Turn supplies it. A release settles only that effect:
+the Run hazard, Input, Queue and provider outcome are separate.
+
+For independent physical recovery, use `recover_source_process` or
+`recover_source_process_graph_node` with the original call and driver.
+Inside the inspector, pass the independently authorized `GitSourceFence`
+to `GitNativeSourceResolver::pin_process_recovery`. Return the pins **with**
+the driver's independent proof of permanent quiescence. A checkout match
+or terminal record alone is insufficient. Recorded releases replay without
+opening Git. Then use `SessionStore::reconcile_source_turn` or the [offline
+command](CLI.md#reconcile-a-process-capable-source-turn), not native-only
+reconciliation. The CLI opens the exclusive Store as the local principal.
+It needs no live Process driver or launch grant and cannot replace a
+missing release. Recovery issues no execution grant.
 
 ## Native driver registration
 
@@ -1135,10 +2469,17 @@ through key validation. A fresh attachment, even an unchanged one,
 checks the current grant conditions before reading the key. Replaying
 a settled request reads its receipt, not the key.
 
+A bound local owner can use `SessionStore::agent_vault_maintain_host`
+with the original writer epoch, exact Agent and request ID even when
+the provider is offline. Only `binding: None` can commit a new change.
+Use `agent_vault_list` with an independent metadata guard for redacted
+summaries. Neither operation requires a provider handle.
+
 Process broker launch checks the key inside the original launch fence.
-Each signature requires the original provider decision and a current
-grant and writer. Reopening the configured provider creates a new
-authority; old grants do not revive.
+Each reply requires the original provider decision, grant revision and
+current writer. Reattaching the same entry cannot revive an old Process
+broker. Replaying a withdrawal cannot remove a later grant. Reopening the
+configured provider creates a new authority; old grants do not revive.
 
 For a checked harness dependency, supply the native implementation revision and
 interface version at registration. For example, inside `root.register("example", …)`:

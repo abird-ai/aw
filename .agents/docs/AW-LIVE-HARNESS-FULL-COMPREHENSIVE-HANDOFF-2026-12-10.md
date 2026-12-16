@@ -964,37 +964,173 @@ Prior progress 232/240; eight remaining entries, not eight independent projects.
 
 ### 10.3 Following priority — DL-200 R6
 
-After Workspace views, read the sealed [R6 spec](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md),
-[owning TODO](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md),
-[FOUNDATIONS](../plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md)
-and actual source. The older root queue Phase-0 headline is historical.
-37/43 entries checked. Phase 0/0B, scoped Phase 1 and Phase 2 published.
-Reconcile the six remaining rows: four implementation groups and two
-overlapping verification gates. Do not redo landed narrow scopes.
+**15 December transfer:** [current checkout and verification](CURRENT_HANDOFF.md)
+· [live TODO](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+· [sealed R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md)
+· [implementation requirements](../plans/dl200-unified-jobs-agent-events-2026-11-20/IMPLEMENTATION.md)
+· [shared foundations](../plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md).
+39/43 checked; three implementation rows (3, 5–6, 7) and the overlapping
+Phase 3 verification row remain partial. Work by unmet acceptance condition across its owners,
+not by rotating phases or collecting isolated fixes. Reuse the existing
+fixtures. Report what closed or the precise decision still needed.
 
-- Phase 3: complete selected production source-root admission, multi-source
-  Job/Process/Graph/extension dispatch and containment; remaining structural
-  binding/baseline mutation, retention and exact recovery/candidate cleanup;
-  protected/cross-Project/Domain restore, authority fences and preflight;
-  remaining Vault projections/dispatch/broker and host RPCs. Reuse Git
-  derivation, reviewed handoff, source-aware owner and local signing custody.
-  Unknown effects remain fenced; no arbitrary raw credential exposure.
-- Phase 4: broader ancestor-fenced Job traversal, exact membership and current
-  disclosure, indexed Agent ownership, scalable DisclosureManifest, Store-local
-  high-water cursor/catch-up; reconcile later typed Jobs and fixed-cut
-  Turn-timeline work before adding missing coverage. Legacy/imported facts
-  cannot be reconstructed by enumerating guessed Turn numbers.
-- Phases 5–6: final typed registry leaves and dynamic Process dispatch. Use
-  HP-6's ABI-3/scoped ctx and existing Process/registry contracts once, not a
-  second runtime for Pi. The user paused the product-facing harness lane, not
-  original shared prerequisites needed to finish DL-200.
-- Phase 7: remove proven superseded Event/Session/Job compatibility paths only
-  after qualification; preserve historical provenance and lightweight feature
-  cuts. Group final cross-product checks. Record exact qualified scopes and
-  leave external/deferred acceptance open.
+- **Phase 4 — locally qualified:** native Get observes numeric Agent/Turn
+  and Process/Graph revisions through the existing router and JobManager.
+  No-`rev` finite settlement and versioned `after` are separate. Both Jobs
+  rows include prior fixed-cut, ancestor, disclosure and fenced rebuild
+  results. Tied positions have merge/seek tests, no live publisher.
+- **Phase 7:** the source book, not a pending copy, selects translations.
+  Native cursors respect the same cutover. History checks accepted Input
+  dependencies at ACL expansion separately from committed prompt ancestry.
+  Keep the v54 decoder for immutable digests, live translated rules and
+  lower Queue/receipt and pause recovery. No guessed transitions, rekeying
+  or storage contraction. Remaining cleanup and cross-repo qualification
+  are distinct from the on-disk migration tests in `agent_job_events.rs`.
+  [Actor receipts](SDK.md#inspect-a-bound-actor-receipt) now have one
+  public projection. Bound reads check the selected facts once; signed
+  peer grants and independent Control remain separate. The attached v1
+  prompt's saved locator still needs a versioned migration before removal.
+  [Local discovery](CLI.md#discover-local-agents) now pages caller-owned
+  Projects and visible Agents. Offline and inline inspection reuse the
+  stdio projection. Keep exact private recovery locators and frozen
+  Agent handles. [SQLite titles](CLI.md#rename-a-local-agent) use the
+  selected Agent's revision, Manage and original live writer. Stale
+  results cannot undo a newer edit. [Agent change Events](SDK.md#observe-agent-changes)
+  publish one redacted invalidation for a direct ACL edit or staged
+  Input batch, including Send. 24 focused tests passed.
+  [Group membership Events](SDK.md#observe-a-group-membership-change)
+  use exact Principal reads without Agent fanout. 20 focused tests
+  passed. Durable Principal placement needs a migration decision.
+  [Principal and group discovery](SDK.md#inspect-principals-and-groups)
+  rechecks active Domain access and separate roster authority on each
+  snapshot. 14 focused tests passed.
+  [Domain and Project reads](SDK.md#inspect-domains-and-projects)
+  preserve Project authority and administrative selectors. 12 focused
+  tests passed. [Bound Host reads](SDK.md#read-metadata-from-a-bound-agent)
+  recheck origin View and target authority in one snapshot. 9 focused
+  tests passed. [Native metadata Views](SDK.md#include-optional-native-views)
+  isolate failures after authorized core reads. 8 focused tests and
+  lean Core passed. [Agent summaries](SDK.md#inspect-staged-inputs-and-work)
+  share staged plan and Job visibility checks without changing receipts.
+  12 focused tests passed. [Manage-only Agent access](SDK.md#inspect-an-agents-audience)
+  reports distinct active viewers only with complete roster authority.
+  13 focused tests passed. [Admission and close](SDK.md#observe-agent-changes)
+  now publish redacted Events in the original transactions. Delegated
+  settlement shares the terminal revision. 21 focused tests passed.
+  [Local Agent startup](CLI.md#start-a-local-agent-by-ref) accepts a
+  canonical SQLite ref without changing Actor, source or recovery
+  authority. 20 focused tests passed.
+  [Standalone MCP](CLI.md#serve-an-existing-agent-over-mcp) separates
+  canonical Inspect from driver registration. 21 Rust tests and both
+  loopback submission fixtures passed, including recovery by the original
+  origin after a lost reply. [Offline Agent management](SDK.md#change-an-agent-offline)
+  shares keyed admission and ACL transactions without enrollment or
+  runtime activation. 16 focused tests passed.
+  [Group changes](SDK.md#change-a-group-by-principal-ref) share Domain
+  authority and replay across the Rust Host and local CLI. Live grants
+  block deletion; historical evidence alone does not. 17 focused tests
+  passed. [Staged Inputs](SDK.md#stage-inputs-without-a-runtime) use
+  the original Host receipts without a runtime. Bound draft changes
+  check the origin epoch. 21 focused tests passed. Live Send and
+  admitted Queue controls remain separate; no offline dispatch.
+- **Phase 3:** configured transport replay, writer admission and
+  native Graph/direct Run reconciliation over named Git roots are covered.
+  Fixed Process-only, mixed and Graph dispatch and recovery are qualified
+  over named Git roots. [Offline source Run reconciliation](CLI.md#reconcile-a-process-capable-source-turn)
+  requires original releases or proven no-start, never a new inspection.
+  [Recorded-only Process recovery](SDK.md#release-a-recorded-process-effect)
+  releases one exact claim without an inspection callback. Broader
+  dispatch, containment and Run hazards remain.
+  Structural and baseline recovery now check publication authority
+  when reclaiming Prepared, without cutting off authorized cleanup.
+  Explicit taskless history import can inherit current View-only ACLs
+  between one owner's Projects in the same Domain. Broader audiences,
+  source sharing and partial cleanup remain separate.
+  Provider-free Vault maintenance uses the existing local Actor, grant
+  CAS and receipts. Regrant cannot revive a live Process broker.
+  [Live Git verification](CLI.md#verify-a-live-git-checkpoint) reports
+  damaged retention under exact restore approval without creating work
+  or repairing refs. Production cleanup needs independent proof of
+  custody and quiescence. No new source/provider, containment or Project
+  retention authority.
+- **Phases 5–6:** ABI 3 Prompt and Tool gates can inspect one explicitly
+  released Tool view. Only Prompt can narrow with a separate matching
+  permit. 17 Rust and 18 Node tests passed. No Tool execution authority.
+  [Mixed restart](SDK.md#restart-one-retired-abi-3-member-set) revalidates
+  exact inert keys and changes only executable registrations. Ten focused
+  tests passed, including Handler loss and resume. [Typed Action results](SDK.md#invoke-a-pinned-abi-3-action)
+  use the existing ABI 3 schema and Process lock. 13 Rust and 19 Node tests
+  passed after fixes. [Native Action help](SDK.md#complete-a-native-action-without-invoking-it)
+  uses the original registration and bounded, inert choices.
+  [Action Input](SDK.md#submit-one-agent-input-from-a-native-action) uses current-Agent
+  Send. After a lost callback reply, the original Queue and locator
+  verify the supplied Action and caller without dispatch or a new ledger.
+  Stock CLI ABI 3 is discovery-only, not general dispatch or a launch grant.
+  Durable per-Agent State CAS (§25.6) needs a storage and migration decision;
+  process-local State is not a substitute.
+  [Native Agent and Job Views](SDK.md#enrich-exact-agent-and-job-reads)
+  run after the original authorized read or wait. Status never reads
+  the answer. 19 focused tests and lean Core passed.
+  [Checkpoint and Sandbox Views](SDK.md#inspect-checkpoints-and-sandboxes)
+  use the same redacted metadata as stdio, without its optional identity
+  release. 14 focused tests and service-only Host passed.
+  [Bound typed Event pages and waits](SDK.md#read-typed-events-from-a-bound-agent)
+  recheck origin View on each scan; 16 focused tests and service-only Host passed.
+  [Keyed native Event publication](SDK.md#publish-a-typed-event-from-a-bound-agent)
+  shares original Store custody with prepared Process publication.
+  12 focused tests and service-only Host passed.
+  [Bound Vault maintenance](SDK.md#inspect-and-withdraw-vault-bindings)
+  shares redacted reads and original withdrawal receipts with stdio.
+  7 provider-free tests and service-only Host passed.
+  [Live wake recovery](SDK.md#migrating-older-model-tools) shares the
+  translated scan bound and visits each eligible Input once per pass.
+  16 focused tests passed.
+  [Logical Checkpoints and Sandbox close](SDK.md#create-or-retire-a-checkpoint-and-close-a-sandbox)
+  share original receipts and current disclosure across Rust Host and
+  stdio. 15 focused tests and service-only Host passed.
+  [Attached Handler poll and ACK](SDK.md#poll-and-acknowledge-an-attached-handler)
+  fence registration and activation without replacing administrative
+  recovery. 16 focused tests and lean Process Handler Host passed.
+  [Bound Process Agent Views](SDK.md#include-process-views-in-a-bound-agent-read)
+  use one public snapshot and separately approved handles. 11 focused
+  tests and the service-only dependency check passed.
+  [Sandbox change Events](SDK.md#observe-sandbox-changes) use exact
+  Project authority and local placement. 19 focused tests and service-only
+  Host passed. No durable Sandbox route.
+  [Bound Agent creation](SDK.md#creation-after-writer-transfer) keeps
+  original writer checks separate from factual publication replay.
+  19 focused tests and service-only Host passed.
+  [Direct and staged Send](SDK.md#send-after-a-writer-transfer) fence
+  origin and recipient independently without waking on receipt replay.
+  21 focused tests and service-only Host passed.
+  [Event mutations](SDK.md#event-mutations-after-a-writer-transfer)
+  fence publication, wake selection and attached scans without repeating
+  delivery on replay. 23 focused tests and service-only Host passed.
+  [Exact Turn cancellation](SDK.md#cancel-an-exact-turn-after-a-writer-transfer)
+  checks the original writers and Input without repeating a signal
+  on replay. 22 focused tests and service-only Host passed.
+  [Agent close](SDK.md#finish-an-agent-close) retires only branch-local
+  Pending Inputs. Driver loss or a cancelled Turn alone cannot publish
+  `closed`. 30 distinct tests and service-only Host passed.
+  [Same-Turn control](SDK.md#recover-a-same-turn-steer-or-interrupt)
+  commits before Step visibility. Recovery needs the original journal
+  segment, not a live controller or payload replay. 20 distinct tests
+  and service-only Host passed.
+  [Finite controls](SDK.md#keep-finite-controls-on-the-original-owner)
+  check the attached writer, original Store and shell producer. Exact
+  replay cannot repeat input or a stop request. 25 focused tests and
+  service-only Host passed.
+  [Source Job close](SDK.md#close-an-agent-with-waiting-source-jobs)
+  cancels branch-local waits without rearming a wake or rewriting
+  accepted Inputs. 23 focused tests and service-only Host passed.
+  Paused at user request. On resumption: Sandbox layout quiescence
+  across sharing Agents, finite Jobs and file observers before
+  structural changes (§§18, 25.4).
 
-Do not treat these remaining rows as permission for unapproved schema
-migrations, generic mount promotion, production deployment or release.
+Keep lightweight cuts and the frozen 017 mount/config-v13 boundary. No new
+schema, real provider use, deployment or release by implication. Reserve
+broad qualification for the actual final candidate; downstream changes and
+publication require separate authorization.
 
 ### 10.4 Paused coding checkpoint — durable unanswered required question
 

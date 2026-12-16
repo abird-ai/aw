@@ -63,7 +63,10 @@ follow-end, find and selection state. Opening the same target in the same group
 selects its existing tab; another group may hold a separate view of it.
 
 A saved view pins exact Store, Session and branch IDs; titles and branch names
-are labels. It requests fresh read authorization and grants no execution. An
+are labels. The local reader checks saved-history access and exact Agent
+View. Tabs use that Agent's title, not the shared history label in the
+resume picker. [Title commands](CLI.md#rename-a-local-agent) retain the
+displayed selection and revision. Reading grants no execution. An
 exact current-Agent pin can follow its existing live projection after a fresh
 access check. Other pins use the strict Store transcript reader and respect
 active/unreconciled owner-run fences. Readable uncertain committed history stays
