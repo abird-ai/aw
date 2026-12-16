@@ -190,6 +190,29 @@ pub(crate) fn validate_oidc_component(value: &str, max: usize, name: &'static st
     Ok(())
 }
 
+// The caller commits the binding and audit together, then wakes observers.
+pub(super) fn advance_user_security_epoch(
+    tx: &rusqlite::Transaction<'_>,
+    user: &str,
+) -> Result<i64> {
+    let epoch: i64 = db(tx
+        .query_row(
+            "SELECT security_epoch FROM users WHERE user_id=?1 AND status='active'",
+            [user],
+            |row| row.get(0),
+        )
+        .optional())?
+    .ok_or(Error::Denied("identity link target user unavailable"))?;
+    let next = epoch
+        .checked_add(1)
+        .ok_or(Error::Limit("user security epoch exhausted"))?;
+    db(tx.execute(
+        "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
+        params![next, user],
+    ))?;
+    Ok(next)
+}
+
 pub(crate) fn user_row(c: &Connection, user_id: &str) -> Result<StableUserInfo> {
     let row: (String, String, String, String, u64, i64) = db(c
         .query_row(
@@ -608,18 +631,7 @@ impl SessionStore {
         }
         let key_hash = device_binding_key(&public_key)?;
         let device_id = format!("udev_{}", &key_hash[7..39]);
-        let current_epoch: u64 = db(tx.query_row(
-            "SELECT security_epoch FROM users WHERE user_id=?1 AND status='active'",
-            [&user],
-            |r| r.get(0),
-        ))?;
-        let next_epoch = current_epoch
-            .checked_add(1)
-            .ok_or(Error::Limit("user security epoch exhausted"))?;
-        db(tx.execute(
-            "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-            params![next_epoch, user],
-        ))?;
+        let next_epoch = advance_user_security_epoch(&tx, &user)?;
         db(tx.execute(
             "INSERT INTO user_devices(device_id,user_id,device_kind,public_key,status,capabilities_json,security_epoch,registered_at) VALUES(?1,?2,'native',?3,'active',?4,?5,?6)",
             params![device_id,user,public_key,json(&serde_json::json!({"identity_auth":true}))?,next_epoch,now()],
@@ -632,7 +644,7 @@ impl SessionStore {
             Some(&device_id),
             serde_json::json!({"public_key_sha256":key_hash,"security_epoch":next_epoch}),
         )?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         device_row(&c, &device_id)
     }
 
@@ -652,30 +664,20 @@ impl SessionStore {
                 "identity device belongs to another stable aw user",
             ));
         }
-        if device.status == "active" {
-            let epoch: u64 = db(tx.query_row(
-                "SELECT security_epoch FROM users WHERE user_id=?1",
-                [&user],
-                |r| r.get(0),
-            ))?;
-            let next = epoch
-                .checked_add(1)
-                .ok_or(Error::Limit("user security epoch exhausted"))?;
-            db(tx.execute(
-                "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-                params![next, user],
-            ))?;
-            db(tx.execute("UPDATE user_devices SET status='revoked',revoked_at=?1,security_epoch=security_epoch+1 WHERE device_id=?2 AND status='active'",params![now(),device_id]))?;
-            security_audit(
-                &tx,
-                &user,
-                "identity.device_revoked",
-                "user_device",
-                Some(device_id),
-                serde_json::json!({"security_epoch":next}),
-            )?;
+        if device.status != "active" {
+            return Ok(device);
         }
-        db(tx.commit())?;
+        let next = advance_user_security_epoch(&tx, &user)?;
+        db(tx.execute("UPDATE user_devices SET status='revoked',revoked_at=?1,security_epoch=security_epoch+1 WHERE device_id=?2 AND status='active'",params![now(),device_id]))?;
+        security_audit(
+            &tx,
+            &user,
+            "identity.device_revoked",
+            "user_device",
+            Some(device_id),
+            serde_json::json!({"security_epoch":next}),
+        )?;
+        self.commit_and_wake(tx)?;
         device_row(&c, device_id)
     }
 
@@ -724,18 +726,7 @@ impl SessionStore {
             ));
         }
         let identity_id = id("ident")?;
-        let epoch: u64 = db(tx.query_row(
-            "SELECT security_epoch FROM users WHERE user_id=?1",
-            [&user],
-            |r| r.get(0),
-        ))?;
-        let next = epoch
-            .checked_add(1)
-            .ok_or(Error::Limit("user security epoch exhausted"))?;
-        db(tx.execute(
-            "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-            params![next, user],
-        ))?;
+        let next = advance_user_security_epoch(&tx, &user)?;
         db(tx.execute("INSERT INTO user_identities(identity_id,user_id,kind,provider_id,issuer,subject,external_key,verified_at,status) VALUES(?1,?2,'oidc',?3,?4,?5,?6,?7,'active')",params![identity_id,user,provider_id,issuer,subject,external_key,now()]))?;
         security_audit(
             &tx,
@@ -745,7 +736,7 @@ impl SessionStore {
             Some(&identity_id),
             serde_json::json!({"provider_id":provider_id,"issuer":issuer,"subject_sha256":format!("{:x}",Sha256::digest(subject.as_bytes())),"security_epoch":next}),
         )?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         oidc_row(&c, &identity_id)
     }
 
@@ -765,37 +756,27 @@ impl SessionStore {
                 "OIDC identity belongs to another stable aw user",
             ));
         }
-        if identity.status == "active" {
-            let epoch: u64 = db(tx.query_row(
-                "SELECT security_epoch FROM users WHERE user_id=?1",
-                [&user],
-                |r| r.get(0),
-            ))?;
-            let next = epoch
-                .checked_add(1)
-                .ok_or(Error::Limit("user security epoch exhausted"))?;
-            db(tx.execute(
-                "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-                params![next, user],
-            ))?;
-            db(tx.execute(
-                "UPDATE user_identities SET status='revoked' WHERE identity_id=?1 AND kind='oidc' AND status='active'",
-                [identity_id],
-            ))?;
-            security_audit(
-                &tx,
-                &user,
-                "identity.oidc_revoked",
-                "user_identity",
-                Some(identity_id),
-                serde_json::json!({
-                    "issuer":identity.issuer,
-                    "subject_sha256":format!("{:x}",Sha256::digest(identity.subject.as_bytes())),
-                    "security_epoch":next
-                }),
-            )?;
+        if identity.status != "active" {
+            return Ok(identity);
         }
-        db(tx.commit())?;
+        let next = advance_user_security_epoch(&tx, &user)?;
+        db(tx.execute(
+            "UPDATE user_identities SET status='revoked' WHERE identity_id=?1 AND kind='oidc' AND status='active'",
+            [identity_id],
+        ))?;
+        security_audit(
+            &tx,
+            &user,
+            "identity.oidc_revoked",
+            "user_identity",
+            Some(identity_id),
+            serde_json::json!({
+                "issuer":identity.issuer,
+                "subject_sha256":format!("{:x}",Sha256::digest(identity.subject.as_bytes())),
+                "security_epoch":next
+            }),
+        )?;
+        self.commit_and_wake(tx)?;
         oidc_row(&c, identity_id)
     }
 
@@ -1211,7 +1192,7 @@ impl SessionStore {
             serde_json::json!({"source_node_id":authenticated_source_node,"snapshot_sha256":snapshot.snapshot_sha256,"users":snapshot.users.len()}),
         )?;
         let active = count_active_bindings(&tx, &snapshot.domain_id, authenticated_source_node)?;
-        db(tx.commit())?;
+        self.commit_and_wake(tx)?;
         Ok(IdentityContinuityApplyResult {
             snapshot_id,
             domain_id: snapshot.domain_id.clone(),

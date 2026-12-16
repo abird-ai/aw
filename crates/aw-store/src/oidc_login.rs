@@ -454,21 +454,7 @@ impl SessionStore {
                     ));
                 }
                 if login_verified_at.is_none() {
-                    let epoch: u64 = db(tx
-                        .query_row(
-                            "SELECT security_epoch FROM users WHERE user_id=?1 AND status='active'",
-                            [&user_id],
-                            |r| r.get(0),
-                        )
-                        .optional())?
-                    .ok_or(Error::Denied("OIDC link target user unavailable"))?;
-                    let next = epoch
-                        .checked_add(1)
-                        .ok_or(Error::Limit("user security epoch exhausted"))?;
-                    db(tx.execute(
-                        "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-                        params![next, user_id],
-                    ))?;
+                    advance_user_security_epoch(&tx, &user_id)?;
                     let verified_at = now();
                     db(tx.execute("UPDATE user_identities SET provider_id=?1,verified_at=?2,login_verified_at=?2 WHERE identity_id=?3",params![provider_id,verified_at,identity_id]))?;
                     security_audit(
@@ -479,7 +465,7 @@ impl SessionStore {
                         Some(&identity_id),
                         serde_json::json!({"provider_id":provider_id,"issuer":issuer,"subject_sha256":format!("{:x}",Sha256::digest(subject.as_bytes())),"linked_existing_user":true}),
                     )?;
-                    db(tx.commit())?;
+                    self.commit_and_wake(tx)?;
                     return Ok(VerifiedOidcLogin {
                         identity: oidc_row(&c, &identity_id)?,
                         user: user_row(&c, &user_id)?,
@@ -500,14 +486,7 @@ impl SessionStore {
         }
         let (user_id, new_user) = match target_user_id {
             Some(target) => {
-                let active: bool = db(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE user_id=?1 AND status='active')",
-                    [target],
-                    |r| r.get(0),
-                ))?;
-                if !active {
-                    return Err(Error::Denied("OIDC link target user unavailable"));
-                }
+                advance_user_security_epoch(&tx, target)?;
                 (target.to_owned(), false)
             }
             None => {
@@ -519,22 +498,6 @@ impl SessionStore {
         let identity_id = id("ident")?;
         let at = now();
         db(tx.execute("INSERT INTO user_identities(identity_id,user_id,kind,provider_id,issuer,subject,external_key,verified_at,status,login_verified_at) VALUES(?1,?2,'oidc',?3,?4,?5,?6,?7,'active',?7)",params![identity_id,user_id,provider_id,issuer,subject,external_key,at]))?;
-        if !new_user {
-            let epoch: u64 = db(tx.query_row(
-                "SELECT security_epoch FROM users WHERE user_id=?1",
-                [&user_id],
-                |r| r.get(0),
-            ))?;
-            db(tx.execute(
-                "UPDATE users SET security_epoch=?1 WHERE user_id=?2",
-                params![
-                    epoch
-                        .checked_add(1)
-                        .ok_or(Error::Limit("user security epoch exhausted"))?,
-                    user_id
-                ],
-            ))?;
-        }
         security_audit(
             &tx,
             &user_id,
@@ -543,7 +506,11 @@ impl SessionStore {
             Some(&identity_id),
             serde_json::json!({"provider_id":provider_id,"issuer":issuer,"subject_sha256":format!("{:x}",Sha256::digest(subject.as_bytes())),"new_user":new_user}),
         )?;
-        db(tx.commit())?;
+        if new_user {
+            db(tx.commit())?;
+        } else {
+            self.commit_and_wake(tx)?;
+        }
         Ok(VerifiedOidcLogin {
             identity: oidc_row(&c, &identity_id)?,
             user: user_row(&c, &user_id)?,
@@ -586,9 +553,14 @@ mod tests {
         assert!(store
             .complete_verified_oidc("fixture", issuer, "subject-a", None)
             .is_err());
-        let linked = store
-            .complete_verified_oidc("fixture", issuer, "subject-a", Some(&user.user_id))
-            .unwrap();
+        let mut wake = store.event_wake_receiver();
+        let verify =
+            || store.complete_verified_oidc("fixture", issuer, "subject-a", Some(&user.user_id));
+        let linked = verify().unwrap();
+        assert!(wake.has_changed().unwrap());
+        let _ = wake.borrow_and_update();
+        assert!(!verify().unwrap().newly_verified_binding);
+        assert!(!wake.has_changed().unwrap());
         assert_eq!(linked.user.user_id, user.user_id);
         assert_eq!(linked.identity.identity_id, manual.identity_id);
         assert!(linked.newly_verified_binding);
