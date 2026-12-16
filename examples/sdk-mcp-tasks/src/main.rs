@@ -23,13 +23,17 @@ struct Args {
     /// Absolute path to the trusted AW executable, launched without a shell.
     #[arg(long)]
     aw: PathBuf,
-    /// Use the same durable Store and exact Session and branch IDs on every invocation.
+    /// Use the same durable Store and origin on every invocation.
     #[arg(long)]
     state_dir: PathBuf,
-    #[arg(long)]
-    session_id: String,
-    #[arg(long)]
-    branch_id: String,
+    /// Original canonical Agent. Independent of the send or recovery target.
+    #[arg(long, conflicts_with_all = ["session_id", "branch_id"])]
+    agent_ref: Option<AgentRef>,
+    /// Private recovery alternative: retain both original IDs.
+    #[arg(long, required_unless_present = "agent_ref")]
+    session_id: Option<String>,
+    #[arg(long, required_unless_present = "agent_ref")]
+    branch_id: Option<String>,
     #[arg(long)]
     provider_profile: Option<String>,
     #[arg(long)]
@@ -69,6 +73,10 @@ enum Action {
 }
 
 impl Args {
+    fn inspect_only(&self) -> bool {
+        self.agent_ref.is_some() && matches!(self.action, Action::Recover { .. })
+    }
+
     fn spawn(&self) -> Result<Child> {
         if !self.aw.is_absolute() || !self.state_dir.is_absolute() {
             return Err("--aw and --state-dir must be absolute paths".into());
@@ -79,14 +87,24 @@ impl Args {
             "serve",
             "--stdio",
             "--mcp-profile",
-            "tasks",
+            if self.inspect_only() {
+                "inspect"
+            } else {
+                "tasks"
+            },
             "--state-dir",
         ])
-        .arg(&self.state_dir)
-        .arg("--session-id")
-        .arg(&self.session_id)
-        .arg("--session-branch")
-        .arg(&self.branch_id);
+        .arg(&self.state_dir);
+        if let Some(origin) = &self.agent_ref {
+            cmd.arg("--agent-ref").arg(origin.as_str());
+        } else if let (Some(session), Some(branch)) = (&self.session_id, &self.branch_id) {
+            cmd.arg("--session-id")
+                .arg(session)
+                .arg("--session-branch")
+                .arg(branch);
+        } else {
+            return Err("missing exact MCP origin".into());
+        }
         for (flag, value) in [
             ("--provider-profile", &self.provider_profile),
             ("--model-id", &self.model_id),
@@ -116,13 +134,15 @@ async fn exchange(child: &mut Child, args: &Args) -> Result<()> {
     let version = ProtocolVersion::V_2026_07_28;
     // Discover only. rmcp includes these capabilities on each modern request.
     let mut caps = ClientCapabilities::default();
-    caps.extensions = Some(
-        [(
-            rmcp::model::TASKS_EXTENSION_ID.to_owned(),
-            Default::default(),
-        )]
-        .into(),
-    );
+    if !args.inspect_only() {
+        caps.extensions = Some(
+            [(
+                rmcp::model::TASKS_EXTENSION_ID.to_owned(),
+                Default::default(),
+            )]
+            .into(),
+        );
+    }
     let client = ClientConfig::new(
         caps,
         Implementation::new("aw-mcp-tasks-example", env!("CARGO_PKG_VERSION")),
@@ -139,16 +159,18 @@ async fn exchange(child: &mut Child, args: &Args) -> Result<()> {
     )
     .await??;
     let info = peer.peer_info().ok_or("missing MCP discovery")?;
-    if info.protocol_version != version
-        || !info
+    if info.protocol_version != version || info.capabilities.tools.is_none() {
+        return Err("server does not advertise 2026 tools".into());
+    }
+    if !args.inspect_only()
+        && !info
             .capabilities
             .extensions
             .as_ref()
             .and_then(|ext| ext.get(rmcp::model::TASKS_EXTENSION_ID))
             .is_some_and(|options| options.is_empty())
-        || info.capabilities.tools.is_none()
     {
-        return Err("server does not advertise 2026 submission Tasks and tools".into());
+        return Err("server does not advertise submission Tasks".into());
     }
     let action = timeout(WINDOW, submission::run(&peer, &args.action, args.max_polls)).await;
     // Transport close, NOT tasks/cancel or jobs.cancel. Dropping the client also closes its pipes.

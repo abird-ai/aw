@@ -65,6 +65,11 @@ def relay(aw, directory, target, drop):
             for reply in host.stdout:
                 r = json.loads(reply)
                 matched = r.get('id') == q['id'] and ('result' in r or 'error' in r)
+                if matched and q['method'] == 'tools/list' and target['--mcp-profile'] == 'inspect':
+                    names = {item['name'] for item in r['result']['tools']}
+                    assert {'aw_agents_get', 'aw_operations_get', 'aw_jobs_get'} <= names
+                    assert not names & {'aw_agents_send', 'aw_jobs_list', 'aw_jobs_read',
+                                        'aw_agents_create', 'aw_harnesses_activate'}
                 if matched and q.get('params', {}).get('name') == 'aw_agents_send':
                     seed = r['result']
                     assert seed['resultType'] == 'task' and seed['taskId'], r
@@ -116,28 +121,46 @@ def exercise(root, aw, client, http, deliver):
         assert row['uri'] == URI and view['admission'] == 'open' and view['permissions']['submit']
         return view['agent_ref']
 
-    agent = origin()  # inspect host creates the sole Session, with no Queue wake
+    primary = origin()  # legacy selector-free startup creates the sole Session
     session_args = ['--state-dir', state, '--output-json']
     session, = json.loads(run(aw, 'session', 'list', *session_args))
     sid = session['id']
-    branch = json.loads(run(aw, 'session', 'show', sid, *session_args))['branch']
+    branch = json.loads(run(aw, 'session', 'fork', sid, 'alternate', *session_args))['branch']
     bid = branch['id']
-    assert branch['session_id'] == sid and origin('--session-id', sid, '--session-branch', bid) == agent
+    agent = origin('--session-id', sid, '--session-branch', bid)
+    assert branch['session_id'] == sid and agent != primary
+    assert origin('--agent-ref', agent) == agent
+    serve = [aw, 'mcp', 'serve', '--stdio', '--agent-ref', agent]
+    absent = root / 'absent'
+    run(*serve, '--state-dir', absent, '--mcp-profile', 'work', success=False)
+    assert not absent.exists()
+    run(*serve, '--state-dir', state, success=False)  # no implicit Work for canonical selection
+    for conflict in (['--session-branch', 'main'], ['--session-id', sid], ['--session-resume'],
+                     ['--tools-mode', 'read-only'], ['--agent-system', 'changed']):
+        run(*serve, '--state-dir', state, '--mcp-profile', 'inspect', *conflict, success=False)
+    assert len(json.loads(run(aw, 'session', 'list', *session_args))) == 1
     assert not http.posts
 
-    target = {'--state-dir': state, '--session-id': sid, '--session-branch': bid,
-              '--provider-base-url': url}
     shim = root / 'aw-tap'
     script = str(Path(__file__).resolve())
-    shim.write_text(f'#!{sys.executable}\nimport runpy\nrunpy.run_path({script!r})["relay"]'
-                    f'({str(aw)!r}, {str(root)!r}, {target!r}, {not deliver!r})\n')
-    shim.chmod(0o700)
 
-    def invoke(*args, success=True, polls=5):
+    def invoke(*args, success=True, polls=5, selected=agent):
+        # Also recover a pre-cutover submission made with the original private pair.
+        legacy = deliver and args[0] == 'send'
+        selector = ['--session-id', sid, '--branch-id', bid] if legacy else ['--agent-ref', selected]
+        target = {'--state-dir': state, '--provider-base-url': url,
+                  '--mcp-profile': 'inspect' if args[0] == 'recover' else 'tasks'}
+        if legacy:
+            target.update({'--session-id': sid, '--session-branch': bid})
+        else:
+            target['--agent-ref'] = selected
+        shim.write_text(f'#!{sys.executable}\nimport runpy\nrunpy.run_path({script!r})["relay"]'
+                        f'({str(aw)!r}, {str(root)!r}, {target!r}, {not deliver!r})\n')
+        shim.chmod(0o700)
         wire = root / 'wire'
         wire.write_text('')
         (root / 'snapshot').unlink(missing_ok=True)
-        out = run(client, '--aw', shim, '--state-dir', state, '--session-id', sid, '--branch-id', bid,
+        out = run(client, '--aw', shim, '--state-dir', state, *selector,
                   '--provider-profile', 'llama', '--model-id', 'fixture', '--provider-base-url', url,
                   '--max-polls', str(polls), *args, success=success)
         requests = [json.loads(line) for line in wire.read_text().splitlines()]
@@ -159,8 +182,8 @@ def exercise(root, aw, client, http, deliver):
     else:
         assert not events and len(calls) == 1, (events, calls)
 
-    def recover(key):
-        rows, calls = invoke('recover', '--agent', agent, '--key', key)
+    def recover(key, selected=agent):
+        rows, calls = invoke('recover', '--agent', agent, '--key', key, selected=selected)
         ((method, params),) = calls  # one lookup, no send, cancel, or task read
         assert (method, params['name'], params['arguments']) == (
             'tools/call', 'aw_operations_get', {'operation_key': key}), calls
@@ -174,6 +197,7 @@ def exercise(root, aw, client, http, deliver):
         assert row == dict(event='recovery', operation_key=key, agent_ref=agent, receipt=expected), row
         return row['receipt']
 
+    assert recover(KEY, primary) is None  # the same target is not the original origin
     receipt = recover(KEY)
     assert receipt['request_id'] and recover('stdio-no-such-key') is None
     rows, calls = invoke('poll', '--task-id', handle)

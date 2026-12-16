@@ -314,13 +314,16 @@ Use `tools/list` to see what this MCP client can call. `aw_system_describe` repo
 With the root product's `mcp-server` feature enabled (included in `full`):
 
 ```sh
-aw mcp serve --stdio --mcp-profile authoring
-aw mcp serve --stdio --mcp-profile inspect --session-id SESSION_ID
-aw mcp serve --stdio --mcp-profile tasks --session-id SESSION_ID
+aw mcp serve --stdio --state-dir STATE --agent-ref AGENT_REF --mcp-profile inspect
+aw mcp serve --stdio --state-dir STATE --agent-ref AGENT_REF --mcp-profile work
+aw mcp serve --stdio --state-dir STATE --agent-ref AGENT_REF --mcp-profile tasks
 ```
 
 The command accepts AW's existing provider and local target options and requires
-durable SQLite state. `--stdio` is explicit; `work` is the default profile. It selects discovery, Agent get/send, Jobs list/get/read/send/cancel/ack, Events and receipt lookup, subject to host capabilities.
+durable SQLite state. With `--agent-ref`, select an explicit `--mcp-profile`
+and meet the [local owner and binding requirements](../../.agents/docs/CLI.md#start-a-local-agent-by-ref).
+The ref selects one existing branch. There is no creation or transfer.
+Without a ref, the default profile remains `work`. Work selects discovery, Agent get/send, Jobs list/get/read/send/cancel/ack, Events and receipt lookup, subject to host capabilities.
 Select `--mcp-profile harness` to add the available harness tools, or `--mcp-profile authoring` for every supported Control method. Stdout carries MCP messages and diagnostics use stderr. Existing
 MCP-client inspection commands remain separate.
 
@@ -362,12 +365,13 @@ an error with no contents. MCP 2026 responses use `ttlMs: 0` and
 `cacheScope: "private"`; older clients must issue a new read for current state.
 There are no URI templates, subscriptions or resource writes. The `work`, `harness` and `authoring` profiles expose tools.
 
-Standalone `aw mcp serve --stdio --mcp-profile inspect` opens the ordinary SQLite owner and, without
-`--session-id` or `--session-resume`, creates a Session. Selecting an existing
-Session avoids that creation but is not a write-free database open: owner
-registration can, for example, reconcile retained legacy event inputs into
-the Queue. Standalone `aw mcp serve --stdio --mcp-profile inspect` rejects local
-tool grants. It exposes Agent, Turn and durable source status through `aw_jobs_get`.
+Standalone Inspect opens the exclusive SQLite owner, not a write-free
+database connection. With `--agent-ref` it validates the saved binding but
+doesn't register a live Actor, bind a provider account or build an Agent.
+Private `--session-id` and `--session-resume` retain their original startup
+behavior, including possible reconciliation of legacy Event inputs during
+registration. With no selector it creates a Session. Standalone Inspect
+rejects local tool grants. It exposes Agent, Turn and durable source status through `aw_jobs_get`.
 Its catalog omits `aw_jobs_list` and `aw_jobs_read` because it has no live finite
 Job manager. An embedded `inspect` connection to a live Control can list finite
 Jobs, inspect their status and read retained output under the bound Agent's grants.

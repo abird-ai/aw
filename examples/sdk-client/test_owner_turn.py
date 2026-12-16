@@ -112,7 +112,13 @@ def exercise(root, aw, consumer, provider):
             waiting = send_agent("tools/call", get(origin, after=idle["version"], wait_ms=15000))
             assert agent("tools/call", {"name": "aw_system_describe", "arguments": {}})["result"]
             submit, release = scenario.enter_context(parked(2, "Wait for a reader."))
-            admitted = receive_agent(waiting)["result"]["structuredContent"]
+            changed = receive_agent(waiting)["result"]["structuredContent"]
+            # The first Agent revision can precede Turn admission. The provider
+            # is now parked, so a single conditional reread must see the Turn.
+            assert changed["version"] != idle["version"], changed
+            admitted = changed
+            if active_turn(changed, origin) is None:
+                admitted = agent("tools/call", get(origin, after=changed["version"]))["result"]["structuredContent"]
             contents, = agent("resources/read", {"uri": resource["uri"]})["result"]["contents"]
             assert contents["uri"] == resource["uri"] and json.loads(contents["text"]) == admitted, contents
             turn = active_turn(admitted, origin)

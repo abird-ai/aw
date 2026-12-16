@@ -24,16 +24,17 @@ cargo build --locked --offline -j2 -p aw-cli --bin aw
 cargo build --locked --offline -j2 -p aw-mcp-tasks-example
 ```
 
-Use an existing durable Session with **no other active owner**. Set `STATE_DIR`
-(absolute Store path), `SESSION_ID`, `BRANCH_ID`, and the canonical target
-`AGENT_REF`. For the bound Agent, the inspect profile's
+Use an [existing local Agent](../../.agents/docs/CLI.md#serve-an-existing-agent-over-mcp)
+with **no other active owner**. Set `STATE_DIR` (absolute Store path)
+and `AGENT_REF` (the original canonical origin, also the target below).
+The Inspect profile's
 [`aw://origin/agent`](../../crates/aw-mcp/README.md#inspect-the-bound-origin-as-a-resource)
 returns `agent_ref`. Keep the same Store, exact branch, caller, configuration
 and working directory when reconnecting. Do not substitute “most recent.”
 
 ```bash
 client=("$target_dir/debug/aw-mcp-tasks-example" --aw "$target_dir/debug/aw"
-        --state-dir "$STATE_DIR" --session-id "$SESSION_ID" --branch-id "$BRANCH_ID")
+        --state-dir "$STATE_DIR" --agent-ref "$AGENT_REF")
 # If necessary, append your existing --provider-profile and --model-id selection.
 # Choose and retain KEY once, before this real send; don't put secrets in argv.
 "${client[@]}" --max-polls 0 send --agent "$AGENT_REF" --key "$KEY" --text 'Review the test results.'
@@ -44,6 +45,13 @@ client=("$target_dir/debug/aw-mcp-tasks-example" --aw "$target_dir/debug/aw"
 # No task ID because the send reply was lost? Look up the original key, without replay:
 "${client[@]}" recover --agent "$AGENT_REF" --key "$KEY"
 ```
+
+Keep `--agent-ref` fixed even when the target (`--agent`) differs.
+Send and poll use Tasks. Canonical recovery uses Inspect: it reads the
+original operation without starting a Queue driver. For private recovery
+you can instead supply the exact original `--session-id` and `--branch-id`
+together; this path still uses Tasks for all commands. Do not infer either
+ID from the Agent ref.
 
 The child inherits the environment like a direct invocation of the selected executable.
 Use only a trusted AW binary. A real send can wake queued work and incur model
@@ -81,9 +89,11 @@ python3 examples/sdk-mcp-tasks/test_stdio.py --aw "$target_dir/debug/aw" --clien
 python3 examples/sdk-mcp-tasks/test_stdio.py --aw "$target_dir/debug/aw" --client "$target_dir/debug/aw-mcp-tasks-example" --deliver
 ```
 
-It uses an isolated Store and a loopback provider fixture. The first run drops
-AW's actual send reply; the second delivers it and holds the Turn long enough
-to exhaust a one-poll budget before reconnecting.
+Both runs use a non-primary branch, an isolated Store and a loopback
+provider fixture. The first drops the canonical send reply. The second
+submits with the saved private pair and exhausts a one-poll budget.
+Both recover through the canonical origin and check sibling isolation.
 
-Only the modern discovery lifecycle and the declared `io.modelcontextprotocol/tasks`
-extension are supported here. No legacy negotiation fallback or remote transport.
+Modern discovery only. Send and poll require `io.modelcontextprotocol/tasks`;
+Inspect recovery uses ordinary tool lookup. No legacy protocol fallback
+or remote transport.

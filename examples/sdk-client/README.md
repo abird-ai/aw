@@ -402,7 +402,7 @@ The example prints a JSON Turn ref, or `null` when there is no readable active T
 aw mcp attach --stdio --server-socket "$SOCKET" --mcp-observe-agent "$origin"
 ```
 
-On MCP, call `aw_jobs_get` with the bound Agent ref. The snapshot carries the decimal `active_turn` under `value.agent` when visible. Use the Agent ref and that coordinate to pin the Turn for a connection with `--mcp-turn`. The owner’s web request number has a separate identity.
+On MCP, call `aw_jobs_get` with the bound Agent ref. A changed Agent snapshot can precede Turn admission. If `value.agent.active_turn` is absent, compare again using the returned `version` and your remaining wait budget. A Turn can also finish between reads; use [Turn history](#page-the-bound-agents-turn-history) to find missed executions. When visible, use the Agent ref and decimal `active_turn` to pin the Turn for a connection with `--mcp-turn`. The owner’s web request number has a separate identity.
 
 ## Observe an exact Turn on the running owner
 
