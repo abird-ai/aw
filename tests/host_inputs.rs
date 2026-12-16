@@ -182,7 +182,7 @@ async fn send_fault(missing_remainder: bool) {
     router
         .register_live_owner(&canonical, owner.clone(), agent.tool_binding_authority())
         .unwrap();
-    owner
+    let input = owner
         .submit_bound_text(&agent, "keep this turn active")
         .unwrap();
     let cancel = CancellationToken::new();
@@ -208,20 +208,59 @@ async fn send_fault(missing_remainder: bool) {
     let service = Service::from_store(store.clone());
     let context = CallContext::from_trusted_host(&actor, &canonical, &project).unwrap();
     let inputs = service.inputs(&runtime);
-    let staged = inputs
-        .add(
-            &context,
-            "stage-control",
-            ".",
-            &[AgentInputAdd {
-                text: "a control whose acceptance cannot be confirmed".into(),
-                intent: AgentInputIntent::Steer { turn: 1 },
-                before: None,
-                after: None,
-            }],
-            None,
-        )
+    let drafts = service.drafts();
+    let stale = context.with_agent_state_writer_epoch(owner.bound_peer_scope().4 + 1);
+    let control = [AgentInputAdd {
+        text: "a control whose acceptance cannot be confirmed".into(),
+        intent: AgentInputIntent::Steer { turn: 1 },
+        before: None,
+        after: None,
+    }];
+    assert!(matches!(
+        drafts.add(&stale, "stage-control", ".", &control, None),
+        Err(Error::Conflict(_))
+    ));
+    let staged = drafts
+        .add(&context, "stage-control", ".", &control, None)
         .unwrap();
+    assert_eq!(
+        inputs
+            .add(&stale, "stage-control", ".", &control, None)
+            .unwrap(),
+        staged
+    );
+    assert!(matches!(
+        drafts.add(&context, "stage-control", &canonical, &control, None),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        drafts.delete_keyed(
+            &stale,
+            "cannot-delete",
+            ".",
+            std::slice::from_ref(&staged.items[0].id),
+            staged.inputs_rev
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        drafts.plan(&context, ".").unwrap().revision,
+        staged.inputs_rev
+    );
+    assert!(matches!(
+        inputs.send(&stale, "send-full", ".", None, staged.inputs_rev),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        inputs.send_keyed(&stale, "send-control", ".", None, staged.inputs_rev),
+        Err(Error::Conflict(_))
+    ));
+    assert!(service
+        .operations()
+        .get(&context, "send-control")
+        .unwrap()
+        .is_none());
+    assert!(observed.lock().unwrap().calls.is_empty());
     if missing_remainder {
         let files = || {
             std::fs::read_dir(temp.0.join("secrets/items"))
@@ -297,6 +336,34 @@ async fn send_fault(missing_remainder: bool) {
             ))
         ));
         assert_eq!(fact(), accepted);
+        // Inspecting the Actor Input cannot settle the independent steer.
+        store.agent_request_close(&actor, &canonical, None).unwrap();
+        store
+            .actor_input_inspect(
+                &actor,
+                &session.id,
+                &input.admission.request_id,
+                accepted.request.writer_epoch,
+                "reviewed cancelled Turn",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.agent_finish_close(&actor, &canonical),
+            Err(Error::Conflict(
+                "Agent still has outstanding steering custody"
+            ))
+        ));
+        let unknown = store
+            .authority_steer_mark_unknown(
+                &actor,
+                &accepted,
+                "cancelled before delivery could be confirmed",
+            )
+            .unwrap();
+        assert_eq!(unknown.state, AuthoritySteerState::Unknown);
+        store.agent_finish_close(&actor, &canonical).unwrap();
+        assert_eq!(fact(), unknown);
+        assert_eq!(observed.lock().unwrap().calls, ["resolve", "stage", "wake"]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         return;
     }

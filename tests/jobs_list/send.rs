@@ -51,6 +51,18 @@ async fn send_interactive_process_input_across_clients_without_duplicate_bytes()
         let text = format!("one {:?} line λ\n", job.kind);
         let write = request(ProcessInput::Text { text: text.clone() });
         let write_key = OperationKey::new(format!("write-{:?}", job.kind)).unwrap();
+        let (live, stale) = attached.stale_jobs();
+        assert!(matches!(
+            live.send(&stale, &write_key, &write).await,
+            Err(Error::Conflict("finite Job origin writer changed"))
+        ));
+        assert!(attached
+            .sdk
+            .operation(&write_key)
+            .await
+            .unwrap()
+            .operation
+            .is_none());
         if job.kind == FiniteJobKind::Graph {
             attached
                 .target
@@ -129,6 +141,11 @@ async fn send_interactive_process_input_across_clients_without_duplicate_bytes()
                 .unwrap(),
             receipt
         );
+        let (live, stale) = attached.stale_jobs();
+        assert_eq!(
+            live.send(&stale, &write_key, &write).await.unwrap(),
+            receipt
+        );
         let changed = request(ProcessInput::Text {
             text: "must never arrive\n".into(),
         });
@@ -138,6 +155,12 @@ async fn send_interactive_process_input_across_clients_without_duplicate_bytes()
         );
 
         let eof_key = OperationKey::new(format!("close-{:?}", job.kind)).unwrap();
+        let (live, stale) = attached.stale_jobs();
+        assert!(matches!(
+            live.send(&stale, &eof_key, &request(ProcessInput::Eof {}))
+                .await,
+            Err(Error::Conflict("finite Job origin writer changed"))
+        ));
         let eof = attached
             .sdk
             .jobs_send(eof_key.clone(), request(ProcessInput::Eof {}))

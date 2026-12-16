@@ -13,6 +13,7 @@ pub(super) struct ShellJobs {
     pub router: Arc<agent_jobs::Router>,
     pub caller: PrincipalId,
     pub origin: AgentRef,
+    service: aw_host::Service,
     pub control: Arc<aw_host::Control<agent_jobs::Router>>,
     pub sdk: AttachedClient,
     pub mcp: RunningService<RoleClient, ClientConfig>,
@@ -118,6 +119,7 @@ impl ShellJobs {
                 router,
                 caller,
                 origin,
+                service: aw_host::Service::from_store(store),
                 control,
                 sdk,
                 mcp,
@@ -125,6 +127,23 @@ impl ShellJobs {
                 stdio,
             },
             jobs,
+        )
+    }
+
+    /// An attached caller cannot take the current live owner's epoch.
+    pub fn stale_jobs(&self) -> (aw_host::service::Jobs<'_>, aw_host::CallContext<'_>) {
+        let owner = self.router.host_live_owner(self.origin.as_str()).unwrap();
+        let epoch = owner.bound_peer_scope().4;
+        let context = aw_host::CallContext::from_trusted_host(
+            &self.caller,
+            self.origin.as_str(),
+            self.origin.project_ref(),
+        )
+        .unwrap()
+        .with_agent_state_writer_epoch(epoch + 1);
+        (
+            self.service.jobs_with_runtime(Some(self.router.as_ref())),
+            context,
         )
     }
 
@@ -162,6 +181,7 @@ impl ShellJobs {
         self.stdio.join().unwrap();
         self.target.slot.clear().unwrap();
         drop(self.router);
+        drop(self.service);
         drop(self.control);
         drop(self.target);
 

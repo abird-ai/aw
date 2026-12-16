@@ -497,9 +497,18 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         )
         .is_err());
     assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
+    let epoch = owner.bound_peer_scope().4;
+    let retired = context.with_agent_state_writer_epoch(epoch + 1);
+    assert!(matches!(
+        jobs.cancel(&retired, "cancel-first", &turn_one, Some(cancel_rev), &runtime),
+        Err(Error::Conflict(message)) if message.starts_with("Workspace writer epoch changed")
+    ));
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), 1);
+    assert!(owner.controls().unwrap().is_empty());
+    assert!(!first.is_finished());
     let cancelled = jobs
         .cancel(
-            &context,
+            &context.with_agent_state_writer_epoch(epoch),
             "cancel-first",
             &turn_one,
             Some(cancel_rev),
@@ -525,7 +534,7 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     let looked_up = runtime.lookups.load(Ordering::SeqCst);
     let replay = jobs
         .cancel(
-            &context,
+            &retired,
             "cancel-first",
             &turn_one,
             Some(cancel_rev),
@@ -786,6 +795,10 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
         QueueState::Pending
     );
 
+    action_input(&service, &context, &origin, &runtime, &owner)
+        .await
+        .unwrap();
+
     // Both lost-reply attempts pass preflight before either can enter the Actor.
     // The accepting transaction sends one wake; the racing replay returns the same receipt.
     runtime.simultaneous_lookups = Some(std::sync::Barrier::new(2));
@@ -809,4 +822,152 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
     assert_eq!(owner.queue_list().unwrap().len(), rows + 1);
     assert_eq!(runtime.wakes.load(Ordering::SeqCst), wakes + 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+async fn action_input(
+    service: &Service,
+    context: &CallContext<'_>,
+    alias: &PrincipalId,
+    runtime: &FailingWake,
+    owner: &actor_owner::Service,
+) -> Result<()> {
+    use aw_agent_core::{
+        extension_registry::authoring::Action, ComponentVersion, ExtensionRegistry,
+    };
+    use aw_host::service::{ActionInput, ActionSendStart};
+
+    struct Post;
+    impl Action for Post {
+        type Context<'a> = ActionInput<'a>;
+        type Input = ();
+        type Output = ();
+        async fn run<'a>(&'a self, port: ActionInput<'a>, _: ()) -> Result<()> {
+            port.submit()?;
+            Err(Error::Protocol("lost Action reply"))
+        }
+    }
+
+    let mut registry = ExtensionRegistry::new();
+    let install = |registry: &ExtensionRegistry, extension, id, version| {
+        registry.register(extension, None, |r| {
+            r.action(
+                id,
+                ComponentVersion::new(version, 1)?,
+                "Post",
+                "",
+                Arc::new(Post),
+            )
+        })
+    };
+    let post = install(&registry, "fixture", "post", "v1")?;
+    let other = install(&registry, "fixture", "other", "v1")?;
+    let foreign = install(&registry, "other", "post", "v1")?;
+    let key = "action-input".parse().unwrap();
+    let text = "approved text";
+    let agents = service.agents();
+    let revision = Some(agents.get(context, ".")?.rev);
+    let rows = owner.queue_list()?.len();
+    let wakes = runtime.wakes.load(Ordering::SeqCst);
+    let (_, _, _, _, epoch) = owner.bound_peer_scope();
+    let stale = context.with_agent_state_writer_epoch(epoch + 1);
+    assert!(matches!(
+        agents.prepare_action_send(
+            &stale,
+            &key,
+            text,
+            revision,
+            &registry.snapshot()?,
+            &post,
+            runtime
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    let start = agents.prepare_action_send(
+        context,
+        &key,
+        text,
+        revision,
+        &registry.snapshot()?,
+        &post,
+        runtime,
+    )?;
+    let ActionSendStart::Ready(prepared) = start else {
+        panic!("new Action send")
+    };
+    assert_eq!(owner.queue_list()?.len(), rows);
+    assert!(registry.remove_action(&post, None).is_err());
+    assert!(matches!(
+        prepared.run(()).await,
+        Err(Error::Protocol("lost Action reply"))
+    ));
+    let Some(HostOperationReceipt::Send { receipt, .. }) =
+        service.operations().get(context, key.as_str())?
+    else {
+        panic!("missing original queue custody")
+    };
+    assert_eq!(receipt.state, QueueState::Pending);
+    registry.remove_action(&post, None)?;
+    let lookups = runtime.lookups.load(Ordering::SeqCst);
+    let verify = |text| {
+        service
+            .operations()
+            .action_send(context, &key, text, revision, post.name())
+    };
+    assert_eq!(verify(text)?.as_ref(), Some(&receipt));
+    assert!(matches!(verify("other text"), Err(Error::Conflict(_))));
+    let changed = install(&registry, "fixture", "post", "v2")?;
+    let replay = |registry: &ExtensionRegistry, context: &CallContext<'_>, handle| -> Result<_> {
+        match agents.prepare_action_send(
+            context,
+            &key,
+            text,
+            revision,
+            &registry.snapshot()?,
+            handle,
+            runtime,
+        )? {
+            ActionSendStart::Replay(receipt) => Ok(receipt),
+            ActionSendStart::Ready(_) => panic!("must not re-enter a callback"),
+        }
+    };
+    for source in [&other, &foreign, &changed] {
+        assert!(matches!(
+            replay(&registry, context, source),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert!(matches!(
+        agents.send(context, key.as_str(), ".", text, revision, runtime),
+        Err(Error::Conflict(_))
+    ));
+    let alias = CallContext::from_trusted_host(
+        alias,
+        context.current_agent_ref(),
+        context.current_project_ref(),
+    )?;
+    assert!(matches!(
+        replay(&registry, &alias, &post),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(replay(&registry, &stale, &post)?, receipt);
+    registry.remove_action(&changed, None)?;
+    let replacement = install(&registry, "fixture", "post", "v1")?;
+    assert_eq!(replay(&registry, context, &replacement)?, receipt);
+    assert!(matches!(
+        agents.prepare_action_send(
+            context,
+            &"unused".parse().unwrap(),
+            text,
+            None,
+            &registry.snapshot()?,
+            &post,
+            runtime
+        ),
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(runtime.lookups.load(Ordering::SeqCst), lookups);
+    assert_eq!(owner.queue_list()?.len(), rows + 1);
+    assert_eq!(runtime.wakes.load(Ordering::SeqCst), wakes + 1);
+    Ok(())
 }

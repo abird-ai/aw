@@ -18,18 +18,16 @@ struct Rename;
 struct Edit<'a> {
     agents: Agents<'a>,
     caller: &'a CallContext<'a>,
-}
-struct Title {
     expected: u64,
-    text: String,
 }
+#[derive(Clone)]
+struct Title(String);
 impl Action for Rename {
     type Context<'a> = Edit<'a>;
     type Input = Title;
     type Output = AgentSnapshot;
     async fn run<'a>(&'a self, ctx: Edit<'a>, input: Title) -> Result<AgentSnapshot> {
-        ctx.agents
-            .edit(ctx.caller, ".", input.expected, &input.text)
+        ctx.agents.edit(ctx.caller, ".", ctx.expected, &input.0)
     }
 }
 
@@ -69,25 +67,43 @@ async fn retained_native_action_does_not_retain_revoked_agent_edit_access() -> R
     let original = agents.get(&host, ".")?;
     let registry = ExtensionRegistry::new();
     let key = registry.register("fixture", Some(0), |r| {
-        r.action(
+        r.action_with_completions(
             "rename",
             ComponentVersion::new("rename-v1", 1)?,
             "Rename",
             "Update the Agent title",
             Arc::new(Rename),
+            [
+                ("Ready", Title("ready".into())),
+                ("Renamed", Title("renamed".into())),
+            ],
         )
     })?;
+    // Only display metadata survives the picker. Neither the grant nor
+    // the expected Agent revision comes from a preset.
+    let selected = {
+        let snapshot = registry.snapshot()?;
+        let help = snapshot.action_help(&key)?;
+        assert_eq!(help.descriptor().description, "Update the Agent title");
+        let mut matches = help.descriptor().completions("Ren");
+        matches.next().unwrap().clone()
+    };
+    assert_eq!(original, agents.get(&host, ".")?);
     let action = registry.snapshot()?.action(&key)?;
-    let edit = || Edit {
+    let edit = |expected| Edit {
         agents,
         caller: &caller,
-    };
-    let title = |expected| Title {
         expected,
-        text: "renamed".into(),
+    };
+    let title = || -> Result<Title> {
+        Ok(registry
+            .snapshot()?
+            .action_help(&key)?
+            .input(&selected)?
+            .clone())
     };
     assert!(matches!(
-        action.run(edit(), title(original.rev)).await,
+        action.run(edit(original.rev), title()?).await,
         Err(Error::Denied(_))
     ));
     let granted = agents.access_set(
@@ -97,12 +113,12 @@ async fn retained_native_action_does_not_retain_revoked_agent_edit_access() -> R
         Some(AgentPermissions::ALL),
         original.rev,
     )?;
-    let updated = action.run(edit(), title(granted.rev)).await?;
+    let updated = action.run(edit(granted.rev), title()?).await?;
     assert_eq!(updated, store.agent_get(&collaborator, &agent)?);
     assert_eq!(updated.title, "renamed");
     let revoked = agents.access_set(&host, ".", &group.reference, None, updated.rev)?;
     assert!(matches!(
-        action.run(edit(), title(revoked.rev)).await,
+        action.run(edit(revoked.rev), title()?).await,
         Err(Error::Denied(_))
     ));
     assert_eq!(revoked, store.agent_get(&owner, &agent)?);
@@ -185,9 +201,22 @@ fn checked_installation_requires_and_retains_the_original_native_dependencies() 
     drop(snapshot);
     assert!(registry.remove_action(&action, None).is_err());
     assert!(registry.remove_resource(&content, None).is_err());
+    let retire = |edit: &mut aw_agent_core::ExtensionUpdate<'_>| {
+        edit.remove_setting(setting.key())?;
+        edit.remove_resource(&content)?;
+        edit.remove_action(&action)
+    };
+    assert!(registry.update("fixture", 1, retire).is_err());
+    assert!(registry
+        .snapshot()?
+        .settings()
+        .retain_definition(setting.key())
+        .is_ok());
     drop(frozen);
-    registry.remove_action(&action, Some(1))?;
-    registry.remove_resource(&content, Some(2))?;
-    registry.remove_setting(setting.key(), Some(3))?;
+    assert_eq!(registry.update("fixture", 1, retire)?.0, 2);
+    let current = registry.snapshot()?;
+    assert!(current.settings().retain_definition(setting.key()).is_err());
+    assert!(current.resource(&content).is_err());
+    assert!(current.action(&action).is_err());
     Ok(())
 }

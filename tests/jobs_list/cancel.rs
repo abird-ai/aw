@@ -10,7 +10,7 @@ use finite_control::ShellJobs;
 #[tokio::test]
 #[ignore = "requires AW_NODE pointing to an absolute Node 24 executable"]
 async fn action_stop_keeps_process_authority_and_the_original_durable_receipt() -> Result<()> {
-    use aw_control::process_extension::Fault;
+    use aw_control::{process_extension::Fault, GetJobRequest, JobSnapshot, JobSnapshotValue};
     let definitions = ExtensionRegistry::new();
     let stop =
         action_read::install(&definitions, "cleanup", "demo.1", "stop-process.mts", None).await?;
@@ -33,8 +33,8 @@ async fn action_stop_keeps_process_authority_and_the_original_durable_receipt() 
         let root = Temp::empty();
         let state = Temp::empty();
         let (mut attached, mut jobs) = ShellJobs::open(&root, &state, "exec sleep 30", false).await;
-        let (graph, graph_version) = jobs.pop().unwrap();
-        let (process, version) = jobs.pop().unwrap();
+        let (graph, mut graph_version) = jobs.pop().unwrap();
+        let (process, mut version) = jobs.pop().unwrap();
         let target = &process.job_ref;
         let key = OperationKey::new("action-stop").unwrap();
         let prepare = |job| {
@@ -47,6 +47,48 @@ async fn action_stop_keeps_process_authority_and_the_original_durable_receipt() 
         assert!(prepare(&node).is_err());
 
         if !lose {
+            // Even the same Actor, writer, tools and manager cannot stand
+            // in for the original publication registration.
+            let replaced = prepare(target)?;
+            let owner = attached.router.host_live_owner(attached.origin.as_str())?;
+            attached.router.register_live_owner_with_jobs(
+                attached.origin.as_str(),
+                owner,
+                None,
+                attached.target.agent.tool_binding_authority(),
+                Some(&attached.target.runtime),
+            )?;
+            assert_eq!(
+                replaced.invoke(&stop, call()).await?,
+                Err(Fault::PermissionDenied)
+            );
+            assert!(attached
+                .sdk
+                .operation(&key)
+                .await
+                .unwrap()
+                .operation
+                .is_none());
+            // Registration also fences the old observations, not the Jobs themselves.
+            for (job, checkpoint) in [(target, &mut version), (&graph.job_ref, &mut graph_version)]
+            {
+                let mut old = GetJobRequest::from(job.clone());
+                old.after = Some(checkpoint.clone());
+                assert_eq!(
+                    attached.sdk.jobs_get(old).await.unwrap(),
+                    JobSnapshot::Stale
+                );
+                let JobSnapshot::Snapshot {
+                    version: current,
+                    value: JobSnapshotValue::Finite { job: live },
+                } = attached.sdk.jobs_get(job.clone()).await.unwrap()
+                else {
+                    panic!("expected current finite snapshot")
+                };
+                assert_eq!(&live.job_ref, job);
+                assert!(!live.settled);
+                *checkpoint = current;
+            }
             let stale = prepare(target)?;
             attached.target.agent.revoke_registered_source_tool(
                 &attached.caller,
@@ -151,6 +193,22 @@ async fn cancel_listed_process_and_graph_recovers_the_original_receipt() {
             ));
         }
         let (id, _) = attached.target.host.resolve_job_ref(job.as_str()).unwrap();
+        let (live, stale) = attached.stale_jobs();
+        assert!(matches!(
+            live.cancel_finite(&stale, key.as_str(), job, None),
+            Err(Error::Conflict("finite Job origin writer changed"))
+        ));
+        assert!(attached
+            .sdk
+            .operation(&key)
+            .await
+            .unwrap()
+            .operation
+            .is_none());
+        assert_eq!(
+            attached.target.host.manager().get(&id).unwrap().stop_reason,
+            None
+        );
         if kind == FiniteJobKind::Graph {
             attached
                 .target
@@ -227,6 +285,11 @@ async fn cancel_listed_process_and_graph_recovers_the_original_receipt() {
                 .jobs_cancel(key.clone(), cancel.clone())
                 .await
                 .unwrap(),
+            receipt
+        );
+        let (live, stale) = attached.stale_jobs();
+        assert_eq!(
+            live.cancel_finite(&stale, key.as_str(), job, None).unwrap(),
             receipt
         );
         // Applied records the stop request. Observe the original runner until its work settles.

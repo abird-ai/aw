@@ -1518,6 +1518,45 @@ async fn journaled_local_turn_tree_resumes_inside_graph_then_visits_next_job() {
     for id in &local.jobs {
         assert_no_output_credit(&local.host, id);
     }
+
+    // Expiry by the original manager prunes only the rest of this Graph.
+    let agent_children = local.children(".", None).await;
+    local
+        .host
+        .manager()
+        .expire_terminal(&local.jobs[1])
+        .unwrap();
+    assert_eq!(
+        local
+            .observe(
+                "jobs_list",
+                json!({"ref":turn,"scope":"tree","limit":4,"cursor":inside}),
+            )
+            .await,
+        rest
+    );
+
+    // Reopening the same Session/branch with an empty manager cannot
+    // turn the older, still retained publication into a retired row.
+    let scope = InvocationScope {
+        session_id: local.binding.session_id.clone(),
+        branch_id: local.binding.branch_id.clone(),
+    };
+    local.runtime.replace_scope(Some(&scope), None).unwrap();
+    local.runtime.replace_scope(None, Some(&scope)).unwrap();
+    for (anchor, page, reason) in [
+        (turn.as_str(), &children, "Turn child anchor unavailable"),
+        (".", &agent_children, "Agent child anchor unavailable"),
+    ] {
+        local
+            .expect_denied(
+                "jobs_list",
+                json!({"ref":anchor,"scope":"children","cursor":continued(page).1}),
+                reason,
+            )
+            .await;
+    }
+    assert_no_output_credit(&local.host, &local.jobs[0]);
 }
 
 #[cfg(unix)]
@@ -1594,6 +1633,26 @@ async fn jobs_get_observes_a_settled_turn_during_the_next_prompt() {
         assert_eq!(status["activity"]["outcome"], expected);
         assert!(status["job"]["observation"].get("result").is_none());
     }
+
+    // A later prompt advances the owning Agent, not the settled Turn.
+    let snapshot = caller.job_snapshot(".").await;
+    let rev: u64 = snapshot["agent"]["revision"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let status = caller
+        .observe("jobs_get", json!({"ref":"t:1","rev":rev,"wait_ms":1000}))
+        .await;
+    let current = status
+        .content
+        .strip_prefix(&format!("{agent}/t:1 turn settled rev="))
+        .and_then(|row| row.split_once(" outcome=ok"))
+        .unwrap()
+        .0
+        .parse::<u64>()
+        .unwrap();
+    assert!(current > rev);
 }
 
 #[tokio::test]
@@ -2123,6 +2182,9 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
     assert_eq!(status["agent"]["agent_ref"], main_ref);
     assert_eq!(status["activity"]["state"], "blocked");
     assert_eq!(status["activity"]["queued"], "2");
+    let detail = store.agent_get_with_summaries(&actor, &main_ref).unwrap();
+    assert_eq!(json!(detail.work), status["activity"]);
+    assert_eq!(detail.inputs.staged, 0);
 }
 
 #[tokio::test]
@@ -3611,7 +3673,24 @@ async fn queued_process_settles_between_turns() {
     let [process] = page.children.as_slice() else {
         panic!("expected one published Process: {page:?}")
     };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = ExtensionRegistry::new();
+    let label = registry
+        .register("cards", None, |r| r.view("job", 1, JobLabel(calls.clone())))
+        .unwrap();
+    let views = || {
+        let mut views = aw_host::service::TextViews::new(&registry, &["cards.job"]).unwrap();
+        views.approve(&label).unwrap();
+        views
+    };
     let mut request = GetJobRequest::from(process.clone());
+    assert!(matches!(
+        service
+            .jobs()
+            .snapshot_with_views(&context, &request, views())
+            .await,
+        Err(Error::Unavailable(_))
+    ));
     let JobSnapshot::Snapshot {
         version,
         value: JobSnapshotValue::Finite { job },
@@ -3623,7 +3702,13 @@ async fn queued_process_settles_between_turns() {
     std::fs::write(root.0.join("release"), []).unwrap();
     request.after = Some(version);
     request.wait_ms = 3_000;
-    let settled = jobs.snapshot(&context, &request).await.unwrap();
+    let ready = jobs
+        .snapshot_with_views(&context, &request, views())
+        .await
+        .unwrap();
+    assert_eq!(ready.extensions["cards.job"].as_deref(), Ok("settled"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let settled = ready.core;
     let output = jobs
         .read(
             &context,
@@ -3648,4 +3733,123 @@ async fn queued_process_settles_between_turns() {
     assert_eq!(job.state, FiniteJobState::Ok);
     assert!(job.settled);
     assert_eq!((job.finished, job.total), (1, 1));
+
+    // A retained Turn still has its own owner. Status and answer reads
+    // must select different projections *before* computing the version.
+    let turn = aw_control::TurnRef::new(format!("{origin}/t:1")).unwrap();
+    let mut read = GetJobRequest::from(turn.clone());
+    let status = jobs
+        .status_snapshot_with_views(&context, &read, views())
+        .await
+        .unwrap();
+    assert_eq!(status.extensions["cards.job"].as_deref(), Ok("status only"));
+    assert_eq!(
+        status.core,
+        jobs.status_snapshot(&context, &read).await.unwrap()
+    );
+    let full = jobs
+        .snapshot_with_views(&context, &read, views())
+        .await
+        .unwrap();
+    assert_eq!(
+        full.extensions["cards.job"].as_deref(),
+        Ok("answer available")
+    );
+    assert_eq!(full.core, jobs.snapshot(&context, &read).await.unwrap());
+    let JobSnapshot::Snapshot { version, .. } = full.core else {
+        panic!("expected retained Turn");
+    };
+
+    read.after = Some(version.clone());
+    let stale = jobs
+        .status_snapshot_with_views(&context, &read, views())
+        .await
+        .unwrap();
+    assert_eq!(stale.core, JobSnapshot::Stale);
+    assert!(stale.extensions.is_empty());
+    read.wait_ms = 1;
+    let same = jobs
+        .snapshot_with_views(&context, &read, views())
+        .await
+        .unwrap();
+    assert_eq!(same.core, JobSnapshot::Unchanged { version });
+    assert!(same.extensions.is_empty());
+
+    let missing = aw_control::TurnRef::new(format!("{origin}/t:2")).unwrap();
+    let source = aw_control::SourceJobRef::new(format!("{turn}/j:src_{}", "a".repeat(32))).unwrap();
+    for absent in [
+        GetJobRequest::from(missing.clone()),
+        GetJobRequest::from(source),
+    ] {
+        let reply = jobs
+            .snapshot_with_views(&context, &absent, views())
+            .await
+            .unwrap();
+        assert_eq!(reply.core, jobs.snapshot(&context, &absent).await.unwrap());
+        assert!(reply.extensions.is_empty());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    let answer = registry
+        .register("cards", None, |r| r.view("answer", 1, TurnAnswer))
+        .unwrap();
+    let answer_views = || {
+        let mut views = aw_host::service::TextViews::new(&registry, &["cards.answer"]).unwrap();
+        views.approve(&answer).unwrap();
+        views
+    };
+    let original = jobs
+        .get_with_views(&context, turn.as_str(), answer_views())
+        .unwrap();
+    assert_eq!(original.core, jobs.get(&context, turn.as_str()).unwrap());
+    assert_eq!(original.extensions["cards.answer"].as_deref(), Ok("done"));
+    let absent = jobs
+        .get_with_views(&context, missing.as_str(), answer_views())
+        .unwrap();
+    assert!(absent.core.is_none() && absent.extensions.is_empty());
+}
+
+#[cfg(unix)]
+struct JobLabel(Arc<AtomicUsize>);
+#[cfg(unix)]
+impl View for JobLabel {
+    type Resource = aw_control::JobSnapshotValue;
+    type Query = ();
+    type Output = String;
+
+    fn read(&self, value: &Self::Resource, (): ()) -> std::result::Result<String, ViewFailure> {
+        use aw_control::JobSnapshotValue;
+        self.0.fetch_add(1, Ordering::Relaxed);
+        match value {
+            JobSnapshotValue::Finite { job } if job.settled => Ok("settled".into()),
+            JobSnapshotValue::Turn { job, .. } => {
+                let turn = job.observation.as_ref().ok_or(ViewFailure::Unavailable)?;
+                Ok(if turn.result.is_some() {
+                    "answer available"
+                } else {
+                    "status only"
+                }
+                .into())
+            }
+            _ => Err(ViewFailure::Unavailable),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct TurnAnswer;
+#[cfg(unix)]
+impl View for TurnAnswer {
+    type Resource = aw_store::AgentTurnView;
+    type Query = ();
+    type Output = String;
+
+    fn read(&self, turn: &Self::Resource, (): ()) -> std::result::Result<String, ViewFailure> {
+        Ok(turn
+            .result
+            .as_ref()
+            .ok_or(ViewFailure::Unavailable)?
+            .answer
+            .clone())
+    }
 }
