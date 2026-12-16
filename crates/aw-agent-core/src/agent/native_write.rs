@@ -289,9 +289,11 @@ impl NativeToolWrite<'_> {
     }
 
     /// Read after checking the original grant; keep State values immutable.
+    /// Both reads and replacements conflict rather than waiting on a busy
+    /// publisher under the Tool and Actor commit fences.
     pub async fn snapshot<T>(&mut self, writer: &NativeStateWriter<T>) -> Result<Arc<Version<T>>> {
         self.with_state(writer, |call| {
-            let snapshot = writer.owner.publisher().current()?;
+            let snapshot = writer.owner.publisher().try_current()?;
             call.check_live()?;
             Ok(snapshot)
         })
@@ -306,13 +308,15 @@ impl NativeToolWrite<'_> {
         base: &Version<T>,
         next: T,
     ) -> Result<u64> {
+        // On refusal, drop the caller's value outside both authority fences.
+        let mut next = Some(next);
         self.with_state(writer, |call| {
             writer
                 .owner
                 .publisher()
-                .update_from(base, |_| {
+                .try_update_from(base, |_| {
                     call.check_live()?;
-                    Ok((next, ()))
+                    Ok((next.take().expect("single State publication"), ()))
                 })
                 .map(|(generation, ())| generation)
         })

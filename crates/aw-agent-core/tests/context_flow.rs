@@ -307,15 +307,24 @@ async fn summary_provider_hook_sees_only_the_model_and_cannot_authorize_dispatch
             (self.0)(request.model)
         }
     }
-    for (decision, revoke) in [
-        (PreflightDecision::Veto, false),
-        (PreflightDecision::Continue, true),
-        (PreflightDecision::Continue, false),
+    enum Policy {
+        Veto,
+        RevokePayer,
+        RevokeSource,
+        Panic,
+        Continue,
+    }
+    for (policy, failure) in [
+        (Policy::Veto, Some("ProviderHook vetoed request")),
+        (Policy::RevokePayer, Some("provider grant revoked")),
+        (Policy::RevokeSource, Some("fixture source revoked")),
+        (Policy::Panic, Some("native ProviderHook failed")),
+        (Policy::Continue, None),
     ] {
         let (agent, calls, contexts, journal) = setup(false, false, false, false);
         let journal = Arc::new(journal);
         let entered = Arc::new(AtomicUsize::new(0));
-        let root = ExtensionRegistry::new();
+        let mut root = ExtensionRegistry::new();
         let hook = {
             let began = journal.clone();
             let entered = entered.clone();
@@ -324,10 +333,16 @@ async fn summary_provider_hook_sees_only_the_model_and_cannot_authorize_dispatch
                 assert_eq!(model, "summary-model");
                 assert!(began.began.load(Ordering::SeqCst));
                 entered.fetch_add(1, Ordering::SeqCst);
-                if revoke {
-                    accounts.revoke("my-account").unwrap();
+                match policy {
+                    Policy::Veto => return PreflightDecision::Veto,
+                    Policy::RevokePayer => {
+                        accounts.revoke("my-account").unwrap();
+                    }
+                    Policy::RevokeSource => began.allowed.store(false, Ordering::SeqCst),
+                    Policy::Panic => panic!("private provider policy failure"),
+                    Policy::Continue => {}
                 }
-                decision
+                PreflightDecision::Continue
             })
         };
         let key = root.register("local-policy", Some(0), |s| {
@@ -352,27 +367,25 @@ async fn summary_provider_hook_sees_only_the_model_and_cannot_authorize_dispatch
         assert_eq!(entered.load(Ordering::SeqCst), 0);
         assert!(!journal.began.load(Ordering::SeqCst));
         journal.allowed.store(true, Ordering::SeqCst);
+        let selected = root.select_provider_hook(&key, &payer)?;
+        assert!(matches!(
+            root.remove_provider_hook(&key, Some(1)),
+            Err(Error::Conflict("native definition still has live users"))
+        ));
         let result = executor
-            .execute_with_provider_hook(
-                root.select_provider_hook(&key, &payer)?,
-                &input(),
-                journal.as_ref(),
-                pending(),
-            )
+            .execute_with_provider_hook(selected, &input(), journal.as_ref(), pending())
             .await?;
-        let expected = usize::from(decision == PreflightDecision::Continue && !revoke);
+        root.remove_provider_hook(&key, Some(1))?;
         assert_eq!(entered.load(Ordering::SeqCst), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), expected);
-        assert_eq!(journal.finished.lock().unwrap().len(), 1);
-        if expected == 0 {
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(failure.is_none()));
+        let finished = journal.finished.lock().unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].error, result.error);
+        if let Some(reason) = failure {
             assert_eq!(result.outcome, Outcome::Failed);
             assert!(result.text.is_empty() && result.meta.is_none());
             let error = result.error.as_deref().unwrap();
-            assert!(error.contains(if revoke {
-                "provider grant revoked"
-            } else {
-                "ProviderHook vetoed request"
-            }));
+            assert!(error.contains(reason) && !error.contains("private provider"));
         } else {
             assert_eq!(result.outcome, Outcome::Completed);
             assert_eq!(contexts.lock().unwrap()[0].identity, *payer.identity());

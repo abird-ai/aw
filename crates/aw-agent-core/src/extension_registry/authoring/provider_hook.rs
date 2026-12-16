@@ -1,6 +1,6 @@
 use super::{
     DefinitionName, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
-    PreflightDecision, ProviderHookHandle,
+    ExtensionUpdate, PreflightDecision, ProviderHookHandle,
 };
 use crate::{ComponentVersion, ProviderSelection, Result};
 use std::sync::Arc;
@@ -72,6 +72,19 @@ impl ExtensionRegistry {
         key: &ProviderHookHandle<H>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| defs.provider_hooks.remove(&key.0))
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_provider_hook(key)
+        })
+    }
+}
+
+impl ExtensionUpdate<'_> {
+    pub fn remove_provider_hook<H: ProviderHook>(
+        &mut self,
+        key: &ProviderHookHandle<H>,
+    ) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            s.authoring.provider_hooks.remove(&key.0)
+        })
     }
 }

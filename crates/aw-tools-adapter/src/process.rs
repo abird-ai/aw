@@ -2428,6 +2428,25 @@ mod tests {
         assert!(launch(false)?.check_process_hook(&root, &key).is_err());
         assert_eq!(root.snapshot()?.process_hook_revision(), 3);
         assert_eq!(cnt.load(Ordering::SeqCst), 3);
+
+        struct Broken;
+        impl ProcessHook for Broken {
+            fn before_launch(&self, _: PreparedProcessInfo) -> ProcessHookDecision {
+                panic!("private process policy failure")
+            }
+        }
+        let broken = root.register("fixture", Some(3), |s| {
+            s.process_hook("broken", ComponentVersion::new("v1", 1)?, Arc::new(Broken))
+        })?;
+        let mut pin = Arc::new(());
+        assert!(matches!(
+            launch(false)?
+                .with_custody(pin.clone())
+                .check_process_hook(&root, &broken),
+            Err(crate::Error::Protocol("native ProcessHook failed"))
+        ));
+        assert!(Arc::get_mut(&mut pin).is_some());
+        root.remove_process_hook(&broken, Some(4))?;
         Ok(())
     }
 

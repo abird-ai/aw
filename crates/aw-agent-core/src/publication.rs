@@ -141,7 +141,6 @@ impl<T> Publisher<T> {
     /// Release the inactive slot before exclusive custody inspection. Both slots
     /// then point at the current version; no state or generation is published.
     pub(crate) fn reclaim_inactive(&self) -> Result<()> {
-        check(&self.available)?;
         let mut writer = self.try_writer()?;
         let _panic = PanicFence(&self.available);
         writer.handle.publish();
@@ -150,13 +149,12 @@ impl<T> Publisher<T> {
 
     /// Canonical owner lookup, for admission/mutation rather than display reads.
     pub fn current(&self) -> Result<Arc<Version<T>>> {
-        check(&self.available)?;
-        let writer = self.writer.lock().map_err(|_| {
-            self.available.store(false, Ordering::Release);
-            Error::Storage("publication writer poisoned")
-        })?;
-        check(&self.available)?;
-        Ok(writer.current.clone())
+        Ok(self.lock_writer()?.current.clone())
+    }
+
+    /// For a commit already holding another owner's authority fence.
+    pub(crate) fn try_current(&self) -> Result<Arc<Version<T>>> {
+        Ok(self.try_writer()?.current.clone())
     }
 
     /// Linearize a short non-reentrant commit against this exact snapshot. A
@@ -180,16 +178,27 @@ impl<T> Publisher<T> {
         inspect: impl FnOnce(&Version<T>) -> Result<R>,
     ) -> Result<R> {
         let writer = self.try_writer()?;
-        check(&self.available)?;
         let _panic = PanicFence(&self.available);
         inspect(&writer.current)
     }
 
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer<T>>> {
+        check(&self.available)?;
+        let writer = self.writer.lock().map_err(|_| {
+            self.available.store(false, Ordering::Release);
+            Error::Storage("publication writer poisoned")
+        })?;
+        check(&self.available)?;
+        Ok(writer)
+    }
+
     fn try_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer<T>>> {
-        self.writer.try_lock().map_err(|error| match error {
+        let writer = self.writer.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => Error::Conflict("publication is busy"),
             std::sync::TryLockError::Poisoned(_) => Error::Storage("publication writer poisoned"),
-        })
+        })?;
+        check(&self.available)?;
+        Ok(writer)
     }
 
     /// Build a complete successor exactly once. An ordinary error leaves the
@@ -217,12 +226,25 @@ impl<T> Publisher<T> {
         reclaim_stale: bool,
         update: impl FnOnce(&T) -> Result<(T, R)>,
     ) -> Result<(u64, R)> {
-        check(&self.available)?;
-        let mut writer = self.writer.lock().map_err(|_| {
-            self.available.store(false, Ordering::Release);
-            Error::Storage("publication writer poisoned")
-        })?;
-        check(&self.available)?;
+        self.update_locked(self.lock_writer()?, base, reclaim_stale, update)
+    }
+
+    /// Same exact-base CAS, but never queue behind another writer under a grant.
+    pub(crate) fn try_update_from<R>(
+        &self,
+        base: &Version<T>,
+        update: impl FnOnce(&T) -> Result<(T, R)>,
+    ) -> Result<(u64, R)> {
+        self.update_locked(self.try_writer()?, Some(base), false, update)
+    }
+
+    fn update_locked<R>(
+        &self,
+        mut writer: std::sync::MutexGuard<'_, Writer<T>>,
+        base: Option<&Version<T>>,
+        reclaim_stale: bool,
+        update: impl FnOnce(&T) -> Result<(T, R)>,
+    ) -> Result<(u64, R)> {
         if base.is_some_and(|base| !std::ptr::eq(base, writer.current.as_ref())) {
             return Err(Error::Conflict("publication snapshot is not current"));
         }

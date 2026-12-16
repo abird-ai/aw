@@ -213,6 +213,18 @@ pub(crate) fn descriptor_in<H: Hook + 'static>(
     Ok(entry_in(snapshot, key)?.descriptor.clone())
 }
 
+pub(crate) fn remove_in<H: Hook + 'static>(
+    snapshot: &mut HookSnapshot,
+    key: &HookKey<H>,
+) -> Result<()> {
+    let entry = entry_in(snapshot, key)?;
+    drop(entry.implementation.get::<H>()?);
+    entry.implementation.require_idle()?;
+    snapshot.revision = next_revision(snapshot)?;
+    snapshot.entries.remove(&entry_key(&key.descriptor));
+    Ok(())
+}
+
 fn list_in(snapshot: &HookSnapshot) -> Vec<HookDescriptor> {
     snapshot
         .entries
@@ -337,13 +349,9 @@ impl HookRegistry {
             None,
             |current, _| {
                 require_revision(&current.hooks, expected_revision)?;
-                let entry = entry_in(&current.hooks, key)?;
-                drop(entry.implementation.get::<H>()?);
-                entry.implementation.require_idle()?;
-                let revision = next_revision(&current.hooks)?;
                 let mut next = current.clone();
-                next.hooks.entries.remove(&entry_key(&key.descriptor));
-                next.hooks.revision = revision;
+                remove_in(&mut next.hooks, key)?;
+                let revision = next.hooks.revision;
                 Ok((next, revision))
             },
             |next| validate_snapshot(&next.hooks),

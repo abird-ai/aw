@@ -502,15 +502,14 @@ impl SummaryExecutor {
                     }
                 }
                 if let Some(hook) = provider_hook {
-                    let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        hook.before_request(PreparedProviderInfo {
-                            model: &selected.identity().model,
-                        })
-                    }))
-                    .map_err(|_| Error::Protocol("native ProviderHook failed"))?;
-                    if decision == PreflightDecision::Veto {
-                        return Err(Error::Denied("native ProviderHook vetoed request"));
-                    }
+                    let request = PreparedProviderInfo {
+                        model: &selected.identity().model,
+                    };
+                    PreflightDecision::check(
+                        || hook.before_request(request),
+                        "native ProviderHook vetoed request",
+                        "native ProviderHook failed",
+                    )?;
                     delivery.revalidate().await?;
                 }
                 delivery

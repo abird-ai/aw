@@ -307,14 +307,15 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         s.tool(prepare("files", 7, &old_calls)?)
     })?;
     // Leave an earlier catalog containing the original entry in the inactive slot.
-    root.register("other", Some(1), |s| {
-        s.tool(PreparedExtensionTool::new(
-            "other",
-            1,
+    let echo = |epoch| {
+        PreparedExtensionTool::new(
+            "files",
+            epoch,
             ComponentVersion::new("v1", 1)?,
             Arc::new(RevocableTool(Arc::new(AtomicBool::new(true)))),
-        )?)
-    })?;
+        )
+    };
+    let sibling = root.register("files", Some(1), |s| s.tool(echo(7)?))?;
     let actor = PrincipalId::new("local")?;
     let src = |epoch| ToolSource::new(SourceKind::Extension, "files", epoch);
     let mut policy = ToolPolicy::default();
@@ -342,6 +343,17 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?),
         Err(Error::Conflict("Tool registration still has live bindings"))
     ));
+    // The first edit copies the catalog; the second still has to exclude
+    // the Agent's retained selection, not just the published catalog.
+    let replace = |edit: &mut ExtensionUpdate<'_>| {
+        let other = edit.replace_tool(&sibling, echo(8)?)?;
+        let next = edit.replace_tool(&old, prepare("files", 8, &new_calls)?)?;
+        Ok((other, next))
+    };
+    assert!(matches!(
+        root.update("files", 2, replace),
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
     drop(selection);
     let snapshot = root.snapshot()?;
     assert!(root
@@ -359,7 +371,7 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         .is_err());
     assert_eq!((root.revision()?, root.snapshot()?.tool_revision()), (2, 2));
     let events = root.event_types().reader()?;
-    let next = root.replace_tool(&old, 2, prepare("files", 8, &new_calls)?)?;
+    let (_, (other, next)) = root.update("files", 2, replace)?;
     assert_eq!(events.revision()?, 0); // idle Event reader does not pin Tool maintenance
     let now = root.snapshot()?;
     assert_eq!(
@@ -368,8 +380,10 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
             now.tool_revision(),
             now.registered_tools().len()
         ),
-        (3, 3, 2)
+        (3, 4, 2)
     );
+    assert!(now.tool_spec(&sibling).is_err());
+    now.tool_spec(&other)?;
     let mut agent = make()?;
     assert!(root.bind_tool(&old, &mut agent).is_err());
     root.bind_tool(&next, &mut agent)?;

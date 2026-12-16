@@ -1521,6 +1521,19 @@ pub struct ToolVisibilityScope {
 }
 
 impl ToolVisibilityScope {
+    /// Compare the original owner and registrations, not just model names.
+    /// This is not a liveness check or permission to apply a restriction.
+    pub fn matches_selection(&self, selection: &ToolSelection) -> bool {
+        let original = &self.selection;
+        Weak::ptr_eq(&original.authority.inner, &selection.authority.inner)
+            && original.entries.len() == selection.entries.len()
+            && original
+                .entries
+                .values()
+                .zip(selection.entries.values())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     pub(crate) fn validate_for(
         &self,
         authority: &ToolBindingAuthority,

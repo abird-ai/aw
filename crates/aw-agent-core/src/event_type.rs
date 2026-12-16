@@ -263,6 +263,21 @@ pub(crate) fn register_in<T: EventPayload>(
     })
 }
 
+pub(crate) fn remove_in<T: EventPayload>(
+    snapshot: &mut EventTypeSnapshot,
+    key: &EventKey<T>,
+) -> Result<()> {
+    revalidate_snapshot(snapshot, key)?;
+    snapshot.revision = snapshot
+        .revision
+        .checked_add(1)
+        .ok_or(Error::Limit("EventType registry revision exhausted"))?;
+    snapshot
+        .entries
+        .remove(&(key.extension.clone(), key.id.clone()));
+    Ok(())
+}
+
 impl EventTypeRegistry {
     pub fn new() -> Self {
         ExtensionRegistry::new().event_types()
@@ -329,17 +344,9 @@ impl EventTypeRegistry {
                 {
                     return Err(Error::Conflict("stale EventType registry revision"));
                 }
-                revalidate_snapshot(&current.event_types, key)?;
-                let revision = current
-                    .event_types
-                    .revision
-                    .checked_add(1)
-                    .ok_or(Error::Limit("EventType registry revision exhausted"))?;
                 let mut next = current.clone();
-                next.event_types
-                    .entries
-                    .remove(&(key.extension.clone(), key.id.clone()));
-                next.event_types.revision = revision;
+                remove_in(&mut next.event_types, key)?;
+                let revision = next.event_types.revision;
                 Ok((next, revision))
             },
             |next| validate_snapshot(&next.event_types),

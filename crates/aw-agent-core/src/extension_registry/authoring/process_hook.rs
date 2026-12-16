@@ -1,8 +1,8 @@
 use super::{
     DefinitionName, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
-    ProcessHookDecision, ProcessHookHandle,
+    ExtensionUpdate, ProcessHookDecision, ProcessHookHandle,
 };
-use crate::{ComponentVersion, Error, Result};
+use crate::{ComponentVersion, Result};
 use std::sync::Arc;
 
 /// Only fields the host releases for this prepared pipe launch. No command,
@@ -58,10 +58,11 @@ impl ExtensionRegistry {
             .authoring
             .process_hooks
             .get(&key.0)?;
-        match hook.before_launch(request) {
-            ProcessHookDecision::Continue => Ok(()),
-            ProcessHookDecision::Veto => Err(Error::Denied("native ProcessHook vetoed launch")),
-        }
+        ProcessHookDecision::check(
+            || hook.before_launch(request),
+            "native ProcessHook vetoed launch",
+            "native ProcessHook failed",
+        )
     }
 
     pub fn remove_process_hook<H: ProcessHook>(
@@ -69,6 +70,19 @@ impl ExtensionRegistry {
         key: &ProcessHookHandle<H>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| defs.process_hooks.remove(&key.0))
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_process_hook(key)
+        })
+    }
+}
+
+impl ExtensionUpdate<'_> {
+    pub fn remove_process_hook<H: ProcessHook>(
+        &mut self,
+        key: &ProcessHookHandle<H>,
+    ) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            s.authoring.process_hooks.remove(&key.0)
+        })
     }
 }

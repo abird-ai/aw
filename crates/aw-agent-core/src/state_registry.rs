@@ -273,6 +273,18 @@ pub(crate) fn descriptor_in<T: Send + Sync + 'static>(
     Ok(entry_in(snapshot, key)?.descriptor.clone())
 }
 
+pub(crate) fn remove_in<T: Send + Sync + 'static>(
+    snapshot: &mut StateDefinitionSnapshot,
+    key: &NativeStateKey<T>,
+) -> Result<()> {
+    let entry = entry_in(snapshot, key)?;
+    drop(entry.implementation.get::<T>()?);
+    entry.implementation.require_idle()?;
+    snapshot.revision = next_revision(snapshot)?;
+    snapshot.entries.remove(&entry_key(&key.descriptor));
+    Ok(())
+}
+
 fn list_in(snapshot: &StateDefinitionSnapshot) -> Vec<StateDescriptor> {
     snapshot
         .entries
@@ -380,13 +392,9 @@ impl StateRegistry {
             None,
             |current, _| {
                 require_revision(&current.states, expected_revision)?;
-                let entry = entry_in(&current.states, key)?;
-                drop(entry.implementation.get::<T>()?);
-                entry.implementation.require_idle()?;
-                let revision = next_revision(&current.states)?;
                 let mut next = current.clone();
-                next.states.entries.remove(&entry_key(&key.descriptor));
-                next.states.revision = revision;
+                remove_in(&mut next.states, key)?;
+                let revision = next.states.revision;
                 Ok((next, revision))
             },
             |next| validate_snapshot(&next.states),

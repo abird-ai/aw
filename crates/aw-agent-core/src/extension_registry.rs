@@ -31,6 +31,7 @@ use crate::{
     StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View, ViewHandle,
     ViewRegistry,
 };
+use futures_util::FutureExt;
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::{Arc, Weak};
 
@@ -79,8 +80,8 @@ pub trait Extension: Send + Sync + 'static {
 ///
 /// Root generations fence complete publication. Each leaf retains its own
 /// revision, and unrelated publication does not invalidate exact typed handles.
-/// Root transactions are additive. Leaves with exclusive withdrawal require
-/// all other root facades and owned snapshots to release custody first.
+/// Registration is additive. A host update can also retire exact registrations
+/// once other root facades and owned snapshots release custody.
 #[derive(Clone)]
 pub struct ExtensionRegistry {
     owner: Arc<StagedRegistry<DefinitionSnapshot>>,
@@ -127,19 +128,16 @@ impl ExtensionRegistry {
         query: V::Query,
     ) -> std::result::Result<V::Output, view::ViewFailure> {
         use view::ViewFailure;
-        if selected.len() > view::MAX_VIEW_NAMES {
-            return Err(ViewFailure::Denied);
-        }
-        let mut matches = selected.iter().filter(|key| key.descriptor().name == name);
-        let key = matches.next().ok_or(ViewFailure::Unknown)?;
-        if matches.next().is_some() {
-            return Err(ViewFailure::Denied);
-        }
+        let key = view::selected(selected, name, |key| &key.descriptor().name)?;
         let view = self
             .snapshot()
             .and_then(|s| s.view(key))
             .map_err(|_| ViewFailure::Unavailable)?;
-        view.read_async(resource, query).await
+        // Guard both construction and polling of the author's future.
+        std::panic::AssertUnwindSafe(async { view.read_async(resource, query).await })
+            .catch_unwind()
+            .await
+            .unwrap_or(Err(ViewFailure::ExecutionFailed))
     }
 
     /// Quiescent withdrawal by root generation, retaining the shared registry.
@@ -209,34 +207,40 @@ impl ExtensionRegistry {
         expected_revision: Option<u64>,
         register: impl FnOnce(&mut ExtensionRegistration<'_>) -> Result<R>,
     ) -> Result<R> {
-        registry::validate_extension_id(extension)?;
-        let stage = self.owner.stage(
+        let stage = stage_extension(
+            &self.owner,
+            &self.identity,
+            extension,
             expected_revision,
-            |current, _| {
-                let mut next = current.clone();
-                let mut registration = ExtensionRegistration {
-                    extension,
-                    snapshot: &mut next,
-                    identity: &self.identity,
-                    changed: false,
-                    failed: false,
-                };
-                let result = register(&mut registration)?;
-                if registration.failed {
-                    return Err(Error::Conflict(
-                        "extension registration contains a rejected contribution",
-                    ));
-                }
-                if !registration.changed {
-                    return Err(Error::Config(
-                        "extension registration requires a contribution".into(),
-                    ));
-                }
-                Ok((next, result))
-            },
-            validate_snapshot,
+            |edit| register(edit.registration()),
         )?;
         self.owner.publish(stage).map(|(_, result)| result)
+    }
+
+    /// Publish one host-selected removal or reload at an exact root generation.
+    /// Release facades, snapshots and native custody first. An error, even a
+    /// caught staging error, publishes nothing. No implicit activation, data
+    /// cleanup, driver maintenance or revocation of an admitted execution.
+    pub fn update<R>(
+        &mut self,
+        extension: &str,
+        expected: u64,
+        change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        self.change_exclusive(extension, Some(expected), change)
+    }
+
+    fn change_exclusive<R>(
+        &mut self,
+        extension: &str,
+        expected: Option<u64>,
+        change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        let owner = Arc::get_mut(&mut self.owner)
+            .ok_or(Error::Conflict("registry still has owners or readers"))?;
+        owner.reclaim_inactive()?;
+        let stage = stage_extension(owner, &self.identity, extension, expected, change)?;
+        owner.withdraw(stage)
     }
 
     /// Own one coherent version for all typed lookups in a composition.
@@ -248,6 +252,141 @@ impl ExtensionRegistry {
             version: self.owner.current()?,
             identity: self.identity.clone(),
             _owner: Arc::downgrade(&self.owner),
+        })
+    }
+}
+
+fn stage_extension<R>(
+    owner: &StagedRegistry<DefinitionSnapshot>,
+    identity: &Arc<()>,
+    extension: &str,
+    expected: Option<u64>,
+    change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
+) -> Result<registry::RegistryStage<DefinitionSnapshot, R>> {
+    registry::validate_extension_id(extension)?;
+    owner.stage(
+        expected,
+        |current, _| {
+            let mut next = current.clone();
+            let mut edit = ExtensionUpdate {
+                base: current,
+                registration: ExtensionRegistration {
+                    extension,
+                    snapshot: &mut next,
+                    identity,
+                    changed: false,
+                    failed: false,
+                },
+            };
+            let result = change(&mut edit)?;
+            if edit.registration.failed {
+                return Err(Error::Conflict(
+                    "extension registration contains a rejected contribution",
+                ));
+            }
+            if !edit.registration.changed {
+                return Err(Error::Config(
+                    "extension registration requires a contribution".into(),
+                ));
+            }
+            Ok((next, result))
+        },
+        validate_snapshot,
+    )
+}
+
+/// Host maintenance for one namespace. Additive author callbacks receive
+/// only the narrower registration interface, never withdrawal access.
+pub struct ExtensionUpdate<'a> {
+    base: &'a DefinitionSnapshot,
+    registration: ExtensionRegistration<'a>,
+}
+
+impl<'a> ExtensionUpdate<'a> {
+    pub fn registration(&mut self) -> &mut ExtensionRegistration<'a> {
+        &mut self.registration
+    }
+
+    fn edit<R>(
+        &mut self,
+        extension: &str,
+        change: impl FnOnce(&mut DefinitionSnapshot) -> Result<R>,
+    ) -> Result<R> {
+        let stage = &mut self.registration;
+        let result = if stage.extension == extension {
+            change(stage.snapshot)
+        } else {
+            Err(Error::Denied("definition belongs to another extension"))
+        };
+        stage.contribution(result)
+    }
+
+    pub fn remove_event_type<T: EventPayload>(&mut self, key: &EventKey<T>) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            event_type::remove_in(&mut s.event_types, key)
+        })
+    }
+
+    pub fn remove_event_handler<H: Send + Sync + 'static>(
+        &mut self,
+        key: &EventHandlerKey<H>,
+    ) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            event_handler::remove_in(&mut s.event_handlers, key)
+        })
+    }
+
+    pub fn remove_view<V: AsyncView>(&mut self, key: &ViewHandle<V>) -> Result<()> {
+        let identity = self.registration.identity;
+        self.edit(key.extension(), |s| {
+            view::remove_in(&mut s.views, identity, key)
+        })
+    }
+
+    pub fn remove_hook<H: Hook + 'static>(&mut self, key: &HookKey<H>) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            hook_registry::remove_in(&mut s.hooks, key)
+        })
+    }
+
+    pub fn remove_context<P: ContextProgram + 'static>(
+        &mut self,
+        key: &ContextProgramKey<P>,
+    ) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            context_registry::remove_in(&mut s.contexts, key)
+        })
+    }
+
+    pub fn remove_loop_strategy(&mut self, key: &LoopStrategyKey) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            loop_strategy_registry::remove_in(&mut s.strategies, key)
+        })
+    }
+
+    /// Withdraw an idle provider definition, never its grants or entries.
+    pub fn remove_vault_provider<T: Send + Sync + 'static>(
+        &mut self,
+        handle: &VaultProviderHandle<T>,
+    ) -> Result<()> {
+        let crate::DriverNamespace::Extension(owner) = &handle.descriptor().provider.namespace
+        else {
+            return self.registration.contribution(Err(Error::Denied(
+                "built-in VaultProvider does not belong to an extension",
+            )));
+        };
+        self.edit(owner, |s| {
+            vault_provider::remove_in(&mut s.vault_providers, handle).map(drop)
+        })
+    }
+
+    /// Withdraw the native definition only, not the owner's State values.
+    pub fn remove_state<T: Send + Sync + 'static>(
+        &mut self,
+        key: &NativeStateKey<T>,
+    ) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            state_registry::remove_in(&mut s.states, key)
         })
     }
 }
@@ -838,16 +977,27 @@ mod tests {
 
     #[test]
     fn driver_facades_keep_leaf_cas_and_quiescent_vault_withdrawal() {
-        let root = ExtensionRegistry::new();
-        let mut vault = root.vault_providers();
+        let mut root = ExtensionRegistry::new();
         let id = DriverKey::builtin("fixture").unwrap();
         let driver = root
             .sandbox_drivers()
             .register_if(id.clone(), (), Some(0))
             .unwrap();
-        let provider = vault
+        let provider = root
+            .vault_providers()
             .register_if(id, vec![VaultProjection::Broker], (), Some(0))
             .unwrap();
+        // An Extension named "builtin" cannot withdraw a built-in, even
+        // alongside a staged registration with the same local name.
+        assert!(root
+            .update("builtin", 2, |edit| {
+                edit.registration()
+                    .vault_provider("fixture", vec![VaultProjection::Broker], ())?;
+                let _ = edit.remove_vault_provider(&provider);
+                Ok(())
+            })
+            .is_err());
+        let mut vault = root.vault_providers();
         let snapshot = root.snapshot().unwrap();
         assert_eq!(snapshot.revision(), 2);
         snapshot.sandbox_driver(&driver).unwrap();

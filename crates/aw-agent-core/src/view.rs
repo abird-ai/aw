@@ -2,7 +2,7 @@
 //! host projection, never a resource locator with implicit read authority.
 //! Native callers retain typed queries/results; codecs are opt-in at the wire.
 use crate::{
-    extension_registry::{DefinitionSnapshot, ExtensionRegistry},
+    extension_registry::{DefinitionSnapshot, ExtensionRegistry, ExtensionRegistrySnapshot},
     publication,
     registry::{self, NativeDefinition, StagedRegistry},
     ComponentVersion, Error, Result, SchemaRegistration,
@@ -112,8 +112,168 @@ impl<V> ViewHandle<V> {
         self.registration.component_version()
     }
 
+    pub(crate) fn extension(&self) -> &str {
+        // Extension IDs can contain dots; local View IDs cannot.
+        self.descriptor
+            .name
+            .rsplit_once('.')
+            .map_or("", |(extension, _)| extension)
+    }
+
     pub fn descriptor(&self) -> &ViewDescriptor {
         &self.descriptor
+    }
+}
+
+/// Same bounded name grammar for native and transport include requests.
+pub fn validate_included_names(names: &[&str]) -> Result<()> {
+    if names.len() > MAX_VIEW_NAMES {
+        return Err(Error::Limit("too many included Views"));
+    }
+    for (index, &name) in names.iter().enumerate() {
+        if name.is_empty()
+            || name.len() > MAX_VIEW_NAME_BYTES
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::Protocol("invalid included View name"));
+        }
+        if names[..index].contains(&name) {
+            return Err(Error::Protocol("duplicate included View"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn selected<'a, T>(
+    approved: &'a [T],
+    name: &str,
+    name_of: impl Fn(&T) -> &str,
+) -> std::result::Result<&'a T, ViewFailure> {
+    if approved.len() > MAX_VIEW_NAMES {
+        return Err(ViewFailure::Denied);
+    }
+    let mut matches = approved.iter().filter(|key| name_of(key) == name);
+    let key = matches.next().ok_or(ViewFailure::Unknown)?;
+    if matches.next().is_some() {
+        return Err(ViewFailure::Denied);
+    }
+    Ok(key)
+}
+
+fn isolated<T>(
+    read: impl FnOnce() -> std::result::Result<T, ViewFailure>,
+) -> std::result::Result<T, ViewFailure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or(Err(ViewFailure::ExecutionFailed))
+}
+
+type TextView<R> = dyn View<Resource = R, Query = (), Output = String>;
+
+// Erase only the implementation type. A name or descriptor cannot stand in for a handle.
+trait TextKey<R>: Sync {
+    fn name(&self) -> &str;
+    fn resolve(&self, snapshot: &ExtensionRegistrySnapshot) -> Result<Arc<TextView<R>>>;
+}
+
+impl<R, V: View<Resource = R, Query = (), Output = String>> TextKey<R> for ViewHandle<V> {
+    fn name(&self) -> &str {
+        &self.descriptor.name
+    }
+
+    fn resolve(&self, snapshot: &ExtensionRegistrySnapshot) -> Result<Arc<TextView<R>>> {
+        Ok(snapshot.view(self)?)
+    }
+}
+
+/// One native presentation read. Names request facets; only the trusted Host
+/// may approve exact handles to receive this particular resource.
+pub struct TextViews<'a, R> {
+    registry: &'a ExtensionRegistry,
+    names: &'a [&'a str],
+    approved: Vec<&'a dyn TextKey<R>>,
+}
+
+/// Native text, not a transport envelope or a disclosure manifest.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WithViews<R> {
+    pub core: R,
+    pub extensions: BTreeMap<String, std::result::Result<Box<str>, ViewFailure>>,
+}
+
+impl<'a, R: Send + Sync + 'static> TextViews<'a, R> {
+    pub fn new(registry: &'a ExtensionRegistry, names: &'a [&'a str]) -> Result<Self> {
+        validate_included_names(names)?;
+        Ok(Self {
+            registry,
+            names,
+            approved: Vec::new(),
+        })
+    }
+
+    /// Limit the disclosure selection independently of the requested names.
+    pub fn approve<V: View<Resource = R, Query = (), Output = String>>(
+        &mut self,
+        key: &'a ViewHandle<V>,
+    ) -> Result<()> {
+        if self.approved.len() >= MAX_VIEW_NAMES {
+            return Err(Error::Limit("too many approved Views"));
+        }
+        self.approved.push(key);
+        Ok(())
+    }
+
+    /// Consume one selection **after** core authorization. Pin only requested
+    /// implementations from one root before callbacks. Only the outer request
+    /// window can withhold the snapshot, never a View or a registry failure.
+    pub fn read(self, core: R, check: impl Fn() -> Result<()>) -> Result<WithViews<R>> {
+        self.read_from(core, |resource| Some(resource), check)
+    }
+
+    /// Borrow just the approved projection of an authorized reply. If there
+    /// is no resource (e.g. an unchanged comparison), return the original
+    /// reply without resolving names or invoking any View.
+    pub fn read_from<T>(
+        self,
+        core: T,
+        resource: impl FnOnce(&T) -> Option<&R>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<WithViews<T>> {
+        let mut extensions = BTreeMap::new();
+        let Some(resource) = resource(&core) else {
+            check()?;
+            return Ok(WithViews { core, extensions });
+        };
+        let mut pending = Vec::new();
+        if !self.names.is_empty() {
+            let snapshot = self.registry.snapshot().ok();
+            for &name in self.names {
+                let resolved = selected(&self.approved, name, |key| key.name()).and_then(|key| {
+                    key.resolve(snapshot.as_ref().ok_or(ViewFailure::Unavailable)?)
+                        .map_err(|_| ViewFailure::Unavailable)
+                });
+                match resolved {
+                    Ok(view) => pending.push((name, view)),
+                    Err(code) => {
+                        extensions.insert(name.to_owned(), Err(code));
+                    }
+                }
+            }
+        }
+        for (name, view) in pending {
+            check()?;
+            let value = isolated(|| {
+                let text = view.read(resource, ())?;
+                if text.len() > MAX_VIEW_RESULT_BYTES {
+                    return Err(ViewFailure::ExecutionFailed);
+                }
+                Ok(text.into_boxed_str())
+            });
+            extensions.insert(name.to_owned(), value);
+        }
+        check()?;
+        Ok(WithViews { core, extensions })
     }
 }
 
@@ -261,6 +421,19 @@ impl ViewRegistry {
     }
 }
 
+pub(crate) fn remove_in<V: AsyncView>(
+    snapshot: &mut ViewSnapshot,
+    identity: &Arc<()>,
+    handle: &ViewHandle<V>,
+) -> Result<()> {
+    let entry = entry_in(snapshot, identity, handle)?;
+    drop(entry.implementation.get::<V>()?);
+    entry.implementation.require_idle()?;
+    snapshot.revision = next_revision(snapshot)?;
+    snapshot.entries.remove(&handle.descriptor.name);
+    Ok(())
+}
+
 pub(crate) fn withdraw<V: AsyncView>(
     owner: &mut Arc<StagedRegistry<DefinitionSnapshot>>,
     identity: &Arc<()>,
@@ -277,13 +450,9 @@ pub(crate) fn withdraw<V: AsyncView>(
         expected_root,
         |current, _| {
             require_revision(&current.views, expected_view)?;
-            let entry = entry_in(&current.views, identity, handle)?;
-            drop(entry.implementation.get::<V>()?);
-            entry.implementation.require_idle()?;
-            let revision = next_revision(&current.views)?;
             let mut next = current.clone();
-            next.views.entries.remove(&handle.descriptor.name);
-            next.views.revision = revision;
+            remove_in(&mut next.views, identity, handle)?;
+            let revision = next.views.revision;
             Ok((next, revision))
         },
         |next| validate_snapshot(&next.views),
@@ -449,15 +618,14 @@ pub(crate) fn read_wire_in<R: Send + Sync + 'static>(
         let entry = snapshot.entries.get(name).ok_or(ViewFailure::Unknown)?;
         let read = entry.wire.ok_or(ViewFailure::Unavailable)?;
         // An unwinding author callback or codec fails only this wire facet.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        isolated(|| {
             read(
                 &entry.implementation,
                 resource,
                 query,
                 max_bytes.min(MAX_VIEW_RESULT_BYTES),
             )
-        }))
-        .unwrap_or(Err(ViewFailure::ExecutionFailed))
+        })
     })();
     match result {
         Ok(value) => ViewOutcome::Ok { value },

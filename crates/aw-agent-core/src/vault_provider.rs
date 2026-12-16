@@ -105,6 +105,14 @@ pub(crate) fn get_in<T: Send + Sync + 'static>(
         .get()
 }
 
+/// The caller holds exclusive publication custody for the whole root.
+pub(crate) fn remove_in<T: Send + Sync + 'static>(
+    snapshot: &mut VaultProviderSnapshot,
+    handle: &VaultProviderHandle<T>,
+) -> Result<u64> {
+    snapshot.remove_idle(&handle.descriptor().provider, &handle.0)
+}
+
 #[derive(Clone)]
 pub struct VaultProviderRegistry {
     owner: Arc<StagedRegistry<DefinitionSnapshot>>,
@@ -195,9 +203,7 @@ impl VaultProviderRegistry {
                     .vault_providers
                     .require_revision(expected_revision)?;
                 let mut next = current.clone();
-                let revision = next
-                    .vault_providers
-                    .remove_idle(&handle.descriptor().provider, &handle.0)?;
+                let revision = remove_in(&mut next.vault_providers, handle)?;
                 Ok((next, revision))
             },
             |next| next.vault_providers.validate(),

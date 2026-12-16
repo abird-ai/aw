@@ -234,6 +234,15 @@ pub(crate) fn descriptor_in(
     Ok(entry_in(snapshot, key)?.descriptor.clone())
 }
 
+pub(crate) fn remove_in(snapshot: &mut LoopStrategySnapshot, key: &LoopStrategyKey) -> Result<()> {
+    let entry = entry_in(snapshot, key)?;
+    drop(entry.implementation.get::<LoopStrategy>()?);
+    entry.implementation.require_idle()?;
+    snapshot.revision = next_revision(snapshot)?;
+    snapshot.entries.remove(&entry_key(&key.descriptor));
+    Ok(())
+}
+
 fn list_in(snapshot: &LoopStrategySnapshot) -> Vec<LoopStrategyDescriptor> {
     snapshot
         .entries
@@ -355,13 +364,9 @@ impl LoopStrategyRegistry {
             None,
             |current, _| {
                 require_revision(&current.strategies, expected_revision)?;
-                let entry = entry_in(&current.strategies, key)?;
-                drop(entry.implementation.get::<LoopStrategy>()?);
-                entry.implementation.require_idle()?;
-                let revision = next_revision(&current.strategies)?;
                 let mut next = current.clone();
-                next.strategies.entries.remove(&entry_key(&key.descriptor));
-                next.strategies.revision = revision;
+                remove_in(&mut next.strategies, key)?;
+                let revision = next.strategies.revision;
                 Ok((next, revision))
             },
             |next| validate_snapshot(&next.strategies),

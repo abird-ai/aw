@@ -218,6 +218,18 @@ pub(crate) fn descriptor_in<P: ContextProgram + 'static>(
     Ok(entry_in(snapshot, key)?.descriptor.clone())
 }
 
+pub(crate) fn remove_in<P: ContextProgram + 'static>(
+    snapshot: &mut ContextProgramSnapshot,
+    key: &ContextProgramKey<P>,
+) -> Result<()> {
+    let entry = entry_in(snapshot, key)?;
+    drop(entry.implementation.get::<P>()?);
+    entry.implementation.require_idle()?;
+    snapshot.revision = next_revision(snapshot)?;
+    snapshot.entries.remove(&entry_key(&key.descriptor));
+    Ok(())
+}
+
 fn list_in(snapshot: &ContextProgramSnapshot) -> Vec<ContextProgramDescriptor> {
     snapshot
         .entries
@@ -346,13 +358,9 @@ impl ContextProgramRegistry {
             None,
             |current, _| {
                 require_revision(&current.contexts, expected_revision)?;
-                let entry = entry_in(&current.contexts, key)?;
-                drop(entry.implementation.get::<P>()?);
-                entry.implementation.require_idle()?;
-                let revision = next_revision(&current.contexts)?;
                 let mut next = current.clone();
-                next.contexts.entries.remove(&entry_key(&key.descriptor));
-                next.contexts.revision = revision;
+                remove_in(&mut next.contexts, key)?;
+                let revision = next.contexts.revision;
                 Ok((next, revision))
             },
             |next| validate_snapshot(&next.contexts),

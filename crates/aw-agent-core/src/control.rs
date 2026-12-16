@@ -501,7 +501,8 @@ impl AgentSessionController {
         Ok(segment)
     }
 
-    /// Host participant Control: prepare durable custody before this call.
+    /// Host Control: prepare durable custody before this call. Pass
+    /// participant evidence for a transition; None retains current authority.
     /// Commit the exact staged segment under the original Runtime lock,
     /// then expose it to the next Step. The callback may perform only the
     /// original short durable acceptance, never reenter the Runtime.
@@ -511,9 +512,10 @@ impl AgentSessionController {
         boundary: crate::AuthorityBoundaryKind,
         boundary_id: &str,
         input: &str,
-        evidence: crate::AuthoritySegmentEvidence,
+        evidence: impl Into<Option<crate::AuthoritySegmentEvidence>>,
         commit: impl FnOnce(&crate::AuthoritySegment) -> Result<R>,
     ) -> Result<R> {
+        let evidence = evidence.into();
         self.verify_writer_fence()?;
         let result = self.with_runtime(|runtime| {
             runtime.admit_authority_update_committed(
@@ -525,7 +527,7 @@ impl AgentSessionController {
                     boundary_kind: boundary,
                     boundary_id,
                     input,
-                    replacement_evidence: Some(evidence),
+                    replacement_evidence: evidence,
                 },
                 commit,
             )

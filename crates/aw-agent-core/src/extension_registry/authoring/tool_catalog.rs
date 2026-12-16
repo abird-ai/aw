@@ -1,4 +1,4 @@
-use super::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot};
+use super::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot, ExtensionUpdate};
 use crate::{
     tool::{CapturedTool, RegisteredTool},
     Agent, ComponentVersion, Error, Hook, HookKey, Result, Tool, ToolRegistry, ToolSource,
@@ -107,6 +107,47 @@ impl ExtensionRegistrySnapshot {
         Ok(&key.entry(&self.version.value.authoring.tools)?.spec)
     }
 }
+impl ExtensionUpdate<'_> {
+    /// Replace an exact, idle Tool from the original catalog. Removal followed
+    /// by re-addition would allow a retired source epoch to keep its grants.
+    pub fn replace_tool<T: Tool + 'static, U: Tool + 'static>(
+        &mut self,
+        key: &ExtensionToolKey<T>,
+        replacement: PreparedExtensionTool<U>,
+    ) -> Result<ExtensionToolKey<U>> {
+        let base = &self.base.authoring.tools;
+        let extension = self.registration.extension;
+        let result = (|| {
+            let tools = &mut self.registration.snapshot.authoring.tools;
+            let original = key.entry(base)?;
+            key.entry(tools)?;
+            let next = replacement.definition;
+            if original.source.id != extension
+                || next.spec.name != original.spec.name
+                || next.source.id != original.source.id
+                || next.local_id != original.local_id
+                || next.source.epoch <= original.source.epoch
+            {
+                return Err(Error::Denied(
+                    "Tool replacement requires the same name/source and a newer epoch",
+                ));
+            }
+            // A previous edit may have copied the catalog. Only the base
+            // and that private candidate may hold the original entry.
+            let pins = if Arc::ptr_eq(base, tools) { 1 } else { 2 };
+            if Arc::strong_count(original) != pins {
+                return Err(Error::Conflict("Tool registration still has live bindings"));
+            }
+            let catalog = Arc::make_mut(tools);
+            catalog.tools.remove(key.name());
+            catalog
+                .insert_captured(next)
+                .map(ExtensionToolKey::from_entry)
+        })();
+        self.registration.contribution(result)
+    }
+}
+
 impl ExtensionRegistry {
     /// Replace only an idle registration of the same Tool at a newer host
     /// source epoch. Existing grants cannot match the replacement. Neither an
@@ -117,28 +158,9 @@ impl ExtensionRegistry {
         expected: u64,
         replacement: PreparedExtensionTool<U>,
     ) -> Result<ExtensionToolKey<U>> {
-        let (_, key) = self.change_authored_exclusive(Some(expected), |defs| {
-            let original = key.entry(&defs.tools)?;
-            let next = replacement.definition;
-            if next.spec.name != original.spec.name
-                || next.source.id != original.source.id
-                || next.local_id != original.local_id
-                || next.source.epoch <= original.source.epoch
-            {
-                return Err(Error::Denied(
-                    "Tool replacement requires the same name/source and a newer epoch",
-                ));
-            }
-            // Excluding snapshots and the inactive slot leaves one catalog pin;
-            // any additional strong reference is live registration custody.
-            if Arc::strong_count(original) != 1 {
-                return Err(Error::Conflict("Tool registration still has live bindings"));
-            }
-            let catalog = Arc::make_mut(&mut defs.tools);
-            catalog.tools.remove(key.name());
-            catalog
-                .insert_captured(next)
-                .map(ExtensionToolKey::from_entry)
+        let extension = replacement.definition.source.id.clone();
+        let (_, key) = self.update(&extension, expected, |edit| {
+            edit.replace_tool(key, replacement)
         })?;
         Ok(key)
     }

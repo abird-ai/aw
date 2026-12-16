@@ -36,6 +36,15 @@ pub enum Slot {
     AfterFinalOutput,
 }
 
+impl Slot {
+    pub const fn is_status(self) -> bool {
+        matches!(
+            self,
+            Self::LeftStatus | Self::RightStatus | Self::BelowStatus | Self::FullscreenStatus
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tone {
@@ -371,10 +380,7 @@ impl Registry {
         slot: Slot,
         status: T,
     ) -> Result<UiKey, RegistryError> {
-        if !matches!(
-            slot,
-            Slot::LeftStatus | Slot::RightStatus | Slot::BelowStatus | Slot::FullscreenStatus
-        ) {
+        if !slot.is_status() {
             return Err(RegistryError::InvalidId);
         }
         self.add_host(

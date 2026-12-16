@@ -18,9 +18,22 @@ pub enum PreflightDecision {
 }
 pub use PreflightDecision as ProcessHookDecision;
 
-use super::{
-    DefinitionSnapshot, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot,
-};
+impl PreflightDecision {
+    /// Guard only the native callback, never the effect or its settlement.
+    pub(crate) fn check(
+        invoke: impl FnOnce() -> Self,
+        veto: &'static str,
+        failed: &'static str,
+    ) -> Result<()> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(invoke)) {
+            Ok(Self::Continue) => Ok(()),
+            Ok(Self::Veto) => Err(Error::Denied(veto)),
+            Err(_) => Err(Error::Protocol(failed)),
+        }
+    }
+}
+
+use super::{ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot, ExtensionUpdate};
 use crate::{
     compaction::{CompactionPreview, Compactor},
     registry::{self, NativeDefinition},
@@ -73,11 +86,74 @@ handle!(CompactorHandle);
 handle!(ProcessHookHandle);
 handle!(ProviderHookHandle);
 
+/// Inert display choice. Keep the original choice, not its text or list index,
+/// when a host releases a snapshot while waiting for selection.
+#[derive(Clone)]
+pub struct ActionCompletion(Arc<str>);
+
+impl ActionCompletion {
+    pub fn label(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone)]
 pub struct ActionDescriptor {
     pub name: Arc<DefinitionName>,
     pub title: String,
     pub description: String,
+    completions: Arc<[ActionCompletion]>,
+}
+
+impl ActionDescriptor {
+    /// Case-sensitive prefix in publisher order. No host input leaves this lookup.
+    pub fn completions<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a ActionCompletion> {
+        self.completions
+            .iter()
+            .filter(move |item| item.label().starts_with(prefix))
+    }
+}
+
+/// Borrowed from one exact registration. Neither the descriptor nor a retained
+/// display choice holds the Action implementation or its typed inputs.
+pub struct ActionHelp<'a, I> {
+    descriptor: &'a ActionDescriptor,
+    inputs: &'a [I],
+}
+
+impl<'a, I> ActionHelp<'a, I> {
+    pub fn descriptor(&self) -> &'a ActionDescriptor {
+        self.descriptor
+    }
+
+    /// Only a choice from this registration can select an input. The caller
+    /// still authorizes invocation separately and supplies a fresh context.
+    pub fn input(&self, choice: &ActionCompletion) -> Result<&'a I> {
+        self.descriptor
+            .completions
+            .iter()
+            .position(|item| Arc::ptr_eq(&item.0, &choice.0))
+            .and_then(|i| self.inputs.get(i))
+            .ok_or(Error::Unavailable("completion not in Action registration"))
+    }
+}
+
+#[derive(Clone)]
+struct ActionEntry {
+    descriptor: ActionDescriptor,
+    implementation: NativeDefinition,
+    // Immutable Vec<A::Input> in descriptor order. No Clone or codec bound.
+    inputs: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+fn action_text(s: &str, limit: usize) -> bool {
+    s.len() <= limit
+        && !s.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 // Small bounded definition lists. COW across unrelated publications; native
@@ -85,7 +161,7 @@ pub struct ActionDescriptor {
 #[derive(Default, Clone)]
 pub(super) struct AuthoringDefinitions {
     tools: Arc<crate::ToolRegistry>,
-    actions: Arc<Vec<(ActionDescriptor, NativeDefinition)>>,
+    actions: Arc<Vec<ActionEntry>>,
     resources: NamedDefinitions,
     providers: NamedDefinitions,
     compactors: NamedDefinitions,
@@ -181,14 +257,22 @@ impl ExtensionRegistration<'_> {
         description: &str,
         action: Arc<A>,
     ) -> Result<ActionHandle<A>> {
+        self.action_with_completions(id, version, title, description, action, [])
+    }
+
+    /// Stage up to 32 inert presets. Labels are public metadata; supply only
+    /// bounded non-secret inputs, never grants, live state or caller context.
+    pub fn action_with_completions<'a, A: Action>(
+        &mut self,
+        id: &str,
+        version: ComponentVersion,
+        title: &str,
+        description: &str,
+        action: Arc<A>,
+        completions: impl IntoIterator<Item = (&'a str, A::Input)>,
+    ) -> Result<ActionHandle<A>> {
         let result = (|| {
-            if title.is_empty()
-                || title.len() > 128
-                || description.len() > 512
-                || title
-                    .chars()
-                    .chain(description.chars())
-                    .any(char::is_control)
+            if !action_text(title, 128) || title.trim().is_empty() || !action_text(description, 512)
             {
                 return Err(Error::Config(
                     "invalid native Action title/description".into(),
@@ -199,16 +283,40 @@ impl ExtensionRegistration<'_> {
                 self.extension,
                 id,
                 version,
-                actions.iter().map(|(d, _)| d.name.as_ref()),
+                actions.iter().map(|entry| entry.descriptor.name.as_ref()),
             )?;
-            Arc::make_mut(actions).push((
-                ActionDescriptor {
+            let mut labels = Vec::<ActionCompletion>::new();
+            let mut inputs = Vec::new();
+            for (label, input) in completions {
+                if labels.len() == 32 {
+                    return Err(Error::Limit("too many Action completions"));
+                }
+                if !action_text(label, 128)
+                    || label.is_empty()
+                    || label.trim() != label
+                    || labels.iter().any(|item| item.label() == label)
+                {
+                    return Err(Error::Config(
+                        "invalid or duplicate Action completion".into(),
+                    ));
+                }
+                labels.push(ActionCompletion(label.into()));
+                inputs.push(input);
+            }
+            Arc::make_mut(actions).push(ActionEntry {
+                descriptor: ActionDescriptor {
                     name: name.clone(),
                     title: title.into(),
                     description: description.into(),
+                    completions: labels.into(),
                 },
-                NativeDefinition::from_arc(action),
-            ));
+                implementation: NativeDefinition::from_arc(action),
+                inputs: if inputs.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(inputs))
+                },
+            });
             Ok(ActionHandle(name, PhantomData))
         })();
         self.contribution(result)
@@ -266,7 +374,12 @@ impl ExtensionRegistration<'_> {
 
 impl ExtensionRegistrySnapshot {
     pub fn actions(&self) -> impl Iterator<Item = &ActionDescriptor> {
-        self.version.value.authoring.actions.iter().map(|(d, _)| d)
+        self.version
+            .value
+            .authoring
+            .actions
+            .iter()
+            .map(|entry| &entry.descriptor)
     }
     pub fn resources(&self) -> impl Iterator<Item = &DefinitionName> {
         self.version.value.authoring.resources.names()
@@ -300,16 +413,37 @@ impl ExtensionRegistrySnapshot {
         self.version.value.authoring.providers.revision
     }
 
-    pub fn action<A: Action>(&self, key: &ActionHandle<A>) -> Result<Arc<A>> {
+    fn action_entry<A: Action>(&self, key: &ActionHandle<A>) -> Result<&ActionEntry> {
         self.version
             .value
             .authoring
             .actions
             .iter()
-            .find(|(d, _)| Arc::ptr_eq(&d.name, &key.0))
-            .ok_or(Error::Unavailable("Action not in snapshot"))?
-            .1
-            .get()
+            .find(|entry| Arc::ptr_eq(&entry.descriptor.name, &key.0))
+            .ok_or(Error::Unavailable("Action not in snapshot"))
+    }
+
+    /// Exact metadata and presets without acquiring or invoking the implementation.
+    pub fn action_help<A: Action>(
+        &self,
+        key: &ActionHandle<A>,
+    ) -> Result<ActionHelp<'_, A::Input>> {
+        let entry = self.action_entry(key)?;
+        let inputs = match &entry.inputs {
+            None => &[][..],
+            Some(values) => values
+                .downcast_ref::<Vec<A::Input>>()
+                .ok_or(Error::Denied("Action completion type changed"))?
+                .as_slice(),
+        };
+        Ok(ActionHelp {
+            descriptor: &entry.descriptor,
+            inputs,
+        })
+    }
+
+    pub fn action<A: Action>(&self, key: &ActionHandle<A>) -> Result<Arc<A>> {
+        self.action_entry(key)?.implementation.get()
     }
     pub fn resource<T: Send + Sync + 'static>(&self, key: &ResourceHandle<T>) -> Result<Arc<T>> {
         self.version.value.authoring.resources.get(&key.0)
@@ -343,34 +477,13 @@ impl ExtensionRegistry {
         )
     }
 
-    // Like the native leaves: no shared facade, snapshot or reader during
-    // withdrawal. Compare the expected *root* revision at this root API.
-    fn change_authored_exclusive<R>(
-        &mut self,
-        expected: Option<u64>,
-        change: impl FnOnce(&mut AuthoringDefinitions) -> Result<R>,
-    ) -> Result<(u64, R)> {
-        let owner = Arc::get_mut(&mut self.owner)
-            .ok_or(Error::Conflict("registry still has owners or readers"))?;
-        owner.reclaim_inactive()?;
-        let stage = owner.stage(
-            expected,
-            |current: &DefinitionSnapshot, _| {
-                let mut next = current.clone();
-                let result = change(&mut next.authoring)?;
-                Ok((next, result))
-            },
-            super::validate_snapshot,
-        )?;
-        owner.withdraw(stage)
-    }
-
     fn withdraw_authored(
         &mut self,
+        extension: &str,
         expected: Option<u64>,
-        change: impl FnOnce(&mut AuthoringDefinitions) -> Result<()>,
+        change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<()>,
     ) -> Result<u64> {
-        Ok(self.change_authored_exclusive(expected, change)?.0)
+        Ok(self.change_exclusive(extension, expected, change)?.0)
     }
 
     pub fn remove_action<A: Action>(
@@ -378,15 +491,8 @@ impl ExtensionRegistry {
         key: &ActionHandle<A>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| {
-            let index = defs
-                .actions
-                .iter()
-                .position(|(d, _)| Arc::ptr_eq(&d.name, &key.0))
-                .ok_or(Error::Unavailable("Action not registered"))?;
-            defs.actions[index].1.require_idle()?;
-            Arc::make_mut(&mut defs.actions).remove(index);
-            Ok(())
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_action(key)
         })
     }
     pub fn remove_resource<T>(
@@ -394,7 +500,9 @@ impl ExtensionRegistry {
         key: &ResourceHandle<T>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| defs.resources.remove(&key.0))
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_resource(key)
+        })
     }
 
     pub fn remove_compactor<C: Compactor>(
@@ -402,7 +510,9 @@ impl ExtensionRegistry {
         key: &CompactorHandle<C>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| defs.compactors.remove(&key.0))
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_compactor(key)
+        })
     }
 
     /// An account or selection retaining the adapter prevents withdrawal.
@@ -411,7 +521,45 @@ impl ExtensionRegistry {
         key: &ProviderHandle<P>,
         expected: Option<u64>,
     ) -> Result<u64> {
-        self.withdraw_authored(expected, |defs| defs.providers.remove(&key.0))
+        self.withdraw_authored(&key.name().extension, expected, |edit| {
+            edit.remove_provider(key)
+        })
+    }
+}
+
+impl ExtensionUpdate<'_> {
+    pub fn remove_action<A: Action>(&mut self, key: &ActionHandle<A>) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            let actions = &mut s.authoring.actions;
+            let index = actions
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.descriptor.name, &key.0))
+                .ok_or(Error::Unavailable("Action not registered"))?;
+            actions[index].implementation.require_idle()?;
+            Arc::make_mut(actions).remove(index);
+            Ok(())
+        })
+    }
+
+    pub fn remove_resource<T>(&mut self, key: &ResourceHandle<T>) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            s.authoring.resources.remove(&key.0)
+        })
+    }
+
+    pub fn remove_compactor<C: Compactor>(&mut self, key: &CompactorHandle<C>) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            s.authoring.compactors.remove(&key.0)
+        })
+    }
+
+    pub fn remove_provider<P: Provider + 'static>(
+        &mut self,
+        key: &ProviderHandle<P>,
+    ) -> Result<()> {
+        self.edit(&key.name().extension, |s| {
+            s.authoring.providers.remove(&key.0)
+        })
     }
 }
 
@@ -440,6 +588,10 @@ mod surface {
     impl<T> StatusKey<T> {
         pub fn key(&self) -> &UiKey {
             &self.key
+        }
+        /// The one host-selected slot fixed by `add_status`.
+        pub fn slot(&self) -> Slot {
+            self.key.manifest().slots[0]
         }
         pub fn name(&self) -> &DefinitionName {
             &self.name
@@ -531,26 +683,40 @@ mod surface {
                 .project_one(key, slot, released)
                 .map_err(|_| Error::Denied("native UI projection unavailable"))
         }
+        /// Exact registration check without rendering or binding an Action.
+        pub fn require_ui(&self, key: &UiKey) -> Result<()> {
+            self.version
+                .value
+                .authoring
+                .surface
+                .contains(key)
+                .then_some(())
+                .ok_or(Error::Unavailable("UI not in snapshot"))
+        }
         pub fn bind_ui_action<A: Action>(
             &self,
             ui: &UiKey,
             action: &ActionHandle<A>,
         ) -> Result<UiAction<A>> {
-            if !self.version.value.authoring.surface.contains(ui) {
-                return Err(Error::Unavailable("UI not in snapshot"));
-            }
+            self.require_ui(ui)?;
             self.action(action)?;
             Ok(UiAction {
                 ui: ui.clone(),
                 action: action.clone(),
             })
         }
+        /// Inspect only this binding, without rendering or dispatching either end.
+        pub fn bound_action_help<A: Action>(
+            &self,
+            binding: &UiAction<A>,
+        ) -> Result<ActionHelp<'_, A::Input>> {
+            self.require_ui(&binding.ui)?;
+            self.action_help(&binding.action)
+        }
         /// Revalidate both ends. The invoker must still authorize the caller and
         /// supply the original owner's context; binding does not perform a call.
         pub fn bound_action<A: Action>(&self, binding: &UiAction<A>) -> Result<Arc<A>> {
-            if !self.version.value.authoring.surface.contains(&binding.ui) {
-                return Err(Error::Unavailable("UI not in snapshot"));
-            }
+            self.require_ui(&binding.ui)?;
             self.action(&binding.action)
         }
     }
@@ -575,19 +741,31 @@ mod surface {
                 .map_err(|_| Error::Unavailable("UI status unavailable"))
         }
         pub fn remove_ui(&mut self, key: &UiKey, expected: Option<u64>) -> Result<u64> {
-            self.withdraw_authored(expected, |defs| {
-                Arc::make_mut(&mut defs.surface)
-                    .remove_ui(key)
-                    .map_err(|_| Error::Denied("UI not registered"))
-            })
+            self.withdraw_authored(&key.manifest().id, expected, |edit| edit.remove_ui(key))
         }
         pub fn remove_setting<T>(
             &mut self,
             key: &SettingKey<T>,
             expected: Option<u64>,
         ) -> Result<u64> {
-            self.withdraw_authored(expected, |defs| {
-                Arc::make_mut(&mut defs.surface)
+            self.withdraw_authored(&key.definition().extension, expected, |edit| {
+                edit.remove_setting(key)
+            })
+        }
+    }
+
+    impl ExtensionUpdate<'_> {
+        pub fn remove_ui(&mut self, key: &UiKey) -> Result<()> {
+            self.edit(&key.manifest().id, |s| {
+                Arc::make_mut(&mut s.authoring.surface)
+                    .remove_ui(key)
+                    .map_err(|_| Error::Denied("UI not registered"))
+            })
+        }
+
+        pub fn remove_setting<T>(&mut self, key: &SettingKey<T>) -> Result<()> {
+            self.edit(&key.definition().extension, |s| {
+                Arc::make_mut(&mut s.authoring.surface)
                     .remove_setting(key)
                     .map_err(|_| Error::Denied("setting not independently registered"))
             })
