@@ -95,8 +95,7 @@ async fn receipt_and_typed_page_keep_independent_agent_grants() {
             Some(&json!({"after": start,"note":"not released"})),
         )
         .unwrap();
-    let def = handler.descriptor();
-    let poll = || store.events_handler_poll(&def, &authority).unwrap();
+    let poll = || binding.poll(&authority).unwrap();
     let EventHandlerPoll::Delivery(first) = poll() else {
         panic!("missing inbox delivery")
     };
@@ -139,11 +138,6 @@ async fn receipt_and_typed_page_keep_independent_agent_grants() {
     .events
     .is_empty());
     assert_eq!(poll(), EventHandlerPoll::Delivery(first.clone()));
-    assert!(
-        store
-            .events_handler_ack(&def, &authority, &first.receipt)
-            .unwrap()
-            .advanced
-    );
+    assert!(binding.ack(&authority, &first.receipt).unwrap().advanced);
     assert_eq!(poll(), EventHandlerPoll::Empty);
 }

@@ -16,6 +16,13 @@ use tokio::time::Instant;
 #[path = "process_handler/event_page.rs"]
 mod event_page;
 
+fn delivery(poll: EventHandlerPoll) -> Box<aw_store::EventHandlerDelivery> {
+    let EventHandlerPoll::Delivery(item) = poll else {
+        panic!("expected pending delivery: {poll:?}");
+    };
+    item
+}
+
 fn event_source() -> (SessionStore, PrincipalId, String) {
     let store = SessionStore::in_memory().unwrap();
     let actor = PrincipalId::new("internal:fixture:process-handler").unwrap();
@@ -139,12 +146,9 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
             .events_publish(&actor, &agent, "#ready", Some(&json!({"n":n})))
             .unwrap()
     };
-    let poll = |def| match store.events_handler_poll(def, &authority).unwrap() {
-        EventHandlerPoll::Delivery(d) => d,
-        other => panic!("expected pending delivery: {other:?}"),
-    };
+    let poll = |binding: &ProcessHandlerBinding| delivery(binding.poll(&authority).unwrap());
     publish(1);
-    let first = poll(&definition);
+    let first = poll(&binding);
     let cancel = CancellationToken::new();
     let ctx = || ProcessInvocation {
         deadline: Instant::now() + Duration::from_secs(3),
@@ -181,6 +185,8 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
         EventHandlerPoll::Suspended
     );
     assert!(binding.suspend_if_retired(&authority).unwrap().is_none());
+    assert!(binding.poll(&authority).is_err());
+    assert!(binding.ack(&authority, &first.receipt).is_err());
 
     // Equal metadata from a fresh registry is not a new durable registration revision.
     let foreign = ExtensionRegistry::new();
@@ -247,7 +253,7 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
     let next = install_process_handler(
         &registry,
         registry.revision().unwrap(),
-        &options("wait"),
+        &options("close-output"),
         &pin,
         &selector,
         schema,
@@ -261,19 +267,47 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
     assert!(store
         .events_handler_ack(&definition, &authority, &first.receipt)
         .is_err());
-    let definition = next.descriptor();
-    assert_eq!(poll(&definition), first);
+    assert_eq!(poll(&binding), first);
     // The host inspected the successful result; ACK separately, without a second delivery.
-    assert!(
-        store
-            .events_handler_ack(&definition, &authority, &first.receipt)
-            .unwrap()
-            .advanced
-    );
+    assert!(binding.ack(&authority, &first.receipt).unwrap().advanced);
+    // A valid answer followed by EOF does not imply leader exit. Arm
+    // supervision first; no extra invocation should be needed to wake it.
     publish(2);
-    let second = poll(&definition);
+    let second = poll(&binding);
     let live = registry.snapshot().unwrap().event_handler(&next).unwrap();
-    let call = live.invoke(ctx(), released(&second));
+    let (suspension, reply) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(biased;
+            binding.suspend_on_retirement(&authority),
+            live.invoke(ctx(), released(&second))
+        )
+    })
+    .await
+    .expect("closed protocol output must wake supervision while the leader lives");
+    assert_eq!(reply.unwrap().unwrap().get(), "received");
+    assert_eq!(
+        suspension.unwrap().unwrap().state,
+        EventHandlerState::Suspended
+    );
+    registry.event_handlers().remove(&next, None).unwrap();
+    let next = install_process_handler(
+        &registry,
+        registry.revision().unwrap(),
+        &options("wait"),
+        &pin,
+        &selector,
+        schema,
+    )
+    .await
+    .unwrap();
+    let (_, mut binding) =
+        ProcessHandlerBinding::attach(&store, &registry, &next, &authority, start).unwrap();
+    let definition = next.descriptor();
+    assert_eq!(poll(&binding), second);
+    assert!(binding.ack(&authority, &second.receipt).unwrap().advanced);
+    publish(3);
+    let third = poll(&binding);
+    let live = registry.snapshot().unwrap().event_handler(&next).unwrap();
+    let call = live.invoke(ctx(), released(&third));
     tokio::pin!(call);
     tokio::select! { biased; _ = &mut call => panic!("peer should withhold its reply"), () = std::future::ready(()) => () }
     assert!(
@@ -287,7 +321,7 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
         result = binding.suspend_on_retirement(&authority) => panic!("premature loss: {result:?}"),
         () = std::future::ready(()) => (),
     }
-    assert_eq!(poll(&definition), second);
+    assert_eq!(poll(&binding), third);
     cancel.cancel();
     assert!(matches!(call.await, Err(Error::Cancelled)));
     assert_eq!(
@@ -422,10 +456,7 @@ async fn run_ready(offer: Ready) {
         )
         .unwrap();
     let definition = key.descriptor();
-    let poll = || store.events_handler_poll(&definition, &authority).unwrap();
-    let EventHandlerPoll::Delivery(first) = poll() else {
-        panic!("expected an Event")
-    };
+    let first = delivery(binding.poll(&authority).unwrap());
     let data = first.event.data.as_ref().unwrap();
     let cancel = CancellationToken::new();
     let ctx = || ProcessInvocation {
@@ -453,15 +484,31 @@ async fn run_ready(offer: Ready) {
             .unwrap();
         assert_eq!(report.get(), "Ready: 3");
     }
-    let (definition, _binding) = if let Some(action) = action {
+    let binding = if let Some(action) = action {
         assert!(!binding.handler().retired().unwrap());
+        registry
+            .event_handlers()
+            .remove(&key, Some(key.registration_revision()))
+            .unwrap();
+        // Removal is not suspension, even while the peer remains live.
+        assert!(matches!(
+            binding.poll(&authority),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
+        assert!(matches!(
+            binding.ack(&authority, &first.receipt),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
         let suspended = binding.suspend(&authority).unwrap().unwrap();
         assert_eq!(suspended.state, EventHandlerState::Suspended);
         assert_eq!(
             suspended.activation_generation,
             active.activation_generation
         );
-        assert_eq!(poll(), EventHandlerPoll::Suspended);
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority).unwrap(),
+            EventHandlerPoll::Suspended
+        );
         assert!(matches!(
             store.events_handler_ack(&definition, &authority, &first.receipt),
             Err(Error::Denied("EventHandler is not active"))
@@ -507,10 +554,6 @@ async fn run_ready(offer: Ready) {
             action.run(released, note()).await.unwrap().unwrap().get(),
             "Operator: review"
         );
-        registry
-            .event_handlers()
-            .remove(&key, Some(key.registration_revision()))
-            .unwrap();
         let fresh = install_process_handler(
             &registry,
             registry.revision().unwrap(),
@@ -530,21 +573,16 @@ async fn run_ready(offer: Ready) {
         )
         .unwrap();
         assert_eq!(resumed.activation_generation, active.activation_generation);
-        (fresh.descriptor(), replacement)
+        replacement
     } else {
-        (definition, binding)
+        binding
     };
-    let poll = || store.events_handler_poll(&definition, &authority).unwrap();
+    let poll = || binding.poll(&authority).unwrap();
     let EventHandlerPoll::Delivery(pending) = poll() else {
         panic!("callback must not ACK")
     };
     assert_eq!(pending, first);
-    assert!(
-        store
-            .events_handler_ack(&definition, &authority, &first.receipt)
-            .unwrap()
-            .advanced
-    );
+    assert!(binding.ack(&authority, &first.receipt).unwrap().advanced);
     assert_eq!(poll(), EventHandlerPoll::Empty);
 }
 
@@ -613,7 +651,10 @@ async fn check_handler_model_release(
 #[tokio::test]
 async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_its_handler() {
     use aw_agent_core::extension_registry::authoring::Action;
-    use aw_extensions::{install_process_callbacks, SelectedProcessHandler};
+    use aw_extensions::{
+        install_process_callbacks, ProcessInstallation, SelectedProcessHandler,
+        SelectedProcessMembers,
+    };
     let (store, actor, agent) = event_source();
     let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:review", 1).unwrap();
@@ -628,7 +669,7 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
         selector: &selector,
         delivery_schema: std::num::NonZeroU32::new(7).unwrap(),
     };
-    let registry = ExtensionRegistry::new();
+    let mut registry = ExtensionRegistry::new();
     let (taken, other) = registry
         .register("review", Some(0), |s| {
             Ok((
@@ -673,14 +714,24 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
         Err(Error::Denied(_))
     ));
     assert_eq!(registry.revision().unwrap(), rev);
-    let installed = install_process_callbacks(&registry, rev, &opts, choose(), selected())
-        .await
-        .unwrap();
+    let installation = ProcessInstallation::install(
+        &registry,
+        rev,
+        &opts,
+        SelectedProcessMembers {
+            actions: choose(),
+            handlers: &[selected()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let installed = &installation.members().callbacks;
     assert_eq!(
         (registry.revision().unwrap(), installed.actions.len()),
         (rev + 1, 1)
     );
-    let def = installed.handler.descriptor();
+    let def = installed.handlers[0].descriptor();
     assert!(
         store.events_handler_poll(&def, &authority).is_err(),
         "publication is not activation"
@@ -688,7 +739,7 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
     let (_, mut binding) = ProcessHandlerBinding::attach(
         &store,
         &registry,
-        &installed.handler,
+        &installed.handlers[0],
         &authority,
         EventHandlerStart::Now,
     )
@@ -700,12 +751,9 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
     store
         .events_publish(&actor, &agent, "#ready", Some(&json!({"count":1})))
         .unwrap();
-    let delivery = |def| match store.events_handler_poll(def, &authority).unwrap() {
-        EventHandlerPoll::Delivery(d) => d,
-        other => panic!("missing delivery: {other:?}"),
-    };
-    let pending = delivery(&def);
-    let separate = delivery(&unrelated);
+    let pending = delivery(binding.poll(&authority).unwrap());
+    let other_delivery = || delivery(store.events_handler_poll(&unrelated, &authority).unwrap());
+    let separate = other_delivery();
     let cancel = CancellationToken::new();
     let ctx = || ProcessInvocation {
         cancellation: &cancel,
@@ -757,7 +805,36 @@ async fn mixed_offer_publishes_as_one_generation_and_action_loss_suspends_only_i
         store.events_handler_poll(&def, &authority).unwrap(),
         EventHandlerPoll::Suspended
     );
-    assert_eq!(delivery(&unrelated), separate);
+    assert_eq!(other_delivery(), separate);
+    drop(action);
+    let fresh = installation
+        .restart(&mut registry, rev + 1, &opts, None)
+        .await
+        .unwrap();
+    assert_eq!(registry.revision().unwrap(), rev + 2);
+    let next = &fresh.members().callbacks.handlers[0];
+    assert!(registry
+        .snapshot()
+        .unwrap()
+        .action(&installed.actions[0])
+        .is_err());
+    assert!(registry
+        .snapshot()
+        .unwrap()
+        .event_handler(&installed.handlers[0])
+        .is_err());
+    assert_eq!(
+        store.events_handler_poll(&def, &authority).unwrap(),
+        EventHandlerPoll::Suspended
+    );
+    let replacement = next.descriptor();
+    assert!(store.events_handler_poll(&replacement, &authority).is_err());
+    let (active, new_binding) =
+        ProcessHandlerBinding::attach(&store, &registry, next, &authority, EventHandlerStart::Now)
+            .unwrap();
+    assert_eq!(active.activation_generation, 1);
+    assert_eq!(delivery(new_binding.poll(&authority).unwrap()), pending);
+    assert_eq!(other_delivery(), separate);
 }
 
 #[tokio::test]
@@ -834,15 +911,7 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
     for name in ["#red", "#blue"] {
         store.events_publish(&actor, &agent, name, None).unwrap();
     }
-    let delivered =
-        |def: &aw_agent_core::EventHandlerDescriptor, auth: &EventHandlerAuthority| match store
-            .events_handler_poll(def, auth)
-            .unwrap()
-        {
-            EventHandlerPoll::Delivery(d) => d,
-            other => panic!("missing receipt: {other:?}"),
-        };
-    let pending = [0, 1].map(|i| delivered(&defs[i], &authorities[i]));
+    let pending = [0, 1].map(|i| delivery(bindings[i].poll(&authorities[i]).unwrap()));
     assert_ne!(pending[0].event.id, pending[1].event.id);
     assert_ne!(pending[0].receipt, pending[1].receipt);
     let cancel = CancellationToken::new();
@@ -882,7 +951,23 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
             .state,
         EventHandlerState::Suspended
     );
-    assert_eq!(delivered(&defs[1], &authorities[1]), pending[1]);
+    // Observed loss refuses executor delivery and ACK but does not
+    // suspend the sibling or discard its pending receipt.
+    assert!(matches!(
+        bindings[1].poll(&authorities[1]),
+        Err(Error::Unavailable(_))
+    ));
+    assert!(bindings[1]
+        .ack(&authorities[1], &pending[1].receipt)
+        .is_err());
+    assert_eq!(
+        delivery(
+            store
+                .events_handler_poll(&defs[1], &authorities[1])
+                .unwrap()
+        ),
+        pending[1]
+    );
     assert!(bindings[1]
         .suspend_if_retired(&authorities[1])
         .unwrap()
@@ -906,7 +991,7 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
                 EventHandlerPoll::Suspended
             );
         }
-        let (active, _binding) = ProcessHandlerBinding::attach(
+        let (active, binding) = ProcessHandlerBinding::attach(
             &store,
             &registry,
             &fresh.handlers[i],
@@ -915,21 +1000,20 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
         )
         .unwrap();
         assert_eq!(active.activation_generation, 1);
-        let def = fresh.handlers[i].descriptor();
-        assert_eq!(delivered(&def, &authorities[i]), pending[i]);
-        assert!(store
-            .events_handler_ack(&def, &authorities[i], &pending[1 - i].receipt)
+        assert_eq!(delivery(binding.poll(&authorities[i]).unwrap()), pending[i]);
+        assert!(binding
+            .ack(&authorities[i], &pending[1 - i].receipt)
             .is_err());
         // The second result is uncertain. Do not run it again or ACK it.
         if i == 0 {
             assert!(
-                store
-                    .events_handler_ack(&def, &authorities[i], &pending[i].receipt)
+                binding
+                    .ack(&authorities[i], &pending[i].receipt)
                     .unwrap()
                     .advanced
             );
         } else {
-            assert_eq!(delivered(&def, &authorities[i]), pending[i]);
+            assert_eq!(delivery(binding.poll(&authorities[i]).unwrap()), pending[i]);
         }
     }
 }
@@ -971,9 +1055,8 @@ async fn typescript_handler_set_keeps_two_parsers_and_returns_separate() {
         .unwrap();
     let cancel = CancellationToken::new();
     let mut receipts = Vec::new();
-    for (i, (binding, key)) in bindings.iter().zip(&installed.handlers).enumerate() {
-        let def = key.descriptor();
-        let poll = || store.events_handler_poll(&def, &auth).unwrap();
+    for (i, binding) in bindings.iter().enumerate() {
+        let poll = || binding.poll(&auth).unwrap();
         let EventHandlerPoll::Delivery(delivery) = poll() else {
             panic!("missing delivery")
         };
