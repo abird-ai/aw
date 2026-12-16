@@ -68,6 +68,14 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         info.domain_handle, info.identity_handle, info.project_handle
     );
     let controller = format!("{project}/a:{}", info.agent_handle);
+    let sibling = store
+        .fork(&actor, &session.id, "alternate", &branch.head)
+        .unwrap();
+    let selected = store
+        .agent_binding(&actor, &session.id, &sibling.id)
+        .unwrap()
+        .canonical_ref();
+    assert_ne!(controller, selected);
     let before = store.agent_get(&actor, &controller).unwrap();
     let history = store
         .checkpoint_create_history_only(&actor, &controller, None, "fixture:history")
@@ -166,6 +174,52 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
             .find(|e| e["id"] == id && e["type"] == kind)
             .unwrap_or_else(|| panic!("missing {kind} for {id}: {events:?}"))["data"]
     }
+    // Select a non-primary branch, never the latest Session or the main branch.
+    let start = |path: &Path, target: &str, extra: &[&str]| {
+        let mut c = command();
+        c.args(["rpc", "--agent-stdio", "--state-dir"])
+            .arg(path)
+            .args(["--agent-ref", target, "--config-file"])
+            .arg(&config_path)
+            .args([
+                "--provider-base-url",
+                &url,
+                "--security-allow-insecure-http",
+                "--tools-mode",
+                "off",
+            ])
+            .args(extra);
+        c
+    };
+    let request = format!("{}\n", frame("selected", "agent_get", json!({})));
+    for actor_owner in [false, true] {
+        let mut c = start(&state, &selected, &[]);
+        if actor_owner {
+            c.arg("--agent-actor-owner");
+        }
+        let events = frames(&run(c, request.as_bytes()));
+        assert_eq!(
+            events[0]["data"]["capabilities"]["actor_query"],
+            actor_owner
+        );
+        assert_eq!(reply(&events, "selected", "response")["ref"], selected);
+    }
+    let missing = root.join("no-store");
+    for mut c in [
+        start(&missing, &selected, &[]),
+        start(&state, &format!("{project}/a:missing"), &[]),
+        start(&state, ".", &[]),
+        start(&state, &selected, &["--session-id", &session.id]),
+        start(&state, &selected, &["--session-branch", "main"]),
+        start(&state, &selected, &["--session-resume"]),
+        start(&state, &selected, &["--state-backend", "jsonl"]),
+        start(&state, &selected, &["--state-memory-only"]),
+        start(&state, &selected, &["--agent-system", "changed"]),
+    ] {
+        assert!(!c.output().unwrap().status.success(), "{c:?}");
+    }
+    assert!(!missing.exists());
+    assert_eq!(open().list(&actor).unwrap().len(), 2);
     let task = "Restore history — fixture initial task.\n";
     let restore = |id: &str, checkpoint: &str| {
         frame(
@@ -541,8 +595,11 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
                 .unwrap()
                 .writer_epoch
         };
+        let (_, pin) = store.select_local_agent(&actor, &selected, None).unwrap();
         let away = transfer(writer.writer_epoch, &node);
+        assert!(store.select_local_agent(&actor, &selected, None).is_err());
         assert!(transfer(away, &writer.writer_node_id) > writer.writer_epoch);
+        assert!(store.activate_local_agent(&actor, &pin).is_err());
     }
     let output = cross_offline(&wrong, "reject", "--agent-recover", &inspect);
     assert!(!output.status.success());

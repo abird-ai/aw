@@ -594,6 +594,45 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
             "destination_identity":identity(&derived_root),"repositories":[location]
         })),
     );
+    // Live retention checks use only captured-restore authority. No
+    // destination or repair even if Git still has the objects locally.
+    let verify = |path: &Path| {
+        command()
+            .args(["checkpoint-verify", "--state-dir"])
+            .arg(&state)
+            .arg(path)
+            .arg(checkpoint)
+            .output()
+            .unwrap()
+    };
+    let check = |code, status: &str| {
+        let output = verify(&restore_path);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"status":status})
+        );
+    };
+    assert!(!verify(&create_path).status.success());
+    let blob = git(&["rev-parse", &format!("{captured_commit}:tracked")]);
+    let object = repo.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    let missing = root.join("offline-blob");
+    fs::rename(&object, &missing).unwrap();
+    check(3, "damaged");
+    assert!(!object.exists());
+    fs::rename(&missing, &object).unwrap();
+    git(&["update-ref", "-d", &retention_ref, &captured_commit]);
+    check(3, "damaged");
+    assert!(git(&["for-each-ref", &retention_ref]).is_empty());
+    git(&["update-ref", &retention_ref, &captured_commit, ""]);
+    check(0, "verified");
+    assert_eq!(fs::read_dir(&restored_root).unwrap().count(), 0);
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
     let constructors = [
         (
             "--agent-checkpoint-restore-approval",
@@ -1262,6 +1301,85 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         ),
         imported
     );
+    // Import back into the original Project. The checkpoint predates
+    // the viewer grant: inheritance uses the live ACL, not capture time.
+    let store = open();
+    let origin = imported["agent"]["ref"].as_str().unwrap();
+    let shared = store
+        .checkpoint_create_history_only(&actor, origin, None, "fixture:shared-history")
+        .unwrap();
+    let viewer = PrincipalId::new("internal:fixture:history-reader").unwrap();
+    let readers = store
+        .create_principal_group(
+            &actor,
+            Some(&controller.domain_handle),
+            "History readers",
+            std::slice::from_ref(&viewer),
+        )
+        .unwrap();
+    let granted = store
+        .agent_access_set_ref(
+            &actor,
+            origin,
+            &readers.reference,
+            Some(aw_store::AgentPermissions::VIEW_ONLY),
+            store.agent_get(&actor, origin).unwrap().rev,
+        )
+        .unwrap();
+    drop(store);
+    let viewers_root = root.join("inherited-viewers");
+    aw_platform::ensure_private_dir(&viewers_root).unwrap();
+    let inherit = frame(
+        "viewer-import",
+        "checkpoint_restore",
+        json!({"id":shared.id, "project":project, "access":"inherit"}),
+    );
+    let viewers = |path: &Path| {
+        invoke(
+            &[("--agent-checkpoint-restore-root", path)],
+            &[
+                "--agent-checkpoint-restore-history",
+                &shared.id,
+                "--agent-checkpoint-restore-inherit-viewers",
+            ],
+            std::slice::from_ref(&inherit),
+        )
+    };
+    let result = viewers(&viewers_root);
+    let inherited = reply(&result, "viewer-import", "response");
+    let viewer_ref = inherited["agent"]["ref"].as_str().unwrap();
+    let store = open();
+    store
+        .agent_access_set_ref(&actor, origin, &readers.reference, None, granted.rev)
+        .unwrap();
+    assert!(store.agent_get(&viewer, origin).is_err());
+    assert_eq!(
+        store
+            .agent_get(&viewer, viewer_ref)
+            .unwrap()
+            .caller_permissions,
+        aw_store::AgentPermissions::VIEW_ONLY
+    );
+    assert_eq!(
+        store
+            .sandbox_grant_status(&actor, viewer_ref)
+            .unwrap()
+            .revision,
+        0
+    );
+    drop(store);
+    assert_eq!(
+        reply(&viewers(&absent), "viewer-import", "response"),
+        inherited
+    );
+    // A bare Project port cannot recover this cross-Project receipt.
+    let denied = invoke(
+        &[("--agent-checkpoint-restore-root", &absent)],
+        &[],
+        &[inherit],
+    );
+    reply(&denied, "viewer-import", "error");
+
     cross_approval["destination_project"] = json!(other_project);
     fs::write(&cross_path, serde_json::to_vec(&cross_approval).unwrap()).unwrap();
     let denied = offline(
@@ -1804,6 +1922,8 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
         ],
     );
     reply(&events, "retire", "response");
+    let retired = verify(&restore_path);
+    assert!(!retired.status.success() && retired.stdout.is_empty());
     assert_eq!(reply(&events, "close", "response")["rev"], baseline_rev + 1);
     assert_eq!(git(&["rev-parse", &retention_ref]), captured_commit);
     assert!(baseline_root.join("code/tracked").is_file());
@@ -1865,6 +1985,11 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     assert_eq!(fs::read_dir(&baseline_root).unwrap().count(), 0);
     // Lost close reply, then cleanup in another owner. Only the original
     // request can replay through both revision changes.
+    // Maintenance still requires its matching approval, even after settlement.
+    let missing = retention.map(|(flag, _)| (flag, absent.as_path()));
+    let denied = invoke(&missing, &[], &[cp_cleanup.clone(), sbx_cleanup.clone()]);
+    reply(&denied, "cp-cleanup", "error");
+    reply(&denied, "sbx-cleanup", "error");
     let events = invoke(&retention, &[], &[cp_cleanup, sbx_cleanup, close]);
     let replay = reply(&events, "close", "response");
     assert_eq!(replay["ref"], baseline_ref);

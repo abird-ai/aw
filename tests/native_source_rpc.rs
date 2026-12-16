@@ -65,12 +65,12 @@ fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandl
     let counter = calls.clone();
     let thread = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(180);
-        let (read_path, write_path, total) = if named {
-            ("docs/tracked", "code/created", 6)
+        let (read_path, write_path) = if named {
+            ("docs/tracked", "code/created")
         } else {
-            ("tracked", "created", 12)
+            ("tracked", "created")
         };
-        while counter.load(Ordering::SeqCst) < total {
+        while counter.load(Ordering::SeqCst) < 12 {
             assert!(Instant::now() < deadline, "provider fixture deadline");
             let (mut socket, _) = match listener.accept() {
                 Ok(value) => value,
@@ -116,7 +116,7 @@ fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandl
                 .collect();
             names.sort_unstable();
             let ordinal = counter.fetch_add(1, Ordering::SeqCst);
-            if (3..6).contains(&ordinal) {
+            if (3..6).contains(&ordinal) || (named && (8..=10).contains(&ordinal)) {
                 assert_eq!(names, ["batch", "read", "write"]);
                 let batch = request["tools"]
                     .as_array()
@@ -192,12 +192,24 @@ fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandl
                     );
                     (json!({"content":"done"}), "stop")
                 }
-                8 => call("read-recovery", "read", json!({"path":"tracked"})),
-                9 => call(
-                    "write-recovery",
-                    "write",
-                    json!({"path":"created","content":"recovery write"}),
+                8 if named => call(
+                    "graph-recovery",
+                    "batch",
+                    json!({"ops":[
+                        ["read",{"path":read_path}],
+                        ["read",{"path":write_path}],
+                        ["write",{"path":write_path,"content":"skipped"},"1.fail"]
+                    ]}),
                 ),
+                8 => call("read-recovery", "read", json!({"path":read_path})),
+                9 => {
+                    assert!(result().contains("fixture data"));
+                    call(
+                        "write-recovery",
+                        "write",
+                        json!({"path":write_path,"content":"recovery write"}),
+                    )
+                }
                 11 => (json!({"content":"next input only"}), "stop"),
                 _ => unreachable!(),
             };
@@ -210,6 +222,342 @@ fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandl
         }
     });
     (url, calls, thread)
+}
+
+#[test]
+fn offline_agent_changes_use_the_manager_not_a_runtime_or_session_grant() {
+    use aw_store::{ActorQueueRequest, AgentPermissions, QueueState, QueueTarget};
+
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "aw-agent-access-{:032x}",
+        u128::from_be_bytes(nonce)
+    )));
+    aw_platform::ensure_private_dir(&temp.0).unwrap();
+    let root = temp.0.canonicalize().unwrap();
+    let state = root.join("state");
+    let manager = PrincipalId::new(aw_platform::local_principal().unwrap()).unwrap();
+    let owner = PrincipalId::new("internal:fixture:other-owner").unwrap();
+    let open = || sessions::open_sqlite_owner(&state).unwrap();
+    let store = open();
+    let (session, main) = store
+        .create(
+            &owner,
+            "private",
+            SessionBinding {
+                working_directory: root.clone(),
+                tool_root: root,
+                system_prompt: "fixture".into(),
+                profile_hint: "not-configured".into(),
+                model_hint: "fixture".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+        )
+        .unwrap();
+    let branch = store
+        .fork(&owner, &session.id, "other", &main.head)
+        .unwrap();
+    let pending = store
+        .actor_queue_enqueue(
+            &owner,
+            ActorQueueRequest {
+                request_id: "original".into(),
+                session_id: session.id.clone(),
+                branch_id: branch.id.clone(),
+                recipient_site: "local".into(),
+                sender: "r9g1a1g1".into(),
+                message_id: 1,
+                writer_epoch: store
+                    .workspace_writer(&owner, None, &session.workspace_id)
+                    .unwrap()
+                    .writer_epoch,
+                target: QueueTarget::Auto,
+                priority: 0,
+            },
+            "private pending task",
+        )
+        .unwrap();
+    assert_eq!(pending.state, QueueState::Pending);
+    let primary = store
+        .branch_agent_snapshot(&owner, &session.id, &main.id)
+        .unwrap();
+    let target = store
+        .branch_agent_snapshot(&owner, &session.id, &branch.id)
+        .unwrap();
+    let agent = target.canonical_ref.as_str();
+    let group = store
+        .create_principal_group(&owner, None, "Managers", std::slice::from_ref(&manager))
+        .unwrap();
+    let user = group.member_refs().next().unwrap();
+    let view = store
+        .agent_access_set_ref(
+            &owner,
+            agent,
+            &user,
+            Some(AgentPermissions::VIEW_ONLY),
+            target.rev,
+        )
+        .unwrap();
+
+    let apply = |args: &[&str], rev: u64, id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["agent"])
+            .args(args)
+            .arg(agent)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--agent-rev", &rev.to_string(), "--agent-request-id", id])
+            .output()
+            .unwrap()
+    };
+    let admission =
+        |state: &str, rev, id: &str| apply(&["admission", "--agent-state", state], rev, id);
+    let set = |principal: &str, permissions: &str, rev, id: &str| {
+        apply(
+            &[
+                "access",
+                "set",
+                "--agent-principal",
+                principal,
+                "--agent-permissions",
+                permissions,
+            ],
+            rev,
+            id,
+        )
+    };
+    let success = |result: Output| -> Value {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let seed = store
+        .agent_inputs_add(
+            &owner,
+            agent,
+            &[aw_store::AgentInputAdd {
+                text: "private seed".into(),
+                intent: aw_store::AgentInputIntent::Followup { after: None },
+                before: None,
+                after: None,
+            }],
+            Some(1),
+        )
+        .unwrap();
+    let draft = &seed.items[0].id;
+    let inputs = |verb: &str, args: &[&str], body: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["agent", "inputs", verb, agent, "--state-dir"])
+            .arg(&state)
+            .args(args)
+            .arg("--output-json")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let add = |body: &str| {
+        inputs(
+            "add",
+            &["--agent-inputs-rev", "2", "--agent-operation-key", "batch"],
+            body,
+        )
+    };
+    let batch = r#"[{"text":"private first","intent":{"kind":"followup"}},{"text":"private second","intent":{"kind":"followup"}}]"#;
+    let metadata = || success(inputs("list", &[], ""));
+    let full = || success(inputs("list", &["--agent-include-text"], ""));
+    drop(store);
+    let plan = metadata();
+    assert_eq!(plan["agent_ref"], agent);
+    assert_eq!(plan["inputs_rev"], 2);
+    assert_eq!(plan["items"][0]["id"], *draft);
+    assert!(plan["items"][0].get("text").is_none());
+    assert_eq!(full(), serde_json::to_value(&seed).unwrap());
+    assert!(!add(batch).status.success(), "View cannot add a draft");
+    assert!(!admission("held", view.rev, "viewer").status.success());
+    assert!(!set(&user, r#"["view","manage"]"#, view.rev, "self")
+        .status
+        .success());
+
+    // Manage via group alone. Neither private startup nor roster access is required.
+    let store = open();
+    let grant = store
+        .agent_access_set_ref(
+            &owner,
+            agent,
+            &group.reference,
+            Some(AgentPermissions {
+                manage: true,
+                ..AgentPermissions::VIEW_ONLY
+            }),
+            view.rev,
+        )
+        .unwrap();
+    assert!(store.select_local_agent(&manager, agent, None).is_err());
+    let hold = || admission("held", grant.rev, "hold");
+    assert!(!hold().status.success()); // exclusive owner
+    drop(store);
+    let held = success(hold());
+    assert_eq!(held["ref"], agent);
+    assert_eq!(held["admission"], "held");
+    assert_eq!(held["rev"], grant.rev + 1);
+    assert!(!admission("open", grant.rev, "stale").status.success());
+    let rev = grant.rev + 1;
+    assert_eq!(success(admission("held", rev, "no-op")), held);
+    assert!(!admission("open", rev, "no-op").status.success());
+    for invalid in [
+        "[]",
+        r#"["submit"]"#,
+        r#"["view","view"]"#,
+        r#"["view","unknown"]"#,
+    ] {
+        assert!(!set(&user, invalid, rev, "invalid").status.success());
+    }
+    assert!(!set(&target.owner_ref, "null", rev, "owner")
+        .status
+        .success());
+    assert!(!set("/d:other/i:member", "null", rev, "foreign")
+        .status
+        .success());
+    assert!(!add(batch).status.success(), "Manage is not Contribute");
+    let replace = || set(&user, r#"["view","contribute","submit"]"#, rev, "change");
+    let changed = success(replace());
+    assert_eq!(
+        changed["caller_permissions"],
+        json!(["view", "contribute", "submit", "manage"])
+    );
+    assert_eq!(changed["rev"], rev + 1);
+    assert!(changed.get("entries").is_none());
+    assert!(!set(&user, "null", rev + 1, "change").status.success());
+    // The held non-primary Agent has no driver. Each batch is atomic.
+    let malformed = add(r#"[{"private invalid field":true}]"#);
+    assert!(!malformed.status.success());
+    assert!(!String::from_utf8_lossy(&malformed.stderr).contains("private invalid field"));
+    assert!(!add(r#"[{"text":"first","intent":{"kind":"followup"}},{"text":"control","intent":{"kind":"steer","turn":1}}]"#).status.success());
+    assert_eq!(metadata(), plan);
+    let receipt = success(add(batch));
+    assert_eq!(receipt["resulting_revision"], 3);
+    assert_eq!(receipt["operation"], "add");
+    assert_eq!(receipt["input_ids"].as_array().unwrap().len(), 2);
+    assert!(!receipt.to_string().contains("private"));
+    let first = receipt["input_ids"][0].as_str().unwrap();
+    let second = receipt["input_ids"][1].as_str().unwrap();
+    let edit = json!({"text":"private edit","after":first}).to_string();
+    let amend = |rev: &str| {
+        inputs(
+            "edit",
+            &[
+                draft,
+                "--agent-inputs-rev",
+                rev,
+                "--agent-operation-key",
+                "move",
+            ],
+            &edit,
+        )
+    };
+    assert!(!amend("2").status.success());
+    let edited = success(amend("3"));
+    assert_eq!(edited["resulting_revision"], 4);
+    let current = full();
+    let items = current["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [first, draft, second]
+    );
+    assert_eq!(items[1]["text"], "private edit");
+    assert_eq!(items[1]["creator"], target.owner_ref);
+    assert_eq!(items[1]["last_editor"], user);
+    assert_eq!(items[1]["source"], "host");
+    let delete = |a: &str, b: &str| {
+        inputs(
+            "delete",
+            &[
+                a,
+                b,
+                "--agent-inputs-rev",
+                "4",
+                "--agent-operation-key",
+                "remove-drafts",
+            ],
+            "",
+        )
+    };
+    assert!(!delete(first, "original").status.success());
+    assert!(!delete(first, first).status.success());
+    assert_eq!(full(), current);
+    let deleted = success(delete(second, first));
+    assert_eq!(deleted["resulting_revision"], 5);
+    assert_eq!(success(delete(first, second)), deleted);
+    assert_eq!(success(amend("3")), edited);
+    assert_eq!(success(add(batch)), receipt);
+    assert!(!add(&batch.replace("first", "changed")).status.success());
+    let remaining = metadata();
+    assert_eq!(remaining["inputs_rev"], 5);
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["items"][0]["id"], *draft);
+    let removed = success(set(&user, "null", rev + 1, "remove"));
+    assert_eq!(success(add(batch)), receipt); // View, but not Contribute
+    assert!(!inputs(
+        "delete",
+        &[
+            draft,
+            "--agent-inputs-rev",
+            "5",
+            "--agent-operation-key",
+            "fresh"
+        ],
+        ""
+    )
+    .status
+    .success());
+    assert_eq!(removed["caller_permissions"], json!(["view", "manage"]));
+    assert_eq!(success(replace()), removed);
+    let opened = success(admission("open", rev + 2, "open"));
+    assert_eq!(opened["admission"], "open");
+    assert_eq!(success(hold()), opened);
+
+    // Revoking the last path commits even when the response cannot disclose the Agent.
+    let leave = || set(&group.reference, "null", rev + 3, "leave");
+    let opaque = json!({"status":"prior_invocation"});
+    assert_eq!(success(leave()), opaque);
+    assert_eq!(success(leave()), opaque);
+    assert_eq!(success(hold()), opaque);
+    assert!(!admission("held", rev + 4, "new").status.success());
+    assert!(
+        !add(batch).status.success(),
+        "a replay still needs current View"
+    );
+    assert!(!inputs("list", &["--agent-include-text"], "")
+        .status
+        .success());
+    let store = open();
+    let acl = store.agent_access_list_ref(&owner, agent).unwrap();
+    assert_eq!(acl.rev, rev + 4);
+    assert!(acl.entries.is_empty());
+    assert_eq!(
+        store.agent_get(&owner, &primary.canonical_ref).unwrap(),
+        primary
+    );
+    assert_eq!(
+        store.actor_queue_list(&owner, &session.id).unwrap(),
+        [pending]
+    );
 }
 
 #[test]
@@ -378,7 +726,7 @@ fn exercise_native_root_stdio(layout: Layout) {
             CheckpointPolicy::Required,
         )
         .unwrap();
-    let mut bindings = vec![binding.clone()];
+    let mut bindings = vec![binding];
     if named {
         bindings.push(
             store
@@ -439,7 +787,274 @@ fn exercise_native_root_stdio(layout: Layout) {
         .unwrap()
         .write_all(&serde_json::to_vec(&approval).unwrap())
         .unwrap();
-    drop(store);
+    if !named {
+        // No live-owner bypass, implicit origin or approval file for offline discovery.
+        let inspect = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_aw"))
+                .env("AW_GIT", &executable)
+                .env("AW_STATE_DIR", &state)
+                .args(args)
+                .arg("--output-json")
+                .output()
+                .unwrap()
+        };
+        assert!(!inspect(&["agent", "get", &reference]).status.success());
+        let domain = &info.domain_handle;
+        let group = store
+            .create_principal_group(
+                &manager,
+                Some(domain),
+                "Reviewers",
+                std::slice::from_ref(&manager),
+            )
+            .unwrap();
+        let draft = store
+            .agent_inputs_add(
+                &manager,
+                &parent_ref,
+                &[aw_store::AgentInputAdd {
+                    text: "not in inspection".into(),
+                    intent: aw_store::AgentInputIntent::Followup { after: None },
+                    before: None,
+                    after: None,
+                }],
+                Some(1),
+            )
+            .unwrap();
+        drop(store);
+        let read = |args: &[&str]| -> Value {
+            let result = inspect(args);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            serde_json::from_slice(&result.stdout).unwrap()
+        };
+        let domains = read(&["domain", "discover", "--domain-limit", "1"]);
+        let domain_ref = format!("/d:{domain}");
+        assert_eq!(domains["next_cursor"], domain_ref);
+        assert_eq!(read(&["domain", "get", &domain_ref]), domains["items"][0]);
+        assert!(!inspect(&["domain", "get", domain]).status.success());
+        let tail = read(&["domain", "discover", "--domain-cursor", &domain_ref]);
+        assert_eq!(tail["items"], json!([]));
+        // Existing administrative clients consume an array of DomainInfo records.
+        let admin = read(&["domain", "list"]);
+        assert_eq!(admin[0]["id"], *domain);
+        assert_eq!(
+            domains["items"][0],
+            json!({"ref":domain_ref, "name":admin[0]["name"]})
+        );
+        let metadata = read(&[
+            "principal",
+            "list",
+            "--domain-id",
+            domain,
+            "--principal-limit",
+            "1",
+        ]);
+        assert_eq!(metadata["next_cursor"], group.reference);
+        let item = read(&["principal", "get", &group.reference]);
+        assert_eq!(metadata["items"][0], item);
+        assert_eq!(
+            item,
+            json!({"ref":group.reference, "kind":"group", "name":"Reviewers"})
+        );
+        let users = read(&[
+            "principal",
+            "list",
+            "--domain-id",
+            domain,
+            "--principal-cursor",
+            &group.reference,
+        ]);
+        let member = format!("/d:{domain}/i:{}", info.identity_handle);
+        assert_eq!(users["items"][0]["ref"], member);
+        let groups = read(&["group", "list", "--domain-id", domain, "--group-limit", "1"]);
+        assert_eq!(
+            groups["items"][0],
+            json!({"ref":group.reference,"name":"Reviewers","rev":1})
+        );
+        let roster = read(&["group", "get", &group.reference]);
+        assert_eq!(roster["members"], json!([member]));
+        assert!(!inspect(&["group", "get", &member]).status.success());
+        if !linked {
+            let members = json!([member, member]).to_string();
+            let create = [
+                "group",
+                "create",
+                "--domain-id",
+                domain,
+                "--group-name",
+                "Team",
+                "--group-members",
+                &members,
+                "--group-request-id",
+                "team",
+            ];
+            let made = read(&create);
+            let reference = made["ref"].as_str().unwrap();
+            assert_eq!(made, json!({"ref": reference, "rev": 1}));
+            let rename = [
+                "group",
+                "edit",
+                reference,
+                "--group-name",
+                "Operators",
+                "--group-rev",
+                "1",
+                "--group-request-id",
+                "rename",
+            ];
+            assert_eq!(read(&rename)["rev"], 2);
+            assert_eq!(
+                read(&["group", "get", reference]),
+                json!({"ref": reference, "rev": 2, "name": "Operators", "members": [member]})
+            );
+            let clear = [
+                "group",
+                "edit",
+                reference,
+                "--group-members",
+                "[]",
+                "--group-rev",
+                "2",
+                "--group-request-id",
+                "clear",
+            ];
+            assert_eq!(read(&clear)["rev"], 3);
+            assert_eq!(read(&["group", "get", reference])["members"], json!([]));
+            let delete = [
+                "group",
+                "delete",
+                reference,
+                "--group-rev",
+                "3",
+                "--group-request-id",
+                "delete",
+            ];
+            assert_eq!(read(&delete), json!({"ref": reference, "rev": 4}));
+            assert_eq!(read(&create), made);
+            assert_eq!(read(&rename)["rev"], 2);
+            assert_eq!(read(&delete)["rev"], 4);
+            assert!(!inspect(&["group", "get", reference]).status.success());
+            assert!(!inspect(&[
+                "group",
+                "edit",
+                &member,
+                "--group-name",
+                "User",
+                "--group-rev",
+                "1",
+                "--group-request-id",
+                "wrong-kind"
+            ])
+            .status
+            .success());
+        }
+        let projects = read(&["project", "list"]);
+        let project = projects["items"][0]["ref"].as_str().unwrap();
+        assert_eq!(project, before.project_ref);
+        assert_eq!(read(&["project", "get", project]), projects["items"][0]);
+        assert_eq!(
+            read(&["project", "list", "--project-principal", &member]),
+            projects
+        );
+        assert!(
+            !inspect(&["project", "list", "--project-principal", &group.reference])
+                .status
+                .success()
+        );
+        let list =
+            |option, value| read(&["agent", "list", "--agent-project", project, option, value]);
+        let page = list("--agent-limit", "1");
+        let cursor = page["next_cursor"].as_str().unwrap();
+        assert_eq!(page["items"][0]["ref"], cursor);
+        let rest = list("--agent-cursor", cursor);
+        assert!(rest["next_cursor"].is_null());
+        assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+        let snapshot = read(&["agent", "get", &reference]);
+        let found = if cursor == reference { &page } else { &rest };
+        assert_eq!(snapshot, found["items"][0]);
+        assert_eq!(snapshot["rev"], before.rev);
+        assert_eq!(snapshot["admission"], "held");
+        // Even a manager at the exact revision needs an independently approved source.
+        let reopen = inspect(&[
+            "agent",
+            "admission",
+            &reference,
+            "--agent-state",
+            "open",
+            "--agent-rev",
+            &before.rev.to_string(),
+            "--agent-request-id",
+            "unapproved",
+        ]);
+        assert!(!reopen.status.success());
+        assert_eq!(read(&["agent", "get", &reference]), snapshot);
+        let access = read(&["agent", "access", "list", &reference]);
+        assert_eq!(access["ref"], reference);
+        assert_eq!(access["rev"], before.rev);
+        assert_eq!(access["owner"], member);
+        assert_eq!(access["entries"], json!([]));
+        assert_eq!(access["access_generation"], snapshot["access_generation"]);
+        assert_eq!(
+            access["audience"],
+            json!({"principals":1,"active_viewers":1})
+        );
+        assert!(!inspect(&["agent", "access", "list", &session])
+            .status
+            .success());
+        // A frozen non-primary Agent handle can itself be the branch handle.
+        // The public ref stays intact, but neither raw locator is a field.
+        assert_eq!(snapshot["ref"], reference);
+        let text = snapshot.to_string();
+        assert!(!text.contains(&session) && !text.contains(&format!("\"{branch}\"")));
+        // Rename the other Agent without touching this held admission.
+        let other = if cursor == reference { &rest } else { &page };
+        let other = &other["items"][0];
+        let target = other["ref"].as_str().unwrap();
+        assert_eq!(target, parent_ref);
+        let mut expected = other.clone();
+        expected["inputs"] = json!({"inputs_rev":draft.inputs_rev,"staged":1});
+        expected["work"] = json!({"state":"idle","queued":"0","current_turn":"1"});
+        assert_eq!(
+            read(&["agent", "get", "--agent-summaries", target]),
+            expected
+        );
+        let revision = other["rev"].to_string();
+        let edit = [
+            "agent",
+            "edit",
+            target,
+            "--agent-rev",
+            &revision,
+            "--agent-title",
+            "Local only",
+        ];
+        let renamed = read(&edit);
+        assert_eq!(renamed["title"], "Local only");
+        assert_eq!(renamed["rev"], other["rev"].as_u64().unwrap() + 1);
+        assert!(!inspect(&edit).status.success());
+        assert_eq!(read(&["agent", "get", target]), renamed);
+        assert_eq!(read(&["agent", "get", &reference]), snapshot);
+        assert!(!Command::new(env!("CARGO_BIN_EXE_aw"))
+            .env("AW_STATE_DIR", &state)
+            .args(["session", "title", &session, "all branches"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(!inspect(&["agent", "get", &session]).status.success());
+        assert!(!inspect(&["agent", "list"]).status.success());
+        assert!(
+            !inspect(&["agent", "--session-id", &session, "get", &reference])
+                .status
+                .success()
+        );
+    } else {
+        drop(store);
+    }
 
     let spawn =
         |native: bool, grant: Option<u64>, open: Option<u64>, tools: &str, extras: &[&str]| {
@@ -448,28 +1063,25 @@ fn exercise_native_root_stdio(layout: Layout) {
                 .current_dir(&initial)
                 .env("AW_GIT", &executable)
                 .args(["rpc", "--agent-stdio", "--agent-actor-owner", "--state-dir"])
-                .arg(&state)
-                .args([
-                    "--session-id",
-                    &session,
-                    "--session-branch",
-                    &branch,
-                    "--config-file",
-                ])
-                .arg(&config_path)
-                .args([
-                    "--provider-profile",
-                    "llama",
-                    "--provider-base-url",
-                    &url,
-                    "--model-id",
-                    "fixture",
-                    "--security-allow-insecure-http",
-                    "--provider-timeout",
-                    "10",
-                    "--provider-idle-timeout",
-                    "10",
-                ]);
+                .arg(&state);
+            if linked || named {
+                command.args(["--session-id", &session, "--session-branch", &branch]);
+            } else {
+                command.args(["--agent-ref", &reference]);
+            }
+            command.arg("--config-file").arg(&config_path).args([
+                "--provider-profile",
+                "llama",
+                "--provider-base-url",
+                &url,
+                "--model-id",
+                "fixture",
+                "--security-allow-insecure-http",
+                "--provider-timeout",
+                "10",
+                "--provider-idle-timeout",
+                "10",
+            ]);
             if native {
                 command
                     .arg("--agent-native-source-root")
@@ -621,6 +1233,8 @@ fn exercise_native_root_stdio(layout: Layout) {
     let current = store.sandbox_get(&manager, &sandbox.canonical_ref).unwrap();
     assert!(current.rev > sandbox.rev);
     assert_eq!(current.sources, sandbox.sources);
+    let first_id = aw_store::queued_input_request_id(&session, "fixture-first");
+    let first_fact = store.actor_input_fact(&owner, &session, &first_id).unwrap();
     drop(store);
     // A new process cannot reuse stale approval revision or grant evidence.
     assert!(
@@ -641,10 +1255,39 @@ fn exercise_native_root_stdio(layout: Layout) {
         "read,write,batch",
         &[],
         &[
+            frame(
+                "original",
+                "actor_query",
+                json!({"operation":{
+                    "op":"query_input", "request_id":first_id
+                }}),
+            ),
+            frame(
+                "not-a-query",
+                "actor_query",
+                json!({"operation":{
+                    "op":"delete_queue", "request_id":"fixture-pending"
+                }}),
+            ),
             frame("resume-step", "actor_step", json!({})),
             frame("idle", "actor_step", json!({})),
         ],
     ));
+    let original = second
+        .iter()
+        .find(|event| event["id"] == "original")
+        .unwrap();
+    assert_eq!(original["type"], "response");
+    assert_eq!(
+        original["data"],
+        json!({
+            "kind":"input", "request_id":first_id,
+            "turn_id":first_fact.admission.turn_id, "state":"settled", "note":first_fact.note,
+        })
+    );
+    assert!(second
+        .iter()
+        .any(|event| event["id"] == "not-a-query" && event["type"] == "error"));
     assert_eq!(
         settled(&second, "resume-step")["result"]["outcome"],
         "completed",
@@ -692,16 +1335,7 @@ fn exercise_native_root_stdio(layout: Layout) {
         2
     );
     assert!(store.activate(&owner, &session, &branch).is_err());
-    if named {
-        provider.join().unwrap();
-        return;
-    }
-    approval["sandbox_rev"] = json!(
-        store
-            .sandbox_get(&manager, &sandbox.canonical_ref)
-            .unwrap()
-            .rev
-    );
+    approval["sandbox_rev"] = json!(after.rev);
     drop(store);
     fs::write(&approval_path, serde_json::to_vec(&approval).unwrap()).unwrap();
 
@@ -896,10 +1530,10 @@ fn exercise_native_root_stdio(layout: Layout) {
     let store_id = store.store_id().unwrap();
     let store_generation = store.local_process_info().unwrap().store_generation;
     drop(store);
-    let reconcile = |turn: u64| {
+    let reconcile = |command: &str, turn: u64| {
         Command::new(env!("CARGO_BIN_EXE_aw"))
             .env("AW_GIT", &executable)
-            .args(["native-turn-reconcile", "--state-dir"])
+            .args([command, "--state-dir"])
             .arg(&state)
             .arg(&reference)
             .arg(turn.to_string())
@@ -914,15 +1548,17 @@ fn exercise_native_root_stdio(layout: Layout) {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    assert!(!reconcile(99).status.success());
-    let result = disposition(reconcile(4));
+    let native = "native-turn-reconcile";
+    let source = "source-turn-reconcile";
+    assert!(!reconcile(native, 99).status.success());
+    let result = disposition(reconcile(native, 4));
     assert_eq!(result["source_effects"], 0);
     assert_eq!(result["unclaimed_no_start"], 0);
     assert_eq!(result["hazard_cleared"], false);
     assert_eq!(result["input"], "inspected");
     assert_eq!(result["queue"], "inspected");
     assert_eq!(result["changed"], true);
-    assert_eq!(disposition(reconcile(4))["changed"], false);
+    assert_eq!(disposition(reconcile(native, 4))["changed"], false);
     let store =
         SessionStore::open_with_sources(&state, registry.clone(), Default::default()).unwrap();
     assert_eq!(
@@ -1000,7 +1636,12 @@ fn exercise_native_root_stdio(layout: Layout) {
     // Stop the original process after a native read and write, while
     // the next provider attempt is in flight. The read is already
     // released; the write has original unresolved artifact custody.
-    let mut child = spawn(true, Some(4), None, "read,write", &[]);
+    let tools = if named {
+        "read,write,batch"
+    } else {
+        "read,write"
+    };
+    let mut child = spawn(true, Some(4), None, tools, &[]);
     let mut stdin = child.stdin.take().unwrap();
     for request in [
         frame(
@@ -1034,8 +1675,14 @@ fn exercise_native_root_stdio(layout: Layout) {
     assert!(stage.is_file());
     let store =
         SessionStore::open_with_sources(&state, registry.clone(), Default::default()).unwrap();
-    let source_set =
-        aw_store::SourceMutationSet::from_bindings(std::slice::from_ref(&binding)).unwrap();
+    // Even the read-only sibling remains fenced by the unresolved write.
+    let source_set = aw_store::SourceMutationSet::from_bindings(&bindings).unwrap();
+    if named {
+        let docs_only = aw_store::SourceMutationSet::from_bindings(&bindings[1..]).unwrap();
+        assert!(store
+            .acquire_source_mutation_barrier(&docs_only, "fixture:docs-in-use")
+            .is_err());
+    }
     assert!(store
         .acquire_source_mutation_barrier(&source_set, "fixture:before-native-recovery")
         .is_err());
@@ -1070,11 +1717,17 @@ fn exercise_native_root_stdio(layout: Layout) {
     let mut recover_config = json!({
         "version":1,"store_directory":state,"store_id":store_id,"store_generation":store_generation,
         "manager":manager,"agent":reference,"sandbox":sandbox.canonical_ref,"turn":5,"call":"write-recovery",
-        "base":repo,"base_identity":aw_platform::DirectoryIdentity::open(&repo).unwrap().identity().unwrap(),
+        "base":base,"base_identity":aw_platform::DirectoryIdentity::open(&base).unwrap().identity().unwrap(),
         "artifact_state_identity":aw_platform::DirectoryIdentity::open(&approvals).unwrap().identity().unwrap(),
         "repositories":[{"location":{"name":name,"repository":repo,"repository_identity":aw_platform::DirectoryIdentity::open(&repo).unwrap().identity().unwrap()},
             "binding_rev":current.sources[0].binding_rev,"access":"read_write"}]
     });
+    if named {
+        recover_config["repositories"].as_array_mut().unwrap().push(json!({
+            "location":{"name":"docs","repository":docs,"repository_identity":approval["directories"][1]["repository_identity"]},
+            "binding_rev":current.sources[1].binding_rev,"access":"read_only"
+        }));
+    }
     if linked {
         let identity = |path: &Path| {
             aw_platform::DirectoryIdentity::open(path)
@@ -1091,7 +1744,9 @@ fn exercise_native_root_stdio(layout: Layout) {
     }
     drop(store);
     // A read release cannot clear the unresolved write or its Run.
-    assert!(!reconcile(5).status.success());
+    for command in [native, source] {
+        assert!(!reconcile(command, 5).status.success());
+    }
     let store =
         SessionStore::open_with_sources(&state, registry.clone(), Default::default()).unwrap();
     assert_eq!(
@@ -1124,6 +1779,13 @@ fn exercise_native_root_stdio(layout: Layout) {
             .output()
             .unwrap()
     };
+    if named {
+        let mut partial = recover_config.clone();
+        partial["repositories"].as_array_mut().unwrap().pop();
+        fs::write(&recovery_path, serde_json::to_vec(&partial).unwrap()).unwrap();
+        assert!(!recover().status.success());
+        assert!(stage.is_file());
+    }
     // A Graph-node selector cannot reinterpret the original direct write.
     let mut wrong = recover_config.clone();
     wrong["version"] = json!(3);
@@ -1307,15 +1969,25 @@ fn exercise_native_root_stdio(layout: Layout) {
             .history
             .needs_reconciliation
     );
+    // Both commands select the same disposition; neither can take it
+    // from a live owner. Exercise each as first writer and as replay.
+    assert!(!reconcile(source, 5).status.success());
     drop(store);
-    let result = disposition(reconcile(5));
-    assert_eq!(result["source_effects"], 2);
-    assert_eq!(result["unclaimed_no_start"], 0);
+    let (first, second) = if named {
+        (native, source)
+    } else {
+        (source, native)
+    };
+    let result = disposition(reconcile(first, 5));
+    assert_eq!(result["source_effects"], if named { 3 } else { 2 });
+    assert_eq!(result["unclaimed_no_start"], u64::from(named));
     assert_eq!(result["hazard_cleared"], true);
     assert_eq!(result["input"], "inspected");
     assert_eq!(result["queue"], "inspected");
     assert_eq!(result["changed"], true);
-    let replay = disposition(reconcile(5));
+    let replay = disposition(reconcile(second, 5));
+    assert_eq!(replay["source_effects"], result["source_effects"]);
+    assert_eq!(replay["unclaimed_no_start"], result["unclaimed_no_start"]);
     assert_eq!(replay["changed"], false);
     assert_eq!(replay["hazard_cleared"], false);
     let store =
@@ -1388,13 +2060,19 @@ fn exercise_native_root_stdio(layout: Layout) {
     // The ordinary checkout already exercises a real durable source
     // claim. Reuse it to qualify private context transfer; linked Git
     // recovery has its own existing coverage.
-    if !linked {
+    if !linked && !named {
         context_transfer::exercise(&store, &owner, &session, &branch, &parent.id, &root);
     }
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
     assert_eq!(fs::read(git_dir.join("index")).unwrap(), index);
     assert_eq!(fs::read(common_dir.join("index")).unwrap(), backing_index);
-    assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"fixture data");
+    if named {
+        assert_eq!(fs::read(docs.join("tracked")).unwrap(), b"fixture data");
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"different data");
+        assert_eq!(fs::read(base.join("outside")).unwrap(), b"parent sentinel");
+    } else {
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"fixture data");
+    }
     if let Some(markers) = linked_markers {
         assert_eq!(fs::read(repo.join(".git")).unwrap(), markers[0]);
         assert_eq!(fs::read(git_dir.join("commondir")).unwrap(), markers[1]);
