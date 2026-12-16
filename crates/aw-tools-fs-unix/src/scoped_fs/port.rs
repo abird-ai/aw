@@ -516,21 +516,16 @@ impl Root {
         let name = cstring(&name)?;
         #[cfg(target_os = "linux")]
         {
-            let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-            // SAFETY: pinned parent + valid leaf; statx never follows link.
-            let result = unsafe {
-                libc::statx(
-                    dir.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                    libc::STATX_BASIC_STATS | libc::STATX_BTIME,
-                    stat.as_mut_ptr(),
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let stat = unsafe { stat.assume_init() };
+            use rustix::fs::{statx, AtFlags, StatxFlags, StatxTimestamp};
+
+            // The libc crate does not expose statx on all Linux targets (notably musl).
+            let stat = statx(
+                &dir,
+                name.as_c_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+                StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+            )
+            .map_err(io::Error::from)?;
             let kind = match stat.stx_mode as u32 & libc::S_IFMT {
                 libc::S_IFDIR => Kind::Dir,
                 libc::S_IFREG => Kind::File,
@@ -538,8 +533,13 @@ impl Root {
                 _ => Kind::Other,
             };
             self.require_single_link(kind == Kind::Dir, stat.stx_nlink)?;
-            let time = |part: libc::statx_timestamp| {
-                aw_tools::filesystem::system_time_from_unix(part.tv_sec, part.tv_nsec)
+            let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+            let time = |flag, part: StatxTimestamp| {
+                if mask.contains(flag) {
+                    aw_tools::filesystem::system_time_from_unix(part.tv_sec, part.tv_nsec)
+                } else {
+                    None
+                }
             };
             Ok(EntryMeta {
                 kind,
@@ -548,21 +548,9 @@ impl Root {
                 } else {
                     None
                 },
-                mtime: if stat.stx_mask & libc::STATX_MTIME != 0 {
-                    time(stat.stx_mtime)
-                } else {
-                    None
-                },
-                ctime: if stat.stx_mask & libc::STATX_CTIME != 0 {
-                    time(stat.stx_ctime)
-                } else {
-                    None
-                },
-                btime: if stat.stx_mask & libc::STATX_BTIME != 0 {
-                    time(stat.stx_btime)
-                } else {
-                    None
-                },
+                mtime: time(StatxFlags::MTIME, stat.stx_mtime),
+                ctime: time(StatxFlags::CTIME, stat.stx_ctime),
+                btime: time(StatxFlags::BTIME, stat.stx_btime),
                 mode: Some(stat.stx_mode as u32 & 0o7777),
             })
         }
@@ -1620,6 +1608,32 @@ mod publication_tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entry_metadata_keeps_the_leaf_and_its_timestamps() {
+        use aw_tools::filesystem::Kind;
+
+        let temp = Temp::new();
+        fs::write(temp.0.join("target"), b"payload").unwrap();
+        let link = temp.0.join("link");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let expected = fs::symlink_metadata(link).unwrap();
+        let meta = temp.root().entry_meta("link").unwrap();
+        assert_eq!(meta.kind, Kind::Symlink);
+        assert_eq!(meta.size, Some(expected.len()));
+        assert_eq!(meta.mtime, Some(expected.modified().unwrap()));
+        assert_eq!(
+            meta.ctime,
+            aw_tools::filesystem::system_time_from_unix(
+                expected.ctime(),
+                expected.ctime_nsec() as u32,
+            )
+        );
+        if let Ok(created) = expected.created() {
+            assert_eq!(meta.btime, Some(created));
         }
     }
 
