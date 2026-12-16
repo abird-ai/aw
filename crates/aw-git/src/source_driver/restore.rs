@@ -879,6 +879,21 @@ impl GitSourceDriver {
         Self::plan_restore_in(&repo, anchor, &location.target, prepare_id)
     }
 
+    /// Read-only check under the same complete approval as restore planning.
+    /// False means confirmed retention damage, not a location or policy error.
+    pub fn has_restore_retention(
+        &self,
+        location: &GitRestoreLocation,
+        anchor: &GitSourceAnchor,
+    ) -> Result<bool> {
+        let repo = self.approved_restore_origin(location, anchor)?;
+        check_fresh(&repo, &location.target)?;
+        Ok(matches!(
+            super::inspect_retained(&repo, anchor)?,
+            super::RetainedAnchor::Verified(_)
+        ))
+    }
+
     fn approved_restore_origin(
         &self,
         location: &GitRestoreLocation,

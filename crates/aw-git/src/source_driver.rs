@@ -684,24 +684,87 @@ fn release_exact_retention(repo: &Repository, anchor: &GitSourceAnchor) -> Resul
     Ok(())
 }
 
-fn verify_retained(repo: &Repository, anchor: &GitSourceAnchor) -> Result<Option<String>> {
+enum RetainedAnchor {
+    Verified(Option<String>),
+    Damaged,
+}
+
+fn inspect_retained(repo: &Repository, anchor: &GitSourceAnchor) -> Result<RetainedAnchor> {
     anchor.validate()?;
     repo.guard_local_content().map_err(git_error)?;
-    if repository_stamps(repo)?.0 != anchor.source_ref
-        || retained_commit(repo, &anchor.retention_ref())?.as_deref()
-            != Some(&anchor.captured_commit)
+    if repository_stamps(repo)?.0 != anchor.source_ref {
+        return Err(Error::Conflict("Git anchor belongs to another repository"));
+    }
+    let reference = anchor.retention_ref();
+    let Some(oid) = retained_commit(repo, &reference)? else {
+        // for-each-ref can omit a broken ref. Confirm absence with the
+        // same exact check as retirement, without releasing anything.
+        if retained_for_release(repo, &reference)?.is_some() {
+            return Err(Error::Conflict("Git retention lookup is inconsistent"));
+        }
+        return Ok(RetainedAnchor::Damaged);
+    };
+    if oid != anchor.captured_commit
+        || !retained_tree_present(repo, &anchor.captured_commit)?
+        || (anchor.is_dirty() && !retained_tree_present(repo, &anchor.base_commit)?)
     {
-        return Err(Error::Conflict(
+        return Ok(RetainedAnchor::Damaged);
+    }
+    let synthetic = anchor
+        .is_dirty()
+        .then(|| synthetic_identity(repo, anchor))
+        .transpose()?;
+    Ok(RetainedAnchor::Verified(synthetic))
+}
+
+fn verify_retained(repo: &Repository, anchor: &GitSourceAnchor) -> Result<Option<String>> {
+    match inspect_retained(repo, anchor)? {
+        RetainedAnchor::Verified(synthetic) => Ok(synthetic),
+        RetainedAnchor::Damaged => Err(Error::Conflict(
             "Git anchor retention is unavailable or changed",
-        ));
+        )),
     }
-    verify_commit_tree(repo, &anchor.captured_commit)?;
-    if anchor.is_dirty() {
-        verify_commit_tree(repo, &anchor.base_commit)?;
-        Ok(Some(synthetic_identity(repo, anchor)?))
-    } else {
-        Ok(None)
+}
+
+// Keep healthy checks quiet. On a failed object lookup/traversal only,
+// require an explicit missing OID before reporting damage. A timeout,
+// denied repository or inconclusive bounded diagnostic remains an error.
+fn retained_tree_present(repo: &Repository, commit: &str) -> Result<bool> {
+    let failure = match verify_commit_tree(repo, commit) {
+        Ok(()) => return Ok(true),
+        Err(error @ Error::Storage(_)) => error,
+        Err(error) => return Err(error),
+    };
+    let kind = run_os(
+        repo,
+        &["cat-file", "--batch-check=%(objecttype)"].map(OsString::from),
+        Some(format!("{commit}\n").as_bytes()),
+        None,
+    )?;
+    if kind == format!("{commit} missing\n").as_bytes() {
+        return Ok(false);
     }
+    if kind == b"commit\n" {
+        let objects = run(
+            repo,
+            &[
+                "rev-list",
+                "--no-walk",
+                "--objects",
+                "--no-object-names",
+                "--missing=print",
+                commit,
+            ],
+        )?;
+        if objects.split(|&b| b == b'\n').any(|line| {
+            line.strip_prefix(b"?")
+                .and_then(|oid| std::str::from_utf8(oid).ok())
+                .is_some_and(is_oid)
+        }) {
+            return Ok(false);
+        }
+    }
+    Err(failure)
 }
 
 fn synthetic_payload(tree: &str, base: &str, identity: &str) -> String {
