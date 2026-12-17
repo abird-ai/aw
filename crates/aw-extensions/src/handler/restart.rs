@@ -164,6 +164,9 @@ impl ProcessInstallation {
         for key in &self.members.callbacks.handlers {
             snapshot.event_handler_descriptor(key)?;
         }
+        if let Some(keys) = &self.members.inert {
+            keys.require(&snapshot)?;
+        }
         if !self.retired()? {
             return Err(Error::Conflict("selected callback process has not retired"));
         }
@@ -189,13 +192,15 @@ impl ProcessInstallation {
             options,
             Some(owner),
             &self.declarations,
+            |declarations| {
+                // Describe already matched every original declaration.
+                if declarations.len() != self.declarations.len() {
+                    return Err(Error::Denied("unexpected additional Process definitions"));
+                }
+                Ok(())
+            },
         )
         .await?;
-        // describe checks every selected declaration (including schemas and
-        // requested ports). It allows extras for mixed installs, not restarts.
-        if callbacks.len() != self.declarations.len() {
-            return Err(Error::Denied("unexpected additional Process definitions"));
-        }
         Self::publish(
             Offer {
                 extension,

@@ -468,7 +468,7 @@ async fn typed_action_page_size_never_enlarges_a_grant_or_skips_an_oversized_pag
             .invoke_typed::<Summary>(ctx(2), after(), &schema)
             .await,
         Err(aw_agent_core::Error::Denied(
-            "Action result schema differs from selection"
+            "callback result schema differs from selection"
         ))
     ));
     assert!(total.is_available());

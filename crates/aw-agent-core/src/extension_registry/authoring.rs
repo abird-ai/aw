@@ -483,7 +483,9 @@ impl ExtensionRegistry {
         expected: Option<u64>,
         change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<()>,
     ) -> Result<u64> {
-        Ok(self.change_exclusive(extension, expected, change)?.0)
+        Ok(self
+            .change_exclusive(extension, expected, change, || Ok(()))?
+            .0)
     }
 
     pub fn remove_action<A: Action>(

@@ -14,7 +14,7 @@ if [ "$2" = pair ]; then
     case "$root" in *'"role":"event_handler","id":"first"'*) ;; *) exit 1;; esac
     IFS= read -r second || exit 1
     case "$second" in *'"id":"h:3"'*'"role":"event_handler","id":"second"'*'"receipt":"ehr_'*) ;; *) exit 1;; esac
-    printf '%s\n' '{"v":3,"id":"h:3","ok":false,"error":"unknown_outcome"}'
+    printf '%s\n' '{"v":3,"id":"h:3","ok":true,"result":"received"}'
     IFS= read -r ignored
 fi
 if [ "$2" = mixed ]; then

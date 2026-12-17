@@ -9,7 +9,7 @@ use serde_json::Value;
 async fn receipt_and_typed_page_keep_independent_agent_grants() {
     let (store, actor, inbox) = event_source();
     let owner = PrincipalId::new("internal:fixture:meter-owner").unwrap();
-    let meter = create_agent(&store, &owner);
+    let meter = create_agent(&store, &owner, None);
     let meter_ref = meter.clone().try_into().unwrap();
     let principal = inbox.split_once("/p:").unwrap().0;
     let grant_view = |allow: bool| {

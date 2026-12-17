@@ -441,7 +441,16 @@ impl Request {
         }
         encoded_size(self, MAX_FRAME_BYTES - 1).map(|_| ())
     }
+
+    /// Validate the request once and borrow it for reply correlation.
+    pub fn checked(&self) -> Result<CheckedRequest<'_>> {
+        self.validate()?;
+        Ok(CheckedRequest(self))
+    }
 }
+
+/// Immutable wire validation, not a live invocation, deadline or grant.
+pub struct CheckedRequest<'a>(&'a Request);
 
 /// Fixed error codes never quote a contribution's private input. Unknown means
 /// inspect the original owner, never resend. Decoder errors and incomplete,
@@ -491,7 +500,18 @@ pub enum Answer {
 }
 impl Reply {
     pub fn decode_for(request: &Request, line: &[u8]) -> Result<Answer> {
-        request.validate()?;
+        request.checked()?.decode_reply(line)
+    }
+}
+
+impl<'a> CheckedRequest<'a> {
+    pub fn request(&self) -> &'a Request {
+        self.0
+    }
+
+    /// Decode a reply without revalidating the immutable original request.
+    pub fn decode_reply(&self, line: &[u8]) -> Result<Answer> {
+        let request = self.request();
         let reply: Reply<&serde_json::value::RawValue> = decode_line(line)?;
         if reply.v != ABI || reply.id != request.id {
             return Err(ValidationError("mismatched extension response"));

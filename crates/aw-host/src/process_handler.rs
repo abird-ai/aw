@@ -24,11 +24,10 @@ impl ProcessHandlerBinding {
     ) -> Result<(EventHandlerActivation, Self)> {
         let reader = registry.event_handlers().reader()?;
         let handler = reader.get(key)?;
-        if handler.retired()? {
-            return Err(Error::Unavailable("selected EventHandler process retired"));
-        }
         let (active, target) =
-            store.events_handler_attach_executor(&reader, key, authority, start)?;
+            store.events_handler_attach_executor_checked(&reader, key, authority, start, || {
+                require_live(&handler)
+            })?;
         Ok((
             active,
             Self {
@@ -43,28 +42,23 @@ impl ProcessHandlerBinding {
         &self.handler
     }
 
-    // A liveness observation is not a lease through dispatch. Never hold
-    // the Process connection while entering the Store.
     fn executor(&self) -> Result<&EventHandlerExecutor> {
-        let executor = self
-            .target
+        self.target
             .as_ref()
-            .ok_or(Error::Unavailable("EventHandler attachment consumed"))?;
-        if self.handler.retired()? {
-            return Err(Error::Unavailable("selected EventHandler process retired"));
-        }
-        Ok(executor)
+            .ok_or(Error::Unavailable("EventHandler attachment consumed"))
     }
 
     /// Poll as the service, not the Process. Release callback data separately.
     pub fn poll(&self, authority: &EventHandlerAuthority) -> Result<EventHandlerPoll> {
-        self.executor()?.poll(authority)
+        self.executor()?
+            .poll_checked(authority, || require_live(&self.handler))
     }
 
     /// A callback reply is not acceptance. ACK only the independently
     /// accepted receipt, without invoking the Process.
     pub fn ack(&self, authority: &EventHandlerAuthority, receipt: &str) -> Result<EventHandlerAck> {
-        self.executor()?.ack(authority, receipt)
+        self.executor()?
+            .ack_checked(authority, receipt, || require_live(&self.handler))
     }
 
     /// Explicitly stop durable delivery to this attachment, even if its Process is live.
@@ -113,4 +107,13 @@ impl ProcessHandlerBinding {
             .map(|target| target.suspend(authority))
             .transpose()
     }
+}
+
+// The Store calls this only to commit active work, not to record lag.
+// Nonblocking observation, not a lease through Store commit or dispatch.
+fn require_live(handler: &ProcessHandler) -> Result<()> {
+    if handler.retired()? {
+        return Err(Error::Unavailable("selected EventHandler process retired"));
+    }
+    Ok(())
 }

@@ -26,13 +26,13 @@ fn delivery(poll: EventHandlerPoll) -> Box<aw_store::EventHandlerDelivery> {
 fn event_source() -> (SessionStore, PrincipalId, String) {
     let store = SessionStore::in_memory().unwrap();
     let actor = PrincipalId::new("internal:fixture:process-handler").unwrap();
-    let agent = create_agent(&store, &actor);
+    let agent = create_agent(&store, &actor, None);
     (store, actor, agent)
 }
 
-fn create_agent(store: &SessionStore, actor: &PrincipalId) -> String {
+fn create_agent(store: &SessionStore, actor: &PrincipalId, workspace: Option<&str>) -> String {
     let (session, branch) = store
-        .create(
+        .create_in_workspace(
             actor,
             "events",
             SessionBinding {
@@ -43,6 +43,9 @@ fn create_agent(store: &SessionStore, actor: &PrincipalId) -> String {
                 model_hint: "model".into(),
                 destination_fingerprint: "0".repeat(64),
             },
+            None,
+            workspace,
+            None,
         )
         .unwrap();
     let b = store.agent_binding(actor, &session.id, &branch.id).unwrap();
@@ -73,8 +76,16 @@ fn review_options(manifest: &serde_json::Value, mode: &str) -> Options {
 
 #[tokio::test]
 async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_delivery() {
-    let (store, actor, agent) = event_source();
-    let selector = EventPattern::from(EventSubject::from_resource_ref(&agent, "#ready").unwrap());
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("internal:fixture:process-handler").unwrap();
+    let workspace = store.create_workspace(&actor, None, "review").unwrap();
+    let agent = create_agent(&store, &actor, Some(&workspace.id));
+    let (project, _) = agent.rsplit_once("/a:").unwrap();
+    let selector = EventPattern::parse_absolute(&format!(
+        "{}.a:*.e:#ready",
+        project.trim_start_matches('/').replace('/', ".")
+    ))
+    .unwrap();
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:process:review", 1).unwrap();
     let def = json!({"owner":"review","role":"event_handler","id":"indexer","revision":"r1","contract_version":2});
     let manifest = json!({"name":"review","revision":"v1","definitions":[{"definition":def,"input_schema":{"type":"object","required":["n","receipt"]},"result_schema":{"type":"string"},"requested_ports":[]}]});
@@ -324,17 +335,27 @@ async fn handler_loss_suspends_only_its_receipt_owner_and_reload_never_replays_d
     assert_eq!(poll(&binding), third);
     cancel.cancel();
     assert!(matches!(call.await, Err(Error::Cancelled)));
+    assert!(matches!(
+        binding.poll(&authority),
+        Err(Error::Unavailable("selected EventHandler process retired"))
+    ));
+    // A retired Process cannot take active delivery, but cannot hide a
+    // factual placement loss from the original attachment either.
+    store
+        .archive_workspace(&actor, None, &workspace.id)
+        .unwrap();
+    assert_eq!(binding.poll(&authority).unwrap(), EventHandlerPoll::Lagged);
     assert_eq!(
         binding
             .suspend_if_retired(&authority)
             .unwrap()
             .unwrap()
             .state,
-        EventHandlerState::Suspended
+        EventHandlerState::Lagged
     );
     assert_eq!(
         store.events_handler_poll(&definition, &authority).unwrap(),
-        EventHandlerPoll::Suspended
+        EventHandlerPoll::Lagged
     );
 }
 
@@ -922,26 +943,33 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
         setting: None,
     };
     let input = |i: usize| json!({"receipt":pending[i].receipt}).try_into().unwrap();
+    let text_schema = json!({"type":"string"}).try_into().unwrap();
+    let number_schema = json!({"type":"integer"}).try_into().unwrap();
+    assert!(matches!(
+        bindings[0]
+            .handler()
+            .invoke_typed::<u64>(ctx(), input(0), &number_schema)
+            .await,
+        Err(Error::Denied(
+            "callback result schema differs from selection"
+        ))
+    ));
     assert_eq!(
         bindings[0]
             .handler()
-            .invoke(ctx(), input(0))
+            .invoke_typed::<String>(ctx(), input(0), &text_schema)
             .await
             .unwrap()
-            .unwrap()
-            .get(),
+            .unwrap(),
         "received"
     );
-    let fault = bindings[1]
-        .handler()
-        .invoke(ctx(), input(1))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        serde_json::to_value(fault).unwrap(),
-        json!("unknown_outcome")
-    );
+    assert!(matches!(
+        bindings[1]
+            .handler()
+            .invoke_typed::<u64>(ctx(), input(1), &text_schema)
+            .await,
+        Err(Error::Protocol("callback result fails host decoding"))
+    ));
     assert!(bindings[0].handler().retired().unwrap());
     assert_eq!(
         bindings[0]
@@ -1004,7 +1032,7 @@ async fn two_handlers_share_process_loss_but_not_activation_receipts_or_resume()
         assert!(binding
             .ack(&authorities[i], &pending[1 - i].receipt)
             .is_err());
-        // The second result is uncertain. Do not run it again or ACK it.
+        // The second return could not be decoded. Do not run it again or ACK it.
         if i == 0 {
             assert!(
                 binding

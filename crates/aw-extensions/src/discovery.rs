@@ -14,7 +14,7 @@ pub async fn inspect_definitions(options: &Options) -> Result<Vec<Manifest>> {
     let specs = definition_specs(options)?;
     let mut offers = Vec::with_capacity(specs.len());
     for spec in specs {
-        let (_, manifest) = describe(&spec, &[], |_, _| ()).await?;
+        let (_, manifest) = describe(&spec, &[], |_| Ok(()), |_, _| ()).await?;
         offers.push(manifest);
     }
     Ok(offers)
@@ -44,6 +44,7 @@ fn compile(decl: &Declaration) -> Result<(jsonschema::Validator, jsonschema::Val
 pub(super) async fn describe(
     spec: &Spec,
     selected: &[Declaration],
+    check_offer: impl FnOnce(&[Declaration]) -> Result<()>,
     mut checked: impl FnMut(jsonschema::Validator, jsonschema::Validator),
 ) -> Result<(Io, Manifest)> {
     let request = Request {
@@ -94,20 +95,32 @@ pub(super) async fn describe(
             "extension manifest does not match selected ID/revision",
         ));
     }
-    for declaration in &manifest.definitions {
-        let (input, result) = match prepared.remove(&declaration.definition) {
-            Some((expected, validators)) if expected == declaration => validators,
-            Some(_) => {
-                return Err(Error::Denied(
-                    "Process declaration differs from host contract",
-                ))
+    // Match host contracts and the complete pin selection before compiling
+    // schemas from the child. Wire validation already excluded duplicate IDs.
+    let declarations = &manifest.definitions;
+    if !prepared.is_empty() {
+        let mut matched = 0;
+        for declaration in declarations {
+            if let Some((expected, _)) = prepared.get(&declaration.definition) {
+                if *expected != declaration {
+                    return Err(Error::Denied(
+                        "Process declaration differs from host contract",
+                    ));
+                }
+                matched += 1;
             }
+        }
+        if matched != prepared.len() {
+            return Err(Error::Denied("selected Process declaration missing"));
+        }
+    }
+    check_offer(declarations)?;
+    for declaration in declarations {
+        let (input, result) = match prepared.remove(&declaration.definition) {
+            Some((_, validators)) => validators,
             None => compile(declaration)?,
         };
         checked(input, result);
-    }
-    if !prepared.is_empty() {
-        return Err(Error::Denied("selected Process declaration missing"));
     }
     if Instant::now() >= deadline {
         return Err(Error::Timeout);

@@ -338,8 +338,15 @@ async fn typed_declarations_and_executable_members_share_one_publication(
             .event_type::<Greeted>("greeted", event.component_version().unwrap().clone())
     })?;
     assert_ne!(event, replacement);
+    // A stale host key must fail before looking at the candidate launcher.
+    let unlaunchable = Options {
+        processes: vec![concat!("greeter=", env!("CARGO_MANIFEST_DIR")).into()],
+        ..opts
+    };
     assert!(matches!(
-        fresh.restart(&mut registry, revision, &opts, None).await,
+        fresh
+            .restart(&mut registry, revision, &unlaunchable, None)
+            .await,
         Err(Error::Denied("EventType handle is stale"))
     ));
     assert_eq!(registry.revision()?, revision);
@@ -619,9 +626,19 @@ async fn exact_action_only_selection_compares_every_member_before_publication() 
     let pins = [pin("plain"), pin("read")]; // reverse of the peer's offer
     let install = |pins| install_process_callback_set(&registry, 0, &opts, pins, &[]);
     assert!(matches!(install(&[]).await, Err(Error::Denied(_))));
+    let mut invalid = opts.clone();
+    let mut manifest: Value =
+        serde_json::from_str(invalid.child_args[1].strip_prefix("demo=").unwrap()).unwrap();
+    // The peer's unselected Action has a wire-valid but uncompilable schema.
+    manifest["definitions"][0]["input_schema"] = json!({"properties":[]});
+    invalid.child_args[1] = format!("demo={manifest}");
     assert!(matches!(
-        install(&pins[..1]).await,
+        install_process_callback_set(&registry, 0, &invalid, &pins[..1], &[]).await,
         Err(Error::Denied("offer differs from selected callbacks"))
+    ));
+    assert!(matches!(
+        install_process_callback_set(&registry, 0, &invalid, &pins, &[]).await,
+        Err(Error::Denied("extension JSON Schema invalid/unresolvable"))
     ));
     // Same package revision and member names, different member contract.
     let changed = [
@@ -710,7 +727,7 @@ async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the
                 &input(json!({"type":"string"}))
             )
             .await,
-        Err(Error::Protocol("Action result fails host decoding"))
+        Err(Error::Protocol("callback result fails host decoding"))
     ));
     assert!(!mismatch[1].is_available());
     for (mode, limit) in [
@@ -1131,6 +1148,7 @@ async fn busy_process_refuses_reentry_and_inflight_cancellation_retires_all_its_
     let running = actions[0].run(ctx(&cancel, None), input("wait"));
     tokio::pin!(running);
     tokio::select! { biased; _ = &mut running => panic!("peer should withhold the reply"), () = std::future::ready(()) => () }
+    assert!(actions[1].is_available(), "a busy peer is not retired");
     assert!(matches!(
         actions[1].run(ctx(&cancel, None), input("read")).await,
         Err(Error::Conflict("callback process is busy"))

@@ -207,6 +207,19 @@ impl ExtensionRegistry {
         expected_revision: Option<u64>,
         register: impl FnOnce(&mut ExtensionRegistration<'_>) -> Result<R>,
     ) -> Result<R> {
+        self.register_checked(extension, expected_revision, register, || Ok(()))
+    }
+
+    /// As `register`, with a trusted host check after validation and the
+    /// exact-base comparison, before the swap. `check` runs under the registry
+    /// writer lock: it must not block, reenter or execute author code.
+    pub fn register_checked<R>(
+        &self,
+        extension: &str,
+        expected_revision: Option<u64>,
+        register: impl FnOnce(&mut ExtensionRegistration<'_>) -> Result<R>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<R> {
         let stage = stage_extension(
             &self.owner,
             &self.identity,
@@ -214,7 +227,9 @@ impl ExtensionRegistry {
             expected_revision,
             |edit| register(edit.registration()),
         )?;
-        self.owner.publish(stage).map(|(_, result)| result)
+        self.owner
+            .publish_checked(stage, check)
+            .map(|(_, result)| result)
     }
 
     /// Publish one host-selected removal or reload at an exact root generation.
@@ -227,7 +242,18 @@ impl ExtensionRegistry {
         expected: u64,
         change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
     ) -> Result<(u64, R)> {
-        self.change_exclusive(extension, Some(expected), change)
+        self.update_checked(extension, expected, change, || Ok(()))
+    }
+
+    /// As `update`, with the same pre-publication check as `register_checked`.
+    pub fn update_checked<R>(
+        &mut self,
+        extension: &str,
+        expected: u64,
+        change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<(u64, R)> {
+        self.change_exclusive(extension, Some(expected), change, check)
     }
 
     fn change_exclusive<R>(
@@ -235,12 +261,13 @@ impl ExtensionRegistry {
         extension: &str,
         expected: Option<u64>,
         change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
+        check: impl FnOnce() -> Result<()>,
     ) -> Result<(u64, R)> {
         let owner = Arc::get_mut(&mut self.owner)
             .ok_or(Error::Conflict("registry still has owners or readers"))?;
         owner.reclaim_inactive()?;
         let stage = stage_extension(owner, &self.identity, extension, expected, change)?;
-        owner.withdraw(stage)
+        owner.withdraw_checked(stage, check)
     }
 
     /// Own one coherent version for all typed lookups in a composition.
@@ -927,19 +954,25 @@ mod tests {
         // wins its own publication; final root CAS refuses the stale successor.
         let concurrent = root.clone();
         let before = root.revision().unwrap();
-        assert!(root
-            .register("racing", Some(before), |registration| {
-                registration.event_type::<u64>("candidate", 1)?;
-                concurrent.event_handlers().register(
-                    "other",
-                    "handler",
-                    "#fixture_accepted",
-                    1,
-                    Handler(8),
-                )?;
-                Ok(())
-            })
-            .is_err());
+        assert!(matches!(
+            root.register_checked(
+                "racing",
+                Some(before),
+                |registration| {
+                    registration.event_type::<u64>("candidate", 1)?;
+                    concurrent.event_handlers().register(
+                        "other",
+                        "handler",
+                        "#fixture_accepted",
+                        1,
+                        Handler(8),
+                    )?;
+                    Ok(())
+                },
+                || panic!("a stale stage cannot run its commit check"),
+            ),
+            Err(Error::Conflict(_))
+        ));
         assert_eq!(root.revision().unwrap(), before + 1);
         assert_eq!(root.event_types().revision().unwrap(), 2);
 

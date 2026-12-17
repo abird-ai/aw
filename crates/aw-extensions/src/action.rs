@@ -1,53 +1,23 @@
-//! Explicit installation of an Action-only offer in the original native registry.
-use super::{
-    callback::{prepare_callbacks, Callback},
-    Error, Options, ProcessInvocation, Result, ScopedProcessInvocation,
-};
+//! Typed Process Action registration and invocation.
+use super::{callback::Callback, Error, ProcessInvocation, Result, ScopedProcessInvocation};
 #[cfg(feature = "native-ui")]
 use aw_agent_core::{extension_registry::authoring::ui::Interaction, PrincipalId};
 use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
-    ComponentVersion, ExtensionRegistration, ExtensionRegistry,
+    ComponentVersion, ExtensionRegistration,
 };
 #[cfg(feature = "native-ui")]
 use aw_control::process_extension::Token;
-use aw_control::process_extension::{Body, Fault, Port, Role};
+use aw_control::process_extension::{Body, Fault, Port};
 use std::sync::Arc;
 
 pub type ActionInvocation<'a> = ProcessInvocation<'a>;
 pub struct ProcessAction(Callback);
 
-/// Install the entire Action-only offer in the caller's original registry. A
-/// mixed offer is inspectable but never partially installed by this operation.
-pub async fn install_process_actions(
-    registry: &ExtensionRegistry,
-    expected_revision: u64,
-    options: &Options,
-) -> Result<Vec<ActionHandle<ProcessAction>>> {
-    let (owner, callbacks) =
-        prepare_callbacks(registry, expected_revision, options, None, &[]).await?;
-    if callbacks.is_empty()
-        || callbacks
-            .iter()
-            .any(|c| c.definition().role != Role::Action)
-    {
-        return Err(Error::Denied(
-            "Action installation needs an Action-only offer",
-        ));
-    }
-    registry.register(&owner.id, Some(expected_revision), |stage| {
-        callbacks
-            .into_iter()
-            .map(|callback| stage_action(stage, callback))
-            .collect()
-    })
-}
-
 pub(super) fn stage_action(
     stage: &mut ExtensionRegistration<'_>,
     callback: Callback,
 ) -> Result<ActionHandle<ProcessAction>> {
-    callback.require_available()?;
     let action = Arc::new(ProcessAction(callback));
     let def = action.0.definition();
     stage.action(
@@ -87,15 +57,7 @@ impl ProcessAction {
         input: Body,
         result_schema: &Body,
     ) -> Result<std::result::Result<T, Fault>> {
-        if self.0.declaration().result_schema != *result_schema {
-            return Err(Error::Denied("Action result schema differs from selection"));
-        }
-        self.0
-            .invoke_inner(ctx.into(), input, None, |body| {
-                serde_json::from_value(body.into_value())
-                    .map_err(|_| Error::Protocol("Action result fails host decoding"))
-            })
-            .await
+        self.0.invoke_typed(ctx.into(), input, result_schema).await
     }
 
     /// Lend one lazy stop request to this standalone Action. The trusted

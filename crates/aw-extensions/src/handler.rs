@@ -1,4 +1,4 @@
-//! Executable Handler publication, not selector authority, durable activation or ACK.
+//! Shared Process offer publication, not callback authority or durable activation.
 mod restart;
 pub use restart::ProcessInstallation;
 
@@ -27,6 +27,23 @@ use std::{
 };
 
 pub struct ProcessHandler(Callback);
+
+/// Install the entire Action-only offer in the caller's original registry. A
+/// mixed offer is inspectable but never partially installed by this operation.
+pub async fn install_process_actions(
+    registry: &ExtensionRegistry,
+    expected_revision: u64,
+    options: &Options,
+) -> Result<Vec<ActionHandle<ProcessAction>>> {
+    let (members, ()) = Offer::action_only(registry, expected_revision, options)
+        .await?
+        .publish(
+            Target::Install(registry, &[]),
+            expected_revision,
+            |_| Ok(()),
+        )?;
+    Ok(members.callbacks.actions)
+}
 
 /// Install one exact Handler-only offer. The host supplies its selector and durable
 /// delivery schema; neither is inferred from the child's requested ports or interface version.
@@ -179,6 +196,40 @@ struct Offer<'a> {
     epoch: Option<NonZeroU64>,
 }
 
+impl Offer<'static> {
+    async fn action_only(
+        registry: &ExtensionRegistry,
+        expected_revision: u64,
+        options: &Options,
+    ) -> Result<Self> {
+        let (extension, callbacks) = prepare_callbacks(
+            registry,
+            expected_revision,
+            options,
+            None,
+            &[],
+            |declarations| {
+                if declarations.is_empty()
+                    || declarations
+                        .iter()
+                        .any(|d| d.definition.role != Role::Action)
+                {
+                    return Err(Error::Denied(
+                        "Action installation needs an Action-only offer",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(Self {
+            extension,
+            callbacks,
+            epoch: None,
+        })
+    }
+}
+
 async fn select_offer<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
@@ -285,17 +336,19 @@ async fn select_offer<'a>(
         options,
         Some(owner),
         definitions,
+        |declarations| {
+            if declarations.len() != wanted.len()
+                || declarations.iter().any(|d| {
+                    let pin = &d.definition;
+                    wanted.get(&(pin.role, &pin.id)).copied() != Some(pin)
+                })
+            {
+                return Err(Error::Denied("offer differs from selected callbacks"));
+            }
+            Ok(())
+        },
     )
     .await?;
-    let mismatch = || Error::Denied("offer differs from selected callbacks");
-    if callbacks.len() != wanted.len()
-        || callbacks.iter().any(|c| {
-            let pin = c.definition();
-            wanted.remove(&(pin.role, &pin.id)) != Some(pin)
-        })
-    {
-        return Err(mismatch());
-    }
 
     Ok(Offer {
         extension: Package {
@@ -353,23 +406,11 @@ impl Offer<'_> {
             callbacks,
             epoch,
         } = self;
-        // Restart already verified the entire original declaration set.
-        // Keep the exact host keys, not just equal schemas or local IDs.
-        // The root CAS below fences this snapshot through publication.
+        // Restart preflight checked the exact host keys at this root revision.
+        // The candidate matched the original declarations and the update
+        // below fences the revision through publication.
         let retained = match &target {
-            Target::Restart(registry, original) => original
-                .members()
-                .inert
-                .as_ref()
-                .map(|keys| {
-                    let count = callbacks
-                        .iter()
-                        .filter(|c| !c.definition().role.callable())
-                        .count();
-                    keys.require(&registry.snapshot()?, count)?;
-                    Ok::<_, Error>(keys.clone())
-                })
-                .transpose()?,
+            Target::Restart(_, original) => original.members().inert.clone(),
             Target::Install(..) => None,
         };
         let mut pending = Vec::new();
@@ -379,6 +420,7 @@ impl Offer<'_> {
         let mut selected_views = Vec::new();
         let mut selected_actions = Vec::new();
         let mut selected_handlers = Vec::new();
+        let mut peer = None;
         for callback in callbacks {
             let role = callback.definition().role;
             if !role.callable() {
@@ -389,7 +431,10 @@ impl Offer<'_> {
                 }
                 continue;
             }
-            callback.require_available()?;
+            if peer.is_none() {
+                callback.require_available()?;
+                peer = Some(callback.client.clone());
+            }
             let def = callback.definition();
             match def.role {
                 Role::Tool => {
@@ -436,7 +481,6 @@ impl Offer<'_> {
                     .push(stage_action(stage, callback)?);
             }
             for (c, pattern, schema) in selected_handlers {
-                c.require_available()?;
                 let pin = c.definition().clone();
                 installed
                     .callbacks
@@ -458,49 +502,70 @@ impl Offer<'_> {
             let (keys, _) = ProcessDefinitions::publish(stage, pending, register, false)?;
             Ok((installed, keys))
         };
+        let require_peer = || {
+            let Some(peer) = &peer else { return Ok(()) };
+            // This provisional peer is not dispatchable yet. Check once at
+            // the original registry commit, without waiting or doing teardown
+            // under the writer. Refusal drops the candidate outside the lock.
+            let unavailable = || Error::Unavailable("selected callback process unavailable");
+            let mut slot = peer.io.try_lock().map_err(|_| unavailable())?;
+            let io = slot.as_mut().ok_or_else(unavailable)?;
+            if !io.usable(None)? {
+                return Err(unavailable());
+            }
+            Ok(())
+        };
         match target {
-            Target::Install(registry, _) => {
-                registry.register(&extension, Some(expected_revision), |stage| {
+            Target::Install(registry, _) => registry.register_checked(
+                &extension,
+                Some(expected_revision),
+                |stage| {
                     let tools = prepared
                         .into_iter()
                         .map(|(_, tool)| stage.tool(tool))
                         .collect::<Result<_>>()?;
                     publish(stage, tools)
-                })
-            }
+                },
+                require_peer,
+            ),
             Target::Restart(registry, original) => registry
-                .update(&extension, expected_revision, |edit| {
-                    #[cfg(feature = "native-ui")]
-                    if let Some(status) = original.status() {
-                        edit.remove_ui(status.key())?;
-                    }
-                    let previous = original.members();
-                    for key in &previous.hooks {
-                        edit.remove_hook(key)?;
-                    }
-                    for key in &previous.agent_views {
-                        edit.remove_view(key)?;
-                    }
-                    for key in &previous.callbacks.actions {
-                        edit.remove_action(key)?;
-                    }
-                    for key in &previous.callbacks.handlers {
-                        edit.remove_event_handler(key)?;
-                    }
-                    let tools = prepared
-                        .into_iter()
-                        .map(|(pin, tool)| {
-                            let name = model_name(&pin)?;
-                            let key = previous
-                                .tools
-                                .iter()
-                                .find(|key| key.name() == name)
-                                .ok_or(Error::Denied("missing original Process Tool"))?;
-                            edit.replace_tool(key, tool)
-                        })
-                        .collect::<Result<_>>()?;
-                    publish(edit.registration(), tools)
-                })
+                .update_checked(
+                    &extension,
+                    expected_revision,
+                    |edit| {
+                        #[cfg(feature = "native-ui")]
+                        if let Some(status) = original.status() {
+                            edit.remove_ui(status.key())?;
+                        }
+                        let previous = original.members();
+                        for key in &previous.hooks {
+                            edit.remove_hook(key)?;
+                        }
+                        for key in &previous.agent_views {
+                            edit.remove_view(key)?;
+                        }
+                        for key in &previous.callbacks.actions {
+                            edit.remove_action(key)?;
+                        }
+                        for key in &previous.callbacks.handlers {
+                            edit.remove_event_handler(key)?;
+                        }
+                        let tools = prepared
+                            .into_iter()
+                            .map(|(pin, tool)| {
+                                let name = model_name(&pin)?;
+                                let key = previous
+                                    .tools
+                                    .iter()
+                                    .find(|key| key.name() == name)
+                                    .ok_or(Error::Denied("missing original Process Tool"))?;
+                                edit.replace_tool(key, tool)
+                            })
+                            .collect::<Result<_>>()?;
+                        publish(edit.registration(), tools)
+                    },
+                    require_peer,
+                )
                 .map(|(_, result)| result),
         }
     }
@@ -527,5 +592,67 @@ impl ProcessHandler {
         released: Body,
     ) -> Result<std::result::Result<Body, Fault>> {
         self.0.invoke(ctx.into(), released).await
+    }
+
+    /// Check the exact approved result schema before releasing input and
+    /// decode under the original Process dispatch. A codec mismatch retires
+    /// the connection. Neither a typed return nor an error advances a receipt.
+    pub async fn invoke_typed<'a, T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: impl Into<ScopedProcessInvocation<'a>>,
+        released: Body,
+        result_schema: &Body,
+    ) -> Result<std::result::Result<T, Fault>> {
+        self.0
+            .invoke_typed(ctx.into(), released, result_schema)
+            .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use aw_control::process_extension::Token;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn peer_retirement_during_staging_aborts_offer_publication() -> Result<()> {
+        let pin = DefinitionRef {
+            owner: Token::new("demo").unwrap(),
+            role: Role::Action,
+            id: Token::new("plain").unwrap(),
+            revision: Token::new("r1").unwrap(),
+            contract_version: NonZeroU32::MIN,
+        };
+        let manifest = json!({"name":"demo", "revision":"v1", "definitions":[{
+            "definition": &pin,
+            "input_schema": {"type":"string"},
+            "result_schema": {"type":"string"},
+            "requested_ports": [],
+        }]});
+        let options = Options {
+            abi: Some(3),
+            processes: vec!["demo=/bin/sh".into()],
+            pins: vec!["demo=v1".into()],
+            child_args: vec![
+                concat!("demo=", env!("CARGO_MANIFEST_DIR"), "/tests/action_peer.sh").into(),
+                format!("demo={manifest}"),
+            ],
+            ..Default::default()
+        };
+        let registry = ExtensionRegistry::new();
+        let offer = Offer::action_only(&registry, 0, &options).await?;
+        let peer = offer.callbacks[0].client.clone();
+        let result = offer.publish(Target::Install(&registry, &[]), 0, |_| {
+            // Drop the real connection after staging the executable, but before CAS.
+            assert!(peer.io.try_lock().unwrap().take().is_some());
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Unavailable("selected callback process unavailable"))
+        ));
+        assert_eq!(registry.revision()?, 0);
+        Ok(())
     }
 }

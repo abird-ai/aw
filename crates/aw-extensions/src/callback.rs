@@ -3,8 +3,8 @@ mod limits;
 use super::{discovery, model_read::Models, Client, Error, Io, Options, Result};
 use aw_agent_core::{CancellationToken, ExtensionRegistry, PrincipalId};
 use aw_control::process_extension::{
-    self as wire, Answer, Body, Budget, Call, Declaration, Fault, HostCall, Invoke, Port, PortCall,
-    PublicSetting, Reply, Request, SettingsGetReply, Token,
+    self as wire, Answer, Body, Budget, Call, CheckedRequest, Declaration, Fault, HostCall, Invoke,
+    Port, PortCall, PublicSetting, Reply, Request, SettingsGetReply, Token,
 };
 use limits::Frame;
 use std::{
@@ -112,6 +112,7 @@ pub(super) async fn prepare_callbacks(
     options: &Options,
     selected_owner: Option<&Token>,
     definitions: &[Declaration],
+    check_offer: impl FnOnce(&[Declaration]) -> Result<()>,
 ) -> Result<(Package<'static>, Vec<Callback>)> {
     let mut specs = discovery::definition_specs(options)?;
     if specs.len() != 1 {
@@ -131,7 +132,7 @@ pub(super) async fn prepare_callbacks(
         return Err(Error::Conflict("stale callback installation revision"));
     }
     let mut schemas = Vec::new();
-    let (io, manifest) = discovery::describe(&spec, definitions, |input, result| {
+    let (io, manifest) = discovery::describe(&spec, definitions, check_offer, |input, result| {
         schemas.push((input, result))
     })
     .await?;
@@ -190,6 +191,24 @@ impl Callback {
         self.invoke_inner(call, input, None, Ok).await
     }
 
+    pub(super) async fn invoke_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        call: ScopedProcessInvocation<'_>,
+        input: Body,
+        result_schema: &Body,
+    ) -> Result<std::result::Result<T, Fault>> {
+        if self.declaration.result_schema != *result_schema {
+            return Err(Error::Denied(
+                "callback result schema differs from selection",
+            ));
+        }
+        self.invoke_inner(call, input, None, |body| {
+            serde_json::from_value(body.into_value())
+                .map_err(|_| Error::Protocol("callback result fails host decoding"))
+        })
+        .await
+    }
+
     pub(super) async fn invoke_inner<T>(
         &self,
         mut call: ScopedProcessInvocation<'_>,
@@ -235,7 +254,6 @@ impl Callback {
         if remaining > 600_000 {
             return Err(Error::Limit("invalid callback invocation budget"));
         }
-        self.client.check_live(&mut slot)?;
         if !self.accepts(input.get()) {
             return Err(Error::Denied("callback input fails selected schema"));
         }
@@ -259,35 +277,41 @@ impl Callback {
                 input,
             })),
         };
-        request
-            .validate()
+        let request = request
+            .checked()
             .map_err(|_| Error::Limit("invalid or oversized callback request"))?;
-        let bytes = discovery::frame(&request)?;
-        frame.available()?;
-        let mut sent = self.client.dispatch(&mut slot, id, ctx.deadline)?;
-        let io = sent.connection()?;
+        let bytes = discovery::frame(request.request())?;
         let deadline = ctx.deadline;
         let cancel = ctx.cancellation;
-        let drive = frame.run(self.drive(io, call, &request, bytes, read));
-        let answer = tokio::select! { biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            answer = timeout_at(deadline, drive) => answer.map_err(|_| Error::Timeout)??,
+        let exchange = async {
+            // An already cancelled or expired preparation has not handed off
+            // the frame. Leave both the request ID and the peer intact.
+            frame.available()?;
+            let mut sent = self.client.dispatch(&mut slot, id, deadline)?;
+            let io = sent.connection()?;
+            let answer = frame
+                .run(self.drive(io, call, request, bytes, read))
+                .await?;
+            let answer = match answer {
+                Ok(body) => Ok(decode(body)?),
+                Err(fault) => Err(fault),
+            };
+            frame.available()?;
+            // Preserve a correlated unknown outcome for inspection, but do not
+            // admit another callback on the uncertain connection.
+            sent.finished = !matches!(answer, Err(Fault::UnknownOutcome));
+            Ok(answer)
         };
-        let answer = match answer {
-            Ok(body) => Ok(decode(body)?),
-            Err(fault) => Err(fault),
-        };
-        frame.available()?;
-        // Preserve a correlated unknown outcome for inspection, but do not
-        // admit another callback on the uncertain connection.
-        sent.finished = !matches!(answer, Err(Fault::UnknownOutcome));
-        Ok(answer)
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            answer = timeout_at(deadline, exchange) => answer.map_err(|_| Error::Timeout)?,
+        }
     }
     async fn drive(
         &self,
         io: &mut Io,
         call: ScopedProcessInvocation<'_>,
-        root: &Request,
+        root: CheckedRequest<'_>,
         mut frame: Vec<u8>,
         mut read: Option<Box<super::tool_call::ReadCall<'_, '_>>>,
     ) -> Result<std::result::Result<Body, Fault>> {
@@ -304,7 +328,7 @@ impl Callback {
             mut publication,
             ..
         } = call;
-        let Call::Host(HostCall::Invoke(invoke)) = &root.call else {
+        let Call::Host(HostCall::Invoke(invoke)) = &root.request().call else {
             unreachable!()
         };
         let mut seen = BTreeSet::new();
@@ -317,8 +341,9 @@ impl Callback {
             }
             let header: Header = serde_json::from_slice(&line)
                 .map_err(|_| Error::Protocol("invalid callback frame"))?;
-            if header.id == root.id {
-                return match Reply::decode_for(root, &line)
+            if header.id == root.request().id {
+                return match root
+                    .decode_reply(&line)
                     .map_err(|_| Error::Protocol("invalid callback reply"))?
                 {
                     Answer::Returned(body) if self.result.is_valid(body.get()) => Ok(Ok(body)),

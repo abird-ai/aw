@@ -77,10 +77,7 @@ type Check = Box<dyn Fn(&ExtensionRegistrySnapshot) -> Result<()> + Send + Sync>
 pub(super) struct InertKeys(Arc<[Check]>);
 
 impl InertKeys {
-    pub(super) fn require(&self, snapshot: &ExtensionRegistrySnapshot, count: usize) -> Result<()> {
-        if self.0.len() != count {
-            return Err(Error::Denied("incomplete retained Process definitions"));
-        }
+    pub(super) fn require(&self, snapshot: &ExtensionRegistrySnapshot) -> Result<()> {
         self.0.iter().try_for_each(|check| check(snapshot))
     }
 }

@@ -164,13 +164,45 @@ impl EventHandlerExecutor {
     pub fn poll(&self, authority: &EventHandlerAuthority) -> Result<EventHandlerPoll> {
         self.target
             .store()?
-            .poll_handler(Delivery::Attached(self), authority)
+            .poll_handler(Delivery::Attached(self, None), authority)
+    }
+
+    /// As with `poll`, with a nonwaiting host readiness check at active commit.
+    /// The check must not call user code or reenter the Store or registry.
+    pub fn poll_checked(
+        &self,
+        authority: &EventHandlerAuthority,
+        check_ready: impl Fn() -> Result<()>,
+    ) -> Result<EventHandlerPoll> {
+        self.target
+            .store()?
+            .poll_handler(Delivery::Attached(self, Some(&check_ready)), authority)
     }
 
     /// Explicitly settle this receipt after independent acceptance of the Event.
     pub fn ack(&self, authority: &EventHandlerAuthority, receipt: &str) -> Result<EventHandlerAck> {
+        self.ack_with_readiness(authority, receipt, None)
+    }
+
+    /// As with `ack`, with the same readiness check as `poll_checked`.
+    /// A refusal leaves the pending receipt in place.
+    pub fn ack_checked(
+        &self,
+        authority: &EventHandlerAuthority,
+        receipt: &str,
+        check_ready: impl Fn() -> Result<()>,
+    ) -> Result<EventHandlerAck> {
+        self.ack_with_readiness(authority, receipt, Some(&check_ready))
+    }
+
+    fn ack_with_readiness(
+        &self,
+        authority: &EventHandlerAuthority,
+        receipt: &str,
+        check_ready: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<EventHandlerAck> {
         self.target.store()?.ack_if_retained(
-            Delivery::Attached(self),
+            Delivery::Attached(self, check_ready),
             authority,
             receipt,
             event_retention::expired_now,
@@ -186,14 +218,14 @@ impl EventHandlerExecutor {
 #[derive(Clone, Copy)]
 enum Delivery<'a> {
     Administrative(&'a EventHandlerDescriptor),
-    Attached(&'a EventHandlerExecutor),
+    Attached(&'a EventHandlerExecutor, Option<&'a dyn Fn() -> Result<()>>),
 }
 
 impl<'a> Delivery<'a> {
     fn definition(self) -> &'a EventHandlerDescriptor {
         match self {
             Self::Administrative(definition) => definition,
-            Self::Attached(executor) => &executor.target.definition,
+            Self::Attached(executor, _) => &executor.target.definition,
         }
     }
 
@@ -208,7 +240,7 @@ impl<'a> Delivery<'a> {
         require_definition(&current, definition)?;
         require_authority(&current, authority)?;
         let scope = StoreScope::load(tx)?;
-        if let Self::Attached(executor) = self {
+        if let Self::Attached(executor, _) = self {
             if scope != executor.target.scope || !executor.target.matches_activation(&current) {
                 return Err(Error::Conflict("EventHandler executor activation changed"));
             }
@@ -216,15 +248,23 @@ impl<'a> Delivery<'a> {
         Ok((current, scope))
     }
 
-    // Include factual replies and progress without a delivery. A lost
-    // registration must leave the scan, lag state and pending receipt intact.
-    fn commit(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
-        let commit = || db(tx.commit());
+    // Registration still fences factual replies and lag. Readiness only
+    // gates active delivery/progress, not a factual change to Lagged.
+    fn commit(self, tx: rusqlite::Transaction<'_>, state: EventHandlerState) -> Result<()> {
         match self {
-            Self::Administrative(_) => commit(),
-            Self::Attached(executor) => executor
-                .registration
-                .try_while_registered(self.definition(), commit),
+            Self::Administrative(_) => db(tx.commit()),
+            Self::Attached(executor, check_ready) => {
+                executor
+                    .registration
+                    .try_while_registered(self.definition(), || {
+                        if let Some(check) =
+                            check_ready.filter(|_| state == EventHandlerState::Active)
+                        {
+                            check()?;
+                        }
+                        db(tx.commit())
+                    })
+            }
         }
     }
 }
@@ -295,7 +335,7 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<EventHandlerActivation> {
-        self.activate_handler(definition, authority, start, false, |tx| db(tx.commit()))
+        self.activate_handler(definition, authority, start, false, |tx, _| db(tx.commit()))
             .map(|(activation, _)| activation)
     }
 
@@ -309,11 +349,32 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<(EventHandlerActivation, EventHandlerExecutor)> {
+        self.events_handler_attach_executor_checked(registry, key, authority, start, || Ok(()))
+    }
+
+    /// As with `events_handler_attach_executor`, but also check host readiness
+    /// before committing an active cursor. A refusal rolls back attachment.
+    /// The check runs under the Store and registration guards: it must not wait,
+    /// invoke user code, or reenter either owner. It does not gate factual lag.
+    pub fn events_handler_attach_executor_checked<H: Send + Sync + 'static>(
+        &self,
+        registry: &EventHandlerRegistryReader,
+        key: &EventHandlerKey<H>,
+        authority: &EventHandlerAuthority,
+        start: EventHandlerStart,
+        check_ready: impl FnOnce() -> Result<()>,
+    ) -> Result<(EventHandlerActivation, EventHandlerExecutor)> {
         let definition = key.descriptor();
         let registration = registry.registration_fence(key);
-        let (active, scope) = self.activate_handler(&definition, authority, start, true, |tx| {
-            registration.try_while_registered(&definition, || db(tx.commit()))
-        })?;
+        let (active, scope) =
+            self.activate_handler(&definition, authority, start, true, |tx, state| {
+                registration.try_while_registered(&definition, || {
+                    if state == EventHandlerState::Active {
+                        check_ready()?;
+                    }
+                    db(tx.commit())
+                })
+            })?;
         if active.state != EventHandlerState::Active {
             return Err(Error::Conflict("EventHandler requires explicit recovery"));
         }
@@ -338,7 +399,7 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
         fresh: bool,
-        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<()>,
+        commit: impl FnOnce(rusqlite::Transaction<'_>, EventHandlerState) -> Result<()>,
     ) -> Result<(EventHandlerActivation, StoreScope)> {
         let (pattern, placement) = validate_definition(definition)?;
         validate_authority(authority)?;
@@ -415,7 +476,7 @@ impl SessionStore {
                 activation.state = EventHandlerState::Active;
                 activation.changed = true;
             }
-            commit(tx)?;
+            commit(tx, activation.state)?;
             return Ok((activation, projection.scope));
         }
 
@@ -451,7 +512,7 @@ impl SessionStore {
                 at,
             ],
         ))?;
-        commit(tx)?;
+        commit(tx, EventHandlerState::Active)?;
         Ok((
             EventHandlerActivation {
                 extension: definition.extension.clone(),
@@ -639,11 +700,11 @@ impl SessionStore {
         let (current, scope) = delivery.current(&tx, authority)?;
         match current.state {
             EventHandlerState::Suspended => {
-                delivery.commit(tx)?;
+                delivery.commit(tx, current.state)?;
                 return Ok(EventHandlerPoll::Suspended);
             }
             EventHandlerState::Lagged => {
-                delivery.commit(tx)?;
+                delivery.commit(tx, current.state)?;
                 return Ok(EventHandlerPoll::Lagged);
             }
             EventHandlerState::Active => {}
@@ -653,19 +714,19 @@ impl SessionStore {
             match handler_placement_check(&tx, &current, &scope, &placement, authority)? {
                 HandlerPlacementCheck::Current(snapshot) => snapshot,
                 HandlerPlacementCheck::Blocked => {
-                    delivery.commit(tx)?;
+                    delivery.commit(tx, current.state)?;
                     return Ok(EventHandlerPoll::Blocked);
                 }
                 HandlerPlacementCheck::Stale(reason) => {
                     lag_handler(&tx, &current, reason)?;
-                    delivery.commit(tx)?;
+                    delivery.commit(tx, EventHandlerState::Lagged)?;
                     return Ok(EventHandlerPoll::Lagged);
                 }
             };
         let fence = EventScanFence::capture(&tx)?;
         if event_retention::expired_now(&tx, StorePos::new(current.scan_position))? {
             lag_handler(&tx, &current, "retention_overtook_scan")?;
-            delivery.commit(tx)?;
+            delivery.commit(tx, EventHandlerState::Lagged)?;
             return Ok(EventHandlerPoll::Lagged);
         }
 
@@ -738,7 +799,12 @@ impl SessionStore {
                 }
             }
         };
-        delivery.commit(tx)?;
+        let state = if matches!(poll, EventHandlerPoll::Lagged) {
+            EventHandlerState::Lagged
+        } else {
+            current.state
+        };
+        delivery.commit(tx, state)?;
         Ok(poll)
     }
 
@@ -772,7 +838,7 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (current, scope) = delivery.current(&tx, authority)?;
         if current.last_acked_receipt.as_deref() == Some(receipt_id) {
-            delivery.commit(tx)?;
+            delivery.commit(tx, current.state)?;
             return Ok(EventHandlerAck {
                 receipt: receipt_id.to_owned(),
                 advanced: false,
@@ -796,14 +862,14 @@ impl SessionStore {
                 }
                 HandlerPlacementCheck::Stale(reason) => {
                     lag_handler(&tx, &current, reason)?;
-                    delivery.commit(tx)?;
+                    delivery.commit(tx, EventHandlerState::Lagged)?;
                     return Err(Error::Conflict("EventHandler became stale before ACK"));
                 }
             };
         let fence = EventScanFence::capture(&tx)?;
         if expired(&tx, StorePos::new(current.scan_position))? {
             lag_handler(&tx, &current, "retention_overtook_scan")?;
-            delivery.commit(tx)?;
+            delivery.commit(tx, EventHandlerState::Lagged)?;
             return Err(Error::Conflict("EventHandler retention expired before ACK"));
         }
         match scan_handler_once(
@@ -846,7 +912,7 @@ impl SessionStore {
             }
             EventScanResult::Stale => {
                 lag_handler(&tx, &current, "placement_stale")?;
-                delivery.commit(tx)?;
+                delivery.commit(tx, EventHandlerState::Lagged)?;
                 return Err(Error::Conflict("EventHandler became stale before ACK"));
             }
             _ => {
@@ -855,7 +921,7 @@ impl SessionStore {
                 ))
             }
         }
-        delivery.commit(tx)?;
+        delivery.commit(tx, current.state)?;
         Ok(EventHandlerAck {
             receipt: receipt_id.to_owned(),
             advanced: true,
@@ -1300,10 +1366,32 @@ mod tests {
             attach(&alias),
             Err(Error::Denied("EventHandler handle is stale"))
         ));
+        let retired = || Err(Error::Unavailable("fixture executor retired"));
+        let refuse = |key| {
+            store.events_handler_attach_executor_checked(
+                &leaf.reader()?,
+                key,
+                &authority,
+                EventHandlerStart::Now,
+                retired,
+            )
+        };
+        assert!(matches!(
+            refuse(&key),
+            Err(Error::Unavailable("fixture executor retired"))
+        ));
         let (active, executor) = attach(&key)?;
         leaf.register("fixture", "other", pattern, 1, ())?;
         for (agent, n) in [(&earlier, 1), (&pending, 2)] {
             store.events_publish(&owner, agent, "#ready", Some(&serde_json::json!({"n":n})))?;
+        }
+        assert!(matches!(
+            executor.poll_checked(&authority, retired),
+            Err(Error::Unavailable("fixture executor retired"))
+        ));
+        {
+            let connection = store.connection()?;
+            assert!(receipt_row(&connection, "fixture", "receipts")?.is_none());
         }
         let poll = || executor.poll(&authority);
         let EventHandlerPoll::Delivery(original) = poll()? else {
@@ -1334,6 +1422,10 @@ mod tests {
             Err(Error::Denied(_))
         ));
         view(&pending, true)?;
+        assert!(matches!(
+            executor.ack_checked(&authority, &original.receipt, retired),
+            Err(Error::Unavailable("fixture executor retired"))
+        ));
         assert_eq!(poll()?, EventHandlerPoll::Delivery(original.clone()));
         assert!(executor.poll(&changed).is_err());
         assert!(executor.ack(&changed, &original.receipt).is_err());
@@ -1354,6 +1446,14 @@ mod tests {
             EventHandlerPoll::Delivery(original.clone())
         );
         executor.suspend(&authority)?;
+        assert!(matches!(
+            refuse(&replacement),
+            Err(Error::Unavailable("fixture executor retired"))
+        ));
+        assert_eq!(
+            store.events_handler_poll(&definition, &authority)?,
+            EventHandlerPoll::Suspended
+        );
         let (resumed, executor) = attach(&replacement)?;
         assert_eq!(active.activation_generation, resumed.activation_generation);
         assert_eq!(

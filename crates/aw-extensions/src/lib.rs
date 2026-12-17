@@ -50,7 +50,7 @@ mod model_read;
 mod process_stop;
 mod tool_call;
 mod tool_inspect;
-pub use action::{install_process_actions, ActionInvocation, ProcessAction};
+pub use action::{ActionInvocation, ProcessAction};
 pub use agent_members::{ProcessAgentHook, ProcessAgentView, ProcessTool, ProcessViewRequest};
 #[cfg(feature = "native-ui")]
 pub use agent_members::{ProcessStatus, ProcessStatusRequest};
@@ -60,10 +60,10 @@ pub use discovery::{inspect_definitions, DEFINITION_ABI};
 #[cfg(feature = "store-events")]
 pub use event_page::ReleasedEventPage;
 pub use handler::{
-    install_process_callback_set, install_process_callbacks, install_process_handler,
-    install_process_members, install_process_offer, InstalledProcessCallbackSet,
-    InstalledProcessCallbacks, InstalledProcessMembers, ProcessHandler, ProcessInstallation,
-    SelectedProcessHandler, SelectedProcessMembers,
+    install_process_actions, install_process_callback_set, install_process_callbacks,
+    install_process_handler, install_process_members, install_process_offer,
+    InstalledProcessCallbackSet, InstalledProcessCallbacks, InstalledProcessMembers,
+    ProcessHandler, ProcessInstallation, SelectedProcessHandler, SelectedProcessMembers,
 };
 
 const ABI: u32 = 2;
@@ -542,23 +542,8 @@ impl Client {
         }
     }
 
-    fn check_live(&self, io: &mut Option<Io>) -> Result<()> {
-        if self.dead.is_cancelled() {
-            return Err(Error::Denied("extension process unavailable"));
-        }
-        if !io
-            .as_ref()
-            .ok_or(Error::Denied("extension process unavailable"))?
-            .accepts_request()?
-        {
-            self.dead.cancel();
-            io.take();
-            return Err(Error::Denied("selected extension process exited"));
-        }
-        Ok(())
-    }
-
-    /// Under the I/O lock; no ID or Process retirement for unsent preparation errors.
+    /// Under the I/O lock, immediately before handoff. An unsent preparation
+    /// error does not consume an ID or retire the connection.
     fn dispatch<'a>(
         &'a self,
         io: &'a mut Option<Io>,
@@ -571,6 +556,20 @@ impl Client {
         let next = id
             .checked_add(1)
             .ok_or(Error::Limit("extension request ID exhausted"))?;
+        if self.dead.is_cancelled() {
+            return Err(Error::Denied("extension process unavailable"));
+        }
+        // The leader can exit while the request is being prepared. Open
+        // pipes alone do not show that this is still the original executor.
+        if !io
+            .as_ref()
+            .ok_or(Error::Denied("extension process unavailable"))?
+            .accepts_request()?
+        {
+            self.dead.cancel();
+            io.take();
+            return Err(Error::Denied("selected extension process exited"));
+        }
         let mut sent = InFlight {
             dead: &self.dead,
             idle: self.idle.get(),
@@ -631,17 +630,9 @@ impl Client {
     }
 
     fn available(&self) -> bool {
-        if self.dead.is_cancelled() {
-            return false;
-        }
-        match self.io.try_lock() {
-            Ok(mut slot) => slot
-                .as_mut()
-                .is_some_and(|io| io.usable(self.idle.get()).unwrap_or(false)),
-            // A busy callback isn't a withdrawal. The next dispatch rechecks
-            // under this lock; projection is neither authority nor a lease.
-            Err(_) => !self.dead.is_cancelled(),
-        }
+        // A definitive observation retires the same peer and wakes its
+        // supervisor. Busy isn't loss; an observation error only hides it.
+        matches!(self.retired(), Ok(false))
     }
 
     async fn call<T>(
@@ -669,7 +660,6 @@ impl Client {
         }
         tokio::time::timeout_at(deadline, async {
             let mut io = self.io.lock().await;
-            self.check_live(&mut io)?;
             // The I/O lock serializes allocation. Preview the ID for encoding;
             // an oversized or expired unsent frame does not consume it.
             let id = self.next_id.load(Ordering::Relaxed);
@@ -1173,15 +1163,17 @@ mod tests {
             !client.available(),
             "idle bytes cannot advertise a usable peer"
         );
+        assert!(client.dead.is_cancelled());
+        assert!(client.io.lock().await.is_none());
         assert!(matches!(
             client
                 .call("probe", &json!({}), HANDSHAKE_TIMEOUT, probe_value)
                 .await,
-            Err(Error::Protocol("unsolicited extension output"))
+            Err(Error::Denied(
+                "extension process is unavailable; restart/regrant required"
+            ))
         ));
         assert_eq!(client.next_id.load(Ordering::Acquire), 2);
-        assert!(client.retired().unwrap());
-        assert!(client.io.lock().await.is_none());
     }
 
     #[cfg(unix)]
@@ -1397,16 +1389,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!client.available());
-        assert_eq!(client.next_id.load(Ordering::Acquire), 3);
+        // Refuse on dispatch even if no earlier availability probe observed
+        // the exit while the caller was preparing the next request.
+        let mut slot = client.io.lock().await;
         assert!(matches!(
-            client
-                .call("probe", &json!({}), HANDSHAKE_TIMEOUT, probe_value)
-                .await,
+            client.dispatch(
+                &mut slot,
+                3,
+                tokio::time::Instant::now() + HANDSHAKE_TIMEOUT
+            ),
             Err(Error::Denied("selected extension process exited"))
         ));
         assert_eq!(client.next_id.load(Ordering::Acquire), 3);
-        assert!(client.io.lock().await.is_none());
+        assert!(slot.is_none());
     }
 
     #[cfg(unix)]

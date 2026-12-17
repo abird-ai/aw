@@ -479,6 +479,12 @@ where
         self.publisher.current()
     }
 
+    /// Nonblocking commit fence for a caller already holding another owner.
+    pub(crate) fn try_with_latest<R>(&self, commit: impl FnOnce(&T) -> Result<R>) -> Result<R> {
+        self.publisher
+            .try_with_latest(|version| commit(&version.value))
+    }
+
     pub(crate) fn stage<R>(
         &self,
         expected_revision: Option<u64>,
@@ -503,7 +509,15 @@ where
     }
 
     pub(crate) fn publish<R>(&self, stage: RegistryStage<T, R>) -> Result<(u64, R)> {
-        self.publish_stage(stage, false)
+        self.publish_checked(stage, || Ok(()))
+    }
+
+    pub(crate) fn publish_checked<R>(
+        &self,
+        stage: RegistryStage<T, R>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<(u64, R)> {
+        self.publish_stage(stage, false, check)
     }
 
     pub(crate) fn reclaim_inactive(&mut self) -> Result<()> {
@@ -512,21 +526,30 @@ where
 
     /// Release the publisher's old definition custody after an exclusive withdrawal.
     pub(crate) fn withdraw<R>(&mut self, stage: RegistryStage<T, R>) -> Result<(u64, R)> {
-        self.publish_stage(stage, true)
+        self.withdraw_checked(stage, || Ok(()))
+    }
+
+    pub(crate) fn withdraw_checked<R>(
+        &mut self,
+        stage: RegistryStage<T, R>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<(u64, R)> {
+        self.publish_stage(stage, true, check)
     }
 
     fn publish_stage<R>(
         &self,
         stage: RegistryStage<T, R>,
         reclaim_stale: bool,
+        check: impl FnOnce() -> Result<()>,
     ) -> Result<(u64, R)> {
         let RegistryStage { base, next, result } = stage;
-        self.publisher
-            .update_if(Some(&base), reclaim_stale, move |_| Ok((next, result)))
-            .map_err(|error| match error {
-                Error::Conflict(_) => Error::Conflict("registry changed before staged publication"),
-                other => other,
-            })
+        // On refusal, drop staged native definitions after unlocking the writer.
+        let mut candidate = Some((next, result));
+        self.publisher.update_if(Some(&base), reclaim_stale, |_| {
+            check()?;
+            Ok(candidate.take().expect("single staged publication"))
+        })
     }
 
     pub(crate) fn reader_factory(&self) -> publication::ReaderFactory<T> {
