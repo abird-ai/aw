@@ -14,6 +14,7 @@ mod actor_custody;
 mod actor_notice;
 mod actor_peer;
 mod actor_queue;
+mod agent_extension_state;
 mod agent_host;
 mod agent_input_plan;
 mod agent_job_events;
@@ -116,6 +117,7 @@ pub use actor_queue::{
     ClaimedQueueInput, ModelQueueDispositionKind, ModelQueueDispositionRequest, QueueAdmission,
     QueueClaim, QueueDriverInput, QueueState, QueueTarget,
 };
+pub use agent_extension_state::{AgentExtensionState, StateSnapshot};
 pub use agent_host::{
     AgentAccessInspection, AgentAdmission, AgentAudienceSummary, AgentCloseAdmission,
     AgentCreateAccess, AgentCreateAccessGrant, AgentCreateContext, AgentCreateRequest,
@@ -408,7 +410,7 @@ const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
 const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
     include_str!("../migrations/070_prompt_context_prefixes.sql");
-const LATEST_SCHEMA_VERSION: i64 = 77;
+const LATEST_SCHEMA_VERSION: i64 = 78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3110,6 +3112,12 @@ fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
                 "web-input-parts",
                 include_str!("../migrations/077_web_input_parts.sql"),
             )?,
+            77 => migrate_source_schema(
+                c,
+                78,
+                "agent-extension-state",
+                include_str!("../migrations/078_agent_extension_state.sql"),
+            )?,
             _ => return Err(Error::Storage("missing Store migration")),
         }
         let migrated = db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))?;
@@ -5491,7 +5499,8 @@ fn seed_v1_session(
 #[cfg(test)]
 fn remove_post_v71_fixture_objects(c: &Connection) {
     c.execute_batch(
-        "DROP TABLE IF EXISTS web_input_parts;
+        "DROP TABLE agent_extension_state_log;
+                     DROP TABLE IF EXISTS web_input_parts;
                      DROP TABLE IF EXISTS file_change_details;
                      DROP TABLE durable_source_cancellations;
                      DROP TABLE durable_source_jobs;

@@ -137,7 +137,8 @@ pub use source_driver::{
     DEFAULT_MAX_SOURCES_PER_SANDBOX, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
 };
 pub use state_registry::{
-    NativeStateKey, StateContract, StateDescriptor, StateRegistry, StateRegistryReader, StateScope,
+    NativeStateKey, StateContract, StateDescriptor, StateKey, StateRegistry, StateRegistryReader,
+    StateScope,
 };
 pub use tool::{
     AuthoredReadRequest, AuthoredReadScope, ExecutionOwnershipLease, ExecutionOwnershipScope,

@@ -28,8 +28,8 @@ use crate::{
     HookRegistry, LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
     NativeStateKey, Result, SandboxDriverHandle, SandboxDriverRegistry, SchemaRegistration,
     SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas, StateContract, StateDescriptor,
-    StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View, ViewHandle,
-    ViewRegistry,
+    StateKey, StateRegistry, VaultProjection, VaultProviderHandle, VaultProviderRegistry, View,
+    ViewHandle, ViewRegistry,
 };
 use futures_util::FutureExt;
 use serde::{de::DeserializeOwned, Serialize};
@@ -416,6 +416,14 @@ impl<'a> ExtensionUpdate<'a> {
             state_registry::remove_in(&mut s.states, key)
         })
     }
+
+    /// Withdraw the declaration without retiring any durable values.
+    pub fn remove_durable_state<T: Send + Sync + 'static>(
+        &mut self,
+        key: &StateKey<T>,
+    ) -> Result<()> {
+        self.remove_state(&key.0)
+    }
 }
 
 /// Namespace-scoped staging access. No contribution is published by these methods.
@@ -576,6 +584,26 @@ impl ExtensionRegistration<'_> {
                 implementation,
             )
         });
+        self.contribution(result)
+    }
+
+    /// Declare Store-owned, per-Agent State. Keep the schema and semantic
+    /// contract stable across compatible implementation revisions.
+    pub fn durable_state<T: Serialize + DeserializeOwned + Send + Sync + 'static>(
+        &mut self,
+        id: &str,
+        implementation_revision: &str,
+        schema_version: u32,
+        semantic_contract: &str,
+    ) -> Result<StateKey<T>> {
+        let result = state_registry::register_durable_in(
+            &mut self.snapshot.states,
+            self.extension,
+            id,
+            implementation_revision,
+            schema_version,
+            semantic_contract,
+        );
         self.contribution(result)
     }
 

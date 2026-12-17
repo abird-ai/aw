@@ -1,9 +1,7 @@
-//! Checked native State declarations over original application-owned handles.
+//! Checked native State declarations, not mutable values or access grants.
 //!
-//! This registry publishes inert definitions, not mutable values or a state store.
-//! The concrete owner retains instance binding, authorization, reads, writes, CAS,
-//! migration and recovery. Native handles do not implement the future scoped
-//! `StateKey<Value>` / `StateSnapshot<Value>` contract.
+//! Application-owned handles and durable Agent keys share the original registry.
+//! Their respective owners implement binding, authorization and value storage.
 
 use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
@@ -132,6 +130,50 @@ impl<T: Send + Sync + 'static> NativeStateKey<T> {
     pub const fn registration_revision(&self) -> u64 {
         self.descriptor.registration_revision
     }
+}
+
+/// Value-typed declaration for Store-owned Agent State. The key is not a grant.
+pub struct StateKey<T: Send + Sync + 'static>(pub(crate) NativeStateKey<DurableState<T>>);
+
+pub(crate) struct DurableState<T>(PhantomData<fn() -> T>);
+
+impl<T: Send + Sync + 'static> Clone for StateKey<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Send + Sync + 'static> StateKey<T> {
+    pub fn descriptor(&self) -> &StateDescriptor {
+        self.0.descriptor()
+    }
+}
+
+pub(crate) fn register_durable_in<T: Send + Sync + 'static>(
+    snapshot: &mut StateDefinitionSnapshot,
+    extension: &str,
+    id: &str,
+    implementation_revision: &str,
+    schema_version: u32,
+    semantic_contract: &str,
+) -> Result<StateKey<T>> {
+    register_in(
+        snapshot,
+        extension,
+        id,
+        implementation_revision,
+        1,
+        StateContract {
+            owner: extension.into(),
+            namespace: "durable-agent".into(),
+            key: id.into(),
+            scope: StateScope::Agent,
+            schema_version,
+            semantic_contract: semantic_contract.into(),
+        },
+        Arc::new(DurableState(PhantomData)),
+    )
+    .map(StateKey)
 }
 
 #[derive(Clone)]
@@ -302,7 +344,7 @@ pub struct StateRegistry {
 
 pub struct StateRegistryReader {
     reader: publication::Reader<DefinitionSnapshot>,
-    _owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
+    owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
 impl Default for StateRegistry {
@@ -327,7 +369,7 @@ impl StateRegistry {
     pub fn reader(&self) -> Result<StateRegistryReader> {
         Ok(StateRegistryReader {
             reader: self.owner.reader_factory().reader()?,
-            _owner: Arc::downgrade(&self.owner),
+            owner: Arc::downgrade(&self.owner),
         })
     }
 
@@ -404,6 +446,22 @@ impl StateRegistry {
 }
 
 impl StateRegistryReader {
+    /// Fence a prepared Store commit against exact key withdrawal. The commit
+    /// must not wait on another operation or call application code.
+    pub fn try_while_registered<T: Send + Sync + 'static, R>(
+        &self,
+        key: &StateKey<T>,
+        commit: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.owner
+            .upgrade()
+            .ok_or(Error::Unavailable("State registry unavailable"))?
+            .try_with_latest(|current| {
+                entry_in(&current.states, &key.0)?;
+                commit()
+            })
+    }
+
     pub fn revision(&self) -> Result<u64> {
         Ok(self.reader.snapshot()?.value.states.revision)
     }
