@@ -285,7 +285,13 @@ Native finite `jobs_get({ref, rev, wait_ms})` compares the Job’s numeric `rev`
 
 The model's `jobs_list({ref, scope: "children", limit})` uses the same publications and live Job manager under its tool grant. Native Rust tools can request a structured page with `JobRuntime::list_turn_children_page(ctx, &request)`. Resume a model cursor through that tool path using its original listing grant.
 
-For mixed roots, `JobRootPager` fixes the publication cut on the first page. Resume with the same caller, View and, for an admitted caller, writer epoch. After a revoke/regrant or writer transfer, start a new listing. The lower `SessionStore::finite_job_exposures` seek returns currently visible Jobs in reservation order, not a fixed publication cut. Viewing the caller Agent alone does not reveal another Agent’s Jobs.
+Custom `AgentJobRouter` implementations use `observed_agent_children_page` and `observed_agent_children_scope` for both local and foreign Agent children. Local Turn children use `observed_turn_children_page` and `observed_turn_children_scope`. Use `finite_list_scope` for both local finite rows and anchors. Carry the original observer and any supplied writer through page, row and final proofs; a router without the required hook refuses the request. The lower Store child pager is unchanged.
+
+An installed `AgentJobRouter` must return a layout guard from `hold_native_tool_layout` before ambient Tool or Graph preflight and from `hold_native_finite_layout` before worker execution. A missing configured root or guard refuses the routed operation. The worker or managed Process retains the guard; it is not proof of closed-descendant containment. Unrouted local work does not need a Store pin.
+
+For routed finite execution, the Store refuses new layout use once the original Job has been released unpublished or has recorded terminal Events. An explicit closed-Process claim rechecks that reservation and writer before arming. This is not a writer lease through spawn or proof that an already-armed Process released the layout.
+
+For mixed roots, `AgentJobRouter::mixed_root_reader` supplies one `MixedRootDraft` with the original producer identities, lookahead and final proof. The old ref-only router callback is gone. A host without a mixed reader lists only its local finite Jobs; restart any old custom-router listing under the supported reader. `JobRootPager::prepare_root_page` fixes the publication cut on the first page. Keep draft rows and cursors private until `finish_root_page` succeeds; the ref-only Store pager is gone. Resume with the same caller, View and, for an admitted caller, writer epoch. After a revoke/regrant or writer transfer, start a new listing. The lower `SessionStore::finite_job_exposures` seek returns currently visible Jobs in reservation order, not a fixed publication cut. Viewing the caller Agent alone does not reveal another Agent’s Jobs.
 
 Agent and Turn child pages order siblings by publication position (newest first), then canonical ref (ascending). The private cursor pairs the position with the original delegation admission or finite reservation to recover the exact ref. An exclusive resume does not require View on the last row. Resuming inside a Graph requires the exact publication and its original manager. If that manager expired the Graph, skip the remaining Nodes and continue with the next sibling. A replacement manager cannot prove expiry, even on the same Session and branch; the page fails rather than reporting an empty result.
 
@@ -509,15 +515,23 @@ old grants onto new names.
 - Each live or translated rule catches up only to the Event tail observed
   for that wake. Later publications wait for another pass. The live
   driver rechecks its registration and grant before each scan and Queue
-  projection. It visits each eligible Input at most once per pass, even
-  when self-delivery skips leave a partial page. This is not an ACK:
-  a later wake can signal the same Pending ID after a lost notification.
+  projection. Native and translated readiness both check the attached
+  recipient's writer epoch in the same read snapshot as the accepted Inputs.
+  Offline translation catch-up accepts Inputs but does not return Queue
+  payloads. Fresh Queue custody requires the original, still-unbound
+  EventInput for that Agent and its exact sender and payload. Event wake
+  text is not editable; discard a Pending wake instead. An older mismatched
+  projection cannot start a Turn. Concurrent exact projections reuse the
+  original Queue fact. Each pass visits an
+  eligible Input at most once, even when self-delivery skips leave a partial
+  page. A later wake can still signal a Pending ID after a lost notification;
+  that signal is not an ACK.
 - For translated wakes, the original owner recovers up to one ActorQueue
-  window at a time on attachment and source transitions. A claim or
-  later disposition is not another enqueue. Historical steer and
-  interrupt hints remain inspectable, not automatic controls. Use
-  `legacy_event_inputs_for_recipient` for complete, limit-checked inspection,
-  not to size the queue.
+  window on attachment, source transitions and the live driver's existing
+  reconciliation pass. Recovery projects accepted Inputs only, through
+  the same Queue owner as native Events, keeping the translated payload.
+  A claim or later disposition is not another enqueue. Historical steer
+  and interrupt hints remain provenance, not automatic controls.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
   explicit steer/interrupt. Use the plan's `inputs_rev` as `rev`, not the
   Agent revision. Only a blind append on the native or stdio plan API
@@ -584,7 +598,7 @@ The SDK and MCP constructors take an existing parent `turn` and an operation key
 
 On a running Linux owner, `--server-control --server-control-register-alarm` lets a Rust client or selected MCP Work connection register an alarm on an existing Turn with `wake: false`. Save the registration key and issuing Agent before submitting. Recover the original Job ref via `operations.get`. With `--server-control-alarms`, read that ref through `jobs.get`, then pass the returned version as `after` to wait for the clock. MCP selects registration with `--mcp-register-alarm` and status with `--mcp-alarm KEY`. To cancel the selected alarm, the owner enables `jobs.cancel` in `--server-control-writes` and an MCP Work attachment selects it in `--mcp-writes`. Use the issued ref and a separate cancellation key. After reply loss, recover that receipt via `operations.get` and observe `cancelled` or `completed` through `jobs.get`. The original clock and Store handle this independently of model tool selection and inference. [Runnable Rust consumer](../../examples/sdk-client/README.md#resume-an-alarm-by-its-saved-key)
 
-**Files.** On a local durable Linux host, select `--tools-mode read-only --tools-allow read,fs_watch`. Include `jobs_get` if the model needs to inspect the returned ref. The watcher tests the predicate when armed, including when the file already satisfies it. Supported predicates are `"present"`, `"absent"`, and `{"differs_from":"<lowercase SHA-256>"}`. The digest follows the scoped reader’s UTF-8 and size limits. Reattachment checks current state, so a change that reverses while the host is offline can go unseen.
+**Files.** On a local durable Linux host, select `--tools-mode read-only --tools-allow read,fs_watch`. Include `jobs_get` if the model needs to inspect the returned ref. The watcher tests the predicate when armed, including when the file already satisfies it. Supported predicates are `"present"`, `"absent"`, and `{"differs_from":"<lowercase SHA-256>"}`. The digest follows the scoped reader’s UTF-8 and size limits. Reattachment checks current state, so a change that reverses while the host is offline can go unseen. Both file predicates and directory watches require the live native read root to match the Agent’s Store layout at registration and reattachment.
 
 **Continuous directory watches.** Select `on` for an ongoing stream. The filter accepts any nonempty set of `create`, `modify`, `remove`, and `rename`. `recursive` defaults to false. Paths in change records are relative to the watched directory. Use `path:"."` to watch the Agent’s scoped root. A recursive watch skips the runtime’s private state directory, including when it lives inside the project, so journal writes cannot produce further file Events. The native driver bounds each watch to 1,024 directories and 65,536 visible entries, with a per-directory listing limit of 16,384. Use `jobs.get` for lifecycle and `jobs.cancel` to end the watch.
 
@@ -834,7 +848,9 @@ let saved = checkpoints.create_history_keyed(
 - `checkpoints.delete_keyed(&bound, delete_id, &saved.id)?` requires
   Manage of the source Agent and a live Project. It returns
   `CheckpointDeleteOutcome::Retired` for retirement or acknowledgement.
-  It does not rewrite history or release retention.
+  A Prepared or Unknown restore of that exact checkpoint blocks retirement,
+  with or without captured sources. This check reads the original receipt,
+  not the driver. Retirement does not rewrite history or release retention.
 - `service.sandboxes().close_keyed(&bound, close_id, &sandbox_ref, Some(rev))?`
   takes a canonical `aw_control::SandboxRef` and requires independent
   Project authority and quiescence. Repeat the observed revision or its
@@ -1290,6 +1306,15 @@ The `agent` constructor returns the child’s Agent ref. An operation-scoped pol
 
 For a live child, a foreground replay of the original Tool call resolves the first child Input and its authorized Turn result. If the original result cannot be proven, replay reports the child’s current status. Keep the call identity, parent Turn and child reference if the application needs to correlate a later read. Read the delegation counters and original relation with `aw subagent list --output-json`. An embedding that drives an owner-delegated child calls `SessionHandle::start_delegated_invocation` before dispatch. It records the provider intent, reserves the original allocation’s model attempt and consumes any claimed continuation in one transaction. [Runnable consumer](../../examples/sdk-client/README.md#select-a-harness-for-an-owner-funded-child)
 
+A finite Job wake or direct-parent `jobs_send` reserves continuation capacity
+with Queue custody. Only this projection can create a `jc_` Queue ID;
+ordinary enqueue and prepared sends cannot take it. The original Queue
+claim ties the reservation to the exact delegated child branch and Turn.
+An older item without a reservation stays Pending and can be discarded.
+A Pending discard releases any original reservation with `Deleted`; replay
+returns that receipt without rearming it. Neither reservation nor claim
+is model dispatch.
+
 ### Coordinate child work
 
 Each separately submitted Input needs one stable key. To chain two child runs, observe the first Input's settled Turn, read its authorized answer through `jobs.get`, then submit that answer as part of the second Input. Before sending, commit the source child’s exact Input and Turn identity together with the application’s decision, the original parent origin and the full keyed `agents.send` request for the second child. If the reply is lost, look up the send key with `operations.get` at that parent. Use the second child’s creation key and the saved send key to read its exact Turn. [Runnable two-child handoff](../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
@@ -1402,6 +1427,32 @@ that selection to `resolver.toolset`. Checked preparation rejects a missing,
 unversioned or differently pinned dependency. It doesn't invoke the Tool or
 change grants. Ordinary Toolsets need not declare individual pins; other
 selected members are not inferred as graph dependencies.
+
+## Keep durable State for one Agent in a native Host
+
+Declare a value-typed key in the existing `ExtensionRegistry`, then bind it
+through the trusted SQLite Host, not through a Tool or Process port:
+
+```rust
+let key = registry.register("notes", None, |extension| {
+    extension.durable_state::<u64>("count", "native:1", 1, "counter:1")
+})?;
+let state = store.bind_agent_extension_state(&caller, agent_ref, &registry.states(), &key)?;
+let observed = state.get()?;
+let seq = observed.as_ref().map_or(0, |snapshot| snapshot.seq);
+let count = observed.as_ref().map_or(0, |snapshot| snapshot.value);
+let next_seq = state.append(seq, &count.saturating_add(1))?;
+```
+
+- Reads and writes require the original open Agent, current Manage access,
+  local writer, Store scope and exact registration. Rebind and reread after
+  reopening. A stale sequence conflicts; `0` only matches absence.
+- Values are bounded to 64 KiB of encoded JSON and are not Vault data. A
+  compatible implementation revision uses the same key, schema and semantic
+  contract. A changed schema or contract is refused, not converted.
+- State does not change Agent or history revisions, move with a Workspace
+  replica, or carry over to a new Agent or checkpoint restore. No implicit
+  model projection, Process access or backfill from native publishers.
 
 ## Share compatible State across native harness revisions
 
@@ -1822,9 +1873,13 @@ let fresh = original.restart(&mut registry, current, &options, next_epoch).await
 - Supply pinned launch options again. Use `Some(newer_host_epoch)` with
   Tools and `None` otherwise. The fresh offer must match **all** original
   declarations, including schemas and requested ports, in any order.
-  Package pins are not executable attestation.
-- One root update replaces the exact Tool, Hook, Agent View, Action,
-  Handler and optional status registrations or none. Unrelated publications
+  Install and restart reject a mismatch in the whole offer before compiling
+  any child-supplied schemas. Package pins are not executable attestation.
+- Install and restart reject the whole executable offer if the shared
+  connection is observed retired by the end of staging. This is not a
+  guarantee of its future liveness. One root update replaces the exact
+  Tool, Hook, Agent View, Action, Handler and optional status registrations
+  or none. Unrelated publications
   do not invalidate the original keys. Select from `fresh.members()` in
   fresh manifest order; nothing is replayed, rebound or granted. Reattach
   each Handler explicitly under current authority; the selector and
@@ -1859,12 +1914,13 @@ declarations. Keep the status renderer separate. The closure runs once
 during initial staging; use its keys **only after** successful installation.
 A failed publication can leave tentative keys in caller variables.
 
-Restart describes the entire peer again, then checks every original
-inert handle in the registry snapshot fenced by the update revision.
-The candidate can already have started when this check fails. Removing
-and reinstalling even an identical Event invalidates restart. On success
-the same typed keys, host content, codecs and State owner survive, while
-the executable keys change together. No State migration or setting release.
+Restart checks each original inert handle in the same snapshot as the
+executable keys, before starting the candidate. Removing and reinstalling
+even an identical Event invalidates restart. The fresh describe must
+still match the complete offer, and the update fences the same root
+revision. On success, the same typed keys, host content, codecs and State
+owner survive while the executable keys change together. No State
+migration or setting release.
 See the [mixed restart fixture](../../crates/aw-extensions/tests/actions.rs).
 
 ### Publish typed declarations and a status renderer
@@ -1901,7 +1957,7 @@ changed, duplicate or rejected contributions abort the whole generation. See the
 
 ### Invoke a pinned ABI 3 Action
 
-For a trusted host, `aw_extensions::install_process_actions(&registry, expected_revision, &options).await?` selects **one** pinned ABI 3 process and installs its entire Action-only offer in one registry publication. An empty or mixed offer installs nothing. Discovery remains separate. Resolve a returned handle with `registry.snapshot()?.action(&handle)?`; invoking it is a host decision, not an Agent Tool grant.
+For a trusted host, `aw_extensions::install_process_actions(&registry, expected_revision, &options).await?` selects **one** pinned ABI 3 process and installs its entire Action-only offer through the same atomic publication as a mixed offer. An empty, mixed or observed-retired Action-only candidate installs nothing. The original registry checks peer readiness after validating the complete offer and confirming its base is current. This is not a liveness lease. Discovery remains separate. Resolve a returned handle with `registry.snapshot()?.action(&handle)?`; invoking it is a host decision, not an Agent Tool grant.
 
 To require individual Action pins as well as the package pin, call `install_process_callback_set(&registry, revision, &options, &action_pins, &[])`. Supply the complete nonempty Action set, in any order. Before startup, callback installation checks the selected package namespace and any explicitly selected Action or Handler IDs against the native registry’s naming rules. A valid wire label is not necessarily a valid registration ID. Names learned only from `describe` are still checked at installation. The host compares each owner, role, ID, revision and contract version before publication; a missing, extra or changed member installs nothing. Handles follow manifest order. Pins identify advertised versions, not executable contents or port grants.
 
@@ -2157,9 +2213,13 @@ does not make a second invocation safe.
   recheck the original Event's source and disclosure. A blocked pending
   Event stays pending. Inspect placement and retention before recovering
   a lagged cursor.
-- A Process binding refuses delivery and ACK after observed retirement
-  or a consumed suspension attempt. A liveness check is not a dispatch
-  guarantee. Withdrawal alone does not suspend the cursor.
+- Process attachment, poll and ACK check the selected connection at the
+  commit of active work. Observed retirement rolls back active attachment,
+  delivery/progress, or ACK. The Store can still record factual lag, such
+  as an archived Project, without the Process and without treating a pending
+  receipt as accepted. The check does not hold the Process lock through
+  commit or guarantee future liveness. Withdrawal alone does not suspend
+  the cursor.
 - Descriptor-based `events_handler_poll` and `events_handler_ack` remain
   administrative operations under service authority. They can advance
   durable state. Never use them as a fallback for a stale executor.
@@ -2168,9 +2228,14 @@ To disable a live Handler deliberately, call `binding.suspend(&authority)?`. Thi
 
 For a Handler that also reads a typed Event page, `aw-host/process-handler-events` enables both `process-handlers` and `aw-extensions/store-events`. The [two-Agent example](../../crates/aw-host/tests/process_handler/event_page.rs) passes a checkpoint from an inbox delivery, then separately releases one page from the meter Agent. A receipt is not a View grant on the meter. The page cursor cannot advance the inbox receipt; ACK that receipt separately.
 
-After authorizing disclosure and effects, pass only the released fields to `binding.handler().invoke(ctx, body)`; a success is not an ACK.
+After authorizing disclosure and effects, pass only the released fields to
+`binding.handler().invoke(ctx, body)`. To get a Rust value, use
+`invoke_typed::<T>(ctx, body, &approved_result_schema)`. As with Actions,
+a different schema refuses dispatch; a schema-valid return that fails Rust
+decoding retires the shared connection. Neither result advances a receipt.
+After a decode failure, inspect possible effects before considering replay.
 
-For automatic loss handling, drive `binding.suspend_on_retirement(&authority)` in the host’s task scope for each attachment. Dispatch concurrently through the same Handler obtained from `registry.snapshot()?.event_handler(&key)?`. Attachment and liveness checks reject idle output or EOF, even with a live leader. While supervision is armed, the same reader wakes the host on idle output or closure, including after a sibling’s valid reply. That reply stands; the outstanding receipt still needs inspection. Unix child notifications (a timer on non-Unix) prompt an exact leader check; neither the notification nor a busy callback proves exit. Cancelling the wait retains the suspension target. An observation error requires host attention.
+For automatic loss handling, drive `binding.suspend_on_retirement(&authority)` in the host’s task scope for each attachment. Dispatch concurrently through the same Handler obtained from `registry.snapshot()?.event_handler(&key)?`. Liveness and member availability checks retire the selected connection when they observe idle output or EOF, even with a live leader. Dispatch checks that leader again after preparing the request, before consuming an ID or writing. Neither check is a lease. While supervision is armed, the same reader wakes the host on idle output or closure, including after a sibling’s valid reply. That reply stands; the outstanding receipt still needs inspection. Unix child notifications (a timer on non-Unix) prompt an exact leader check; neither the notification nor a busy callback proves exit. Cancelling the wait retains the suspension target. An observation error requires host attention.
 
 Alternatively drive `binding.suspend_if_retired(&authority)` on host liveness checks. Neither attachment nor registration spawns a watcher. Both paths target only the captured activation. There is no implicit restart or permission to rerun the outstanding receipt. The [real-child example](../../crates/aw-host/tests/process_handler.rs) checks the old result before ACKing after explicit reload.
 
@@ -2233,10 +2298,16 @@ the current Workspace writer.
 - Subscription changes require the recipient writer independently of
   the bound origin. Automatic selection runs outside Store locks.
   Implement `EventRuntime::select_subscription_wake` without side effects:
-  return a previously issued reference or a live selection and the
-  recipient Actor's epoch. The Store rechecks the recipient and commits
-  a new wake grant only with a changed rule. An unchanged active rule
-  keeps its generation, grant and backlog.
+  return an `EventWakeSelection` with the exact admission and recipient
+  Actor's writer epoch, or `None`. The Store rechecks the recipient and
+  commits a grant only with a changed rule. An unchanged active rule
+  keeps its generation, grant and backlog. For live wake recovery,
+  pass the attached recipient's original writer epoch to
+  `SessionStore::reconcile_event_wake`. A native scheduler that only needs
+  acceptance can use `SessionStore::deliver_event_wake_window` with the same
+  selected rule and epoch; it does not queue work or wake a worker. The
+  offline v54 catch-up path accepts only live translated rules. Source and
+  finite Job constructors retain their own wake authority paths.
 - For Host calls, retry the same key under current disclosure. For a
   Process offer, inspect the original operation instead of invoking
   again. Receipt replay skips selection and notification. An old enable
@@ -2332,8 +2403,12 @@ the explicit destination Project and no task. This selects the existing
 history constructor, not a source sharing policy. The Store checks same
 owner and Domain, Derive, cross-Project Share, the disclosure dependencies
 and the complete View-only direct ACL before the host pins the empty root
-and again at publication. A private source ceiling still prevents sharing.
-See [CLI selection](CLI.md#import-checkpoint-history-into-an-empty-sandbox).
+and again at publication. Alternatively use `.for_history_custom_viewers(checkpoint, principals)`
+with a `Custom` request containing the same ordered principal refs, each with
+`AgentPermissions::VIEW_ONLY`. This approves an exact ACL without inheriting
+source grants. The Store reuses the same history checks for each viewer; a
+private source ceiling still prevents sharing. Neither mode grants source
+access. See [CLI selection](CLI.md#import-checkpoint-history-into-an-empty-sandbox).
 
 ## Restore a versioned Git baseline
 
@@ -2358,7 +2433,27 @@ before `abandon_exact`. Use the original `CheckpointRestoreRequest`, request
 ID and `CheckpointRestoreLayout`. For standalone Sandbox construction use
 `sandbox_replay_recovered_create` or `sandbox_replay_abandoned_create`.
 `baseline: Some(set)` must match every original anchor, including access and
-checkpoint policy; `None` selects only captured sources.
+checkpoint policy; `None` selects only captured sources. Prepared restore,
+standalone baseline creation and derivation reserve both destination paths
+with the source set before materialization. New Unix reservations, including
+first-source attachment to an empty Sandbox, block alternate lexical spellings.
+The exact layout for publication does not change. Interruption retains the
+original keys until publication or proven abandonment. Older receipts keep
+whatever they originally claimed, including raw-path keys or source-only scopes.
+A destination path previously used by a Session requires factual layout
+release from its original source Sandbox. Logical close of an ambient
+Session is not that proof. An unused open Sandbox also blocks an isolated
+construction if either path is lexically equivalent. The host still verifies
+physical isolation.
+For metadata-only `sandbox_create_fresh_with_sources`, a nonempty set requires
+an isolated layout whose paths have not been used by a Session. An empty set
+cannot publish an alias of an open source-bearing or held source-only layout.
+The operation neither materializes sources nor authorizes reuse of an old layout.
+Managed source mutation and physical cleanup also require original release
+proof for other Sessions sharing either layout path. First/last metadata
+transitions and physical cleanup refuse equivalent open Sandbox layouts even
+without an attached Agent. Cleanup still checks exact materialization identity
+and closed managed dependencies. Logical close is separate from disposal.
 
 Git resume checks the original writer epoch, destination, full source limit
 and current authority when reclaiming the operation, before asking for a
@@ -2398,15 +2493,31 @@ with the original caller, Sandbox, request ID, replacement flag and
 `SandboxAttachmentIntent`. Use `Recover` for resume and explicit replacement
 continuation. For an unresolved request this checks the original writer,
 quiescent layout and size of the resulting set, including unchanged siblings.
-Use `Abandon` for cleanup. Success only permits proceeding to the independent
-policy check. Match the approved revision and anchor with the exact replay
-or recovery API; do not substitute the current revision.
+Claimed or accepted Actor Queue delivery blocks quiescence even without a Run;
+pending work alone does not. Use `Abandon` for cleanup. Success only permits
+proceeding to the independent policy check. Match the approved revision and
+anchor with the exact replay or recovery API; do not substitute the current
+revision.
 
 For a keyed setter, `sandbox_replay_source_binding` and
 `sandbox_replay_source_release` check the requested layout on a miss.
 No incoming source is probed for leases on a caller's word alone.
 Preparation still checks the approved selection and claims all scopes.
 See [managed Git sources](CLI.md#change-a-managed-git-source).
+
+## Release an unarmed finite Process layout
+
+After exclusive reopen, `SessionStore::release_unarmed_finite_process_layout`
+checks the original Actor, writer epoch, finite Job generation/ref and one-based
+node coordinate. Both paths are recovered from the immutable Session binding.
+No caller-supplied Process status, root or inspection result is accepted.
+The command must not reach the launcher until the reservation is durably armed
+under its original writer epoch. If arming is refused before handoff, the
+original runner can settle that exact claim as `NotStarted`; a failed
+settlement retains custody. This is not a writer lease through spawn.
+Only a complete unarmed claim from the prior Store owner can be released this
+way. Armed, older and missing claims are refused. This never settles the Job,
+replays a command or grants execution.
 
 ## Run a fixed Process on named Git sources
 
@@ -2436,8 +2547,9 @@ authority, the original writer epoch, closed owner Run and complete named
 bindings even on replay. A fresh release also needs compatible SourceDrivers.
 
 A missing proof is a refusal before lease reclaim. Neither a child exit
-nor an interrupted Turn supplies it. A release settles only that effect:
-the Run hazard, Input, Queue and provider outcome are separate.
+nor an interrupted Turn supplies it. A runtime spawn I/O error can occur
+after child creation and is not no-start proof. A release settles only
+that effect: the Run hazard, Input, Queue and provider outcome are separate.
 
 For independent physical recovery, use `recover_source_process` or
 `recover_source_process_graph_node` with the original call and driver.
@@ -2508,15 +2620,24 @@ SourceDriver. Check the original binding, checkpoint and anchor, binding and
 materialization recipe, or recovery descriptor and its original input. Reject
 missing evidence you need. `resolve` checks schema support only. Validators
 can run inside a Store transaction: no I/O, effects or Store/registry reentry.
+`SourceDriverRegistryReader::with_validation` checks a batch against one
+immutable definition version, without holding a registry lock. Store startup
+uses it for retained bindings, anchors and unresolved receipts, then rechecks
+the live revision before committing compatibility diagnostics.
 
 Install drivers before opening the Store. Missing or incompatible definitions
 leave affected dependencies in `RecoveryRequired`, not permission to replace
-the input, retry an effect or discard custody. The Store validates again at
-use. To upgrade with retained dependencies, explicitly implement
+the input, retry an effect or discard custody. Startup diagnostics commit
+only against the SourceDriver revision validated, with no registry writer
+held while the driver runs. The Store validates again at use.
+To upgrade with retained dependencies, explicitly implement
 `SourceDriverUpgrade<Previous>` (even for `Self`) and validate the predecessor
 configuration. `replace_compatible_source_driver` checks that contract and all
 retained artifacts before publishing. Failure preserves the original handle
 and revision. Success does not clear startup diagnostics or grant access.
+Removal and dependency-free replacement refuse at the first retained artifact,
+without running the driver's compatibility checker. Incompatible artifacts
+still pin their driver.
 
 An unresolved mutation still pins its driver. Maintenance of an unrelated
 driver requires proof for **every** outstanding mutation: a single owner

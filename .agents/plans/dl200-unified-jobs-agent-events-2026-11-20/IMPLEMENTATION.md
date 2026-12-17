@@ -2,7 +2,7 @@
 
 Base design: [SPEC.md](SPEC.md)
 
-Status: **R6 + SHARED PROCESS/RELEASE-CORRECTION AMENDMENT SEALED / IMPLEMENTATION PROMOTED / PHASE-0 CORRECTIVE IMPLEMENTATION GATE PENDING**
+Status: **R6 and shared Process/release-correction amendment sealed; implementation promoted.** See the [live TODO](TODO.md) for acceptance and remaining gates.
 
 Original R1 seal: explicit user approval on 2026-11-20.
 R2 amendment/reseal: 2026-11-21 after the Process/Event/replay/registry/owner-boundary reviews.
@@ -71,7 +71,10 @@ requalify unchanged primitives at every step.
 
 ## Phase 0 — shared Process settlement + dotlink 0.17.7 convergence
 
-Status: **SHARED CUT COMPLETE / AW + DOTLINK PROCESS CONSUMER SOURCE IMPLEMENTED LOCALLY / PHASE 0B COMPLETE LOCALLY / PUBLICATION + REPIN + REAL-BUBBLEWRAP + WINDOWS-NATIVE QUALIFICATION PENDING**.
+**Published:** AW `20a63a4`, dotlink `85ceccc` with the AW pin, and Phase 0B.
+The [verification record](TODO.md#tests-and-verification) distinguishes
+source convergence from deferred Bubblewrap worker-retirement and native
+Windows checks. The following problem statement describes the pre-fix cut.
 
 The earlier Phase-0 acceptance remains valid historical evidence for the v0.17.6 convergence,
 but dotlink **v0.17.7** (`aefe5e7`, fix `64e3bd8`) exposed one shared Linux launch-lifetime bug
@@ -221,7 +224,7 @@ correction inside the existing `aw-process`/`aw-platform` boundaries.
 
 ### Phase 0A checkpoint — shared facts + direct observation complete (2026-11-21)
 
-Implemented in the current uncommitted AW working tree:
+Implemented at the 2026-11-21 working-tree checkpoint:
 
 - `Tree::{Empty,Live,Unknown}` in `aw-tools`;
 - `ProcessOutputMeta` now carries per-stream completeness and derives aggregate complete;
@@ -860,18 +863,9 @@ Handler invocation/ack. Candidate authority is rechecked at each final owner bou
     caller-visible affinity; if an authorized selector cannot be proven wholly served by one
     Event store, fail/stale explicitly. Do not fabricate merged cursor positions or silently
     return partial results. Exact source/recipient authorization still applies.
-13. Migrate v36 SourceEventBook/pending-delivery state using one source-owner serialized
-    cutover transaction with **`delivery_cutover_rev = current next_event_rev`** before
-    releasing the source owner. Entire revisions (including multiple names sharing one rev)
-    belong to one side: below cutover legacy-owned, at/above cutover DL-200-owned. Install
-    post-cutover subscription baseline/state and fence legacy new admission in that same
-    transaction. Already accepted legacy Inputs retain identity and gain an immutable
-    compatibility disclosure/provenance sidecar keyed to that exact fact; reconstruct the
-    narrowest source/dependency/audience evidence available and mark incomplete provenance
-    conservatively `legacy_protected` so future audience expansion fails closed. Only
-    genuinely pending pre-cutover deliveries bridge once via deterministic migration
-    identity. Crash/restart rereads the cutover rev; no revision can be admitted by both
-    paths and migration never declassifies accepted historical Inputs.
+13. Migrate `SourceEventBook` and pending deliveries in the existing source owner per
+    [SPEC §26.7](SPEC.md#267-migration-from-the-v36-job-only-event-substrate).
+    Qualify source-revision ownership, accepted Input disclosure and bridge replay together.
 
 Qualification:
 - wildcard cardinality/terminal semantics;
@@ -1135,6 +1129,9 @@ remaining registry families only with their actual first consumers.
 5. Keep typed handles registration-local; unrelated root generations do not stale them.
 6. Add scoped runtime `ctx.tools/state/events/settings/models/process/ui` ports.
 7. Add typed State keys with per-key seq/CAS for snapshot-relative updates.
+   The [native-first SQLite slice](../../docs/SDK.md#keep-durable-state-for-one-agent-in-a-native-host)
+   uses the original Store and definition registry. Scoped runtime and Process ports
+   remain separate.
 8. Add View enrichment with per-View errors that never fail the core snapshot.
 9. Add durable EventHandler activation/baseline/cursor/lag/suspend semantics over commit_log,
    using the same StoreId/selector-placement affinity and explicit rebaseline on stale
@@ -1197,13 +1194,11 @@ Qualification:
 
 ## Phase 7 — migration cleanup and final qualification
 
-Retire v36 compatibility state after the original authoritative cutover and accepted
-Input/history receipts are safely retained. Contract obsolete Event cutover state only
-when no legacy delivery can legally recur; legacy provenance becomes normal immutable
-DisclosureManifest dependencies, not a permanent special reader. R6's design gate already
-normalizes documentation into one README mental model, one normative SPEC and historical
-decision records; Phase 7 only synchronizes final status/handoffs/runtime-health wording
-with implemented reality rather than reopening architecture.
+Apply the retirement boundary in
+[SPEC §26.7](SPEC.md#267-migration-from-the-v36-job-only-event-substrate). Retire only
+compatibility paths with no remaining delivery, replay or disclosure consumer. The
+[live TODO](TODO.md) separates drain and restart evidence from approval to contract storage.
+Synchronize status and runtime guidance without restating the normative contracts.
 
 1. Remove public Session vocabulary/surfaces while retaining internal SessionStore.
 2. Remove Signal type/terminology.
@@ -1212,9 +1207,9 @@ with implemented reality rather than reopening architecture.
 5. Migrate persisted legacy state with explicit one-time adapters; no forever-parallel
    runtime.
 6. Keep temporary SDK source wrappers client-only; one semantic wire/runtime surface.
-7. Update docs/handoffs/runtime-health guidance to the final API, including **one current
-   DL-200 status** in both AW and dotlink: sealed, separately implementation-promoted,
-   Phase 0 active; keep earlier unsealed/design-only labels strictly in historical notes.
+7. Update docs/handoffs/runtime-health guidance to the final API. AW's [live TODO](TODO.md)
+   owns current acceptance; downstream handoffs should point to it and distinguish their
+   own qualified versions. Keep older status labels in historical notes.
 8. Run focused cross-repo qualification, then the appropriately broad Rust/Nix gates.
 9. Recheck frozen 017 mount plan remains untouched unless separately promoted.
 10. Recheck no duplicate Session/Event/Source/replay/cache/transaction owner was introduced.
@@ -1232,6 +1227,7 @@ When implementation is separately promoted:
 
 ## Promotion gate
 
-DL-200 implementation was explicitly promoted on **2026-11-21**. Phase 0 is active.
+DL-200 implementation was explicitly promoted on **2026-11-21**. The
+[live TODO](TODO.md) tracks phase acceptance separately from promotion.
 Later phases proceed only after the preceding coherent checkpoint is reviewed/accepted;
 commit/push/release/deploy remain separately user-gated.

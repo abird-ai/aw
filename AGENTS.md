@@ -278,7 +278,8 @@ databases, transcripts, real grants, caches or build outputs.
   project existing owners; changing a view must not retarget an active Agent.
   Provider-private reasoning stays private; incomplete traces fall back to the
   authoritative answer or a bounded error.
-- Version is 0.15.0, SQLite schema v33 and JSONL v1 until an authorized change.
+- Version is 0.15.0 and JSONL is v1. SQLite schema follows `LATEST_SCHEMA_VERSION`
+  in `aw-store`; require explicit authorization for format changes.
   Numbered phases stop at 68; skipped 64/65 indexing/LSP and E6 firmware remain
   parked. Do not invent Phase69 or claim complete v1.5/agentc/security parity.
   Read the affected live protocol before changing storage, retry, networking,

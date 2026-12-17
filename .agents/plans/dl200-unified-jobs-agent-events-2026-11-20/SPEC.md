@@ -3,7 +3,7 @@
 Author: Prasanna Loganathar
 Opened: 2026-11-20
 Design revision: **R6 — architectural simplification, SEALED 2026-11-21, including the sealed shared Process/release-correction amendment**
-Status: **R6 + SHARED PROCESS/RELEASE-CORRECTION AMENDMENT SEALED / IMPLEMENTATION PROMOTED / PHASE-0 CORRECTIVE IMPLEMENTATION GATE PENDING**
+Status: **R6 and shared Process/release-correction amendment sealed; implementation promoted.** See the [live TODO](TODO.md) for acceptance and remaining gates.
 
 ## 0. Relationship to DL-150
 
@@ -6861,7 +6861,7 @@ handoffs or ADR-style decision records rather than restating normative contracts
 
 ## 32. Seal
 
-DL-200 **R6 + the shared Process/release-correction amendment are SEALED / IMPLEMENTATION PROMOTED — PHASE-0 CORRECTIVE IMPLEMENTATION GATE PENDING**.
+DL-200 **R6 and the shared Process/release-correction amendment are sealed. Implementation is promoted.**
 
 - R1 original seal: explicit user approval on **2026-11-20** after the full pre-seal audit.
 - R2-R4 amendment/reseals: 2026-11-21 prior Process/Event/replay/registry/construction/Jobs/
@@ -6908,7 +6908,8 @@ retention/ACL/causal contracts stay unchanged. **R6 is authoritative; R1–R5 ar
 design provenance.**
 
 The phased implementation plan is [`IMPLEMENTATION.md`](IMPLEMENTATION.md). Source
-implementation was separately promoted by the user on 2026-11-21; Phase 0 is active.
+implementation was separately promoted by the user on 2026-11-21. See the
+[live verification record](TODO.md#tests-and-verification) for phase exits.
 Commit, push, release and deployment remain separately gated. The frozen
 `017-sandbox-mount-convergence-2026-11-18` implementation remains outside this promotion
 unless separately promoted.

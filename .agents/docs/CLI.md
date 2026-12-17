@@ -137,8 +137,11 @@ retry of a settled change reads its receipt before consulting the current
 approval. It returns the current redacted Sandbox snapshot, not the
 original private version or permission to remove a later attachment.
 On a miss, the Store checks the requested revision, writer, quiescent
-layout and retained leases before the port rereads policy. Fresh work
-and offline recovery still require independent approval.
+layout and retained leases before the port rereads policy. A past ambient
+Session on either path can block managed changes or closed-Sandbox physical
+cleanup even after logical close. An alternate spelling such as a trailing
+`/.` does not bypass this check. Fresh work and offline recovery still
+require independent approval and physical isolation checks.
 For an uncertain removal, inspect the original revision and release
 evidence. Only an independently authorized offline operator can reconcile
 it with `aw sandbox-source-release --state-dir STATE FILE SANDBOX NAME`.
@@ -155,8 +158,35 @@ ref and revision (including omission). A successful close or an
 acknowledgement of an already closed Sandbox consumes the ID. Exact
 replay returns the currently authorized closed snapshot, which may
 reflect later cleanup, or only `prior_invocation` if access was lost.
-New requests still check the supplied revision. Close requires quiescence;
-it never removes files. Historical unkeyed closes have no replay receipt.
+New requests still check the supplied revision. A live native file observer
+or routed native filesystem worker on the same Store-known layout blocks
+close until the underlying work releases it, including through lexical
+variants of the original Session paths. Active Runs, unresolved execution
+hazards, and Actor Input or Control custody also block through those
+variants. A claimed or accepted Queue delivery holds the layout even without
+a Run; a pending item alone does not. Closing a source Sandbox also
+requires no live Agent on those paths. Routed native Graphs reject a
+mismatched tool root before reading topology and recheck at node launch.
+Configured foreground and background shells use the same Job owner as
+shell nodes in Graphs. There is no standalone shell fallback. Routed
+ambient shell Jobs, including best-effort Jobs, check the configured root
+before resolving cwd and recheck before node preparation. Routed native
+and shell workers take the local layout pin only under their original
+finite Job's writer epoch. A writer transfer does not release an existing
+pin or let an old reservation take a new one. The spawn
+lane revalidates the original Tool grant and transfers the local layout pin
+to the managed Process. Initial stdin follows the same execution deadline
+and stop signal as the rest of the run. An interrupted write may already
+have passed bytes; AW does not retry it. The pin blocks close even between
+Turns and lasts through teardown. It is not proof of descendant exit.
+A routed Job with explicit closed-descendant policy skips before launch
+unless its original router supplies the layout claim. Once claimed,
+close waits for the original owner's no-start or permanent closed-scope
+emptiness record. Cancellation and Job settlement cannot release that claim. An
+abandoned claim survives restart; the trusted Store API can release the
+original reservation only if it never armed. There is no CLI override for
+armed or older claims. Close never removes files or certifies containment
+or retention. Historical unkeyed closes have no replay receipt.
 
 After writer transfer, reconnect before starting any new Sandbox or
 checkpoint change, even if the writer has returned to this node. Retry
@@ -325,13 +355,19 @@ selector defaults to a private, taskless import in the same Domain.
 - Add `--agent-checkpoint-restore-task-sha256 HEX` to select an exact private
   initial task instead.
 - Or add `--agent-checkpoint-restore-inherit-viewers` and request
-  `"access":"inherit"`. Both Projects must have the same owner. The source
-  Agent's **current** direct ACL must grant only View. Stronger permissions
-  reject the entire restore. No task, custom ACL or source grant.
+  `"access":"inherit"`. The source Agent's **current** direct ACL must grant
+  only View. Stronger permissions reject the entire restore.
+- Or repeat `--agent-checkpoint-restore-viewer PRINCIPAL` for the exact
+  ordered list of user or group refs. Send a matching `access` array, e.g.
+  `"access":[{"principal":"PRINCIPAL","permissions":["view"]}]`.
+  This selects an explicit ACL rather than copying the source ACL. Each
+  viewer must pass the existing history disclosure checks.
 
-After publication the two ACLs are independent; group membership stays live.
-For a lost response, repeat the original selection, request ID and parameters.
-Replay checks destination access without copying the source ACL again.
+Both viewer modes require the same Project owner in the same Domain and
+neither admits a task or grants source access. After publication the two
+ACLs are independent; group membership stays live. For a lost response,
+repeat the original selection, request ID and parameters. Replay checks
+current destination access without selecting the source ACL again.
 
 ## Restore history with a retained Git baseline
 
@@ -353,6 +389,13 @@ inspect with the original invocation and `--agent-recover`, or reconcile
 an unpublished candidate with `--agent-abandon`. For stdio requests add
 `--agent-rpc-request`. Repeat the original title and exact task bytes via
 `--agent-task-stdin` if supplied. Never resubmit under a fresh ID to recover.
+
+Prepared Git checkpoint restore, Sandbox baseline creation and derivation
+reserve the exact Store-known root and working directory until publication
+or proven abandonment, including after restart. This blocks a second AW
+Agent from taking either path; it is not physical isolation or an external
+writer fence. New source materialization cannot reuse a prior ambient
+Session's layout on the strength of logical close alone.
 
 For Git restore, Sandbox creation and derivation, an exact published result
 replays under current disclosure, even after writer transfer. Before opening

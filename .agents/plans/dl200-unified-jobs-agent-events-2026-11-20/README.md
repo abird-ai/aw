@@ -4,11 +4,11 @@ Author: @pvl
 Co-authors: OpenAI GPT-5.6 Sol
 Owner: @pvl
 
-**Current priority (14 December 2026):** DL-200 follows the available
-Workspace work. R6 is sealed and promoted. Phase 0B and scoped 1–2 have
-published exits. Phases 3–7 have local checkpoints, not full acceptance.
+**R6 is sealed and promoted.** The [live TODO](TODO.md) records the
+published checkpoint, open acceptance criteria and verification limits.
+For the next authorized work, start with [the current handoff](../../docs/CURRENT_HANDOFF.md)
+and [§10.3](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#103-following-priority--dl-200-r6).
 The wider live harness remains paused.
-Use the [current TODO](TODO.md) and [owner continuation order](../../docs/AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#10-current-implementation-order--workspace-views-first); the Phase-0 wording below is historical.
 
 **Original seal (2026-11-21):** R6 including the shared Process/release-correction amendment.
 R6 was explicitly approved for implementation checkpointing on 2026-11-21 after the
@@ -194,7 +194,7 @@ if required. No frozen 017 mount/config-v13 implementation is promoted here.
 The shared Process cutover uses `ProcessTerminal.occupancy` and
 `Occupancy::{Empty,Live,Unknown}`. The downstream `tree` projection is
 separate. See the [published Phase 0 checks](TODO.md#tests-and-verification);
-later local checkpoints do not update downstream pins.
+publishing a later AW checkpoint does not update downstream pins.
 
 ## Normative files and next handoff
 
