@@ -27,6 +27,7 @@ pub struct EmptyCheckpointRestore {
 enum HistoryAccess {
     Private { task_sha256: Option<String> },
     InheritViewers,
+    CustomViewers(Vec<String>),
 }
 
 impl EmptyCheckpointRestore {
@@ -98,6 +99,17 @@ impl EmptyCheckpointRestore {
         self
     }
 
+    /// Approve the ordered direct View grants for one taskless history
+    /// import. The Store still authorizes each viewer's history access.
+    pub fn for_history_custom_viewers(
+        mut self,
+        checkpoint: String,
+        principals: Vec<String>,
+    ) -> Self {
+        self.history_import = Some((checkpoint, HistoryAccess::CustomViewers(principals)));
+        self
+    }
+
     fn scope(&self) -> EmptyBaselineScope<'_> {
         match &self.history_import {
             Some((checkpoint, HistoryAccess::Private { task_sha256 })) => {
@@ -111,6 +123,13 @@ impl EmptyCheckpointRestore {
                 EmptyBaselineScope::InheritViewers {
                     destination: &self.project,
                     checkpoint,
+                }
+            }
+            Some((checkpoint, HistoryAccess::CustomViewers(principals))) => {
+                EmptyBaselineScope::CustomViewers {
+                    destination: &self.project,
+                    checkpoint,
+                    principals,
                 }
             }
             None => EmptyBaselineScope::Project(&self.project),

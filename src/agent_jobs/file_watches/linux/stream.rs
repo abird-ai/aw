@@ -8,8 +8,13 @@ pub(super) async fn drive(
     store: SessionStore,
     host: AgentListHost,
     job: aw_store::SourceJob,
-    mut initial: Option<DirectoryWatch>,
+    pending: PendingWatch,
 ) {
+    let layout = Arc::new(pending.layout);
+    let mut initial = pending.initial.map(|native| WatchedDirectory {
+        native,
+        layout: layout.clone(),
+    });
     let Ok(caller) = PrincipalId::new(&job.created_by) else {
         return;
     };
@@ -24,8 +29,8 @@ pub(super) async fn drive(
             &host,
             &caller,
             &job.job_ref,
-            &binding,
-            watch,
+            (&binding, watch),
+            &layout,
             initial.take(),
         )
         .await;
@@ -52,10 +57,24 @@ pub(super) async fn drive(
     }
 }
 
-async fn open(grant: Arc<FileWatchGrant>, watch: Arc<FileChanges>) -> Result<DirectoryWatch> {
-    tokio::task::spawn_blocking(move || grant.arm_changes(&watch))
-        .await
-        .map_err(|_| Error::Storage("file watcher did not finish arming"))?
+// Kernel queue first, layout pin last. Both move through the blocking lane
+// and its return slot, which may outlive the observing task.
+struct WatchedDirectory {
+    native: DirectoryWatch,
+    layout: Arc<SandboxLayoutUse>,
+}
+
+async fn open(
+    grant: Arc<FileWatchGrant>,
+    watch: Arc<FileChanges>,
+    layout: Arc<SandboxLayoutUse>,
+) -> Result<WatchedDirectory> {
+    tokio::task::spawn_blocking(move || {
+        let native = grant.arm_changes(&watch)?;
+        Ok(WatchedDirectory { native, layout })
+    })
+    .await
+    .map_err(|_| Error::Storage("file watcher did not finish arming"))?
 }
 
 async fn run(
@@ -63,9 +82,9 @@ async fn run(
     host: &AgentListHost,
     caller: &PrincipalId,
     reference: &str,
-    binding: &[u8; 32],
-    watch: &FileChanges,
-    initial: Option<DirectoryWatch>,
+    (binding, watch): (&[u8; 32], &FileChanges),
+    layout: &Arc<SandboxLayoutUse>,
+    initial: Option<WatchedDirectory>,
 ) -> Result<()> {
     let origin = host.binding().canonical_ref();
     let waiting = || -> Result<bool> {
@@ -89,12 +108,12 @@ async fn run(
     let mut native = if let Some(native) = initial {
         native
     } else {
-        let restored = open(grant.clone(), watch.clone()).await?;
+        let restored = open(grant.clone(), watch.clone(), layout.clone()).await?;
         publish(&[FileChange::RescanRequired {}])?;
         let _ = host.notify_file_events().await;
         restored
     };
-    let mut io = AsyncFd::new(native.as_fd().try_clone_to_owned()?)?;
+    let mut io = AsyncFd::new(native.native.as_fd().try_clone_to_owned()?)?;
     // Recover a blocked or interrupted scan without waiting for another file mutation.
     // Between bounded windows give the kernel queue a chance to publish fresh facts.
     let period = Duration::from_secs(30);
@@ -130,7 +149,7 @@ async fn run(
         let reader = grant.clone();
         let filter = watch.clone();
         let (returned, batch) = tokio::task::spawn_blocking(move || {
-            let batch = reader.read_changes(&filter, &mut native);
+            let batch = reader.read_changes(&filter, &mut native.native);
             (native, batch)
         })
         .await
@@ -148,8 +167,8 @@ async fn run(
             return Ok(());
         }
         if rearm {
-            native = open(grant.clone(), watch.clone()).await?;
-            io = AsyncFd::new(native.as_fd().try_clone_to_owned()?)?;
+            native = open(grant.clone(), watch.clone(), native.layout.clone()).await?;
+            io = AsyncFd::new(native.native.as_fd().try_clone_to_owned()?)?;
         }
         if !changes.is_empty() {
             reconcile |= publish(&changes)?;

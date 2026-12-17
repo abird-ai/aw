@@ -3233,7 +3233,7 @@ mod tests {
             .events_publish(&owner, &source, "#ready", None)
             .unwrap();
         let run = store
-            .event_subscription_deliver(&recipient, subject.as_str(), 1)
+            .deliver_current_event_for_test(&recipient, subject.as_str(), 1)
             .unwrap();
         assert_eq!(run.accepted, 1);
         let rev = store

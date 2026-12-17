@@ -7,7 +7,8 @@
 use crate::{
     actor_admission, actor_queue, agent_job_events, agent_owner, db, durability, event_authority,
     event_input, event_placement::EventSelectorPlacement, event_projection, event_scan,
-    event_source, event_subscription, history_owner, now, Error, PrincipalId, QueueState, Result,
+    event_source, event_subscription, history_owner, now, Error, EventReadyInput, PrincipalId,
+    QueueState, Result,
 };
 use aw_tools::{
     event_subject::{EventPattern, EventSubject},
@@ -21,15 +22,6 @@ use std::collections::{BTreeMap, HashMap};
 
 const MAX_LEGACY_SOURCES: usize = 16_384;
 const MAX_LEGACY_SESSIONS: usize = 16_384;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegacyEventInputWake {
-    pub delivery_id: String,
-    pub recipient_ref: String,
-    pub source_ref: String,
-    pub event_rev: u64,
-    pub mode: String,
-}
 
 #[derive(Clone)]
 struct LegacySourceRow {
@@ -82,75 +74,59 @@ impl crate::SessionStore {
         Ok(rows)
     }
 
-    /// Complete inspection, including historical non-queue hints. Never truncate.
-    pub fn legacy_event_inputs_for_recipient(
-        &self,
-        recipient_ref: &str,
-        limit: usize,
-    ) -> Result<Vec<LegacyEventInputWake>> {
-        if limit == 0 || limit > 4096 {
-            return Err(Error::Limit(
-                "legacy EventInput reconciliation limit must be 1..4096",
-            ));
-        }
-        self.legacy_inputs(recipient_ref, limit, None)
-    }
-
-    /// Recover at most one ActorQueue window. Pending entries can signal
-    /// again; claims and later dispositions must not crowd out fresh work.
+    /// Read one ActorQueue window for the open recipient's original writer.
+    /// Acceptance survives close or writer turnover; readiness does not.
     pub fn pending_translated_event_wakes(
         &self,
         owner: &PrincipalId,
         recipient_ref: &str,
-    ) -> Result<Vec<LegacyEventInputWake>> {
-        self.legacy_inputs(
-            recipient_ref,
-            actor_queue::MAX_PENDING_PER_RECIPIENT,
-            Some(owner),
-        )
-    }
-
-    fn legacy_inputs(
-        &self,
-        recipient_ref: &str,
-        limit: usize,
-        queue_owner: Option<&PrincipalId>,
-    ) -> Result<Vec<LegacyEventInputWake>> {
-        let connection = self.connection()?;
-        if !compat_schema_active(&connection)? {
+        writer_epoch: u64,
+    ) -> Result<Vec<EventReadyInput>> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred))?;
+        if !compat_schema_active(&tx)? {
             return Ok(Vec::new());
         }
+        let (session, branch) = agent_owner::key_for_ref(&tx, recipient_ref)?;
+        let recipient = agent_owner::AgentKey::new(&session, &branch);
+        actor_queue::require_metadata_owner_in(&tx, owner, recipient.session)?;
+        if agent_owner::lifecycle(&tx, recipient)?.0 != "open" {
+            return Ok(Vec::new());
+        }
+        crate::workspace_writer::verify_writer_epoch_for_session(
+            &tx,
+            recipient.session,
+            writer_epoch,
+        )?;
+        let limit = actor_queue::MAX_PENDING_PER_RECIPIENT;
         // Each skipped queue-mode delivery has its own original audit fact.
-        let scan_limit = if queue_owner.is_some() {
-            actor_queue::MAX_EVENTS + limit
-        } else {
-            4096
-        };
-        let mut query = db(connection.prepare(
-            "SELECT c.delivery_id,c.recipient_ref,c.source_ref,c.event_rev,c.mode,
-                    c.legacy_generation,s.delivery_cutover_rev
+        let scan_limit = actor_queue::MAX_EVENTS + limit;
+        let mut query = db(tx.prepare_cached(
+            "SELECT c.delivery_id,c.source_ref,c.event_rev,c.legacy_generation,s.delivery_cutover_rev
              FROM event_legacy_input_compat c
              JOIN agent_event_inputs i ON i.delivery_id=c.delivery_id
              LEFT JOIN event_sources_current s ON s.source_ref=c.source_ref
-             WHERE c.recipient_ref=?1 AND (?2 OR c.mode='queue')
+             WHERE c.recipient_ref=?1 AND c.mode='queue' AND i.recipient_ref=?1
+               AND i.recipient_session_id=?2 AND i.recipient_branch_id=?3
                AND NOT EXISTS(
                    SELECT 1 FROM runs r WHERE r.event_input_delivery_id=c.delivery_id
                )
-             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT ?3",
+             ORDER BY i.created_at,c.event_rev,c.delivery_id LIMIT ?4",
         ))?;
         let rows = db(query.query_map(
-            params![recipient_ref, queue_owner.is_none(), scan_limit + 1],
+            params![
+                recipient_ref,
+                recipient.session,
+                recipient.branch,
+                scan_limit + 1
+            ],
             |row| {
                 Ok((
-                    LegacyEventInputWake {
-                        delivery_id: row.get(0)?,
-                        recipient_ref: row.get(1)?,
-                        source_ref: row.get(2)?,
-                        event_rev: row.get(3)?,
-                        mode: row.get(4)?,
-                    },
-                    row.get::<_, u64>(5)?,
-                    row.get::<_, u64>(6)?,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
+                    row.get::<_, u64>(4)?,
                 ))
             },
         ))?;
@@ -160,47 +136,38 @@ impl crate::SessionStore {
             if scanned == scan_limit {
                 return Err(Error::Limit("legacy EventInput scan bound exceeded"));
             }
-            let (wake, generation, cutover) = db(row)?;
+            let (delivery_id, source_ref, event_rev, generation, cutover) = db(row)?;
             // Older v54 openers may already have bridged an accepted wake.
             // Preserve both records; never project the duplicate into the Queue.
-            if wake.event_rev < cutover
-                && wake.mode == "queue"
+            if event_rev < cutover
                 && already_queued(
-                    &connection,
-                    &wake.source_ref,
-                    wake.event_rev,
+                    &tx,
+                    &source_ref,
+                    event_rev,
                     recipient_ref,
+                    recipient,
                     generation,
                 )?
             {
                 continue;
             }
-            if let Some(owner) = queue_owner {
-                // No audit read for recipients without translated queue work.
-                let facts = match &queue {
-                    Some(facts) => facts,
-                    None => {
-                        let (session, _) = agent_owner::key_for_ref(&connection, recipient_ref)?;
-                        queue.insert(actor_queue::owner_queue_by_id_in(
-                            &connection,
-                            owner,
-                            &session,
-                        )?)
-                    }
-                };
-                if facts
-                    .get(&wake.delivery_id)
-                    .is_some_and(|f| f.state != QueueState::Pending)
-                {
-                    continue;
-                }
-            } else if ready.len() == limit {
-                return Err(Error::Limit(
-                    "legacy EventInput reconciliation bound exceeded",
-                ));
+            // No audit snapshot for recipients without translated queue work.
+            let facts = match &queue {
+                Some(facts) => facts,
+                None => queue.insert(actor_queue::queue_by_id_in(&tx, recipient.session)?),
+            };
+            if facts
+                .get(&delivery_id)
+                .is_some_and(|f| f.state != QueueState::Pending)
+            {
+                continue;
             }
-            ready.push(wake);
-            if queue_owner.is_some() && ready.len() == limit {
+            ready.push(EventReadyInput {
+                delivery_id,
+                payload: event_input::translated_queue_payload(&source_ref, event_rev),
+                source_ref,
+            });
+            if ready.len() == limit {
                 break;
             }
         }
@@ -243,29 +210,26 @@ fn already_queued(
     connection: &Connection,
     source: &str,
     rev: u64,
-    recipient: &str,
+    recipient_ref: &str,
+    recipient: agent_owner::AgentKey<'_>,
     generation: u64,
 ) -> Result<bool> {
-    let (session, branch) = agent_owner::key_for_ref(connection, recipient)?;
-    let id = actor_queue::job_event_queue_id(source, rev, recipient, generation);
-    let mut query = db(connection.prepare_cached(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-         AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq LIMIT 1",
-    ))?;
-    let Some(encoded) = db(query
-        .query_row(params![session, actor_queue::ACTION, id], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional())?
+    let id = actor_queue::job_event_queue_id(source, rev, recipient_ref, generation);
+    let Some(original) = actor_queue::fact_by_id_in(
+        connection,
+        recipient.session,
+        &id,
+        actor_queue::QueueEnd::Original,
+    )?
     else {
         return Ok(false);
     };
-    let original: crate::ActorQueueFact = crate::decode(&encoded)?;
-    if original.request.branch_id != branch
-        || original.request.session_id != session
+    if original.request.branch_id != recipient.branch
         || original.request.sender != format!("job-event:{:x}", Sha256::digest(source.as_bytes()))
         || original.payload_sha256
-            != actor_queue::hash_payload(format!("job event source={source} rev={rev}").as_bytes())
+            != actor_queue::hash_payload(
+                event_input::translated_queue_payload(source, rev).as_bytes(),
+            )
     {
         return Err(Error::Storage("legacy Job wake custody mismatch"));
     }
@@ -284,18 +248,21 @@ pub(crate) fn require_unique_delivery(connection: &Connection, delivery: &str) -
     let mut rows = db(query.query([delivery]))?;
     if let Some(row) = db(rows.next())? {
         let rev = db(row.get::<_, u64>(1))?;
-        if rev < db(row.get::<_, u64>(4))?
-            && already_queued(
+        if rev < db(row.get::<_, u64>(4))? {
+            let recipient_ref: String = db(row.get(2))?;
+            let (session, branch) = agent_owner::key_for_ref(connection, &recipient_ref)?;
+            if already_queued(
                 connection,
                 &db(row.get::<_, String>(0))?,
                 rev,
-                &db(row.get::<_, String>(2))?,
+                &recipient_ref,
+                agent_owner::AgentKey::new(&session, &branch),
                 db(row.get(3))?,
-            )?
-        {
-            return Err(Error::Conflict(
-                "legacy Job wake already has queue custody; inspect original Input",
-            ));
+            )? {
+                return Err(Error::Conflict(
+                    "legacy Job wake already has queue custody; inspect original Input",
+                ));
+            }
         }
     }
     Ok(())
@@ -551,16 +518,18 @@ fn bridge_pending_delivery(connection: &Connection, delivery: &JobEventDelivery)
         ));
     }
     // Only an admitted rule has a current recipient whose custody we can inspect.
-    if mode == JobWakeMode::Queue
-        && already_queued(
+    if mode == JobWakeMode::Queue {
+        let (session, branch) = agent_owner::key_for_ref(connection, &delivery.recipient_ref)?;
+        if already_queued(
             connection,
             &delivery.source_ref,
             delivery.event_rev,
             &delivery.recipient_ref,
+            agent_owner::AgentKey::new(&session, &branch),
             delivery.subscription_generation,
-        )?
-    {
-        return Ok(());
+        )? {
+            return Ok(());
+        }
     }
     let candidate = ensure_legacy_candidate(connection, delivery)?;
     let creator = PrincipalId::new(rule.legacy_created_by.clone())?;

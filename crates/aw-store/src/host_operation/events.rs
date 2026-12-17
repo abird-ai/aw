@@ -17,15 +17,16 @@ struct TurnInput {
     data_digest: String,
 }
 
-/// A host-selected automatic recipient. Selection alone grants no delivery.
-/// Existing references must already belong to this Store. A live selection
-/// is persisted only with an effective subscription change.
+/// A live automatic recipient selection. The original Store write installs the grant.
+pub struct EventWakeSelection {
+    pub admission: crate::AgentJobWakeAdmission,
+    pub writer_epoch: u64,
+}
+
+/// Constructor wake for a durable source Job. Existing references must belong to this Store.
 pub enum EventWake {
     Existing(String),
-    Selected {
-        admission: Box<crate::AgentJobWakeAdmission>,
-        writer_epoch: u64,
-    },
+    Selected(Box<EventWakeSelection>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -54,9 +55,8 @@ impl SubscriptionSelection {
 
 #[derive(Clone, Copy)]
 enum SubscriptionAuthority<'a> {
-    Routed(&'a SubscriptionSelection, Option<&'a EventWake>),
+    Routed(&'a SubscriptionSelection, Option<&'a EventWakeSelection>),
     Host,
-    Wake(&'a str),
     DirectoryWatch(&'a [u8; 32]),
 }
 
@@ -121,31 +121,18 @@ impl<'a> Change<'a> {
             Self::Typed(call) => call.apply(tx),
             Self::Subscribe(req, authority) => {
                 let recipient = req.recipient_ref.as_str();
-                let subscribe = |wake: Option<&str>| {
-                    if let Some(reference) = wake {
-                        SessionStore::subscribe_events_with_wake_in(
-                            tx,
-                            caller,
-                            req.subject.as_str(),
-                            recipient,
-                            req.enabled,
-                            req.once,
-                            reference,
-                        )
-                    } else {
-                        SessionStore::subscribe_events_in(
-                            tx,
-                            caller,
-                            req.subject.as_str(),
-                            recipient,
-                            req.enabled,
-                            req.once,
-                        )
-                    }
+                let subscribe = || {
+                    SessionStore::subscribe_events_in(
+                        tx,
+                        caller,
+                        req.subject.as_str(),
+                        recipient,
+                        req.enabled,
+                        req.once,
+                    )
                 };
                 let update = match authority {
-                    SubscriptionAuthority::Host => subscribe(None),
-                    SubscriptionAuthority::Wake(reference) => subscribe(Some(reference)),
+                    SubscriptionAuthority::Host => subscribe(),
                     SubscriptionAuthority::DirectoryWatch(_) => {
                         SessionStore::subscribe_events_with_authority_in(
                             tx,
@@ -164,7 +151,7 @@ impl<'a> Change<'a> {
                             ));
                         }
                         match wake {
-                            Some(EventWake::Selected {
+                            Some(EventWakeSelection {
                                 admission,
                                 writer_epoch,
                             }) => {
@@ -189,8 +176,7 @@ impl<'a> Change<'a> {
                                 }
                                 Ok(update)
                             }
-                            Some(EventWake::Existing(reference)) => subscribe(Some(reference)),
-                            None => subscribe(None),
+                            None => subscribe(),
                         }
                     }
                 }?;
@@ -370,7 +356,7 @@ impl SessionStore {
         origin: crate::AgentStateOrigin<'_>,
         key: &str,
         request: &SubscribeEventsRequest,
-        select: impl FnOnce() -> Result<Option<EventWake>>,
+        select: impl FnOnce() -> Result<Option<EventWakeSelection>>,
     ) -> Result<SubscriptionUpdate> {
         use std::ops::ControlFlow;
         let admission = self.read_agent_snapshot(|tx| {
@@ -421,20 +407,13 @@ impl SessionStore {
         key: &str,
         request: &SubscribeEventsRequest,
     ) -> Result<SubscriptionUpdate> {
-        self.host_events_subscribe_with_wake(caller, origin, key, request, None)
-    }
-
-    /// A model subscription may carry the invocation's exact, host-issued wake grant.
-    pub fn host_events_subscribe_with_wake<'a>(
-        &self,
-        caller: &PrincipalId,
-        origin: impl Into<crate::AgentStateOrigin<'a>>,
-        key: &str,
-        request: &SubscribeEventsRequest,
-        wake: Option<&str>,
-    ) -> Result<SubscriptionUpdate> {
-        let authority = wake.map_or(SubscriptionAuthority::Host, SubscriptionAuthority::Wake);
-        self.update_subscription(caller, origin.into(), key, request, authority)
+        self.update_subscription(
+            caller,
+            origin.into(),
+            key,
+            request,
+            SubscriptionAuthority::Host,
+        )
     }
 
     /// Native watch owner holds the original file grant until receipt and rule commit.
@@ -779,7 +758,7 @@ mod tests {
         assert!(!register(&store, "redundant-arm").changed);
         assert_eq!(
             store
-                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
                 .unwrap()
                 .accepted,
             0
@@ -803,7 +782,7 @@ mod tests {
         store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER fail_once BEFORE UPDATE OF delivery_id
             ON event_one_shot_subscriptions BEGIN SELECT RAISE(ABORT, 'simulated admission crash'); END;").unwrap();
         assert!(store
-            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
             .is_err());
         store
             .connection()
@@ -811,7 +790,7 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_once")
             .unwrap();
         let first = store
-            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
             .unwrap();
         assert_eq!(first.accepted, 1);
         assert!(!first.more);
@@ -826,7 +805,7 @@ mod tests {
         assert_eq!(register(&store, "arm"), original);
         assert_eq!(
             store
-                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
                 .unwrap()
                 .accepted,
             0
@@ -839,7 +818,6 @@ mod tests {
             .remove(0);
         assert_eq!(first_rule.state, crate::EventSubscriptionState::Fulfilled);
         assert_eq!(first_rule.generation, 1);
-        assert!(!store.deliver_event_wake(&first_rule, 32).unwrap().more);
         let second_rule = store
             .event_wake_rules(
                 &actor,
@@ -851,21 +829,39 @@ mod tests {
             .remove(0);
         assert_eq!(second_rule.generation, 2);
         assert_eq!(second_rule.state, crate::EventSubscriptionState::Active);
-        let (ready, _) = store
-            .pending_event_wakes(&actor, &first_rule, 0, 32)
-            .unwrap();
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].delivery_id, first.ready_inputs[0]);
+        let epoch = {
+            let conn = store.connection().unwrap();
+            let (session, _) = agent_owner::key_for_ref(&conn, &recipient).unwrap();
+            crate::workspace_writer::workspace_writer_for_session(&conn, &session)
+                .unwrap()
+                .writer_epoch
+        };
+        let recover = |rule: &crate::EventSubscriptionView, epoch| {
+            let mut ready = Vec::new();
+            store.reconcile_event_wake(
+                &actor,
+                rule,
+                32,
+                epoch,
+                || Ok(()),
+                |input| {
+                    ready.push(input.delivery_id.clone());
+                    Ok(())
+                },
+            )?;
+            Ok::<_, Error>(ready)
+        };
+        assert!(matches!(
+            recover(&first_rule, epoch + 1),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(recover(&first_rule, epoch).unwrap(), first.ready_inputs);
         let mut wrong_grant = first_rule;
         wrong_grant.authority_ref = "unrelated".into();
-        assert!(store
-            .pending_event_wakes(&actor, &wrong_grant, 0, 32)
-            .unwrap()
-            .0
-            .is_empty());
+        assert!(recover(&wrong_grant, epoch).unwrap().is_empty());
         assert_eq!(
             store
-                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
                 .unwrap()
                 .accepted,
             0
@@ -873,7 +869,7 @@ mod tests {
         publish(&store, "third");
         assert_eq!(
             store
-                .event_subscription_deliver(&recipient, subject.as_str(), 32)
+                .deliver_current_event_for_test(&recipient, subject.as_str(), 32)
                 .unwrap()
                 .accepted,
             1

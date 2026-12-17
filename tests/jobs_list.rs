@@ -3575,6 +3575,202 @@ async fn journaled_turn_timeline_rewinds_real_rows_for_marker_and_row_limits() {
     }
 }
 
+#[tokio::test]
+async fn routed_direct_and_graph_reads_require_the_bound_native_layout() {
+    let store = SessionStore::in_memory().unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let root = Temp::empty();
+    let other = Temp::empty();
+    for dir in [&root, &other] {
+        std::fs::write(dir.0.join("note"), "bound text").unwrap();
+    }
+    let (session, branch) = store
+        .create(
+            &actor,
+            "direct reads",
+            SessionBinding {
+                tool_root: root.0.canonicalize().unwrap(),
+                ..root.binding()
+            },
+        )
+        .unwrap();
+    let binding = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    for (dir, matches) in [(&root, true), (&other, false)] {
+        let mut options = LocalToolOptions::new(&dir.0, ToolMode::ReadOnly);
+        options.selected_tools = vec!["read".into(), "batch".into()];
+        let graph = json!({"background":true, "ops":[["read", {"path":"note", "numbered":false}]]});
+        let mut fixture = JournalAgent::publish_bound(
+            &store,
+            &actor,
+            router.clone(),
+            Script::with_calls(if matches {
+                vec![("batch", graph.clone())]
+            } else {
+                vec![]
+            }),
+            options,
+            binding.clone(),
+        )
+        .await;
+        for arguments in [
+            json!({"path":"note", "numbered":false}),
+            json!({"path":"note", "offset":1, "limit":1, "numbered":false}),
+        ] {
+            if matches {
+                let output = fixture.observe("read", arguments).await;
+                assert!(!output.is_error && output.content.contains("bound text"));
+            } else {
+                fixture
+                    .expect_denied(
+                        "read",
+                        arguments,
+                        "native Tool root differs from its Store layout",
+                    )
+                    .await;
+            }
+        }
+        if matches {
+            let snapshot = fixture
+                .host
+                .manager()
+                .runtime_snapshot(&fixture.jobs[0])
+                .unwrap();
+            assert_eq!(
+                snapshot.summary.unwrap().0,
+                aw_tools::filesystem::status::Primary::Ok
+            );
+        } else {
+            fixture
+                .expect_denied(
+                    "batch",
+                    graph,
+                    "native Tool root differs from its Store layout",
+                )
+                .await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routed_closed_process_no_start_releases_exact_finite_layout() {
+    use aw_tools::filesystem::status::Primary;
+    use aw_tools_adapter::{agent_jobs::AgentJobRouter, process::ContainmentRequirement};
+
+    let root = Temp::empty();
+    let state = Temp::empty();
+    let store = SessionStore::open(&state.0.join("state")).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+    let options = |dir: &Temp| {
+        let mut options = LocalToolOptions::new(&dir.0, ToolMode::Trusted);
+        options.selected_tools = vec!["bash".into(), "batch".into()];
+        options.bash = bash_executable();
+        options.local_process_containment = ContainmentRequirement::ClosedDescendants;
+        options
+    };
+    let (session, branch) = store
+        .create(
+            &actor,
+            "closed Process fixture",
+            SessionBinding {
+                tool_root: root.0.join(""),
+                ..root.binding()
+            },
+        )
+        .unwrap();
+    let binding = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let args = json!({"command":"printf spawned > marker"});
+    let script = Script::with_calls(vec![
+        (
+            "bash",
+            json!({"command":args["command"], "background":true}),
+        ),
+        (
+            "batch",
+            json!({"ops":[["bash",args],["bash",args,"*"]], "background":true}),
+        ),
+    ]);
+    let fixture = JournalAgent::start_bound(
+        &store,
+        &actor,
+        router.clone(),
+        script,
+        options(&root),
+        binding.clone(),
+    )
+    .await;
+    for (id, nodes) in fixture.jobs.iter().zip([1, 2]) {
+        let job = fixture
+            .host
+            .finite_job_provenance(id)
+            .unwrap()
+            .canonical_job_ref;
+        let snapshot = fixture.host.manager().runtime_snapshot(id).unwrap();
+        assert_eq!(snapshot.summary.unwrap().0, Primary::Fail);
+        assert_eq!(snapshot.finished, nodes);
+        assert!(!snapshot.journal_unknown);
+        for coordinate in 1..=nodes {
+            // The runner refused containment after routed claim/arm, not
+            // because layout admission failed before handoff.
+            let page = fixture
+                .host
+                .manager()
+                .output_page(id, coordinate, OutputStream::Result, 0, 1024)
+                .unwrap();
+            assert!(std::str::from_utf8(&page.bytes)
+                .unwrap()
+                .contains("required closed descendant containment is unavailable"));
+        }
+        assert!(matches!(
+            store.claim_finite_process_layout(
+                &actor,
+                &fixture.binding,
+                router.list_namespace().unwrap(),
+                &job,
+                1,
+                &root.0,
+            ),
+            Err(Error::Denied(
+                "finite Job layout reservation is no longer runnable"
+            ))
+        ));
+    }
+    assert!(!root.0.join("marker").exists());
+    drop(fixture);
+
+    let other = Temp::empty();
+    let mut mismatched_options = options(&other);
+    mismatched_options.local_process_containment = ContainmentRequirement::BestAvailable;
+    let mut mismatched = JournalAgent::publish_bound(
+        &store,
+        &actor,
+        router,
+        Script::with_calls(vec![]),
+        mismatched_options,
+        binding,
+    )
+    .await;
+    // Even a best-effort shell-only Graph rejects the configured root
+    // before attempting to resolve its missing cwd.
+    mismatched
+        .expect_denied(
+            "batch",
+            json!({"ops":[["bash", {"command":"true", "dir":"missing"}]]}),
+            "native Tool root differs from its Store layout",
+        )
+        .await;
+    let lease = store
+        .acquire_local_maintenance_lease("maintenance", Duration::from_secs(5))
+        .unwrap();
+    store.release_local_maintenance_lease(&lease).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn queued_process_settles_between_turns() {
@@ -3601,6 +3797,13 @@ async fn queued_process_settles_between_turns() {
         origin.rsplit_once("/a:").unwrap().0,
     )
     .unwrap();
+    let alias = store
+        .sandbox_create_fresh(
+            &actor,
+            origin.rsplit_once("/a:").unwrap().0,
+            &root.binding(),
+        )
+        .unwrap();
     let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
     let mut tools = LocalToolOptions::new(&root.0, ToolMode::Trusted);
     tools.selected_tools = vec!["bash".into(), "jobs_read".into()];
@@ -3610,7 +3813,7 @@ async fn queued_process_settles_between_turns() {
     let script = Script::with_calls(vec![(
         "bash",
         json!({
-            "command":"while [[ ! -e release ]]; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done; printf ready",
+            "command":"printf started >&2; while [[ ! -e release ]]; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done; printf ready",
             "background":true
         }),
     )]);
@@ -3638,7 +3841,7 @@ async fn queued_process_settles_between_turns() {
     .unwrap();
     let driver = activation.activate(&origin).unwrap().unwrap();
 
-    let service = aw_host::Service::from_store(store);
+    let service = aw_host::Service::from_store(store.clone());
     let owner = router.host_live_owner(&origin).unwrap();
     let input = service
         .agents()
@@ -3673,6 +3876,27 @@ async fn queued_process_settles_between_turns() {
     let [process] = page.children.as_slice() else {
         panic!("expected one published Process: {page:?}")
     };
+    let entered = aw_control::ReadStreamRequest {
+        target: process.clone(),
+        view: aw_control::Stream::Stderr,
+        offset: 0.into(),
+        limit: 64,
+    };
+    // Pipe output proves handoff completed; a file written by the child would not.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !jobs
+            .read(&context, &entered)
+            .is_ok_and(|page| page.text == "started")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the live Process must report through its original output owner");
+    assert!(matches!(
+        store.sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev)),
+        Err(Error::Conflict("Sandbox layout still has native workers"))
+    ));
     let calls = Arc::new(AtomicUsize::new(0));
     let registry = ExtensionRegistry::new();
     let label = registry
@@ -3720,6 +3944,13 @@ async fn queued_process_settles_between_turns() {
             },
         )
         .unwrap();
+    assert_eq!(
+        store
+            .sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev))
+            .unwrap()
+            .lifecycle,
+        aw_store::SandboxLifecycle::Closed
+    );
     driver.close().unwrap();
     assert_eq!(output.text, "ready");
     assert!(output.writer_finished);

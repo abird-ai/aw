@@ -1,10 +1,13 @@
 //! Bounded binary tools; media rendering remains a separate AW provider port.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use aw_agent_core::*;
+#[cfg(test)]
 use aw_platform::scoped_fs::Root;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::sync::Arc;
 const DEFAULT_READ_WINDOW: usize = 24 * 1024;
 const MAX_EDIT_RANGES: usize = aw_tools::binary::MAX_EDIT_RANGES;
@@ -246,7 +249,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) struct Binary {
-    root: Arc<Root>,
+    root: AmbientRoot,
     op: Operation,
     limits: crate::LocalToolLimits,
 }
@@ -256,11 +259,15 @@ impl Binary {
         Self::with_limits(root, op, crate::LocalToolLimits::default())
     }
     pub(crate) fn with_limits(
-        root: Arc<Root>,
+        root: impl Into<AmbientRoot>,
         op: Operation,
         limits: crate::LocalToolLimits,
     ) -> Self {
-        Self { root, op, limits }
+        Self {
+            root: root.into(),
+            op,
+            limits,
+        }
     }
 }
 fn binary_plan_error(error: aw_tools::binary::PlanError) -> Error {
@@ -399,7 +406,7 @@ impl Tool for Binary {
             self.validate(value)?;
             let result_bytes = ctx.result_budget(self.limits.result_bytes)?;
             let value = value.clone();
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let op = self.op;
             let limits = self.limits;
             let answer = aw_tools::asynchronous::run_blocking(move || -> Result<ToolOutput> {

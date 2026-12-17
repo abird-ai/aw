@@ -1,11 +1,14 @@
 //! Exact-path file lifecycle tools. AW owns journal/ToolPolicy; the platform
 //! root owns pinned authority, mutation locks and no-replace publication.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use aw_agent_core::{Error, Result, Tool, ToolContext, ToolFuture, ToolOutput, ToolSpec};
+#[cfg(test)]
 use aw_platform::scoped_fs::Root;
 use aw_tools::filesystem::lifecycle as life;
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(test)]
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -16,7 +19,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) struct Lifecycle {
-    root: Arc<Root>,
+    root: AmbientRoot,
     op: Operation,
     limits: crate::LocalToolLimits,
 }
@@ -26,11 +29,15 @@ impl Lifecycle {
         Self::with_limits(root, op, crate::LocalToolLimits::default())
     }
     pub(crate) fn with_limits(
-        root: Arc<Root>,
+        root: impl Into<AmbientRoot>,
         op: Operation,
         limits: crate::LocalToolLimits,
     ) -> Self {
-        Self { root, op, limits }
+        Self {
+            root: root.into(),
+            op,
+            limits,
+        }
     }
 }
 #[derive(Deserialize)]
@@ -106,7 +113,7 @@ impl Tool for Lifecycle {
             self.validate(input)?;
             let _ = ctx.result_budget(self.limits.result_bytes)?;
             let value = input.clone();
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let op = self.op;
             let token = ctx.cancellation.clone();
             let answer = aw_tools::asynchronous::run_blocking(move || -> Result<ToolOutput> {

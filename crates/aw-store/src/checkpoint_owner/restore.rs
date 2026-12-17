@@ -14,7 +14,9 @@ use crate::{
     resources::project::{
         authorize_project_create, parse_project_ref, require_active_agent_project, ProjectRef,
     },
-    sandbox_owner, stable_user_principal,
+    sandbox_owner,
+    source_barrier::LayoutReservation,
+    stable_user_principal,
     store_scope::StoreScope,
     user_for_principal, AgentHistoryForkAccess, AgentSnapshot, Error, Result, SessionBinding,
     SessionStore, SourceMutationBarrier, SourceMutationSet,
@@ -114,9 +116,24 @@ pub(crate) struct RestoreBoundary {
     // Its original immutable version/retention inputs belong to this receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline_sources: Option<SourceSet>,
+    // Older Prepared receipts did not reserve the destination paths. Do not
+    // add leases when recovering one of those original source-only claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_reservation: Option<LayoutReservation>,
 }
 
 impl RestoreBoundary {
+    pub(crate) fn mutation_set(&self, sources: &SourceSet) -> Result<SourceMutationSet> {
+        Ok(SourceMutationSet::from_anchors(&sources.anchors)?
+            .with_layout_reservation(self.layout_reservation.as_ref()))
+    }
+
+    fn layout_preparation<'a>(&self, candidate: &'a ConstructionCandidate) -> Option<&'a str> {
+        self.layout_reservation
+            .as_ref()
+            .map(|_| candidate.prepare_id())
+    }
+
     fn check_writer(&self, caller: crate::SourceCaller<'_>) -> Result<()> {
         caller.check_writer(&self.destination_project, self.destination_writer_epoch)
     }
@@ -150,6 +167,14 @@ impl RestoreBoundary {
         label(&self.source_agent_ref, 2048)?;
         label(&self.title, 160)?;
         self.access.validate()?;
+        if let Some(layout) = &self.layout_reservation {
+            layout.validate()?;
+            if sources.is_none() {
+                return Err(Error::Conflict(
+                    "restore layout reservation requires source custody",
+                ));
+            }
+        }
         let project = parse_project_ref(&self.destination_project)?;
         let ConstructionCandidate::Agent {
             sandbox: Some(sandbox),
@@ -439,6 +464,7 @@ fn observe_in(
         binding_digest: binding_digest.to_owned(),
         baseline_digest: None,
         baseline_sources: None,
+        layout_reservation: None,
     };
     Ok(RestoreObservation {
         session: row.session,
@@ -453,7 +479,7 @@ fn observe_prepared_in(
     connection: &Connection,
     actor: &PrincipalId,
     request: &CheckpointRestoreRequest,
-    layout_digest: &str,
+    binding: &SessionBinding,
     limit: SourceSetLimit,
     registry: &SourceDriverRegistryReader,
     baseline: Option<&SourceSet>,
@@ -462,11 +488,12 @@ fn observe_prepared_in(
         connection,
         actor,
         request,
-        layout_digest,
+        &binding_digest(binding)?,
         limit,
         registry,
         None,
     )?;
+    observed.boundary.layout_reservation = Some(LayoutReservation::from_binding(binding)?);
     if let Some(baseline) = baseline {
         if !observed.sources.anchors.is_empty() {
             return Err(Error::Conflict(
@@ -609,15 +636,28 @@ impl<'a> PreparedCheckpointRestore<'a> {
         registry: &SourceDriverRegistryReader,
     ) -> Result<history_owner::ResolvedHistorySource> {
         let boundary = self.boundary();
-        let observed = observe_prepared_in(
+        let mut observed = observe_prepared_in(
             tx,
             &self.actor,
             &boundary.request(),
-            &binding_digest(binding)?,
+            binding,
             self.store.inner.source_limit,
             registry,
             boundary.baseline_sources.as_ref(),
         )?;
+        if observed.boundary.layout_reservation != boundary.layout_reservation {
+            if let Some(reservation) = &boundary.layout_reservation {
+                if !reservation.matches_binding(binding)? {
+                    return Err(Error::Conflict("checkpoint restore boundary changed"));
+                }
+            }
+            // Prior receipts keep their recorded keys (or no layout keys).
+            // The rest of the boundary still compares the exact binding digest.
+            observed
+                .boundary
+                .layout_reservation
+                .clone_from(&boundary.layout_reservation);
+        }
         if observed.boundary != *boundary
             || observed.materialization_sources() != &self.anchors
             || self.receipt.origin() != AgentKey::new(&observed.session, &observed.branch)
@@ -627,7 +667,12 @@ impl<'a> PreparedCheckpointRestore<'a> {
         self.receipt
             .require_compatible(registry, Some(&self.anchors))?;
         require_candidate_absent(tx, &self.receipt.candidate)?;
-        sandbox_owner::require_fresh_layout_in(tx, &boundary.destination_project, binding)?;
+        sandbox_owner::require_fresh_source_layout_in(
+            tx,
+            &boundary.destination_project,
+            binding,
+            boundary.layout_preparation(&self.receipt.candidate),
+        )?;
         Ok(observed.history)
     }
 
@@ -839,7 +884,7 @@ fn publish_restored_agent_in(
         tx,
         actor,
         sandbox,
-        binding,
+        (binding, boundary.layout_preparation(&receipt.candidate)),
         sources,
         &store.inner.source_drivers,
         store.inner.source_limit,
@@ -1108,7 +1153,21 @@ fn observe_baseline_in(
         &store.inner.source_drivers,
         sources,
     )?;
-    sandbox_owner::require_fresh_layout_in(tx, &observed.boundary.destination_project, binding)?;
+    if sources.is_empty() {
+        sandbox_owner::require_fresh_layout_in(
+            tx,
+            &observed.boundary.destination_project,
+            binding,
+            None,
+        )?;
+    } else {
+        sandbox_owner::require_fresh_source_layout_in(
+            tx,
+            &observed.boundary.destination_project,
+            binding,
+            None,
+        )?;
+    }
     SourceMutationSet::from_bindings(sources)?.require_unleased_in(tx)?;
     Ok(observed)
 }
@@ -1147,6 +1206,13 @@ pub enum EmptyBaselineScope<'a> {
     InheritViewers {
         destination: &'a str,
         checkpoint: &'a str,
+    },
+    /// Taskless, same owner and Domain. Approve exactly these ordered
+    /// direct View grants, independently of the current source ACL.
+    CustomViewers {
+        destination: &'a str,
+        checkpoint: &'a str,
+        principals: &'a [String],
     },
 }
 
@@ -1201,6 +1267,21 @@ impl EmptyBaselineScope<'_> {
                     && matches!(access, AgentHistoryForkAccess::Inherit)
                     && task.is_none()
             }
+            Self::CustomViewers {
+                destination,
+                checkpoint,
+                principals,
+            } => {
+                project == Some(destination)
+                    && id == checkpoint
+                    && task.is_none()
+                    && !principals.is_empty()
+                    && matches!(access, AgentHistoryForkAccess::Custom(grants)
+                        if grants.len() == principals.len()
+                            && grants.iter().zip(principals).all(|(grant, principal)|
+                                grant.principal == *principal
+                                    && grant.permissions == crate::AgentPermissions::VIEW_ONLY))
+            }
         };
         if !allowed {
             return Err(Error::Denied(
@@ -1220,13 +1301,16 @@ impl EmptyBaselineScope<'_> {
             | Self::InheritViewers {
                 destination: approved,
                 ..
+            }
+            | Self::CustomViewers {
+                destination: approved,
+                ..
             } => {
                 let from = parse_project_ref(source)?;
                 let to = parse_project_ref(destination)?;
                 destination == approved
                     && from.domain == to.domain
-                    && (!matches!(self, Self::InheritViewers { .. })
-                        || from.identity == to.identity)
+                    && (matches!(self, Self::HistoryImport { .. }) || from.identity == to.identity)
             }
         };
         if !allowed {
@@ -1836,16 +1920,17 @@ impl SessionStore {
             c,
             caller.actor(),
             request,
-            &binding_digest(layout.binding)?,
+            layout.binding,
             self.inner.source_limit,
             &self.inner.source_drivers.reader()?,
             layout.baseline.as_ref(),
         )?;
         observed.boundary.check_writer(caller)?;
-        sandbox_owner::require_fresh_layout_in(
+        sandbox_owner::require_fresh_source_layout_in(
             c,
             &observed.boundary.destination_project,
             layout.binding,
+            None,
         )?;
         SourceMutationSet::from_anchors(&observed.materialization_sources().anchors)?
             .require_unleased_in(c)?;
@@ -1943,7 +2028,7 @@ impl SessionStore {
             sandbox: Some(sandbox),
         };
         observed.boundary.validate(&candidate, Some(&sources))?;
-        let set = SourceMutationSet::from_anchors(&anchors.anchors)?;
+        let set = observed.boundary.mutation_set(&anchors)?;
         let receipt = ConstructionPreparation {
             operation: ConstructionOperation::CheckpointRestore,
             scope: creator.clone(),
@@ -1977,7 +2062,7 @@ impl SessionStore {
             &tx,
             actor,
             request,
-            &binding_digest(binding)?,
+            binding,
             limit,
             &registry,
             layout.baseline.as_ref(),
@@ -1991,10 +2076,11 @@ impl SessionStore {
             ));
         }
         require_candidate_absent(&tx, &receipt.candidate)?;
-        sandbox_owner::require_fresh_layout_in(
+        sandbox_owner::require_fresh_source_layout_in(
             &tx,
             &current.boundary.destination_project,
             binding,
+            None,
         )?;
         let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
         db(tx.commit())?;
@@ -2236,7 +2322,11 @@ impl SessionStore {
             }
             let registry = self.inner.source_drivers.reader()?;
             let anchors = inspection_sources_in(&tx, actor, &receipt, &registry)?;
-            let set = SourceMutationSet::from_anchors(&anchors.anchors)?;
+            let boundary = receipt
+                .restore_boundary
+                .as_ref()
+                .ok_or(Error::Storage("restore recovery lost its boundary"))?;
+            let set = boundary.mutation_set(&anchors)?;
             let barrier =
                 self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
             let prepared = PreparedCheckpointRestore {
@@ -2440,10 +2530,25 @@ mod tests {
 
     #[tokio::test]
     async fn restore_preparation_and_recovery_retain_exact_checkpoint_and_private_candidates() {
+        use aw_agent_core::{RetainedSourceArtifact, SourceDriverCompatibility};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct Counted(Arc<AtomicUsize>);
+        impl SourceDriverCompatibility for Counted {
+            fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                crate::source_compatibility::Fixture(()).validate_retained(artifact)
+            }
+        }
+
         let temp = PrivateTemp(std::env::temp_dir().join(id("aw-restore-prepare").unwrap()));
         let actor = PrincipalId::new("internal:fixture:restore-owner").unwrap();
         let driver = DriverKey::builtin("fixture-restore").unwrap();
         let schema = SchemaSupport::new(1, 1).unwrap();
+        let validations = Arc::new(AtomicUsize::new(0));
         let registry = SourceDriverRegistry::new();
         registry
             .register(
@@ -2453,7 +2558,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                crate::source_compatibility::Fixture(()),
+                Counted(validations.clone()),
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
@@ -2598,11 +2703,38 @@ mod tests {
         assert_ne!(current.history_base_id, base.id);
 
         let restored_root = temp.0.join("restored-layout");
-        std::fs::create_dir(&restored_root).unwrap();
+        let restored_cwd = restored_root.join("work");
+        std::fs::create_dir_all(&restored_cwd).unwrap();
         let layout = SessionBinding {
-            working_directory: restored_root.clone(),
+            working_directory: if cfg!(unix) {
+                restored_root.join(".").join("work")
+            } else {
+                restored_cwd.clone()
+            },
             tool_root: restored_root,
             ..layout
+        };
+        let require_reserved_layout = |store: &SessionStore| {
+            // Check both directions: an alternate request and an alternate
+            // spelling on the original receipt. Swap the cwd into the root.
+            let alias_root = if cfg!(unix) {
+                layout.tool_root.join(".")
+            } else {
+                layout.tool_root.clone()
+            };
+            for tool_root in [alias_root, restored_cwd.clone()] {
+                let alias = SessionBinding {
+                    tool_root,
+                    working_directory: temp.0.join("other-work"),
+                    ..layout.clone()
+                };
+                assert!(matches!(
+                    store.create(&actor, "alias of the unpublished layout", alias),
+                    Err(Error::Conflict(
+                        "source mutation is active or requires reconciliation"
+                    ))
+                ));
+            }
         };
         let request = CheckpointRestoreRequest {
             checkpoint: checkpoint.clone(),
@@ -2680,6 +2812,60 @@ mod tests {
                 |_, _, _| panic!("view is not derive/destination/source authority")
             )
             .is_err());
+        let project = reference.rsplit_once("/a:").unwrap().0;
+        let alias_layout = SessionBinding {
+            tool_root: layout.tool_root.join("."),
+            working_directory: temp.0.join("different-cwd"),
+            ..layout.clone()
+        };
+        std::fs::create_dir(&alias_layout.working_directory).unwrap();
+        let empty = store
+            .sandbox_create_fresh(&actor, project, &alias_layout)
+            .unwrap();
+        let anchor = &anchors.anchors[0];
+        let incoming = SourceBinding {
+            name: anchor.name.clone(),
+            driver: anchor.driver.clone(),
+            binding_schema: 1,
+            source_ref: anchor.source_ref.clone(),
+            materialization: "fixture:retained".into(),
+            access: anchor.access,
+            checkpoint_policy: anchor.checkpoint_policy,
+        };
+        let candidate = store
+            .sandbox_create_fresh(&actor, project, &layout)
+            .unwrap();
+        assert!(matches!(
+            store.sandbox_sources_set(
+                &actor,
+                &candidate.canonical_ref,
+                &incoming.name,
+                Some(&incoming),
+                candidate.rev,
+            ),
+            Err(Error::Conflict(
+                "source-bearing layout transition requires an unused isolated Sandbox"
+            ))
+        ));
+        store
+            .sandbox_close(&actor, &candidate.canonical_ref, None)
+            .unwrap();
+        assert!(matches!(
+            store.checkpoint_prepare_restore(
+                &actor,
+                &request,
+                &layout,
+                "host:alias-open",
+                "local",
+                |_, _, _| panic!("unused open Sandbox must block isolated construction")
+            ),
+            Err(Error::Conflict(
+                "isolated construction requires a fresh Sandbox layout"
+            ))
+        ));
+        store
+            .sandbox_close(&actor, &empty.canonical_ref, None)
+            .unwrap();
         let mut history_only = request.clone();
         history_only.checkpoint = current.id.clone();
         let baseline_root = temp.0.join("fresh-baseline");
@@ -3124,7 +3310,12 @@ mod tests {
             )
             .is_err());
         let auto_task = original_auto.initial_task().unwrap().clone();
-        assert!(store.checkpoint_delete(&actor, &empty_auto.id).is_err());
+        assert!(matches!(
+            store.checkpoint_delete(&actor, &empty_auto.id),
+            Err(Error::Conflict(
+                "checkpoint has an unresolved task-only restore"
+            ))
+        ));
         drop(store);
         let store = SessionStore::open_with_sources(&temp.0, registry.clone(), limit).unwrap();
         assert!(store
@@ -3379,6 +3570,9 @@ mod tests {
                 .unwrap());
         }
 
+        let unrelated = store
+            .checkpoint_create_history_only(&actor, &reference, None, "host:unrelated")
+            .unwrap();
         let prepared = store
             .checkpoint_prepare_restore(
                 &actor,
@@ -3394,9 +3588,15 @@ mod tests {
             )
             .unwrap();
         prepared.revalidate(&layout).unwrap();
-        // The original unresolved restore pins both retained anchors and
-        // history. Retirement must not remove its last durable history root.
-        assert!(store.checkpoint_delete(&actor, &checkpoint).is_err());
+        // The original restore pins this checkpoint, not an unrelated one.
+        // Neither custody decision needs a SourceDriver compatibility call.
+        let before = validations.load(Ordering::Relaxed);
+        assert!(matches!(
+            store.checkpoint_delete(&actor, &checkpoint),
+            Err(Error::Conflict("checkpoint has an unresolved restore"))
+        ));
+        store.checkpoint_delete(&actor, &unrelated.id).unwrap();
+        assert_eq!(validations.load(Ordering::Relaxed), before);
         let receipt = prepared.receipt.clone();
         let task = receipt.initial_task().unwrap().clone();
         assert_eq!(task.execution_site.as_deref(), Some("fixture:restore-site"));
@@ -3426,40 +3626,7 @@ mod tests {
             ))
             .is_err());
 
-        // Exercise the shared exact-history constructor with the retained
-        // checkpoint base inside a rolled-back transaction. No restore-only
-        // Agent constructor or public source-bearing association is added.
-        {
-            let mut connection = store.connection().unwrap();
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
-            let source =
-                history_owner::resolve_retained_history_source_in(&tx, &actor, origin, &base.id)
-                    .unwrap();
-            let project = parse_project_ref(&prepared.boundary().destination_project).unwrap();
-            let (created, branch) = history_owner::create_agent_from_resolved_history_with_ids_in(
-                &tx,
-                &actor,
-                &source,
-                "fixture",
-                &layout,
-                AgentHistoryForkAccess::Private,
-                &stable_user_principal(&project.identity).unwrap(),
-                &project.project,
-                receipt.candidate.agent_ids().unwrap(),
-                None,
-            )
-            .unwrap();
-            assert_eq!(created.id, candidate);
-            assert_eq!(created.next_turn, base.next_turn);
-            let inherited: String = tx.query_row(
-                "SELECT history_base_id FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
-                params![created.id, branch.id], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(inherited, base.id);
-            tx.rollback().unwrap();
-        }
+        require_reserved_layout(&store);
         prepared.revalidate(&layout).unwrap();
         let mut changed = layout.clone();
         changed.system_prompt = "different layout context".into();
@@ -3480,6 +3647,11 @@ mod tests {
         // Reopen without the driver; the exact retained anchor/recovery pins
         // survive and block inspection before any source data is dispatched.
         let store = SessionStore::open(&temp.0).unwrap();
+        require_reserved_layout(&store);
+        assert!(matches!(
+            store.checkpoint_delete(&actor, &checkpoint),
+            Err(Error::Conflict("checkpoint has an unresolved restore"))
+        ));
         assert_eq!(
             store
                 .checkpoint_replay_restore(&actor, &auto_request, "host:auto-baseline")
@@ -3642,7 +3814,7 @@ mod tests {
             assert_eq!(connection.query_row(
                 "SELECT count(*) FROM local_coordination_leases WHERE run_id=?1 AND state='hazard'",
                 [&candidate], |row| row.get::<_, usize>(0),
-            ).unwrap(), 2);
+            ).unwrap(), 4);
         }
         store
             .verify_prepared_queue_custody(&task.custody())
@@ -3743,7 +3915,7 @@ mod tests {
             assert_eq!(connection.query_row(
                 "SELECT count(*) FROM local_coordination_leases WHERE run_id=?1 AND state='released'",
                 [&candidate], |row| row.get::<_, usize>(0),
-            ).unwrap(), 2);
+            ).unwrap(), 4);
             assert!(crate::context::authorize_model_context(
                 &connection,
                 &ids.session,
@@ -3864,20 +4036,35 @@ mod tests {
         assert!(store.sandbox_close(&actor, &sandbox, None).is_err());
         let closed_agent = store.agent_finish_close(&actor, &restored_ref).unwrap();
 
-        // Legacy ambient selection must not reinterpret the same
-        // source-bearing tool root through a different cwd. A trusted
-        // unused logical alias may still exist, but cannot admit an Agent.
-        let alias_layout = SessionBinding {
-            working_directory: temp.0.join("different-cwd"),
-            ..layout.clone()
-        };
-        std::fs::create_dir(&alias_layout.working_directory).unwrap();
+        // A new empty Sandbox cannot interpose once the source owner exists.
         assert!(store
             .create(&actor, "same root", alias_layout.clone())
             .is_err());
-        let unused_alias = store
-            .sandbox_create_fresh(&actor, &snapshot.project_ref, &alias_layout)
+        assert!(matches!(
+            store.sandbox_create_fresh(&actor, &snapshot.project_ref, &alias_layout),
+            Err(Error::Conflict(
+                "Sandbox layout is reserved by an open source Sandbox"
+            ))
+        ));
+        // Preserve the existing checks for an alias published before this fence.
+        let unused_alias = {
+            let reference = format!("{project}/s:unused-legacy-alias");
+            let mut connection = store.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            sandbox_owner::publish_fresh_in(
+                &tx,
+                &actor,
+                &reference,
+                (&alias_layout, None),
+                &[],
+                &registry,
+                limit,
+            )
             .unwrap();
+            let snapshot = sandbox_owner::snapshot_row(&tx, &reference).unwrap();
+            tx.commit().unwrap();
+            snapshot
+        };
         {
             let connection = store.connection().unwrap();
             let binding =
@@ -3962,7 +4149,8 @@ mod tests {
             let connection = store.connection().unwrap();
             assert!(sandbox_owner::require_execution_in(&connection, &ids.session).is_err());
             assert!(
-                sandbox_owner::require_fresh_layout_in(&connection, &project, &layout).is_err()
+                sandbox_owner::require_fresh_layout_in(&connection, &project, &layout, None)
+                    .is_err()
             );
             let binding =
                 crate::agent_binding_in(&connection, &actor, &ids.session, &ids.branch).unwrap();
@@ -3999,16 +4187,6 @@ mod tests {
         assert!(store
             .sandbox_restore_preparation(&viewer, &sandbox)
             .is_err());
-        let anchor = &anchors.anchors[0];
-        let incoming = SourceBinding {
-            name: anchor.name.clone(),
-            driver: anchor.driver.clone(),
-            binding_schema: 1,
-            source_ref: anchor.source_ref.clone(),
-            materialization: "fixture:retained".into(),
-            access: anchor.access,
-            checkpoint_policy: anchor.checkpoint_policy,
-        };
         assert!(matches!(
             store.sandbox_sources_set(
                 &actor,
@@ -4028,6 +4206,17 @@ mod tests {
             unused_alias
         );
         assert!(store.activate(&actor, &ids.session, &ids.branch).is_err());
+        assert!(matches!(
+            store.sandbox_reconcile_closed_sources::<()>(&actor, &sandbox, |_, _| {
+                panic!("unused open Sandbox must block physical cleanup")
+            }),
+            Err(Error::Conflict(
+                "Sandbox materialization is still required by another Sandbox"
+            ))
+        ));
+        store
+            .sandbox_close(&actor, &unused_alias.canonical_ref, None)
+            .unwrap();
 
         // A separate open Sandbox retaining this exact materialization
         // protects it even without an active Agent or source claim.
@@ -4142,8 +4331,8 @@ mod tests {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                // The entire fixture root is now empty and safely absent. It
-                // contains no shared backing. Never recursively remove it.
+                // Remove only the empty fixture working directory and root.
+                std::fs::remove_dir(&current.working_directory)?;
                 std::fs::remove_dir(&current.tool_root)?;
                 Ok(())
             })
@@ -4173,9 +4362,19 @@ mod tests {
                 .sources,
             shared.sources
         );
-        // An independently recreated clean root may now be used by a
-        // fresh Agent, never by the old closed source-bearing Session.
-        std::fs::create_dir(&layout.tool_root).unwrap();
+        // Factual release permits reuse by a new constructor, unlike
+        // logical close alone. The old source Agent stays retired.
+        store
+            .sandbox_close(&actor, &unused_alias.canonical_ref, None)
+            .unwrap();
+        sandbox_owner::require_fresh_source_layout_in(
+            &store.connection().unwrap(),
+            &project,
+            &layout,
+            None,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&layout.working_directory).unwrap();
         let (fresh, fresh_branch) = store
             .create(&actor, "clean new baseline", layout.clone())
             .unwrap();
@@ -4191,5 +4390,38 @@ mod tests {
         );
         assert!(store.activate(&actor, &ids.session, &ids.branch).is_err());
         assert!(store.activate(&actor, &fresh.id, &fresh_branch.id).is_ok());
+        let fresh_ref = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            AgentKey::new(&fresh.id, &fresh_branch.id),
+        )
+        .unwrap();
+        let fresh_sandbox = store
+            .agent_get(&actor, &fresh_ref)
+            .unwrap()
+            .sandbox_ref
+            .unwrap();
+        store.agent_request_close(&actor, &fresh_ref, None).unwrap();
+        store.agent_finish_close(&actor, &fresh_ref).unwrap();
+        store.sandbox_close(&actor, &fresh_sandbox, None).unwrap();
+        // The earlier release is not proof for a subsequent ambient user.
+        // Swap the two paths and change their spelling, not their identity.
+        let alias = SessionBinding {
+            tool_root: layout.working_directory.join("."),
+            working_directory: layout.tool_root.join("."),
+            ..layout
+        };
+        assert!(matches!(
+            store.sandbox_prepare_create(
+                &actor,
+                &project,
+                &alias,
+                crate::SandboxCreateFrom::Baseline(anchors),
+                "fixture:ambient-reuse",
+                |_, _, _| panic!("closed ambient layout must not reach source planning"),
+            ),
+            Err(Error::Conflict(
+                "source layout has prior Session use without layout release"
+            ))
+        ));
     }
 }

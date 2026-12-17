@@ -147,6 +147,14 @@ impl ProcessTerminal {
     }
 }
 
+/// Positive evidence from the original launch/closed-scope owner. No
+/// evidence is distinct from a terminal status or occupancy observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessReleaseEvidence {
+    NotStarted,
+    ClosedScopeEmpty,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessObservation {
     Running {

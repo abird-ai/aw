@@ -25,9 +25,9 @@ use aw_store::{
     queued_input_request_id, ActorControlAction, ActorControlAdmission, ActorControlFact,
     ActorControlState, ActorInputAdmission, ActorInputFact, ActorNoticeFact, ActorNoticeRequest,
     ActorNoticeState, ActorNoticeView, ActorQueueFact, ActorQueueRequest, ActorQueueView,
-    AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, CustodySweep,
-    InputAdmissionState, LegacyEventInputWake, ModelAgentPauseFact, ModelProcessFact,
-    ParticipantInputAdmission, QueueTarget, SessionParticipationAction, SessionStore,
+    AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, CustodySweep, EventReadyInput,
+    InputAdmissionState, ModelAgentPauseFact, ModelProcessFact, ParticipantInputAdmission,
+    QueueTarget, SessionParticipationAction, SessionStore,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1998,64 +1998,18 @@ impl Service {
             id_hash.update(part);
         }
         let request_id = format!("jc_{:x}", id_hash.finalize());
-        let payload_sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
-
-        if let Ok(existing) = self
-            .store
-            .actor_queue_fact(&self.owner, &self.session, &request_id)
-        {
-            if existing.request.branch_id != self.branch
-                || existing.payload_sha256 != payload_sha256
-            {
-                return Err(Error::Denied(
-                    "cross-Agent jobs_send replay identity reused with changed semantics",
-                ));
-            }
-            return Ok((&existing).into());
-        }
-
-        let current_revision =
-            self.store
-                .agent_public_revision(&self.owner, &self.session, &self.branch)?;
-        if expected_revision.is_some_and(|revision| revision != current_revision) {
-            return Err(Error::Conflict("stale Agent revision"));
-        }
-        self.store
-            .reserve_delegation_continuation(&self.owner, &self.session, &request_id)?;
-        let sender_hash = format!(
+        let sender = format!(
             "agent:{:x}",
             Sha256::digest(caller.canonical_ref().as_bytes())
         );
-        let fact = match self.store.actor_queue_enqueue_minted_at_revision(
-            &self.owner,
-            ActorQueueRequest {
-                request_id: request_id.clone(),
-                session_id: self.session.clone(),
-                branch_id: self.branch.clone(),
-                recipient_site: self.site.clone(),
-                sender: sender_hash,
-                message_id: 0,
-                writer_epoch: self.epoch.get(),
-                target: QueueTarget::Auto,
-                priority: 0,
-            },
-            text,
-            expected_revision,
-        ) {
-            Ok(fact) => fact,
-            Err(error) => {
-                let _ = self.store.cancel_delegation_continuation(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                );
-                return Err(error);
-            }
-        };
-        if self
-            .store
-            .active_turn_for_branch(&self.owner, &scope.session_id, &scope.branch_id)?
-            != Some(ctx.turn_id)
+        let (fact, newly_admitted) =
+            self.admit_continuation(request_id, sender, text, expected_revision)?;
+        if newly_admitted
+            && self.store.active_turn_for_branch(
+                &self.owner,
+                &scope.session_id,
+                &scope.branch_id,
+            )? != Some(ctx.turn_id)
         {
             return Err(Error::Conflict(
                 "cross-Agent jobs_send caller changed after factual queue custody; inspect receipt",
@@ -2064,74 +2018,17 @@ impl Service {
         Ok((&fact).into())
     }
 
-    pub fn admit_event_input(&self, wake: &LegacyEventInputWake) -> Result<(ActorQueueView, bool)> {
-        if wake.mode != "queue"
-            || wake.delivery_id.len() != 68
-            || !wake.delivery_id.starts_with("edi_")
-            || !wake.delivery_id[4..]
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(Error::Denied(
-                "legacy-compatible EventInput requires one queue-mode delivery identity",
-            ));
-        }
-        self.enqueue_event_input(
-            &wake.delivery_id,
-            &wake.source_ref,
-            &format!(
-                "job event source={} rev={}",
-                wake.source_ref, wake.event_rev
-            ),
-        )
-    }
-
-    pub(crate) fn admit_ready_event_input(
+    pub fn admit_ready_event_input(
         &self,
-        input: &aw_store::EventReadyInput,
-    ) -> Result<(ActorQueueView, bool)> {
-        self.enqueue_event_input(&input.delivery_id, &input.source_ref, &input.payload)
-    }
-
-    fn enqueue_event_input(
-        &self,
-        delivery_id: &str,
-        source_ref: &str,
-        payload: &str,
+        input: &EventReadyInput,
     ) -> Result<(ActorQueueView, bool)> {
         self.verify_rpc_state()?;
-        let payload_sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
-        if let Ok(existing) = self
-            .store
-            .actor_queue_fact(&self.owner, &self.session, delivery_id)
-        {
-            if existing.request.branch_id != self.branch
-                || existing.payload_sha256 != payload_sha256
-            {
-                return Err(Error::Denied(
-                    "EventInput queue identity reused with changed semantics",
-                ));
-            }
-            return Ok(((&existing).into(), false));
-        }
-
-        let sender = format!("event-input:{:x}", Sha256::digest(source_ref.as_bytes()));
-        let fact = self.store.actor_queue_enqueue_minted(
+        let (fact, newly_admitted) = self.store.actor_queue_admit_event_input(
             &self.owner,
-            ActorQueueRequest {
-                request_id: delivery_id.to_owned(),
-                session_id: self.session.clone(),
-                branch_id: self.branch.clone(),
-                recipient_site: self.site.clone(),
-                sender,
-                message_id: 0,
-                writer_epoch: self.epoch.get(),
-                target: QueueTarget::Auto,
-                priority: 0,
-            },
-            payload,
+            self.projected_queue_request(input.delivery_id.clone(), input.queue_sender()),
+            &input.payload,
         )?;
-        Ok(((&fact).into(), true))
+        Ok(((&fact).into(), newly_admitted))
     }
 
     pub fn admit_job_event(
@@ -2165,54 +2062,41 @@ impl Service {
             "job event source={} rev={}",
             delivery.source_ref, delivery.event_rev
         );
-        let payload_sha256 = format!("{:x}", Sha256::digest(payload.as_bytes()));
-
-        if let Ok(existing) = self
-            .store
-            .actor_queue_fact(&self.owner, &self.session, &request_id)
-        {
-            if existing.request.branch_id != self.branch
-                || existing.payload_sha256 != payload_sha256
-            {
-                return Err(Error::Denied(
-                    "Job event continuation identity reused with changed semantics",
-                ));
-            }
-            return Ok(((&existing).into(), false));
-        }
-
-        self.store
-            .reserve_delegation_continuation(&self.owner, &self.session, &request_id)?;
         let sender = format!(
             "job-event:{:x}",
             Sha256::digest(delivery.source_ref.as_bytes())
         );
-        let fact = match self.store.actor_queue_enqueue_minted(
+        let (fact, newly_admitted) = self.admit_continuation(request_id, sender, &payload, None)?;
+        Ok(((&fact).into(), newly_admitted))
+    }
+
+    fn admit_continuation(
+        &self,
+        request_id: String,
+        sender: String,
+        payload: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(ActorQueueFact, bool)> {
+        self.store.actor_queue_admit_continuation(
             &self.owner,
-            ActorQueueRequest {
-                request_id: request_id.clone(),
-                session_id: self.session.clone(),
-                branch_id: self.branch.clone(),
-                recipient_site: self.site.clone(),
-                sender,
-                message_id: 0,
-                writer_epoch: self.epoch.get(),
-                target: QueueTarget::Auto,
-                priority: 0,
-            },
-            &payload,
-        ) {
-            Ok(fact) => fact,
-            Err(error) => {
-                let _ = self.store.cancel_delegation_continuation(
-                    &self.owner,
-                    &self.session,
-                    &request_id,
-                );
-                return Err(error);
-            }
-        };
-        Ok(((&fact).into(), true))
+            self.projected_queue_request(request_id, sender),
+            payload,
+            expected_revision,
+        )
+    }
+
+    fn projected_queue_request(&self, request_id: String, sender: String) -> ActorQueueRequest {
+        ActorQueueRequest {
+            request_id,
+            session_id: self.session.clone(),
+            branch_id: self.branch.clone(),
+            recipient_site: self.site.clone(),
+            sender,
+            message_id: 0,
+            writer_epoch: self.epoch.get(),
+            target: QueueTarget::Auto,
+            priority: 0,
+        }
     }
 
     /// Unified jobs.send Agent-root queue path. This reuses the same encrypted
@@ -3076,14 +2960,6 @@ impl Service {
             .as_ref()
             .ok_or(Error::Storage("queue lost claim identity"));
         let accepted = receipt.and_then(|receipt| {
-            if fact.request.request_id.starts_with("jc_") {
-                self.store.claim_delegation_continuation(
-                    &self.owner,
-                    &self.session,
-                    &fact.request.request_id,
-                    receipt.turn_id,
-                )?;
-            }
             let event_input = fact
                 .request
                 .request_id
@@ -3392,15 +3268,12 @@ impl Service {
             {
                 continue;
             }
-            let id = fact.request.request_id;
-            self.store
-                .actor_queue_delete(&self.owner, &self.session, &id, self.epoch.get())?;
-            if id.starts_with("jc_") {
-                // Failed release can leak continuation capacity, never rearm it.
-                let _ = self
-                    .store
-                    .cancel_delegation_continuation(&self.owner, &self.session, &id);
-            }
+            self.store.actor_queue_delete(
+                &self.owner,
+                &self.session,
+                &fact.request.request_id,
+                self.epoch.get(),
+            )?;
         }
         Ok(())
     }

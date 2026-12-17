@@ -172,7 +172,6 @@ pub use durability::{
     SemanticMaterializationPolicy, SemanticMaterializationPolicyResult, SemanticMaterializeResult,
     SemanticMaterializedFact, SemanticSyncApply, SemanticSyncBatch,
 };
-pub use event_cutover::LegacyEventInputWake;
 pub use event_handler::{
     EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerDelivery,
     EventHandlerExecutor, EventHandlerPoll, EventHandlerStart, EventHandlerState,
@@ -198,11 +197,11 @@ pub(crate) use host_operation::sources::{source_job_read_in, source_wake_matches
 pub use host_operation::sources::{SourceJob, SourceJobState};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
-    EventWake, FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority, FiniteSendAuthority,
-    FiniteSendClaim, FiniteSendEnqueue, HostControlStart, HostOperationReceipt, PairedMember,
-    PendingChildSend, PendingFiniteSend, PreparedAgentCancel, PreparedAgentSend,
-    PreparedEventPublication, PreparedFiniteAck, PreparedFiniteCancel, PreparedFiniteSend,
-    PublishedFollowup, SendReceiptMetadata, SettledTrialFacts,
+    EventWake, EventWakeSelection, FiniteAckClaim, FiniteCancelClaim, FiniteControlAuthority,
+    FiniteSendAuthority, FiniteSendClaim, FiniteSendEnqueue, HostControlStart,
+    HostOperationReceipt, PairedMember, PendingChildSend, PendingFiniteSend, PreparedAgentCancel,
+    PreparedAgentSend, PreparedEventPublication, PreparedFiniteAck, PreparedFiniteCancel,
+    PreparedFiniteSend, PublishedFollowup, SendReceiptMetadata, SettledTrialFacts,
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
@@ -246,6 +245,8 @@ pub use resources::{
 #[cfg(feature = "routing")]
 pub use routing::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+pub use sandbox_owner::layout_process::FiniteProcessLayoutUse;
+pub use sandbox_owner::layout_use::SandboxLayoutUse;
 pub use sandbox_owner::source_bindings::{SandboxAttachmentIntent, VersionedSourceBinding};
 pub use sandbox_owner::{
     EffectiveSourceBinding, InspectedSandboxAttachment, InspectedSandboxCreate,
@@ -733,6 +734,14 @@ pub(crate) fn json<T: serde::Serialize>(v: &T) -> Result<String> {
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|_| Error::Storage("invalid or unsupported stored record"))
 }
+fn is_sha256_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1120,7 +1129,10 @@ fn validate_private_sqlite_sidecars(directory: &Path) -> Result<()> {
 fn configure_connection(c: &Connection) -> Result<()> {
     db(c.busy_timeout(Duration::from_millis(500)))?;
     db(c.execute_batch(
-        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;",
+        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;
+         CREATE TEMP TABLE IF NOT EXISTS sandbox_layout_users (
+             path TEXT PRIMARY KEY, users INTEGER NOT NULL CHECK(users>=0)
+         ) WITHOUT ROWID;",
     ))?;
     Ok(())
 }

@@ -8,7 +8,7 @@
 
 mod create;
 mod events;
-pub use events::{EventWake, PreparedEventPublication};
+pub use events::{EventWake, EventWakeSelection, PreparedEventPublication};
 mod finite;
 mod finite_ack;
 mod finite_cancel;
@@ -136,6 +136,15 @@ impl Locator {
         fact.request.request_id == self.request_id
             && fact.request.session_id == self.target_session
             && fact.request.branch_id == self.target_branch
+    }
+
+    fn queue_custody_in(&self, connection: &Connection) -> Result<actor_queue::QueueCustody> {
+        actor_queue::custody_in(
+            connection,
+            &self.target_session,
+            &self.target_branch,
+            &self.request_id,
+        )
     }
 }
 
@@ -452,12 +461,9 @@ impl PreparedAgentCancel {
             .as_ref()
             .and_then(|guard| guard.child_queue_id.as_deref())
         {
-            let (_, latest, _, _) = send_receipt::queue_span_by_id_in(
-                connection,
-                self.session_id(),
-                self.branch_id(),
-                queue_id,
-            )?;
+            let latest =
+                actor_queue::custody_in(connection, self.session_id(), self.branch_id(), queue_id)?
+                    .current;
             if latest.state != crate::QueueState::Accepted
                 || latest.claim.as_ref().map(|claim| claim.turn_id) != Some(self.turn_id)
             {
@@ -625,13 +631,15 @@ fn nonfinite_locator_in(
 }
 
 fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQueueView> {
-    let fact = actor_queue::events(connection, &locator.target_session)?
-        .into_iter()
-        .rev()
-        .find(|fact| fact.request.request_id == locator.request_id)
-        .ok_or(Error::Storage(
-            "host operation lost its original queue custody",
-        ))?;
+    let fact = actor_queue::fact_by_id_in(
+        connection,
+        &locator.target_session,
+        &locator.request_id,
+        actor_queue::QueueEnd::Current,
+    )?
+    .ok_or(Error::Storage(
+        "host operation lost its original queue custody",
+    ))?;
     if !locator.matches_queue(&fact) {
         return Err(Error::Storage(
             "host queue custody target differs from its origin locator",
@@ -1141,7 +1149,11 @@ fn child_input_turn_in(
             return Err(missing());
         }
         agent_owner::authorize_permission(connection, caller, target, AgentPermission::Manage)?;
-        let (first, latest, _, _) = send_receipt::queue_endpoints_in(connection, &locator)?;
+        let actor_queue::QueueCustody {
+            original: first,
+            current: latest,
+            ..
+        } = locator.queue_custody_in(connection)?;
         if first.payload_ref != latest.payload_ref || first.payload_sha256 != latest.payload_sha256
         {
             return Err(missing());
@@ -1481,7 +1493,11 @@ impl SessionStore {
         if !operation.exists_in(&tx)? {
             return Err(Error::Denied("original child send unavailable"));
         }
-        let (first, latest, _, _) = send_receipt::queue_endpoints_in(&tx, &operation.locator)?;
+        let actor_queue::QueueCustody {
+            original: first,
+            current: latest,
+            ..
+        } = operation.locator.queue_custody_in(&tx)?;
         if first.payload_sha256 != actor_queue::hash_payload(request.text.as_bytes())
             || latest.payload_ref != first.payload_ref
             || latest.payload_sha256 != first.payload_sha256
@@ -1605,7 +1621,7 @@ impl SessionStore {
         queue_request_id: &str,
         member: &PairedMember,
     ) -> Result<AgentCancelStart> {
-        if !send_receipt::digest_id(queue_request_id, "ho_") {
+        if !crate::is_sha256_id(queue_request_id, "ho_") {
             return Err(Error::Protocol("invalid host queue request ID"));
         }
         self.agent_cancel_prepare_inner(
@@ -1631,7 +1647,7 @@ impl SessionStore {
         request_id: &str,
         proof: &str,
     ) -> Result<AgentCancelStart> {
-        if !send_receipt::digest_id(request_id, "ho_") || !send_receipt::digest_id(proof, "") {
+        if !crate::is_sha256_id(request_id, "ho_") || !crate::is_sha256_id(proof, "") {
             return Err(Error::Denied("original direct send unavailable"));
         }
         self.agent_cancel_prepare_inner(

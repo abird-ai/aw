@@ -348,6 +348,16 @@ impl DirectScope {
         if !self.active {
             return Ok(false);
         }
+        self.has_active_members()
+    }
+
+    /// An empty private Job (no breakaway or external admissions) cannot
+    /// become occupied again. Query the kernel even after a stop attempt.
+    pub fn permanently_quiescent(&self) -> bool {
+        matches!(self.has_active_members(), Ok(false))
+    }
+
+    fn has_active_members(&self) -> io::Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{
             JobObjectBasicAccountingInformation, QueryInformationJobObject,
@@ -473,6 +483,7 @@ mod direct_scope_tests {
         let mut child = live.spawn().expect("suspended live child");
         let mut scope =
             DirectScope::attach(child.id(), child.as_raw_handle()).expect("attach live child");
+        assert!(!scope.permanently_quiescent());
         assert!(scope.terminate().expect("terminate live job"));
         assert!(!scope.terminate().expect("scope already finalized"));
         let _ = child.wait().expect("reap terminated child");
@@ -486,6 +497,7 @@ mod direct_scope_tests {
         assert!(child.wait().expect("reap short child").success());
         assert!(!scope.terminate().expect("empty job"));
         assert!(!scope.terminate().expect("scope already finalized"));
+        assert!(scope.permanently_quiescent());
     }
 }
 

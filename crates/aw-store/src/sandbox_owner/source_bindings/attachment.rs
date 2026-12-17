@@ -11,6 +11,7 @@ use crate::{
         PreparationState, SourceInvocation, SourceRecovery,
     },
     db, id, sandbox_owner,
+    source_barrier::{require_unleased_layout_in, LayoutReservation},
     store_scope::StoreScope,
     Error, PrincipalId, Result, SandboxLifecycle, SandboxSnapshot, SessionStore,
     SourceMutationBarrier, SourceMutationSet, StoreMode,
@@ -36,6 +37,9 @@ pub(crate) struct AttachmentBoundary {
     baseline: SourceSet,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replace: bool,
+    // Older first-source receipts reconstruct their original raw path keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_reservation: Option<LayoutReservation>,
 }
 
 impl AttachmentBoundary {
@@ -62,6 +66,14 @@ impl AttachmentBoundary {
             || self.baseline.coverage != SourceCoverage::Selected
         {
             return Err(Error::Storage("invalid Sandbox attachment boundary"));
+        }
+        if let Some(reservation) = &self.layout_reservation {
+            if !self.bindings.is_empty() {
+                return Err(Error::Storage(
+                    "only first-source attachment reserves the layout",
+                ));
+            }
+            reservation.validate()?;
         }
         next_source_rev(self.expected_rev)?;
         self.baseline.validate()?;
@@ -211,7 +223,17 @@ impl AttachmentBoundary {
     }
 
     fn mutation_set(&self, snapshot: &SandboxSnapshot) -> Result<SourceMutationSet> {
-        mutation_set(snapshot, &self.bindings, self.anchor())
+        let set = attachment_source_set(&self.bindings, self.anchor())?;
+        let Some((root, cwd)) = first_layout_paths(snapshot, &self.bindings)? else {
+            return Ok(set);
+        };
+        match &self.layout_reservation {
+            Some(layout) if layout.matches_paths(root, cwd) => {
+                Ok(set.with_layout_reservation(Some(layout)))
+            }
+            Some(_) => Err(Error::Storage("attachment layout reservation changed")),
+            None => Ok(set.with_layout(root, cwd)),
+        }
     }
 }
 
@@ -230,46 +252,39 @@ impl ManagedMutation {
         store
             .source_set_limit()
             .admit(self.bindings.len() + usize::from(!replace))?;
-        include_first_layout(&self.snapshot, &self.bindings, self.source_set()?)?
-            .require_unleased_in(c)
+        self.require_unleased_first_layout_in(c)?;
+        self.source_set()?.require_unleased_in(c)
+    }
+
+    fn require_unleased_first_layout_in(&self, c: &Connection) -> Result<()> {
+        if let Some((root, cwd)) = first_layout_paths(&self.snapshot, &self.bindings)? {
+            require_unleased_layout_in(c, root, cwd)?;
+        }
+        Ok(())
     }
 }
 
-// First-source receipts have an empty old set. Their exact immutable
-// layout/revision is already validated, so recover the same layout
-// scopes from that observation; older nonempty receipts remain unchanged.
-fn mutation_set(
-    snapshot: &SandboxSnapshot,
+fn attachment_source_set(
     bindings: &[VersionedSourceBinding],
     anchor: &SourceAnchor,
 ) -> Result<SourceMutationSet> {
-    let set = SourceMutationSet::with_incoming_anchor(bindings.iter().map(|b| &b.binding), anchor)?;
-    include_first_layout(snapshot, bindings, set)
+    SourceMutationSet::with_incoming_anchor(bindings.iter().map(|b| &b.binding), anchor)
 }
 
-fn include_first_layout(
-    snapshot: &SandboxSnapshot,
+fn first_layout_paths<'a>(
+    snapshot: &'a SandboxSnapshot,
     bindings: &[VersionedSourceBinding],
-    set: SourceMutationSet,
-) -> Result<SourceMutationSet> {
-    if bindings.is_empty() {
-        let root = snapshot
-            .tool_root
-            .to_str()
-            .ok_or(Error::Storage("invalid Sandbox tool root"))?;
-        let cwd = snapshot
-            .working_directory
-            .to_str()
-            .ok_or(Error::Storage("invalid Sandbox working directory"))?;
-        if sandbox_owner::layout_digest(cwd, root) != snapshot.layout_digest {
-            return Err(Error::Conflict(
-                "attachment paths differ from retained layout",
-            ));
-        }
-        Ok(set.with_layout(root, cwd))
-    } else {
-        Ok(set)
+) -> Result<Option<(&'a str, &'a str)>> {
+    if !bindings.is_empty() {
+        return Ok(None);
     }
+    let (root, cwd) = snapshot.layout_paths()?;
+    if sandbox_owner::layout_digest(cwd, root) != snapshot.layout_digest {
+        return Err(Error::Conflict(
+            "attachment paths differ from retained layout",
+        ));
+    }
+    Ok(Some((root, cwd)))
 }
 
 /// Managed attachment history remains an ownership fact after the last
@@ -1007,7 +1022,8 @@ impl SessionStore {
                 .source_drivers
                 .reader()?
                 .resolve(&anchor.pin()?)?;
-            mutation_set(&layout.snapshot, &layout.bindings, &anchor)?.require_unleased_in(&tx)?;
+            layout.require_unleased_first_layout_in(&tx)?;
+            attachment_source_set(&layout.bindings, &anchor)?.require_unleased_in(&tx)?;
             let scope = StoreScope::load(&tx)?;
             db(tx.commit())?;
             (
@@ -1032,7 +1048,10 @@ impl SessionStore {
             bindings: observation.bindings().to_vec(),
             baseline: observation.baseline.clone(),
             replace,
+            layout_reservation: first_layout_paths(observation.snapshot(), observation.bindings())?
+                .map(|(root, cwd)| LayoutReservation::from_paths(root, cwd)),
         };
+        let set = boundary.mutation_set(observation.snapshot())?;
         let receipt = ConstructionPreparation {
             operation: ConstructionOperation::SandboxSourceAttach,
             scope: creator.clone(),
@@ -1072,11 +1091,7 @@ impl SessionStore {
             return Err(Error::Conflict("attachment changed during planning"));
         }
         receipt.candidate.require_absent_in(&tx)?;
-        let set = mutation_set(
-            observation.snapshot(),
-            observation.bindings(),
-            observation.anchor(),
-        )?;
+        observation.layout.require_unleased_first_layout_in(&tx)?;
         let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
         db(tx.commit())?;
         Ok(PreparedSandboxAttachment {

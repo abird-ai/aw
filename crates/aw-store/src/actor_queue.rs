@@ -308,6 +308,37 @@ pub struct AgentSendAdmission {
     pub newly_accepted: bool,
 }
 
+enum QueueReplay<'a> {
+    DirectSend(&'a crate::PreparedAgentSend, Option<u64>),
+    Projection(QueueProjection),
+}
+
+#[derive(Clone, Copy)]
+enum QueueProjection {
+    EventInput,
+    Continuation,
+}
+
+fn require_projection_owner(id: &str, projection: Option<QueueProjection>) -> Result<()> {
+    if id.starts_with("edi_") && !matches!(projection, Some(QueueProjection::EventInput)) {
+        return Err(Error::Denied(
+            "EventInput Queue identity requires original projection",
+        ));
+    }
+    if id.starts_with("jc_") && !matches!(projection, Some(QueueProjection::Continuation)) {
+        return Err(Error::Denied(
+            "continuation Queue identity requires original projection",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn is_projection_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 64 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 impl From<&ActorQueueFact> for ActorQueueView {
     fn from(f: &ActorQueueFact) -> Self {
         Self {
@@ -464,26 +495,125 @@ pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<Acto
         .map(|value| crate::decode::<ActorQueueFact>(&value))
         .collect()
 }
+pub(super) enum QueueEnd {
+    Original,
+    Current,
+}
+
+/// Select the exact immutable Queue fact by audit order, without decrypting
+/// its payload or decoding the recipient's unrelated Queue history.
+pub(super) fn fact_by_id_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    request_id: &str,
+    end: QueueEnd,
+) -> Result<Option<ActorQueueFact>> {
+    let sql = match end {
+        QueueEnd::Original => {
+            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+             AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq LIMIT 1"
+        }
+        QueueEnd::Current => {
+            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+             AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq DESC LIMIT 1"
+        }
+    };
+    let mut query = db(c.prepare_cached(sql))?;
+    let mut rows = db(query.query(params![session, ACTION, request_id]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    decode_exact_fact(row, 0, session, request_id).map(Some)
+}
+
+fn decode_exact_fact(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    session: &str,
+    request_id: &str,
+) -> Result<ActorQueueFact> {
+    let encoded = db(row.get_ref(column))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid Queue audit data"))?;
+    let fact: ActorQueueFact = crate::decode(encoded)?;
+    if fact.request.session_id != session || fact.request.request_id != request_id {
+        return Err(Error::Storage("invalid Queue audit identity"));
+    }
+    Ok(fact)
+}
+
+pub(super) struct QueueCustody {
+    pub original: ActorQueueFact,
+    pub current: ActorQueueFact,
+    pub created_at_micros: i64,
+    pub updated_at_micros: i64,
+}
+
+/// The original Pending receipt and its current disposition on the same
+/// branch, selected in one SQLite read. Audit order, not wall time, owns custody.
+pub(super) fn custody_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    branch: &str,
+    request_id: &str,
+) -> Result<QueueCustody> {
+    let mut query = db(c.prepare_cached(
+        "SELECT f.data_json,l.data_json,f.created_at,l.created_at
+         FROM audit f JOIN audit l ON l.seq=(
+             SELECT seq FROM audit WHERE session_id=?1 AND action=?2
+               AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq DESC LIMIT 1
+         ) WHERE f.seq=(
+             SELECT seq FROM audit WHERE session_id=?1 AND action=?2
+               AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq LIMIT 1
+         )",
+    ))?;
+    let mut rows = db(query.query(params![session, ACTION, request_id]))?;
+    let row = db(rows.next())?.ok_or(Error::Storage("original Queue custody unavailable"))?;
+    let original = decode_exact_fact(row, 0, session, request_id)?;
+    let current = decode_exact_fact(row, 1, session, request_id)?;
+    if original.request.branch_id != branch
+        || current.request.branch_id != branch
+        || original.revision != 1
+        || original.state != QueueState::Pending
+        || original.claim.is_some()
+        || !crate::is_sha256_id(&original.payload_ref, "sec_")
+    {
+        return Err(Error::Storage("invalid original Queue custody"));
+    }
+    Ok(QueueCustody {
+        original,
+        current,
+        created_at_micros: db(row.get(2))?,
+        updated_at_micros: db(row.get(3))?,
+    })
+}
+
 pub(crate) fn owner_queue_in(
     c: &rusqlite::Connection,
     owner: &PrincipalId,
     session: &str,
 ) -> Result<Vec<ActorQueueFact>> {
-    Ok(owner_queue_by_id_in(c, owner, session)?
-        .into_values()
-        .collect())
+    require_metadata_owner_in(c, owner, session)?;
+    Ok(queue_by_id_in(c, session)?.into_values().collect())
 }
 
-pub(super) fn owner_queue_by_id_in(
+pub(super) fn require_metadata_owner_in(
     c: &rusqlite::Connection,
     owner: &PrincipalId,
     session: &str,
-) -> Result<BTreeMap<String, ActorQueueFact>> {
+) -> Result<()> {
     if !principal_is_session_owner(c, session, owner)? {
         return Err(Error::Denied(
             "Actor queue metadata belongs to Session owner",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn queue_by_id_in(
+    c: &rusqlite::Connection,
+    session: &str,
+) -> Result<BTreeMap<String, ActorQueueFact>> {
     Ok(latest(&events(c, session)?))
 }
 
@@ -900,6 +1030,7 @@ pub(crate) fn publish_prepared_queue_in(
     prepared: &PreparedQueueCustody,
 ) -> Result<ActorQueueFact> {
     request.validate()?;
+    require_projection_owner(&request.request_id, None)?;
     if prepared.payload_ref.len() != 68
         || !prepared.payload_ref.starts_with("sec_")
         || !prepared.payload_ref[4..]
@@ -1071,6 +1202,70 @@ impl SessionStore {
             .map(|(fact, _)| fact)
     }
 
+    /// Project an authorized EventInput into the original Queue. Repeat
+    /// delivery returns exact custody without allocating another sender sequence.
+    pub fn actor_queue_admit_event_input(
+        &self,
+        owner: &PrincipalId,
+        request: ActorQueueRequest,
+        payload: &str,
+    ) -> Result<(ActorQueueFact, bool)> {
+        self.actor_queue_admit_projection(
+            owner,
+            request,
+            payload,
+            None,
+            QueueProjection::EventInput,
+        )
+    }
+
+    /// Commit a fresh delegated continuation's budget reservation with its
+    /// original Queue custody. Replay consumes neither budget nor sequence.
+    pub fn actor_queue_admit_continuation(
+        &self,
+        owner: &PrincipalId,
+        request: ActorQueueRequest,
+        payload: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<(ActorQueueFact, bool)> {
+        self.actor_queue_admit_projection(
+            owner,
+            request,
+            payload,
+            expected_rev,
+            QueueProjection::Continuation,
+        )
+    }
+
+    fn actor_queue_admit_projection(
+        &self,
+        owner: &PrincipalId,
+        request: ActorQueueRequest,
+        payload: &str,
+        expected_rev: Option<u64>,
+        projection: QueueProjection,
+    ) -> Result<(ActorQueueFact, bool)> {
+        let prefix = match projection {
+            QueueProjection::EventInput => "edi_",
+            QueueProjection::Continuation => "jc_",
+        };
+        if request.message_id != 0
+            || request.target != QueueTarget::Auto
+            || request.priority != 0
+            || !is_projection_id(&request.request_id, prefix)
+        {
+            return Err(Error::Denied("invalid Actor Queue projection"));
+        }
+        self.actor_queue_enqueue_inner(
+            owner,
+            request,
+            payload,
+            true,
+            expected_rev,
+            Some(QueueReplay::Projection(projection)),
+        )
+    }
+
     /// Accept direct host text in the original queue. The prepared token is
     /// bound to this Store; the live owner supplies only its actual runtime
     /// binding. Caller permission and replay are rechecked in the acceptance
@@ -1131,7 +1326,7 @@ impl SessionStore {
             prepared.text.as_str(),
             true,
             prepared.operation.expected_rev(),
-            Some((prepared, next_turn)),
+            Some(QueueReplay::DirectSend(prepared, next_turn)),
         )?;
         Ok(AgentSendAdmission {
             receipt: (&fact).into(),
@@ -1146,12 +1341,17 @@ impl SessionStore {
         payload: &str,
         mint_sequence: bool,
         expected_rev: Option<u64>,
-        direct_send: Option<(&crate::PreparedAgentSend, Option<u64>)>,
+        replay: Option<QueueReplay<'_>>,
     ) -> Result<(ActorQueueFact, bool)> {
         if mint_sequence {
             request.message_id = 1;
         }
         request.validate()?;
+        let projection = match replay {
+            Some(QueueReplay::Projection(projection)) => Some(projection),
+            _ => None,
+        };
+        require_projection_owner(&request.request_id, projection)?;
         if payload.is_empty() || payload.len() > MAX_BODY || payload.contains('\0') {
             return Err(Error::Limit(
                 "Actor queued text must contain 1..65536 safe bytes",
@@ -1161,6 +1361,10 @@ impl SessionStore {
         let generation = conn.process.as_ref().map(|p| p.store_generation);
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, &request.session_id, request.writer_epoch)?;
+        let direct_send = match replay {
+            Some(QueueReplay::DirectSend(send, turn)) => Some((send, turn)),
+            _ => None,
+        };
         if let Some((send, next_turn)) = direct_send {
             let host = &send.operation;
             host.authorize_in(&tx, crate::AgentPermission::View)?;
@@ -1199,16 +1403,56 @@ impl SessionStore {
                 "queued Input requires its exact Agent branch",
             ));
         }
-        request.require_open_for_payload(&tx)?;
-        if let Some(expected) = expected_rev {
-            if crate::agent_owner::revision(&tx, request.recipient())? != expected {
-                return Err(Error::Conflict("stale Agent revision"));
+        let require_fresh = || {
+            request.require_open_for_payload(&tx)?;
+            if let Some(expected) = expected_rev {
+                if crate::agent_owner::revision(&tx, request.recipient())? != expected {
+                    return Err(Error::Conflict("stale Agent revision"));
+                }
             }
+            Ok(())
+        };
+        if projection.is_none() {
+            require_fresh()?;
         }
         let all = events(&tx, &request.session_id)?;
-        if all
-            .iter()
-            .any(|item| item.request.request_id == request.request_id)
+        if let Some(projection) = projection {
+            if let Some(existing) = all
+                .iter()
+                .rev()
+                .find(|item| item.request.request_id == request.request_id)
+            {
+                if existing.request.branch_id != request.branch_id
+                    || existing.request.sender != request.sender
+                    || existing.payload_sha256 != hash_payload(payload.as_bytes())
+                    || (matches!(projection, QueueProjection::EventInput)
+                        && (existing.request.priority != request.priority
+                            || existing.request.target != request.target))
+                {
+                    return Err(Error::Denied(match projection {
+                        QueueProjection::EventInput => {
+                            "EventInput queue identity reused with changed semantics"
+                        }
+                        QueueProjection::Continuation => {
+                            "delegation continuation identity reused with changed semantics"
+                        }
+                    }));
+                }
+                let existing = existing.clone();
+                db(tx.commit())?;
+                return Ok((existing, false));
+            }
+            require_fresh()?;
+            if matches!(projection, QueueProjection::EventInput) {
+                crate::event_input::require_queue_projection(&tx, &request, |original| {
+                    payload == original
+                })?;
+            }
+        }
+        if (projection.is_none()
+            && all
+                .iter()
+                .any(|item| item.request.request_id == request.request_id))
             || collision(&tx, &request.session_id, &request.request_id)?
         {
             return Err(Error::Conflict("Actor request ID already used"));
@@ -1257,6 +1501,14 @@ impl SessionStore {
                 ));
             }
         }
+        if matches!(projection, Some(QueueProjection::Continuation)) {
+            Self::reserve_delegation_continuation_in(
+                &tx,
+                owner,
+                fact.request.recipient(),
+                &fact.request.request_id,
+            )?;
+        }
         let vault = self.local_secret_store_in(&tx)?;
         vault.put_then_publish(&fact.payload_ref, payload.as_bytes(), || {
             audit_fact(&tx, owner, &fact)?;
@@ -1304,6 +1556,9 @@ impl SessionStore {
             return Err(Error::Conflict(
                 "queue edit requires exact pending revision",
             ));
+        }
+        if old.request.request_id.starts_with("edi_") {
+            return Err(Error::Denied("accepted EventInput cannot be edited"));
         }
         old.request.require_open_for_payload(&tx)?;
         reserve_audit(&all, 1, future_facts(&all))?;
@@ -1672,7 +1927,7 @@ impl SessionStore {
         } else {
             next.state = QueueState::Deleted;
             record(&tx, &next)?;
-            self.commit_queue_retirement(tx, &next)?;
+            self.commit_queue_retirement(tx, owner, &next)?;
         }
         Ok(ActorQueueView::from(&next))
     }
@@ -1694,8 +1949,8 @@ impl SessionStore {
         id: &str,
     ) -> Result<ActorQueueFact> {
         let conn = self.connection()?;
-        owner_queue_by_id_in(&conn, owner, session)?
-            .remove(id)
+        require_metadata_owner_in(&conn, owner, session)?;
+        fact_by_id_in(&conn, session, id, QueueEnd::Current)?
             .ok_or(Error::Denied("Actor queue request not found"))
     }
 
@@ -2147,14 +2402,11 @@ impl SessionStore {
                 "queued Input belonged to a different writer epoch; inspect before reauthorization",
             ));
         }
-        // As at journal binding, refuse an already-custodied Event before claim.
+        // Older Pending custody may have been edited or projected without the original payload.
         if selected.request.request_id.starts_with("edi_") {
-            crate::event_causal::event_input_scope_for_turn(
-                &tx,
-                &selected.request.request_id,
-                session,
-                branch,
-            )?;
+            crate::event_input::require_queue_projection(&tx, &selected.request, |original| {
+                selected.payload_sha256 == hash_payload(original.as_bytes())
+            })?;
         }
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
@@ -2164,6 +2416,15 @@ impl SessionStore {
             Ok(ControlFlow::Break(wait)) => return Ok(QueueAdmission::Deferred(wait)),
             Err(error) => return QueueAdmission::preclaim_error(error),
         };
+        if selected.request.request_id.starts_with("jc_") {
+            Self::claim_delegation_continuation_in(
+                &tx,
+                owner,
+                selected.request.recipient(),
+                &selected.request.request_id,
+                turn,
+            )?;
+        }
         let bytes = self
             .existing_local_secret_store()?
             .get(&selected.payload_ref)?;
@@ -2266,8 +2527,13 @@ impl SessionStore {
     fn commit_queue_retirement(
         &self,
         tx: rusqlite::Transaction<'_>,
+        owner: &PrincipalId,
         fact: &ActorQueueFact,
     ) -> Result<()> {
+        let id = &fact.request.request_id;
+        if fact.state == QueueState::Deleted && is_projection_id(id, "jc_") {
+            Self::release_discarded_continuation_in(&tx, owner, &fact.request.session_id, id)?;
+        }
         self.commit_and_wake(tx)?;
         self.existing_local_secret_store()?
             .delete(&fact.payload_ref)
@@ -2313,7 +2579,7 @@ impl SessionStore {
             ));
         }
         let fact = retire_in(&tx, owner, old, QueueState::Settled, None)?;
-        self.commit_queue_retirement(tx, &fact)?;
+        self.commit_queue_retirement(tx, owner, &fact)?;
         Ok(Some(fact))
     }
 
@@ -2341,7 +2607,7 @@ impl SessionStore {
             ..old
         };
         audit_fact(&tx, owner, &fact)?;
-        self.commit_queue_retirement(tx, &fact)?;
+        self.commit_queue_retirement(tx, owner, &fact)?;
         Ok(fact)
     }
     pub fn actor_queue_inspect(
@@ -2390,7 +2656,7 @@ impl SessionStore {
             }
         }
         let fact = retire_in(&tx, owner, old, QueueState::Inspected, Some(note))?;
-        self.commit_queue_retirement(tx, &fact)?;
+        self.commit_queue_retirement(tx, owner, &fact)?;
         Ok(fact)
     }
 }

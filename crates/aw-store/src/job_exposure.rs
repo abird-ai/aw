@@ -722,6 +722,80 @@ fn authoritative_view(
     Ok((actual, view))
 }
 
+fn require_finite_layout_owner(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    binding: &AgentBindingInfo,
+    generation: &str,
+    canonical_ref: &str,
+) -> Result<FiniteExposure> {
+    let actual = authoritative_binding(c, actor, binding)?;
+    let writer = workspace_writer::require_workspace_writer_for_session(c, &actual.session_id)?;
+    let existing = latest(c, generation, canonical_ref)?
+        .ok_or(Error::Denied("finite Job exposure reservation is missing"))?;
+    if existing.session_id != actual.session_id
+        || existing.branch_id != actual.branch_id
+        || existing.writer_epoch != writer.writer_epoch
+        || reservation_provenance(c, generation, canonical_ref)?.initiating_actor != actor.as_str()
+    {
+        return Err(Error::Denied("finite Job layout writer/owner changed"));
+    }
+    Ok(existing)
+}
+
+/// The immutable finite reservation selected before layout custody. Recheck
+/// it at arm, without carrying the publication or rereading its audit history.
+pub(crate) struct FiniteLayoutOwner {
+    generation: String,
+    reference: String,
+    session: String,
+    branch: String,
+    writer_epoch: u64,
+}
+
+impl FiniteLayoutOwner {
+    fn new(exposure: FiniteExposure) -> Self {
+        Self {
+            generation: exposure.generation,
+            reference: exposure.canonical_ref,
+            session: exposure.session_id,
+            branch: exposure.branch_id,
+            writer_epoch: exposure.writer_epoch,
+        }
+    }
+
+    fn require_available_in(&self, c: &rusqlite::Connection) -> Result<()> {
+        let mut query = db(c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM job_exposure_current e
+             LEFT JOIN event_sources_current s ON s.source_ref=e.canonical_ref
+             WHERE e.kind='finite' AND e.generation=?1 AND e.canonical_ref=?2
+               AND e.session_id=?3 AND e.branch_id=?4 AND e.writer_epoch=?5
+               AND e.state IN ('reserved','published') AND COALESCE(s.next_event_rev,1)=1)",
+        ))?;
+        let live: bool = db(query.query_row(
+            params![
+                self.generation,
+                self.reference,
+                self.session,
+                self.branch,
+                self.writer_epoch
+            ],
+            |row| row.get(0),
+        ))?;
+        if !live {
+            return Err(Error::Denied(
+                "finite Job layout reservation is no longer runnable",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_arm_in(&self, c: &rusqlite::Connection) -> Result<()> {
+        workspace_writer::verify_writer_epoch_for_session(c, &self.session, self.writer_epoch)?;
+        self.require_available_in(c)
+    }
+}
+
 fn reservation_provenance(
     c: &rusqlite::Connection,
     generation: &str,
@@ -1234,6 +1308,99 @@ impl SessionStore {
         })
     }
 
+    /// Pin a routed finite Job's layout for in-process work or managed Process teardown.
+    /// The original reservation's writer must still own admission. Not a writer lease.
+    pub fn hold_finite_native_layout(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        tool_root: &std::path::Path,
+    ) -> Result<crate::SandboxLayoutUse> {
+        validate_generation(generation)?;
+        validate_ref(binding, canonical_ref)?;
+        let agent = crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id);
+        self.hold_ambient_sandbox_layout(agent, tool_root, |tx| {
+            let exposure =
+                require_finite_layout_owner(tx, actor, binding, generation, canonical_ref)?;
+            FiniteLayoutOwner::new(exposure).require_available_in(tx)
+        })
+    }
+
+    /// Pin the exact finite node's layout before launching a Process under
+    /// a trusted closed-descendant policy. This does not grant launch authority.
+    pub fn claim_finite_process_layout(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        coordinate: u32,
+        tool_root: &std::path::Path,
+    ) -> Result<crate::FiniteProcessLayoutUse> {
+        use crate::sandbox_owner::{layout_process, layout_use};
+        validate_generation(generation)?;
+        validate_ref(binding, canonical_ref)?;
+        if coordinate == 0 || self.inner.mode == crate::StoreMode::TrustedLocalDirect {
+            return Err(Error::Denied("invalid finite Process layout owner"));
+        }
+        let process = self.process_identity()?;
+        let mut conn = self.coordination_connection()?;
+        crate::coordination::validate_ordinary_access(&conn)?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let owner = FiniteLayoutOwner::new(require_finite_layout_owner(
+            &tx,
+            actor,
+            binding,
+            generation,
+            canonical_ref,
+        )?);
+        owner.require_available_in(&tx)?;
+        let agent = crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id);
+        let (root, cwd) = layout_use::ambient_paths_in(&tx, agent)?;
+        if tool_root != std::path::Path::new(&root) {
+            return Err(Error::Denied(
+                "finite Process root differs from its Store layout",
+            ));
+        }
+        let node = format!("{generation}:{canonical_ref}/n:{coordinate}");
+        let claim = layout_process::Claim::acquire_in(&tx, process, root, cwd, &node)?;
+        db(tx.commit())?;
+        Ok(claim.bind(self.clone(), owner))
+    }
+
+    /// Release the original node's unarmed layout reservation after an owner
+    /// restart. The persisted pre-launch state is positive no-start proof;
+    /// armed, legacy and missing claims are not recoverable by this operation.
+    /// Does not settle the Job or make it runnable.
+    pub fn release_unarmed_finite_process_layout(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        coordinate: u32,
+    ) -> Result<()> {
+        use crate::sandbox_owner::{layout_process, layout_use};
+        validate_generation(generation)?;
+        validate_ref(binding, canonical_ref)?;
+        if coordinate == 0 || self.inner.mode != crate::StoreMode::OwnerLock {
+            return Err(Error::Denied(
+                "finite Process layout recovery requires the exclusive Store owner",
+            ));
+        }
+        let process = self.coordinated_process()?;
+        let mut conn = self.coordination_connection()?;
+        crate::coordination::validate_ordinary_access(&conn)?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        require_finite_layout_owner(&tx, actor, binding, generation, canonical_ref)?;
+        let (root, cwd) = layout_use::backing_paths_in(&tx, &binding.session_id)?;
+        let node = format!("{generation}:{canonical_ref}/n:{coordinate}");
+        layout_process::release_unarmed_in(&tx, &process, &root, &cwd, &node)?;
+        db(tx.commit())
+    }
+
     pub fn finite_job_exposure_publish(
         &self,
         actor: &PrincipalId,
@@ -1329,14 +1496,12 @@ impl SessionStore {
         // source counter records the one terminal transition across replay,
         // including causal-budget suppression and projection retention.
         if crate::event_source::next_event_revision(&tx, canonical_ref)? == 1 {
-            use crate::event_source::{emit_system_events, SystemEvent};
-            emit_system_events(
+            use crate::event_source::{emit_from, SystemEvent, SystemOrigin};
+            emit_from(
                 &tx,
                 canonical_ref,
-                actor,
-                Some(provenance.original_turn),
+                SystemOrigin::Source(actor, Some(provenance.original_turn)),
                 &[SystemEvent::new("result"), SystemEvent::new("settled")],
-                Some(1),
             )?;
         }
         db(tx.commit())
@@ -1525,6 +1690,191 @@ mod tests {
     }
 
     #[test]
+    fn finite_process_layout_release_is_independent_of_job_settlement_and_restart() {
+        use aw_tools::filesystem::runner::ProcessReleaseEvidence;
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let state = Temp(std::env::temp_dir().join(crate::id("aw-process-layout").unwrap()));
+        let store = SessionStore::open(&state.0).unwrap();
+        let actor = PrincipalId::new("local").unwrap();
+        let paths = SessionBinding {
+            tool_root: PathBuf::from("/tmp/process"),
+            ..binding()
+        };
+        let (session, branch) = store
+            .create(&actor, "Process owner", paths.clone())
+            .unwrap();
+        let owner = store
+            .agent_binding(&actor, &session.id, &branch.id)
+            .unwrap();
+        let agent = root_ref(&owner);
+        let project = agent.rsplit_once("/a:").unwrap().0;
+        let alias = |root, cwd| SessionBinding {
+            tool_root: PathBuf::from(root),
+            working_directory: PathBuf::from(cwd),
+            ..binding()
+        };
+        let first = store
+            .sandbox_create_fresh(&actor, project, &alias("/tmp/alias", "/tmp"))
+            .unwrap();
+        let second = store
+            .sandbox_create_fresh(&actor, project, &alias("/tmp/other-alias", "/tmp/."))
+            .unwrap();
+        let close = |store: &SessionStore, sandbox: &crate::SandboxSnapshot, id| {
+            store.sandbox_close_host(
+                &actor,
+                project,
+                &sandbox.canonical_ref,
+                Some(sandbox.rev),
+                id,
+            )
+        };
+        let reserve = |job: &str| {
+            store
+                .finite_job_exposure_reserve_new(&actor, &owner, "host", job, 8)
+                .unwrap();
+        };
+        let claim = |job: &str, coordinate, path: &std::path::Path| {
+            store.claim_finite_process_layout(&actor, &owner, "host", job, coordinate, path)
+        };
+        let hold = |job: &str| {
+            store.hold_finite_native_layout(&actor, &owner, "host", job, &paths.tool_root)
+        };
+        let job = format!("{agent}/t:1/j:process");
+        reserve(&job);
+        assert!(claim(&job, 1, &paths.working_directory).is_err());
+        let no_start = claim(&job, 1, &paths.tool_root).unwrap();
+        assert!(matches!(
+            close(&store, &first, "first"),
+            Err(Error::Conflict(
+                "Sandbox layout still has unresolved Process custody"
+            ))
+        ));
+        no_start
+            .settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+        assert!(
+            claim(&job, 1, &paths.tool_root).is_err(),
+            "no-start does not authorize replay"
+        );
+        let mut stale = claim(&job, 2, &paths.tool_root).unwrap();
+        // Model failback after claim: same local writer, different epoch.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+1 WHERE workspace_id=?1",
+                [&session.workspace_id],
+            )
+            .unwrap();
+        assert!(matches!(stale.arm(), Err(Error::Conflict(_))));
+        assert!(matches!(
+            hold(&job),
+            Err(Error::Denied("finite Job layout writer/owner changed"))
+        ));
+        assert!(matches!(
+            close(&store, &first, "first"),
+            Err(Error::Conflict(
+                "Sandbox layout still has unresolved Process custody"
+            ))
+        ));
+        stale
+            .settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+        let retired = format!("{agent}/t:1/j:retired-before-arm");
+        reserve(&retired);
+        let mut retired_claim = claim(&retired, 1, &paths.tool_root).unwrap();
+        store
+            .finite_job_exposure_release_unpublished(&actor, &owner, "host", &retired)
+            .unwrap();
+        let unavailable = "finite Job layout reservation is no longer runnable";
+        assert!(matches!(retired_claim.arm(), Err(Error::Denied(msg)) if msg == unavailable));
+        assert!(matches!(
+            close(&store, &first, "first"),
+            Err(Error::Conflict(
+                "Sandbox layout still has unresolved Process custody"
+            ))
+        ));
+        retired_claim
+            .settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+        close(&store, &first, "first").unwrap().unwrap();
+
+        // Fresh work uses a new Job. Never update the old reservation's writer.
+        let job = format!("{agent}/t:1/j:process-current");
+        reserve(&job);
+        let pin = hold(&job).unwrap();
+        assert!(matches!(
+            close(&store, &second, "second"),
+            Err(Error::Conflict("Sandbox layout still has native workers"))
+        ));
+        drop(pin);
+        // Losing a reservation before arming is different from losing an
+        // armed worker. Neither may be released from the Job's terminal fact.
+        drop(claim(&job, 2, &paths.tool_root).unwrap());
+        assert!(store
+            .release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2)
+            .is_err());
+        let mut armed = claim(&job, 3, &paths.tool_root).unwrap();
+        armed.arm().unwrap();
+        drop(armed);
+        let mut late = claim(&job, 4, &paths.tool_root).unwrap();
+        store
+            .finite_job_exposure_publish(&actor, &owner, "host", &job)
+            .unwrap();
+        store
+            .finite_job_events_settled(&actor, &owner, "host", &job)
+            .unwrap();
+        assert!(matches!(late.arm(), Err(Error::Denied(msg)) if msg == unavailable));
+        assert!(matches!(hold(&job), Err(Error::Denied(msg)) if msg == unavailable));
+        assert!(
+            matches!(claim(&job, 5, &paths.tool_root), Err(Error::Denied(msg)) if msg == unavailable)
+        );
+        late.settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&state.0).unwrap();
+        reopened
+            .release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2)
+            .unwrap();
+        assert!(reopened
+            .claim_finite_process_layout(&actor, &owner, "host", &job, 2, &paths.tool_root)
+            .is_err());
+        assert!(matches!(
+            reopened.release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 3),
+            Err(Error::Conflict(
+                "exact unarmed finite Process layout hazard is unavailable"
+            ))
+        ));
+        assert!(matches!(
+            close(&reopened, &second, "second"),
+            Err(Error::Conflict(
+                "Sandbox layout still has unresolved Process custody"
+            ))
+        ));
+        let conn = reopened.connection().unwrap();
+        let (key, generation) = conn
+            .query_row(
+                "SELECT scope_key,generation FROM local_coordination_leases
+             WHERE scope_key GLOB 'layout-process:*' AND state='hazard' AND run_id=?1 LIMIT 1",
+                [format!("host:{job}/n:3")],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            reopened.resolve_local_execution_hazard(&key, generation, "operator note"),
+            Err(Error::Denied(_))
+        ));
+    }
+
+    #[test]
     fn finite_settlement_replays_one_public_event_pair_and_delivers_only_to_other_agents() {
         let store = SessionStore::in_memory().unwrap();
         let actor = PrincipalId::new("local").unwrap();
@@ -1536,7 +1886,8 @@ mod tests {
         };
         let source = make_agent("source");
         let source_ref = root_ref(&source);
-        let recipient = root_ref(&make_agent("recipient"));
+        let recipient_binding = make_agent("recipient");
+        let recipient = root_ref(&recipient_binding);
         let job = format!("{source_ref}/t:1/j:fast");
         let subject = aw_tools::event_subject::EventSubject::from_resource_ref(&job, "settled")
             .unwrap()
@@ -1561,14 +1912,36 @@ mod tests {
             .is_err());
 
         let delivered = store
-            .event_subscription_deliver(&recipient, &subject, 16)
+            .deliver_current_event_for_test(&recipient, &subject, 16)
             .unwrap();
         assert_eq!(delivered.ready_inputs.len(), 1);
         let rule = store
             .events_subscriptions_list(&actor, &recipient, None, 1)
             .unwrap()
             .remove(0);
-        let (ready, _) = store.pending_event_wakes(&actor, &rule, 0, 1).unwrap();
+        let epoch = {
+            let conn = store.connection().unwrap();
+            crate::workspace_writer::workspace_writer_for_session(
+                &conn,
+                &recipient_binding.session_id,
+            )
+            .unwrap()
+            .writer_epoch
+        };
+        let mut ready = Vec::new();
+        store
+            .reconcile_event_wake(
+                &actor,
+                &rule,
+                1,
+                epoch,
+                || Ok(()),
+                |input| {
+                    ready.push(input.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].delivery_id, delivered.ready_inputs[0]);
         let body: serde_json::Value = serde_json::from_str(&ready[0].payload).unwrap();
@@ -1576,13 +1949,13 @@ mod tests {
         assert_eq!(body["subject"], subject);
         assert_eq!(
             store
-                .event_subscription_deliver(&recipient, &subject, 16)
+                .deliver_current_event_for_test(&recipient, &subject, 16)
                 .unwrap()
                 .accepted,
             0
         );
         let own = store
-            .event_subscription_deliver(&source_ref, &subject, 16)
+            .deliver_current_event_for_test(&source_ref, &subject, 16)
             .unwrap();
         assert_eq!((own.accepted, own.skipped), (0, 1));
 

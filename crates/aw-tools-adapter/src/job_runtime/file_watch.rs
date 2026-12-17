@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_filesystem::ambient::AmbientRoot;
 use aw_agent_core::{tool::CapturedToolGrant, PrincipalId, ToolEffect, ToolSource};
 use aw_control::sources::{FileChange, FileChanges, FileCondition, FileWatch};
 use aw_platform::scoped_fs::{DirectoryChange, DirectoryWatch};
@@ -7,7 +8,7 @@ use aw_platform::scoped_fs::{DirectoryChange, DirectoryWatch};
 /// digest can be recomputed on restart; the live handle fences every disclosure.
 pub struct FileWatchGrant {
     host: AgentListHost,
-    root: Arc<aw_platform::scoped_fs::Root>,
+    root: AmbientRoot,
     state_directory: Option<std::fs::File>,
     authority: ToolBindingAuthority,
     grant: CapturedToolGrant,
@@ -41,7 +42,7 @@ impl AgentListHost {
                 "file watches require the native scoped read grant",
             ));
         }
-        let (device, inode) = crate::platform_fs(root.watch_root_identity())?;
+        let (device, inode) = crate::platform_fs(root.as_ref().watch_root_identity())?;
         let mut hash = Sha256::new();
         hash.update(b"aw-native-file-watch-grant-v1\0");
         for part in [
@@ -76,8 +77,30 @@ impl AgentListHost {
         })
     }
 
+    /// Hold the configured native root under the original registration.
+    /// The host callback owns the layout pin; this grants no file access.
+    pub fn with_file_layout<T>(
+        &self,
+        hold: impl FnOnce(&AgentExecutionBinding, &std::path::Path) -> Result<T>,
+    ) -> Result<T> {
+        self.with_file_runtime(|runtime| {
+            let root = runtime
+                .root
+                .as_ref()
+                .and_then(AmbientRoot::configured_path)
+                .ok_or(Error::Denied(
+                    "file watch requires a configured native root",
+                ))?;
+            hold(&self.binding, root)
+        })
+    }
+
     /// Fence a pending native commit against replacing or retiring its exact host.
     pub fn with_file_owner<T>(&self, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.with_file_runtime(|_| apply())
+    }
+
+    fn with_file_runtime<T>(&self, apply: impl FnOnce(&JobRuntime) -> Result<T>) -> Result<T> {
         let runtime = self.runtime.upgrade().ok_or(Self::STALE)?;
         let router = self.router.upgrade().ok_or(Self::STALE)?;
         // Copying these witnesses at attachment avoids taking the Job manager's
@@ -86,7 +109,7 @@ impl AgentListHost {
             self.file_scope.while_current(|| {
                 runtime
                     .agent_jobs
-                    .with_registration(self.epoch, &router, apply)
+                    .with_registration(self.epoch, &router, || apply(&runtime))
             })
         })
     }
@@ -101,7 +124,7 @@ impl AgentListHost {
 
 impl FileWatchGrant {
     pub fn probe(&self) -> Result<()> {
-        self.scoped_read(|| crate::platform_fs(self.root.watch_root()).map(drop))
+        self.scoped_read(|| crate::platform_fs(self.root.as_ref().watch_root()).map(drop))
     }
 
     pub fn digest(&self) -> &[u8; 32] {
@@ -133,10 +156,11 @@ impl FileWatchGrant {
                 .as_ref()
                 .map(std::fs::File::try_clone)
                 .transpose()?;
-            crate::platform_fs(
-                self.root
-                    .watch_directory(&watch.path, watch.recursive, state),
-            )
+            crate::platform_fs(self.root.as_ref().watch_directory(
+                &watch.path,
+                watch.recursive,
+                state,
+            ))
         })
     }
 
@@ -148,7 +172,7 @@ impl FileWatchGrant {
         native: &mut DirectoryWatch,
     ) -> Result<(Vec<FileChange>, bool)> {
         self.scoped_read(|| {
-            let batch = crate::platform_fs(native.read_changes(&self.root))?;
+            let batch = crate::platform_fs(native.read_changes(self.root.as_ref()))?;
             let mut changes = Vec::new();
             let mut gap = batch.rescan;
             for item in batch.changes {
@@ -175,13 +199,13 @@ impl FileWatchGrant {
         watch
             .validate()
             .map_err(|_| Error::Denied("invalid scoped file watch"))?;
-        self.scoped_read(|| crate::platform_fs(self.root.watch_path(&watch.path)))
+        self.scoped_read(|| crate::platform_fs(self.root.as_ref().watch_path(&watch.path)))
     }
 
     pub fn satisfied(&self, watch: &FileWatch) -> Result<bool> {
         use aw_tools::filesystem::Kind;
         self.scoped_read(|| {
-            let meta = match crate::platform_fs(self.root.entry_meta(&watch.path)) {
+            let meta = match crate::platform_fs(self.root.as_ref().entry_meta(&watch.path)) {
                 Ok(meta) => meta,
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(matches!(watch.until, FileCondition::Absent))
@@ -196,7 +220,7 @@ impl FileWatchGrant {
                 FileCondition::Absent => Ok(false),
                 FileCondition::DiffersFrom(sha256) => {
                     // The installed read capability exposes bounded UTF-8 content.
-                    let content = crate::platform_fs(self.root.read(&watch.path))?;
+                    let content = crate::platform_fs(self.root.as_ref().read(&watch.path))?;
                     Ok(format!("{:x}", Sha256::digest(content.as_bytes())) != sha256.as_str())
                 }
             }

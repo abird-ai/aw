@@ -402,35 +402,34 @@ fn commit_source(
             },
         )
         .optional())?;
-    let expected_revision = match progress {
-        None => None,
-        Some((last, settled, cutover, drained)) => {
-            if result_turn.is_some_and(|turn| turn <= last) || settle && settled {
-                // A historical Job watermark cannot suppress a new Agent transition.
-                if let Some(data) = lifecycle {
-                    event_source::emit_changed(c, &source, origin, &data)?;
-                }
-                return Ok(());
+    #[cfg(test)]
+    let mut fixture_revision = None;
+    if let Some((last, settled, cutover, drained)) = progress {
+        if result_turn.is_some_and(|turn| turn <= last) || settle && settled {
+            // A historical Job watermark cannot suppress a new Agent transition.
+            if let Some(data) = lifecycle {
+                event_source::emit_changed(c, &source, origin, &data)?;
             }
-            match cutover {
-                Some(_) if drained => None,
-                #[cfg(test)]
-                None if crate::event_source::legacy_delivery_admission_open(c, &source)? => {
-                    let mut state = row(c, &source)?.expect("fixture source");
-                    state
-                        .pending
-                        .extend(state.book.commit(&source, events).map_err(Error::Storage)?);
-                    save(c, binding, turn, &state)?;
-                    Some(state.book.current_event_revision())
-                }
-                _ => {
-                    return Err(Error::Storage(
-                        "Agent Job Event delivery cutover incomplete",
-                    ))
-                }
+            return Ok(());
+        }
+        match cutover {
+            Some(_) if drained => {}
+            #[cfg(test)]
+            None if crate::event_source::legacy_delivery_admission_open(c, &source)? => {
+                let mut state = row(c, &source)?.expect("fixture source");
+                state
+                    .pending
+                    .extend(state.book.commit(&source, events).map_err(Error::Storage)?);
+                save(c, binding, turn, &state)?;
+                fixture_revision = Some(state.book.current_event_revision());
+            }
+            _ => {
+                return Err(Error::Storage(
+                    "Agent Job Event delivery cutover incomplete",
+                ))
             }
         }
-    };
+    }
     let system_events = events
         .iter()
         .map(|event| SystemEvent::new(event.as_str()))
@@ -439,8 +438,15 @@ fn commit_source(
             data: Some(data),
         }))
         .collect::<Vec<_>>();
-    let event_revision =
-        event_source::emit_from(c, &source, origin, &system_events, expected_revision)?;
+    #[cfg(not(test))]
+    let event_revision = event_source::emit_from(c, &source, origin, &system_events)?;
+    #[cfg(test)]
+    let event_revision = match fixture_revision {
+        Some(revision) => {
+            event_source::emit_from_legacy_fixture(c, &source, origin, &system_events, revision)?
+        }
+        None => event_source::emit_from(c, &source, origin, &system_events)?,
+    };
 
     if progress.is_some() {
         db(c.execute(
@@ -1388,7 +1394,7 @@ mod tests {
         assert!(owner_empty.events.is_empty());
 
         let delivered = store
-            .event_subscription_deliver(&event_target_ref, &read_pattern, 16)
+            .deliver_current_event_for_test(&event_target_ref, &read_pattern, 16)
             .unwrap();
         assert_eq!(delivered.accepted, 4);
         assert_eq!(delivered.deduplicated, 0);
@@ -1403,7 +1409,7 @@ mod tests {
             "each newly accepted EventInput is one factual Agent input"
         );
         let self_delivery = store
-            .event_subscription_deliver(&root, &project_pattern, 16)
+            .deliver_current_event_for_test(&root, &project_pattern, 16)
             .unwrap();
         assert_eq!(self_delivery.accepted, 0);
         assert_eq!(self_delivery.deduplicated, 0);
@@ -1447,7 +1453,7 @@ mod tests {
             );
         }
         let drained_delivery = store
-            .event_subscription_deliver(&event_target_ref, &read_pattern, 16)
+            .deliver_current_event_for_test(&event_target_ref, &read_pattern, 16)
             .unwrap();
         assert_eq!(drained_delivery.accepted, 0);
         assert_eq!(drained_delivery.deduplicated, 0);
@@ -1976,17 +1982,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn v54_cutover_bridges_pending_once_and_fences_legacy_delivery_owner() {
-        check_v54_cutover(true);
+    #[tokio::test]
+    async fn v54_cutover_bridges_pending_once_and_fences_legacy_delivery_owner() {
+        check_v54_cutover(true).await;
     }
 
-    #[test]
-    fn v54_cutover_coalesces_identical_native_and_translated_input_keys() {
-        check_v54_cutover(false);
+    #[tokio::test]
+    async fn v54_cutover_coalesces_identical_native_and_translated_input_keys() {
+        check_v54_cutover(false).await;
     }
 
-    fn check_v54_cutover(rearm: bool) {
+    async fn check_v54_cutover(rearm: bool) {
         let temp = crate::harness_binding::tests::PrivateTemp::new();
         let store = SessionStore::open(&temp.0).unwrap();
         let actor = PrincipalId::new("local").unwrap();
@@ -2072,35 +2078,60 @@ mod tests {
             .writer_epoch
         };
         let receiver = "r1g1a2g1";
-        store
-            .actor_queue_enqueue(
-                &actor,
-                crate::ActorQueueRequest {
-                    request_id: queue_id.clone(),
-                    session_id: recipient_session.id.clone(),
-                    branch_id: recipient_branch.id.clone(),
-                    recipient_site: "local".into(),
-                    sender: format!("job-event:{:x}", Sha256::digest(source_ref.as_bytes())),
-                    message_id: 1,
-                    writer_epoch,
-                    target: crate::QueueTarget::Auto,
-                    priority: 0,
-                },
-                &payload,
-            )
+        // Represent the older writer's ciphertext and Pending/Claimed facts
+        // directly; current admission no longer creates an unreserved jc_ ID.
+        let custody = crate::actor_queue::mint_prepared_queue_custody(
+            &recipient_session.id,
+            &queue_id,
+            &payload,
+        )
+        .unwrap();
+        custody
+            .write(&store.local_secret_store().unwrap(), &payload)
             .unwrap();
-        let claimed = store
-            .actor_queue_claim_next(
-                &actor,
-                &recipient_session.id,
-                &recipient_branch.id,
-                "local",
-                receiver,
+        let mut claimed = crate::ActorQueueFact {
+            request: crate::ActorQueueRequest {
+                request_id: queue_id,
+                session_id: recipient_session.id.clone(),
+                branch_id: recipient_branch.id.clone(),
+                recipient_site: "local".into(),
+                sender: format!("job-event:{:x}", Sha256::digest(source_ref.as_bytes())),
+                message_id: 1,
                 writer_epoch,
+                target: crate::QueueTarget::Auto,
+                priority: 0,
+            },
+            state: crate::QueueState::Pending,
+            revision: 1,
+            payload_sha256: custody.payload_sha256,
+            payload_ref: custody.payload_ref,
+            claim: None,
+            note: None,
+        };
+        let record_legacy = |fact: &crate::ActorQueueFact| {
+            audit(
+                &store.connection().unwrap(),
+                &recipient_session.id,
+                &actor,
+                crate::actor_queue::ACTION,
+                serde_json::to_value(fact).unwrap(),
             )
-            .unwrap()
             .unwrap();
-        let claim = claimed.fact.claim.as_ref().unwrap();
+        };
+        record_legacy(&claimed);
+        let process = store.process_identity().unwrap().unwrap();
+        claimed.state = crate::QueueState::Claimed;
+        claimed.revision += 1;
+        claimed.claim = Some(crate::QueueClaim {
+            recipient_actor: receiver.into(),
+            writer_epoch,
+            message_id: 1,
+            turn_id: recipient_session.next_turn,
+            owner_process_id: Some(process.process_id),
+            owner_store_generation: Some(process.store_generation),
+        });
+        record_legacy(&claimed);
+        let claim = claimed.claim.as_ref().unwrap();
         let input = crate::ActorInputAdmission {
             request_id: input_id.clone(),
             session_id: recipient_session.id.clone(),
@@ -2112,7 +2143,7 @@ mod tests {
             sender: receiver.into(),
             target: receiver.into(),
             message_id: claim.message_id,
-            payload_sha256: claimed.fact.payload_sha256.clone(),
+            payload_sha256: claimed.payload_sha256.clone(),
             priority: 0,
             participant: None,
         };
@@ -2125,7 +2156,7 @@ mod tests {
                 crate::InputAdmissionState::Accepted,
             )
             .unwrap();
-        let queue_fact = store.actor_queue_ack(&actor, &claimed.fact).unwrap();
+        let queue_fact = store.actor_queue_ack(&actor, &claimed).unwrap();
 
         // A user with the Runtime address as a login gains View only later.
         let legacy_viewer = PrincipalId::new(receiver).unwrap();
@@ -2354,19 +2385,55 @@ mod tests {
             crate::remove_post_v54_fixture_objects(&c);
         }
         let store = SessionStore::open(&temp.0).unwrap();
-        let pending_inputs = |store: &SessionStore| {
-            store
-                .legacy_event_inputs_for_recipient(&recipient_ref, 64)
-                .unwrap()
+        #[derive(Debug, PartialEq, Eq)]
+        struct CompatInput {
+            delivery_id: String,
+            source_ref: String,
+            event_rev: u64,
+            mode: String,
+        }
+        impl CompatInput {
+            fn projection(&self) -> crate::EventReadyInput {
+                crate::EventReadyInput {
+                    delivery_id: self.delivery_id.clone(),
+                    source_ref: self.source_ref.clone(),
+                    payload: format!(
+                        "job event source={} rev={}",
+                        self.source_ref, self.event_rev
+                    ),
+                }
+            }
+        }
+        let compat_inputs = |store: &SessionStore| {
+            let connection = store.connection().unwrap();
+            let mut query = connection
+                .prepare(
+                    "SELECT c.delivery_id,c.source_ref,c.event_rev,c.mode
+                     FROM event_legacy_input_compat c
+                     JOIN agent_event_inputs i USING(delivery_id)
+                     WHERE c.recipient_ref=?1 ORDER BY i.created_at,c.event_rev,c.delivery_id",
+                )
+                .unwrap();
+            let rows = query
+                .query_map([&recipient_ref], |r| {
+                    Ok(CompatInput {
+                        delivery_id: r.get(0)?,
+                        source_ref: r.get(1)?,
+                        event_rev: r.get(2)?,
+                        mode: r.get(3)?,
+                    })
+                })
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
-        let bridged = pending_inputs(&store);
+        let bridged = compat_inputs(&store);
         assert_eq!(bridged.len(), 1);
         assert_eq!(bridged[0].event_rev, 2);
         drop(store);
 
         // Restart before ActorQueue projection: no second bridge or new identity.
         let mut store = SessionStore::open(&temp.0).unwrap();
-        assert_eq!(pending_inputs(&store), bridged);
+        assert_eq!(compat_inputs(&store), bridged);
         assert!(store
             .translated_event_wake_rules_for_agent(&retired.id, &branch.id, 8)
             .unwrap()
@@ -2376,7 +2443,7 @@ mod tests {
             .unwrap()
             .is_empty());
         let drained = store
-            .event_subscription_deliver(&recipient_ref, &result_subject, 16)
+            .deliver_current_event_for_test(&recipient_ref, &result_subject, 16)
             .unwrap();
         assert_eq!(
             (drained.accepted, drained.deduplicated, drained.skipped),
@@ -2593,12 +2660,12 @@ mod tests {
         ] {
             publish_pair(&store, rev == 4);
             let a = store
-                .event_subscription_deliver(&recipient_ref, first, 16)
+                .deliver_current_event_for_test(&recipient_ref, first, 16)
                 .unwrap();
             drop(store);
             let reopened = SessionStore::open(&temp.0).unwrap();
             let b = reopened
-                .event_subscription_deliver(&recipient_ref, second, 16)
+                .deliver_current_event_for_test(&recipient_ref, second, 16)
                 .unwrap();
             let (result, settled) = if first == &result_subject {
                 (&a, &b)
@@ -2608,7 +2675,7 @@ mod tests {
             assert_eq!(a.accepted + b.accepted, expected);
             assert_eq!(a.deduplicated + b.deduplicated, 3 - expected);
             assert_eq!(result.ready_inputs.len(), expected);
-            let pending = pending_inputs(&reopened);
+            let pending = compat_inputs(&reopened);
             let wake = pending.iter().find(|w| w.event_rev == rev).unwrap();
             assert_eq!(settled.ready_inputs, [wake.delivery_id.clone()]);
             assert!(result.ready_inputs.contains(&wake.delivery_id));
@@ -2630,19 +2697,19 @@ mod tests {
                 (&result_subject, &result_subject, 1, expected)
             );
             assert!(reopened
-                .event_subscription_deliver(&recipient_ref, first, 16)
+                .deliver_current_event_for_test(&recipient_ref, first, 16)
                 .unwrap()
                 .ready_inputs
                 .is_empty());
             store = reopened;
         }
-        let mut ready = pending_inputs(&store);
+        let mut ready = compat_inputs(&store);
         assert_eq!(ready.len(), 3);
         assert_eq!(ready[0], bridged[0]);
         assert_eq!((ready[1].event_rev, ready[2].event_rev), (3, 4));
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
-        assert_eq!(pending_inputs(&store), ready);
+        assert_eq!(compat_inputs(&store), ready);
 
         let frozen_book = {
             let connection = store.connection().unwrap();
@@ -2713,18 +2780,190 @@ mod tests {
             .iter()
             .find(|rule| rule.subject == result_subject)
             .unwrap();
-        let (native, _) = store
-            .pending_event_wakes(&actor, result_rule, 0, 16)
+        let mut native = Vec::new();
+        store
+            .reconcile_event_wake(
+                &actor,
+                result_rule,
+                16,
+                writer_epoch,
+                || Ok(()),
+                |input| {
+                    native.push(input.delivery_id.clone());
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(native.len(), if rearm { 2 } else { 0 });
         assert!(native
             .iter()
-            .all(|i| ready.iter().all(|w| i.delivery_id != w.delivery_id)));
+            .all(|id| ready.iter().all(|w| id != &w.delivery_id)));
         let attention = previous
             .iter()
             .find(|r| r.subject.ends_with(".e:attention"))
             .unwrap();
-        if !rearm {
+        let window = |store: &SessionStore| {
+            store
+                .pending_translated_event_wakes(&actor, &recipient_ref, writer_epoch)
+                .unwrap()
+        };
+        let request = |wake: &crate::EventReadyInput| crate::ActorQueueRequest {
+            request_id: wake.delivery_id.clone(),
+            message_id: 0,
+            sender: wake.queue_sender(),
+            ..queue_fact.request.clone()
+        };
+        let enqueue = |store: &SessionStore, wake: &crate::EventReadyInput| {
+            store.actor_queue_admit_event_input(&actor, request(wake), &wake.payload)
+        };
+        let discard = |store: &SessionStore, wake: &crate::EventReadyInput| {
+            store
+                .actor_queue_delete(
+                    &actor,
+                    &recipient_session.id,
+                    &wake.delivery_id,
+                    writer_epoch,
+                )
+                .unwrap();
+        };
+        assert!(matches!(
+            store.pending_translated_event_wakes(&legacy_viewer, &recipient_ref, writer_epoch),
+            Err(Error::Denied(
+                "Actor queue metadata belongs to Session owner"
+            ))
+        ));
+        assert!(matches!(
+            store.pending_translated_event_wakes(&actor, &recipient_ref, writer_epoch + 1),
+            Err(Error::Conflict(_))
+        ));
+        if rearm {
+            let projected = window(&store);
+            assert_eq!(
+                projected,
+                ready
+                    .iter()
+                    .map(CompatInput::projection)
+                    .collect::<Vec<_>>()
+            );
+            let first = projected.first().unwrap();
+            assert!(matches!(
+                store.actor_queue_enqueue_minted(&actor, request(first), &first.payload),
+                Err(Error::Denied(
+                    "EventInput Queue identity requires original projection"
+                ))
+            ));
+            for wake in &projected[1..] {
+                assert!(enqueue(&store, wake).unwrap().1);
+                discard(&store, wake);
+            }
+            assert!(enqueue(&store, first).unwrap().1);
+            let claim_next = || {
+                store.actor_queue_claim_next(
+                    &actor,
+                    &recipient_session.id,
+                    &recipient_branch.id,
+                    "local",
+                    receiver,
+                    writer_epoch,
+                )
+            };
+            assert!(matches!(
+                claim_next(),
+                Err(Error::Conflict(
+                    "unsettled Actor Input forbids queue delivery"
+                ))
+            ));
+            // Inspect the fixture's unstarted legacy Input, never replay it.
+            store
+                .actor_input_inspect(
+                    &actor,
+                    &recipient_session.id,
+                    &input_id,
+                    writer_epoch,
+                    "fixture never dispatched the original Input",
+                )
+                .unwrap();
+            store
+                .actor_queue_inspect(
+                    &actor,
+                    &recipient_session.id,
+                    &queue_fact.request.request_id,
+                    writer_epoch,
+                    "original Input inspected",
+                )
+                .unwrap();
+            let claim = claim_next().unwrap().unwrap();
+            assert_eq!(claim.fact.request.request_id, first.delivery_id);
+            assert_eq!(claim.payload.as_str(), first.payload);
+            let receipt = claim.fact.claim.as_ref().unwrap();
+            let admitted = crate::ActorInputAdmission {
+                request_id: crate::queued_input_request_id(
+                    &recipient_session.id,
+                    &first.delivery_id,
+                ),
+                turn_id: receipt.turn_id,
+                message_id: receipt.message_id,
+                payload_sha256: claim.fact.payload_sha256.clone(),
+                ..input.clone()
+            };
+            use crate::InputAdmissionState::{Accepted, Dispatching, Prepared, Settled};
+            store.actor_input_prepare(&actor, admitted.clone()).unwrap();
+            store
+                .actor_input_transition(&actor, &admitted, Prepared, Accepted)
+                .unwrap();
+            store.actor_queue_ack(&actor, &claim.fact).unwrap();
+            store
+                .actor_input_transition(&actor, &admitted, Accepted, Dispatching)
+                .unwrap();
+
+            let (_, journal) = store
+                .activate(&actor, &recipient_session.id, &recipient_branch.id)
+                .unwrap();
+            let identity = Agent::builder(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap()
+            .default_identity()
+            .unwrap();
+            let prompt = claim.payload.to_string();
+            journal.bind_event_input(&first.delivery_id).unwrap();
+            journal
+                .begin(TurnStart {
+                    turn_id: receipt.turn_id,
+                    prompt: prompt.clone(),
+                    identity: identity.clone(),
+                })
+                .await
+                .unwrap();
+            journal
+                .finish(Turn {
+                    id: receipt.turn_id,
+                    prompt,
+                    answer: String::new(),
+                    model: identity.model,
+                    profile: identity.account_id,
+                    outcome: Outcome::Cancelled,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                })
+                .await
+                .unwrap();
+            store
+                .actor_input_transition(&actor, &admitted, Dispatching, Settled)
+                .unwrap();
+            store
+                .actor_queue_finalize(&actor, &admitted)
+                .unwrap()
+                .unwrap();
+            assert!(window(&store).is_empty());
+        } else {
             // An offline recipient accumulates a control hint and 33 queue
             // Inputs. One source wake must cover more than one scan window.
             {
@@ -2741,46 +2980,31 @@ mod tests {
                 tx.commit().unwrap();
             }
             for rule in [attention, result_rule] {
-                store.catch_up_event_wake(rule, 16).unwrap();
+                store.catch_up_translated_event_wake(rule, 16).unwrap();
             }
-            ready = pending_inputs(&store);
+            ready = compat_inputs(&store);
             assert_eq!(ready.len(), 34);
             assert_eq!(ready[3].mode, "steer");
-            let window = || {
-                store
-                    .pending_translated_event_wakes(&actor, &recipient_ref)
-                    .unwrap()
-            };
-            let page = window();
+            assert!(matches!(
+                enqueue(&store, &ready[3].projection()),
+                Err(Error::Denied(
+                    "Queue projection differs from original EventInput"
+                ))
+            ));
+            let page = window(&store);
             assert_eq!(page.len(), 32);
-            assert!(page.iter().all(|input| input.mode == "queue"));
+            assert!(page
+                .iter()
+                .all(|input| input.delivery_id != ready[3].delivery_id));
             // A missed signal retains the Pending ID. A subsequent deletion
             // frees one slot even though there is no Turn to mark it consumed.
-            let first = &page[0];
-            store
-                .actor_queue_enqueue_minted(
-                    &actor,
-                    crate::ActorQueueRequest {
-                        request_id: first.delivery_id.clone(),
-                        message_id: 0,
-                        sender: format!("event-input:{:x}", Sha256::digest(source_ref.as_bytes())),
-                        ..queue_fact.request.clone()
-                    },
-                    &format!("job event source={source_ref} rev={}", first.event_rev),
-                )
-                .unwrap();
-            assert_eq!(window(), page);
-            store
-                .actor_queue_delete(
-                    &actor,
-                    &recipient_session.id,
-                    &first.delivery_id,
-                    writer_epoch,
-                )
-                .unwrap();
-            let next = window();
-            assert_eq!(next[..31], page[1..]);
-            assert_eq!(next.last(), ready.last());
+            let last = page.last().unwrap();
+            assert!(enqueue(&store, last).unwrap().1);
+            assert_eq!(window(&store), page);
+            discard(&store, last);
+            let next = window(&store);
+            assert_eq!(next[..31], page[..31]);
+            assert_eq!(next.last(), Some(&ready.last().unwrap().projection()));
         }
         store
             .events_subscribe(&actor, &attention.subject, &recipient_ref, false)
@@ -2824,17 +3048,37 @@ mod tests {
         }
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
+        if rearm {
+            let (replayed, fresh) = enqueue(&store, &bridged[0].projection()).unwrap();
+            assert!(!fresh);
+            assert_eq!(replayed.state, crate::QueueState::Settled);
+            let (replayed, fresh) = enqueue(&store, &ready[1].projection()).unwrap();
+            assert!(!fresh);
+            assert_eq!(replayed.state, crate::QueueState::Deleted);
+            assert!(matches!(
+                crate::event_causal::event_input_scope_for_turn(
+                    &store.connection().unwrap(),
+                    &bridged[0].delivery_id,
+                    &recipient_session.id,
+                    &recipient_branch.id,
+                ),
+                Err(Error::Conflict(
+                    "EventInput is unavailable, belongs to another Agent, or is already bound"
+                ))
+            ));
+            assert!(window(&store).is_empty());
+        }
         for rule in &previous {
             assert!(matches!(
-                store.deliver_event_wake(rule, 16),
+                store.catch_up_translated_event_wake(rule, 16),
                 Err(Error::Conflict(_))
             ));
         }
         let next = store
-            .event_subscription_deliver(&recipient_ref, &result_subject, 16)
+            .deliver_current_event_for_test(&recipient_ref, &result_subject, 16)
             .unwrap();
         assert_eq!(next.accepted, 1, "only the new native generation delivers");
-        assert_eq!(pending_inputs(&store), ready);
+        assert_eq!(compat_inputs(&store), ready);
         assert!(store
             .translated_event_wake_rules_for_agent(&source_session.id, &source_branch.id, 16)
             .unwrap()
@@ -2855,15 +3099,73 @@ mod tests {
             )
             .is_err());
 
+        let store = if !rearm {
+            // The older bridge can overlap original Queue custody, but it
+            // cannot start a second Turn after restart.
+            assert_eq!(window(&store).first(), Some(&bridged[0].projection()));
+            {
+                let connection = store.connection().unwrap();
+                let mut original = queue_fact.clone();
+                original.request.request_id =
+                    crate::job_event_queue_id(&source_ref, 2, &recipient_ref, 1);
+                original.request.message_id = 2;
+                original.payload_sha256 = crate::actor_queue::hash_payload(
+                    format!("job event source={source_ref} rev=2").as_bytes(),
+                );
+                original.revision = 1;
+                original.claim = None;
+                original.state = crate::QueueState::Pending;
+                audit(
+                    &connection,
+                    &recipient_session.id,
+                    &actor,
+                    "actor.queue",
+                    serde_json::to_value(original).unwrap(),
+                )
+                .unwrap();
+            }
+            drop(store);
+            let store = SessionStore::open(&temp.0).unwrap();
+            assert_eq!(compat_inputs(&store), ready);
+            let remaining = window(&store);
+            assert!(!remaining.is_empty());
+            assert!(remaining
+                .iter()
+                .all(|wake| wake.delivery_id != bridged[0].delivery_id));
+            assert!(matches!(
+                enqueue(&store, &bridged[0].projection()),
+                Err(Error::Conflict(
+                    "legacy Job wake already has queue custody; inspect original Input"
+                ))
+            ));
+            assert!(matches!(
+                crate::event_causal::event_input_scope_for_turn(
+                    &store.connection().unwrap(),
+                    &bridged[0].delivery_id,
+                    &recipient_session.id,
+                    &recipient_branch.id,
+                ),
+                Err(Error::Conflict(
+                    "legacy Job wake already has queue custody; inspect original Input"
+                ))
+            ));
+            store
+        } else {
+            store
+        };
         store
             .agent_request_close(&actor, &recipient_ref, None)
             .unwrap();
+        assert!(
+            window(&store).is_empty(),
+            "closing does not project backlog"
+        );
         assert!(store
             .translated_event_wake_rules_for_agent(&source_session.id, &source_branch.id, 16)
             .unwrap()
             .is_empty());
         assert!(store.agent_job_wake_admission(authority).unwrap().is_none());
-        assert_eq!(pending_inputs(&store), ready);
+        assert_eq!(compat_inputs(&store), ready);
         assert_eq!(
             store
                 .connection()
@@ -2877,44 +3179,6 @@ mod tests {
             frozen_book,
             "closing a recipient must not rewrite a migrated source book",
         );
-
-        // Reproduce the older bridge's overlap with recipient custody. Even
-        // an already-projected duplicate cannot bind a new Turn after restart.
-        {
-            let connection = store.connection().unwrap();
-            let mut original = queue_fact;
-            original.request.request_id =
-                crate::job_event_queue_id(&source_ref, 2, &recipient_ref, 1);
-            original.request.message_id = 2;
-            original.payload_sha256 = crate::actor_queue::hash_payload(
-                format!("job event source={source_ref} rev=2").as_bytes(),
-            );
-            original.revision = 1;
-            original.claim = None;
-            original.state = crate::QueueState::Pending;
-            audit(
-                &connection,
-                &recipient_session.id,
-                &actor,
-                "actor.queue",
-                serde_json::to_value(original).unwrap(),
-            )
-            .unwrap();
-        }
-        drop(store);
-        let store = SessionStore::open(&temp.0).unwrap();
-        assert_eq!(pending_inputs(&store), ready[1..]);
-        assert!(matches!(
-            crate::event_causal::event_input_scope_for_turn(
-                &store.connection().unwrap(),
-                &bridged[0].delivery_id,
-                &recipient_session.id,
-                &recipient_branch.id,
-            ),
-            Err(Error::Conflict(
-                "legacy Job wake already has queue custody; inspect original Input"
-            ))
-        ));
 
         // A source born after v54 is DL-200-owned from revision 1 even though it
         // never participated in the migration.
@@ -2939,6 +3203,36 @@ mod tests {
         assert_eq!(
             crate::event_source::delivery_cutover_revision(&connection, &fresh_ref).unwrap(),
             Some(1)
+        );
+
+        // SQLite's last usable source revision must commit without wrapping
+        // or changing the cutover on the next failed publication.
+        connection
+            .execute(
+                "UPDATE event_sources_current SET next_event_rev=?1 WHERE source_ref=?2",
+                params![i64::MAX - 1, fresh_ref],
+            )
+            .unwrap();
+        drop(connection);
+        let crate::EventPublishOutcome::Published(last) = store
+            .events_publish(&actor, &fresh_ref, "#last_revision", None)
+            .unwrap()
+        else {
+            panic!("expected final representable publication");
+        };
+        assert_eq!(last.event_rev, i64::MAX as u64 - 1);
+        assert!(matches!(
+            store.events_publish(&actor, &fresh_ref, "#exhausted", None),
+            Err(Error::Limit("Event source revision exhausted"))
+        ));
+        let connection = store.connection().unwrap();
+        assert_eq!(
+            connection.query_row(
+                "SELECT next_event_rev,delivery_cutover_rev FROM event_sources_current WHERE source_ref=?1",
+                [&fresh_ref],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap(),
+            (i64::MAX, 1)
         );
 
         // Simulate a prior opener that resolved the Runtime address as a user.

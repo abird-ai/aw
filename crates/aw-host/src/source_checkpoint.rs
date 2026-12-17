@@ -2189,21 +2189,12 @@ mod tests {
         barrier
             .settle(aw_store::SourceMutationOutcome::Settled)
             .unwrap();
-        let shared = store
-            .sandbox_create_fresh(&actor, &unused.project_ref, &layout(&unused_root))
-            .unwrap();
-        assert!(store
-            .sandbox_sources_detach_final(
-                &actor,
-                &unused.canonical_ref,
-                name,
-                unused.rev,
-                no_verify
-            )
-            .is_err());
-        store
-            .sandbox_close(&actor, &shared.canonical_ref, Some(shared.rev))
-            .unwrap();
+        assert!(matches!(
+            store.sandbox_create_fresh(&actor, &unused.project_ref, &layout(&unused_root)),
+            Err(Error::Conflict(
+                "Sandbox layout is reserved by an open source Sandbox"
+            ))
+        ));
         assert!(store
             .sandbox_sources_detach_final(
                 &actor,
@@ -2988,6 +2979,15 @@ mod tests {
             .execute_batch("DROP TRIGGER fixture_fail_sandbox;")
             .unwrap();
         let missing = SessionStore::open(&state).unwrap();
+        let require_reserved_layout = |store: &SessionStore, root: &Path| {
+            assert!(matches!(
+                store.create(&actor, "alias of the unpublished Sandbox", layout(root)),
+                Err(Error::Conflict(
+                    "source mutation is active or requires reconciliation"
+                ))
+            ));
+        };
+        require_reserved_layout(&missing, &standalone_root);
         assert!(GitCheckpointRestoreHost::new(&missing, &driver)
             .resume_sandbox_create::<Fence<'_>>(
                 &actor,
@@ -3297,6 +3297,7 @@ mod tests {
             )
             .unwrap();
         let partial_ref = prepared.sandbox_ref().to_owned();
+        require_reserved_layout(&store, &partial_root);
         let implementation = store.source_driver(&driver).unwrap();
         implementation
             .execute_derive(&prepared.sources().sources[0].prepared)
@@ -3315,6 +3316,17 @@ mod tests {
         .unwrap();
         assert!(store.sandbox_get(&actor, &partial_ref).is_err());
         assert_eq!(fs::read_dir(&partial_root).unwrap().count(), 0);
+        store
+            .sandbox_review_derive_exact(
+                &actor,
+                &project,
+                parent_ref,
+                standalone.rev,
+                &layout(&partial_root),
+                "fixture:reusable-after-abandonment",
+                |_| Ok(()),
+            )
+            .unwrap();
 
         Connection::open(&database)
             .unwrap()
@@ -4179,8 +4191,15 @@ mod tests {
         let final_root = root.join("final-source-release");
         private_dir(&final_root);
         let final_locations = || locations(&final_root).into_iter().take(1).collect();
+        // Keep the original spelling distinct from the ambient admission
+        // attempts below. Physical approval still uses the real Git paths.
+        let recorded_root = if cfg!(unix) {
+            root.join(".").join("final-source-release")
+        } else {
+            final_root.clone()
+        };
         let empty = store
-            .sandbox_create_fresh(&actor, &project, &layout(&final_root))
+            .sandbox_create_fresh(&actor, &project, &layout(&recorded_root))
             .unwrap();
         let first_anchor = baseline.anchors[0].clone();
         let first_request = "fixture:first-source";

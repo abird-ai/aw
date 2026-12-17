@@ -9,6 +9,7 @@ pub(super) fn exercise(
     model_context: ToolContext,
     store: &SessionStore,
     router: &Arc<Router>,
+    sandbox_alias: &str,
     reattach: impl Fn(),
 ) {
     let origin = model_context
@@ -17,9 +18,10 @@ pub(super) fn exercise(
         .unwrap()
         .canonical_ref()
         .to_owned();
+    let actor = model_context.actor.clone();
     let control = aw_host::Control::new(
         aw_host::Service::from_store(store.clone()),
-        model_context.actor.clone(),
+        actor.clone(),
         origin.to_owned(),
         origin.rsplit_once("/a:").unwrap().0.to_owned(),
         router.clone(),
@@ -57,6 +59,13 @@ pub(super) fn exercise(
         .unwrap();
     assert!(!output.is_error, "{}", output.content);
     drop(output);
+    // The empty alias has no bound Agent. Only the live kernel observer blocks close.
+    assert!(matches!(
+        store.sandbox_close(&actor, sandbox_alias, None),
+        Err(crate::Error::Conflict(
+            "Sandbox layout still has native workers"
+        ))
+    ));
     std::fs::write(sub.join("draft"), b"v1").unwrap();
     let recovered = call("operations.get", json!({"operation_key":"dir-watch"}), None);
     assert_eq!(recovered["operation"]["method"], "fs.watch");

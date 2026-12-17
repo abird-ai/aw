@@ -147,9 +147,13 @@ impl SessionStore {
             if !filter.includes(change) {
                 return Err(Error::Protocol("file change outside selected watch events"));
             }
-            let revision =
-                emit_system_events(&tx, job, caller, turn, &[SystemEvent::new("changed")], None)?
-                    .ok_or(Error::Storage("file change marker unavailable"))?;
+            let revision = emit_from(
+                &tx,
+                job,
+                SystemOrigin::Source(caller, turn),
+                &[SystemEvent::new("changed")],
+            )?
+            .ok_or(Error::Storage("file change marker unavailable"))?;
             if db(insert.execute(params![crate::json(change)?, job, revision]))? != 1 {
                 return Err(Error::Denied("file source causal budget exhausted"));
             }

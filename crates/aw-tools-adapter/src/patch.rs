@@ -1,7 +1,9 @@
 //! Dotlink's Codex patch grammar atop AW's scoped staged filesystem.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use anyhow::{bail, Result};
 use aw_agent_core::{self as agent, Error, Tool, ToolContext, ToolFuture, ToolOutput, ToolSpec};
+#[cfg(test)]
 use aw_platform::scoped_fs::Root;
 use aw_tools::{
     mutation::{MutationReceipt, PlanBudget},
@@ -9,7 +11,9 @@ use aw_tools::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::Arc;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -25,7 +29,7 @@ fn dot() -> String {
     ".".into()
 }
 pub(crate) struct Patch {
-    root: Arc<Root>,
+    root: AmbientRoot,
     limits: crate::LocalToolLimits,
 }
 impl Patch {
@@ -33,8 +37,14 @@ impl Patch {
     pub(crate) fn new(root: Arc<Root>) -> Self {
         Self::with_limits(root, crate::LocalToolLimits::default())
     }
-    pub(crate) fn with_limits(root: Arc<Root>, limits: crate::LocalToolLimits) -> Self {
-        Self { root, limits }
+    pub(crate) fn with_limits(
+        root: impl Into<AmbientRoot>,
+        limits: crate::LocalToolLimits,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            limits,
+        }
     }
 }
 
@@ -79,7 +89,7 @@ impl Tool for Patch {
                 .map_err(|_| Error::Denied("invalid patch args"))?;
             let result_bytes = ctx.result_budget(self.limits.result_bytes)?;
             if args.dir == "." && !args.best_effort {
-                let root = self.root.clone();
+                let root = self.root.worker(&ctx)?;
                 let patch = args.patch.clone();
                 let answer =
                     aw_tools::asynchronous::run_blocking(move || -> agent::Result<ToolOutput> {
@@ -100,7 +110,7 @@ impl Tool for Patch {
                     .map_err(|_| Error::Protocol("patch worker failed; inspect workspace"))?;
                 return tool_failure(answer, true);
             }
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let answer = aw_tools::asynchronous::run_blocking(move || -> agent::Result<ToolOutput> {
                 let ops = match parse_patch(&args.patch) {
                     Ok(ops) => ops,

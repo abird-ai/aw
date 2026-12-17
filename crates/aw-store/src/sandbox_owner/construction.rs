@@ -2,7 +2,7 @@
 //! and restore materialization contracts. No Agent/session is manufactured.
 use super::{
     authorize_project, authorize_project_user, layout, parse_project_ref, parse_sandbox_ref,
-    publish_constructed_in, require_fresh_layout_in, require_layout_quiescent_in,
+    publish_constructed_in, require_fresh_source_layout_in, require_layout_quiescent_in,
     snapshot_with_sources,
     source_bindings::{self, VersionedSourceBinding},
     SandboxLifecycle, SandboxSnapshot,
@@ -15,6 +15,7 @@ use crate::{
     },
     db, id, label,
     resources::project::authorize_project_create,
+    source_barrier::LayoutReservation,
     store_scope::StoreScope,
     user_for_principal, workspace_writer, Error, PrincipalId, Result, SessionBinding, SessionStore,
     SourceMutationBarrier, SourceMutationSet, StoreMode,
@@ -40,6 +41,9 @@ pub(crate) struct SandboxCreateBoundary {
     baseline: Option<SourceSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<ParentDerivation>,
+    // Absent on older source-only claims; recovery never adds scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_reservation: Option<LayoutReservation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +99,7 @@ pub enum SandboxCreateSources<'a> {
 }
 
 impl SandboxCreateSources<'_> {
-    pub(crate) fn mutation_set(self) -> Result<SourceMutationSet> {
+    fn mutation_set(self) -> Result<SourceMutationSet> {
         match self {
             Self::Baseline(set) => SourceMutationSet::from_anchors(&set.anchors),
             Self::Parent(bindings) => {
@@ -166,14 +170,7 @@ fn observe_parent(
     if parent.lifecycle != SandboxLifecycle::Open {
         return Err(Error::Conflict("Sandbox derivation requires open parent"));
     }
-    require_layout_quiescent_in(c, reference, &crate::tool_root_key(&parent.tool_root)?)?;
-    if parent.working_directory != parent.tool_root {
-        require_layout_quiescent_in(
-            c,
-            reference,
-            &crate::tool_root_key(&parent.working_directory)?,
-        )?;
-    }
+    require_layout_quiescent_in(c, &parent)?;
     let bindings = source_bindings::select_in(c, reference, None, limit, registry)?;
     // Do not silently omit/recreate ephemeral bindings without destination policy.
     if bindings.is_empty() || bindings.len() != parent.sources.len() {
@@ -194,6 +191,29 @@ impl SandboxCreateBoundary {
             (Some(baseline), None) => SandboxCreateSources::Baseline(baseline),
             (None, Some(parent)) => SandboxCreateSources::Parent(&parent.bindings),
             _ => unreachable!("validated Sandbox construction selection"),
+        }
+    }
+
+    pub(crate) fn mutation_set(&self) -> Result<SourceMutationSet> {
+        Ok(self
+            .input()
+            .mutation_set()?
+            .with_layout_reservation(self.layout_reservation.as_ref()))
+    }
+
+    fn layout_preparation<'a>(&self, candidate: &'a ConstructionCandidate) -> Option<&'a str> {
+        self.layout_reservation
+            .as_ref()
+            .map(|_| candidate.prepare_id())
+    }
+
+    fn matches_layout(&self, binding: &SessionBinding) -> Result<bool> {
+        if layout(binding)?.digest != self.layout_digest {
+            return Ok(false);
+        }
+        match &self.layout_reservation {
+            Some(reservation) => reservation.matches_binding(binding),
+            None => Ok(true),
         }
     }
 
@@ -251,6 +271,9 @@ impl SandboxCreateBoundary {
             return Err(Error::Storage(
                 "invalid standalone Sandbox construction boundary",
             ));
+        }
+        if let Some(reservation) = &self.layout_reservation {
+            reservation.validate()?;
         }
         let sources = sources.ok_or(Error::Storage("Sandbox construction descriptors missing"))?;
         match self.input() {
@@ -320,15 +343,16 @@ impl SandboxCreateBoundary {
         binding: &SessionBinding,
         registry: &SourceDriverRegistryReader,
         limit: SourceSetLimit,
+        own_preparation: Option<&str>,
     ) -> Result<()> {
         let writer = authorize_project_create(tx, actor, &parse_project_ref(&self.project_ref)?)?;
         self.require_publishable_in(tx, &writer, registry, limit)?;
-        if layout(binding)?.digest != self.layout_digest {
+        if !self.matches_layout(binding)? {
             return Err(Error::Conflict(
                 "Sandbox construction authority or layout changed",
             ));
         }
-        require_fresh_layout_in(tx, &self.project_ref, binding)
+        require_fresh_source_layout_in(tx, &self.project_ref, binding, own_preparation)
     }
 
     // Recheck the original inputs, never select a new parent for recovery.
@@ -474,6 +498,9 @@ impl<'a> PreparedSandboxCreate<'a> {
             _ => unreachable!("validated Sandbox candidate"),
         }
     }
+    fn layout_preparation(&self) -> Option<&str> {
+        self.boundary().layout_preparation(&self.receipt.candidate)
+    }
     pub fn input(&self) -> SandboxCreateSources<'_> {
         self.boundary().input()
     }
@@ -504,6 +531,7 @@ impl<'a> PreparedSandboxCreate<'a> {
             binding,
             &registry,
             self.store.source_set_limit(),
+            self.layout_preparation(),
         )?;
         db(tx.rollback())
     }
@@ -619,6 +647,7 @@ impl InspectedSandboxCreate<'_> {
                         binding,
                         &registry,
                         create.store.source_set_limit(),
+                        create.layout_preparation(),
                     )?;
                     create.receipt.candidate.require_absent_in(tx)?;
                     create.receipt.require_compatible(&registry, None)?;
@@ -626,7 +655,7 @@ impl InspectedSandboxCreate<'_> {
                         tx,
                         &create.actor,
                         (create.sandbox_ref(), create.boundary().parent_ref()),
-                        binding,
+                        (binding, create.layout_preparation()),
                         &self.bindings,
                         &create.store.inner.source_drivers,
                         create.store.source_set_limit(),
@@ -829,7 +858,7 @@ impl SessionStore {
         let (creator, project) = require_new(&tx, actor, project_ref, parent_ref, request_id)?;
         let writer_epoch =
             workspace_writer::require_workspace_writer(&tx, &project.project)?.writer_epoch;
-        require_fresh_layout_in(&tx, project_ref, binding)?;
+        require_fresh_source_layout_in(&tx, project_ref, binding, None)?;
         let registry = self.inner.source_drivers.reader()?;
         let (baseline, parent) = match from {
             SandboxCreateFrom::Baseline(mut baseline) => {
@@ -866,6 +895,7 @@ impl SessionStore {
             layout_digest: layout(binding)?.digest,
             baseline,
             parent,
+            layout_reservation: Some(LayoutReservation::from_binding(binding)?),
         };
         boundary.require_compatible(&registry)?;
         boundary.input().mutation_set()?.require_unleased_in(&tx)?;
@@ -911,7 +941,7 @@ impl SessionStore {
             .sources
             .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         boundary.validate(&candidate, Some(&sources))?;
-        let set = boundary.input().mutation_set()?;
+        let set = boundary.mutation_set()?;
         let receipt = ConstructionPreparation {
             operation: ConstructionOperation::SandboxCreate,
             scope: creator.clone(),
@@ -950,6 +980,7 @@ impl SessionStore {
                 binding,
                 &self.inner.source_drivers.reader()?,
                 self.source_set_limit(),
+                None,
             )?;
         let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
         db(tx.commit())?;
@@ -1007,7 +1038,7 @@ impl SessionStore {
             .as_ref()
             .ok_or(Error::Storage("Sandbox recovery boundary missing"))?;
         if let Some((selection, binding)) = exact {
-            if !selection.matches(boundary) || layout(binding)?.digest != boundary.layout_digest {
+            if !selection.matches(boundary) || !boundary.matches_layout(binding)? {
                 return Err(Error::Denied(
                     "Sandbox approval differs from original source selection or layout",
                 ));
@@ -1023,13 +1054,20 @@ impl SessionStore {
         }
         let registry = self.inner.source_drivers.reader()?;
         if let SourceRecovery::Publish(binding) = intent {
-            boundary.require_current(&tx, actor, binding, &registry, self.source_set_limit())?;
+            boundary.require_current(
+                &tx,
+                actor,
+                binding,
+                &registry,
+                self.source_set_limit(),
+                boundary.layout_preparation(&receipt.candidate),
+            )?;
         } else {
             workspace_writer::require_workspace_writer(&tx, &project.project)?;
         }
         receipt.candidate.require_absent_in(&tx)?;
         receipt.require_compatible(&registry, None)?;
-        let set = boundary.input().mutation_set()?;
+        let set = boundary.mutation_set()?;
         let barrier =
             self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
         construction_receipt::require_unpublished_sources_in(&tx, actor, &receipt, &barrier)?;

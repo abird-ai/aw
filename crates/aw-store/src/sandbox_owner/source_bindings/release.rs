@@ -6,8 +6,8 @@ use super::{
     require_unshared_materializations_in, retained_in, SourceChange, VersionedSourceBinding,
 };
 use crate::{
-    db, sandbox_owner, tool_root_key, Error, PrincipalId, Result, SandboxLifecycle,
-    SandboxSnapshot, SessionStore, SourceMutationOutcome, SourceMutationSet, StoreMode,
+    db, sandbox_owner, Error, PrincipalId, Result, SandboxLifecycle, SandboxSnapshot, SessionStore,
+    SourceMutationOutcome, SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{NamedPreparedSource, SourceName};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
@@ -206,20 +206,8 @@ pub(super) fn observe_managed_in(
     // Recovery must observe its own reserved first-source layout.
     // The caller separately claims or revalidates that exact barrier.
     sandbox_owner::require_no_closed_retained_layout_in(tx, root, cwd)?;
-    // A held bound Agent may empty its managed layout, and later restore
-    // the first source into that exact protected layout. Never retrofit an
-    // ambient Agent or share the source-only layout with another Session.
-    let used: bool = db(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sandboxes_current WHERE sandbox_id<>?1 AND lifecycle='open'
-                   AND (tool_root IN (?2,?3) OR working_directory IN (?2,?3)))",
-        params![sandbox, root, cwd],
-        |row| row.get(0),
-    ))?;
-    if used {
-        return Err(Error::Conflict(
-            "managed mutation requires an unused isolated Sandbox",
-        ));
-    }
+    // A held bound Agent may empty and later restore sources in its exact
+    // protected layout. Never retrofit an ambient Agent or share a Session.
     let bound_agent = {
         let mut query = db(tx.prepare(
             "SELECT session_id,branch_id FROM agent_state_current
@@ -232,18 +220,7 @@ pub(super) fn observe_managed_in(
         match agents.as_slice() {
             [] => {
                 if bindings.is_empty() {
-                    let used: bool = db(tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sessions r
-                         WHERE json_extract(r.binding_json,'$.tool_root') IN (?1,?2)
-                            OR json_extract(r.binding_json,'$.working_directory') IN (?1,?2))",
-                        params![root, cwd],
-                        |row| row.get(0),
-                    ))?;
-                    if used {
-                        return Err(Error::Conflict(
-                            "managed mutation requires an unused isolated Sandbox",
-                        ));
-                    }
+                    sandbox_owner::require_no_layout_sessions_in(tx, root, cwd)?;
                 }
                 None
             }
@@ -283,7 +260,6 @@ pub(super) fn observe_managed_in(
                         "bound source mutation requires an isolated Agent Session",
                     ));
                 }
-                crate::actor_queue::require_structural_quiescence_in(tx, session, branch)?;
                 Some((session.clone(), branch.clone()))
             }
             _ => {
@@ -293,19 +269,18 @@ pub(super) fn observe_managed_in(
             }
         }
     };
-    sandbox_owner::require_layout_quiescent_in(tx, sandbox, &tool_root_key(&snapshot.tool_root)?)?;
-    if snapshot.working_directory != snapshot.tool_root {
-        sandbox_owner::require_layout_quiescent_in(
-            tx,
-            sandbox,
-            &tool_root_key(&snapshot.working_directory)?,
-        )?;
-    }
+    sandbox_owner::require_layout_quiescent_in(tx, &snapshot)?;
     let preparation = retained_preparations_in(tx, sandbox, &bindings)?;
-    let registry = store.inner.source_drivers.reader()?;
-    for (binding, source) in bindings.iter().zip(&preparation) {
-        super::require_binding(&registry, &binding.binding, Some(source))?;
-    }
+    store
+        .inner
+        .source_drivers
+        .reader()?
+        .with_validation(|validation| {
+            for (binding, source) in bindings.iter().zip(&preparation) {
+                super::require_binding(validation, &binding.binding, Some(source))?;
+            }
+            Ok(())
+        })?;
     Ok(ManagedMutation {
         snapshot,
         bindings,

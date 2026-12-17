@@ -12,8 +12,8 @@ use crate::{
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, CheckpointPolicy, DriverKey, PrincipalId, SourceAccess,
-    SourceAnchor, SourceCoverage, SourceDriverRegistryReader, SourceName, SourceSet,
-    SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
+    SourceAnchor, SourceCoverage, SourceDriverRegistryReader, SourceDriverValidation, SourceName,
+    SourceSet, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
 };
 pub use capture::{
     CheckpointCaptureRequest, CheckpointCaptureSelection, InspectedCheckpointCapture,
@@ -760,7 +760,7 @@ pub(crate) fn visit_driver_artifacts(
 /// Missing/incompatible definitions are diagnostics, not source mutations.
 pub(crate) fn revalidate_in(
     connection: &Connection,
-    registry: &SourceDriverRegistryReader,
+    registry: &SourceDriverValidation<'_>,
 ) -> Result<()> {
     let mut query = db(connection.prepare(
         "SELECT checkpoint_id,source_coverage FROM checkpoints c
@@ -800,7 +800,13 @@ mod tests {
         SourceDriverRegistry, SourceDriverSchemas, SourceIdentityField, SourceIdentityFieldKind,
         Turn, TurnJournal, TurnStart,
     };
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
     struct PrivateTemp(PathBuf);
     impl Drop for PrivateTemp {
@@ -1537,15 +1543,20 @@ mod tests {
         ));
         // Changing concrete types requires explicit support for the
         // predecessor, and still cannot reinterpret a retained checkpoint.
-        struct Successor(String, SourceAnchor);
+        struct Successor {
+            checkpoint: String,
+            anchor: SourceAnchor,
+            validations: Arc<AtomicUsize>,
+        }
         impl aw_agent_core::SourceDriverCompatibility for Successor {
             fn validate_retained(
                 &self,
                 artifact: aw_agent_core::RetainedSourceArtifact<'_>,
             ) -> Result<()> {
+                self.validations.fetch_add(1, Ordering::Relaxed);
                 match artifact {
                     aw_agent_core::RetainedSourceArtifact::Anchor { checkpoint, anchor }
-                        if checkpoint == self.0 && anchor == &self.1 =>
+                        if checkpoint == self.checkpoint && anchor == &self.anchor =>
                     {
                         Ok(())
                     }
@@ -1560,7 +1571,7 @@ mod tests {
                 driver: &DriverKey,
                 declared: SourceDriverSchemas,
             ) -> Result<()> {
-                if driver == &self.1.driver && declared.supports(&self.1.pin()?) {
+                if driver == &self.anchor.driver && declared.supports(&self.anchor.pin()?) {
                     Ok(())
                 } else {
                     Err(Error::Conflict("wrong fixture driver"))
@@ -1568,13 +1579,19 @@ mod tests {
             }
         }
         let revision = git_handle.registration_revision();
+        let validations = Arc::new(AtomicUsize::new(0));
+        let successor = |anchor| Successor {
+            checkpoint: checkpoint.clone(),
+            anchor,
+            validations: validations.clone(),
+        };
         let mut changed = set.anchors[0].clone();
         changed.retention.push_str("-other");
         assert!(matches!(
             store.replace_compatible_source_driver(
                 &git_handle,
                 schemas(1, 2),
-                Successor(checkpoint.clone(), changed),
+                successor(changed),
                 Some(revision)
             ),
             Err(Error::Conflict("fixture retention differs"))
@@ -1584,7 +1601,7 @@ mod tests {
             .replace_compatible_source_driver(
                 &git_handle,
                 schemas(1, 2),
-                Successor(checkpoint.clone(), set.anchors[0].clone()),
+                successor(set.anchors[0].clone()),
                 Some(revision),
             )
             .unwrap();
@@ -1594,6 +1611,15 @@ mod tests {
             store.source_driver_dependencies(&git).unwrap()[0].compatibility,
             SourceCompatibility::Compatible
         );
+        assert!(validations.swap(0, Ordering::Relaxed) > 0);
+        assert!(matches!(
+            store.remove_source_driver(&next, Some(revision + 1)),
+            Err(Error::Conflict(
+                "SourceDriver has retained durable dependencies"
+            ))
+        ));
+        assert_eq!(validations.load(Ordering::Relaxed), 0);
+        assert!(store.source_driver(&next).is_ok());
         assert_eq!(
             store.checkpoint_get_metadata(&actor, &checkpoint).unwrap(),
             expected

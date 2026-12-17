@@ -131,10 +131,10 @@ pub use source_driver::{
     RecoveryFieldKind, RecoveryInspection, RetainedSourceArtifact, SchemaSupport, SourceAccess,
     SourceAnchor, SourceBinding, SourceBindingSelection, SourceCoverage, SourceDriverCompatibility,
     SourceDriverDescriptor, SourceDriverHandle, SourceDriverRegistry, SourceDriverRegistryReader,
-    SourceDriverSchemas, SourceDriverUpgrade, SourceIdentityField, SourceIdentityFieldKind,
-    SourceName, SourceOperationKind, SourcePublicationFence, SourcePublicationProof,
-    SourceRecoveryInput, SourceSet, SourceSetLimit, DEFAULT_MAX_SOURCES_PER_SANDBOX,
-    HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
+    SourceDriverSchemas, SourceDriverUpgrade, SourceDriverValidation, SourceIdentityField,
+    SourceIdentityFieldKind, SourceName, SourceOperationKind, SourcePublicationFence,
+    SourcePublicationProof, SourceRecoveryInput, SourceSet, SourceSetLimit,
+    DEFAULT_MAX_SOURCES_PER_SANDBOX, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
 };
 pub use state_registry::{
     NativeStateKey, StateContract, StateDescriptor, StateRegistry, StateRegistryReader, StateScope,

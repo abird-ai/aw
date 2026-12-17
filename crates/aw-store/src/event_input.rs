@@ -20,6 +20,74 @@ use std::collections::HashMap;
 
 const MAX_CAUSAL_DELIVERIES: u64 = 256;
 
+pub(crate) fn native_queue_payload(
+    subject: &str,
+    source: &str,
+    revision: u64,
+    data: Option<&str>,
+) -> Result<String> {
+    let mut payload =
+        serde_json::json!({"subject":subject,"source_ref":source,"event_rev":revision});
+    if let Some(data) = data {
+        payload["data"] = serde_json::from_str(data)
+            .map_err(|_| Error::Storage("invalid EventInput metadata"))?;
+    }
+    Ok(payload.to_string())
+}
+
+pub(crate) fn translated_queue_payload(source: &str, revision: u64) -> String {
+    format!("job event source={source} rev={revision}")
+}
+
+pub(crate) fn queue_sender(source: &str) -> String {
+    format!("event-input:{:x}", Sha256::digest(source.as_bytes()))
+}
+
+/// Reconstruct only the original payload, not an alternate delivery or disclosure grant.
+pub(crate) fn require_queue_projection(
+    c: &Connection,
+    request: &crate::ActorQueueRequest,
+    matches_payload: impl FnOnce(&str) -> bool,
+) -> Result<()> {
+    event_causal::event_input_scope_for_turn(
+        c,
+        &request.request_id,
+        &request.session_id,
+        &request.branch_id,
+    )?;
+    let (source, revision, subject, data, mode) = db(c.query_row(
+        "SELECT i.source_ref,i.event_rev,i.subject,i.data_json,l.mode
+         FROM agent_event_inputs i LEFT JOIN event_legacy_input_compat l USING(delivery_id)
+         WHERE i.delivery_id=?1",
+        [&request.request_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    ))?;
+    let denied = Error::Denied("Queue projection differs from original EventInput");
+    if request.target != crate::QueueTarget::Auto
+        || request.priority != 0
+        || request.sender != queue_sender(&source)
+    {
+        return Err(denied);
+    }
+    let payload = match mode.as_deref() {
+        None => native_queue_payload(&subject, &source, revision, data.as_deref())?,
+        Some("queue") => translated_queue_payload(&source, revision),
+        Some(_) => return Err(denied),
+    };
+    if !matches_payload(&payload) {
+        return Err(denied);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EventInputAdmission {
     Accepted { delivery_id: String },

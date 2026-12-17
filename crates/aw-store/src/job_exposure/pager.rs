@@ -22,9 +22,8 @@ pub use turn_timeline::{
 };
 
 use super::{
-    authoritative_view, entity_key, latest, mixed_projection_page, provenance_from_ref, root_ref,
-    validate_generation, validate_ref, FiniteExposure, FiniteExposureState, Payload, RootRange,
-    ENTITY, PUBLISHED, RESERVED,
+    entity_key, latest, provenance_from_ref, root_ref, validate_generation, validate_ref,
+    FiniteExposure, FiniteExposureState, Payload, RootRange, ENTITY, PUBLISHED, RESERVED,
 };
 use crate::{
     db,
@@ -400,33 +399,6 @@ impl JobRootPager {
         hash.update(root.position.to_be_bytes());
         hash.update(published_at.to_be_bytes());
         Ok(())
-    }
-
-    pub fn page(
-        &self,
-        store: &SessionStore,
-        actor: &PrincipalId,
-        binding: &AgentBindingInfo,
-        request: JobListRequest,
-    ) -> Result<JobListPage> {
-        let mut connection = store.connection()?;
-        let tx = db(connection.transaction())?;
-        let (actual, view) = authoritative_view(&tx, actor, binding)?;
-        let window = self.root_window(&tx, actor, (&actual, view, None), &request, None, None)?;
-        db(tx.commit())?;
-        drop(connection);
-        let after = self.root_cursors(&window, request.limit)?;
-        let more = window.rows.len() > request.limit;
-        let items = window
-            .rows
-            .into_iter()
-            .zip(after)
-            .map(|(row, after_cursor)| JobListItem {
-                reference: row.item.canonical_ref,
-                after_cursor,
-            })
-            .collect();
-        Ok(list_page(items, more))
     }
 
     fn child_range(

@@ -24,8 +24,8 @@ use aw_tools::{
 };
 use aw_tools_adapter::agent_jobs::{
     AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
-    AgentJobListFuture, AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend,
-    AgentWakeRecipient, FiniteExposureOwner, HistoryCursors, CONSTRUCTOR_WAKE_CAPABILITY,
+    AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend, AgentWakeRecipient,
+    FiniteExposureOwner, FiniteProcessLayout, HistoryCursors, CONSTRUCTOR_WAKE_CAPABILITY,
 };
 use aw_tools_adapter::job_host::FiniteJobProvenance;
 use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
@@ -888,7 +888,8 @@ impl Router {
             )
         } else {
             None
-        };
+        }
+        .map(|wake| aw_store::EventWake::Selected(Box::new(wake)));
         match condition {
             aw_store::SourceCondition::Alarm { .. } => {
                 self.change_clock(caller, origin, &live, true, || {
@@ -986,13 +987,14 @@ impl Router {
         live: &LiveOwner,
         signal: bool,
     ) -> Result<usize> {
-        let inputs = self
-            .store
-            .pending_translated_event_wakes(live.owner.bound_peer_scope().0, canonical_agent_ref)?;
+        let (owner, _, _, _, writer_epoch) = live.owner.bound_peer_scope();
+        let inputs =
+            self.store
+                .pending_translated_event_wakes(owner, canonical_agent_ref, writer_epoch)?;
         let mut pending = 0usize;
         for input in &inputs {
             self.require_event_recipient(canonical_agent_ref, live)?;
-            match live.owner.admit_event_input(input) {
+            match live.owner.admit_ready_event_input(input) {
                 Ok((view, _)) if view.state == aw_store::QueueState::Pending => {
                     pending += 1;
                 }
@@ -1664,16 +1666,23 @@ impl Router {
         ctx: &ToolContext,
         owner: &AgentExecutionBinding,
         provenance: &FiniteJobProvenance,
-        authority_fingerprint: [u8; 32],
+        grant: [u8; 32],
+        writer: Option<u64>,
     ) -> Result<[u8; 32]> {
         Self::check_finite_parent(owner, provenance)?;
-        self.root_pages.finite_children_scope(
+        self.root_pages.finite_list_scope(
             &self.store,
             &ctx.actor,
             owner,
             &provenance.canonical_job_ref,
             &provenance.initiating_actor,
-            authority_fingerprint,
+            grant,
+            writer,
+            &ctx.cancellation,
+            ctx.execution_scope
+                .as_ref()
+                .map(|s| s.cancellation())
+                .as_ref(),
         )
     }
 
@@ -1802,13 +1811,33 @@ impl Router {
             .as_ref()
             .ok_or(Error::Denied("wake recipient requires a bound Agent"))?;
         let canonical = Self::current_agent(ctx)?.canonical();
-        self.admit_subscription_wake(
-            &ctx.actor,
-            &canonical,
-            execution.session_id(),
-            execution.branch_id(),
-            true,
-        )
+        let Some(live) = self.live_owner_optional(&canonical)? else {
+            return Ok(None);
+        };
+        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
+        if session != execution.session_id() || branch != execution.branch_id() {
+            return Err(Error::Denied("wake recipient changed"));
+        }
+        let Some((admission, receipt)) = self.select_wake(&ctx.actor, &canonical, &live, true)?
+        else {
+            return Ok(None);
+        };
+        let authority_ref = receipt.authority_ref.clone();
+        self.store.store_agent_job_wake_admission(receipt)?;
+        let mut admissions = self
+            .wake_admissions
+            .lock()
+            .map_err(|_| Error::Storage("Agent wake admission registry poisoned"))?;
+        if !admissions.contains_key(&authority_ref)
+            && admissions.len() >= self.finite_capacity.clamp(64, 8_192)
+        {
+            return Err(Error::Limit("Agent wake admission registry is full"));
+        }
+        admissions.insert(authority_ref.clone(), admission);
+        Ok(Some(AgentWakeRecipient {
+            canonical_ref: canonical,
+            authority_ref,
+        }))
     }
 
     /// Resolve automatic work for a model or portable Event subscription from
@@ -1846,28 +1875,12 @@ impl Router {
         )?))
     }
 
-    pub(crate) fn event_subscription_wake(
-        &self,
-        actor: &PrincipalId,
-        canonical: &str,
-    ) -> Result<Option<String>> {
-        let Some(live) = self.live_owner_optional(canonical)? else {
-            return Ok(None);
-        };
-        let (_, session, branch, _, _) = live.owner.bound_peer_scope();
-        match self.admit_subscription_wake(actor, canonical, session, branch, false) {
-            Ok(wake) => Ok(wake.map(|recipient| recipient.authority_ref)),
-            Err(Error::Denied(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Capture only: the original Store installs the grant with the rule.
     pub(crate) fn select_event_wake(
         &self,
         actor: &PrincipalId,
         canonical: &str,
-    ) -> Result<Option<aw_store::EventWake>> {
+    ) -> Result<Option<aw_store::EventWakeSelection>> {
         let Some(live) = self.live_owner_optional(canonical)? else {
             return Ok(None);
         };
@@ -1880,7 +1893,7 @@ impl Router {
         canonical: &str,
         live: &LiveOwner,
         constructor: bool,
-    ) -> Result<Option<aw_store::EventWake>> {
+    ) -> Result<Option<aw_store::EventWakeSelection>> {
         let receipt = match self.select_wake(actor, canonical, live, constructor) {
             Ok(Some((_, receipt))) => receipt,
             Ok(None) => return Ok(None),
@@ -1894,8 +1907,8 @@ impl Router {
         {
             return Err(Error::Limit("Agent wake admission registry is full"));
         }
-        Ok(Some(aw_store::EventWake::Selected {
-            admission: Box::new(receipt),
+        Ok(Some(aw_store::EventWakeSelection {
+            admission: receipt,
             writer_epoch: live.owner.bound_peer_scope().4,
         }))
     }
@@ -1968,43 +1981,6 @@ impl Router {
             effect: admission.authority.effect_label().to_owned(),
         };
         Ok(Some((admission, receipt)))
-    }
-
-    fn admit_subscription_wake(
-        &self,
-        actor: &PrincipalId,
-        canonical: &str,
-        session: &str,
-        branch: &str,
-        constructor: bool,
-    ) -> Result<Option<AgentWakeRecipient>> {
-        let Some(live) = self.live_owner_optional(canonical)? else {
-            return Ok(None);
-        };
-        let (_, s, b, _, _) = live.owner.bound_peer_scope();
-        if s != session || b != branch {
-            return Err(Error::Denied("wake recipient changed"));
-        }
-        let Some((admission, receipt)) = self.select_wake(actor, canonical, &live, constructor)?
-        else {
-            return Ok(None);
-        };
-        let authority_ref = receipt.authority_ref.clone();
-        self.store.store_agent_job_wake_admission(receipt)?;
-        let mut admissions = self
-            .wake_admissions
-            .lock()
-            .map_err(|_| Error::Storage("Agent wake admission registry poisoned"))?;
-        if !admissions.contains_key(&authority_ref)
-            && admissions.len() >= self.finite_capacity.clamp(64, 8_192)
-        {
-            return Err(Error::Limit("Agent wake admission registry is full"));
-        }
-        admissions.insert(authority_ref.clone(), admission);
-        Ok(Some(AgentWakeRecipient {
-            canonical_ref: canonical.to_owned(),
-            authority_ref,
-        }))
     }
 
     fn revalidate_wake_admission(
@@ -2676,6 +2652,21 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
     }
 }
 
+struct RoutedProcessLayout(aw_store::FiniteProcessLayoutUse);
+
+impl FiniteProcessLayout for RoutedProcessLayout {
+    fn arm(&mut self) -> Result<()> {
+        self.0.arm()
+    }
+
+    fn settle(
+        self: Box<Self>,
+        evidence: Option<aw_tools::filesystem::runner::ProcessReleaseEvidence>,
+    ) -> Result<()> {
+        self.0.settle(evidence)
+    }
+}
+
 impl AgentJobRouter for Router {
     fn resolve_control_ref(&self, ctx: &ToolContext, reference: &str) -> Result<Option<String>> {
         Ok(self.resolve(ctx, reference)?.map(|target| match target {
@@ -2698,6 +2689,66 @@ impl AgentJobRouter for Router {
         }
         self.revalidate_wake_admission(recipient, Some(&ctx.actor))
             .map(|_| ())
+    }
+
+    fn hold_native_tool_layout(
+        &self,
+        ctx: &ToolContext,
+        tool_root: &std::path::Path,
+    ) -> Result<Box<dyn Send>> {
+        ctx.check_cancellation()?;
+        let binding = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+            "native Tool requires a bound execution owner",
+        ))?;
+        if ctx.actor != ctx.identity.actor
+            || ctx.source != ToolSource::trusted_host()
+            || ctx.scope.as_ref().is_some_and(|scope| {
+                scope.session_id != binding.session_id() || scope.branch_id != binding.branch_id()
+            })
+        {
+            return Err(Error::Denied(
+                "native Tool differs from its trusted binding",
+            ));
+        }
+        Ok(Box::new(
+            self.store.hold_native_sandbox_layout(binding, tool_root)?,
+        ))
+    }
+
+    fn hold_native_finite_layout(
+        &self,
+        owner: &FiniteExposureOwner,
+        job: &str,
+        tool_root: &std::path::Path,
+    ) -> Result<Box<dyn Send>> {
+        let binding = self.finite_binding(owner)?;
+        let pin = self.store.hold_finite_native_layout(
+            &self.actor,
+            &binding,
+            self.root_pages.generation(),
+            job,
+            tool_root,
+        )?;
+        Ok(Box::new(pin))
+    }
+
+    fn claim_finite_process_layout(
+        &self,
+        owner: &FiniteExposureOwner,
+        job: &str,
+        coordinate: u32,
+        tool_root: &std::path::Path,
+    ) -> Result<Box<dyn FiniteProcessLayout>> {
+        let binding = self.finite_binding(owner)?;
+        let claim = self.store.claim_finite_process_layout(
+            &self.actor,
+            &binding,
+            self.root_pages.generation(),
+            job,
+            coordinate,
+            tool_root,
+        )?;
+        Ok(Box::new(RoutedProcessLayout(claim)))
     }
 
     fn reserve_finite(
@@ -2945,25 +2996,6 @@ impl AgentJobRouter for Router {
         })
     }
 
-    fn foreign_agent_children_page(
-        &self,
-        ctx: &ToolContext,
-        target: &AgentListHost,
-        request: AgentJobListRequest,
-    ) -> Result<AgentChildrenPage> {
-        self.observed_agent_children_page(ctx, Some(target), request, None)
-    }
-
-    fn foreign_agent_children_scope(
-        &self,
-        ctx: &ToolContext,
-        target: &AgentListHost,
-        grant: [u8; 32],
-        agents: &[&str],
-    ) -> Result<[u8; 32]> {
-        self.observed_agent_children_scope(ctx, Some(target), grant, agents, None)
-    }
-
     fn foreign_finite_children_scope(
         &self,
         ctx: &ToolContext,
@@ -3001,25 +3033,8 @@ impl AgentJobRouter for Router {
         // Per-row proof of the original producer/publication; the final page
         // proof reauthorizes both Views and the writer in one Store snapshot.
         self.check_foreign_list_host(ctx, target)?;
-        self.finite_scope_for(ctx, target.binding(), provenance, grant)?;
+        self.finite_scope_for(ctx, target.binding(), provenance, grant, None)?;
         self.check_foreign_list_host(ctx, target)
-    }
-
-    fn agent_children_page(
-        &self,
-        ctx: &ToolContext,
-        request: AgentJobListRequest,
-    ) -> Result<AgentChildrenPage> {
-        self.observed_agent_children_page(ctx, None, request, None)
-    }
-
-    fn agent_children_scope(
-        &self,
-        ctx: &ToolContext,
-        grant: [u8; 32],
-        agents: &[&str],
-    ) -> Result<[u8; 32]> {
-        self.observed_agent_children_scope(ctx, None, grant, agents, None)
     }
 
     fn observed_agent_children_page(
@@ -3104,25 +3119,6 @@ impl AgentJobRouter for Router {
         )
     }
 
-    fn turn_children_page(
-        &self,
-        ctx: &ToolContext,
-        turn_id: u64,
-        request: AgentJobListRequest,
-    ) -> Result<(aw_tools::jobs_list::JobListPage, [u8; 32])> {
-        self.observed_turn_children_page(ctx, turn_id, request, None)
-            .map(|p| (p.page, p.proof))
-    }
-
-    fn turn_children_scope(
-        &self,
-        ctx: &ToolContext,
-        turn_id: u64,
-        grant: [u8; 32],
-    ) -> Result<[u8; 32]> {
-        self.observed_turn_children_scope(ctx, turn_id, grant, None)
-    }
-
     fn finite_list_scope(
         &self,
         ctx: &ToolContext,
@@ -3130,35 +3126,12 @@ impl AgentJobRouter for Router {
         grant: [u8; 32],
         caller_writer_epoch: Option<u64>,
     ) -> Result<[u8; 32]> {
-        let owner = self.children_owner(ctx)?;
-        Self::check_finite_parent(owner, provenance)?;
-        self.root_pages.finite_list_scope(
-            &self.store,
-            &ctx.actor,
-            owner,
-            &provenance.canonical_job_ref,
-            &provenance.initiating_actor,
-            grant,
-            caller_writer_epoch,
-            &ctx.cancellation,
-            ctx.execution_scope
-                .as_ref()
-                .map(|s| s.cancellation())
-                .as_ref(),
-        )
-    }
-
-    fn finite_children_scope(
-        &self,
-        ctx: &ToolContext,
-        provenance: &FiniteJobProvenance,
-        authority_fingerprint: [u8; 32],
-    ) -> Result<[u8; 32]> {
         self.finite_scope_for(
             ctx,
             self.children_owner(ctx)?,
             provenance,
-            authority_fingerprint,
+            grant,
+            caller_writer_epoch,
         )
     }
 
@@ -3174,26 +3147,6 @@ impl AgentJobRouter for Router {
             self.root_pages.generation(),
             canonical_ref,
         )
-    }
-
-    fn list<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        request: AgentJobListRequest,
-    ) -> AgentJobListFuture<'a> {
-        Box::pin(async move {
-            if ctx.actor != self.actor || ctx.identity.actor != self.actor {
-                return Err(Error::Denied(
-                    "mixed Job-list principal differs from durable Session owner",
-                ));
-            }
-            let current = Self::current_agent(ctx)?;
-            let current_binding = self.binding_for_agent_ref(&current)?;
-
-            self.root_pages
-                .page(&self.store, &ctx.actor, &current_binding, request)
-                .map(Some)
-        })
     }
 
     fn source_leaf_version(&self, ctx: &ToolContext, reference: &str) -> Result<String> {
@@ -3473,7 +3426,7 @@ impl AgentJobRouter for Router {
             // per owner, even if another rule changed during catch-up.
             for rules in targets.chunk_by(|a, b| a.recipient_ref == b.recipient_ref) {
                 for rule in rules {
-                    if let Err(error) = self.store.catch_up_event_wake(rule, 16) {
+                    if let Err(error) = self.store.catch_up_translated_event_wake(rule, 16) {
                         first_error.get_or_insert(error);
                     }
                 }
@@ -4081,14 +4034,8 @@ mod tests {
             once: true,
         };
         let select = || router.select_event_wake(&actor, &recipient);
-        let Some(aw_store::EventWake::Selected {
-            mut admission,
-            writer_epoch,
-        }) = select().unwrap()
-        else {
-            panic!("missing automatic recipient");
-        };
-        let grant = admission.authority_ref.clone();
+        let mut selected = select().unwrap().expect("missing automatic recipient");
+        let grant = selected.admission.authority_ref.clone();
         let routed = |key, wake| {
             store.host_events_subscribe_routed(&actor, recipient.as_str().into(), key, &req, || {
                 Ok(wake)
@@ -4096,15 +4043,9 @@ mod tests {
         };
         assert!(store.agent_job_wake_admission(&grant).unwrap().is_none());
         // A late rejection rolls back the new rule, automatic grant and key.
-        admission.membership_epoch += 1;
+        selected.admission.membership_epoch += 1;
         assert!(matches!(
-            routed(
-                "first",
-                Some(aw_store::EventWake::Selected {
-                    admission,
-                    writer_epoch
-                })
-            ),
+            routed("first", Some(selected)),
             Err(Error::Denied(_))
         ));
         assert!(store.agent_job_wake_admission(&grant).unwrap().is_none());
@@ -4114,27 +4055,15 @@ mod tests {
             .is_empty());
         assert!(routed("first", select().unwrap()).unwrap().changed);
         assert!(store.agent_job_wake_admission(&grant).unwrap().is_some());
-        let Some(aw_store::EventWake::Selected {
-            mut admission,
-            writer_epoch,
-        }) = select().unwrap()
-        else {
-            panic!("missing automatic recipient");
-        };
+        let mut selected = select().unwrap().expect("missing automatic recipient");
         // An active no-op must not replace the original wake grant.
-        admission.authority_ref = "jwa_not_installed".into();
-        assert!(
-            !routed(
-                "unchanged",
-                Some(aw_store::EventWake::Selected {
-                    admission,
-                    writer_epoch
-                })
-            )
-            .unwrap()
-            .changed
-        );
+        selected.admission.authority_ref = "jwa_not_installed".into();
+        assert!(!routed("unchanged", Some(selected)).unwrap().changed);
         assert!(store.agent_job_wake_admission(&grant).unwrap().is_some());
+        assert!(store
+            .agent_job_wake_admission("jwa_not_installed")
+            .unwrap()
+            .is_none());
         drop(router);
         for key in ["ready-1", "ready-2"] {
             store
@@ -4148,15 +4077,29 @@ mod tests {
                 )
                 .unwrap();
         }
+        let rule = store
+            .event_wake_rules(&actor, &recipient, None, 8)
+            .unwrap()
+            .remove(0);
         let accepted = store
-            .event_subscription_deliver(&recipient, subject.as_str(), 32)
+            .deliver_event_wake_window(&rule, 32, service.bound_peer_scope().4)
             .unwrap();
         assert_eq!(accepted.accepted, 1);
         assert!(store.actor_queue_list(&actor, &s.id).unwrap().is_empty());
-        store
-            .host_events_subscribe_with_wake(&actor, &recipient, "rearm", &req, Some(&grant))
-            .unwrap();
         let restarted = attach();
+        let select_restarted = || restarted.select_event_wake(&actor, &recipient);
+        assert!(
+            store
+                .host_events_subscribe_routed(
+                    &actor,
+                    recipient.as_str().into(),
+                    "rearm",
+                    &req,
+                    select_restarted
+                )
+                .unwrap()
+                .changed
+        );
         restarted
             .reconcile_model_event_subscriptions(
                 &recipient,
@@ -4179,7 +4122,13 @@ mod tests {
             ..req
         };
         store
-            .host_events_subscribe_with_wake(&actor, &recipient, "repeat", &repeating, Some(&grant))
+            .host_events_subscribe_routed(
+                &actor,
+                recipient.as_str().into(),
+                "repeat",
+                &repeating,
+                select_restarted,
+            )
             .unwrap();
         store
             .events_publish(&actor, &source, "#partial", None)
@@ -4667,47 +4616,61 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let store = SessionStore::open(&base.join("state")).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let (s, b) = store.create(&actor, "fs source", binding()).unwrap();
+        let layout = SessionBinding {
+            working_directory: dir.clone(),
+            tool_root: dir.clone(),
+            ..binding()
+        };
+        let (s, b) = store.create(&actor, "fs source", layout.clone()).unwrap();
         let origin = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
         let router = Arc::new(Router::new(store.clone(), actor.clone(), 8).unwrap());
-        let mut opts =
-            aw_tools_adapter::LocalToolOptions::new(&dir, aw_tools_adapter::ToolMode::ReadOnly);
-        opts.selected_tools = vec!["read".into()];
-        opts.durable_jobs = true;
-        opts.agent_jobs.replace(router.clone()).unwrap();
-        let cfg = aw_tools_adapter::configure_with_runtime(
-            Agent::builder(
-                Arc::new(HistoryProvider),
-                AgentOptions::new("fixture", "model"),
-            ),
-            actor.clone(),
-            &opts,
-        )
-        .unwrap();
-        let jobs = cfg.job_runtime.unwrap();
-        let mut agent = cfg.builder.build().unwrap();
         let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
         let journal = Arc::new(journal);
-        agent
-            .load_history(view.history, Some(journal.clone()))
+        let configure = |root: &std::path::Path| {
+            let mut opts =
+                aw_tools_adapter::LocalToolOptions::new(root, aw_tools_adapter::ToolMode::ReadOnly);
+            opts.selected_tools = vec!["read".into()];
+            opts.durable_jobs = true;
+            opts.agent_jobs.replace(router.clone()).unwrap();
+            let cfg = aw_tools_adapter::configure_with_runtime(
+                Agent::builder(
+                    Arc::new(HistoryProvider),
+                    AgentOptions::new("fixture", "model"),
+                ),
+                actor.clone(),
+                &opts,
+            )
             .unwrap();
-        agent
-            .bind_execution_owner(store.agent_execution_binding(&actor, &origin).unwrap())
-            .unwrap();
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        let service =
-            actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent).unwrap();
-        let attach = || {
-            router
-                .register_live_owner_with_jobs(
-                    &origin,
-                    service.clone(),
-                    None,
-                    agent.tool_binding_authority(),
-                    Some(&jobs),
-                )
-                .unwrap()
+            let mut agent = cfg.builder.build().unwrap();
+            agent
+                .load_history(view.history.clone(), Some(journal.clone()))
+                .unwrap();
+            agent
+                .bind_execution_owner(store.agent_execution_binding(&actor, &origin).unwrap())
+                .unwrap();
+            let service =
+                actor_owner::Service::attach_for_agent(store.clone(), &s.id, &b.id, &agent)
+                    .unwrap();
+            (agent, cfg.job_runtime.unwrap(), service)
         };
+        let other = base.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (other_agent, other_jobs, other_service) = configure(&other);
+        let (agent, jobs, service) = configure(&dir);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let attach_jobs =
+            |agent: &Agent, jobs: &Arc<JobRuntime>, service: &actor_owner::Service| {
+                router
+                    .register_live_owner_with_jobs(
+                        &origin,
+                        service.clone(),
+                        None,
+                        agent.tool_binding_authority(),
+                        Some(jobs),
+                    )
+                    .unwrap()
+            };
+        let attach = || attach_jobs(&agent, &jobs, &service);
         attach();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4793,6 +4756,36 @@ mod tests {
         let removed = register("absent", FileCondition::Absent);
         router.clear_live_owner(&origin).unwrap();
         std::fs::remove_file(dir.join(path)).unwrap();
+        attach_jobs(&other_agent, &other_jobs, &other_service);
+        assert!(!router.file_watch_available(&actor, &origin));
+        assert!(matches!(
+            router.register_file_watch(
+                &actor,
+                &origin,
+                "wrong-root",
+                &parent,
+                &FileWatch {
+                    path: path.into(),
+                    until: FileCondition::Absent
+                },
+                None,
+            ),
+            Err(Error::Denied(
+                "native Tool root differs from its Store layout"
+            ))
+        ));
+        assert!(store
+            .host_operation_get(&actor, &origin, "wrong-root")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .source_job_get(&actor, &origin, &removed)
+                .unwrap()
+                .unwrap()
+                .state,
+            aw_store::SourceJobState::Waiting
+        );
         attach();
         finished(removed);
         let rejected = FileWatch {
@@ -4807,7 +4800,17 @@ mod tests {
             &store.agent_binding(&actor, &s.id, &b.id).unwrap(),
             ToolEffect::Control,
         );
-        super::file_change_tests::exercise(&dir, model_context, &store, &router, attach);
+        let alias = store
+            .sandbox_create_fresh(&actor, origin.rsplit_once("/a:").unwrap().0, &layout)
+            .unwrap();
+        super::file_change_tests::exercise(
+            &dir,
+            model_context,
+            &store,
+            &router,
+            &alias.canonical_ref,
+            attach,
+        );
         router.clear_live_owner(&origin).unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -5096,7 +5099,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_children_scope_requires_exact_caller_and_execution_binding() {
+    fn finite_list_scope_requires_exact_caller_and_execution_binding() {
         let actor = PrincipalId::new("local").unwrap();
         let store = SessionStore::in_memory().unwrap();
         let (session, branch) = store.create(&actor, "caller", binding()).unwrap();
@@ -5128,20 +5131,16 @@ mod tests {
             original_turn: 1,
             initiating_actor: actor.as_str().into(),
         };
-        let check = |ctx: &ToolContext| router.finite_children_scope(ctx, &provenance, [1; 32]);
+        let check = |ctx: &ToolContext| router.finite_list_scope(ctx, &provenance, [1; 32], None);
         let proof = check(&ctx).unwrap();
-        let list_scope = |epoch| router.finite_list_scope(&ctx, &provenance, [1; 32], epoch);
-        assert_eq!(list_scope(None).unwrap(), proof);
+        let list_scope = |epoch| router.finite_list_scope(&ctx, &provenance, [1; 32], Some(epoch));
         let epoch = router
             .store
             .workspace_writer(&actor, None, &session.workspace_id)
             .unwrap()
             .writer_epoch;
-        assert_ne!(list_scope(Some(epoch)).unwrap(), proof);
-        assert!(matches!(
-            list_scope(Some(epoch + 1)),
-            Err(Error::Conflict(_))
-        ));
+        assert_ne!(list_scope(epoch).unwrap(), proof);
+        assert!(matches!(list_scope(epoch + 1), Err(Error::Conflict(_))));
         for mismatch in [
             FiniteJobProvenance {
                 initiating_actor: "internal:fixture:other".into(),
@@ -5157,11 +5156,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                router.finite_list_scope(&ctx, &mismatch, [1; 32], None),
-                Err(Error::Denied(_))
-            ));
-            assert!(matches!(
-                router.finite_children_scope(&ctx, &mismatch, [1; 32]),
+                router.finite_list_scope(&ctx, &mismatch, [1; 32], Some(epoch)),
                 Err(Error::Denied(_))
             ));
         }
@@ -5202,8 +5197,10 @@ mod tests {
         assert!(matches!(check(&ctx), Err(Error::Denied(_))));
     }
 
-    #[tokio::test]
-    async fn mixed_list_pages_interleave_agent_and_finite_positions_and_fence_cursor_authority() {
+    #[test]
+    fn mixed_list_pages_interleave_agent_and_finite_positions_and_fence_cursor_authority() {
+        use aw_tools_adapter::agent_jobs::MixedRootReader;
+
         let actor = PrincipalId::new("local").unwrap();
         let store = SessionStore::in_memory().unwrap();
         let (first_session, first_branch) = store.create(&actor, "first Agent", binding()).unwrap();
@@ -5235,109 +5232,70 @@ mod tests {
 
         let ctx = context(&actor, &first, ToolEffect::Read);
         let authority = [7; 32];
-        let first_page = router
-            .list(
-                &ctx,
-                AgentJobListRequest {
-                    cursor: None,
-                    limit: 2,
-                    authority_fingerprint: authority,
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first_page.items.len(), 2);
+        let request = |cursor, limit| AgentJobListRequest {
+            cursor,
+            limit,
+            authority_fingerprint: authority,
+        };
+        let first_page = router.prepare(&ctx, request(None, 2), None).unwrap();
         assert_eq!(
-            first_page.items[0].reference, finite_ref,
+            first_page.row(0).unwrap().reference,
+            finite_ref,
             "finite publication after import must sort above the imported Agent"
         );
-        let reference = &first_page.items[1].reference;
-        assert_eq!(reference, &Router::canonical(&second));
-        let status = router
-            .get(
-                &ctx,
-                AgentJobGet {
-                    reference: reference.clone(),
-                    revision: None,
-                    wait_ms: 0,
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let imported = first_page.row(1).unwrap();
+        let reference = imported.reference;
+        assert_eq!(reference, Router::canonical(&second));
+        assert_eq!(first_page.row(2).unwrap().after_cursor, None);
+        assert!(first_page.row(3).is_none());
         let revision = store
             .agent_public_revision(&actor, &second_session.id, &second_branch.id)
             .unwrap();
         assert_eq!(
-            status.content,
+            first_page.agent_status(&ctx, 1).unwrap(),
             format!(
                 "{reference} agent blocked rev={revision} current_turn=t:{} queued=0",
                 second_session.next_turn
             )
         );
-        let cursor = first_page
-            .next_cursor
-            .clone()
-            .expect("third older Agent root requires a continuation");
+        let cursor = imported.after_cursor.unwrap().to_owned();
+        first_page.finish(&ctx, 3, &[]).unwrap();
 
         // Older reservation, newer publication: only a fresh list may see it.
         router.publish_finite(&finite_owner, &late).unwrap();
-        let fresh = router
-            .list(
-                &ctx,
-                AgentJobListRequest {
-                    cursor: None,
-                    limit: 8,
-                    authority_fingerprint: authority,
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(fresh.items[0].reference, late);
-        assert_eq!(fresh.items[1].reference, finite_ref);
+        let fresh = router.prepare(&ctx, request(None, 8), None).unwrap();
+        assert_eq!(fresh.row(0).unwrap().reference, late);
+        assert_eq!(fresh.row(1).unwrap().reference, finite_ref);
         let second_page = router
-            .list(
-                &ctx,
-                AgentJobListRequest {
-                    cursor: Some(cursor.clone()),
-                    limit: 2,
-                    authority_fingerprint: authority,
-                },
-            )
-            .await
-            .unwrap()
+            .prepare(&ctx, request(Some(cursor.clone()), 2), None)
             .unwrap();
-        assert_eq!(second_page.items.len(), 1);
-        assert_eq!(second_page.items[0].reference, Router::canonical(&first));
-        assert!(second_page.next_cursor.is_none());
+        assert_eq!(
+            second_page.row(0).unwrap().reference,
+            Router::canonical(&first)
+        );
+        assert!(second_page.row(1).is_none());
+        second_page.finish(&ctx, 1, &[]).unwrap();
 
         assert!(
             router
-                .list(
+                .prepare(
                     &ctx,
                     AgentJobListRequest {
-                        cursor: Some(cursor.clone()),
-                        limit: 2,
                         authority_fingerprint: [8; 32],
+                        ..request(Some(cursor.clone()), 2)
                     },
+                    None,
                 )
-                .await
                 .is_err(),
             "jobs_list authority rotation must invalidate old cursor"
         );
         assert!(
             router
-                .list(
+                .prepare(
                     &context(&actor, &second, ToolEffect::Read),
-                    AgentJobListRequest {
-                        cursor: Some(cursor.clone()),
-                        limit: 2,
-                        authority_fingerprint: authority,
-                    }
+                    request(Some(cursor.clone()), 2),
+                    None,
                 )
-                .await
                 .is_err(),
             "same Project and grant do not retarget a cursor to another Agent"
         );
@@ -5346,15 +5304,7 @@ mod tests {
         let tampered = URL_SAFE_NO_PAD.encode(tampered);
         assert!(
             router
-                .list(
-                    &ctx,
-                    AgentJobListRequest {
-                        cursor: Some(tampered),
-                        limit: 2,
-                        authority_fingerprint: authority,
-                    },
-                )
-                .await
+                .prepare(&ctx, request(Some(tampered), 2), None)
                 .is_err(),
             "cursor tampering must fail closed"
         );

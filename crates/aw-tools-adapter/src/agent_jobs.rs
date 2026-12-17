@@ -19,8 +19,6 @@ use std::{
 pub const CONSTRUCTOR_WAKE_CAPABILITY: &str = "constructor_wake";
 
 pub type AgentJobFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<ToolOutput>>> + Send + 'a>>;
-pub type AgentJobListFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<AgentJobListPage>>> + Send + 'a>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FiniteExposureOwner {
@@ -144,8 +142,8 @@ pub trait TurnListDraft: Send {
     ) -> Result<()>;
 }
 
-/// Optional owner of durable project-wide listings. Old ref-only routers need
-/// not implement this port; their pages cannot route foreign finite Jobs.
+/// Owner of durable project-wide listings. Without this port, root listing
+/// shows only the local finite Job manager's own publications.
 pub trait MixedRootReader {
     fn prepare(
         &self,
@@ -167,10 +165,61 @@ pub trait MixedRootDraft: Send {
     ) -> Result<()>;
 }
 
+/// Trusted custody of an admitted closed-descendant Process. Dropping this
+/// handle is not a release, including after an interrupted spawn await.
+pub trait FiniteProcessLayout: Send {
+    /// Commit before handing the Process capability to the launcher.
+    fn arm(&mut self) -> Result<()>;
+
+    fn settle(
+        self: Box<Self>,
+        evidence: Option<aw_tools::filesystem::runner::ProcessReleaseEvidence>,
+    ) -> Result<()>;
+}
+
 /// AW-hosted authoritative Agent/Turn router. Returning Ok(None) means the
 /// reference is not an Agent/Turn resource owned by this router and the adapter
 /// may continue with finite-Job resolution.
 pub trait AgentJobRouter: Send + Sync {
+    /// Pin the configured root for a native Tool or Graph preflight.
+    /// Installed routes without a layout owner cannot authorize ambient access.
+    fn hold_native_tool_layout(
+        &self,
+        _ctx: &ToolContext,
+        _tool_root: &std::path::Path,
+    ) -> Result<Box<dyn Send>> {
+        Err(Error::Denied(
+            "routed native Tool layout custody unavailable",
+        ))
+    }
+
+    /// Pin the configured root against the original finite Job's layout.
+    /// The guard follows the worker even if the runner stops awaiting it.
+    fn hold_native_finite_layout(
+        &self,
+        _owner: &FiniteExposureOwner,
+        _job: &str,
+        _tool_root: &std::path::Path,
+    ) -> Result<Box<dyn Send>> {
+        Err(Error::Denied(
+            "routed finite Job layout custody unavailable",
+        ))
+    }
+
+    /// Closed policy requires custody from the original route. A router
+    /// without this capability cannot delegate the launch to an ambient host.
+    fn claim_finite_process_layout(
+        &self,
+        _owner: &FiniteExposureOwner,
+        _job: &str,
+        _coordinate: u32,
+        _tool_root: &std::path::Path,
+    ) -> Result<Box<dyn FiniteProcessLayout>> {
+        Err(Error::Denied(
+            "routed closed Process layout custody unavailable",
+        ))
+    }
+
     fn reserve_finite(
         &self,
         _owner: &FiniteExposureOwner,
@@ -193,14 +242,6 @@ pub trait AgentJobRouter: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
-    fn list<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-        _request: AgentJobListRequest,
-    ) -> AgentJobListFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn mixed_root_reader(&self) -> Option<&dyn MixedRootReader> {
         None
     }
@@ -308,25 +349,6 @@ pub trait AgentJobRouter: Send + Sync {
         Err(Error::Denied("foreign Turn child anchor unavailable"))
     }
 
-    fn foreign_agent_children_page(
-        &self,
-        _ctx: &ToolContext,
-        _target: &AgentListHost,
-        _request: AgentJobListRequest,
-    ) -> Result<AgentChildrenPage> {
-        Err(Error::Denied("foreign Agent child anchor unavailable"))
-    }
-
-    fn foreign_agent_children_scope(
-        &self,
-        _ctx: &ToolContext,
-        _target: &AgentListHost,
-        _grant: [u8; 32],
-        _agents: &[&str],
-    ) -> Result<[u8; 32]> {
-        Err(Error::Denied("foreign Agent child anchor unavailable"))
-    }
-
     fn foreign_finite_scope(
         &self,
         _ctx: &ToolContext,
@@ -355,62 +377,33 @@ pub trait AgentJobRouter: Send + Sync {
         Err(Error::Denied("foreign Agent child anchor unavailable"))
     }
 
-    /// Direct creator/delegation edges and published finite roots of the caller's Agent.
-    fn agent_children_page(
-        &self,
-        _ctx: &ToolContext,
-        _request: AgentJobListRequest,
-    ) -> Result<AgentChildrenPage> {
-        Err(Error::Denied("Agent children require a Store owner"))
-    }
-
-    /// Recheck parent and every listed child Agent under current View.
-    fn agent_children_scope(
-        &self,
-        _ctx: &ToolContext,
-        _grant: [u8; 32],
-        _agents: &[&str],
-    ) -> Result<[u8; 32]> {
-        Err(Error::Denied("Agent children require a Store owner"))
-    }
-
-    /// Original observer and optional admitted writer; legacy routers can only
-    /// serve pages without a durable caller writer. Scope must enforce the same epoch.
+    /// Direct creator/delegation edges and published finite roots under the
+    /// original observer and optional admitted writer. A foreign target
+    /// carries its registered host; no target selects the caller's Agent.
     fn observed_agent_children_page(
         &self,
-        ctx: &ToolContext,
-        target: Option<&AgentListHost>,
-        request: AgentJobListRequest,
-        writer: Option<u64>,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _request: AgentJobListRequest,
+        _writer: Option<u64>,
     ) -> Result<AgentChildrenPage> {
-        if writer.is_some() {
-            return Err(Error::Denied("Agent children cannot verify caller writer"));
-        }
-        match target {
-            Some(target) => self.foreign_agent_children_page(ctx, target, request),
-            None => self.agent_children_page(ctx, request),
-        }
+        Err(Error::Denied("Agent children require a Store owner"))
     }
 
+    /// Recheck the same writer, parent and every listed child Agent under current View.
     fn observed_agent_children_scope(
         &self,
-        ctx: &ToolContext,
-        target: Option<&AgentListHost>,
-        grant: [u8; 32],
-        agents: &[&str],
-        writer: Option<u64>,
+        _ctx: &ToolContext,
+        _target: Option<&AgentListHost>,
+        _grant: [u8; 32],
+        _agents: &[&str],
+        _writer: Option<u64>,
     ) -> Result<[u8; 32]> {
-        if writer.is_some() {
-            return Err(Error::Denied("Agent children cannot verify caller writer"));
-        }
-        match target {
-            Some(target) => self.foreign_agent_children_scope(ctx, target, grant, agents),
-            None => self.agent_children_scope(ctx, grant, agents),
-        }
+        Err(Error::Denied("Agent children require a Store owner"))
     }
 
-    /// A continuation needs its original finite lookahead; a legacy ref-only
-    /// page cannot supply that witness or attest an inherited empty result.
+    /// A continuation needs its original finite lookahead; a ref-only page
+    /// cannot supply that witness or attest an inherited empty result.
     fn observed_turn_children_page(
         &self,
         _ctx: &ToolContext,
@@ -423,70 +416,29 @@ pub trait AgentJobRouter: Send + Sync {
         ))
     }
 
+    /// Recheck the page's Turn visibility, origin and writer after status projection.
     fn observed_turn_children_scope(
         &self,
-        ctx: &ToolContext,
-        turn: u64,
-        grant: [u8; 32],
-        writer: Option<u64>,
-    ) -> Result<[u8; 32]> {
-        if writer.is_some() {
-            return Err(Error::Denied("Turn children cannot verify caller writer"));
-        }
-        self.turn_children_scope(ctx, turn, grant)
-    }
-
-    /// Current Agent's Turn only. No fallback: the Store owns local/inherited history.
-    fn turn_children_page(
-        &self,
         _ctx: &ToolContext,
-        _turn_id: u64,
-        _request: AgentJobListRequest,
-    ) -> Result<(AgentJobListPage, [u8; 32])> {
-        Err(Error::Denied("Turn children require a history owner"))
-    }
-
-    /// Recheck the page's Turn visibility and origin after status projection.
-    fn turn_children_scope(
-        &self,
-        _ctx: &ToolContext,
-        _turn_id: u64,
+        _turn: u64,
         _grant: [u8; 32],
+        _writer: Option<u64>,
     ) -> Result<[u8; 32]> {
         Err(Error::Denied("Turn children require a history owner"))
     }
 
-    /// Reauthorize this exact published finite root for a children page. The
-    /// opaque proof binds its publication and current Store restore generation.
-    fn finite_children_scope(
+    /// Proof for this exact local finite Job in a page or as an anchor.
+    /// Check the original writer alongside View and publication.
+    fn finite_list_scope(
         &self,
         _ctx: &ToolContext,
         _provenance: &crate::job_host::FiniteJobProvenance,
-        _authority_fingerprint: [u8; 32],
+        _grant: [u8; 32],
+        _caller_writer_epoch: Option<u64>,
     ) -> Result<[u8; 32]> {
         Err(Error::Denied(
             "finite child listing unavailable for this router",
         ))
-    }
-
-    /// Proof for this exact local finite Job. A controlled caller's original
-    /// writer must be checked by the same owner as its View and publication.
-    fn finite_list_scope(
-        &self,
-        ctx: &ToolContext,
-        provenance: &crate::job_host::FiniteJobProvenance,
-        grant: [u8; 32],
-        caller_writer_epoch: Option<u64>,
-    ) -> Result<[u8; 32]> {
-        crate::jobs_list::check_scan(ctx)?;
-        if caller_writer_epoch.is_some() {
-            return Err(Error::Denied(
-                "finite listing cannot verify the caller writer",
-            ));
-        }
-        let proof = self.finite_children_scope(ctx, provenance, grant)?;
-        crate::jobs_list::check_scan(ctx)?;
-        Ok(proof)
     }
 
     /// Resolve one control target exactly once on first admission. Returning
@@ -639,9 +591,26 @@ impl AgentJobRouterSlot {
         Ok(state.matches(epoch, router))
     }
 
-    /// Short native publication protected against clearing/replacing the router.
+    pub(crate) fn hold_native_tool_layout(
+        &self,
+        ctx: &ToolContext,
+        tool_root: Option<&std::path::Path>,
+    ) -> Result<Option<Box<dyn Send>>> {
+        let (epoch, router) = self.capture()?;
+        match router {
+            Some(router) => self.with_registration(epoch, &router, || {
+                let tool_root = tool_root.ok_or(Error::Denied(
+                    "routed native Tool requires a configured root",
+                ))?;
+                router.hold_native_tool_layout(ctx, tool_root).map(Some)
+            }),
+            None if epoch == 0 => Ok(None),
+            None => Err(Error::Denied("native Tool layout owner was removed")),
+        }
+    }
+
+    /// Short native operation protected against clearing/replacing the router.
     /// The callback must not re-enter this slot.
-    #[cfg(target_os = "linux")]
     pub(crate) fn with_registration<T>(
         &self,
         epoch: u64,

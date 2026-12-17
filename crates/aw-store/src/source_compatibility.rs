@@ -3,8 +3,8 @@
 use crate::{db, Error, Inner, Result, SessionStore, StoreMode};
 use aw_agent_core::{
     DriverArtifact, DriverKey, DriverRegistration, DriverSchemaPin, RetainedSourceArtifact,
-    SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry,
-    SourceDriverRegistryReader, SourceDriverSchemas, SourceDriverUpgrade,
+    SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas,
+    SourceDriverUpgrade, SourceDriverValidation,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -48,19 +48,19 @@ pub(crate) fn revalidate(
     exclusive_owner_recovery: bool,
 ) -> Result<()> {
     let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-    let registry = registry.reader()?;
-    let revision = registry.revision()?;
-    crate::sandbox_owner::source_bindings::revalidate_in(&tx, &registry, exclusive_owner_recovery)?;
-    crate::checkpoint_owner::revalidate_in(&tx, &registry)?;
-    // Compatibility is derived on demand from retained descriptors; never
-    // rewrite an immutable receipt or treat compatibility as live authority.
-    crate::construction_receipt::visit_unresolved_sources(&tx, &registry, |_, _, _| Ok(()))?;
-    if registry.revision()? != revision {
-        return Err(Error::Conflict(
-            "SourceDriver registry changed during startup",
-        ));
-    }
-    db(tx.commit())
+    let reader = registry.reader()?;
+    reader.with_validation(|validation| {
+        crate::sandbox_owner::source_bindings::revalidate_in(
+            &tx,
+            validation,
+            exclusive_owner_recovery,
+        )?;
+        crate::checkpoint_owner::revalidate_in(&tx, validation)?;
+        // Compatibility is derived on demand from retained descriptors; never
+        // rewrite an immutable receipt or treat compatibility as live authority.
+        crate::construction_receipt::visit_unresolved_sources(&tx, validation, |_, _, _| Ok(()))?;
+        validation.try_while_current(|| db(tx.commit()))
+    })
 }
 
 /// Definition-level, owner-private diagnostic. No resource references,
@@ -125,7 +125,7 @@ fn visit_pins(
 
 fn dependencies_in(
     connection: &Connection,
-    registry: &SourceDriverRegistryReader,
+    registry: &SourceDriverValidation<'_>,
     driver: &DriverKey,
 ) -> Result<Vec<SourceDriverDependency>> {
     driver.validate()?;
@@ -163,16 +163,15 @@ fn dependencies_in(
     Ok(counts.into_values().collect())
 }
 
-fn require_unused_in(
-    connection: &Connection,
-    registry: &SourceDriverRegistry,
-    driver: &DriverKey,
-) -> Result<()> {
-    if !dependencies_in(connection, &registry.reader()?, driver)?.is_empty() {
-        return Err(Error::Conflict(
+fn require_unused_in(connection: &Connection, driver: &DriverKey) -> Result<()> {
+    driver.validate()?;
+    // Incompatible retained custody blocks retirement too. No driver callback
+    // or diagnostic inventory is needed to refuse at the first dependency.
+    visit_artifacts_in(connection, driver, |_| {
+        Err(Error::Conflict(
             "SourceDriver has retained durable dependencies",
-        ));
-    }
+        ))
+    })?;
     crate::source_barrier::require_independent_mutations_in(connection, driver)
 }
 
@@ -186,7 +185,10 @@ impl SessionStore {
     ) -> Result<Vec<SourceDriverDependency>> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        dependencies_in(&tx, &self.inner.source_drivers.reader()?, driver)
+        self.inner
+            .source_drivers
+            .reader()?
+            .with_validation(|validation| dependencies_in(&tx, validation, driver))
     }
 
     /// Definition maintenance requires the exclusive Store/registry owner.
@@ -198,7 +200,7 @@ impl SessionStore {
         expected_revision: Option<u64>,
     ) -> Result<u64> {
         self.with_source_driver_maintenance(|tx, registry| {
-            require_unused_in(tx, registry, handle.driver())?;
+            require_unused_in(tx, handle.driver())?;
             registry.remove(handle, expected_revision)
         })
     }
@@ -215,7 +217,7 @@ impl SessionStore {
     ) -> Result<SourceDriverHandle<U>> {
         let successor = handle.into();
         self.with_source_driver_maintenance(|tx, registry| {
-            require_unused_in(tx, registry, successor.key.driver())?;
+            require_unused_in(tx, successor.key.driver())?;
             registry.replace(successor, schemas, implementation, expected_revision)
         })
     }

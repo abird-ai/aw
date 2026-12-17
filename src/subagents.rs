@@ -6737,7 +6737,7 @@ mod tests {
             settings(),
             ServiceConfig::new(
                 ToolMode::Off,
-                BudgetConfig::default(),
+                BudgetConfig::new(32, 4, 4, 1, 3600).unwrap(),
                 PathBuf::from("/tmp"),
                 None,
             ),
@@ -6966,8 +6966,22 @@ mod tests {
         .unwrap()
         .expect("stable child must expose bounded creator wake authority");
         assert_eq!(event_recipient.canonical_ref, canonical);
+        fn race<T: Send>(run: impl Fn(usize) -> T + Sync) -> (T, T) {
+            let barrier = std::sync::Barrier::new(2);
+            let attempt = |i| {
+                barrier.wait();
+                run(i)
+            };
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| attempt(0));
+                let second = scope.spawn(|| attempt(1));
+                (first.join().unwrap(), second.join().unwrap())
+            })
+        }
+
         let event_source = format!("{}/t:1/j:event-source", parent_owner.canonical_ref());
-        for (event, mode) in [
+        let runtime = tokio::runtime::Handle::current();
+        let events = [
             (
                 aw_tools::job_event::JobEventKind::Result,
                 aw_tools::job_event::JobWakeMode::Auto,
@@ -6976,8 +6990,10 @@ mod tests {
                 aw_tools::job_event::JobEventKind::Settled,
                 aw_tools::job_event::JobWakeMode::Queue,
             ),
-        ] {
-            aw_tools_adapter::agent_jobs::AgentJobRouter::admit_event(
+        ];
+        let (result, settled) = race(|i| {
+            let (event, mode) = events[i];
+            runtime.block_on(aw_tools_adapter::agent_jobs::AgentJobRouter::admit_event(
                 router.as_ref(),
                 aw_tools::job_event::JobEventDelivery {
                     source_ref: event_source.clone(),
@@ -6988,10 +7004,10 @@ mod tests {
                     subscription_generation: 7,
                     mode,
                 },
-            )
-            .await
-            .unwrap();
-        }
+            ))
+        });
+        result.unwrap();
+        settled.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let settled = store
@@ -7090,32 +7106,89 @@ mod tests {
         };
         assert_eq!(source_event.event_rev, published.event_rev);
         assert_eq!(source_event.causal_root, None);
-        let delivered = store
-            .event_subscription_deliver(&canonical, &subject, 16)
+        let rule = store
+            .event_wake_rules(&actor, &canonical, None, 16)
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.subject == subject)
             .unwrap();
+        let live = router.host_live_owner(&canonical).unwrap();
+        let epoch = live.bound_peer_scope().4;
+        let delivered = store.deliver_event_wake_window(&rule, 16, epoch).unwrap();
         assert_eq!(delivered.accepted, 1);
         let [delivery_id] = delivered.ready_inputs.as_slice() else {
             panic!("expected one accepted EventInput")
         };
-        let wake = aw_store::LegacyEventInputWake {
-            delivery_id: delivery_id.clone(),
-            recipient_ref: canonical.clone(),
-            source_ref: parent_owner.canonical_ref().into(),
-            event_rev: published.event_rev,
-            mode: "queue".into(),
+        let mut ready = Vec::new();
+        store
+            .reconcile_event_wake(
+                &actor,
+                &rule,
+                16,
+                epoch,
+                || Ok(()),
+                |input| {
+                    ready.push(input.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let [wake] = ready.as_slice() else {
+            panic!("expected one native Queue projection")
         };
-        let live = router.host_live_owner(&canonical).unwrap();
-        assert!(live.admit_event_input(&wake).unwrap().1);
-        assert!(!live.admit_event_input(&wake).unwrap().1);
+        assert_eq!(&wake.delivery_id, delivery_id);
+        let changed = aw_store::EventReadyInput {
+            payload: "changed payload".into(),
+            ..wake.clone()
+        };
+        assert!(matches!(
+            live.admit_ready_event_input(&changed),
+            Err(Error::Denied(
+                "Queue projection differs from original EventInput"
+            ))
+        ));
+        let wrong_source = aw_store::EventReadyInput {
+            source_ref: canonical.clone(),
+            ..wake.clone()
+        };
+        assert!(matches!(
+            live.admit_ready_event_input(&wrong_source),
+            Err(Error::Denied(
+                "Queue projection differs from original EventInput"
+            ))
+        ));
+        let (first, second) = race(|_| live.admit_ready_event_input(wake).unwrap());
+        assert_eq!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        let fact = store
+            .actor_queue_fact(&actor, &child_session, delivery_id)
+            .unwrap();
+        assert!(matches!(
+            store.actor_queue_update(
+                &actor,
+                &child_session,
+                delivery_id,
+                fact.request.writer_epoch,
+                fact.revision,
+                &changed.payload,
+                0,
+            ),
+            Err(Error::Denied("accepted EventInput cannot be edited"))
+        ));
+        assert!(matches!(
+            live.admit_ready_event_input(&changed),
+            Err(Error::Denied(
+                "EventInput queue identity reused with changed semantics"
+            ))
+        ));
         router.wake_live_if_supported(&canonical).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let settled = store
-                    .branches(&actor, &child_session)
+                    .actor_queue_fact(&actor, &child_session, &first.0.request_id)
                     .unwrap()
-                    .into_iter()
-                    .find(|branch| branch.id == child_binding.branch_id)
-                    .is_some_and(|branch| branch.active_run.is_none());
+                    .state
+                    == aw_store::QueueState::Settled;
                 if settled && calls.load(Ordering::SeqCst) == 3 {
                     break;
                 }
@@ -7161,6 +7234,47 @@ mod tests {
             .unwrap();
         assert_eq!(after_typed_event.model_attempts_started, 3);
         assert_eq!(after_typed_event.model_attempts_finished, 3);
+
+        let discarded = aw_store::ActorQueueRequest {
+            request_id: format!("jc_{}", "a".repeat(64)),
+            message_id: 0,
+            ..event_queue
+                .into_iter()
+                .find(|fact| fact.request.request_id.starts_with("jc_"))
+                .unwrap()
+                .request
+        };
+        let body = "discard before dispatch";
+        // A plain Queue write must not squat on the ID or skip its reservation.
+        assert!(matches!(
+            store.actor_queue_enqueue_minted(&actor, discarded.clone(), body),
+            Err(Error::Denied(
+                "continuation Queue identity requires original projection"
+            ))
+        ));
+        // The original projection can still take this exact ID. The
+        // direct-parent send below must be able to reuse the final slot.
+        assert!(
+            store
+                .actor_queue_admit_continuation(&actor, discarded.clone(), body, None)
+                .unwrap()
+                .1
+        );
+        let deleted = store
+            .actor_queue_delete(
+                &actor,
+                &child_session,
+                &discarded.request_id,
+                discarded.writer_epoch,
+            )
+            .unwrap();
+        assert_eq!(deleted.state, aw_store::QueueState::Deleted);
+        assert_eq!(
+            store
+                .actor_queue_admit_continuation(&actor, discarded, body, None)
+                .unwrap(),
+            (deleted, false)
+        );
 
         let send_ctx = ToolContext {
             actor: actor.clone(),

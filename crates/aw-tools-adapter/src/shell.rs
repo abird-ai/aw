@@ -1,11 +1,10 @@
-//! Native shell backends use the same Process owner for foreground and Job execution.
+//! Shell descriptors and launch preparation. The Job host owns execution.
 #[cfg(target_os = "linux")]
 mod sandbox;
 use crate::process::{
-    ContainmentRequirement, Outcome as ProcessOutcome, PipeLaunchFailure, PipeProcess, PipeSpec,
-    PreparedPipeLaunch, SourceJobProcessExecutor,
+    ContainmentRequirement, PipeSpec, PreparedPipeLaunch, SourceJobProcessExecutor,
 };
-use aw_agent_core::*;
+use aw_agent_core::{Error, Result, ToolEffect, ToolSpec};
 #[cfg(target_os = "linux")]
 pub use sandbox::BashSandbox;
 use serde::Deserialize;
@@ -13,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -189,6 +188,14 @@ impl NativeShell {
         };
         shell.revalidate()?;
         Ok(shell)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn ambient_layout_root(&self) -> Option<&Path> {
+        (!self.source_backed()).then_some(self.root())
     }
 
     pub(crate) fn requiring_containment(mut self, requirement: ContainmentRequirement) -> Self {
@@ -512,8 +519,12 @@ struct Args {
 fn dot() -> String {
     ".".into()
 }
-impl Tool for NativeShell {
-    fn spec(&self) -> ToolSpec {
+impl NativeShell {
+    pub(crate) fn name(&self) -> &'static str {
+        self.tool_name
+    }
+
+    pub(crate) fn spec(&self) -> ToolSpec {
         let mut spec = ToolSpec {
             name:self.tool_name.into(),
             description:"Run explicitly granted trusted native shell with the OS user's rights (NOT a sandbox). Supports a workspace-relative dir, bounded stdin, interactive input through jobs_send, timeout_secs and per-stream max_output_bytes under host ceilings. Parallel waves require parallel=true and non-overlapping explicit writes scopes on every command. Writes are advisory scheduling hints, never permissions, sandboxing, or coordination guarantees.".into(),
@@ -546,7 +557,7 @@ impl Tool for NativeShell {
         }
         spec
     }
-    fn validate(&self, v: &Value) -> Result<()> {
+    pub(crate) fn validate(&self, v: &Value) -> Result<()> {
         let args: Args = serde_json::from_value(v.clone())
             .map_err(|_| Error::Denied("bash accepts only a command string"))?;
         if self.source_backed()
@@ -598,7 +609,7 @@ impl Tool for NativeShell {
         }
         Ok(())
     }
-    fn can_run_parallel(&self, first: &Value, second: &Value) -> bool {
+    pub(crate) fn can_run_parallel(&self, first: &Value, second: &Value) -> bool {
         if self.source_backed() {
             return false;
         }
@@ -627,71 +638,6 @@ impl Tool for NativeShell {
             _ => false,
         }
     }
-    fn execute<'a>(&'a self, ctx: ToolContext, v: &'a Value) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let prepared = self.prepare(v)?;
-            let _ = ctx.result_budget(aw_agent_core::tool::MAX_TOOL_RESULT_BYTES)?;
-            if ctx.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let deadline = tokio::time::Instant::now()
-                .checked_add(prepared.timeout)
-                .ok_or(Error::Timeout)?;
-            let spawn_cancel = ctx.cancellation.clone();
-            let spawn_cancel_signal = ctx.cancellation.clone();
-            let ShellLaunch::Local(launch) = prepared.launch else {
-                return Err(Error::Denied(
-                    "source Process requires its original Job owner",
-                ));
-            };
-            let mut process = PipeProcess::spawn_prepared_until(
-                launch,
-                deadline,
-                move || spawn_cancel.is_cancelled(),
-                async move { spawn_cancel_signal.cancelled().await },
-            )
-            .await
-            .map_err(PipeLaunchFailure::into_error)?;
-            if let Some(stdin) = &prepared.stdin {
-                process.write(stdin).await?;
-                process.close_stdin();
-            }
-            let receipt = process
-                .wait(ctx.cancellation.cancelled(), prepared.timeout)
-                .await;
-            if !receipt.output_complete() {
-                return Err(Error::Transport(
-                    "process output could not be fully drained; effects uncertain",
-                ));
-            }
-            let (code, is_error) = match receipt.outcome() {
-                ProcessOutcome::Exited(status) => (status.to_string(), status != 0),
-                ProcessOutcome::ExitedBySignal(signal) => (format!("signal:{signal}"), true),
-                ProcessOutcome::Cancelled => return Err(Error::Cancelled),
-                ProcessOutcome::DeadlineExceeded => return Err(Error::Timeout),
-                ProcessOutcome::Unknown => {
-                    return Err(Error::Transport("process outcome uncertain"))
-                }
-            };
-            let cap = prepared.max_output_bytes;
-            let cut =
-                |bytes: &[u8]| String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]).into_owned();
-            let content = format!(
-                "exit: {}\nstdout:\n{}\nstderr:\n{}",
-                code,
-                cut(&receipt.output.stdout.head),
-                cut(&receipt.output.stderr.head)
-            );
-            Ok(ToolOutput {
-                content,
-                is_error,
-                truncated: receipt.output.stdout.truncated
-                    || receipt.output.stderr.truncated
-                    || receipt.output.stdout.head.len() > cap
-                    || receipt.output.stderr.head.len() > cap,
-            })
-        })
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -708,34 +654,6 @@ mod tests {
                     .find(|p| p.is_file())
             })
             .expect("shell fixtures need bash; nix develop supplies AW_BASH")
-    }
-    fn ctx() -> ToolContext {
-        let actor = PrincipalId::new("local").unwrap();
-        ToolContext {
-            actor: actor.clone(),
-            turn_id: 1,
-            call_id: "host-direct".into(),
-            source: aw_agent_core::ToolSource::trusted_host(),
-            effect: aw_agent_core::ToolEffect::Unknown,
-            execution_site: "fixture".into(),
-            cancellation: CancellationToken::new(),
-            result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
-            identity: InvocationIdentity {
-                actor: actor.clone(),
-                account_id: "fixture".into(),
-                account_owner: AccountOwner::User(actor.clone()),
-                payer: BillingOwner::User(actor),
-                credential_custody: CredentialCustody::UserDevice("fixture".into()),
-                credential_version: None,
-                inference_executor: "fixture".into(),
-                model: "fixture".into(),
-                grant_revision: 1,
-            },
-            scope: None,
-            execution_owner: None,
-            execution_scope: None,
-            live_step_gate: None,
-        }
     }
     #[test]
     fn shell_registry_exposes_only_prepared_interpreters_and_conservative_footprints() {
@@ -858,42 +776,6 @@ mod tests {
             .is_err());
     }
 
-    #[tokio::test]
-    async fn shell_is_real_and_captures_output() {
-        let b = Bash::new(std::env::temp_dir(), executable()).unwrap();
-        let result = b
-            .execute(
-                ctx(),
-                &json!({"command":"printf 'fixture-out'; printf 'fixture-err' >&2"}),
-            )
-            .await
-            .unwrap();
-        assert!(!result.is_error);
-        assert!(result.content.contains("fixture-out") && result.content.contains("fixture-err"));
-    }
-    #[tokio::test]
-    async fn nonzero_exit_is_tool_error() {
-        let b = Bash::new(std::env::temp_dir(), executable()).unwrap();
-        assert!(
-            b.execute(ctx(), &json!({"command":"exit 9"}))
-                .await
-                .unwrap()
-                .is_error
-        );
-    }
-    #[tokio::test]
-    async fn cancellation_returns_without_claiming_rollback() {
-        let b = Bash::new(std::env::temp_dir(), executable()).unwrap();
-        let c = ctx();
-        let token = c.cancellation.clone();
-        let cancel = async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            token.cancel();
-        };
-        let args = json!({"command":"while :; do :; done"});
-        let (result, ()) = tokio::join!(b.execute(c, &args), cancel);
-        assert!(matches!(result, Err(Error::Cancelled)));
-    }
     #[test]
     fn explicit_model_parallel_preference_is_boolean_and_does_not_change_effect() {
         let b = Bash::new(std::env::temp_dir(), executable()).unwrap();

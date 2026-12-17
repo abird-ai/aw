@@ -21,14 +21,20 @@ impl Router {
         }
     }
 
-    /// Recheck this driver's durable rules after commits by another Store process.
+    /// Recheck this driver's durable rules and accepted Inputs after foreign commits.
     pub(crate) fn reconcile_recipient_events(&self, agent: &str) -> Result<()> {
-        if let Some(live) = self.live_owner_optional(agent)? {
-            if live.wake.is_some() {
-                self.reconcile_model_event_subscriptions(agent, &live, true)?;
-            }
-        }
-        Ok(())
+        let Some(live) = self
+            .live_owner_optional(agent)?
+            .filter(|live| live.wake.is_some())
+        else {
+            return Ok(());
+        };
+        let native = self.reconcile_model_event_subscriptions(agent, &live, true);
+        // A routed scan can also accept a translated Input, but its native
+        // readiness pass never projects it. Recover that custody even if
+        // another subscription failed. Never scan a legacy book here.
+        let translated = self.reconcile_owner_inputs(agent, &live, true);
+        native.and(translated.map(drop))
     }
 
     pub(super) fn reconcile_model_event_subscriptions(
@@ -96,11 +102,11 @@ impl Router {
             self.revalidate_wake_admission(&recipient, Some(&actor))
                 .map(drop)
         };
-        self.store.reconcile_event_wake_with_epoch(
+        self.store.reconcile_event_wake(
             &actor,
             rule,
             32,
-            Some(live.owner.bound_peer_scope().4),
+            live.owner.bound_peer_scope().4,
             verify,
             |input| {
                 let (view, _) = live.owner.admit_ready_event_input(input)?;

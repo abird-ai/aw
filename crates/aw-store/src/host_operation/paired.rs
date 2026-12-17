@@ -9,8 +9,7 @@
 
 use super::{
     authorized_origin_in, authorized_target_ref, hash_parts, locator_in, operation_request_id,
-    send_receipt::queue_endpoints_in, settled_trial::require_audit_room, AgentSendStart,
-    HostOperation, HostOperationKind,
+    settled_trial::require_audit_room, AgentSendStart, HostOperation, HostOperationKind,
 };
 use crate::{
     actor_queue, agent_owner, audit_with_security_metadata, db, store_scope::StoreScope,
@@ -174,7 +173,7 @@ impl Scope<'_> {
         }
         let agent_ref = authorized_target_ref(c, caller, &loc)?;
         require_audit_room(c, &loc.target_session, 0)?;
-        let (_, latest, _, _) = queue_endpoints_in(c, &loc)?;
+        let latest = loc.queue_custody_in(c)?.current;
         Ok(PairedMember {
             scope: self.store.clone(),
             case_index: stamp.slot.case_index,
@@ -268,7 +267,7 @@ impl PreparedMembership {
         match (op.exists_in(c)?, retained) {
             (true, Some((m, _))) if m.request_id == loc.request_id => {
                 require_audit_room(c, &loc.target_session, 0)?;
-                let (_, latest, _, _) = queue_endpoints_in(c, loc)?;
+                let latest = loc.queue_custody_in(c)?.current;
                 Ok(Some((&latest).into()))
             }
             (true, _) => Err(Error::Conflict("existing send is not this paired member")),

@@ -207,11 +207,11 @@ pub(super) fn require_audit_room(c: &Connection, session: &str, additional: u16)
 fn trial_input_in(c: &Connection, loc: &Locator, expected: &str) -> Result<ActorQueueView> {
     use sha2::{Digest as _, Sha256};
     let digest = format!("{:x}", Sha256::digest(expected.as_bytes()));
-    let (first, last, _, _) = super::send_receipt::queue_endpoints_in(c, loc)?;
-    if first.payload_sha256 != digest || last.payload_sha256 != digest {
+    let custody = loc.queue_custody_in(c)?;
+    if custody.original.payload_sha256 != digest || custody.current.payload_sha256 != digest {
         return Err(UNAVAILABLE);
     }
-    Ok((&last).into())
+    Ok((&custody.current).into())
 }
 
 fn check_identity(raw: &str, caller: &PrincipalId, model: &InferenceTargetRef) -> Result<()> {

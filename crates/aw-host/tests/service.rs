@@ -985,11 +985,12 @@ fn subscription_replay_skips_selection_and_marker_replay_skips_notification(
         notified: AtomicUsize,
     }
     impl EventRuntime for Runtime {
-        fn subscription_wake(
+        fn select_subscription_wake(
             &self,
+            _: &SessionStore,
             _: &PrincipalId,
             _: &str,
-        ) -> aw_agent_core::Result<Option<String>> {
+        ) -> aw_agent_core::Result<Option<aw_store::EventWakeSelection>> {
             assert_eq!(
                 self.selected.fetch_add(1, Ordering::SeqCst),
                 0,
@@ -1063,11 +1064,12 @@ fn keyed_typed_publication_replays_the_original_id_without_another_wake(
 
     struct Wake(AtomicUsize, CancellationToken);
     impl EventRuntime for Wake {
-        fn subscription_wake(
+        fn select_subscription_wake(
             &self,
+            _: &SessionStore,
             _: &PrincipalId,
             _: &str,
-        ) -> aw_agent_core::Result<Option<String>> {
+        ) -> aw_agent_core::Result<Option<aw_store::EventWakeSelection>> {
             panic!("publication cannot create a subscription")
         }
         fn published(&self) {

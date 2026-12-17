@@ -3008,17 +3008,14 @@ impl SessionStore {
     fn delegation_continuation_relation_in(
         c: &rusqlite::Connection,
         actor: &PrincipalId,
-        child_session: &str,
-    ) -> Result<(
-        SubagentInfo,
-        DelegationRootInfo,
-        DelegationChildAllocationInfo,
-    )> {
-        let (relation, root, allocation) = Self::running_delegation_in(c, actor, child_session)?;
+        child: crate::agent_owner::AgentKey<'_>,
+    ) -> Result<(DelegationRootInfo, DelegationChildAllocationInfo)> {
+        let (relation, root, allocation) = Self::running_delegation_in(c, actor, child.session)?;
         if root.state != "active" || now() >= root.deadline_at {
             return Err(Error::Limit("delegation continuation root is exhausted"));
         }
-        Ok((relation, root, allocation))
+        relation.lifecycle_branch(c, Some(child.branch))?;
+        Ok((root, allocation))
     }
 
     fn running_delegation_in(
@@ -3072,10 +3069,10 @@ impl SessionStore {
         tx: &rusqlite::Connection,
         allocation: &DelegationChildAllocationInfo,
         request_id: &str,
-    ) -> Result<Option<(String, Option<u64>)>> {
+    ) -> Result<Option<String>> {
         let row = db(tx
             .query_row(
-                "SELECT json_extract(data_json,'$.state'), json_extract(data_json,'$.turn_id'),
+                "SELECT json_extract(data_json,'$.state'),
                     json_extract(data_json,'$.child_session_id')=?4 AND
                     json_extract(data_json,'$.allocation_id')=?5 AND
                     json_extract(data_json,'$.root_id')=?6
@@ -3089,43 +3086,29 @@ impl SessionStore {
                     allocation.id,
                     allocation.root_id
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
+                |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
             )
             .optional())?;
         match row {
             None => Ok(None),
-            Some((state, turn, true)) => Ok(Some((state, turn))),
-            Some((_, _, false)) => Err(Error::Conflict(
+            Some((state, true)) => Ok(Some(state)),
+            Some((_, false)) => Err(Error::Conflict(
                 "continuation belongs to another child allocation",
             )),
         }
     }
 
-    pub fn reserve_delegation_continuation(
-        &self,
+    pub(super) fn reserve_delegation_continuation_in(
+        tx: &rusqlite::Transaction<'_>,
         actor: &PrincipalId,
-        child_session: &str,
+        child: crate::agent_owner::AgentKey<'_>,
         request_id: &str,
     ) -> Result<()> {
-        if request_id.len() != 67
-            || !request_id.starts_with("jc_")
-            || !request_id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(Error::Denied(
-                "invalid delegation continuation request identity",
-            ));
-        }
-        let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (relation, root, allocation) =
-            Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
+        let (root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
 
-        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
-        match latest.as_ref().map(|(state, _)| state.as_str()) {
-            Some("reserved") => {
-                db(tx.commit())?;
-                return Ok(());
-            }
+        let latest = Self::continuation_state_in(tx, &allocation, request_id)?;
+        match latest.as_deref() {
+            Some("reserved") => return Ok(()),
             Some(_) => {
                 return Err(Error::Conflict(
                     "delegation continuation identity was already dispositioned",
@@ -3145,7 +3128,7 @@ impl SessionStore {
                    AND json_extract(b.data_json,'$.request_id')=
                        json_extract(a.data_json,'$.request_id')
                )",
-            params![relation.parent_session_id, CONTINUATION_ACTION],
+            params![allocation.parent_session_id, CONTINUATION_ACTION],
             |row| row.get(0),
         ))?;
         if root.model_attempts_started.saturating_add(outstanding) >= root.limits.max_model_attempts
@@ -3155,8 +3138,8 @@ impl SessionStore {
             ));
         }
         audit(
-            &tx,
-            &relation.parent_session_id,
+            tx,
+            &allocation.parent_session_id,
             actor,
             CONTINUATION_ACTION,
             serde_json::json!({
@@ -3164,46 +3147,28 @@ impl SessionStore {
                 "state": "reserved",
                 "root_id": root.id,
                 "allocation_id": allocation.id,
-                "child_session_id": child_session,
+                "child_session_id": child.session,
             }),
-        )?;
-        db(tx.commit())?;
-        Ok(())
+        )
     }
 
-    pub fn claim_delegation_continuation(
-        &self,
+    pub(super) fn claim_delegation_continuation_in(
+        tx: &rusqlite::Transaction<'_>,
         actor: &PrincipalId,
-        child_session: &str,
+        child: crate::agent_owner::AgentKey<'_>,
         request_id: &str,
         turn_id: u64,
     ) -> Result<()> {
-        let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (relation, root, allocation) =
-            Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
-        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
-        match latest.as_ref().map(|(state, _)| state.as_str()) {
-            Some("claimed") => {
-                let existing_turn = latest.and_then(|(_, turn)| turn);
-                if existing_turn == Some(turn_id) {
-                    db(tx.commit())?;
-                    return Ok(());
-                }
-                return Err(Error::Conflict(
-                    "delegation continuation was claimed for another Turn",
-                ));
-            }
-            Some("reserved") => {}
-            _ => {
-                return Err(Error::Conflict(
-                    "delegation continuation has no live reservation",
-                ))
-            }
+        let (root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
+        if Self::continuation_state_in(tx, &allocation, request_id)?.as_deref() != Some("reserved")
+        {
+            return Err(Error::Conflict(
+                "delegation continuation has no live reservation",
+            ));
         }
         audit(
-            &tx,
-            &relation.parent_session_id,
+            tx,
+            &allocation.parent_session_id,
             actor,
             CONTINUATION_ACTION,
             serde_json::json!({
@@ -3212,26 +3177,9 @@ impl SessionStore {
                 "turn_id": turn_id,
                 "root_id": root.id,
                 "allocation_id": allocation.id,
-                "child_session_id": child_session,
+                "child_session_id": child.session,
             }),
-        )?;
-        db(tx.commit())?;
-        Ok(())
-    }
-
-    pub fn consume_delegation_continuation_for_turn(
-        &self,
-        actor: &PrincipalId,
-        child_session: &str,
-        turn_id: u64,
-    ) -> Result<bool> {
-        let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (_, _, allocation) =
-            Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
-        let consumed = Self::consume_delegation_continuation_in(&tx, actor, &allocation, turn_id)?;
-        db(tx.commit())?;
-        Ok(consumed)
+        )
     }
 
     fn consume_delegation_continuation_in(
@@ -3305,44 +3253,40 @@ impl SessionStore {
         Ok(true)
     }
 
-    pub fn cancel_delegation_continuation(
-        &self,
-        actor: &PrincipalId,
+    // Called only while committing an owner-authorized Pending Queue discard.
+    // Cleanup needs exact custody, not a still-running child or live budget.
+    pub(super) fn release_discarded_continuation_in(
+        tx: &rusqlite::Transaction<'_>,
+        owner: &PrincipalId,
         child_session: &str,
         request_id: &str,
     ) -> Result<()> {
-        let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (relation, root, allocation) =
-            Self::delegation_continuation_relation_in(&tx, actor, child_session)?;
-        let latest = Self::continuation_state_in(&tx, &allocation, request_id)?;
-        match latest.as_ref().map(|(state, _)| state.as_str()) {
-            Some("cancelled") => {
-                db(tx.commit())?;
-                return Ok(());
-            }
-            Some("reserved") => {}
-            _ => {
-                return Err(Error::Conflict(
-                    "delegation continuation cannot be cancelled after claim/disposition",
-                ))
-            }
+        let id: Option<String> = db(tx
+            .query_row(
+                "SELECT id FROM delegation_child_allocations WHERE child_session_id=?1",
+                [child_session],
+                |row| row.get(0),
+            )
+            .optional())?;
+        let Some(id) = id else { return Ok(()) };
+        let allocation = delegation_allocation_row(tx, &id)?;
+        if Self::continuation_state_in(tx, &allocation, request_id)?.as_deref() != Some("reserved")
+        {
+            return Ok(());
         }
         audit(
-            &tx,
-            &relation.parent_session_id,
-            actor,
+            tx,
+            &allocation.parent_session_id,
+            owner,
             CONTINUATION_ACTION,
             serde_json::json!({
                 "request_id": request_id,
                 "state": "cancelled",
-                "root_id": root.id,
+                "root_id": allocation.root_id,
                 "allocation_id": allocation.id,
                 "child_session_id": child_session,
             }),
-        )?;
-        db(tx.commit())?;
-        Ok(())
+        )
     }
 
     pub fn request_subagent_close(

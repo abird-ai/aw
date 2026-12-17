@@ -1347,30 +1347,87 @@ fn configured_construction_and_retention_stdio_use_original_owners() {
     };
     let result = viewers(&viewers_root);
     let inherited = reply(&result, "viewer-import", "response");
-    let viewer_ref = inherited["agent"]["ref"].as_str().unwrap();
+    // Explicit approval can grant View without inheriting the source's Submit.
+    let store = open();
+    let stronger = store
+        .agent_access_set_ref(
+            &actor,
+            origin,
+            &readers.reference,
+            Some(aw_store::AgentPermissions {
+                submit: true,
+                ..aw_store::AgentPermissions::VIEW_ONLY
+            }),
+            granted.rev,
+        )
+        .unwrap();
+    drop(store);
+    let custom_root = root.join("custom-viewers");
+    aw_platform::ensure_private_dir(&custom_root).unwrap();
+    let custom = |path: &Path, approved: &str, params: &[Value]| {
+        invoke(
+            &[("--agent-checkpoint-restore-root", path)],
+            &[
+                "--agent-checkpoint-restore-history",
+                &shared.id,
+                "--agent-checkpoint-restore-viewer",
+                approved,
+            ],
+            params,
+        )
+    };
+    let params = json!({"id": shared.id, "project": project, "access": [
+        {"principal": readers.reference, "permissions": ["view"]}
+    ]});
+    let restore = |params| frame("custom-import", "checkpoint_restore", params);
+    let request = [restore(params.clone())];
+    let mut broadened = params.clone();
+    broadened["access"][0]["permissions"] = json!(["view", "submit"]);
+    let denied = custom(&custom_root, &readers.reference, &[restore(broadened)]);
+    reply(&denied, "custom-import", "error");
+    let result = custom(&custom_root, &readers.reference, &request);
+    let selected = reply(&result, "custom-import", "response");
+    assert_eq!(selected["source_coverage"], "none");
+
     let store = open();
     store
-        .agent_access_set_ref(&actor, origin, &readers.reference, None, granted.rev)
+        .agent_access_set_ref(&actor, origin, &readers.reference, None, stronger.rev)
         .unwrap();
     assert!(store.agent_get(&viewer, origin).is_err());
-    assert_eq!(
-        store
-            .agent_get(&viewer, viewer_ref)
-            .unwrap()
-            .caller_permissions,
-        aw_store::AgentPermissions::VIEW_ONLY
-    );
-    assert_eq!(
-        store
-            .sandbox_grant_status(&actor, viewer_ref)
-            .unwrap()
-            .revision,
-        0
-    );
+    for result in [inherited, selected] {
+        let restored = result["agent"]["ref"].as_str().unwrap();
+        assert_eq!(
+            store
+                .agent_get(&viewer, restored)
+                .unwrap()
+                .caller_permissions,
+            aw_store::AgentPermissions::VIEW_ONLY
+        );
+        assert_eq!(
+            store
+                .sandbox_grant_status(&actor, restored)
+                .unwrap()
+                .revision,
+            0
+        );
+    }
     drop(store);
     assert_eq!(
         reply(&viewers(&absent), "viewer-import", "response"),
         inherited
+    );
+    assert_eq!(
+        reply(
+            &custom(&absent, &readers.reference, &request),
+            "custom-import",
+            "response"
+        ),
+        selected
+    );
+    reply(
+        &custom(&absent, "wrong-principal", &request),
+        "custom-import",
+        "error",
     );
     // A bare Project port cannot recover this cross-Project receipt.
     let denied = invoke(

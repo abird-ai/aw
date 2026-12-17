@@ -301,7 +301,7 @@ impl Tool for JobShell {
                 node.remove("parallel");
             }
             let direct_budget = ctx.result_budget(runtime.result_limit())?;
-            let graph = json!({"ops":[[self.shell.spec().name, semantic]]});
+            let graph = json!({"ops":[[self.shell.name(), semantic]]});
             let decision = runtime.start_finite_replay(
                 &ctx,
                 &graph,
@@ -764,10 +764,16 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let runtime = JobRuntime::new(
+        let runtime = JobRuntime::new_with_native_tools_bounded(
             Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
             agent.tool_binding_authority(),
-            Limits::default(),
+            Default::default(),
+            Default::default(),
+            crate::job_runtime::JobRuntimeOptions {
+                root_path: Some(root.clone()),
+                ..Default::default()
+            },
+            aw_tools::filesystem::schema::Tool::GRAPH_NATIVE.to_vec(),
         )
         .unwrap();
         let (runtime_session, runtime_branch) = runtime.test_scope_identity();
@@ -970,10 +976,15 @@ mod tests {
     async fn direct_job_shell_preserves_fast_aw_result_shape_and_retires_hidden_job() {
         let (root, _agent, runtime, ctx, shell) = shell_fixture();
         let tool = JobShell::new(runtime.clone(), shell);
+        fs::create_dir(root.join("child")).unwrap();
+        assert!(tool
+            .validate(&json!({"command":"pwd","dir":"../escape"}))
+            .is_err());
         let output = tool
             .execute(
                 ctx.clone(),
-                &json!({"command":"IFS= read -r line && printf '%s' \"$line\"; printf direct-err >&2",
+                &json!({"command":"test \"${PWD##*/}\" = child && IFS= read -r line && printf '%s' \"$line\"; printf direct-err >&2",
+                    "dir":"child", "timeout_secs":3, "max_output_bytes":100,
                     "parallel":true, "stdin":"direct-out\n", "writes":["marker"]}),
             )
             .await
@@ -1001,11 +1012,6 @@ mod tests {
             shell_fixture_with_containment(ContainmentRequirement::ClosedDescendants);
         let arguments = json!({"command":"printf spawned > marker"});
         let denial = "required closed descendant containment is unavailable";
-        // The standalone executor uses the same minimum as the Job executor.
-        assert!(matches!(
-            shell.execute(ctx.clone(), &arguments).await,
-            Err(Error::Denied(message)) if message == denial
-        ));
         let direct = JobShell::new(runtime.clone(), shell.clone());
         let output = direct.execute(ctx.clone(), &arguments).await.unwrap();
         assert!(
@@ -1070,6 +1076,39 @@ mod tests {
                     .unwrap();
                 assert!(String::from_utf8_lossy(&result.bytes).contains(denial));
             }
+        }
+        ctx.effect = ToolEffect::Process;
+        let mut router = ListRouterFixture::new(Vec::new(), None);
+        router.refuse_layout = Some(LayoutStage::Planning);
+        router.install(&runtime);
+        ctx.call_id = "strict-missing-plan-pin".into();
+        assert!(matches!(
+            direct.execute(ctx.clone(), &arguments).await,
+            Err(Error::Denied("fixture layout pin unavailable"))
+        ));
+        // A plan pin is not a worker pin, and neither is durable custody.
+        // Each refusal must stop before the backend (where it would Fail).
+        for (key, refusal) in [
+            ("strict-missing-worker-pin", Some(LayoutStage::Worker)),
+            ("strict-missing-custody", None),
+        ] {
+            let mut router = ListRouterFixture::new(Vec::new(), None);
+            router.refuse_layout = refusal;
+            router.install(&runtime);
+            ctx.call_id = key.into();
+            let refused = direct
+                .execute(
+                    ctx.clone(),
+                    &json!({"command":arguments["command"], "background":true}),
+                )
+                .await
+                .unwrap();
+            let id = handoff_job_id(&refused.content);
+            wait_terminal(&runtime, &ctx, &format!("j:{id}")).await;
+            let snapshot = host.manager().runtime_snapshot(id).unwrap();
+            assert_eq!(snapshot.summary.unwrap().0, Primary::Skip);
+            assert!(!snapshot.journal_unknown);
+            assert!(host.manager().process_terminal(id, 1).unwrap().is_none());
         }
         assert!(!root.join("marker").exists());
         assert!(!root.join("graph-marker").exists());
@@ -5808,7 +5847,75 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct ListPause {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl ListPause {
+        fn park(&self, ctx: &ToolContext) -> Result<()> {
+            self.entered.notify_one();
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => Err(Error::Cancelled),
+                    _ = self.release.notified() => Ok(()),
+                }
+            })
+        }
+    }
+
+    struct MixedListDraft {
+        rows: Vec<(AgentJobListItem, Option<String>)>,
+        limit: usize,
+        producer: aw_agent_core::PrincipalId,
+        status_pause: Option<Arc<ListPause>>,
+    }
+
+    impl crate::agent_jobs::MixedRootDraft for MixedListDraft {
+        fn row(&self, index: usize) -> Option<aw_tools::jobs_list::MixedRoot<'_>> {
+            let (item, _) = self.rows.get(index)?;
+            Some(aw_tools::jobs_list::MixedRoot {
+                reference: &item.reference,
+                after_cursor: (index < self.limit).then_some(item.after_cursor.as_str()),
+                producer: item
+                    .reference
+                    .contains("/j:")
+                    .then_some(self.producer.as_str()),
+            })
+        }
+
+        fn agent_status(&self, ctx: &ToolContext, index: usize) -> Result<String> {
+            if let Some(pause) = &self.status_pause {
+                pause.park(ctx)?;
+            }
+            Ok(self.rows[index]
+                .1
+                .clone()
+                .expect("missing test Agent status"))
+        }
+
+        fn finish(
+            self: Box<Self>,
+            _: &ToolContext,
+            examined: usize,
+            hosts: &[AgentListHost],
+        ) -> Result<()> {
+            assert!(examined <= self.rows.len());
+            assert!(hosts.is_empty());
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LayoutStage {
+        Planning,
+        Worker,
+    }
+
     struct ListRouterFixture {
+        refuse_layout: Option<LayoutStage>,
         turn_list: Option<turn_list::Probe>,
         agent_tree: Option<Arc<AgentTreePager>>,
         tree: Option<Arc<TurnTreePager>>,
@@ -5821,10 +5928,9 @@ mod tests {
         statuses: Vec<AgentChildStatus>,
         lookahead_agent: Option<&'static str>,
         references: Vec<String>,
-        rows: std::collections::HashMap<String, ToolOutput>,
+        rows: std::collections::HashMap<String, String>,
         park: Option<&'static str>,
-        entered: tokio::sync::Notify,
-        release: tokio::sync::Notify,
+        root_pause: Option<Arc<ListPause>>,
     }
 
     impl ListRouterFixture {
@@ -5856,6 +5962,19 @@ mod tests {
                 items,
                 next_cursor: (end < self.references.len()).then(|| format!("list-after-{end}")),
             }
+        }
+
+        fn child_page(&self, request: AgentJobListRequest) -> Result<AgentChildrenPage> {
+            let grant = request.authority_fingerprint;
+            assert_ne!(grant, [0; 32]);
+            (self.on_children)(ListStage::Page)?;
+            Ok(AgentChildrenPage {
+                page: self.page(request),
+                statuses: self.statuses.clone(),
+                lookahead_agent: self.lookahead_agent.map(str::to_owned),
+                lookahead_finite: self.lookahead_finite.clone(),
+                proof: grant,
+            })
         }
 
         fn next_local_finite(&self, page: &AgentJobListPage) -> Option<String> {
@@ -5993,8 +6112,16 @@ mod tests {
             router
         }
 
+        fn hold_fixture_layout(&self, stage: LayoutStage) -> Result<Box<dyn Send>> {
+            if self.refuse_layout == Some(stage) {
+                return Err(Error::Denied("fixture layout pin unavailable"));
+            }
+            Ok(Box::new(())) // This fixture has no Store-owned root.
+        }
+
         fn new(rows: Vec<(String, Option<ToolOutput>)>, park: Option<&'static str>) -> Self {
             Self {
+                refuse_layout: None,
                 turn_list: None,
                 agent_tree: None,
                 tree: None,
@@ -6012,16 +6139,74 @@ mod tests {
                     .collect(),
                 rows: rows
                     .into_iter()
-                    .filter_map(|(reference, row)| row.map(|row| (reference, row)))
+                    .filter_map(|(reference, row)| row.map(|row| (reference, row.content)))
                     .collect(),
                 park,
-                entered: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
+                root_pause: matches!(park, Some("list" | "status")).then(Arc::default),
             }
         }
     }
 
+    impl crate::agent_jobs::MixedRootReader for ListRouterFixture {
+        fn prepare(
+            &self,
+            ctx: &ToolContext,
+            mut request: AgentJobListRequest,
+            writer: Option<u64>,
+        ) -> Result<Box<dyn crate::agent_jobs::MixedRootDraft>> {
+            assert_ne!(request.authority_fingerprint, [0; 32]);
+            assert_eq!(
+                writer,
+                ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
+            );
+            if self.park == Some("list") {
+                self.root_pause.as_ref().unwrap().park(ctx)?;
+            }
+            let limit = request.limit;
+            request.limit += 1;
+            let rows = self
+                .page(request)
+                .items
+                .into_iter()
+                .map(|item| {
+                    let status = self.rows.get(&item.reference).cloned();
+                    (item, status)
+                })
+                .collect();
+            Ok(Box::new(MixedListDraft {
+                rows,
+                limit,
+                producer: ctx.actor.clone(),
+                status_pause: self
+                    .root_pause
+                    .clone()
+                    .filter(|_| self.park == Some("status")),
+            }))
+        }
+    }
+
     impl crate::agent_jobs::AgentJobRouter for ListRouterFixture {
+        fn hold_native_tool_layout(
+            &self,
+            _: &ToolContext,
+            _: &std::path::Path,
+        ) -> Result<Box<dyn Send>> {
+            self.hold_fixture_layout(LayoutStage::Planning)
+        }
+
+        fn hold_native_finite_layout(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<Box<dyn Send>> {
+            self.hold_fixture_layout(LayoutStage::Worker)
+        }
+
+        fn mixed_root_reader(&self) -> Option<&dyn crate::agent_jobs::MixedRootReader> {
+            Some(self)
+        }
+
         fn prepare_turn_list(
             &self,
             ctx: &ToolContext,
@@ -6164,9 +6349,9 @@ mod tests {
                 writer,
                 ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
             );
-            let proof = self.finite_children_scope(ctx, p, grant)?;
+            (self.on_children)(ListStage::Row)?;
             crate::jobs_list::check_scan(ctx)?;
-            Ok(proof)
+            Ok([1; 32])
         }
 
         fn foreign_finite_children_scope(
@@ -6264,7 +6449,7 @@ mod tests {
                 .unwrap()
                 .replace((ListStage::Page, request.authority_fingerprint))
                 .is_none());
-            self.agent_children_page(ctx, request)
+            self.child_page(request)
         }
 
         fn foreign_turn_children_scope(
@@ -6289,25 +6474,6 @@ mod tests {
             Ok(grant)
         }
 
-        fn foreign_agent_children_page(
-            &self,
-            ctx: &ToolContext,
-            _: &AgentListHost,
-            request: crate::agent_jobs::AgentJobListRequest,
-        ) -> Result<AgentChildrenPage> {
-            self.agent_children_page(ctx, request)
-        }
-
-        fn foreign_agent_children_scope(
-            &self,
-            ctx: &ToolContext,
-            _: &AgentListHost,
-            grant: [u8; 32],
-            agents: &[&str],
-        ) -> Result<[u8; 32]> {
-            self.agent_children_scope(ctx, grant, agents)
-        }
-
         fn observed_agent_children_page(
             &self,
             ctx: &ToolContext,
@@ -6319,22 +6485,17 @@ mod tests {
                 writer,
                 ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
             );
-            match target {
-                Some(target) => self.foreign_agent_children_page(ctx, target, request),
-                None => {
-                    let mut page = self.agent_children_page(ctx, request)?;
-                    if page.lookahead_agent.is_none() {
-                        page.lookahead_finite = self.next_local_finite(&page.page);
-                    }
-                    Ok(page)
-                }
+            let mut page = self.child_page(request)?;
+            if target.is_none() && page.lookahead_agent.is_none() {
+                page.lookahead_finite = self.next_local_finite(&page.page);
             }
+            Ok(page)
         }
 
         fn observed_agent_children_scope(
             &self,
             ctx: &ToolContext,
-            target: Option<&AgentListHost>,
+            _: Option<&AgentListHost>,
             grant: [u8; 32],
             agents: &[&str],
             writer: Option<u64>,
@@ -6343,10 +6504,15 @@ mod tests {
                 writer,
                 ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
             );
-            match target {
-                Some(target) => self.foreign_agent_children_scope(ctx, target, grant, agents),
-                None => self.agent_children_scope(ctx, grant, agents),
+            if let Some(expected) = self.expected_agents {
+                assert_eq!(agents, expected);
             }
+            (self.on_children)(ListStage::Proof)?;
+            Ok(if self.park == Some("agent-changed") {
+                [0; 32]
+            } else {
+                grant
+            })
         }
 
         fn observed_turn_children_page(
@@ -6360,11 +6526,14 @@ mod tests {
                 writer,
                 ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
             );
-            let (page, proof) = self.turn_children_page(ctx, turn, request)?;
+            assert_eq!(turn, 7);
+            assert_ne!(request.authority_fingerprint, [0; 32]);
+            (self.on_children)(ListStage::Page)?;
+            let page = self.page(request);
             let lookahead_finite = self.next_local_finite(&page);
             Ok(AgentChildrenPage {
                 page,
-                proof,
+                proof: [1; 32],
                 statuses: Vec::new(),
                 lookahead_agent: None,
                 lookahead_finite,
@@ -6374,74 +6543,14 @@ mod tests {
         fn observed_turn_children_scope(
             &self,
             ctx: &ToolContext,
-            turn: u64,
-            grant: [u8; 32],
+            _: u64,
+            _: [u8; 32],
             writer: Option<u64>,
         ) -> Result<[u8; 32]> {
             assert_eq!(
                 writer,
                 ctx.live_step_gate.as_ref().map(|_| LIST_WRITER_EPOCH)
             );
-            self.turn_children_scope(ctx, turn, grant)
-        }
-
-        fn agent_children_page(
-            &self,
-            _: &ToolContext,
-            request: crate::agent_jobs::AgentJobListRequest,
-        ) -> Result<AgentChildrenPage> {
-            let grant = request.authority_fingerprint;
-            assert_ne!(grant, [0; 32]);
-            (self.on_children)(ListStage::Page)?;
-            Ok(AgentChildrenPage {
-                page: self.page(request),
-                statuses: self.statuses.clone(),
-                lookahead_agent: self.lookahead_agent.map(str::to_owned),
-                lookahead_finite: self.lookahead_finite.clone(),
-                proof: grant,
-            })
-        }
-
-        fn agent_children_scope(
-            &self,
-            _: &ToolContext,
-            grant: [u8; 32],
-            agents: &[&str],
-        ) -> Result<[u8; 32]> {
-            if let Some(expected) = self.expected_agents {
-                assert_eq!(agents, expected);
-            }
-            (self.on_children)(ListStage::Proof)?;
-            Ok(if self.park == Some("agent-changed") {
-                [0; 32]
-            } else {
-                grant
-            })
-        }
-
-        fn turn_children_page(
-            &self,
-            _: &ToolContext,
-            turn_id: u64,
-            request: crate::agent_jobs::AgentJobListRequest,
-        ) -> Result<(crate::agent_jobs::AgentJobListPage, [u8; 32])> {
-            assert_eq!(turn_id, 7);
-            assert_ne!(request.authority_fingerprint, [0; 32]);
-            (self.on_children)(ListStage::Page)?;
-            Ok((self.page(request), [1; 32]))
-        }
-
-        fn finite_children_scope(
-            &self,
-            _: &ToolContext,
-            _: &crate::job_host::FiniteJobProvenance,
-            _: [u8; 32],
-        ) -> Result<[u8; 32]> {
-            (self.on_children)(ListStage::Row)?;
-            Ok([1; 32])
-        }
-
-        fn turn_children_scope(&self, _: &ToolContext, _: u64, _: [u8; 32]) -> Result<[u8; 32]> {
             (self.on_children)(ListStage::Proof)?;
             Ok(if self.park == Some("turn-changed") {
                 [2; 32]
@@ -6450,33 +6559,12 @@ mod tests {
             })
         }
 
-        fn list<'a>(
-            &'a self,
-            _: &'a ToolContext,
-            request: crate::agent_jobs::AgentJobListRequest,
-        ) -> crate::agent_jobs::AgentJobListFuture<'a> {
-            Box::pin(async move {
-                assert_ne!(request.authority_fingerprint, [0; 32]);
-                if self.park == Some("list") {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-                Ok(Some(self.page(request)))
-            })
-        }
-
         fn get<'a>(
             &'a self,
             _: &'a ToolContext,
-            request: crate::agent_jobs::AgentJobGet,
+            _: crate::agent_jobs::AgentJobGet,
         ) -> crate::agent_jobs::AgentJobFuture<'a> {
-            Box::pin(async move {
-                if self.park == Some("get") {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-                Ok(self.rows.get(&request.reference).cloned())
-            })
+            Box::pin(async { panic!("List must use status from its own page draft") })
         }
 
         fn read<'a>(
@@ -6522,6 +6610,7 @@ mod tests {
             crate::LocalToolLimits::default(),
             crate::LocalToolConcurrency::default(),
             crate::job_runtime::JobRuntimeOptions {
+                root_path: Some(root.clone()),
                 agent_jobs: slot,
                 ..Default::default()
             },
@@ -7914,9 +8003,7 @@ mod tests {
         with_delegated_tree(LIST_TARGET, async |case| {
             let mut router = case.router();
             router.references = vec![LIST_CHILD.into(), TREE_TAIL.into()];
-            router
-                .rows
-                .insert(LIST_CHILD.into(), ToolOutput::text("agent open"));
+            router.rows.insert(LIST_CHILD.into(), "agent open".into());
             router
                 .statuses
                 .push(child_status(LIST_CHILD, AgentChildLifecycle::Open));
@@ -9015,6 +9102,8 @@ mod tests {
         let live = host.execution_ref(&id, None).unwrap().canonical();
         let retired = host.execution_ref(&gone, None).unwrap().canonical();
         host.manager().expire_terminal(&gone).unwrap();
+        // The same admitted writer must reach both the row and page proofs.
+        ctx.live_step_gate = Some(list_actor(&ctx).0);
         for (stage, retire) in [
             (ListStage::Page, false),
             (ListStage::Row, false),
@@ -9167,10 +9256,10 @@ mod tests {
 
         for (park, change) in [
             ("list", "grant"),
-            ("get", "grant"),
-            ("get", "namespace"),
+            ("status", "grant"),
+            ("status", "namespace"),
             ("list", "invocation"),
-            ("get", "causal"),
+            ("status", "causal"),
         ] {
             let router = Arc::new(ListRouterFixture::new(
                 vec![(
@@ -9179,6 +9268,7 @@ mod tests {
                 )],
                 Some(park),
             ));
+            let pause = router.root_pause.as_ref().unwrap();
             let (root, mut agent, runtime, mut ctx) = routed_list_fixture(router.clone());
             let first = InvocationScope {
                 session_id: "list-a".into(),
@@ -9222,7 +9312,7 @@ mod tests {
             tokio::select! {
                 biased;
                 result = &mut list => panic!("List must reach the parked {park} callback: {result:?}"),
-                _ = router.entered.notified() => {}
+                _ = pause.entered.notified() => {}
             }
             match change {
                 "grant" => {
@@ -9236,14 +9326,14 @@ mod tests {
                     agent
                         .permit_registered_host_tool(ctx.actor.clone(), "jobs_list")
                         .unwrap();
-                    router.release.notify_one();
+                    pause.release.notify_one();
                 }
                 "namespace" => {
                     runtime.close_owner(Some(&first)).await.unwrap();
                     runtime.replace_scope(Some(&first), Some(&second)).unwrap();
                     runtime.replace_scope(Some(&second), Some(&first)).unwrap();
                     assert!(!Arc::ptr_eq(&old_host, &runtime.host_for(&ctx).unwrap()));
-                    router.release.notify_one();
+                    pause.release.notify_one();
                 }
                 _ => cancellation.cancel(),
             }
@@ -9277,6 +9367,7 @@ mod tests {
             crate::LocalToolLimits::default(),
             crate::LocalToolConcurrency::default(),
             crate::job_runtime::JobRuntimeOptions {
+                root_path: Some(root.clone()),
                 agent_jobs: slot.clone(),
                 ..Default::default()
             },
@@ -9291,11 +9382,12 @@ mod tests {
                 .unwrap(),
         );
         ctx.result_budget_bytes = 4096;
+        ListRouterFixture::new(Vec::new(), None).install(&runtime);
         let oldest = settled_list_job(&runtime, &mut ctx, "list-later-finite-oldest").await;
         let older = settled_list_job(&runtime, &mut ctx, "list-later-finite-older").await;
         let host = runtime.host_for(&ctx).unwrap();
-        let older_ref = host.job_ref(&older, None).unwrap().to_string();
-        let oldest_ref = host.job_ref(&oldest, None).unwrap().to_string();
+        let older_ref = host.execution_ref(&older, None).unwrap().canonical();
+        let oldest_ref = host.execution_ref(&oldest, None).unwrap().canonical();
         let compact_ref = "/d:0/i:0/p:0/a:compact";
         let compact = format!("{compact_ref} idle");
         // One mixed exposure page can contain a short Agent status followed by
@@ -9368,7 +9460,7 @@ mod tests {
                 .lines()
                 .map(|line| line.split_whitespace().next().unwrap())
                 .collect::<Vec<_>>(),
-            [older_ref.as_str(), oldest_ref.as_str()],
+            [format!("j:{older}"), format!("j:{oldest}")],
             "larger-budget continuation must return every unconsumed finite root once"
         );
         assert!(continued
@@ -9392,15 +9484,27 @@ mod tests {
         let small_ref = "/d:0/i:0/p:0/a:small";
         let large = format!("{large_ref} status={}", "x".repeat(600));
         let small = format!("{small_ref} idle");
-        let router = Arc::new(ListRouterFixture::new(
+        let (root, _agent, runtime, mut ctx) =
+            routed_list_fixture(Arc::new(ListRouterFixture::new(Vec::new(), None)));
+        let host = runtime.host_for(&ctx).unwrap();
+        let prepared = host
+            .prepare(&ctx, &json!({"ops":[["read",{"path":"a.txt"}]]}))
+            .unwrap();
+        let gone = host.admit_exposed(prepared).unwrap();
+        host.run_graph(&ctx, &gone, CancellationToken::new())
+            .await
+            .unwrap();
+        let retired = host.execution_ref(&gone, None).unwrap().canonical();
+        host.manager().expire_terminal(&gone).unwrap();
+        ListRouterFixture::new(
             vec![
-                ("j:unavailable".into(), None),
+                (retired, None),
                 (large_ref.into(), Some(ToolOutput::text(large.clone()))),
                 (small_ref.into(), Some(ToolOutput::text(small.clone()))),
             ],
             None,
-        ));
-        let (root, _agent, runtime, mut ctx) = routed_list_fixture(router);
+        )
+        .install(&runtime);
         ctx.result_budget_bytes = 512;
         let first = runtime
             .list_jobs(

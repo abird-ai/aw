@@ -248,41 +248,53 @@ fn mixed_job_exposure_positions_interleave_agents_and_finite_jobs_without_duplic
             .unwrap()
     };
     let pager = JobRootPager::new("generation-a".into()).unwrap();
+    let owner = turn_children_owner(&first);
+    let cancel = CancellationToken::new();
     let fixed = |cursor| {
-        pager
-            .page(
+        let draft = pager
+            .prepare_root_page(
                 &store,
                 &actor,
-                &first,
-                aw_tools::jobs_list::JobListRequest {
-                    cursor,
-                    limit: 1,
-                    authority_fingerprint: [1; 32],
-                },
+                &owner,
+                turn_children_request(1, cursor),
+                None,
+                &cancel,
             )
-            .unwrap()
+            .unwrap();
+        let row = draft.row(0).unwrap();
+        let reference = row.reference.to_owned();
+        let more = draft.row(1).is_some();
+        let next = more.then(|| row.after_cursor.unwrap().to_owned());
+        pager
+            .finish_root_page(
+                &store,
+                &actor,
+                &owner,
+                draft,
+                1 + usize::from(more),
+                &[],
+                &cancel,
+            )
+            .unwrap();
+        (reference, next)
     };
     let boundary = live(None)[0].position;
     assert_eq!(boundary, second_position);
-    let cursor = fixed(None).next_cursor.unwrap();
+    let cursor = fixed(None).1.unwrap();
 
     let published = store
         .finite_job_exposure_publish(&actor, &first, "generation-a", &finite_ref)
         .unwrap();
     assert_eq!(published.state, FiniteExposureState::Published);
     assert_eq!(live(Some(boundary))[0].canonical_ref, finite_ref);
-    let resumed = fixed(Some(cursor));
-    assert_eq!(resumed.items[0].reference, first_agent_ref);
-    assert!(resumed.next_cursor.is_none());
+    assert_eq!(fixed(Some(cursor)), (first_agent_ref.clone(), None));
     // The original cut excluded this delayed publication. A fresh traversal
     // must put it *ahead* of the Agent created after its reservation.
-    let newest = fixed(None);
-    assert_eq!(newest.items[0].reference, finite_ref);
-    let middle = fixed(newest.next_cursor);
-    assert_eq!(middle.items[0].reference, live(None)[0].canonical_ref);
-    let oldest = fixed(middle.next_cursor);
-    assert_eq!(oldest.items[0].reference, first_agent_ref);
-    assert!(oldest.next_cursor.is_none());
+    let (newest, next) = fixed(None);
+    assert_eq!(newest, finite_ref);
+    let (middle, next) = fixed(Some(next.unwrap()));
+    assert_eq!(middle, live(None)[0].canonical_ref);
+    assert_eq!(fixed(Some(next.unwrap())), (first_agent_ref.clone(), None));
     assert_eq!(
         published.position, reserved.position,
         "publication must retain its pre-effect reservation position"
@@ -1184,7 +1196,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
             SubagentMode::Foreground,
         )
         .unwrap();
-    let (second, second_child, _) = store
+    let (second, _, _) = store
         .create_subagent_session(
             &actor,
             &parent.id,
@@ -1203,13 +1215,6 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .unwrap();
     store.mark_subagent_running(&actor, &first.id).unwrap();
     assert!(store.mark_subagent_running(&actor, &second.id).is_err());
-    let ticket = format!("jc_{}", "a".repeat(64));
-    store
-        .reserve_delegation_continuation(&actor, &first_child.id, &ticket)
-        .unwrap();
-    store
-        .claim_delegation_continuation(&actor, &first_child.id, &ticket, 2)
-        .unwrap();
 
     let (_, journal) = store
         .activate(&actor, &first_child.id, &first_branch.id)
@@ -1323,15 +1328,6 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         .settle_subagent(&actor, &first.id, "cancelled", None)
         .unwrap();
     store.mark_subagent_running(&actor, &second.id).unwrap();
-    assert!(
-        !store
-            .consume_delegation_continuation_for_turn(&actor, &second_child.id, 2)
-            .unwrap(),
-        "Turn 2 on a sibling cannot consume the first child's ticket"
-    );
-    assert!(store
-        .claim_delegation_continuation(&actor, &second_child.id, &ticket, 2)
-        .is_err());
     store
         .settle_subagent(&actor, &second.id, "completed", None)
         .unwrap();
@@ -3231,11 +3227,13 @@ async fn agent_children_interleave_original_publications_and_recheck_exact_views
         "status is live, not authority"
     );
     assert!(pager
-        .page(
+        .prepare_root_page(
             &store,
             &viewer,
-            &origin,
-            turn_children_request(1, Some(after_first.clone()))
+            &owner,
+            turn_children_request(1, Some(after_first.clone())),
+            None,
+            &live,
         )
         .is_err());
     assert!(pager
@@ -3402,15 +3400,18 @@ fn routed_agent_children_bind_both_exact_views_route_and_restore() {
 
     // Neither form of current-only continuation can cross the routing boundary.
     let root = |cursor| {
-        pager.page(
+        pager.prepare_root_page(
             &store,
             &viewer,
-            &caller_info,
+            &caller,
             turn_children_request(1, cursor),
+            None,
+            &cancel,
         )
     };
     assert!(matches!(root(after()), Err(Error::Denied(_))));
-    let root_cursor = root(None).unwrap().items[0].after_cursor.clone();
+    let draft = root(None).unwrap();
+    let root_cursor = draft.row(0).unwrap().after_cursor.unwrap().to_owned();
     assert!(page(&caller, &target, route, Some(root_cursor)).is_err());
     for agent in [&caller, &target] {
         let own = |cursor| {
@@ -4757,8 +4758,13 @@ mod agent_tree_tests {
         else {
             panic!("expected initial Event");
         };
+        let rule = store
+            .event_wake_rules(owner, origin, None, 1)
+            .unwrap()
+            .remove(0);
+        let (_, startup) = store.select_local_agent(owner, origin, None).unwrap();
         let inputs = store
-            .event_subscription_deliver(origin, subject.as_str(), 16)
+            .deliver_event_wake_window(&rule, 16, startup.writer_epoch())
             .unwrap()
             .ready_inputs;
         assert_eq!(inputs.len(), 1);
@@ -6724,7 +6730,6 @@ fn restored_handler_lag_survives_disable_and_reopen_until_explicit_rebaseline() 
 #[test]
 fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
     use aw_store_api::SessionBackend as _;
-    use aw_tools::jobs_list::JobListRequest;
 
     let temp = Temp::new();
     let store = SessionStore::open(&temp.0).unwrap();
@@ -6734,35 +6739,41 @@ fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
     let origin = store
         .agent_binding(&actor, &session.id, &branch.id)
         .unwrap();
+    let caller = turn_children_owner(&origin);
     let pager = JobRootPager::new("restore-fixture".into()).unwrap();
-    let page = |caller: &PrincipalId, cursor| {
-        pager.page(
+    let cancel = CancellationToken::new();
+    let prepare = |viewer: &PrincipalId, cursor| {
+        pager.prepare_root_page(
             &store,
-            caller,
-            &origin,
-            JobListRequest {
-                cursor,
-                limit: 1,
-                authority_fingerprint: [1; 32],
-            },
+            viewer,
+            &caller,
+            turn_children_request(1, cursor),
+            None,
+            &cancel,
         )
+    };
+    let finish = |viewer, draft, examined| {
+        pager.finish_root_page(&store, viewer, &caller, draft, examined, &[], &cancel)
     };
     let backup = temp.0.join("snapshot.sqlite3");
     store.backup(&backup).unwrap();
-    let cursor = page(&actor, None).unwrap().next_cursor.unwrap();
-    let older = page(&actor, Some(cursor.clone())).unwrap().items[0]
-        .reference
-        .clone();
+    let first = prepare(&actor, None).unwrap();
+    let cursor = first.row(0).unwrap().after_cursor.unwrap().to_owned();
+    finish(&actor, first, 2).unwrap();
+    let second = prepare(&actor, Some(cursor.clone())).unwrap();
+    let older = second.row(0).unwrap().reference.to_owned();
     store.restore_backup(&backup).unwrap();
+    assert!(matches!(finish(&actor, second, 1), Err(Error::Denied(_))));
     assert!(matches!(
-        page(&actor, Some(cursor)),
-        Err(aw_agent_core::Error::Denied(_))
+        prepare(&actor, Some(cursor)),
+        Err(Error::Denied(_))
     ));
-    let current = page(&actor, None).unwrap().next_cursor.unwrap();
-    assert_eq!(
-        page(&actor, Some(current)).unwrap().items[0].reference,
-        older
-    );
+    let first = prepare(&actor, None).unwrap();
+    let current = first.row(0).unwrap().after_cursor.unwrap().to_owned();
+    finish(&actor, first, 2).unwrap();
+    let second = prepare(&actor, Some(current)).unwrap();
+    assert_eq!(second.row(0).unwrap().reference, older);
+    finish(&actor, second, 1).unwrap();
 
     let viewer = PrincipalId::new("internal:fixture:root-viewer").unwrap();
     let set_view = |session: &str, branch: &str, rights| {
@@ -6790,17 +6801,19 @@ fn mixed_root_cursor_rechecks_restore_generation_and_live_view_rights() {
     };
     let before = Some(live(None)[0].position);
     assert_eq!(live(before)[0].canonical_ref, older);
-    let cursor = page(&viewer, None).unwrap().next_cursor.unwrap();
-    assert_eq!(
-        page(&viewer, Some(cursor.clone())).unwrap().items[0].reference,
-        older
-    );
+    let first = prepare(&viewer, None).unwrap();
+    let cursor = first.row(0).unwrap().after_cursor.unwrap().to_owned();
+    assert_eq!(first.row(1).unwrap().reference, older);
+    // View can select candidates, but does not authorize full status on open Agents.
+    assert!(matches!(finish(&viewer, first, 2), Err(Error::Denied(_))));
     set_view(
         &peer.id,
         &peer_branch.id,
         SessionParticipationPermissions::default(),
     );
-    assert!(page(&viewer, Some(cursor)).unwrap().items.is_empty());
+    let empty = prepare(&viewer, Some(cursor)).unwrap();
+    assert!(empty.row(0).is_none());
+    finish(&viewer, empty, 0).unwrap();
     assert!(live(before).is_empty());
 }
 
@@ -11417,6 +11430,16 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
             priority: 0,
         },
     )?;
+    let (_, pending, original_metadata) = store
+        .host_send_receipt_by_id(&caller, origin, send.request_id(), None)?
+        .unwrap();
+    assert_eq!(pending.state, QueueState::Pending);
+    assert_eq!(
+        original_metadata.created_at,
+        original_metadata.last_updated_at
+    );
+    assert_eq!(original_metadata.created_at.len(), 27);
+    assert!(original_metadata.created_at.ends_with('Z'));
     let receiver = "r9g1a2g1";
     let queue = store
         .actor_queue_claim_next(owner, &s.id, &b.id, "local", receiver, epoch)?
@@ -11434,9 +11457,12 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
         )
     };
     let id = member.submission.request_id.clone();
-    let (_, _, metadata) = store
+    let (_, current, metadata) = store
         .host_send_receipt_by_id(&caller, origin, &id, None)?
         .unwrap();
+    assert_eq!(current, ActorQueueView::from(&queue.fact));
+    assert_eq!(metadata.created_at, original_metadata.created_at);
+    assert_eq!(metadata.proof, original_metadata.proof);
     let task = |turn: &aw_control::TurnRef, key: &str, proof: &str| {
         store.agent_cancel_prepare_for_send(
             &caller,

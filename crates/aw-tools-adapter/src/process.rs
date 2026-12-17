@@ -641,6 +641,7 @@ impl ProcessReceiptBinding {
 
 pub struct ProcessReceipt {
     binding: Option<ProcessReceiptBinding>,
+    closed_scope_empty: bool,
     /// One factual Process terminal truth. Outcome/status are projections.
     pub terminal: ProcessTerminal,
     pub output: ProcessSnapshot,
@@ -656,6 +657,7 @@ impl ProcessReceipt {
     ) -> Self {
         Self {
             binding,
+            closed_scope_empty: result.closed_scope_empty(),
             terminal: result.terminal,
             output: result.output,
             spools,
@@ -681,6 +683,12 @@ impl ProcessReceipt {
             RunnerExit::Signal(signal) => Outcome::ExitedBySignal(signal),
             RunnerExit::Unknown => Outcome::Unknown,
         }
+    }
+
+    /// Positive release evidence from the private closed-scope backend.
+    /// An exited leader or a negative Unix group scan is insufficient.
+    pub(crate) fn closed_scope_quiescent(&self) -> bool {
+        self.closed_scope_empty
     }
 
     pub fn output_complete(&self) -> bool {
@@ -855,6 +863,10 @@ impl<P> PreparedPipeLaunch<P> {
         Ok(self)
     }
 
+    pub(crate) fn containment(&self) -> ContainmentRequirement {
+        self.containment
+    }
+
     /// Transfer additional live authority/capability custody with this launch.
     pub fn with_custody<A>(self, authority: A) -> PreparedPipeLaunch<(P, A)> {
         PreparedPipeLaunch {
@@ -876,15 +888,7 @@ pub enum PipeLaunchFailure {
 
 impl PipeLaunchFailure {
     fn from_runtime(error: aw_process::Error) -> Self {
-        let not_started = matches!(
-            error,
-            aw_process::Error::Io(_)
-                | aw_process::Error::Limit(_)
-                | aw_process::Error::ContainmentUnavailable
-                | aw_process::Error::DeniedBeforeSpawn
-                | aw_process::Error::CancelledBeforeSpawn
-                | aw_process::Error::TimedOutBeforeSpawn
-        );
+        let not_started = error.proves_no_start();
         let error = map_process_error(error);
         if not_started {
             Self::NotStarted(error)
@@ -2311,15 +2315,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn prepared_launches_preserve_required_containment_through_custody() {
-        let launch = || {
+        let missing_command = || {
             PreparedPipeLaunch::from_trusted_command(
                 std::process::Command::new("/definitely/not/an/aw-process-command"),
                 false,
                 (),
             )
-            .requiring_containment(ContainmentRequirement::ClosedDescendants)
-            .with_custody(())
-            .requiring_containment(ContainmentRequirement::BestAvailable)
+        };
+        let launch = || {
+            missing_command()
+                .requiring_containment(ContainmentRequirement::ClosedDescendants)
+                .with_custody(())
+                .requiring_containment(ContainmentRequirement::BestAvailable)
         };
         let deadline = Instant::now() + Duration::from_secs(3);
         let result =
@@ -2343,6 +2350,16 @@ mod tests {
             Err(PipeLaunchFailure::NotStarted(crate::Error::Denied(
                 "required closed descendant containment is unavailable"
             )))
+        ));
+
+        // An opaque Tokio spawn I/O error cannot carry release evidence,
+        // even when this fixture knows the program was absent.
+        let result =
+            PipeProcess::spawn_prepared_until(missing_command(), deadline, || false, pending())
+                .await;
+        assert!(matches!(
+            result,
+            Err(PipeLaunchFailure::Unknown(crate::Error::Io(_)))
         ));
     }
 

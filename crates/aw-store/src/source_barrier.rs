@@ -9,6 +9,7 @@ use crate::{
 use aw_agent_core::{validate_source_set_hard_limit, DriverKey, SourceAnchor, SourceBinding};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// Canonical, deduplicated mutation scopes of a complete selected SourceSet.
 /// Names, checkout paths, access maxima and artifact schema versions do not
@@ -101,8 +102,19 @@ impl SourceMutationSet {
 
     /// First-source construction must fence the old ambient layout too.
     /// These are coordination scopes, not additional named source slots.
-    pub(crate) fn with_layout(mut self, root: &str, cwd: &str) -> Self {
-        self.scopes.extend(layout_scopes(root, cwd));
+    pub(crate) fn with_layout(self, root: &str, cwd: &str) -> Self {
+        self.extend_layout(layout_scopes(root, cwd))
+    }
+
+    pub(crate) fn with_layout_reservation(self, layout: Option<&LayoutReservation>) -> Self {
+        match layout {
+            Some(layout) => self.extend_layout(layout.0.iter().cloned()),
+            None => self,
+        }
+    }
+
+    fn extend_layout(mut self, scopes: impl IntoIterator<Item = String>) -> Self {
+        self.scopes.extend(scopes);
         self.scopes.sort_unstable();
         self.scopes.dedup();
         self
@@ -112,7 +124,7 @@ impl SourceMutationSet {
         if self.scopes.is_empty() {
             return Ok(());
         }
-        coordination::require_unleased_sources_in(tx, &self.scopes)
+        coordination::require_unleased_sources_in(tx, &self.scopes, None)
     }
 }
 
@@ -246,14 +258,14 @@ fn independent_construction_in(
     {
         return Ok(None);
     }
-    // Match every source, including any extra scopes held by an attachment.
+    // Match the complete original claim, including any layout scopes.
     if let Some(boundary) = &receipt.capture_boundary {
         boundary.mutation_set().map(Some)
     } else if let Some(boundary) = &receipt.sandbox_boundary {
-        boundary.input().mutation_set().map(Some)
+        boundary.mutation_set().map(Some)
     } else if let Some(boundary) = &receipt.restore_boundary {
         let anchors = boundary.materialization_sources_in(c, &receipt)?;
-        SourceMutationSet::from_anchors(&anchors.anchors).map(Some)
+        boundary.mutation_set(&anchors).map(Some)
     } else if let crate::construction_receipt::ConstructionCandidate::SandboxAttachment {
         sandbox,
         boundary,
@@ -266,24 +278,115 @@ fn independent_construction_in(
     }
 }
 
-// Separate namespace from driver/source hashes; exact Store-known paths.
-// Physical aliases and ancestry still require an independent host fence.
+const LAYOUT_SCOPE_PREFIX: &str = "source-mutation:layout:";
+
+// Store-known paths use a separate namespace from driver/source identity.
+fn layout_scope(path: &str) -> String {
+    format!("{LAYOUT_SCOPE_PREFIX}{:x}", Sha256::digest(path.as_bytes()))
+}
+
 fn layout_scopes(root: &str, cwd: &str) -> Vec<String> {
-    let scope = |path: &str| {
-        format!(
-            "{SOURCE_MUTATION_SCOPE_PREFIX}layout:{:x}",
-            Sha256::digest(path.as_bytes())
-        )
-    };
-    let mut scopes = vec![scope(root)];
-    if cwd != root {
-        scopes.push(scope(cwd));
+    if root == cwd {
+        vec![layout_scope(root)]
+    } else {
+        vec![layout_scope(root), layout_scope(cwd)]
     }
-    scopes
+}
+
+fn lexical_layout_path(path: &str) -> Cow<'_, str> {
+    #[cfg(unix)]
+    if path != "/"
+        && path
+            .strip_prefix('/')
+            .is_some_and(|tail| tail.split('/').any(|part| part.is_empty() || part == "."))
+    {
+        // Match Unix Path equality without resolving links or collapsing `..`.
+        let normalized: std::path::PathBuf = std::path::Path::new(path).components().collect();
+        return Cow::Owned(
+            normalized
+                .into_os_string()
+                .into_string()
+                .expect("UTF-8 components"),
+        );
+    }
+    Cow::Borrowed(path)
+}
+
+/// Persist the original claim keys, not private paths or external proof.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct LayoutReservation(Vec<String>);
+
+impl LayoutReservation {
+    fn paths(binding: &crate::SessionBinding) -> Result<(&str, &str)> {
+        match (
+            binding.tool_root.to_str(),
+            binding.working_directory.to_str(),
+        ) {
+            (Some(root), Some(cwd)) => Ok((root, cwd)),
+            _ => Err(Error::Config("Sandbox layout must be UTF-8".into())),
+        }
+    }
+
+    pub(crate) fn from_binding(binding: &crate::SessionBinding) -> Result<Self> {
+        let (root, cwd) = Self::paths(binding)?;
+        Ok(Self::from_paths(root, cwd))
+    }
+
+    pub(crate) fn from_paths(root: &str, cwd: &str) -> Self {
+        Self(layout_scopes(
+            &lexical_layout_path(root),
+            &lexical_layout_path(cwd),
+        ))
+    }
+
+    /// The owner separately verifies the exact immutable binding digest.
+    /// A prior claim may have retained the raw paths' keys, not lexical keys.
+    pub(crate) fn matches_binding(&self, binding: &crate::SessionBinding) -> Result<bool> {
+        let (root, cwd) = Self::paths(binding)?;
+        Ok(self.matches_paths(root, cwd))
+    }
+
+    pub(crate) fn matches_paths(&self, root: &str, cwd: &str) -> bool {
+        *self == Self::from_paths(root, cwd) || self.0 == layout_scopes(root, cwd)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=2).contains(&self.0.len())
+            || self.0.first() == self.0.get(1)
+            || !self.0.iter().all(|scope| {
+                scope
+                    .strip_prefix(LAYOUT_SCOPE_PREFIX)
+                    .is_some_and(aw_agent_core::context::valid_digest)
+            })
+        {
+            return Err(Error::Storage("invalid construction layout reservation"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn require_unleased_layout_in(c: &Connection, root: &str, cwd: &str) -> Result<()> {
-    coordination::require_unleased_sources_in(c, &layout_scopes(root, cwd))
+    require_unleased_layout_for_in(c, root, cwd, None)
+}
+
+pub(crate) fn require_unleased_layout_for_in(
+    c: &Connection,
+    root: &str,
+    cwd: &str,
+    own_preparation: Option<&str>,
+) -> Result<()> {
+    let mut scopes = layout_scopes(root, cwd);
+    let (lex_root, lex_cwd) = (lexical_layout_path(root), lexical_layout_path(cwd));
+    // Older claims still own their original spelling. Check both forms;
+    // only the persisted set can be recovered or settled.
+    if lex_root != root && lex_root != cwd {
+        scopes.push(layout_scope(&lex_root));
+    }
+    if lex_cwd != cwd && lex_cwd != root && lex_cwd != lex_root {
+        scopes.push(layout_scope(&lex_cwd));
+    }
+    coordination::require_unleased_sources_in(c, &scopes, own_preparation)
 }
 
 /// Outcome of a *trusted* owner's source-operation settlement. Unknown is
@@ -628,16 +731,39 @@ mod tests {
             .unwrap();
 
         // The existing real Sandbox publication path shares this exclusion.
+        let destination = |path: &str| crate::SessionBinding {
+            working_directory: PathBuf::from(path),
+            tool_root: PathBuf::from(path),
+            ..layout.clone()
+        };
+        #[cfg(unix)]
+        {
+            let path = "/private/prepared/.";
+            let legacy = LayoutReservation(layout_scopes(path, path));
+            assert!(legacy.matches_binding(&destination(path)).unwrap());
+            let original = independent.clone().with_layout_reservation(Some(&legacy));
+            let claim = store
+                .acquire_source_mutation_barrier(&original, "legacy-layout")
+                .unwrap();
+            assert!(matches!(
+                store.create(&actor, "reserved legacy spelling", destination(path)),
+                Err(Error::Conflict(
+                    "source mutation is active or requires reconciliation"
+                ))
+            ));
+            claim.settle(SourceMutationOutcome::Settled).unwrap();
+        }
+        let unused = destination("/source-publication");
         assert!(store
             .sandbox_create_fresh_with_sources(
                 &actor,
                 &project,
-                &layout,
+                &unused,
                 std::slice::from_ref(&alias)
             )
             .is_err());
         store
-            .sandbox_create_fresh_with_sources(&actor, &project, &layout, std::slice::from_ref(&c))
+            .sandbox_create_fresh_with_sources(&actor, &project, &unused, std::slice::from_ref(&c))
             .unwrap();
         assert!(store
             .acquire_local_maintenance_lease("backup", Duration::from_secs(30))
@@ -712,7 +838,12 @@ mod tests {
             .acquire_source_mutation_barrier(&independent, "restart-independent")
             .is_err());
         assert!(reopened
-            .sandbox_create_fresh_with_sources(&actor, &project, &layout, &[a])
+            .sandbox_create_fresh_with_sources(
+                &actor,
+                &project,
+                &destination("/post-restart"),
+                &[a]
+            )
             .is_err());
         let connection = reopened.connection().unwrap();
         let count: i64 = connection.query_row(

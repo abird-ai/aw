@@ -14,6 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
 
 const STORE_SCHEMA_VERSION: i64 = 45;
+const DELIVERY_CUTOVER_SCHEMA_VERSION: i64 = 54;
 const MAX_EVENTS_PER_TRANSITION: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -59,7 +60,8 @@ pub(crate) fn emit_custom_event(
             "DL-200 Event emission requires an existing Store transaction",
         ));
     }
-    if !schema_active(connection)? {
+    let schema_version = schema_version(connection)?;
+    if schema_version < STORE_SCHEMA_VERSION {
         return Err(Error::Storage("custom Event schema is not active"));
     }
     if turn == Some(0) || !name.starts_with('#') {
@@ -90,7 +92,13 @@ pub(crate) fn emit_custom_event(
         }
     }
 
-    let event_rev = reserve_revision(connection, source_ref, None)?;
+    let event_rev = reserve_revision(connection, source_ref, schema_version)?;
+    #[cfg(test)]
+    if schema_version < DELIVERY_CUTOVER_SCHEMA_VERSION {
+        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
+            connection, source_ref, event_rev,
+        )?;
+    }
     let causal = event_causal::descendant_event_scope(connection, source_ref, turn, actor)?;
     if let event_causal::DescendantEventScope::Exhausted { root } = causal {
         return Ok(CustomEventEmitOutcome::CausalExhausted { event_rev, root });
@@ -191,7 +199,7 @@ pub(crate) fn seed_legacy_sources(connection: &Connection) -> Result<()> {
 pub(crate) fn next_event_revision(connection: &Connection, source_ref: &str) -> Result<u64> {
     EventSubject::from_resource_ref(source_ref, "changed")
         .map_err(|_| Error::Storage("Event source ref is not canonical"))?;
-    if !schema_active(connection)? {
+    if schema_version(connection)? < STORE_SCHEMA_VERSION {
         return Ok(1);
     }
     db(connection.query_row(
@@ -233,26 +241,8 @@ pub(crate) fn emit_changed<'a>(
             name: "changed",
             data: Some(data),
         }],
-        None,
     )?;
     Ok(())
-}
-
-pub(crate) fn emit_system_events(
-    connection: &Connection,
-    source_ref: &str,
-    actor: &PrincipalId,
-    turn: Option<u64>,
-    events: &[SystemEvent<'_>],
-    expected_revision: Option<u64>,
-) -> Result<Option<u64>> {
-    emit_from(
-        connection,
-        source_ref,
-        SystemOrigin::Source(actor, turn),
-        events,
-        expected_revision,
-    )
 }
 
 pub(crate) fn emit_from(
@@ -260,7 +250,41 @@ pub(crate) fn emit_from(
     source_ref: &str,
     origin: SystemOrigin<'_>,
     events: &[SystemEvent<'_>],
-    expected_revision: Option<u64>,
+) -> Result<Option<u64>> {
+    let emitted = emit_system_events(connection, source_ref, origin, events)?;
+    #[cfg(test)]
+    if let Some(revision) = emitted {
+        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
+            connection, source_ref, revision,
+        )?;
+    }
+    Ok(emitted)
+}
+
+/// v53 fixture: the legacy book has already advanced. Verify alignment
+/// without advancing it again. Native publishers never take a legacy revision.
+#[cfg(test)]
+pub(crate) fn emit_from_legacy_fixture(
+    connection: &Connection,
+    source_ref: &str,
+    origin: SystemOrigin<'_>,
+    events: &[SystemEvent<'_>],
+    expected_revision: u64,
+) -> Result<Option<u64>> {
+    let emitted = emit_system_events(connection, source_ref, origin, events)?;
+    if emitted.is_some_and(|revision| revision != expected_revision) {
+        return Err(Error::Storage(
+            "legacy and DL-200 Event source revisions diverged",
+        ));
+    }
+    Ok(emitted)
+}
+
+fn emit_system_events(
+    connection: &Connection,
+    source_ref: &str,
+    origin: SystemOrigin<'_>,
+    events: &[SystemEvent<'_>],
 ) -> Result<Option<u64>> {
     if events.is_empty() {
         return Ok(None);
@@ -273,7 +297,8 @@ pub(crate) fn emit_from(
             "DL-200 Event emission requires an existing Store transaction",
         ));
     }
-    if !schema_active(connection)? {
+    let schema_version = schema_version(connection)?;
+    if schema_version < STORE_SCHEMA_VERSION {
         return Ok(None);
     }
     if matches!(origin, SystemOrigin::Source(_, Some(0))) {
@@ -298,7 +323,7 @@ pub(crate) fn emit_from(
         }
     }
 
-    let event_rev = reserve_revision(connection, source_ref, expected_revision)?;
+    let event_rev = reserve_revision(connection, source_ref, schema_version)?;
     let (actor, turn, causal) = match origin {
         SystemOrigin::Source(actor, turn) => (
             Some(actor),
@@ -370,7 +395,7 @@ pub(crate) fn legacy_delivery_admission_open(
     source_ref: &str,
 ) -> Result<bool> {
     let version: i64 = db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    if version >= 54 {
+    if version >= DELIVERY_CUTOVER_SCHEMA_VERSION {
         return Ok(false);
     }
     Ok(delivery_cutover_revision(connection, source_ref)?.is_none())
@@ -431,56 +456,37 @@ pub(crate) fn cutover_delivery_in(
     Ok(next_event_rev)
 }
 
-fn schema_active(connection: &Connection) -> Result<bool> {
-    let version: i64 = db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    Ok(version >= STORE_SCHEMA_VERSION)
+fn schema_version(connection: &Connection) -> Result<i64> {
+    db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))
 }
 
-fn reserve_revision(
-    connection: &Connection,
-    source_ref: &str,
-    expected_revision: Option<u64>,
-) -> Result<u64> {
-    EventSubject::from_resource_ref(source_ref, "changed")
-        .map_err(|_| Error::Storage("Event source ref is not canonical"))?;
-    let version: i64 = db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    let born_cutover = (version >= 54).then_some(1u64);
-    db(connection.execute(
-        "INSERT OR IGNORE INTO event_sources_current(
-             source_ref,next_event_rev,delivery_cutover_rev,updated_at
-         ) VALUES(?1,1,?2,?3)",
-        params![source_ref, born_cutover, now()],
+// Caller validated the source as part of its Event subject and holds the
+// publication transaction. Only a newly born source gets a new cutover fence.
+fn reserve_revision(connection: &Connection, source_ref: &str, version: i64) -> Result<u64> {
+    let born_cutover = (version >= DELIVERY_CUTOVER_SCHEMA_VERSION).then_some(1u64);
+    let mut statement = db(connection.prepare_cached(
+        "INSERT INTO event_sources_current(source_ref,next_event_rev,delivery_cutover_rev,updated_at)
+         VALUES(?1,2,?2,?3)
+         ON CONFLICT(source_ref) DO UPDATE SET next_event_rev=next_event_rev+1,updated_at=excluded.updated_at
+         WHERE next_event_rev>=1 AND next_event_rev<?4 AND typeof(next_event_rev)='integer'
+         RETURNING next_event_rev-1",
     ))?;
-    let current: u64 = db(connection.query_row(
+    let allocated = db(statement
+        .query_row(params![source_ref, born_cutover, now(), i64::MAX], |row| {
+            row.get(0)
+        })
+        .optional())?;
+    if let Some(revision) = allocated {
+        return Ok(revision);
+    }
+    let current: i64 = db(connection.query_row(
         "SELECT next_event_rev FROM event_sources_current WHERE source_ref=?1",
         [source_ref],
         |row| row.get(0),
     ))?;
-    if expected_revision.is_some_and(|expected| expected != current) {
-        return Err(Error::Storage(
-            "legacy and DL-200 Event source revisions diverged",
-        ));
+    if current == i64::MAX {
+        Err(Error::Limit("Event source revision exhausted"))
+    } else {
+        Err(Error::Storage("invalid Event source revision"))
     }
-    let next = current
-        .checked_add(1)
-        .filter(|value| i64::try_from(*value).is_ok())
-        .ok_or(Error::Limit("Event source revision exhausted"))?;
-    let changed = db(connection.execute(
-        "UPDATE event_sources_current
-         SET next_event_rev=?1,updated_at=?2
-         WHERE source_ref=?3 AND next_event_rev=?4",
-        params![next, now(), source_ref, current],
-    ))?;
-    if changed != 1 {
-        return Err(Error::Conflict(
-            "Event source revision changed concurrently",
-        ));
-    }
-    #[cfg(test)]
-    if version < 54 && expected_revision.is_none() {
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            connection, source_ref, current,
-        )?;
-    }
-    Ok(current)
 }

@@ -4,7 +4,7 @@
 use super::{agent_project_and_layout, snapshot_with_sources, SandboxEffectAuthority};
 use crate::{
     agent_owner::{self, AgentKey},
-    db, principal_is_session_owner, source_barrier,
+    db, principal_is_session_owner,
     store_scope::StoreScope,
     workspace_writer, Error, Result, SessionStore, SourceMutationSet, StoreMode,
 };
@@ -254,30 +254,27 @@ impl SandboxExecutionGuard<'_> {
         let shared: bool = db(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_state_current a
               WHERE (a.sandbox_id=?1 OR a.session_id=?2)
-                AND NOT (a.session_id=?2 AND a.branch_id=?3))
-             OR EXISTS(SELECT 1 FROM sandboxes_current s
-                WHERE s.sandbox_id<>?1 AND
-                (s.tool_root IN (?4,?5) OR s.working_directory IN (?4,?5))
-                AND s.lifecycle='open')",
-            params![
-                sandbox,
-                session,
-                branch,
-                layout.tool_root,
-                layout.working_directory
-            ],
+                AND NOT (a.session_id=?2 AND a.branch_id=?3))",
+            params![sandbox, session, branch],
             |row| row.get(0),
         ))?;
-        if shared {
+        if shared
+            || super::has_open_layout_in(
+                c,
+                &layout.tool_root,
+                &layout.working_directory,
+                Some(&sandbox),
+            )?
+        {
             return Err(Error::Denied(
                 "source execution requires an isolated exact Agent layout",
             ));
         }
-        super::require_no_retained_layout_in(c, &layout.tool_root, &layout.working_directory)?;
-        source_barrier::require_unleased_layout_in(
+        super::require_no_retained_layout_in(
             c,
             &layout.tool_root,
             &layout.working_directory,
+            None,
         )?;
         let observed = e.store.sandbox_grant_preflight_in(
             c,

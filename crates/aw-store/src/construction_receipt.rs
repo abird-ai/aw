@@ -12,8 +12,9 @@ use crate::{
 use aw_agent_core::{
     ExternalEvidence, NamedPreparedSource, PreparedSourceSet, PrincipalId, RecoveryInspection,
     RetainedSourceArtifact, SourceBinding, SourceDriverRegistry, SourceDriverRegistryReader,
-    SourceOperationKind, SourcePublicationFence, SourcePublicationProof, SourceRecoveryInput,
-    SourceSet, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX, MAX_SOURCE_ANCHOR_FIELDS_BYTES,
+    SourceDriverValidation, SourceOperationKind, SourcePublicationFence, SourcePublicationProof,
+    SourceRecoveryInput, SourceSet, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX,
+    MAX_SOURCE_ANCHOR_FIELDS_BYTES,
 };
 use rusqlite::{params, Connection, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -945,9 +946,9 @@ pub(crate) fn require_task_baseline_claim_in(
     Ok(())
 }
 
-/// Keep the immutable history root alive while a task-only restore is
-/// unresolved, even though there are no captured-source dependencies.
-pub(crate) fn require_no_unresolved_task_restore_in(
+/// Unresolved restores pin their exact checkpoint (history and anchors).
+/// Retirement needs the original claim, not materialization or driver readiness.
+pub(crate) fn require_no_unresolved_restore_in(
     connection: &Connection,
     checkpoint: &str,
 ) -> Result<()> {
@@ -956,17 +957,17 @@ pub(crate) fn require_no_unresolved_task_restore_in(
          WHERE action='construction.preparation'
            AND json_extract(data_json,'$.operation')='checkpoint_restore'
            AND json_extract(data_json,'$.state')='prepared'
-           AND json_type(data_json,'$.task')='object'
-           AND json_type(data_json,'$.restore_boundary.baseline_digest')='text'
            AND json_extract(data_json,'$.restore_boundary.checkpoint')=?1",
     ))?;
     let mut rows = db(query.query([checkpoint]))?;
     while let Some(row) = db(rows.next())? {
         let claim = decode_receipt(connection, row)?;
         if current_claim_in(connection, &claim)?.state.unresolved() {
-            return Err(Error::Conflict(
-                "checkpoint has an unresolved task-only restore",
-            ));
+            return Err(Error::Conflict(if claim.sources.is_some() {
+                "checkpoint has an unresolved restore"
+            } else {
+                "checkpoint has an unresolved task-only restore"
+            }));
         }
     }
     Ok(())
@@ -1510,7 +1511,7 @@ pub(crate) fn original_materializations_in(
 /// The same read-side registry snapshot is used by all durable source owners.
 pub(crate) fn visit_unresolved_sources(
     connection: &Connection,
-    registry: &SourceDriverRegistryReader,
+    registry: &SourceDriverValidation<'_>,
     mut visit: impl FnMut(
         &ConstructionPreparation,
         &NamedPreparedSource,
@@ -1896,13 +1897,16 @@ mod tests {
             let connection = store.connection().unwrap();
             let reader = store.inner.source_drivers.reader().unwrap();
             let mut found = Vec::new();
-            visit_unresolved_sources(&connection, &reader, |receipt, source, status| {
-                assert_eq!(status, expected);
-                assert!(receipt == &unknown || receipt == &restore);
-                found.push((receipt.operation, source.clone()));
-                Ok(())
-            })
-            .unwrap();
+            reader
+                .with_validation(|validation| {
+                    visit_unresolved_sources(&connection, validation, |receipt, source, status| {
+                        assert_eq!(status, expected);
+                        assert!(receipt == &unknown || receipt == &restore);
+                        found.push((receipt.operation, source.clone()));
+                        Ok(())
+                    })
+                })
+                .unwrap();
             assert_eq!(found.len(), 3);
             assert_eq!(
                 lookup_in(

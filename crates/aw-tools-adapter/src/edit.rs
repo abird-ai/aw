@@ -1,7 +1,9 @@
 //! Ordered multi-file exact edits. Planning and receipt bounds come from the
 //! transport-neutral shared toolset. AW still owns tool authority and IO.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use aw_agent_core::*;
+#[cfg(test)]
 use aw_platform::scoped_fs::Root;
 use aw_tools::{
     mutation::{PlanBudget, MAX_EDIT_FILES, MAX_EDIT_OPS},
@@ -9,10 +11,9 @@ use aw_tools::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::sync::Arc;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_AMBIGUOUS_LINES: usize = 10;
@@ -131,7 +132,7 @@ fn parse(value: &Value) -> Result<EditArgs> {
     })
 }
 pub(crate) struct Edit {
-    root: Arc<Root>,
+    root: AmbientRoot,
     limits: crate::LocalToolLimits,
 }
 impl Edit {
@@ -139,8 +140,14 @@ impl Edit {
     pub(crate) fn new(root: Arc<Root>) -> Self {
         Self::with_limits(root, crate::LocalToolLimits::default())
     }
-    pub(crate) fn with_limits(root: Arc<Root>, limits: crate::LocalToolLimits) -> Self {
-        Self { root, limits }
+    pub(crate) fn with_limits(
+        root: impl Into<AmbientRoot>,
+        limits: crate::LocalToolLimits,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            limits,
+        }
     }
 }
 struct Plan {
@@ -200,7 +207,7 @@ impl Tool for Edit {
             let modern = is_canonical(value);
             let legacy = value.get("edits").is_some() && !modern;
             let args = parse(value)?;
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let result=aw_tools::asynchronous::run_blocking(move||->Result<ToolOutput>{
                 if ctx.cancellation.is_cancelled(){return Err(Error::Cancelled);}
                 if modern{

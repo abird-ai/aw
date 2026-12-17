@@ -385,16 +385,14 @@ fn emit_occurrence(
     };
     let status = if allowed {
         let data = serde_json::json!({"occurrence":schedule.next_occurrence_no.to_string(),"skipped":skipped});
-        event_source::emit_system_events(
+        event_source::emit_from(
             c,
             event.source_ref(),
-            actor,
-            None,
+            actor.into(),
             &[event_source::SystemEvent {
                 name: event.event_name(),
                 data: Some(&data),
             }],
-            None,
         )?
         .ok_or(Error::Storage("schedule Event owner unavailable"))?;
         "published"

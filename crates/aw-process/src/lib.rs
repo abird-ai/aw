@@ -78,6 +78,21 @@ pub enum Error {
     Timeout,
 }
 
+impl Error {
+    /// Positive no-start evidence from a launch rejection. Tokio's spawn
+    /// I/O covers child creation and later pipe/reaper setup; it cannot prove
+    /// that the command never started.
+    pub const fn proves_no_start(&self) -> bool {
+        matches!(
+            self,
+            Self::ContainmentUnavailable
+                | Self::DeniedBeforeSpawn
+                | Self::CancelledBeforeSpawn
+                | Self::TimedOutBeforeSpawn
+        )
+    }
+}
+
 /// Host-owned retained-output adapter.
 ///
 /// This deliberately models only the operations the pipe reader needs.
@@ -102,6 +117,8 @@ struct Spawned {
     pid: u32,
     #[cfg(target_os = "linux")]
     request_socket: Option<Box<request_socket::RequestSocket>>,
+    // Also retain custody when an undelivered spawn result is dropped.
+    custody: Option<Box<dyn Send>>,
 }
 
 fn spawn_attached(command: &mut Command) -> Result<Spawned> {
@@ -139,6 +156,7 @@ fn spawn_attached(command: &mut Command) -> Result<Spawned> {
         pid,
         #[cfg(target_os = "linux")]
         request_socket: None,
+        custody: None,
     })
 }
 
@@ -258,7 +276,18 @@ impl SpawnOnce<'_> {
     }
 
     pub fn spawn(self) {
-        *self.outcome = Some((self.check)().and_then(|()| spawn_attached(self.command)));
+        self.spawn_retaining(&mut None);
+    }
+
+    /// Move a live capability into the original Process on successful spawn.
+    /// Refusal or launch failure leaves it with the caller. Scope teardown
+    /// precedes its drop; this is not evidence of descendant quiescence.
+    pub fn spawn_retaining(self, custody: &mut Option<Box<dyn Send>>) {
+        *self.outcome = Some((self.check)().and_then(|()| {
+            let mut spawned = spawn_attached(self.command)?;
+            spawned.custody = custody.take();
+            Ok(spawned)
+        }));
     }
 }
 
@@ -267,6 +296,9 @@ fn spawn_fenced(
     fence: Option<LaunchFence>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<Spawned> {
+    // Even without an external authority fence, the lane owns the final
+    // cancellation, deadline and caller-liveness check before OS spawn.
+    check()?;
     match fence {
         None => spawn_attached(command),
         Some(fence) => {
@@ -318,7 +350,6 @@ impl SpawnControl {
 
     #[cfg(not(target_os = "linux"))]
     fn launch(mut self, command: &mut Command) -> Result<Spawned> {
-        self.check()?;
         let fence = self.launch_fence.take();
         spawn_fenced(command, fence, || self.check())
     }
@@ -934,6 +965,15 @@ impl Drop for Scope {
 pub struct ProcessResult {
     pub terminal: ProcessTerminal,
     pub output: ProcessSnapshot,
+    closed_scope_empty: bool,
+}
+
+impl ProcessResult {
+    /// The original closed descendant scope can no longer run work. This
+    /// does not establish output completeness or quiescence outside it.
+    pub fn closed_scope_empty(&self) -> bool {
+        self.closed_scope_empty
+    }
 }
 
 /// Backpressured, read-only protocol bytes. Not a child handle or a Process grant.
@@ -954,6 +994,8 @@ pub struct Process {
     termination_attempted: bool,
     stop_state: StopTracker,
     event_sink: Option<Arc<dyn ExecutionEventSink>>,
+    // Drop after the managed scope, not on waiter detachment or return from spawn.
+    _custody: Option<Box<dyn Send>>,
 }
 
 impl Process {
@@ -1028,23 +1070,16 @@ impl Process {
         aw_platform::configure_managed_process(command.as_std_mut());
 
         #[cfg(target_os = "linux")]
-        let spawned = linux_spawn::spawn(command, control).await?;
+        let mut spawned = linux_spawn::spawn(command, control).await?;
         #[cfg(not(target_os = "linux"))]
-        let spawned = match control {
+        let mut spawned = match control {
             Some(control) => control.launch(&mut command)?,
             None => spawn_attached(&mut command)?,
         };
-        let Spawned {
-            mut platform,
-            mut child,
-            pid,
-            #[cfg(target_os = "linux")]
-            request_socket,
-        } = spawned;
 
-        let Some(stdout_pipe) = child.stdout.take() else {
-            let _ = platform.terminate();
-            let _ = child.start_kill();
+        let Some(stdout_pipe) = spawned.child.stdout.take() else {
+            let _ = spawned.platform.terminate();
+            let _ = spawned.child.start_kill();
             return Err(Error::SetupUncertain(
                 "process launched but stdout setup outcome is uncertain",
             ));
@@ -1061,9 +1096,9 @@ impl Process {
                 None,
             )
         } else {
-            let Some(stderr_pipe) = child.stderr.take() else {
-                let _ = platform.terminate();
-                let _ = child.start_kill();
+            let Some(stderr_pipe) = spawned.child.stderr.take() else {
+                let _ = spawned.platform.terminate();
+                let _ = spawned.child.start_kill();
                 return Err(Error::SetupUncertain(
                     "process launched but stderr setup outcome is uncertain",
                 ));
@@ -1071,9 +1106,16 @@ impl Process {
             let (reader, task) = Reader::start(stderr_pipe, stderr);
             (reader, Some(task))
         };
-        let stdin = child.stdin.take();
+        let stdin = spawned.child.stdin.take();
         let (stdout_reader, stdout_task) = Reader::start_forwarding(stdout_pipe, stdout, forward);
-
+        let Spawned {
+            platform,
+            child,
+            pid,
+            #[cfg(target_os = "linux")]
+            request_socket,
+            custody,
+        } = spawned;
         Ok(Self {
             #[cfg(target_os = "linux")]
             request_socket,
@@ -1088,6 +1130,7 @@ impl Process {
             termination_attempted: false,
             stop_state: StopTracker::default(),
             event_sink,
+            _custody: custody,
         })
     }
 
@@ -1267,6 +1310,7 @@ impl Process {
         tokio::pin!(cancellation);
         let deadline = sleep_until(self.wait_deadline(deadline));
         tokio::pin!(deadline);
+        let mut receiving = true;
 
         let (exit, stop, occupancy) = loop {
             tokio::select! {
@@ -1279,8 +1323,11 @@ impl Process {
                     let (record, exit, occupancy) = self.stop(StopReason::Timeout).await;
                     break (exit, Some(record), occupancy);
                 }
-                command = input.rx.recv() => {
+                command = input.rx.recv(), if receiving => {
                     let Some(command) = command else {
+                        // EOF is not Process exit. Stop polling the always-ready
+                        // closed channel, and let the same owner reap or stop.
+                        receiving = false;
                         self.close_stdin();
                         continue;
                     };
@@ -1362,7 +1409,12 @@ impl Process {
     ) -> ProcessResult {
         let (stdout_complete, stderr_complete) = self.drain_output().await;
         let output = self.snapshot();
+        #[cfg(windows)]
+        let closed_scope_empty = self.scope.platform.permanently_quiescent();
+        #[cfg(unix)]
+        let closed_scope_empty = false;
         ProcessResult {
+            closed_scope_empty,
             terminal: ProcessTerminal {
                 exit,
                 stop,
@@ -1800,6 +1852,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn interactive_sender_drop_drains_queued_input_and_reaps_at_eof() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "IFS= read -r line || exit 2; if IFS= read -r extra; then exit 3; fi; printf '%s' \"$line\"",
+        ]);
+        let process = Process::spawn(
+            cmd,
+            SpawnOptions {
+                stdin_open: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (input, receiver) = process_input_channel();
+        let receipt = input
+            .prepare(Some(b"hello\n".to_vec()))
+            .await
+            .unwrap()
+            .commit();
+        drop(input);
+        // The outstanding receipt also holds a sender. Observing the write
+        // drops it so the receiver can see EOF after draining the command.
+        let (result, written) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                process.wait_interactive(std::future::pending(), Duration::from_secs(15), receiver),
+                receipt.wait(),
+            )
+        })
+        .await
+        .expect("EOF must not leave the Process waiting for its deadline");
+        written.unwrap();
+        assert_eq!(result.terminal.exit, ProcessExit::Code(0));
+        assert_eq!(result.terminal.stop_reason(), None);
+        assert_eq!(result.output.stdout.head, b"hello");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn lost_protocol_reader_drains_without_a_transcript() {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf '%131072s' x; printf diagnostic >&2"]);
@@ -1859,11 +1951,12 @@ mod tests {
     async fn spawn_lane_rechecks_cancellation_before_exec() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let probes = Arc::new(AtomicUsize::new(0));
-        let cancellation = probes.clone();
+        let probes = AtomicUsize::new(0);
         let control = SpawnControl::new(
             Instant::now() + Duration::from_secs(3),
-            move || cancellation.fetch_add(1, Ordering::SeqCst) != 0,
+            // Queue admission and lane entry pass; the final check must
+            // still run when there is no external authority fence.
+            move || probes.fetch_add(1, Ordering::Relaxed) >= 2,
             std::future::pending(),
         );
         let command = Command::new("/definitely/not/an/aw-process-command");
@@ -1880,7 +1973,6 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, Error::CancelledBeforeSpawn));
-        assert!(probes.load(Ordering::SeqCst) >= 2);
 
         // Once the synchronous authority fence is entered, cancellation
         // still wins before the real OS call (an invalid program would

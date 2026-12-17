@@ -130,6 +130,7 @@ pub enum StartDecision {
 }
 
 pub(crate) struct JobRuntimeOptions {
+    pub(crate) root_path: Option<std::path::PathBuf>,
     pub(crate) agent_jobs: Arc<crate::agent_jobs::AgentJobRouterSlot>,
     pub(crate) graph_policy: Arc<crate::operation_router::GraphPolicyRouterSlot>,
     pub(crate) graph_host_tools: Arc<crate::operation_router::GraphHostToolSlot>,
@@ -141,6 +142,7 @@ pub(crate) struct JobRuntimeOptions {
 impl Default for JobRuntimeOptions {
     fn default() -> Self {
         Self {
+            root_path: None,
             agent_jobs: Arc::new(crate::agent_jobs::AgentJobRouterSlot::default()),
             graph_policy: Arc::new(crate::operation_router::GraphPolicyRouterSlot::default()),
             graph_host_tools: Arc::new(crate::operation_router::GraphHostToolSlot::default()),
@@ -723,7 +725,7 @@ impl AgentListHost {
 }
 
 pub struct JobRuntime {
-    root: Option<Arc<aw_platform::scoped_fs::Root>>,
+    root: Option<crate::native_filesystem::ambient::AmbientRoot>,
     source_graph: Option<std::sync::Weak<dyn crate::native_filesystem::SourceGraphExecutor>>,
     authority: ToolBindingAuthority,
     tool_limits: crate::LocalToolLimits,
@@ -849,7 +851,10 @@ impl JobRuntime {
         options: JobRuntimeOptions,
         native_tools: Vec<aw_tools::filesystem::schema::Tool>,
     ) -> Result<Arc<Self>> {
+        use crate::native_filesystem::ambient::AmbientRoot;
+
         let JobRuntimeOptions {
+            root_path,
             agent_jobs,
             graph_policy,
             graph_host_tools,
@@ -871,6 +876,7 @@ impl JobRuntime {
         )?;
         let parallelism = Arc::new(GraphParallelism::new(concurrency)?);
         let exposure = Arc::new(ExposureIndex::new(tool_limits.jobs.max_retained_jobs)?);
+        let root = root.map(|root| AmbientRoot::new(root, root_path, agent_jobs.clone()));
         let host = Arc::new(JobHost::new_with_optional_root(
             root.clone(),
             source_graph.clone(),
@@ -2345,6 +2351,23 @@ mod tests {
     }
 
     impl crate::agent_jobs::AgentJobRouter for ReplayRouter {
+        fn hold_native_tool_layout(
+            &self,
+            _: &ToolContext,
+            _: &std::path::Path,
+        ) -> Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+
+        fn hold_native_finite_layout(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            _: &str,
+            _: &std::path::Path,
+        ) -> Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+
         fn settle_finite(
             &self,
             _: &crate::agent_jobs::FiniteExposureOwner,
@@ -2479,12 +2502,14 @@ mod tests {
         });
         let router_slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
         router_slot.replace(router.clone()).unwrap();
+        let root_handle = Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap());
         let runtime = JobRuntime::new_with_native_tools_bounded(
-            Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
+            root_handle.clone(),
             agent.tool_binding_authority(),
             crate::LocalToolLimits::default(),
             crate::LocalToolConcurrency::default(),
             JobRuntimeOptions {
+                root_path: Some(root.clone()),
                 agent_jobs: router_slot,
                 ..Default::default()
             },
@@ -2518,6 +2543,17 @@ mod tests {
             execution_scope: None,
             live_step_gate: None,
         };
+        let pathless = crate::native_filesystem::ambient::AmbientRoot::new(
+            root_handle,
+            None,
+            runtime.agent_jobs.clone(),
+        );
+        assert!(matches!(
+            pathless.worker(&ctx),
+            Err(Error::Denied(
+                "routed native Tool requires a configured root"
+            ))
+        ));
         let host = runtime.host_for(&ctx).unwrap();
         let graph = serde_json::json!({
             "ops":[["read",{"path":"a.txt","numbered":false}]]
@@ -2602,6 +2638,7 @@ mod tests {
             crate::LocalToolLimits::default(),
             crate::LocalToolConcurrency::default(),
             JobRuntimeOptions {
+                root_path: Some(root.clone()),
                 agent_jobs: slot,
                 allow_wake: true,
                 ..Default::default()
@@ -2951,10 +2988,16 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let runtime = JobRuntime::new(
+        let runtime = JobRuntime::new_with_native_tools_bounded(
             Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
             agent.tool_binding_authority(),
-            Limits::default(),
+            Default::default(),
+            Default::default(),
+            JobRuntimeOptions {
+                root_path: Some(root.clone()),
+                ..Default::default()
+            },
+            aw_tools::filesystem::schema::Tool::GRAPH_NATIVE.to_vec(),
         )
         .unwrap();
         runtime

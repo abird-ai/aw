@@ -6,8 +6,14 @@ impl Router {
     pub fn file_watch_available(&self, caller: &PrincipalId, origin: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.file_grant(caller, origin)
-                .is_ok_and(|(live, grant)| live.file_watches.supported(&grant))
+            let Ok(live) = self.live_owner(origin) else {
+                return false;
+            };
+            let Some(host) = &live.list_host else {
+                return false;
+            };
+            linux::current_grant(&self.store, host, caller)
+                .is_ok_and(|grant| live.file_watches.supported(&self.store, host, &grant))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -121,12 +127,13 @@ impl Router {
             let grant = linux::current_grant(&self.store, host, caller)?;
             // Check kernel support and path access before accepting new work.
             // A lost receipt is recovered even when its old path has since changed.
-            let initial = if self
+            let pending = if self
                 .store
                 .host_operation_get(caller, origin, key)?
                 .is_none()
             {
-                match condition {
+                let layout = linux::hold_layout(&self.store, host)?;
+                let initial = match condition {
                     SourceCondition::File(watch) => {
                         grant.arm(watch)?;
                         grant.satisfied(watch)?;
@@ -136,7 +143,8 @@ impl Router {
                     SourceCondition::Alarm { .. } => {
                         return Err(Error::Protocol("unexpected alarm in file driver"))
                     }
-                }
+                };
+                Some(linux::PendingWatch::new(initial, layout))
             } else {
                 None
             };
@@ -160,7 +168,7 @@ impl Router {
                     .ok_or(Error::Storage("registered file source is missing"))?;
                 if row.state == aw_store::SourceJobState::Waiting {
                     live.file_watches
-                        .start(&handle, &self.store, host, row, initial)?;
+                        .start(&handle, &self.store, host, row, pending)?;
                 }
             }
             Ok(registered)
@@ -176,8 +184,20 @@ mod linux {
     mod stream;
     use super::*;
     use aw_platform::scoped_fs::DirectoryWatch;
+    use aw_store::SandboxLayoutUse;
     use aw_tools_adapter::job_runtime::FileWatchGrant;
     use tokio::{io::unix::AsyncFd, runtime::Handle, task::JoinHandle};
+
+    pub(super) struct PendingWatch {
+        initial: Option<DirectoryWatch>,
+        layout: SandboxLayoutUse,
+    }
+
+    impl PendingWatch {
+        pub(super) fn new(initial: Option<DirectoryWatch>, layout: SandboxLayoutUse) -> Self {
+            Self { initial, layout }
+        }
+    }
 
     #[derive(Default)]
     pub(in crate::agent_jobs) struct FileWatchWorkers {
@@ -202,7 +222,15 @@ mod linux {
             }
         }
 
-        pub(super) fn supported(&self, grant: &FileWatchGrant) -> bool {
+        pub(super) fn supported(
+            &self,
+            store: &SessionStore,
+            host: &AgentListHost,
+            grant: &FileWatchGrant,
+        ) -> bool {
+            let Ok(_layout) = hold_layout(store, host) else {
+                return false;
+            };
             if self.kernel.get().is_some() {
                 return true;
             }
@@ -219,7 +247,7 @@ mod linux {
             store: &SessionStore,
             host: &AgentListHost,
             job: aw_store::SourceJob,
-            initial: Option<DirectoryWatch>,
+            pending: Option<PendingWatch>,
         ) -> Result<()> {
             let mut tasks = self
                 .tasks
@@ -230,11 +258,15 @@ mod linux {
                 let reference = job.job_ref.clone();
                 let store = store.clone();
                 let host = host.clone();
+                let pending = match pending {
+                    Some(pending) => pending,
+                    None => PendingWatch::new(None, hold_layout(&store, &host)?),
+                };
                 let task = match job.condition {
                     SourceCondition::Changes(_) => {
-                        handle.spawn(stream::drive(store, host, job, initial))
+                        handle.spawn(stream::drive(store, host, job, pending))
                     }
-                    _ => handle.spawn(drive(store, host, job)),
+                    _ => handle.spawn(drive(store, host, job, pending.layout)),
                 };
                 tasks.insert(reference, task);
             }
@@ -275,19 +307,6 @@ mod linux {
             Ok(receipt)
         }
 
-        pub(super) fn file_grant(
-            &self,
-            caller: &PrincipalId,
-            origin: &str,
-        ) -> Result<(LiveOwner, FileWatchGrant)> {
-            let live = self.live_owner(origin)?;
-            let host = live.list_host.as_ref().ok_or(Error::Denied(
-                "no native filesystem registered for this Agent",
-            ))?;
-            let grant = current_grant(&self.store, host, caller)?;
-            Ok((live, grant))
-        }
-
         pub(in crate::agent_jobs) fn restore_file_watches(&self, origin: &str, live: &LiveOwner) {
             let Some(host) = &live.list_host else {
                 return;
@@ -321,6 +340,13 @@ mod linux {
                 }
             }
         }
+    }
+
+    pub(super) fn hold_layout(
+        store: &SessionStore,
+        host: &AgentListHost,
+    ) -> Result<SandboxLayoutUse> {
+        host.with_file_layout(|binding, root| store.hold_native_sandbox_layout(binding, root))
     }
 
     pub(super) fn current_grant(
@@ -360,7 +386,12 @@ mod linux {
         Stop,
     }
 
-    async fn drive(store: SessionStore, host: AgentListHost, job: aw_store::SourceJob) {
+    async fn drive(
+        store: SessionStore,
+        host: AgentListHost,
+        job: aw_store::SourceJob,
+        _layout: SandboxLayoutUse,
+    ) {
         let Ok(caller) = PrincipalId::new(&job.created_by) else {
             return;
         };

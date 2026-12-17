@@ -144,10 +144,10 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
         effect: "control".into(),
     };
     let selected = || {
-        Some(EventWake::Selected {
-            admission: Box::new(admission.clone()),
+        Some(EventWake::Selected(Box::new(EventWakeSelection {
+            admission: admission.clone(),
             writer_epoch: epoch,
-        })
+        })))
     };
     let (reg, fresh) = store
         .host_source_job_register(&actor, driver, "timer", &turn, &due, selected(), None)
@@ -221,12 +221,12 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
     };
     assert_eq!(settled.events.len(), 1);
     let delivery = store
-        .event_subscription_deliver(&origin, subject.as_str(), 8)
+        .deliver_current_event_for_test(&origin, subject.as_str(), 8)
         .unwrap();
     assert_eq!(delivery.accepted, 1);
     assert_eq!(
         store
-            .event_subscription_deliver(&origin, subject.as_str(), 8)
+            .deliver_current_event_for_test(&origin, subject.as_str(), 8)
             .unwrap()
             .accepted,
         0
@@ -320,16 +320,18 @@ async fn finite_sources_recover_after_restart_and_admit_one_prearmed_input() {
     assert!(!store
         .source_wake_pending(&actor, &origin, &pending.subject, pending.generation)
         .unwrap());
-    assert!(store.deliver_event_wake(pending, 8).is_err());
-    store
-        .reconcile_event_wake(
+    let reconcile = |rule| {
+        store.reconcile_event_wake(
             &actor,
-            fulfilled,
+            rule,
             8,
+            epoch,
             || Ok(()),
             |_| panic!("closed recipient woke"),
         )
-        .unwrap();
+    };
+    assert!(reconcile(pending).is_err());
+    reconcile(fulfilled).unwrap();
     let retained: String = store
         .connection()
         .unwrap()
@@ -794,7 +796,7 @@ async fn file_changes_replay_after_restart_and_protect_detail_during_delivery() 
             .map(aw_control::events::EventData::FileChange)
     );
     let delivered = store
-        .event_subscription_deliver(&origin, stream.subject.as_str(), 8)
+        .deliver_current_event_for_test(&origin, stream.subject.as_str(), 8)
         .unwrap();
     assert_eq!(delivered.accepted, changes.len());
     let leaked: u64 = store
@@ -933,7 +935,7 @@ async fn directory_watch_delivery_preserves_original_authority_and_recovers_bloc
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        store.event_subscription_deliver(&origin, subject, 32),
+        store.deliver_current_event_for_test(&origin, subject, 32),
         Err(Error::Denied(_))
     ));
     let batch = [

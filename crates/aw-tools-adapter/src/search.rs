@@ -1,5 +1,6 @@
 //! Native descriptor-scoped discovery and grep. Globs/regex/gitignore match
 //! only already-authorized names and buffers. Reads never take mutation locks.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use aw_agent_core::{
     CancellationToken, Error, Result, Tool, ToolContext, ToolFuture, ToolOutput, ToolSpec,
@@ -11,6 +12,7 @@ use aw_tools::filesystem::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(test)]
 use std::sync::Arc;
 
 const MAX_DEPTH: usize = 128;
@@ -42,7 +44,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) struct Search {
-    root: Arc<Root>,
+    root: AmbientRoot,
     op: Operation,
     limits: crate::LocalToolLimits,
 }
@@ -52,11 +54,15 @@ impl Search {
         Self::with_limits(root, op, crate::LocalToolLimits::default())
     }
     pub(crate) fn with_limits(
-        root: Arc<Root>,
+        root: impl Into<AmbientRoot>,
         op: Operation,
         limits: crate::LocalToolLimits,
     ) -> Self {
-        Self { root, op, limits }
+        Self {
+            root: root.into(),
+            op,
+            limits,
+        }
     }
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -419,7 +425,7 @@ impl Tool for Search {
         Box::pin(async move {
             self.validate(value)?;
             let request = value.clone();
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let op = self.op;
             let token = ctx.cancellation.clone();
             let output_bytes = ctx.result_budget(self.limits.result_bytes)?;

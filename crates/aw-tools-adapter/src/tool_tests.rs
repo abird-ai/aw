@@ -1877,27 +1877,6 @@ async fn grep_total_scan_budget_is_reported_and_not_silent() {
         response.content
     );
 }
-#[cfg(unix)]
-#[tokio::test]
-async fn shell_accepts_all_dotlink_inputs_without_widening_execution() {
-    let dir = Tree::new();
-    fs::create_dir_all(dir.path("child")).unwrap();
-    let Some(executable) = std::env::var_os("AW_BASH").map(PathBuf::from) else {
-        return;
-    };
-    let shell = shell::Bash::new(dir.0.clone(), executable).unwrap();
-    let response = call(
-        &shell,
-        json!({"command":"read x; printf '%s' \"$x\"",
-        "dir":"child","stdin":"greetings\n","timeout_secs":3,
-        "max_output_bytes":100,"parallel":false}),
-    )
-    .await;
-    assert!(!response.is_error, "{}", response.content);
-    assert!(response.content.contains("greetings"));
-    let escape = shell.validate(&json!({"command":"pwd","dir":"../escape"}));
-    assert!(escape.is_err());
-}
 #[test]
 fn selected_job_surface_without_explicit_producer_fails_closed() {
     struct ProviderFixture;

@@ -969,7 +969,13 @@ mod tests {
                 .unwrap();
             let binding = layout(source_root.clone());
             let fresh = super::super::publish_fresh_in(
-                &tx, &actor, &sandbox, &binding, &bindings, &registry, limit,
+                &tx,
+                &actor,
+                &sandbox,
+                (&binding, None),
+                &bindings,
+                &registry,
+                limit,
             )
             .unwrap();
             let project_key = parse_sandbox_ref(&sandbox).unwrap().project;

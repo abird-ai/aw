@@ -3,7 +3,6 @@ mod disclosure;
 mod snapshot;
 use crate::JobRootPager;
 use aw_agent_core::{AgentExecutionBinding, CancellationToken};
-use aw_store_api::SessionBackend as _;
 use aw_tools::jobs_list::{JobListPage, JobListRequest};
 
 fn exec(store: &SessionStore, b: &crate::BranchInfo) -> AgentExecutionBinding {
@@ -145,14 +144,12 @@ async fn turn_pages_preserve_cut_after_settlement_and_new_native_admissions() {
             .execute_batch("DROP VIEW temp.commit_log")
             .unwrap();
     }
-    let binding = store.agent_binding(&owner, &s.id, &b.id).unwrap();
-    let root = pager
-        .page(&store, &owner, &binding, request(None, 1))
-        .unwrap();
-    denied(read(Some(&root.items[0].after_cursor), 1));
-    assert!(pager
-        .page(&store, &owner, &binding, request(Some(token), 1))
-        .is_err());
+    let root = |cursor| {
+        pager.prepare_root_page(&store, &owner, &target, request(cursor, 1), None, &cancel)
+    };
+    let draft = root(None).unwrap();
+    denied(read(draft.row(0).unwrap().after_cursor, 1));
+    assert!(root(Some(token)).is_err());
     store
         .connection()
         .unwrap()

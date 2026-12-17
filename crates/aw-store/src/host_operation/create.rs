@@ -193,7 +193,11 @@ pub(super) fn receipt_in(
 ) -> Result<AgentCreateReceipt> {
     let (mut receipt, task) = publication_in(connection, caller, origin_session, locator)?;
     if let Some(task) = task {
-        let (first, latest, _, _) = super::send_receipt::queue_span_by_id_in(
+        let crate::actor_queue::QueueCustody {
+            original: first,
+            current: latest,
+            ..
+        } = crate::actor_queue::custody_in(
             connection,
             &locator.target_session,
             &locator.target_branch,

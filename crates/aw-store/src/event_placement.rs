@@ -544,7 +544,7 @@ mod tests {
         );
 
         let subscription_run = store
-            .event_subscription_deliver(&agent_ref, pattern, 16)
+            .deliver_current_event_for_test(&agent_ref, pattern, 16)
             .unwrap();
         assert!(!subscription_run.lagged);
         assert_eq!(subscription_run.accepted, 1);
@@ -600,7 +600,7 @@ mod tests {
         ));
         assert!(
             !store
-                .event_subscription_deliver(&agent_ref, pattern, 16)
+                .deliver_current_event_for_test(&agent_ref, pattern, 16)
                 .unwrap()
                 .lagged
         );
@@ -741,7 +741,7 @@ mod tests {
         );
         assert!(
             store
-                .event_subscription_deliver(&agent_ref, pattern, 16)
+                .deliver_current_event_for_test(&agent_ref, pattern, 16)
                 .unwrap()
                 .lagged
         );

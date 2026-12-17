@@ -1,10 +1,13 @@
 //! Native UTF-8 tools. The agent handles grants/journal/scheduling; the
 //! platform root handles scoped IO, staged publication and mutation locking.
+use crate::native_filesystem::ambient::AmbientRoot;
 use crate::{platform_fs, tool_failure};
 use aw_agent_core::*;
+#[cfg(test)]
 use aw_platform::scoped_fs::Root;
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(test)]
 use std::sync::Arc;
 
 fn yes() -> bool {
@@ -64,7 +67,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) struct Text {
-    root: Arc<Root>,
+    root: AmbientRoot,
     op: Operation,
     limits: crate::LocalToolLimits,
 }
@@ -74,11 +77,15 @@ impl Text {
         Self::with_limits(root, op, crate::LocalToolLimits::default())
     }
     pub(crate) fn with_limits(
-        root: Arc<Root>,
+        root: impl Into<AmbientRoot>,
         op: Operation,
         limits: crate::LocalToolLimits,
     ) -> Self {
-        Self { root, op, limits }
+        Self {
+            root: root.into(),
+            op,
+            limits,
+        }
     }
 }
 fn bounded_window(
@@ -169,7 +176,7 @@ impl Tool for Text {
             self.validate(value)?;
             let result_bytes = ctx.result_budget(self.limits.result_bytes)?;
             let value = value.clone();
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let op = self.op;
             let limits = self.limits;
             let answer = aw_tools::asynchronous::run_blocking(move || -> Result<ToolOutput> {

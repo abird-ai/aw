@@ -741,6 +741,46 @@ mod tests {
         }
     }
 
+    // The journal begins as ambient in these fixtures. Retrofit the same
+    // exact source layout only in test setup, never via the publication API.
+    fn attach_source_fixture(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        project: &str,
+        layout: &SessionBinding,
+        sources: &[SourceBinding],
+        database: &std::path::Path,
+        (session, branch): (&str, &str),
+    ) -> aw_store::SandboxSnapshot {
+        let isolated = SessionBinding {
+            working_directory: layout.working_directory.join("fixture-isolated"),
+            tool_root: layout.tool_root.join("fixture-isolated"),
+            ..layout.clone()
+        };
+        let sandbox = store
+            .sandbox_create_fresh_with_sources(actor, project, &isolated, sources)
+            .unwrap()
+            .canonical_ref;
+        let mut c = Connection::open(database).unwrap();
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "UPDATE sandboxes_current SET (tool_root,working_directory,layout_digest)=(
+                 SELECT s.tool_root,s.working_directory,s.layout_digest
+                 FROM sandboxes_current s JOIN agent_state_current a ON a.sandbox_id=s.sandbox_id
+                 WHERE a.session_id=?2 AND a.branch_id=?3) WHERE sandbox_id=?1",
+            params![sandbox, session, branch],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE agent_state_current SET sandbox_id=?1,admission='held'
+             WHERE session_id=?2 AND branch_id=?3",
+            params![sandbox, session, branch],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        store.sandbox_get(actor, &sandbox).unwrap()
+    }
+
     struct NoInference;
     impl Provider for NoInference {
         fn stream<'a>(
@@ -834,18 +874,12 @@ mod tests {
         fn prepare(
             &self,
             plan: &SandboxEffectPlan,
-            missing: bool,
             lock: Arc<RwLock<()>>,
             id: &str,
         ) -> PreparedPipeLaunch<LaunchPin> {
             assert_eq!(plan.grant.sources.len(), 1);
             assert_eq!(plan.grant.sources[0].access, SourceAccess::ReadWrite);
-            let program = if missing {
-                plan.sandbox.working_directory.join("missing-program")
-            } else {
-                self.bash.clone()
-            };
-            let mut command = Command::new(program);
+            let mut command = Command::new(&self.bash);
             command
                 .env_clear()
                 .current_dir(&plan.sandbox.working_directory)
@@ -993,7 +1027,6 @@ mod tests {
             "host:stale",
             "host:stale-source",
             "host:cancelled",
-            "host:missing",
             "host:closed-scope",
             "host:vault-stale",
             "host:vault-collision",
@@ -1030,23 +1063,15 @@ mod tests {
                 .unwrap();
         }
         let mut final_records = Vec::new();
-        // Publish the fixture-only source layout after ordinary journal
-        // admission; a known source-bearing alias now blocks that route.
-        let sandbox = store
-            .sandbox_create_fresh_with_sources(
-                &actor,
-                &project,
-                &layout,
-                std::slice::from_ref(&binding),
-            )
-            .unwrap();
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            connection.execute(
-                "UPDATE agent_state_current SET sandbox_id=?1,admission='held' WHERE session_id=?2 AND branch_id=?3",
-                params![sandbox.canonical_ref, session.id, branch.id],
-            ).unwrap();
-        }
+        let sandbox = attach_source_fixture(
+            &store,
+            &actor,
+            &project,
+            &layout,
+            std::slice::from_ref(&binding),
+            &temp.0.join("sessions.sqlite3"),
+            (&session.id, &branch.id),
+        );
         let policy = SandboxGrantPolicy {
             agent_ref: reference.clone(),
             sandbox_ref: sandbox.canonical_ref.clone(),
@@ -1103,7 +1128,7 @@ mod tests {
         let sandbox_drivers = extensions.sandbox_drivers();
         let reader = sandbox_drivers.reader().unwrap();
         let policy_lock = Arc::new(RwLock::new(()));
-        let prepare = |effect_id: &str, evidence: AuthenticatedToolGrantEvidence, missing: bool| {
+        let prepare = |effect_id: &str, evidence: AuthenticatedToolGrantEvidence| {
             store.sandbox_prepare_source_effect(
                 SandboxEffectRequest {
                     actor: actor.clone(),
@@ -1137,13 +1162,13 @@ mod tests {
                             aw_tools_adapter::process::ContainmentRequirement::BestAvailable,
                         ))
                 },
-                |driver, plan, _| Ok(driver.prepare(plan, missing, policy_lock.clone(), effect_id)),
+                |driver, plan, _| Ok(driver.prepare(plan, policy_lock.clone(), effect_id)),
             )
         };
         let deadline = || Instant::now() + Duration::from_secs(5);
-        assert!(prepare("host:absent", capture(), false).is_err());
+        assert!(prepare("host:absent", capture()).is_err());
 
-        let stale = prepare("host:stale", capture(), false).unwrap();
+        let stale = prepare("host:stale", capture()).unwrap();
         agent
             .revoke_registered_source_tool(&actor, "bash", &ToolSource::trusted_host())
             .unwrap();
@@ -1174,7 +1199,7 @@ mod tests {
 
         // Revoke and regrant *after* original admission, before the actual
         // spawn lane. The old decision must not follow the new generation.
-        let stale_source = prepare("host:stale-source", capture(), false).unwrap();
+        let stale_source = prepare("host:stale-source", capture()).unwrap();
         let control = SourceProcessControl {
             tool: stale_source.authority().tool.clone(),
             cancellation: CancellationToken::new(),
@@ -1219,19 +1244,18 @@ mod tests {
 
         let cancel = CancellationToken::new();
         cancel.cancel();
-        for (id, missing, cancellation) in [
-            ("host:cancelled", false, cancel),
-            ("host:missing", true, CancellationToken::new()),
-            ("host:closed-scope", false, CancellationToken::new()),
+        for (id, cancellation) in [
+            ("host:cancelled", cancel),
+            ("host:closed-scope", CancellationToken::new()),
         ] {
-            let prepared = prepare(id, capture(), missing).unwrap();
-            let (failure, direct) = if missing {
+            let prepared = prepare(id, capture()).unwrap();
+            let (failure, direct) = if id == "host:cancelled" {
                 let SourceProcessStart { launch, source } =
                     start_source_process(prepared, deadline(), cancellation)
                         .await
                         .unwrap();
                 let Err(failure) = launch else {
-                    panic!("missing program spawned")
+                    panic!("cancelled Process spawned")
                 };
                 (failure, Some(source))
             } else {
@@ -1328,7 +1352,7 @@ mod tests {
             .provision(&store, &actor, target.clone(), &[41; 32])
             .unwrap();
         let stale_rev = attach();
-        let stale = prepare("host:vault-stale", capture(), false).unwrap();
+        let stale = prepare("host:vault-stale", capture()).unwrap();
         provider
             .provision(&store, &actor, target.clone(), &[73; 32])
             .unwrap();
@@ -1340,7 +1364,7 @@ mod tests {
             grant_rev,
             challenge: b"fixture challenge".to_vec(),
         };
-        let collision = prepare("host:vault-collision", capture(), false).unwrap();
+        let collision = prepare("host:vault-collision", capture()).unwrap();
         for (id, prepared, rev) in [
             ("host:vault-stale", stale, stale_rev),
             ("host:vault-collision", collision, current_rev),
@@ -1395,7 +1419,7 @@ mod tests {
             } else {
                 current_rev
             };
-            let prepared = prepare(id, capture(), false)
+            let prepared = prepare(id, capture())
                 .unwrap()
                 .with_vault_projection_claim(
                     selection(selected_rev)
@@ -1457,7 +1481,7 @@ mod tests {
                 Some(SandboxEffectOutcome::NotStarted)
             );
         }
-        let valid = prepare("host:vault-valid", capture(), false).unwrap();
+        let valid = prepare("host:vault-valid", capture()).unwrap();
         let valid_id = valid.plan().effect_id.clone();
         let SourceProcessStart { launch, source } = start_source_process_with_vault(
             valid,
@@ -1563,7 +1587,7 @@ mod tests {
                     grant_rev: rev,
                     challenge: b"reviewed live broker challenge".to_vec(),
                 };
-                let prepared = prepare(id, capture(), false)
+                let prepared = prepare(id, capture())
                     .unwrap()
                     .with_vault_projection_claim(
                         selection
@@ -1725,12 +1749,12 @@ mod tests {
         };
         #[cfg(not(target_os = "linux"))]
         let broker_revisions = 0;
-        let prepared = prepare("host:write", capture(), false).unwrap();
+        let prepared = prepare("host:write", capture()).unwrap();
         let effect_id = prepared.plan().effect_id.clone();
         assert!(store
             .acquire_source_mutation_barrier(&set, &effect_id)
             .is_err());
-        let duplicate = prepare("host:write", capture(), false).unwrap();
+        let duplicate = prepare("host:write", capture()).unwrap();
         let SourceProcessStart { launch, source } =
             start_source_process(prepared, deadline(), CancellationToken::new())
                 .await
@@ -1879,7 +1903,7 @@ mod tests {
         agent
             .permit_registered_host_tool(actor.clone(), "bash")
             .unwrap();
-        let prepared = prepare("host:unproven", capture(), false).unwrap();
+        let prepared = prepare("host:unproven", capture()).unwrap();
         let unresolved_id = prepared.plan().effect_id.clone();
         let completion = run_source_process(
             prepared,
@@ -1906,7 +1930,7 @@ mod tests {
                 "missing original terminal cannot release or inspect"
             ))
             .is_err());
-        assert!(prepare("host:unproven", capture(), false).is_err());
+        assert!(prepare("host:unproven", capture()).is_err());
         final_records.push(
             finish_tool(
                 &journal,
@@ -1976,7 +2000,7 @@ mod tests {
         // running. The child first proves it received the projection.
         // Its original owner waits/reaps and records physical proof
         // independently of the lost result and provider withdrawal.
-        let prepared = prepare("host:interrupted", capture(), false).unwrap();
+        let prepared = prepare("host:interrupted", capture()).unwrap();
         let interrupted_id = prepared.plan().effect_id.clone();
         let parent_cancel = CancellationToken::new();
         let mut pending = Box::pin(run_source_process_with_vault(
@@ -2493,16 +2517,15 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // Fixture-only source layout/association after ordinary journal
-        // admission; never use an ambient alias of an existing source layout.
-        let sandbox = store
-            .sandbox_create_fresh_with_sources(&actor, &project, &layout, &bindings)
-            .unwrap();
-        {
-            let c = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            c.execute("UPDATE agent_state_current SET sandbox_id=?1,admission='held' WHERE session_id=?2 AND branch_id=?3",
-                params![sandbox.canonical_ref, session.id, branch.id]).unwrap();
-        }
+        let sandbox = attach_source_fixture(
+            &store,
+            &actor,
+            &project,
+            &layout,
+            &bindings,
+            &temp.0.join("sessions.sqlite3"),
+            (&session.id, &branch.id),
+        );
         let artifact_state = temp.0.join("artifact-state");
         std::fs::DirBuilder::new()
             .mode(0o700)

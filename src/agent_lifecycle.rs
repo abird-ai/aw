@@ -291,16 +291,12 @@ impl aw_host::service::AgentExecutionOwner for actor_owner::Service {
 }
 
 impl aw_host::service::events::EventRuntime for agent_jobs::Router {
-    fn subscription_wake(&self, caller: &PrincipalId, recipient: &str) -> Result<Option<String>> {
-        self.event_subscription_wake(caller, recipient)
-    }
-
     fn select_subscription_wake(
         &self,
         store: &SessionStore,
         caller: &PrincipalId,
         recipient: &str,
-    ) -> Result<Option<aw_store::EventWake>> {
+    ) -> Result<Option<aw_store::EventWakeSelection>> {
         if !self.event_store().shares_owner(store) {
             return Err(Error::Denied("Event runtime belongs to another Store"));
         }

@@ -8528,6 +8528,17 @@ impl aw::headless::Driver for Host {
             Some(id) if self.source_construction.checkpoint_restore_inherit_viewers => {
                 baseline.for_history_viewers(id.clone())
             }
+            Some(id)
+                if !self
+                    .source_construction
+                    .checkpoint_restore_viewers
+                    .is_empty() =>
+            {
+                baseline.for_history_custom_viewers(
+                    id.clone(),
+                    self.source_construction.checkpoint_restore_viewers.clone(),
+                )
+            }
             Some(id) => match &self.source_construction.checkpoint_restore_task_sha256 {
                 Some(digest) => baseline.for_history_task_import(id.clone(), digest.clone()),
                 None => baseline.for_history_import(id.clone()),

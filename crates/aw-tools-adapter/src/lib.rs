@@ -233,7 +233,7 @@ fn legacy_filesystem_request(
 }
 
 fn compatibility_filesystem_tool(
-    root: Arc<aw_platform::scoped_fs::Root>,
+    root: native_filesystem::ambient::AmbientRoot,
     tool: aw_tools::filesystem::schema::Tool,
     limits: LocalToolLimits,
 ) -> Arc<dyn Tool> {
@@ -326,14 +326,14 @@ impl Tool for RoutedNativeTool {
 }
 
 struct CanonicalFilesystemTool {
-    root: Arc<aw_platform::scoped_fs::Root>,
+    root: native_filesystem::ambient::AmbientRoot,
     tool: aw_tools::filesystem::schema::Tool,
     limits: LocalToolLimits,
     compatibility: Arc<dyn Tool>,
 }
 impl CanonicalFilesystemTool {
     fn new(
-        root: Arc<aw_platform::scoped_fs::Root>,
+        root: native_filesystem::ambient::AmbientRoot,
         tool: aw_tools::filesystem::schema::Tool,
         limits: LocalToolLimits,
     ) -> Self {
@@ -370,7 +370,7 @@ impl Tool for CanonicalFilesystemTool {
                 self.limits,
                 &ctx,
             )?;
-            let root = self.root.clone();
+            let root = self.root.worker(&ctx)?;
             let cancellation = ctx.cancellation;
             aw_tools::asynchronous::run_blocking(move || {
                 prepared.execute(root.as_ref(), &|| cancellation.is_cancelled())
@@ -1626,6 +1626,7 @@ fn configure_inner(
             limits,
             effective_concurrency,
             job_runtime::JobRuntimeOptions {
+                root_path: root.as_ref().map(|_| root_path.clone()),
                 agent_jobs: options.agent_jobs.clone(),
                 graph_policy: options.graph_policy_router.clone(),
                 graph_host_tools: options.graph_host_tools.clone(),
@@ -1662,6 +1663,11 @@ fn configure_inner(
         None
     };
     if let Some(root) = &root {
+        let ambient = native_filesystem::ambient::AmbientRoot::new(
+            root.clone(),
+            Some(root_path.clone()),
+            options.agent_jobs.clone(),
+        );
         for core in aw_tools::filesystem::schema::Tool::ALL {
             if catalog.is_some_and(|catalog| !catalog.tools().contains(&core))
                 || !options.mode.access().permits(core.action())
@@ -1671,7 +1677,7 @@ fn configure_inner(
             if core == aw_tools::filesystem::schema::Tool::Remove && !durable_remove {
                 continue;
             }
-            let tool = Arc::new(CanonicalFilesystemTool::new(root.clone(), core, limits));
+            let tool = Arc::new(CanonicalFilesystemTool::new(ambient.clone(), core, limits));
             builder = if options.require_write_approval
                 && core == aw_tools::filesystem::schema::Tool::Write
             {
@@ -1689,6 +1695,9 @@ fn configure_inner(
         }
     }
     if shell_enabled {
+        let runtime = job_runtime.as_ref().ok_or(Error::Protocol(
+            "selected shell requires its original Job runtime",
+        ))?;
         let mut shell = make_shell(options, &root_path, limits.shell_stream_bytes)?
             .requiring_containment(options.local_process_containment);
         let review = if options.require_bash_approval {
@@ -1697,12 +1706,8 @@ fn configure_inner(
             None
         };
         let shell = Arc::new(shell);
-        let direct: Arc<dyn Tool> = if let Some(runtime) = &job_runtime {
-            runtime.register_shell(shell.clone())?;
-            Arc::new(job_tools::JobShell::new(runtime.clone(), shell))
-        } else {
-            shell
-        };
+        runtime.register_shell(shell.clone())?;
+        let direct = Arc::new(job_tools::JobShell::new(runtime.clone(), shell));
         builder = if let Some(shell) = review {
             let reviewed = approval::ReviewedTool {
                 tool: described_tool(direct, catalog)?,

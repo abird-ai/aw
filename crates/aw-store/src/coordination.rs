@@ -25,6 +25,9 @@ pub(crate) fn queue_store_contention(error: &Error) -> bool {
     )
 }
 pub(crate) const SOURCE_MUTATION_SCOPE_PREFIX: &str = "source-mutation:";
+pub(crate) const LAYOUT_PROCESS_SCOPE_PREFIX: &str = "layout-process:";
+// Old claims use the bare node ID and are never treated as unarmed.
+const UNARMED_LAYOUT_PROCESS: &str = "layout-unarmed-v1:";
 const MIN_LEASE_MICROS: i64 = 10_000;
 const MAX_LEASE_MICROS: i64 = 6 * 60 * 60 * 1_000_000;
 
@@ -120,8 +123,7 @@ fn validate_scope(scope_key: &str) -> Result<()> {
     Ok(())
 }
 
-// Source claims use the existing execution lease owner, but cannot be
-// renewed, settled or reconciled via the raw host lease APIs.
+// Typed claims cannot be renewed, settled or reconciled via raw lease APIs.
 fn validate_general_scope(scope_key: &str) -> Result<()> {
     validate_scope(scope_key)?;
     if scope_key.starts_with(QUEUE_ROOT_PREFIX) {
@@ -132,6 +134,11 @@ fn validate_general_scope(scope_key: &str) -> Result<()> {
     if scope_key.starts_with(SOURCE_MUTATION_SCOPE_PREFIX) {
         return Err(Error::Denied(
             "source mutation scope requires its typed owner barrier",
+        ));
+    }
+    if scope_key.starts_with(LAYOUT_PROCESS_SCOPE_PREFIX) {
+        return Err(Error::Denied(
+            "layout claim requires its original finite Process owner",
         ));
     }
     Ok(())
@@ -664,7 +671,7 @@ pub(crate) fn acquire_source_leases_in(
     }
     let at = now();
     admit_scope_leases_in(tx, process, at)?;
-    require_unleased_sources_in(tx, scopes)?;
+    require_unleased_sources_in(tx, scopes, None)?;
     scopes
         .iter()
         .map(|scope| {
@@ -679,6 +686,171 @@ pub(crate) fn acquire_source_leases_in(
             )
         })
         .collect()
+}
+
+/// Shared layout readers/writers have distinct scope keys per original node.
+/// Keep them until factual disposition, not process heartbeat or a TTL.
+pub(crate) fn acquire_layout_process_leases_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    scopes: &[String],
+    node: &str,
+) -> Result<Vec<LocalCoordinationLease>> {
+    if process.heartbeat_ttl_micros.is_some() {
+        return Err(Error::Denied(
+            "Process layout custody requires the exclusive Store owner",
+        ));
+    }
+    let at = now();
+    admit_scope_leases_in(tx, process, at)?;
+    let mut exists = db(tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key=?1)",
+    ))?;
+    let reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
+    scopes
+        .iter()
+        .map(|scope| {
+            // Unlike a reusable scope, even Released means this exact node was consumed.
+            if db(exists.query_row([scope], |row| row.get::<_, bool>(0)))? {
+                return Err(Error::Conflict(
+                    "original Process layout claim already exists",
+                ));
+            }
+            acquire_scope_lease_at_in(
+                tx,
+                process,
+                LocalLeaseKind::Execution,
+                scope,
+                Some(&reservation),
+                at,
+                i64::MAX,
+            )
+        })
+        .collect()
+}
+
+/// Commit the point after which a launch could have happened. The caller
+/// must not hand off the command until this complete-set update commits.
+pub(crate) fn arm_layout_process_leases_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    leases: &[LocalCoordinationLease],
+) -> Result<String> {
+    let at = now();
+    validate_process_in(tx, process, at)?;
+    let reservation = leases.first().and_then(|lease| lease.run_id.as_deref());
+    let node = reservation
+        .and_then(|id| id.strip_prefix(UNARMED_LAYOUT_PROCESS))
+        .ok_or(Error::Conflict(
+            "finite Process layout reservation is not unarmed",
+        ))?;
+    let mut arm = db(tx.prepare_cached(
+        "UPDATE local_coordination_leases SET run_id=?1,updated_at=?2
+         WHERE scope_kind='execution' AND scope_key=?3 AND holder_process_id=?4
+           AND store_generation=?5 AND generation=?6 AND state='active' AND run_id=?7",
+    ))?;
+    for lease in leases {
+        if db(arm.execute(params![
+            node,
+            at,
+            lease.scope_key,
+            process.process_id,
+            process.store_generation,
+            lease.generation,
+            reservation
+        ]))? != 1
+        {
+            return Err(Error::Conflict(
+                "finite Process layout reservation changed before arming",
+            ));
+        }
+    }
+    Ok(node.to_owned())
+}
+
+/// Factual no-start from an intact unarmed reservation of a prior exclusive
+/// owner, not from terminal status, missing rows or a negative OS probe.
+pub(crate) fn release_unarmed_layout_process_leases_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    scopes: &[String],
+    node: &str,
+) -> Result<()> {
+    let at = now();
+    validate_process_in(tx, process, at)?;
+    let store = StoreScope::load(tx)?;
+    let reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
+    let mut release = db(tx.prepare_cached(
+        "UPDATE local_coordination_leases SET state='released',updated_at=?1
+         WHERE scope_kind='execution' AND scope_key=?2 AND run_id=?3
+           AND store_generation=?4 AND state='hazard' AND expires_at=?5
+           AND holder_process_id IN (
+               SELECT process_id FROM local_process_incarnations
+               WHERE store_id=?6 AND store_generation=?4 AND process_kind='owner_lock'
+                 AND state<>'active' AND process_id<>?7
+           ) RETURNING holder_process_id,generation",
+    ))?;
+    let mut prior_owner = None;
+    for scope in scopes {
+        let (owner, generation): (String, u64) = db(release
+            .query_row(
+                params![
+                    at,
+                    scope,
+                    reservation,
+                    process.store_generation,
+                    i64::MAX,
+                    store.id().as_str(),
+                    process.process_id
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?
+        .ok_or(Error::Conflict(
+            "exact unarmed finite Process layout hazard is unavailable",
+        ))?;
+        if prior_owner.as_ref().is_some_and(|prior| prior != &owner) {
+            return Err(Error::Conflict(
+                "finite Process layout hazard has mixed owners",
+            ));
+        }
+        prior_owner = Some(owner);
+        event(
+            tx,
+            Some(process),
+            "lease.released",
+            Some("execution"),
+            Some(scope),
+            Some(generation),
+            serde_json::json!({"process_release":"not_started", "run_id":node, "reconciled_unarmed":true}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn settle_layout_process_leases_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    leases: &[LocalCoordinationLease],
+    evidence: Option<aw_tools::filesystem::runner::ProcessReleaseEvidence>,
+) -> Result<()> {
+    use aw_tools::filesystem::runner::ProcessReleaseEvidence;
+    let fact = match evidence {
+        Some(ProcessReleaseEvidence::NotStarted) => "not_started",
+        Some(ProcessReleaseEvidence::ClosedScopeEmpty) => "closed_scope_empty",
+        None => "unknown",
+    };
+    for lease in leases {
+        settle_scope_lease_with_detail_in(
+            tx,
+            process,
+            lease,
+            evidence.is_none(),
+            serde_json::json!({"process_release":fact, "run_id":lease.run_id}),
+        )?;
+    }
+    Ok(())
 }
 
 /// Reclaim an exact operation's complete hazard set for inspection only.
@@ -769,17 +941,22 @@ pub(crate) fn recover_source_leases_in(
 
 /// Read and write admission use the same scopes. The caller holds the
 /// publication transaction; absent/released scopes need no extra lease row.
-pub(crate) fn require_unleased_sources_in(c: &Connection, scopes: &[String]) -> Result<()> {
+pub(crate) fn require_unleased_sources_in(
+    c: &Connection,
+    scopes: &[String],
+    own_preparation: Option<&str>,
+) -> Result<()> {
     let mut query = db(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
-         WHERE scope_kind='execution' AND scope_key=?1 AND state IN ('active','hazard'))",
+         WHERE scope_kind='execution' AND scope_key=?1 AND state IN ('active','hazard')
+           AND (?2 IS NULL OR run_id IS NOT ?2))",
     ))?;
     for scope in scopes {
         validate_scope(scope)?;
         if !scope.starts_with(SOURCE_MUTATION_SCOPE_PREFIX) {
             return Err(Error::Config("invalid source mutation scope".into()));
         }
-        if db(query.query_row([scope], |row| row.get::<_, bool>(0)))? {
+        if db(query.query_row(params![scope, own_preparation], |row| row.get::<_, bool>(0)))? {
             return Err(Error::Conflict(
                 "source mutation is active or requires reconciliation",
             ));
@@ -876,6 +1053,22 @@ pub(crate) fn settle_scope_lease_in(
     lease: &LocalCoordinationLease,
     uncertain_external_effect: bool,
 ) -> Result<()> {
+    settle_scope_lease_with_detail_in(
+        c,
+        process,
+        lease,
+        uncertain_external_effect,
+        serde_json::json!({"uncertain_external_effect":uncertain_external_effect}),
+    )
+}
+
+fn settle_scope_lease_with_detail_in(
+    c: &Connection,
+    process: &ProcessIdentity,
+    lease: &LocalCoordinationLease,
+    uncertain_external_effect: bool,
+    detail: serde_json::Value,
+) -> Result<()> {
     let at = now();
     validate_process_in(c, process, at)?;
     if lease.holder_process_id != process.process_id
@@ -920,7 +1113,7 @@ pub(crate) fn settle_scope_lease_in(
         Some(lease.kind.as_str()),
         Some(&lease.scope_key),
         Some(lease.generation),
-        serde_json::json!({"uncertain_external_effect":uncertain_external_effect}),
+        detail,
     )?;
     Ok(())
 }

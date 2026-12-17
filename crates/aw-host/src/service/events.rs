@@ -10,22 +10,14 @@ use aw_store::{SessionStore, TypedEventCaller};
 /// Host-owned automatic delivery. Durable publications and subscriptions
 /// remain usable by an explicitly driven scheduler when this is absent.
 pub trait EventRuntime: Send + Sync {
-    fn subscription_wake(
-        &self,
-        caller: &aw_agent_core::PrincipalId,
-        recipient: &str,
-    ) -> Result<Option<String>>;
-    /// Select without installing a new grant. Legacy runtimes may return a
-    /// previously issued reference. The Store commits a new selection with the rule.
+    /// Select without installing a grant. The Store commits the selection with the rule.
     fn select_subscription_wake(
         &self,
         _store: &SessionStore,
-        caller: &aw_agent_core::PrincipalId,
-        recipient: &str,
-    ) -> Result<Option<aw_store::EventWake>> {
-        Ok(self
-            .subscription_wake(caller, recipient)?
-            .map(aw_store::EventWake::Existing))
+        _caller: &aw_agent_core::PrincipalId,
+        _recipient: &str,
+    ) -> Result<Option<aw_store::EventWakeSelection>> {
+        Ok(None)
     }
     fn published(&self);
     /// Release protected file Event detail only while the current native grant is held.

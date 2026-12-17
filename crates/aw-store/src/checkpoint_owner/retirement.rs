@@ -38,24 +38,6 @@ fn require_writer(
     }
 }
 
-fn require_no_restore(c: &Connection, store: &SessionStore, checkpoint: &str) -> Result<()> {
-    // An unresolved restore retains the original immutable checkpoint and
-    // history base. Do not retire its last durable history root or discard
-    // anchor descriptors while the original operation still needs them.
-    construction_receipt::require_no_unresolved_task_restore_in(c, checkpoint)?;
-    let registry = store.inner.source_drivers.reader()?;
-    construction_receipt::visit_unresolved_sources(c, &registry, |receipt, _, _| {
-        if receipt
-            .restore_boundary
-            .as_ref()
-            .is_some_and(|boundary| boundary.checkpoint() == checkpoint)
-        {
-            return Err(Error::Conflict("checkpoint has an unresolved restore"));
-        }
-        Ok(())
-    })
-}
-
 fn retained_in(c: &Connection, row: &CheckpointRow) -> Result<Option<SourceSet>> {
     if row.snapshot.lifecycle != CheckpointLifecycle::Retired {
         return Err(Error::Conflict(
@@ -113,7 +95,7 @@ fn cleanup_inputs_in(
         return Ok(None);
     };
     let writer = require_writer(c, &row, scope.map(|(_, epoch)| epoch))?;
-    require_no_restore(c, store, checkpoint)?;
+    construction_receipt::require_no_unresolved_restore_in(c, checkpoint)?;
     require_unshared_in(c, checkpoint)?;
     let registry = store.inner.source_drivers.reader()?;
     for anchor in &set.anchors {
@@ -170,18 +152,13 @@ fn require_project(row: &CheckpointRow, project: &str) -> Result<()> {
     super::require_checkpoint_project(project, &row.snapshot.source_agent_ref)
 }
 
-fn retire_in(
-    c: &Connection,
-    store: &SessionStore,
-    row: &CheckpointRow,
-    epoch: Option<u64>,
-) -> Result<bool> {
+fn retire_in(c: &Connection, row: &CheckpointRow, epoch: Option<u64>) -> Result<bool> {
     require_writer(c, row, epoch)?;
     if row.snapshot.lifecycle == CheckpointLifecycle::Retired {
         return Ok(false);
     }
     let checkpoint = &row.snapshot.id;
-    require_no_restore(c, store, checkpoint)?;
+    construction_receipt::require_no_unresolved_restore_in(c, checkpoint)?;
     if db(c.execute(
         "UPDATE checkpoints SET lifecycle='retired' WHERE checkpoint_id=?1 AND lifecycle='live'",
         [checkpoint],
@@ -300,7 +277,7 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let row = require_manager(&tx, actor, checkpoint)?;
-        if !retire_in(&tx, self, &row, None)? {
+        if !retire_in(&tx, &row, None)? {
             return Ok(());
         }
         durability::commit_event(
@@ -395,7 +372,7 @@ impl SessionStore {
             return Ok(CheckpointDeleteOutcome::Retired);
         }
         let row = authorize()?;
-        let changed = retire_in(&tx, self, &row, writer_epoch)?;
+        let changed = retire_in(&tx, &row, writer_epoch)?;
         // A new request against an existing tombstone records its own
         // acknowledgement, not a second retirement transition.
         durability::commit_event_position_with_id(
@@ -539,7 +516,7 @@ impl CheckpointRetention<'_> {
             if retained_in(&tx, &row)?.as_ref() != Some(&set) {
                 return Err(Error::Conflict("retained checkpoint anchors changed"));
             }
-            require_no_restore(&tx, store, checkpoint)?;
+            construction_receipt::require_no_unresolved_restore_in(&tx, checkpoint)?;
             require_unshared_in(&tx, checkpoint)?;
             // Factual settlement after an admitted cleanup, not a new source
             // effect. Later actor revocation cannot erase the original fact.

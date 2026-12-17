@@ -22,7 +22,7 @@ const HOST_AUTHORITY_REF: &str = "host:events.subscribe";
 pub(crate) const DIRECTORY_WATCH_AUTHORITY: &str = "host:directory-watch-input";
 
 enum Delivery<'a> {
-    Scheduler,
+    // Absent epoch: original v54 translation only, not attached recovery.
     Wake(&'a EventSubscriptionView, Option<StorePos>, Option<u64>),
     DirectoryWatch {
         caller: &'a PrincipalId,
@@ -73,6 +73,12 @@ pub struct EventReadyInput {
     pub delivery_id: String,
     pub source_ref: String,
     pub payload: String,
+}
+
+impl EventReadyInput {
+    pub fn queue_sender(&self) -> String {
+        event_input::queue_sender(&self.source_ref)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,29 +150,6 @@ impl SessionStore {
         let update = Self::subscribe_events_in(&tx, actor, subject, recipient_ref, enabled, false)?;
         db(tx.commit())?;
         Ok(update)
-    }
-
-    pub(crate) fn subscribe_events_with_wake_in(
-        tx: &rusqlite::Connection,
-        actor: &PrincipalId,
-        subject: &str,
-        recipient_ref: &str,
-        enabled: bool,
-        once: bool,
-        wake: &str,
-    ) -> Result<EventSubscriptionUpdate> {
-        let receipt = crate::agent_job_events::wake_admission_in(tx, wake)?
-            .ok_or(Error::Denied("Event wake admission is unavailable"))?;
-        require_subscription_wake(&receipt, actor, recipient_ref)?;
-        Self::subscribe_events_with_authority_in(
-            tx,
-            actor,
-            subject,
-            recipient_ref,
-            enabled,
-            once,
-            wake,
-        )
     }
 
     /// A constructor may prearm its own finite Job's exact settlement using
@@ -549,18 +532,7 @@ impl SessionStore {
         db(rows.collect())
     }
 
-    /// Reconstruct one page of accepted, unconsumed Inputs for the exact automatic
-    /// work authority. Existing queue entries deduplicate by the same delivery ID.
-    pub fn pending_event_wakes(
-        &self,
-        actor: &PrincipalId,
-        rule: &EventSubscriptionView,
-        after: u64,
-        limit: usize,
-    ) -> Result<(Vec<EventReadyInput>, Option<u64>)> {
-        self.pending_event_wakes_through(actor, rule, after, i64::MAX as u64, limit, None)
-    }
-
+    /// Reconstruct one page as of the same snapshot as the attached writer check.
     fn pending_event_wakes_through(
         &self,
         actor: &PrincipalId,
@@ -568,35 +540,34 @@ impl SessionStore {
         after: u64,
         through: u64,
         limit: usize,
-        writer_epoch: Option<u64>,
+        writer_epoch: u64,
     ) -> Result<(Vec<EventReadyInput>, Option<u64>)> {
         if limit == 0 || limit > 256 {
             return Err(Error::Limit("invalid pending EventInput page limit"));
         }
-        let connection = self.connection()?;
-        let (session, branch) = agent_owner::key_for_ref(&connection, &rule.recipient_ref)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
+        let (session, branch) = agent_owner::key_for_ref(&tx, &rule.recipient_ref)?;
         let recipient = agent_owner::AgentKey::new(&session, &branch);
-        authorize_management(&connection, actor, recipient)?;
+        authorize_management(&tx, actor, recipient)?;
         // Fulfilled one-shots retain their Inputs, not permission to wake a closed Agent.
-        if agent_owner::lifecycle(&connection, recipient)?.0 != "open" {
+        if agent_owner::lifecycle(&tx, recipient)?.0 != "open" {
             return Ok((Vec::new(), None));
         }
-        if let Some(epoch) = writer_epoch {
-            crate::workspace_writer::verify_writer_epoch_for_session(&connection, &session, epoch)?;
-        }
+        crate::workspace_writer::verify_writer_epoch_for_session(&tx, &session, writer_epoch)?;
         if rule.authority_ref == DIRECTORY_WATCH_AUTHORITY {
             return Err(Error::Denied(
                 "directory watch inputs do not authorize automatic Turns",
             ));
         }
         let recipient_access = agent_owner::authorize_permission(
-            &connection,
+            &tx,
             actor,
             recipient,
             agent_owner::AgentPermission::Submit,
         )?;
 
-        let mut query = db(connection.prepare(
+        let mut query = db(tx.prepare_cached(
             "SELECT i.delivery_id,i.event_position,i.source_ref,i.source_agent_ref,i.subject,
                     i.event_rev,i.data_json,i.disclosure_manifest,i.source_access_generation
              FROM agent_event_inputs i
@@ -659,7 +630,7 @@ impl SessionStore {
         ) in rows
         {
             let EventAuthorization::Allow(source) =
-                event_authority::authorize_agent_ref(&connection, actor, &source_agent_ref)?
+                event_authority::authorize_agent_ref(&tx, actor, &source_agent_ref)?
             else {
                 continue;
             };
@@ -668,7 +639,7 @@ impl SessionStore {
             }
             if !matches!(
                 crate::history_owner::authorize_event_delivery(
-                    &connection,
+                    &tx,
                     actor,
                     &source_agent_ref,
                     &rule.recipient_ref,
@@ -678,75 +649,56 @@ impl SessionStore {
             ) {
                 continue;
             }
-            let mut payload = serde_json::json!({"subject":subject,"source_ref":source_ref,"event_rev":event_rev});
-            if let Some(data) = data {
-                payload["data"] = serde_json::from_str(&data)
-                    .map_err(|_| Error::Storage("invalid EventInput metadata"))?;
-            }
+            let payload = event_input::native_queue_payload(
+                &subject,
+                &source_ref,
+                event_rev,
+                data.as_deref(),
+            )?;
             inputs.push(EventReadyInput {
                 delivery_id,
                 source_ref,
-                payload: payload.to_string(),
+                payload,
             });
         }
         Ok((inputs, next))
     }
 
-    /// Lower host-scheduler seam: consume one bounded subscription window.
-    ///
-    /// This creates no worker and performs no polling. The caller decides when
-    /// to invoke it; EventScan supplies ordered candidates and EventInput owns
-    /// the only acceptance/dedupe linearization transaction.
-    pub fn event_subscription_deliver(
-        &self,
-        recipient_ref: &str,
-        subject: &str,
-        limit: usize,
-    ) -> Result<EventSubscriptionDeliveryRun> {
-        self.deliver_subscription(recipient_ref, subject, limit, Delivery::Scheduler)
-    }
-
-    /// Sweep only the exact subscription generation authorized by the live
-    /// recipient. A concurrently replaced rule must supply its own authority.
-    pub fn deliver_event_wake(
+    /// Accept one bounded subscription window under the selected rule and
+    /// original recipient writer. Does not queue work, poll or wake a worker.
+    pub fn deliver_event_wake_window(
         &self,
         rule: &EventSubscriptionView,
         limit: usize,
+        writer_epoch: u64,
     ) -> Result<EventSubscriptionDeliveryRun> {
         self.deliver_subscription(
             &rule.recipient_ref,
             &rule.subject,
             limit,
-            Delivery::Wake(rule, None, None),
+            Delivery::Wake(rule, None, Some(writer_epoch)),
         )
     }
 
-    /// Catch up one captured rule in separate bounded writer transactions.
-    pub fn catch_up_event_wake(&self, rule: &EventSubscriptionView, limit: usize) -> Result<()> {
+    /// Catch up a live v54 translation without requiring an attached driver.
+    /// Commits accepted Inputs, not Queue custody or a wake signal.
+    pub fn catch_up_translated_event_wake(
+        &self,
+        rule: &EventSubscriptionView,
+        limit: usize,
+    ) -> Result<()> {
         self.sweep_event_wake(rule, limit, None, || Ok(()), |_| Ok(()))
     }
 
-    /// Recover unconsumed Inputs as each window commits, including previously
-    /// accepted work after a missed signal. Recheck the live binding before
-    /// each scan and Queue projection. Neither callback holds the Store lock.
+    /// Recover unconsumed Inputs under the attached driver's original epoch.
+    /// Recheck the live binding before each scan and Queue projection.
+    /// Neither callback holds the Store lock.
     pub fn reconcile_event_wake(
         &self,
         actor: &PrincipalId,
         rule: &EventSubscriptionView,
         limit: usize,
-        check: impl Fn() -> Result<()>,
-        project: impl FnMut(&EventReadyInput) -> Result<()>,
-    ) -> Result<()> {
-        self.reconcile_event_wake_with_epoch(actor, rule, limit, None, check, project)
-    }
-
-    /// An attached driver supplies its immutable epoch for every scan commit.
-    pub fn reconcile_event_wake_with_epoch(
-        &self,
-        actor: &PrincipalId,
-        rule: &EventSubscriptionView,
-        limit: usize,
-        writer_epoch: Option<u64>,
+        writer_epoch: u64,
         check: impl Fn() -> Result<()>,
         mut project: impl FnMut(&EventReadyInput) -> Result<()>,
     ) -> Result<()> {
@@ -779,7 +731,7 @@ impl SessionStore {
             check()?;
             return recover(self.event_wake_tail()?.get());
         }
-        self.sweep_event_wake(rule, limit, writer_epoch, &check, recover)
+        self.sweep_event_wake(rule, limit, Some(writer_epoch), &check, recover)
     }
 
     fn event_wake_tail(&self) -> Result<StorePos> {
@@ -925,6 +877,9 @@ impl SessionStore {
                 || subscription.created_by != rule.created_by
                 || subscription.state != "active"
             {
+                if epoch.is_none() {
+                    return Err(Error::Conflict("Event subscription replaced before wake"));
+                }
                 // A racing sweeper may already have accepted this one-shot.
                 // Let the caller recover that exact input without scanning a
                 // newer generation that reused the subject.
@@ -967,6 +922,18 @@ impl SessionStore {
             ));
         }
 
+        let once = is_once(tx, &subscription)?;
+        // The writer transaction pins both routes. Epoch-free catch-up is
+        // only for a captured compatibility rule, not native wake recovery.
+        let translation = if once {
+            None
+        } else {
+            event_input::legacy_compat(tx, &subscription)?
+        };
+        if matches!(delivery, Delivery::Wake(_, _, None)) && translation.is_none() {
+            return Err(Error::Conflict("Event wake has no live translation"));
+        }
+
         let creator = PrincipalId::new(subscription.created_by.clone())?;
         let scope = StoreScope::load(tx)?;
         if subscription.store_id != scope.id().as_str()
@@ -998,13 +965,6 @@ impl SessionStore {
         }
 
         use event_input::DeliveryRoute::{Native, Translated};
-        let once = is_once(tx, &subscription)?;
-        // The immediate writer transaction pins both routes for this scan.
-        let translation = if once {
-            None
-        } else {
-            event_input::legacy_compat(tx, &subscription)?
-        };
         // Give an authorized translated wake its original scheduling hint
         // when both routes name one Input. Native still checks its own grant.
         let (primary, secondary) = match translation.as_ref() {
@@ -1013,8 +973,8 @@ impl SessionStore {
             Some(rule) => (Translated(rule), None),
         };
         let mut fence = EventScanFence::capture(tx)?;
-        if let Delivery::Wake(_, ceiling, _) = delivery {
-            fence.ceiling = ceiling;
+        if let Delivery::Wake(_, Some(ceiling), _) = delivery {
+            fence.ceiling = Some(ceiling);
         }
         let mut position = start;
         let mut examined = 0usize;
@@ -1418,6 +1378,36 @@ fn update(
 }
 
 #[cfg(test)]
+impl SessionStore {
+    /// Select the current rule for Store fixtures that exercise acceptance,
+    /// not attachment. Production callers carry their original selection.
+    pub(crate) fn deliver_current_event_for_test(
+        &self,
+        recipient: &str,
+        subject: &str,
+        limit: usize,
+    ) -> Result<EventSubscriptionDeliveryRun> {
+        let (rule, epoch) = self.read_agent_snapshot(|c| {
+            let rule = db(c.query_row(
+                "SELECT s.subject,s.generation,
+                        CASE WHEN o.delivery_id IS NOT NULL THEN 'fulfilled' ELSE s.state END,
+                        s.created_by,s.authority_ref,s.created_at,o.generation IS NOT NULL
+                 FROM event_subscriptions_current s LEFT JOIN event_one_shot_subscriptions o
+                        USING(recipient_ref,subject,generation)
+                 WHERE s.recipient_ref=?1 AND s.subject=?2",
+                params![recipient, subject],
+                |row| subscription_view(recipient, row),
+            ))?;
+            let (session, _) = agent_owner::key_for_ref(c, recipient)?;
+            let epoch =
+                crate::workspace_writer::workspace_writer_for_session(c, &session)?.writer_epoch;
+            Ok((rule, epoch))
+        })?;
+        self.deliver_event_wake_window(&rule, limit, epoch)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::event_read::tests::create_agent;
@@ -1436,22 +1426,36 @@ mod tests {
             .event_wake_rules(&actor, &recipient, None, 1)?
             .remove(0);
         let publish = || store.events_publish(&actor, &source, "#ready", None);
+        let epoch = {
+            let c = store.connection()?;
+            let (session, _) = agent_owner::key_for_ref(&c, &recipient)?;
+            crate::workspace_writer::workspace_writer_for_session(&c, &session)?.writer_epoch
+        };
+        let scan = || store.deliver_event_wake_window(&rule, 2, epoch);
 
         // One previously accepted Input without a signal, then two scan windows.
         publish()?;
         assert!(matches!(
-            store.reconcile_event_wake_with_epoch(
+            store.catch_up_translated_event_wake(&rule, 2),
+            Err(Error::Conflict("Event wake has no live translation"))
+        ));
+        assert!(matches!(
+            store.reconcile_event_wake(
                 &actor,
                 &rule,
                 2,
-                Some(u64::MAX),
+                u64::MAX,
                 || Ok(()),
                 |_| panic!("stale projection")
             ),
             Err(Error::Conflict(_))
         ));
-        assert!(store.pending_event_wakes(&actor, &rule, 0, 2)?.0.is_empty());
-        let lost = store.deliver_event_wake(&rule, 2)?;
+        assert!(matches!(
+            store.deliver_event_wake_window(&rule, 2, epoch + 1),
+            Err(Error::Conflict(_))
+        ));
+        let lost = scan()?;
+        assert_eq!(lost.accepted, 1);
         for _ in 0..3 {
             publish()?;
         }
@@ -1460,6 +1464,7 @@ mod tests {
             &actor,
             &rule,
             2,
+            epoch,
             || Ok(()),
             |input| {
                 if ids.is_empty() {
@@ -1471,7 +1476,7 @@ mod tests {
         )?;
         assert_eq!(ids.len(), 4);
         assert_eq!(ids[0], lost.ready_inputs[0]);
-        let later = store.deliver_event_wake(&rule, 2)?;
+        let later = scan()?;
         assert_eq!(
             later.accepted, 1,
             "the next wake still owns the later Event"
@@ -1488,11 +1493,12 @@ mod tests {
             &actor,
             &rule,
             2,
+            epoch,
             || Ok(()),
             |input| {
                 if replay.is_empty() {
                     publish()?;
-                    assert_eq!(store.deliver_event_wake(&rule, 2)?.accepted, 2);
+                    assert_eq!(scan()?.accepted, 2);
                 }
                 replay.push(input.delivery_id.clone());
                 Ok(())
@@ -1500,14 +1506,21 @@ mod tests {
         )?;
         assert_eq!(replay.len(), 8);
         assert!(replay.starts_with(&ids));
-        let (pending, _) = store.pending_event_wakes(&actor, &rule, 0, 16)?;
+        let mut pending = Vec::new();
+        store.reconcile_event_wake(
+            &actor,
+            &rule,
+            16,
+            epoch,
+            || Ok(()),
+            |input| {
+                pending.push(input.delivery_id.clone());
+                Ok(())
+            },
+        )?;
         assert_eq!(pending.len(), 9);
-        assert!(pending
-            .iter()
-            .take(8)
-            .map(|input| &input.delivery_id)
-            .eq(&replay));
-        assert!(store.deliver_event_wake(&rule, 2)?.ready_inputs.is_empty());
+        assert!(pending.starts_with(&replay));
+        assert!(scan()?.ready_inputs.is_empty());
         Ok(())
     }
 }

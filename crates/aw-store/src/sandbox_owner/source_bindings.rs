@@ -1,12 +1,12 @@
 //! Durable named bindings within the logical Sandbox owner.
 use crate::{
-    db, durability, now, tool_root_key, Error, PrincipalId, Result, SessionStore,
-    SourceMutationSet, StoreMode,
+    db, durability, now, Error, PrincipalId, Result, SessionStore, SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, CheckpointPolicy, DriverKey, NamedPreparedSource,
     RetainedSourceArtifact, SourceAccess, SourceBinding, SourceDriverRegistry,
-    SourceDriverRegistryReader, SourceName, SourceSetLimit, HARD_MAX_SOURCES_PER_SANDBOX,
+    SourceDriverRegistryReader, SourceDriverValidation, SourceName, SourceSetLimit,
+    HARD_MAX_SOURCES_PER_SANDBOX,
 };
 use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,7 @@ pub(super) fn summaries(
 }
 
 fn require_binding(
-    registry: &SourceDriverRegistryReader,
+    registry: &SourceDriverValidation<'_>,
     binding: &SourceBinding,
     preparation: Option<&NamedPreparedSource>,
 ) -> Result<()> {
@@ -636,7 +636,7 @@ impl SessionStore {
             .working_directory
             .to_str()
             .ok_or(Error::Storage("invalid Sandbox working directory"))?;
-        super::require_no_retained_layout_in(&tx, tool_root, cwd)?;
+        super::require_no_retained_layout_in(&tx, tool_root, cwd, None)?;
         let count = bindings.len() - usize::from(old.is_some()) + usize::from(binding.is_some());
         if count == 0 && verify_final.is_none() {
             // Never turn a protected source layout into an ambient root
@@ -664,15 +664,15 @@ impl SessionStore {
         // Agent's ambient layout or another known open layout. Physical
         // aliases and cross-Store isolation remain the host's responsibility.
         if bindings.is_empty() || count == 0 {
+            if bindings.is_empty() {
+                super::require_no_layout_sessions_in(&tx, tool_root, cwd)?;
+            }
             let used: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_state_current WHERE sandbox_id=?1)
-                 OR EXISTS(SELECT 1 FROM sandboxes_current
-                   WHERE sandbox_id<>?1 AND lifecycle='open'
-                     AND (tool_root IN (?2,?3) OR working_directory IN (?2,?3)))",
-                params![sandbox, tool_root, cwd],
+                "SELECT EXISTS(SELECT 1 FROM agent_state_current WHERE sandbox_id=?1)",
+                [&sandbox],
                 |row| row.get(0),
             ))?;
-            if used {
+            if used || super::has_open_layout_in(&tx, tool_root, cwd, Some(&sandbox))? {
                 return Err(Error::Conflict(
                     "source-bearing layout transition requires an unused isolated Sandbox",
                 ));
@@ -690,7 +690,8 @@ impl SessionStore {
                 ));
             }
         }
-        super::require_layout_quiescent_in(&tx, &sandbox, &tool_root_key(&current.tool_root)?)?;
+        super::require_layout_quiescent_in(&tx, &current)?;
+        crate::source_barrier::require_unleased_layout_in(&tx, tool_root, cwd)?;
         SourceMutationSet::from_binding_refs(bindings.iter().map(|stored| &stored.binding))?
             .require_unleased_in(&tx)?;
         let registry = self.inner.source_drivers.reader()?;
@@ -797,46 +798,49 @@ fn require_unshared_materializations_in(
     snapshot: &super::SandboxSnapshot,
 ) -> Result<()> {
     require_no_retained_children_in(c, &snapshot.canonical_ref)?;
-    let root = snapshot
-        .tool_root
-        .to_str()
-        .ok_or(Error::Storage("invalid Sandbox tool root"))?;
-    let cwd = snapshot
-        .working_directory
-        .to_str()
-        .ok_or(Error::Storage("invalid Sandbox working directory"))?;
-    // Open aliases remain live dependencies; closed aliases with
-    // managed provenance still hold physical custody. A closed passive
-    // binding (no owned descriptor) is not itself a second release owner.
-    let mut query = db(c.prepare_cached(
-        "SELECT s.sandbox_id,s.lifecycle FROM (
-             SELECT other.sandbox_id FROM sandbox_source_bindings_current owned
-             JOIN sandbox_source_bindings_current other
-               ON other.driver_key=owned.driver_key AND other.source_ref=owned.source_ref
-              AND other.materialization=owned.materialization
-             WHERE owned.sandbox_id=?1 AND other.sandbox_id<>?1
-             UNION
-             SELECT s.sandbox_id FROM sandboxes_current s
-             WHERE s.sandbox_id<>?1 AND (
-                 (s.lifecycle='open' AND s.parent_sandbox_id=?1)
-                 OR ((s.tool_root IN (?2,?3) OR s.working_directory IN (?2,?3))
-                     AND EXISTS(SELECT 1 FROM sandbox_source_bindings_current b
-                                WHERE b.sandbox_id=s.sandbox_id))
-             )
-         ) aliases JOIN sandboxes_current s ON s.sandbox_id=aliases.sandbox_id",
+    let (root, cwd) = snapshot.layout_paths()?;
+    super::require_layout_session_releases_in(c, root, cwd, Some(&snapshot.canonical_ref))?;
+    let sandbox = &snapshot.canonical_ref;
+    let shared = || Error::Conflict("Sandbox materialization is still required by another Sandbox");
+    if super::has_open_layout_in(c, root, cwd, Some(sandbox))? {
+        return Err(shared());
+    }
+    // Lineage and exact materialization identity can overlap independent
+    // of layout. Closed passive bindings are not second release owners.
+    let has_managed_custody = |other: &str| -> Result<bool> {
+        Ok(
+            crate::construction_receipt::original_materializations_in(c, other)?.is_some()
+                || attachment::has_attachment_in(c, other)?,
+        )
+    };
+    let mut exact = db(c.prepare_cached(
+        "SELECT s.sandbox_id,s.lifecycle
+         FROM sandbox_source_bindings_current owned
+         JOIN sandbox_source_bindings_current other
+           ON other.driver_key=owned.driver_key AND other.source_ref=owned.source_ref
+          AND other.materialization=owned.materialization
+         JOIN sandboxes_current s ON s.sandbox_id=other.sandbox_id
+         WHERE owned.sandbox_id=?1 AND other.sandbox_id<>?1
+         UNION
+         SELECT sandbox_id,lifecycle FROM sandboxes_current
+         WHERE parent_sandbox_id=?1 AND lifecycle='open'",
     ))?;
-    let mut rows = db(query.query(params![snapshot.canonical_ref, root, cwd]))?;
+    let mut rows = db(exact.query([sandbox]))?;
     while let Some(row) = db(rows.next())? {
-        let other: String = db(row.get(0))?;
-        let lifecycle: String = db(row.get(1))?;
-        if lifecycle != "closed"
-            || crate::construction_receipt::original_materializations_in(c, &other)?.is_some()
-            || attachment::has_attachment_in(c, &other)?
+        if db(row.get::<_, String>(1))? != "closed"
+            || has_managed_custody(&db(row.get::<_, String>(0))?)?
         {
-            return Err(Error::Conflict(
-                "Sandbox materialization is still required by another Sandbox",
-            ));
+            return Err(shared());
         }
+    }
+    let mut closed = db(c.prepare_cached(
+        "SELECT s.sandbox_id,s.tool_root,s.working_directory FROM sandboxes_current s
+         WHERE s.sandbox_id<>?1 AND s.lifecycle='closed'
+           AND EXISTS(SELECT 1 FROM sandbox_source_bindings_current b WHERE b.sandbox_id=s.sandbox_id)",
+    ))?;
+    let rows = db(closed.query([sandbox]))?;
+    if super::any_layout_row(rows, root, cwd, |other, _, _| has_managed_custody(other))? {
+        return Err(shared());
     }
     Ok(())
 }
@@ -927,15 +931,21 @@ fn closed_cleanup_inputs_in(
         caller.check_writer(&snapshot.project_ref, writer.writer_epoch)?;
         super::require_close_quiescent_in(c, &snapshot, true)?;
         require_unshared_materializations_in(c, &snapshot)?;
-        let registry = store.inner.source_drivers.reader()?;
         let recipes = release::managed_preparations_in(c, &snapshot.canonical_ref, &bindings)?;
-        for (i, binding) in bindings.iter().enumerate() {
-            require_binding(
-                &registry,
-                &binding.binding,
-                recipes.as_ref().map(|set| &set[i]),
-            )?;
-        }
+        store
+            .inner
+            .source_drivers
+            .reader()?
+            .with_validation(|validation| {
+                for (i, binding) in bindings.iter().enumerate() {
+                    require_binding(
+                        validation,
+                        &binding.binding,
+                        recipes.as_ref().map(|set| &set[i]),
+                    )?;
+                }
+                Ok(())
+            })?;
     }
     Ok((snapshot, bindings))
 }
@@ -986,10 +996,15 @@ impl SessionStore {
         }
         let (_, bindings) = closed_retained_in(&tx, &sandbox)?;
         let sources = release::retained_preparations_in(&tx, &sandbox, &bindings)?;
-        let registry = self.inner.source_drivers.reader()?;
-        for (binding, source) in bindings.iter().zip(&sources) {
-            require_binding(&registry, &binding.binding, Some(source))?;
-        }
+        self.inner
+            .source_drivers
+            .reader()?
+            .with_validation(|validation| {
+                for (binding, source) in bindings.iter().zip(&sources) {
+                    require_binding(validation, &binding.binding, Some(source))?;
+                }
+                Ok(())
+            })?;
         db(tx.commit())?;
         Ok(sources)
     }
@@ -1192,7 +1207,7 @@ pub(crate) fn visit_driver_artifacts(
 /// A compatible registration is not authority to materialize or execute.
 pub(crate) fn revalidate_in(
     tx: &Connection,
-    registry: &SourceDriverRegistryReader,
+    registry: &SourceDriverValidation<'_>,
     exclusive_owner_recovery: bool,
 ) -> Result<()> {
     let any: bool = db(tx.query_row(

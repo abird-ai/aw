@@ -2330,6 +2330,16 @@ mod tests {
         let (session, branch) = owner
             .create(&actor, "claimed-but-uncertain-input", binding())
             .unwrap();
+        let agent =
+            aw_store_api::SessionBackend::agent_binding(&owner, &actor, &session.id, &branch.id)
+                .unwrap();
+        let project = format!(
+            "/d:{}/i:{}/p:{}",
+            agent.domain_handle, agent.identity_handle, agent.project_handle
+        );
+        let alias = owner
+            .sandbox_create_fresh(&actor, &project, &binding())
+            .unwrap();
         let epoch = owner
             .workspace_writer(&actor, None, &session.workspace_id)
             .unwrap()
@@ -2351,24 +2361,17 @@ mod tests {
                 "ORIGINAL_CLAIMED_INPUT_DO_NOT_AUTO_REPLAY",
             )
             .unwrap();
-        crate::actor_queue::require_structural_quiescence_in(
-            &owner.connection().unwrap(),
-            &session.id,
-            &branch.id,
-        )
-        .unwrap();
+        crate::sandbox_owner::require_layout_quiescent_in(&owner.connection().unwrap(), &alias)
+            .unwrap();
         let claim = owner
             .actor_queue_claim_next(&actor, &session.id, &branch.id, "local", "r9g1a1g1", epoch)
             .unwrap()
             .expect("real original Pending was claimed");
         assert_eq!(claim.fact.state, crate::QueueState::Claimed);
         assert_eq!(claim.fact.payload_ref, original.payload_ref);
+        // No Run yet, and the Agent is bound to the other Sandbox.
         assert!(matches!(
-            crate::actor_queue::require_structural_quiescence_in(
-                &owner.connection().unwrap(),
-                &session.id,
-                &branch.id,
-            ),
+            owner.sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev)),
             Err(Error::Conflict(
                 "Actor queue still has unresolved execution custody"
             ))

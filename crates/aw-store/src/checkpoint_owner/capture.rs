@@ -8,10 +8,11 @@ use crate::{
         self, ConstructionCandidate, ConstructionOperation, ConstructionPreparation,
         PreparationState,
     },
-    db, history_owner, id, key, label,
-    sandbox_owner::open_binding_in,
-    sandbox_owner::source_bindings::{self, VersionedSourceBinding},
-    session_in,
+    db, history_owner, id, label,
+    sandbox_owner::{
+        self, open_binding_in,
+        source_bindings::{self, VersionedSourceBinding},
+    },
     store_scope::StoreScope,
     user_for_principal, Error, Result, SessionStore, SourceMutationBarrier, SourceMutationSet,
 };
@@ -200,11 +201,8 @@ fn observe_in(
         agent_owner::authorize_permission(connection, actor, origin, AgentPermission::View)?;
     let agent_ref = agent_owner::canonical_ref(connection, origin)?;
     let (sandbox_ref, sandbox_rev) = open_binding_in(connection, origin)?;
-    crate::sandbox_owner::require_layout_quiescent_in(
-        connection,
-        &sandbox_ref,
-        &key(&session_in(connection, origin.session)?.binding)?,
-    )?;
+    let sandbox = sandbox_owner::snapshot_row(connection, &sandbox_ref)?;
+    sandbox_owner::require_layout_quiescent_in(connection, &sandbox)?;
     let bindings =
         source_bindings::select_in(connection, &sandbox_ref, selection.names(), limit, registry)?;
     if bindings.is_empty() {
@@ -637,20 +635,15 @@ mod tests {
         let store =
             SessionStore::open_with_sources(&temp.0, registry, SourceSetLimit::new(3).unwrap())
                 .unwrap();
-        let (session, branch) = store
-            .create(
-                &actor,
-                "capture",
-                crate::SessionBinding {
-                    working_directory: PathBuf::from("/tmp"),
-                    tool_root: PathBuf::from("/tmp"),
-                    system_prompt: "system".into(),
-                    profile_hint: "fixture".into(),
-                    model_hint: "model".into(),
-                    destination_fingerprint: "0".repeat(64),
-                },
-            )
-            .unwrap();
+        let layout = crate::SessionBinding {
+            working_directory: PathBuf::from("/tmp"),
+            tool_root: PathBuf::from("/tmp"),
+            system_prompt: "system".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "model".into(),
+            destination_fingerprint: "0".repeat(64),
+        };
+        let (session, branch) = store.create(&actor, "capture", layout.clone()).unwrap();
         let origin = AgentKey::new(&session.id, &branch.id);
         let reference = agent_owner::canonical_ref(&store.connection().unwrap(), origin).unwrap();
         let sandbox = store
@@ -691,6 +684,18 @@ mod tests {
             )
             .is_err());
 
+        let alias = store
+            .sandbox_create_fresh(
+                &actor,
+                reference.rsplit_once("/a:").unwrap().0,
+                &crate::SessionBinding {
+                    working_directory: layout.working_directory.join("."),
+                    tool_root: PathBuf::from("/tmp/capture-alias"),
+                    ..layout
+                },
+            )
+            .unwrap();
+
         // Real active Turn; source realization is still closed, so attach
         // fixture bindings only inside this test. No production rebind path.
         let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
@@ -713,6 +718,12 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(matches!(
+            store.sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev)),
+            Err(Error::Conflict(
+                "Sandbox layout has active work or unresolved execution hazards"
+            ))
+        ));
         {
             let connection = store.connection().unwrap();
             for (name, policy) in [
@@ -757,6 +768,9 @@ mod tests {
                 needs_reconciliation: false,
             })
             .await
+            .unwrap();
+        store
+            .sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev))
             .unwrap();
         let settled = store
             .checkpoint_create_history_only(&actor, &reference, None, "host:history")
@@ -1063,12 +1077,27 @@ mod tests {
             access: SourceAccess::ReadWrite,
             checkpoint_policy: CheckpointPolicy::Required,
         });
+        let isolated = crate::SessionBinding {
+            working_directory: PathBuf::from("/var/tmp"),
+            tool_root: PathBuf::from("/var/tmp"),
+            ..layout
+        };
         let sandbox = store
-            .sandbox_create_fresh_with_sources(&actor, project, &layout, &bindings)
+            .sandbox_create_fresh_with_sources(&actor, project, &isolated, &bindings)
             .unwrap()
             .canonical_ref;
-        // Source-bearing Agent realization is intentionally closed. This
-        // test-only association exercises the lower capture boundary.
+        // Test-only association for the lower capture boundary. Keep the
+        // exact backing layout without exposing that retrofit to callers.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE sandboxes_current SET (tool_root,working_directory,layout_digest)=(
+                 SELECT tool_root,working_directory,layout_digest FROM sandboxes_current
+                 WHERE sandbox_id=?2) WHERE sandbox_id=?1",
+                params![sandbox, original],
+            )
+            .unwrap();
         let bind_fixture = |store: &SessionStore, target: &str| {
             store.connection().unwrap().execute(
                 "UPDATE agent_state_current SET sandbox_id=?1 WHERE session_id=?2 AND branch_id=?3",

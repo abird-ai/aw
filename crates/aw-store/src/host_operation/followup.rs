@@ -1,10 +1,7 @@
 //! Exact encrypted Followup published by a caller's original staged Send.
-use super::{
-    authorized_target_ref, inputs, origin_locator_in, send_receipt, HostOperation,
-    HostOperationKind,
-};
+use super::{authorized_target_ref, inputs, origin_locator_in, HostOperation, HostOperationKind};
 use crate::{
-    agent_input_plan, db, ActorQueueFact, ActorQueueView, AgentInputIntent,
+    actor_queue, agent_input_plan, db, ActorQueueFact, ActorQueueView, AgentInputIntent,
     AgentInputMutationState, AgentPermission, QueueState, SessionStore,
 };
 use aw_agent_core::{Error, PrincipalId, Result};
@@ -108,7 +105,11 @@ impl SessionStore {
         };
         let queue_id =
             agent_input_plan::runtime_request_id(&locator.request_id, &agent_ref, id, "followup");
-        let (original, latest, _, _) = send_receipt::queue_span_by_id_in(
+        let actor_queue::QueueCustody {
+            original,
+            current: latest,
+            ..
+        } = actor_queue::custody_in(
             &tx,
             &locator.target_session,
             &locator.target_branch,

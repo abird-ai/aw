@@ -1,6 +1,6 @@
 //! A private mixed-root window. Resume order stays in the cursor; this
 //! short-lived plan retains only the bounded evidence needed to release a page.
-use super::super::SelectedRoot;
+use super::super::{mixed_projection_page, SelectedRoot};
 use super::*;
 use aw_tools::{execution_ref::MAX_HANDLE_BYTES, jobs_list::MixedRoot};
 use rusqlite::Transaction;
@@ -26,11 +26,11 @@ fn handle(bytes: &[u8]) -> Result<&str> {
     Ok(value)
 }
 
-pub(super) struct RootWindow {
+struct RootWindow {
     prefix: String,
-    pub(super) scope: [u8; 32],
-    pub(super) through: StorePos,
-    pub(super) rows: Vec<SelectedRoot>,
+    scope: [u8; 32],
+    through: StorePos,
+    rows: Vec<SelectedRoot>,
 }
 
 /// Private metadata for one release decision, not a cursor or a Jobs grant.
@@ -54,7 +54,7 @@ impl PreparedRootPage {
 }
 
 impl JobRootPager {
-    pub(super) fn root_cursors(&self, window: &RootWindow, limit: usize) -> Result<Vec<String>> {
+    fn root_cursors(&self, window: &RootWindow, limit: usize) -> Result<Vec<String>> {
         let count = limit.min(window.rows.len());
         self.reserve_seals(count)?;
         window
@@ -92,14 +92,14 @@ impl JobRootPager {
             .collect()
     }
 
-    pub(super) fn root_window(
+    fn root_window(
         &self,
         tx: &Transaction<'_>,
         viewer: &PrincipalId,
         caller: (&AgentBindingInfo, [u8; 32], Option<u64>),
         request: &JobListRequest,
         fixed: Option<StorePos>,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> Result<RootWindow> {
         if !(1..=aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE).contains(&request.limit)
             || request.authority_fingerprint == [0; 32]
@@ -161,7 +161,7 @@ impl JobRootPager {
                 .as_ref()
                 .map(|(position, reference)| (*position, Some(reference.as_str()))),
             published_through: Some(through),
-            cancel,
+            cancel: Some(cancel),
         };
         let rows = mixed_projection_page(
             tx,
@@ -179,6 +179,8 @@ impl JobRootPager {
         })
     }
 
+    /// Select a bounded draft at the original publication cut. Keep its rows
+    /// and cursors private until `finish_root_page` succeeds.
     pub fn prepare_root_page(
         &self,
         store: &SessionStore,
@@ -198,7 +200,7 @@ impl JobRootPager {
             (&binding, caller_view, writer),
             &request,
             None,
-            Some(cancel),
+            cancel,
         )?;
         db(tx.commit())?;
         drop(c);
@@ -244,7 +246,7 @@ impl JobRootPager {
             (&binding, view, plan.writer),
             &plan.request,
             Some(plan.window.through),
-            Some(cancel),
+            cancel,
         )?;
         if now.scope != plan.window.scope
             || now.rows.get(..examined) != Some(&plan.window.rows[..examined])

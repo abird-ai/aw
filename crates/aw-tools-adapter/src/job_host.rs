@@ -2,25 +2,29 @@
 //! The existing outer AW ToolStarted journal intent authorizes the Graph before
 //! this host runs. Node lifecycle/results stay in the shared live manager; AW
 //! creates no second workflow database and never resurrects Jobs after restart.
-#[cfg(all(test, feature = "conformance"))]
-use crate::{binary, edit, lifecycle, patch, search, text};
 use crate::{
+    agent_jobs::{AgentJobRouter, FiniteExposureOwner, FiniteProcessLayout},
     exposure::{
         AgentTreeCursors, ExposureCursor, ExposureCursors, ExposureIndex, ExposureItem,
         ExposureOwner, FiniteOrigin, TurnTreeCursors,
     },
+    native_filesystem::ambient::AmbientRoot,
     process, shell, Error, Result,
 };
+#[cfg(all(test, feature = "conformance"))]
+use crate::{binary, edit, lifecycle, patch, search, text};
 use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
+#[cfg(test)]
+use aw_agent_core::Tool as AgentTool;
 use aw_agent_core::{
-    CancellationToken, ExecutionOwnershipScope, PrincipalId, Tool as AgentTool, ToolContext,
-    ToolOutput,
+    CancellationToken, ExecutionOwnershipScope, PrincipalId, ToolContext, ToolOutput,
 };
 use aw_tools::{
     execution_ref::{
         AgentRef, ExecutionRef, ExecutionSegment, Handle, JobRef, NodeCoordinate,
         ResolvedExecutionRef,
     },
+    execution_stop::StopReason,
     filesystem::{
         batch::{Graph, NodeTool, Status},
         job::NodeState,
@@ -30,6 +34,7 @@ use aw_tools::{
             ProcessSettlement, ReplayDecision, ReplayPersist, SemanticBudget, Snapshot,
             StartRequest, TaskAdmission,
         },
+        runner::ProcessReleaseEvidence,
         schema::Tool as CoreTool,
         status::Primary,
     },
@@ -47,6 +52,9 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    ops::ControlFlow,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -67,6 +75,43 @@ pub(crate) fn require_graph_constructor(ctx: &ToolContext) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn spawn_with_tool_binding(
+    spawn: process::SpawnOnce<'_>,
+    authority: &ToolBindingAuthority,
+    actor: &PrincipalId,
+    binding: &ToolBindingSnapshot,
+    mut layout: Option<Box<dyn Send>>,
+) {
+    // Refusal leaves the token unconsumed. Drop any untransferred pin outside
+    // the Tool authority lock; its destructor takes the Store connection.
+    let _ = authority.with_revalidated_binding(actor, binding, || {
+        spawn.spawn_retaining(&mut layout);
+        Ok(())
+    });
+}
+
+/// Stop polling a partial initial write when the original Process needs to stop.
+/// The managed wait still owns stop, reap and all physical release evidence.
+async fn write_shell_input_until(
+    write: impl Future<Output = Result<()>>,
+    stop: Pin<&mut impl Future<Output = ()>>,
+    deadline: tokio::time::Instant,
+) -> ControlFlow<StopReason, Result<()>> {
+    tokio::select! {
+        biased;
+        _ = stop => ControlFlow::Break(StopReason::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => ControlFlow::Break(StopReason::Timeout),
+        result = write => ControlFlow::Continue(result),
+    }
+}
+
+fn settle_process_layout(
+    claim: Option<Box<dyn FiniteProcessLayout>>,
+    evidence: Option<ProcessReleaseEvidence>,
+) -> Result<()> {
+    claim.map_or(Ok(()), |claim| claim.settle(evidence))
 }
 
 struct ShellNodeResult {
@@ -271,7 +316,7 @@ pub struct JobHost {
     graph_policy: Arc<crate::operation_router::GraphPolicyRouterSlot>,
     graph_host_tools: Arc<crate::operation_router::GraphHostToolSlot>,
     authority: ToolBindingAuthority,
-    root: Option<Arc<aw_platform::scoped_fs::Root>>,
+    root: Option<AmbientRoot>,
     source_graph: Option<std::sync::Weak<dyn crate::native_filesystem::SourceGraphExecutor>>,
     session: String,
     branch: String,
@@ -844,11 +889,11 @@ impl JobHost {
         authority: ToolBindingAuthority,
         config: JobHostConfig,
     ) -> Result<Self> {
-        Self::new_with_optional_root(Some(root), None, authority, config)
+        Self::new_with_optional_root(Some(root.into()), None, authority, config)
     }
 
     pub(crate) fn new_with_optional_root(
-        root: Option<Arc<aw_platform::scoped_fs::Root>>,
+        root: Option<AmbientRoot>,
         source_graph: Option<std::sync::Weak<dyn crate::native_filesystem::SourceGraphExecutor>>,
         authority: ToolBindingAuthority,
         config: JobHostConfig,
@@ -1169,6 +1214,25 @@ impl JobHost {
             .task_binding(id)
             .map_err(|_| Error::Denied("Job routing identity is unavailable"))?;
         self.finite_exposure_identity(id, &task)
+    }
+
+    fn with_finite_layout_owner<T>(
+        &self,
+        id: &str,
+        apply: impl FnOnce(&dyn AgentJobRouter, &FiniteExposureOwner, &str) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let (epoch, router) = self.agent_jobs.capture()?;
+        if epoch == 0 {
+            return Ok(None);
+        }
+        let (owner, reference) = self.finite_exposure_for_id(id)?;
+        self.check_finite_origin(id, &reference, router.as_ref().map(|_| epoch))?;
+        match router {
+            Some(router) => self.agent_jobs.with_registration(epoch, &router, || {
+                apply(router.as_ref(), &owner, &reference).map(Some)
+            }),
+            None => Ok(None),
+        }
     }
 
     fn reserve_finite_exposure(
@@ -1798,32 +1862,46 @@ impl JobHost {
                 "source Graph requires original direct Agent constructor",
             ));
         }
+        // Footprints can read filesystem topology. Pin once for the plan,
+        // then recheck under the original finite owner before each worker.
+        let root = self
+            .root
+            .as_ref()
+            .filter(|_| {
+                graph
+                    .steps()
+                    .iter()
+                    .any(|step| step.tool.native().is_some())
+            })
+            .map(|root| root.worker(ctx))
+            .transpose()?;
+        const PREPARATION_FAILED: Error = Error::Denied("Job node preparation failed");
         plan_graph(graph, |coordinate, step| {
             if !graph_arguments_are_semantic(&step.arguments) {
-                return Err(());
+                return Err(PREPARATION_FAILED);
             }
             let binding = self
                 .authority
                 .permitted_binding(&ctx.actor, step.tool.name())
-                .map_err(|_| ())?;
+                .map_err(|_| PREPARATION_FAILED)?;
             let (footprint, runtime_binding, task_result_eligible, result_bytes) =
                 if let Some(native) = step.tool.native() {
-                    let request =
-                        canonical_request(native, &step.arguments, self.tool_limits).ok_or(())?;
+                    let request = canonical_request(native, &step.arguments, self.tool_limits)
+                        .ok_or(PREPARATION_FAILED)?;
                     let footprint = if self.source_graph.is_some() {
                         if native == CoreTool::Remove
                             || binding.claim_route
                                 != Some(aw_agent_core::tool::ToolClaimRoute::NativeSourceV1)
                         {
-                            return Err(());
+                            return Err(PREPARATION_FAILED);
                         }
                         // Source claims cover the full approved binding set,
                         // never narrow custody using advisory footprints.
                         aw_tools::filesystem::footprint::Footprint::unknown(true, true)
                     } else {
                         request
-                            .footprint(self.root.as_deref().ok_or(())?)
-                            .map_err(|_| ())?
+                            .footprint(root.as_deref().ok_or(PREPARATION_FAILED)?)
+                            .map_err(|_| PREPARATION_FAILED)?
                     };
                     (
                         footprint,
@@ -1832,7 +1910,7 @@ impl JobHost {
                         self.tool_limits.result_bytes,
                     )
                 } else if step.tool.is_shell() {
-                    let shell = self.shells.get(step.tool).ok_or(())?;
+                    let shell = self.shells.get(step.tool).ok_or(PREPARATION_FAILED)?;
                     if shell.source_backed()
                         && ((!source_graph
                             && (!one || ctx.effect != aw_agent_core::ToolEffect::Process))
@@ -1841,12 +1919,20 @@ impl JobHost {
                             || binding.claim_route
                                 != Some(aw_agent_core::tool::ToolClaimRoute::ProcessSourceV1))
                     {
-                        return Err(());
+                        return Err(PREPARATION_FAILED);
                     }
-                    let prepared = shell.prepare(&step.arguments).map_err(|_| ())?;
+                    // Local shell preparation can resolve a cwd or a sandbox
+                    // profile. Pin before probing, not just before spawn.
+                    let _layout = match shell.ambient_layout_root() {
+                        Some(root) => self.agent_jobs.hold_native_tool_layout(ctx, Some(root))?,
+                        None => None,
+                    };
+                    let prepared = shell
+                        .prepare(&step.arguments)
+                        .map_err(|_| PREPARATION_FAILED)?;
                     (
                         shell.footprint(&prepared),
-                        shell.runtime_binding().map_err(|_| ())?,
+                        shell.runtime_binding().map_err(|_| PREPARATION_FAILED)?,
                         false,
                         SHELL_RESULT_BYTES,
                     )
@@ -1854,11 +1940,11 @@ impl JobHost {
                     let host = self
                         .graph_host_tools
                         .binding(aw_tools::OperationId::Agent)
-                        .map_err(|_| ())?
-                        .ok_or(())?;
+                        .map_err(|_| PREPARATION_FAILED)?
+                        .ok_or(PREPARATION_FAILED)?;
                     let tool = host.tool();
                     if !tool.is_available() || tool.validate(&step.arguments).is_err() {
-                        return Err(());
+                        return Err(PREPARATION_FAILED);
                     }
                     (
                         aw_tools::filesystem::footprint::Footprint::unknown(true, true),
@@ -1867,14 +1953,16 @@ impl JobHost {
                         self.tool_limits.result_bytes,
                     )
                 } else {
-                    return Err(());
+                    return Err(PREPARATION_FAILED);
                 };
             let footprint = if let Some(override_footprint) = overrides.get(&(coordinate as u32)) {
-                footprint.union(override_footprint).map_err(|_| ())?
+                footprint
+                    .union(override_footprint)
+                    .map_err(|_| PREPARATION_FAILED)?
             } else {
                 footprint
             };
-            Ok::<_, ()>(NodePolicy {
+            Ok(NodePolicy {
                 budget: SemanticBudget {
                     work_bytes: NODE_WORK_BYTES,
                     result_bytes,
@@ -1883,12 +1971,15 @@ impl JobHost {
                 registry_generation: binding.registry_revision,
                 authority_binding: self
                     .node_authority_hash(&ctx.actor, &binding, source_graph)
-                    .map_err(|_| ())?,
+                    .map_err(|_| PREPARATION_FAILED)?,
                 runtime_binding,
                 task_result_eligible,
             })
         })
-        .map_err(|_| Error::Denied("Job node preparation failed"))
+        .map_err(|error| match error {
+            aw_tools::filesystem::job_manager::PlanError::Host(error) => error,
+            _ => PREPARATION_FAILED,
+        })
     }
 
     fn compile_graph(&self, graph_input: &Value, kind: FiniteJobKind) -> Result<Graph> {
@@ -2930,6 +3021,19 @@ impl JobHost {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Cancelled);
         }
+        let preparation_layout = if let Some(root) = shell.ambient_layout_root() {
+            match self.with_finite_layout_owner(id, |router, owner, reference| {
+                router.hold_native_finite_layout(owner, reference, root)
+            }) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    self.settle_unlaunched(id, coordinate, claimed_sequence)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, &plan)?;
         let constructor = if shell.source_backed()
             && self.source_graph.is_some()
@@ -3056,20 +3160,65 @@ impl JobHost {
                 );
             }
         };
+        // Best-effort ambient shells cannot certify layout release. Only the
+        // separately selected closed policy participates in this durable path.
+        let layout = if launch.containment() == process::ContainmentRequirement::ClosedDescendants {
+            let claim = self.with_finite_layout_owner(id, |router, owner, reference| {
+                let coordinate = u32::try_from(coordinate)
+                    .map_err(|_| Error::Protocol("Process node coordinate overflow"))?;
+                let mut claim = router.claim_finite_process_layout(
+                    owner,
+                    reference,
+                    coordinate,
+                    shell.root(),
+                )?;
+                if let Err(error) = claim.arm() {
+                    // No launch capability was handed off. Release only this
+                    // claim; if settlement fails its custody remains held.
+                    claim.settle(Some(ProcessReleaseEvidence::NotStarted))?;
+                    return Err(error);
+                }
+                Ok(claim)
+            });
+            match claim {
+                Ok(claim) => claim,
+                Err(error) => {
+                    self.settle_proven_unlaunched(
+                        id,
+                        coordinate,
+                        NodeState::Running {
+                            sequence: running_sequence,
+                        },
+                    )?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        // The original Process takes the local pin at handoff. Only a
+        // closed-policy claim fences unproven physical release after teardown.
         let spawn_cancel = cancellation.clone();
         let spawn_cancel_signal = cancellation.clone();
-        let mut process = match process::PipeProcess::spawn_prepared_with_job_outputs_until(
-            launch,
-            stdout,
-            stderr,
+        let spawn_authority = self.authority.clone();
+        let spawn_actor = ctx.actor.clone();
+        let spawn_binding = binding.clone();
+        let mut process = match process::PipeProcess::spawn_prepared_owned_fenced_until(
+            launch.with_custody(preparation_layout),
+            Some((stdout, stderr)),
             execution_deadline,
             move || spawn_cancel.is_cancelled(),
             async move { spawn_cancel_signal.cancelled().await },
+            move |spawn, ((), pin)| {
+                spawn_with_tool_binding(spawn, &spawn_authority, &spawn_actor, &spawn_binding, pin);
+            },
         )
         .await
         {
             Ok(process) => process,
             Err(process::PipeLaunchFailure::NotStarted(Error::Cancelled)) => {
+                let released =
+                    settle_process_layout(layout, Some(ProcessReleaseEvidence::NotStarted));
                 self.cancel(id)?;
                 self.settle_proven_unlaunched(
                     id,
@@ -3078,65 +3227,98 @@ impl JobHost {
                         sequence: running_sequence,
                     },
                 )?;
-                return Ok(Status {
+                return released.map(|()| Status {
                     primary: Primary::Skip,
                     more: false,
                     incomplete: false,
                 });
             }
             Err(failure) => {
+                let released = settle_process_layout(
+                    layout,
+                    matches!(failure, process::PipeLaunchFailure::NotStarted(_))
+                        .then_some(ProcessReleaseEvidence::NotStarted),
+                );
                 self.finish_shell_streams(id, coordinate);
                 let primary = match &failure {
                     process::PipeLaunchFailure::NotStarted(_) => Primary::Fail,
                     process::PipeLaunchFailure::Unknown(_) => Primary::Unknown,
                 };
                 let detail = aw_tools::task::bounded_task_error(failure.into_error().to_string());
-                return self.settle_shell_result(
-                    id,
-                    coordinate,
-                    running_sequence,
-                    format!("{} launch={detail}", primary.as_str()),
-                    None,
-                    Status {
-                        primary,
-                        more: false,
-                        incomplete: false,
-                    },
-                );
+                return self
+                    .settle_shell_result(
+                        id,
+                        coordinate,
+                        running_sequence,
+                        format!("{} launch={detail}", primary.as_str()),
+                        None,
+                        Status {
+                            primary,
+                            more: false,
+                            incomplete: false,
+                        },
+                    )
+                    .and_then(|status| released.map(|()| status));
             }
         };
-        if let Some(stdin) = &prepared.stdin {
-            if let Err(write_error) = process.write(stdin).await {
-                let stop = process.terminate().await;
-                let (terminal, primary) = match stop {
-                    Ok(receipt) => {
-                        let primary = receipt.runner_status().primary;
-                        let observed = receipt.runner_terminal();
-                        let terminal = self.retained_process_terminal(id, coordinate, observed)?;
-                        (terminal, primary)
-                    }
-                    Err(_) => (
-                        self.retained_process_terminal(
-                            id,
-                            coordinate,
-                            ProcessTerminal {
-                                exit: ProcessExit::Unknown,
-                                stop: None,
-                                occupancy: aw_tools::filesystem::runner::Occupancy::Unknown,
-                                output: Default::default(),
-                            },
-                        )
-                        .unwrap_or(ProcessTerminal {
+        let stop_signal = async {
+            tokio::select! {
+                _ = cancellation.cancelled() => {},
+                _ = async {
+                    self.authority.wait_until_not_live(&ctx.actor, &binding).await;
+                    let _ = self.revoke(id);
+                } => {},
+            }
+        };
+        tokio::pin!(stop_signal);
+        let input = if let Some(stdin) = &prepared.stdin {
+            write_shell_input_until(
+                process.write(stdin),
+                stop_signal.as_mut(),
+                execution_deadline,
+            )
+            .await
+        } else {
+            ControlFlow::Continue(Ok(()))
+        };
+        if let ControlFlow::Continue(Err(write_error)) = input {
+            let stop = process.terminate().await;
+            let released = settle_process_layout(
+                layout,
+                stop.as_ref()
+                    .is_ok_and(process::ProcessReceipt::closed_scope_quiescent)
+                    .then_some(ProcessReleaseEvidence::ClosedScopeEmpty),
+            );
+            let (terminal, primary) = match stop {
+                Ok(receipt) => {
+                    let primary = receipt.runner_status().primary;
+                    let observed = receipt.runner_terminal();
+                    let terminal = self.retained_process_terminal(id, coordinate, observed)?;
+                    (terminal, primary)
+                }
+                Err(_) => (
+                    self.retained_process_terminal(
+                        id,
+                        coordinate,
+                        ProcessTerminal {
                             exit: ProcessExit::Unknown,
                             stop: None,
                             occupancy: aw_tools::filesystem::runner::Occupancy::Unknown,
                             output: Default::default(),
-                        }),
-                        Primary::Unknown,
-                    ),
-                };
-                let detail = aw_tools::task::bounded_task_error(write_error.to_string());
-                return self.settle_shell_result(
+                        },
+                    )
+                    .unwrap_or(ProcessTerminal {
+                        exit: ProcessExit::Unknown,
+                        stop: None,
+                        occupancy: aw_tools::filesystem::runner::Occupancy::Unknown,
+                        output: Default::default(),
+                    }),
+                    Primary::Unknown,
+                ),
+            };
+            let detail = aw_tools::task::bounded_task_error(write_error.to_string());
+            return self
+                .settle_shell_result(
                     id,
                     coordinate,
                     running_sequence,
@@ -3152,26 +3334,21 @@ impl JobHost {
                         more: false,
                         incomplete: false,
                     },
-                );
-            }
+                )
+                .and_then(|status| released.map(|()| status));
         }
-        if !prepared.interactive {
+        let input_ready = input.is_continue();
+        if input_ready && !prepared.interactive {
             process.close_stdin();
         }
-        let authority = self.authority.clone();
-        let actor = ctx.actor.clone();
-        let binding_watch = binding.clone();
-        let revoke_on_authority_loss = async {
-            authority.wait_until_not_live(&actor, &binding_watch).await;
-            let _ = self.revoke(id);
-        };
-        let stop_signal = async {
-            tokio::select! {
-                _ = cancellation.cancelled() => {},
-                _ = revoke_on_authority_loss => {},
+        let stop_signal = async move {
+            // Cancellation was already observed if the initial write was interrupted
+            // by this signal. Do not poll the completed future again.
+            if !matches!(input, ControlFlow::Break(StopReason::Cancelled)) {
+                stop_signal.await;
             }
         };
-        let receipt = if prepared.interactive {
+        let receipt = if input_ready && prepared.interactive {
             let (input, receiver) = process::process_input_channel();
             let key = (id.to_owned(), coordinate);
             let replaced = self
@@ -3193,6 +3370,12 @@ impl JobHost {
         } else {
             process.wait(stop_signal, prepared.timeout).await
         };
+        let released = settle_process_layout(
+            layout,
+            receipt
+                .closed_scope_quiescent()
+                .then_some(ProcessReleaseEvidence::ClosedScopeEmpty),
+        );
         let status = receipt.runner_status();
         let observed = receipt.runner_terminal();
         let terminal = self.retained_process_terminal(id, coordinate, observed)?;
@@ -3204,6 +3387,7 @@ impl JobHost {
             Some(terminal),
             status,
         )
+        .and_then(|status| released.map(|()| status))
     }
 
     fn settle_source_shell_completion(
@@ -3791,6 +3975,20 @@ impl JobHost {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Denied("Job has no native filesystem authority"));
         };
+        let root = match root.finite_worker(|path| {
+            self.with_finite_layout_owner(id, |router, owner, reference| {
+                let path = path.ok_or(Error::Denied(
+                    "routed finite Job requires a configured root",
+                ))?;
+                router.hold_native_finite_layout(owner, reference, path)
+            })
+        }) {
+            Ok(root) => root,
+            Err(error) => {
+                self.settle_unlaunched(id, coordinate, claimed_sequence)?;
+                return Err(error);
+            }
+        };
         let current_footprint = match request.footprint(root.as_ref()) {
             Ok(footprint) => footprint,
             Err(_) => {
@@ -3820,7 +4018,6 @@ impl JobHost {
                     return Err(error);
                 }
             };
-        let root = root.clone();
         let token = cancellation.clone();
         let executed = aw_tools::asynchronous::run_blocking(move || {
             aw_tools::filesystem::direct::execute(root.as_ref(), request, direct_limits, &|| {
@@ -4555,6 +4752,14 @@ mod tests {
     }
 
     impl crate::agent_jobs::AgentJobRouter for PublicationProbe {
+        fn hold_native_tool_layout(
+            &self,
+            _: &ToolContext,
+            _: &std::path::Path,
+        ) -> Result<Box<dyn Send>> {
+            Ok(Box::new(())) // Publication fixture has no Store-owned root.
+        }
+
         fn list_namespace(&self) -> Option<&str> {
             self.labels.fetch_add(1, Ordering::Relaxed);
             Some("fixture-store")
@@ -4614,10 +4819,16 @@ mod tests {
     }
 
     fn list_runtime(temp: &Temp, agent: &Agent) -> Arc<crate::job_runtime::JobRuntime> {
-        crate::job_runtime::JobRuntime::new(
+        crate::job_runtime::JobRuntime::new_with_native_tools_bounded(
             Arc::new(aw_platform::scoped_fs::Root::open(&temp.workspace).unwrap()),
             agent.tool_binding_authority(),
-            crate::LocalToolLimits::default().jobs,
+            Default::default(),
+            Default::default(),
+            crate::job_runtime::JobRuntimeOptions {
+                root_path: Some(temp.workspace.clone()),
+                ..Default::default()
+            },
+            CoreTool::GRAPH_NATIVE.to_vec(),
         )
         .unwrap()
     }
@@ -5031,6 +5242,58 @@ mod tests {
             Err(Error::Protocol(
                 "Agent exposure reached finite Job projection before Agent routing was installed"
             ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn finite_process_initial_input_yields_to_cancel_and_deadline() {
+        use std::future::{pending, ready};
+
+        let deadline = tokio::time::Instant::now();
+        let cancelled = write_shell_input_until(
+            async { panic!("cancelled Process must not start writing stdin") },
+            Pin::new(&mut ready(())),
+            deadline,
+        )
+        .await;
+        assert!(matches!(
+            cancelled,
+            ControlFlow::Break(StopReason::Cancelled)
+        ));
+
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            write_shell_input_until(pending(), Pin::new(&mut pending()), deadline),
+        )
+        .await
+        .expect("stalled write must yield to the execution deadline");
+        assert!(matches!(timed_out, ControlFlow::Break(StopReason::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn finite_process_handoff_refuses_revoked_original_tool_binding() {
+        let temp = Temp::new();
+        let actor = PrincipalId::new("local").unwrap();
+        let mut agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
+        let authority = agent.tool_binding_authority();
+        let original = authority.permitted_binding(&actor, "read").unwrap();
+        let command = std::process::Command::new(temp.workspace.join("not-an-executable"));
+        let launch = process::PreparedPipeLaunch::from_trusted_command(command, false, ());
+        agent
+            .revoke_registered_source_tool(&actor, "read", &ToolSource::trusted_host())
+            .unwrap();
+        let result = process::PipeProcess::spawn_prepared_fenced_until(
+            launch,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            || false,
+            std::future::pending(),
+            move |spawn, _| spawn_with_tool_binding(spawn, &authority, &actor, &original, None),
+        )
+        .await;
+        // An attempted spawn would produce an ambiguous OS I/O error.
+        assert!(matches!(
+            result,
+            Err(process::PipeLaunchFailure::NotStarted(Error::Denied(_)))
         ));
     }
 

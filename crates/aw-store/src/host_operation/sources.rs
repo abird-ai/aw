@@ -5,7 +5,7 @@ pub(crate) use changes::{authorize_stream_in, file_change_subscription_in};
 mod condition;
 use super::*;
 use crate::{
-    event_source::{emit_system_events, SystemEvent},
+    event_source::{self, emit_from, SystemEvent, SystemOrigin},
     turn_observation, SourceCondition, SourceJobRegistration,
 };
 use aw_control::sources::ChangeStream;
@@ -406,13 +406,14 @@ fn settle_waiting(
     if changed != 1 {
         return Err(Error::Conflict("source Job changed before settlement"));
     }
-    emit_system_events(
+    if !stream && event_source::next_event_revision(c, reference)? != 1 {
+        return Err(Error::Storage("clock Job Event revision is not initial"));
+    }
+    emit_from(
         c,
         reference,
-        actor,
-        turn,
+        SystemOrigin::Source(actor, turn),
         &[SystemEvent::new("result"), SystemEvent::new("settled")],
-        (!stream).then_some(1),
     )?;
     Ok(())
 }
@@ -583,10 +584,11 @@ impl SessionStore {
         let generation = if let Some(authority) = wake_authority {
             let reference = match authority {
                 EventWake::Existing(reference) => reference,
-                EventWake::Selected {
-                    admission,
-                    writer_epoch: epoch,
-                } => {
+                EventWake::Selected(selection) => {
+                    let EventWakeSelection {
+                        admission,
+                        writer_epoch: epoch,
+                    } = *selection;
                     crate::workspace_writer::require_epoch(writer_epoch, epoch)?;
                     Self::store_wake_admission_in(&tx, &admission)?;
                     admission.authority_ref

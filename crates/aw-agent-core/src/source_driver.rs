@@ -983,7 +983,7 @@ pub struct SourceDriverRegistryReader {
     reader: publication::Reader<DefinitionSnapshot>,
     // Readers can mint implementation users. Weak ownership excludes
     // maintenance via Arc::get_mut without extending publisher lifetime.
-    _owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
+    owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
 impl Default for SourceDriverRegistry {
@@ -1008,7 +1008,7 @@ impl SourceDriverRegistry {
     pub fn reader(&self) -> Result<SourceDriverRegistryReader> {
         Ok(SourceDriverRegistryReader {
             reader: self.owner.reader_factory().reader()?,
-            _owner: Arc::downgrade(&self.owner),
+            owner: Arc::downgrade(&self.owner),
         })
     }
 
@@ -1162,32 +1162,20 @@ impl SourceDriverRegistryReader {
     /// Check the exact original bytes with the implementation paired with
     /// these schemas. A live reader excludes removal and replacement.
     pub fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
-        use RetainedSourceArtifact::*;
-        let (pin, input) = match artifact {
-            Binding(binding) => (binding.pin()?, None),
-            Anchor { anchor, .. } => (anchor.pin()?, None),
-            Materialization { source, binding } => {
-                (source.prepared.descriptor.pin()?, Some(binding.pin()?))
-            }
-            Recovery { source, input } => (
-                source.prepared.descriptor.pin()?,
-                input.map(SourceRecoveryInput::pin).transpose()?,
-            ),
-        };
-        let (native, validate) = {
-            let snapshot = self.reader.snapshot()?;
-            let (descriptor, native, validate) = snapshot
-                .value
-                .source_drivers
-                .definition(&pin.driver)
-                .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-            descriptor.require_schema(&pin)?;
-            if let Some(input) = input {
-                descriptor.require_schema(&input)?;
-            }
-            (native.clone(), *validate)
-        };
-        validate(&native, artifact)
+        self.with_validation(|validation| validation.validate_retained(artifact))
+    }
+
+    /// Validate a batch against one immutable definition version. No registry
+    /// lock is held during validation. This observation grants no source use.
+    pub fn with_validation<R>(
+        &self,
+        check: impl FnOnce(&SourceDriverValidation<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let snapshot = self.reader.snapshot()?;
+        check(&SourceDriverValidation {
+            definitions: &snapshot.value.source_drivers,
+            owner: &self.owner,
+        })
     }
 
     /// Schema discovery only. Use validate_retained for durable admission.
@@ -1205,6 +1193,63 @@ impl SourceDriverRegistryReader {
 
     pub fn list(&self) -> Result<Vec<SourceDriverDescriptor>> {
         Ok(self.reader.snapshot()?.value.source_drivers.list())
+    }
+}
+
+/// Borrowed compatibility view of one SourceDriver definition version.
+pub struct SourceDriverValidation<'a> {
+    definitions: &'a SourceDriverSnapshot,
+    owner: &'a std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
+}
+
+impl SourceDriverValidation<'_> {
+    pub fn revision(&self) -> u64 {
+        self.definitions.revision
+    }
+
+    /// Commit prepared compatibility metadata against the original current
+    /// SourceDriver revision. Unrelated leaves do not invalidate this view.
+    /// Refuse a busy writer; never invoke a driver or reenter the registry here.
+    pub fn try_while_current<R>(&self, commit: impl FnOnce() -> Result<R>) -> Result<R> {
+        let owner = self
+            .owner
+            .upgrade()
+            .ok_or(Error::Unavailable("SourceDriver registry unavailable"))?;
+        // Leave refused custody (such as a prepared transaction) to drop
+        // outside the registry writer lock.
+        let mut commit = Some(commit);
+        owner.try_with_latest(|current| {
+            if current.source_drivers.revision != self.revision() {
+                return Err(Error::Conflict(
+                    "SourceDriver definitions changed during validation",
+                ));
+            }
+            commit.take().expect("single compatibility commit")()
+        })
+    }
+
+    pub fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+        use RetainedSourceArtifact::*;
+        let (pin, input) = match artifact {
+            Binding(binding) => (binding.pin()?, None),
+            Anchor { anchor, .. } => (anchor.pin()?, None),
+            Materialization { source, binding } => {
+                (source.prepared.descriptor.pin()?, Some(binding.pin()?))
+            }
+            Recovery { source, input } => (
+                source.prepared.descriptor.pin()?,
+                input.map(SourceRecoveryInput::pin).transpose()?,
+            ),
+        };
+        let (descriptor, native, validate) = self
+            .definitions
+            .definition(&pin.driver)
+            .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
+        descriptor.require_schema(&pin)?;
+        if let Some(input) = input {
+            descriptor.require_schema(&input)?;
+        }
+        validate(native, artifact)
     }
 }
 
@@ -1439,6 +1484,48 @@ mod tests {
 
         let unsupported = DriverSchemaPin::new(driver, DriverArtifact::Recovery, 2).unwrap();
         assert!(reader.resolve(&unsupported).is_err());
+
+        let late = DriverKey::builtin("late").unwrap();
+        let source = NamedPreparedSource {
+            name: SourceName::new("late").unwrap(),
+            prepared: PreparedSourceOperation::new(
+                SourceOperationKind::Restore,
+                RecoveryDescriptor {
+                    driver: late.clone(),
+                    ..recovery
+                },
+            )
+            .unwrap(),
+        };
+        let artifact = RetainedSourceArtifact::Recovery {
+            source: &source,
+            input: None,
+        };
+        reader
+            .with_validation(|base| {
+                root.event_types().register::<u64>("fixture", "ready", 1)?;
+                base.try_while_current(|| Ok(()))?;
+                registry.register(late, v1_schemas(), Git::<1>("late"))?;
+                assert_eq!(reader.revision()?, base.revision() + 1);
+                assert!(matches!(
+                    base.try_while_current(|| -> Result<()> {
+                        panic!("stale compatibility commit")
+                    }),
+                    Err(Error::Conflict(
+                        "SourceDriver definitions changed during validation"
+                    ))
+                ));
+                assert!(matches!(
+                    base.validate_retained(artifact),
+                    Err(Error::Denied("required SourceDriver is unavailable"))
+                ));
+                assert!(matches!(
+                    reader.validate_retained(artifact),
+                    Err(Error::Denied("SourceDriver refused retained artifact"))
+                ));
+                Ok(())
+            })
+            .unwrap();
 
         assert!(SourceSetLimit::default()
             .admit(DEFAULT_MAX_SOURCES_PER_SANDBOX)
