@@ -1,0 +1,201 @@
+# Provider contracts — work and verification
+
+Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
+
+[Design and API decisions](README.md) · [Usage](../../../crates/aw-providers/README.md#resolve-model-capabilities-and-rates) · [SDK](../../docs/SDK.md#choose-an-http-adapter)
+
+## Committed
+
+- `1ca490df`, `e49d5f2d`, `760a1aaa`: shared streaming adapters, presets and
+  named connections. Existing bounded discovery, private cache and simple
+  USD/MTok estimates. Not full model negotiation or billing.
+
+- `6e7348ee` through `03460d12`: model admission, compaction, scoped HTTP
+  contracts, Session controls and provider Settings.
+
+## Scope
+
+- [x] Local HTTP resolution: build/route ceilings, connection and exact
+  model declarations. Reuse `ModelFacts` and the existing media check.
+  `ProviderSelection::supports_tools()` now returns `Result<bool>`; check
+  the actual model and current grant. Check device requests before local
+  reservation. HTTP wrappers check active thinking and tool history before
+  credential lookup. No global catalog read during dispatch.
+- [x] Select OpenRouter model discovery by preset adapter. Recognize
+  object-shaped reasoning metadata. Project local constraints at read time.
+  Local declarations do not grant a model or rewrite discovery observations.
+- [x] Named price overrides above the original shared endpoint and
+  credential layer. CLI defaults to connection scope. No implicit copying,
+  no new invoice or storage schema. Overrides remain estimates.
+- [x] **Typed recipes.** Separate codec, portable dialect and endpoint
+  policy. `resolve_model` selects connection or exact-model native controls,
+  request limits and local ceilings. DeepSeek thinking, OpenRouter Chat
+  reasoning and Responses verbosity. Bind private tool replay to the
+  public prefix and selected contract. No reconstruction across Turns:
+  missing required DeepSeek context stops the request.
+- [x] **Model and endpoint views.** Keep observed, local and projected
+  capabilities separate. OpenRouter modalities, parameters, reasoning,
+  unit rates and explicit public single-model endpoint variants. Distinct
+  v2 discovery files; v1 price layers unchanged. Offline CLI and SDK
+  inspection, local-only Settings on demand. No automatic upstream
+  selection, quote guarantee or new grants.
+- [x] **Layered model policy.** Organization/user, connection, workspace,
+  project and live Session defaults and exact-ID controls. Explicit discovery
+  modes, inclusive/exclusive scopes, replacement catalogs, resettable model
+  facts and hard limits. Local CLI and SDK use the existing HTTP contract.
+- [x] **Managed defaults.** Optional delegated settings, personal workspace
+  and project preferences, numeric bounds and explanations. Preserve the
+  unconfigured path and check local controls against the same policy.
+- [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
+  rates, disjoint usage, conditional tariffs and independent reported
+  charges. Handle lost streams, retries and matching late charges in
+  process. CLI estimates use explicit quantities, not stored Turns.
+- [x] **Remote compaction, native SDK.** Opt-in stateless Responses
+  in-band windows and independently journaled standalone requests.
+  Text and native tool rounds, accepted Turn confirmation and explicit
+  standalone application. No durable format change or implicit request.
+- [x] **Live method selection.** Host-installed menus, scoped grants,
+  revision checks, profile defaults and local Session overrides. Full
+  context, recent Turns, registered public projectors, JSONL summary and
+  supported private methods. No remote RPC or persisted override.
+## Remaining work
+
+- [ ] **Beyond one executor.** Production owner journal and crash-safe
+  private custody need a separately approved protocol. Media, strict
+  output, configuration updates and stored chains remain unsupported.
+- [ ] **Billing beyond local reports.** Invoice evidence, subscriptions,
+  discounts, route-specific guarantees, additional media units and
+  cross-restart settlement remain open. Get explicit approval before
+  changing durable receipts, protocol or schema.
+- [ ] **Next: request coverage.** Operation-scoped overrides, additional
+  native controls, model-specific compatibility checks and optional
+  selection of admitted snapshots. No claim of automatic negotiation or
+  cross-Turn private reasoning custody.
+- [ ] **Extended operations.** Add media input/output operations by codec,
+  executor, custody and billing support. No universal compatibility claim.
+
+## Tests and verification
+
+Offline root development shell; each Cargo command used `-j 2 --offline --locked`:
+
+- [x] `cargo test -p aw-providers --features prompt-media -p aw-inference -p aw-agent-core --lib`:
+  94, 55 and 150 passed respectively; one core test ignored.
+  `cargo test -p aw-host --features harness --test optional_components` 4/4.
+  Provider library 94/94 repeated after adding price scopes.
+- [x] `cargo test -p aw-cli --test http_providers` 10/10; two connections
+  at one root, model-specific refusal, unchanged grants and actual loopback
+  request. `cargo build -p aw-cli --bin aw` passed. Private empty XDG CLI
+  check: shared rate → isolated zero on one name → shared rate after
+  removal → unknown after removing the shared rate.
+- [x] `cargo fmt --all -- --check`, scoped `git diff --check`,
+  `cargo clippy -p aw-cli --test http_providers --bin aw -- -D warnings`.
+  `cargo check -p aw-cli --no-default-features --features minimal` passed
+  with the two existing unused functions in `src/lib.rs`.
+- [x] `python3 -B examples/sdk-client/test_web_approval.py --aw "$PWD/target/debug/aw" --chrome "$(command -v google-chrome)"`:
+  loopback Chrome coding, approval, lost reply and reopen passed.
+  Retained daily executable untouched.
+
+### Typed contracts and discovery
+
+- [x] `cargo test -p aw-providers --features prompt-media --lib` 96/96,
+  `cargo test -p aw-cli --test http_providers` 11/11 and
+  `cargo test -p aw-cli --lib local_settings` 4/4. Includes actual
+  loopback request bodies, strict replay rejection, distinct endpoint
+  variants, dynamic prices and source vs. local limits.
+- [x] Repeated full CLI build, scoped Clippy, minimal check (same two
+  warnings), formatting and scoped diff checks above. `npm --prefix web
+  run build` and `node --test tests/web*.test.mjs` 205/205.
+- [x] Private XDG CLI: typed selection, example config, scoped prices,
+  unsupported endpoint refusal, loopback refresh → offline inspection →
+  malformed refresh retained the previous snapshot. No hidden requests.
+- [x] Repeated the Chrome coding workflow. Isolated `aw web` Chrome
+  inspection passed: saved local defaults, on-demand cache check, second
+  connection moved with a changed dialect and no key inheritance.
+  Separate Team/favicon 404 and Workspace 503 responses in the empty
+  scratch workspace; no Settings request or renderer failures.
+
+### Metering and rate coverage
+
+- [x] `cargo test -p aw-providers --features prompt-media --lib` 103/103.
+  Includes cache lifetime and overlap, missing subsets excluded from
+  subtotals, exact decimal charges, conditional windows, stale rates,
+  credential mismatch, frozen quotes and matching late charges.
+- [x] `cargo test -p aw-cli --test http_providers` 12/12. Loopback Chat
+  preserved the original invocation and reported credits after a lost
+  terminal marker. A second dispatch could not accept the first ID.
+- [x] Repeated full CLI build, CLI Clippy, minimal check (same two
+  warnings), formatting and scoped diff checks above.
+  `cargo clippy -p aw-providers --features prompt-media --lib -- -D warnings`
+  passed. Private XDG CLI verified layered rates, nonzero reads/writes,
+  rounding 19.75 to 20 microUSD once, exact signed one-picoUSD difference,
+  explicit zero charge, unpriced units, precision and count overflow refusal.
+  Loopback malformed refresh retained the prior observation.
+- [x] Repeated the Chrome coding workflow on the rebuilt debug executable:
+  repair, steer, queue, approval despite lost reply, retest, decline, Stop
+  and cold Session recovery passed.
+
+### Managed defaults and personal preferences
+
+- [x] `cargo test -p aw-providers --features prompt-media --lib` 107/107;
+  `cargo test -p aw-cli --test http_providers` 17/17. Includes strict
+  nested TOML, exact-model locks, narrower delegation, user subscopes,
+  forbidden resets, shared ceilings and actual HTTP values.
+- [x] Built `aw`; repeated provider and CLI Clippy with warnings denied,
+  minimal and no-default checks (two existing unused functions), formatting
+  and scoped diff checks. Corrected unknown nested field handling and the
+  loopback fixture's TOML syntax before the passing runs.
+- [x] Private XDG/loopback CLI: no config, one-line preference, example
+  parsing, scoped inspection, permitted shorthand, refusal before HTTP
+  for bounds, direct flags, locked fields, reset and compaction. Live PTY:
+  rejected replacement kept the prior Session value; reset restored the
+  personal project value, no dispatch or config edit. Local coverage only.
+- [x] Rebuilt the isolated provider Settings changes with `npm run build`;
+  only `web/dist/app.js` changed. Other UI work is separate.
+
+### Layered model policy
+
+- [x] `cargo test -p aw-providers --features prompt-media -p aw-agent-core -p aw-inference --lib`:
+  providers 105, core 150 (one ignored), inference 55 passed.
+  `cargo test -p aw-cli --test http_providers` 17/17 and
+  `cargo test -p aw-cli --lib jsonl_compaction` 2/2. Includes policy
+  order, exact-model resets, capability limits and actual HTTP dispatch.
+- [x] `cargo test -p aw-cli --bin aw`: 440 passed, one ignored, synthetic
+  Git fixture failed without the signing socket. Reran only
+  `remote_git_projection_retains_inventory_and_immutable_review_identity`
+  with [test-only Git isolation](../../docs/BUILD-STATUS.md): passed.
+- [x] Rebuilt `aw`. Private XDG/loopback CLI: narrowed refresh → broader
+  offline view without another GET, manual replacement, workspace/project
+  precedence, denied model and endpoint override, wire token and temperature
+  values. PTY: history survived live edits; reset and `/new` isolation passed
+  for memory, JSONL and SQLite. Repeated the Chrome coding/approval/reopen
+  workflow. No live provider or remote policy transport tested.
+- [x] Provider and CLI Clippy with warnings denied, minimal and no-default
+  checks (same two unused functions), workspace formatting after wrapping
+  one error message, scoped diff and provider documentation links passed.
+
+### Live and remote compaction
+
+- [x] `cargo test -p aw-cli --test http_providers`: 17/17. Independent
+  registrations sharing a client, Session isolation, stale/unauthorized
+  changes, revocation before dispatch, recent Turns, prefix projection
+  and reset. In-band tool follow-up and next Turn; copied context and
+  switching away send no private items. Standalone complete window,
+  metering, receipt failure and retry without HTTP, stale writer/history/
+  journal, interrupted JSON and conflicting stream. Unsettled work
+  blocks switching. No private payload in Turn history.
+- [x] `cargo test -p aw-cli --lib jsonl_compaction`: 2/2, including
+  no summary spend under recent, override retained after checkpoint
+  and recovery without a second call. Private XDG/loopback CLI: JSONL
+  in-band override, SQLite profile default, missing journal and off ceiling
+  refused before dispatch. PTY inspect/set/reset made no model requests.
+- [x] `cargo test -p aw-providers --features prompt-media -p aw-agent-core -p aw-inference --lib`:
+  providers 103, core 150 (one ignored), inference 55 passed.
+  `cargo test -p aw-agent-core --test journal --test provider_retry`:
+  14 and 3 passed respectively.
+- [x] Repeated full CLI build, provider and CLI Clippy with warnings
+  denied, minimal and no-default checks (same two unused functions), Chrome
+  coding/approval/reopen workflow with the rebuilt debug executable.
+  `cargo fmt --all -- --check` and scoped `git diff --check` passed.
+- [ ] Live providers, subscriptions, real invoice reconciliation and
+  external certification not run. Public docs and published SDK inspection
+  are design inputs only. No workspace-wide or release claim.
