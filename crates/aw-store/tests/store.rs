@@ -6861,7 +6861,17 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
     let (mut agent, calls, _) = agent();
     let actor = agent.actor().clone();
     let store = SessionStore::open(&temp.0).unwrap();
-    let (session, branch) = store.create(&actor, "policy admission", binding()).unwrap();
+    let workspace = store.create_workspace(&actor, None, "policy").unwrap();
+    let (session, branch) = store
+        .create_in_workspace(
+            &actor,
+            "policy admission",
+            binding(),
+            None,
+            Some(&workspace.id),
+            None,
+        )
+        .unwrap();
     let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(handle.clone())))
@@ -6875,19 +6885,9 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
         })
         .await
         .unwrap();
-    let writer_epoch = store
-        .workspace_writer(&actor, None, &session.workspace_id)
-        .unwrap()
-        .writer_epoch;
-    let subject = PolicyAdmissionSubject::from_participation(
-        &store
-            .authorize_session_participation(
-                &actor,
-                &session.id,
-                SessionParticipationAction::Submit,
-            )
-            .unwrap(),
-    );
+    let (subject, writer_epoch) = store
+        .policy_admission_context(&actor, &session.id, &branch.id)
+        .unwrap();
     let expiry = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -7103,11 +7103,42 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
         tx.commit().unwrap();
     }
     drop(db);
-    let long_history = store
-        .policy_admission_claim(request("long-history", '8', '9'))
-        .unwrap();
+    let mut local_only = request("long-history", '8', '9');
+    local_only.candidate_delegate_agent = false;
+    let long_history = store.policy_admission_claim(local_only).unwrap();
     assert_eq!(long_history.state, PolicyAdmissionState::Claimed);
     assert!(!long_history.compacted);
+
+    // Two executors observed the same unrouted decision. Only one can commit.
+    let decision = store
+        .policy_admission_record_decision(
+            &session.id,
+            &long_history.id,
+            PolicyDecision {
+                decision: Decision::Allow,
+                revision: 1,
+                route: None,
+                approval_scope: None,
+                narrow_ref: None,
+            },
+            &"4".repeat(64),
+        )
+        .unwrap();
+    let execute = |route| {
+        store.policy_admission_consume_once(
+            &decision,
+            &decision.request.policy_revision_sha256,
+            &decision.request.authority_sha256,
+            route,
+            None,
+        )
+    };
+    assert!(matches!(
+        execute(Strategy::DelegateAgent),
+        Err(Error::Denied(_))
+    ));
+    execute(Strategy::Local).unwrap();
+    assert!(matches!(execute(Strategy::Local), Err(Error::Conflict(_))));
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -7230,6 +7261,19 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
     )
     .unwrap();
     assert!(replay(legacy_id).request.require_current_policy().is_err());
+
+    // Project withdrawal does not change the writer epoch or erase receipts.
+    store
+        .archive_workspace(&actor, None, &workspace.id)
+        .unwrap();
+    assert!(matches!(
+        store.policy_admission_claim(request("after-archive", '5', '9')),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(
+        replay(&long_history.id).state,
+        PolicyAdmissionState::Consumed
+    );
 }
 
 #[cfg(unix)]

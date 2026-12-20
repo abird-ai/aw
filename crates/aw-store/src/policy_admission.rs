@@ -18,6 +18,11 @@ const ACTION: &str = "policy.admission";
 const MAX_ADMISSIONS_PER_TURN: usize = 64;
 const MAX_APPROVERS: usize = 16;
 
+pub(super) enum Consumption {
+    ReadOrConsume,
+    FirstRemoteStart,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAdmissionState {
@@ -163,6 +168,20 @@ fn digest(value: &str) -> bool {
 }
 
 impl PolicyAdmissionRequest {
+    fn require_candidate(&self, route: Option<Strategy>) -> Result<()> {
+        let permitted = match route {
+            Some(Strategy::Local) => self.candidate_local,
+            Some(Strategy::DelegateAgent) => self.candidate_delegate_agent,
+            None => true,
+        };
+        if !permitted {
+            return Err(Error::Denied(
+                "policy decision selected a route outside the captured candidates",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check whether this admission can participate in live policy enforcement.
     /// Historical model-backed admissions remain readable through the receipt APIs.
     pub fn require_current_policy(&self) -> Result<()> {
@@ -229,7 +248,7 @@ fn validate_request(request: &PolicyAdmissionRequest) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn admission_id(owner: &PrincipalId, request: &PolicyAdmissionRequest) -> String {
+fn admission_id(owner: &PrincipalId, request: &PolicyAdmissionRequest) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-policy-admission-replay-v1\0");
     for part in [
@@ -512,7 +531,7 @@ pub(crate) fn backfill_current(c: &rusqlite::Connection) -> Result<()> {
                 .ok_or(Error::Storage(
                     "legacy policy admission Session identity is malformed",
                 ))?;
-            let actor = crate::session_in(c, session_id)?.owner;
+            let actor = crate::session_record_in(c, session_id)?.owner;
             request.insert(
                 "subject".into(),
                 serde_json::json!({
@@ -561,13 +580,36 @@ fn audit_fact(
     )
 }
 
-fn require_subject(c: &rusqlite::Connection, request: &PolicyAdmissionRequest) -> Result<()> {
-    let current = session_participation::authorize_in(
+fn live_policy_context(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    owner: &PrincipalId,
+    actor: &PrincipalId,
+) -> Result<(session_participation::SessionParticipationEvidence, u64)> {
+    if !principal_is_session_owner(c, agent.session, owner)? {
+        return Err(Error::Denied(
+            "policy admission resource owner differs from the durable Session owner",
+        ));
+    }
+    let subject = session_participation::authorize_in(
         c,
-        &request.subject.actor,
-        &request.session_id,
+        actor,
+        agent.session,
         session_participation::SessionParticipationAction::Submit,
     )?;
+    crate::resources::project::require_active_agent_project(c, agent)?;
+    let writer = workspace_writer::require_workspace_writer_for_session(c, agent.session)?;
+    Ok((subject, writer.writer_epoch))
+}
+
+fn require_active_turn(
+    c: &rusqlite::Connection,
+    owner: &PrincipalId,
+    request: &PolicyAdmissionRequest,
+) -> Result<()> {
+    context::authorize_tree(c, &request.session_id, owner)?;
+    let agent = crate::agent_owner::AgentKey::new(&request.session_id, &request.branch_id);
+    let (current, writer_epoch) = live_policy_context(c, agent, owner, &request.subject.actor)?;
     if current.membership_epoch != request.subject.membership_epoch
         || current.audience_epoch != request.subject.audience_epoch
         || current.owner != request.subject.owner
@@ -576,69 +618,35 @@ fn require_subject(c: &rusqlite::Connection, request: &PolicyAdmissionRequest) -
             "policy admission subject participation changed after admission",
         ));
     }
-    Ok(())
-}
-
-fn require_owner_writer(
-    c: &rusqlite::Connection,
-    owner: &PrincipalId,
-    request: &PolicyAdmissionRequest,
-) -> Result<()> {
-    if !principal_is_session_owner(c, &request.session_id, owner)? {
-        return Err(Error::Denied(
-            "policy admission resource owner differs from the durable Session owner",
-        ));
-    }
-    context::authorize_tree(c, &request.session_id, owner)?;
-    let writer = workspace_writer::verify_writer_epoch_for_session(
-        c,
-        &request.session_id,
-        request.writer_epoch,
-    )?;
-    if writer.state != "active" {
-        return Err(Error::Denied(
-            "policy admission writer epoch is no longer active",
-        ));
-    }
+    // A new local writer cannot adopt a still-running Turn from the old epoch.
     let branch = branch_in(c, &request.session_id, &request.branch_id)?;
     if branch.id != request.branch_id {
         return Err(Error::Denied(
             "policy admission requires the exact canonical branch ID",
         ));
     }
-    Ok(())
-}
-
-fn require_active_turn(
-    c: &rusqlite::Connection,
-    owner: &PrincipalId,
-    request: &PolicyAdmissionRequest,
-) -> Result<()> {
-    require_owner_writer(c, owner, request)?;
-    require_subject(c, request)?;
-    let branch = branch_in(c, &request.session_id, &request.branch_id)?;
-    let run = branch.active_run.as_deref().ok_or(Error::Conflict(
+    let (turn, epoch) = crate::turn_observation::running_turn_with_epoch_in(
+        c,
+        &request.session_id,
+        &branch.id,
+        branch.active_run.as_deref(),
+    )?
+    .ok_or(Error::Conflict(
         "policy admission requires an active original Turn",
     ))?;
-    let active_turn: u64 = db(c.query_row(
-        "SELECT turn_id FROM runs
-         WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
-        params![run, request.session_id, request.branch_id],
-        |row| row.get(0),
-    ))?;
-    if active_turn != request.turn_id {
+    if turn != request.turn_id {
         return Err(Error::Conflict(
             "policy admission targets a different active Turn",
         ));
     }
-    Ok(())
+    workspace_writer::require_epoch(epoch, request.writer_epoch)?;
+    workspace_writer::require_epoch(writer_epoch, epoch)
 }
 
 fn next_fact(
-    current: &PolicyAdmissionFact,
+    mut next: PolicyAdmissionFact,
     state: PolicyAdmissionState,
 ) -> Result<PolicyAdmissionFact> {
-    let mut next = current.clone();
     next.state = state;
     next.revision = next
         .revision
@@ -661,17 +669,7 @@ fn validate_decision(
     if decision.revision == 0 {
         return Err(Error::Denied("policy decision revision is invalid"));
     }
-    if let Some(route) = decision.route {
-        let permitted = match route {
-            Strategy::Local => request.candidate_local,
-            Strategy::DelegateAgent => request.candidate_delegate_agent,
-        };
-        if !permitted {
-            return Err(Error::Denied(
-                "policy decision selected a route outside the captured candidates",
-            ));
-        }
-    }
+    request.require_candidate(decision.route)?;
     match decision.decision {
         Decision::Allow => {
             if decision.approval_scope.is_some() || decision.narrow_ref.is_some() {
@@ -755,6 +753,23 @@ impl SessionStore {
         Ok(Some(existing))
     }
 
+    /// Read the submitting subject and exact Project writer epoch together.
+    /// Fresh admission rechecks both; this snapshot grants no execution.
+    pub fn policy_admission_context(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<(PolicyAdmissionSubject, u64)> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let record = context::authorized_session_record(&tx, session, actor)?;
+        let agent = crate::agent_owner::AgentKey::new(session, branch);
+        let (subject, epoch) = live_policy_context(&tx, agent, &record.owner, actor)?;
+        db(tx.commit())?;
+        Ok((PolicyAdmissionSubject::from_participation(&subject), epoch))
+    }
+
     /// Claim the original ToolCall identity and pre-reserve any human approvers.
     pub fn policy_admission_claim(
         &self,
@@ -763,10 +778,8 @@ impl SessionStore {
         validate_request(&request)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let owner = crate::session_in(&tx, &request.session_id)?.owner;
         // Replay lookup uses the immutable authenticated ToolCall identity,
         // not its newly resolved target or changed writer/policy generations.
-        let id = admission_id(&owner, &request);
         if let Some(existing) = current_fact_for_call(
             &tx,
             &request.session_id,
@@ -793,6 +806,7 @@ impl SessionStore {
             return Ok(existing);
         }
 
+        let owner = crate::session_record_in(&tx, &request.session_id)?.owner;
         require_active_turn(&tx, &owner, &request)?;
         let unique: usize = db(tx.query_row(
             "SELECT count(*) FROM policy_admission_current
@@ -806,7 +820,7 @@ impl SessionStore {
             ));
         }
         let fact = PolicyAdmissionFact {
-            id,
+            id: admission_id(&owner, &request),
             request,
             state: PolicyAdmissionState::Claimed,
             revision: 1,
@@ -868,12 +882,12 @@ impl SessionStore {
             Decision::Ask => PolicyAdmissionState::AskPending,
             Decision::Narrow => PolicyAdmissionState::Narrowed,
         };
-        let mut next = next_fact(&current, state)?;
+        let mut next = next_fact(current, state)?;
         next.decision_revision = Some(decision.revision);
         next.decision_sha256 = Some(decision_sha256.to_owned());
         next.decision_route = route_label(decision.route).map(str::to_owned);
         next.narrow_ref = decision.narrow_ref.map(str::to_owned);
-        audit_fact(&tx, &current.request.subject.actor, &next)?;
+        audit_fact(&tx, &next.request.subject.actor, &next)?;
         db(tx.commit())?;
         Ok(next)
     }
@@ -934,7 +948,7 @@ impl SessionStore {
             return Err(Error::Conflict("policy admission is not awaiting approval"));
         }
         if require_live {
-            let owner = crate::session_in(&tx, session)?.owner;
+            let owner = crate::session_record_in(&tx, session)?.owner;
             require_active_turn(&tx, &owner, &current.request)?;
         }
         if !current
@@ -952,14 +966,14 @@ impl SessionStore {
             .approval_expires_at
             .is_none_or(|expiry| now() >= expiry)
         {
-            let mut expired = next_fact(&current, PolicyAdmissionState::AskExpired)?;
+            let mut expired = next_fact(current, PolicyAdmissionState::AskExpired)?;
             expired.note = Some("approval expired before decision".into());
             audit_fact(&tx, approver, &expired)?;
             db(tx.commit())?;
             return Ok(expired);
         }
         let mut next = next_fact(
-            &current,
+            current,
             if approve {
                 PolicyAdmissionState::AskApproved
             } else {
@@ -972,10 +986,10 @@ impl SessionStore {
         Ok(next)
     }
 
-    pub(crate) fn policy_admission_consume_in(
+    pub(super) fn policy_admission_consume_in(
         connection: &rusqlite::Connection,
-        session: &str,
-        id: &str,
+        current: PolicyAdmissionFact,
+        purpose: Consumption,
         current_policy_revision_sha256: &str,
         current_authority_sha256: &str,
         selected_route: Option<Strategy>,
@@ -984,17 +998,24 @@ impl SessionStore {
         if !digest(current_policy_revision_sha256) || !digest(current_authority_sha256) {
             return Err(Error::Denied("invalid current policy/authority digest"));
         }
-        let current = fact_in(connection, session, id)?;
         current.request.require_current_policy()?;
-        if current.state == PolicyAdmissionState::Consumed {
+        let consumed = current.state == PolicyAdmissionState::Consumed;
+        if consumed && matches!(purpose, Consumption::ReadOrConsume) {
             return Ok(current);
         }
         if current.compacted {
-            return Err(Error::Storage(
-                "non-consumed policy admission unexpectedly compacted",
+            return Err(Error::Conflict(
+                "compacted policy admission cannot authorize a new effect",
             ));
         }
-        let owner = crate::session_in(connection, session)?.owner;
+        let owner = crate::session_record_in(connection, &current.request.session_id)?.owner;
+        if matches!(purpose, Consumption::FirstRemoteStart)
+            && current.id != admission_id(&owner, &current.request)
+        {
+            return Err(Error::Denied(
+                "remote Start policy admission belongs to another Session owner",
+            ));
+        }
         require_active_turn(connection, &owner, &current.request)?;
         if current.request.policy_revision_sha256 != current_policy_revision_sha256
             || current.request.authority_sha256 != current_authority_sha256
@@ -1003,6 +1024,7 @@ impl SessionStore {
                 "policy/authority generation changed before admission consumption",
             ));
         }
+        current.request.require_candidate(selected_route)?;
         if current.decision_route.as_deref() != route_label(selected_route)
             && current.decision_route.is_some()
         {
@@ -1010,8 +1032,12 @@ impl SessionStore {
                 "selected execution route differs from the admitted policy decision",
             ));
         }
-        if current.state == PolicyAdmissionState::Narrowed {
-            if current.narrow_ref.as_deref() != authorized_narrow_ref {
+        if current.state == PolicyAdmissionState::Narrowed
+            || (consumed && current.narrow_ref.is_some())
+        {
+            if authorized_narrow_ref.is_none()
+                || current.narrow_ref.as_deref() != authorized_narrow_ref
+            {
                 return Err(Error::Denied(
                     "Narrow policy decision lacks the trusted host's exact revision proof",
                 ));
@@ -1021,24 +1047,32 @@ impl SessionStore {
                 "unexpected argument-revision proof for a non-Narrow decision",
             ));
         }
-        if current.state == PolicyAdmissionState::AskApproved
+        if (current.state == PolicyAdmissionState::AskApproved
+            || (consumed && current.approval_decided_by.is_some()))
             && current
                 .request
                 .approval_expires_at
-                .is_some_and(|expiry| now() >= expiry)
+                .is_none_or(|expiry| now() >= expiry)
         {
-            let mut expired = next_fact(&current, PolicyAdmissionState::AskExpired)?;
+            if consumed {
+                return Err(Error::Conflict("approval expired before remote Start"));
+            }
+            let mut expired = next_fact(current, PolicyAdmissionState::AskExpired)?;
             expired.note = Some("approved policy admission expired before consumption".into());
-            audit_fact(connection, &current.request.subject.actor, &expired)?;
+            audit_fact(connection, &expired.request.subject.actor, &expired)?;
             return Ok(expired);
+        }
+        // A legacy first Start can finish a full consumption, not consume twice.
+        if consumed {
+            return Ok(current);
         }
         if !current.state.executable() {
             return Err(Error::Conflict(
                 "policy admission has no executable decision",
             ));
         }
-        let next = next_fact(&current, PolicyAdmissionState::Consumed)?;
-        audit_fact(connection, &current.request.subject.actor, &next)?;
+        let next = next_fact(current, PolicyAdmissionState::Consumed)?;
+        audit_fact(connection, &next.request.subject.actor, &next)?;
         Ok(next)
     }
 
@@ -1089,14 +1123,61 @@ impl SessionStore {
             PolicyAdmissionState::AskExpired => return Err(Error::Timeout),
             _ => return Err(Error::Conflict("original action has no fresh approval")),
         }
-        let consumed = Self::policy_admission_consume_in(
-            &tx,
-            session,
-            &original.id,
+        Self::commit_execution(
+            tx,
+            current,
             &original.request.policy_revision_sha256,
             current_authority_sha256,
-            Some(Strategy::Local),
+            Strategy::Local,
             None,
+        )
+    }
+
+    /// Authorize one executor against the exact decision it observed. A
+    /// concurrent consumption is a conflict, never a second dispatch.
+    pub fn policy_admission_consume_once(
+        &self,
+        decision: &PolicyAdmissionFact,
+        current_policy_revision_sha256: &str,
+        current_authority_sha256: &str,
+        selected_route: Strategy,
+        authorized_narrow_ref: Option<&str>,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let current = fact_in(&tx, &decision.request.session_id, &decision.id)?;
+        if &current != decision {
+            return Err(Error::Conflict("policy decision changed before execution"));
+        }
+        Self::commit_execution(
+            tx,
+            current,
+            current_policy_revision_sha256,
+            current_authority_sha256,
+            selected_route,
+            authorized_narrow_ref,
+        )
+    }
+
+    fn commit_execution(
+        tx: rusqlite::Transaction<'_>,
+        current: PolicyAdmissionFact,
+        current_policy_revision_sha256: &str,
+        current_authority_sha256: &str,
+        selected_route: Strategy,
+        authorized_narrow_ref: Option<&str>,
+    ) -> Result<()> {
+        if !current.state.executable() {
+            return Err(Error::Conflict("policy admission has no fresh decision"));
+        }
+        let consumed = Self::policy_admission_consume_in(
+            &tx,
+            current,
+            Consumption::ReadOrConsume,
+            current_policy_revision_sha256,
+            current_authority_sha256,
+            Some(selected_route),
+            authorized_narrow_ref,
         )?;
         db(tx.commit())?;
         if consumed.state == PolicyAdmissionState::Consumed {
@@ -1106,8 +1187,8 @@ impl SessionStore {
         }
     }
 
-    /// Revalidate captured policy/authority generations immediately before the
-    /// owning executor may consume an Allow/Narrow/Approved decision.
+    /// Consume or read the original receipt. A returned Consumed fact can be
+    /// replayed; use `policy_admission_consume_once` to authorize dispatch.
     pub fn policy_admission_consume(
         &self,
         session: &str,
@@ -1121,8 +1202,8 @@ impl SessionStore {
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let fact = Self::policy_admission_consume_in(
             &tx,
-            session,
-            id,
+            fact_in(&tx, session, id)?,
+            Consumption::ReadOrConsume,
             current_policy_revision_sha256,
             current_authority_sha256,
             selected_route,

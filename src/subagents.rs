@@ -18,8 +18,8 @@ use aw_host::{
 #[cfg(feature = "routing")]
 use aw_routing::{target as routing_target, RoutingMode};
 use aw_store::{
-    DelegationLimits, PolicyAdmissionRequest, PolicyAdmissionState, PolicyAdmissionSubject,
-    SessionParticipationAction, SessionStore, SubagentInfo, SubagentMode,
+    DelegationLimits, PolicyAdmissionRequest, PolicyAdmissionState, SessionParticipationAction,
+    SessionStore, SubagentInfo, SubagentMode,
 };
 #[cfg(feature = "routing")]
 use aw_store::{RoutingSelectionSource, RoutingStrategyRevisionInfo};
@@ -989,29 +989,20 @@ impl PolicyOperationRouter {
             .map_err(|_| Error::Denied("effective operation policy denied"))?;
         let effective = authorized.effective();
 
-        let session = self.store.session(&ctx.actor, &scope.session_id)?;
-        let subject = self.store.authorize_session_participation(
-            &ctx.actor,
-            &scope.session_id,
-            SessionParticipationAction::Submit,
-        )?;
-        let writer = self
-            .store
-            .workspace_writer(&session.owner, None, &session.workspace_id)?;
-        if writer.state != "active" {
-            return Err(Error::Denied("policy operation writer is no longer active"));
-        }
+        let (subject, writer_epoch) =
+            self.store
+                .policy_admission_context(&ctx.actor, &scope.session_id, &scope.branch_id)?;
         let policy_sha = self.policy_sha256();
         let authority_sha = evidence.authority_sha256();
         let request = PolicyAdmissionRequest {
             session_id: scope.session_id.clone(),
             branch_id: scope.branch_id.clone(),
-            writer_epoch: writer.writer_epoch,
+            writer_epoch,
             turn_id: ctx.turn_id,
             call_id: ctx.call_id.clone(),
             canonical_target: target.clone(),
             request_sha256,
-            subject: PolicyAdmissionSubject::from_participation(&subject),
+            subject,
             policy_revision_sha256: policy_sha.clone(),
             authority_sha256: authority_sha.clone(),
             candidate_local: effective.routes().contains(aw_policy::Strategy::Local),
@@ -1048,47 +1039,35 @@ impl PolicyOperationRouter {
         };
 
         if decided.state == PolicyAdmissionState::Consumed {
-            let strategy = Self::selected_route(&decided, effective.strategy())?;
-            if strategy == aw_policy::Strategy::Local {
-                if let Some(bridge) = self.remote_sites.get(&ctx.execution_site).cloned() {
+            if Self::remote_effect(operation)
+                && Self::selected_route(&decided, effective.strategy())?
+                    == aw_policy::Strategy::Local
+            {
+                if let Some(bridge) = self.remote_sites.get(&ctx.execution_site) {
                     let wire_arguments = Self::remote_arguments(operation, &target, arguments)?;
-                    if Self::remote_read(operation) {
-                        evidence.revalidate(&self.authority)?;
-                        let result = bridge.call_read(&ctx, operation, &wire_arguments).await;
-                        let _ = self
-                            .store
-                            .policy_admission_compact_consumed(&scope.session_id, &decided.id);
-                        return result;
-                    }
-                    if Self::remote_effect(operation) {
-                        if let Some(authorization) = aw::policy_runtime::recover_remote_start(
-                            aw::policy_runtime::RemoteStartReplayRequest {
-                                store: &self.store,
-                                actor: &ctx.actor,
-                                session: &scope.session_id,
-                                policy_admission_id: &decided.id,
-                                original_invocation_id: &invocation,
-                                effect_attempt_id: &ctx.call_id,
-                                turn_id: ctx.turn_id,
-                                call_id: &ctx.call_id,
-                                operation: operation.semantic_name(),
-                                canonical_ref: &target,
-                                arguments_sha256: remote_arguments_sha256(&wire_arguments),
-                                original_request_sha256: request_digest.into(),
-                                session_action: Self::remote_session_action(operation)?,
-                            },
-                        )? {
-                            if !self.remote_replay_payload_disclosed(
-                                &ctx,
-                                operation,
-                                &authorization,
-                            )? {
-                                return Ok(Self::withheld_remote_replay());
-                            }
-                            return bridge
-                                .call_effect(&ctx, operation, &wire_arguments, &authorization)
-                                .await;
+                    if let Some(authorization) = aw::policy_runtime::recover_remote_start(
+                        aw::policy_runtime::RemoteStartReplayRequest {
+                            store: &self.store,
+                            actor: &ctx.actor,
+                            session: &scope.session_id,
+                            policy_admission_id: &decided.id,
+                            original_invocation_id: &invocation,
+                            effect_attempt_id: &ctx.call_id,
+                            turn_id: ctx.turn_id,
+                            call_id: &ctx.call_id,
+                            operation: operation.semantic_name(),
+                            canonical_ref: &target,
+                            arguments_sha256: remote_arguments_sha256(&wire_arguments),
+                            original_request_sha256: request_digest.into(),
+                            session_action: Self::remote_session_action(operation)?,
+                        },
+                    )? {
+                        if !self.remote_replay_payload_disclosed(&ctx, operation, &authorization)? {
+                            return Ok(Self::withheld_remote_replay());
                         }
+                        return bridge
+                            .call_effect(&ctx, operation, &wire_arguments, &authorization)
+                            .await;
                     }
                 }
             }
@@ -1125,78 +1104,55 @@ impl PolicyOperationRouter {
         }
 
         let strategy = Self::selected_route(&decided, effective.strategy())?;
+        let consume_once = || {
+            ctx.check_cancellation()?;
+            evidence.with_revalidated_binding(&self.authority, &ctx.actor, || {
+                self.store.policy_admission_consume_once(
+                    &decided,
+                    &policy_sha,
+                    &authority_sha,
+                    strategy,
+                    None,
+                )
+            })
+        };
         let remote_bridge = if strategy == aw_policy::Strategy::Local {
-            self.remote_sites.get(&ctx.execution_site).cloned()
+            self.remote_sites.get(&ctx.execution_site)
         } else {
             None
         };
-        let remote_arguments = remote_bridge
-            .as_ref()
-            .map(|_| Self::remote_arguments(operation, &target, arguments))
-            .transpose()?;
-        if remote_bridge.is_some()
-            && !Self::remote_read(operation)
-            && !Self::remote_effect(operation)
-        {
-            return Err(Error::Denied(
-                "operation is not supported by the initial dotlink bridge",
-            ));
-        }
-        let remote_intent = match remote_bridge.as_ref() {
-            Some(bridge) if Self::remote_effect(operation) => {
-                let lease = bridge.lease().await?;
-                let wire_arguments = remote_arguments
-                    .as_ref()
-                    .ok_or(Error::Protocol("remote arguments disappeared"))?;
-                Some((
-                    RemoteStartIntent {
-                        version: REMOTE_START_VERSION,
-                        original_invocation_id: invocation.clone(),
-                        turn_id: ctx.turn_id,
-                        call_id: ctx.call_id.clone(),
-                        effect_attempt_id: ctx.call_id.clone(),
-                        operation: operation.semantic_name().into(),
-                        canonical_ref: target.clone(),
-                        arguments_sha256: remote_arguments_sha256(wire_arguments),
-                        original_request_sha256: request_digest.into(),
-                        session_action: Self::remote_session_action(operation)?,
-                        target: lease.target,
-                    },
-                    lease.issuer,
-                ))
-            }
-            _ => None,
-        };
-
-        ctx.check_cancellation()?;
-        evidence.revalidate(&self.authority)?;
-
         if let Some(bridge) = remote_bridge {
-            let wire_arguments = remote_arguments
-                .as_ref()
-                .ok_or(Error::Protocol("remote arguments disappeared"))?;
+            let wire_arguments = Self::remote_arguments(operation, &target, arguments)?;
             if Self::remote_read(operation) {
-                let consumed = self.store.policy_admission_consume(
-                    &scope.session_id,
-                    &decided.id,
-                    &policy_sha,
-                    &authority_sha,
-                    Some(strategy),
-                    None,
-                )?;
-                if consumed.state != PolicyAdmissionState::Consumed {
-                    return Err(Error::Conflict(
-                        "policy admission did not reach executable consumed state",
-                    ));
-                }
-                let result = bridge.call_read(&ctx, operation, wire_arguments).await;
+                consume_once()?;
+                let result = bridge.call_read(&ctx, operation, &wire_arguments).await;
                 let _ = self
                     .store
-                    .policy_admission_compact_consumed(&scope.session_id, &consumed.id);
+                    .policy_admission_compact_consumed(&scope.session_id, &decided.id);
                 return result;
             }
-            let (intent, issuer) =
-                remote_intent.ok_or(Error::Protocol("remote Start intent disappeared"))?;
+            if !Self::remote_effect(operation) {
+                return Err(Error::Denied(
+                    "operation is not supported by the initial dotlink bridge",
+                ));
+            }
+            // A remote effect consumes the decision atomically with its Start.
+            let lease = bridge.lease().await?;
+            ctx.check_cancellation()?;
+            evidence.revalidate(&self.authority)?;
+            let intent = RemoteStartIntent {
+                version: REMOTE_START_VERSION,
+                original_invocation_id: invocation,
+                turn_id: ctx.turn_id,
+                call_id: ctx.call_id.clone(),
+                effect_attempt_id: ctx.call_id.clone(),
+                operation: operation.semantic_name().into(),
+                canonical_ref: target,
+                arguments_sha256: remote_arguments_sha256(&wire_arguments),
+                original_request_sha256: request_digest.into(),
+                session_action: Self::remote_session_action(operation)?,
+                target: lease.target,
+            };
             let authorization = aw::policy_runtime::authorize_remote_start(
                 aw::policy_runtime::RemoteStartAdmissionRequest {
                     store: &self.store,
@@ -1210,27 +1166,15 @@ impl PolicyOperationRouter {
                     selected_route: strategy,
                     authorized_narrow_ref: None,
                     intent,
-                    issuer,
+                    issuer: lease.issuer,
                 },
             )?;
             return bridge
-                .call_effect(&ctx, operation, wire_arguments, &authorization)
+                .call_effect(&ctx, operation, &wire_arguments, &authorization)
                 .await;
         }
 
-        let consumed = self.store.policy_admission_consume(
-            &scope.session_id,
-            &decided.id,
-            &policy_sha,
-            &authority_sha,
-            Some(strategy),
-            None,
-        )?;
-        if consumed.state != PolicyAdmissionState::Consumed {
-            return Err(Error::Conflict(
-                "policy admission did not reach executable consumed state",
-            ));
-        }
+        consume_once()?;
 
         let original_executor = Arc::new(PreparedOriginalOperation {
             original,
@@ -1263,7 +1207,7 @@ impl PolicyOperationRouter {
         // executor's factual result.
         let _ = self
             .store
-            .policy_admission_compact_consumed(&scope.session_id, &consumed.id);
+            .policy_admission_compact_consumed(&scope.session_id, &decided.id);
         result
     }
 }

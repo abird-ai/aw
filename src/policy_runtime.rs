@@ -14,7 +14,7 @@ fn decode_sha256(value: &str) -> Result<[u8; 32]> {
         return Err(Error::Denied("invalid remote Start authority digest"));
     }
     let mut out = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = (pair[0] as char)
             .to_digit(16)
             .ok_or(Error::Denied("invalid remote Start authority digest"))?;

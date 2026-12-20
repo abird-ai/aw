@@ -5,8 +5,7 @@
 //! current reauthorization; a changed retry can never mint a replacement Start.
 
 use crate::{
-    audit, branch_in, db, policy_admission, session_participation, workspace_writer, Error,
-    PrincipalId, Result, SessionStore,
+    audit, db, policy_admission, session_participation, Error, PrincipalId, Result, SessionStore,
 };
 use aw_tools::remote_start::{
     RemoteSessionAction, RemoteStartAuthorization, RemoteStartIntent, RemoteStartIssuer,
@@ -31,7 +30,7 @@ fn parse_digest(value: &str) -> Result<[u8; 32]> {
         return Err(Error::Denied("invalid remote Start digest provenance"));
     }
     let mut out = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = (pair[0] as char)
             .to_digit(16)
             .ok_or(Error::Denied("invalid remote Start digest provenance"))?;
@@ -111,35 +110,6 @@ pub(crate) fn backfill_current(connection: &rusqlite::Connection) -> Result<()> 
         let encoded = db(row)?;
         let authorization: RemoteStartAuthorization = crate::decode(&encoded)?;
         store_current(connection, &authorization)?;
-    }
-    Ok(())
-}
-
-fn require_running_turn(
-    connection: &rusqlite::Connection,
-    session: &str,
-    branch: &str,
-    turn_id: u64,
-) -> Result<()> {
-    let branch_row = branch_in(connection, session, branch)?;
-    if branch_row.id != branch {
-        return Err(Error::Denied(
-            "remote Start requires the exact canonical branch",
-        ));
-    }
-    let run = branch_row.active_run.as_deref().ok_or(Error::Conflict(
-        "remote Start requires an active original Turn",
-    ))?;
-    let current: u64 = db(connection.query_row(
-        "SELECT turn_id FROM runs
-         WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
-        params![run, session, branch],
-        |row| row.get(0),
-    ))?;
-    if current != turn_id {
-        return Err(Error::Conflict(
-            "remote Start targets a different active Turn",
-        ));
     }
     Ok(())
 }
@@ -259,10 +229,29 @@ impl SessionStore {
             return Ok(existing);
         }
 
+        // Compaction is best-effort. A full Consumed row alone cannot
+        // distinguish a legacy first Start from a second effect attempt.
+        let started: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_start_current
+             WHERE session_id=?1 AND actor=?2 AND original_invocation_id=?3)",
+            params![session, actor.as_str(), intent.original_invocation_id],
+            |row| row.get(0),
+        ))?;
+        if started {
+            return Err(Error::Conflict(
+                "original ToolCall already has a remote Start",
+            ));
+        }
+        let current = policy_admission::fact_in(&tx, session, policy_admission.id)?;
+        if current.id != policy_admission.id || current.request.subject.actor != *actor {
+            return Err(Error::Denied(
+                "remote Start requires the original policy admission and subject",
+            ));
+        }
         let policy = SessionStore::policy_admission_consume_in(
             &tx,
-            session,
-            policy_admission.id,
+            current,
+            policy_admission::Consumption::FirstRemoteStart,
             policy_admission.current_policy_revision_sha256,
             policy_admission.current_authority_sha256,
             policy_admission.selected_route,
@@ -274,16 +263,7 @@ impl SessionStore {
                 "remote Start policy admission is no longer executable",
             ));
         }
-        let resource_owner = crate::session_in(&tx, session)?.owner;
-        if policy.id != policy_admission::admission_id(&resource_owner, &policy.request)
-            || policy.request.subject.actor != *actor
-        {
-            return Err(Error::Denied(
-                "remote Start policy admission belongs to another subject or Session owner",
-            ));
-        }
-        if policy.request.session_id != session
-            || policy.request.branch_id.is_empty()
+        if policy.request.branch_id.is_empty()
             || policy.request.turn_id != intent.turn_id
             || policy.request.call_id != intent.call_id
             || policy.request.canonical_target != intent.canonical_ref
@@ -302,22 +282,6 @@ impl SessionStore {
             ));
         }
 
-        require_running_turn(
-            &tx,
-            session,
-            &policy.request.branch_id,
-            policy.request.turn_id,
-        )?;
-        let writer = workspace_writer::verify_writer_epoch_for_session(
-            &tx,
-            session,
-            policy.request.writer_epoch,
-        )?;
-        if writer.state != "active" {
-            return Err(Error::Denied(
-                "remote Start writer epoch is no longer active",
-            ));
-        }
         let participant = session_participation::authorize_in(
             &tx,
             actor,
@@ -703,12 +667,24 @@ mod tests {
         );
 
         let valid = intent(request_digest);
-        let authorization = store
+        let mut wrong_source = source();
+        wrong_source.grant_sha256 = [6; 32];
+        assert!(store
             .remote_start_authorize(
                 &actor,
                 &session,
                 policy(&policy_id),
                 valid.clone(),
+                wrong_source,
+                issuer()
+            )
+            .is_err());
+        let authorization = store
+            .remote_start_authorize(
+                &actor,
+                &session,
+                policy(&policy_id),
+                valid,
                 source(),
                 issuer(),
             )
@@ -717,21 +693,6 @@ mod tests {
         assert!(authorization.provenance.writer_epoch > 0);
         assert!(authorization.provenance.membership_epoch > 0);
         assert!(authorization.provenance.audience_epoch > 0);
-
-        let mut changed_attempt = valid;
-        changed_attempt.effect_attempt_id = "attempt-2".into();
-        let mut wrong_source = source();
-        wrong_source.grant_sha256 = [6; 32];
-        assert!(store
-            .remote_start_authorize(
-                &actor,
-                &session,
-                policy(&policy_id),
-                changed_attempt,
-                wrong_source,
-                issuer()
-            )
-            .is_err());
     }
 
     #[cfg(unix)]
@@ -855,17 +816,40 @@ mod tests {
             .remote_start_lookup_attempt(&actor, &session, "turn:1/call:remote-start", "attempt-1")
             .unwrap()
             .is_none());
-        let authorization = store
-            .remote_start_authorize(
-                &actor,
-                &session,
-                policy(&policy_id),
-                intent(request_digest),
-                source(),
-                issuer(),
+        let start = |admission, attempt| {
+            store.remote_start_authorize(&actor, &session, admission, attempt, source(), issuer())
+        };
+        let changed = digest(5);
+        let stale = RemoteStartPolicyAdmission {
+            current_policy_revision_sha256: &changed,
+            ..policy(&policy_id)
+        };
+        assert!(matches!(
+            start(stale, intent(request_digest)),
+            Err(Error::Conflict(_))
+        ));
+
+        // A maintenance failure must not make this ToolCall available again.
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER keep_full BEFORE UPDATE ON policy_admission_current
+             BEGIN SELECT RAISE(ABORT,'compaction unavailable'); END;",
             )
             .unwrap();
-        assert_eq!(authorization.provenance.policy_admission_id, policy_id);
+        let first = start(policy(&policy_id), intent(request_digest)).unwrap();
+        assert_eq!(first.provenance.policy_admission_id, policy_id);
+        assert_eq!(
+            start(policy(&policy_id), intent(request_digest)).unwrap(),
+            first
+        );
+        let mut other = intent(request_digest);
+        other.effect_attempt_id = "attempt-2".into();
+        assert!(matches!(
+            start(policy(&policy_id), other),
+            Err(Error::Conflict(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -882,6 +866,18 @@ mod tests {
                 )
                 .unwrap();
         }
+        // A fresh claim cannot rebase this still-running Turn onto the new writer.
+        let mut fresh = store
+            .policy_admission_fact(&actor, &session, &policy_id)
+            .unwrap()
+            .request;
+        fresh.writer_epoch += 1;
+        fresh.call_id = "after-writer-change".into();
+        assert!(matches!(
+            store.policy_admission_claim(fresh),
+            Err(Error::Conflict(_))
+        ));
+
         let mut stale_writer = intent(request_digest);
         stale_writer.effect_attempt_id = "attempt-writer-revoked".into();
         assert!(store
