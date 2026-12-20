@@ -1,9 +1,9 @@
 //! Native discovery and logical resource lifecycle. No source activation or grants.
 
-use super::{CallContext, Sandboxes, ScopedCall, Service};
-pub use super::{TextViews, WithViews};
+use super::{check_view, read_typed_view, CallContext, Sandboxes, ScopedCall, Service};
+pub use super::{TextViews, WithView, WithViews};
 pub use aw_agent_core::SourceCoverage;
-use aw_agent_core::{Error, Result};
+use aw_agent_core::{AsyncView, Error, ExtensionRegistry, Result, ViewHandle};
 pub use aw_control::PrincipalRef;
 pub use aw_store::{
     CheckpointDeleteOutcome, CheckpointMetadata, DomainPrincipalInfo, DomainSummary,
@@ -16,6 +16,19 @@ use aw_store::{MetadataCaller, SessionStore};
 pub struct Metadata<'a> {
     store: &'a SessionStore,
     call: ScopedCall<'a>,
+}
+
+fn read_metadata_views<T: Send + Sync + 'static>(
+    call: ScopedCall<'_>,
+    core: T,
+    views: TextViews<'_, T>,
+    require_view: impl Fn(MetadataCaller<'_>, &T) -> Result<()>,
+) -> Result<WithViews<T>> {
+    views.read_from_guarded(
+        core,
+        |item| Some(item),
+        |item| check_view(call, || require_view(call.origin.metadata_caller(), item)),
+    )
 }
 
 impl<'a> CallContext<'a> {
@@ -93,7 +106,15 @@ impl Metadata<'_> {
         reference: &str,
         views: TextViews<'_, DomainSummary>,
     ) -> Result<WithViews<DomainSummary>> {
-        views.read(self.domain_get(reference)?, || self.call.check())
+        read_metadata_views(
+            self.call,
+            self.domain_get(reference)?,
+            views,
+            |caller, item| {
+                self.store
+                    .require_domain_metadata_view(caller, &item.canonical_ref)
+            },
+        )
     }
 
     /// Active metadata in the selected /d: Domain, defaulting to the origin Domain.
@@ -119,7 +140,15 @@ impl Metadata<'_> {
         reference: &PrincipalRef,
         views: TextViews<'_, DomainPrincipalInfo>,
     ) -> Result<WithViews<DomainPrincipalInfo>> {
-        views.read(self.principal_get(reference)?, || self.call.check())
+        read_metadata_views(
+            self.call,
+            self.principal_get(reference)?,
+            views,
+            |caller, _| {
+                self.store
+                    .require_principal_metadata_view(caller, reference)
+            },
+        )
     }
 
     /// Only manageable groups, without rosters. Defaults to the origin Domain.
@@ -159,7 +188,15 @@ impl Metadata<'_> {
         reference: &str,
         views: TextViews<'_, ProjectSummary>,
     ) -> Result<WithViews<ProjectSummary>> {
-        views.read(self.project_get(reference)?, || self.call.check())
+        read_metadata_views(
+            self.call,
+            self.project_get(reference)?,
+            views,
+            |caller, item| {
+                self.store
+                    .require_project_metadata_view(caller, &item.canonical_ref)
+            },
+        )
     }
 }
 
@@ -208,7 +245,43 @@ impl Sandboxes<'_> {
         views: TextViews<'_, SandboxMetadata>,
     ) -> Result<WithViews<SandboxMetadata>> {
         let call = context.into();
-        views.read(self.get(call, reference)?, || call.check())
+        read_metadata_views(
+            call,
+            self.get(call, reference)?,
+            views,
+            |caller, sandbox| {
+                self.store
+                    .require_sandbox_metadata_view(caller, &sandbox.canonical_ref)
+            },
+        )
+    }
+
+    /// Include one approved native View over the redacted Sandbox snapshot.
+    pub async fn get_with_view<'c, V: AsyncView<Resource = SandboxMetadata>>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &aw_control::SandboxRef,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<SandboxMetadata, V::Output>> {
+        let call = context.into().enter()?;
+        read_typed_view(
+            call,
+            self.get(call, reference)?,
+            registry,
+            approved,
+            name,
+            query,
+            |sandbox| {
+                self.store.require_sandbox_metadata_view(
+                    call.origin.metadata_caller(),
+                    &sandbox.canonical_ref,
+                )
+            },
+        )
+        .await
     }
 }
 
@@ -309,6 +382,36 @@ impl Checkpoints<'_> {
         views: TextViews<'_, CheckpointMetadata>,
     ) -> Result<WithViews<CheckpointMetadata>> {
         let call = context.into();
-        views.read(self.get(call, id)?, || call.check())
+        read_metadata_views(call, self.get(call, id)?, views, |caller, checkpoint| {
+            self.store
+                .require_checkpoint_metadata_view(caller, checkpoint)
+        })
+    }
+
+    /// Include one approved native View over the redacted Checkpoint snapshot.
+    /// Retirement during presentation withholds the original live result.
+    pub async fn get_with_view<'c, V: AsyncView<Resource = CheckpointMetadata>>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        id: &str,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<CheckpointMetadata, V::Output>> {
+        let call = context.into().enter()?;
+        read_typed_view(
+            call,
+            self.get(call, id)?,
+            registry,
+            approved,
+            name,
+            query,
+            |checkpoint| {
+                self.store
+                    .require_checkpoint_metadata_view(call.origin.metadata_caller(), checkpoint)
+            },
+        )
+        .await
     }
 }

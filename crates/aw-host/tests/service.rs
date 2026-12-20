@@ -42,7 +42,7 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
     let service = Service::from_store(store);
     let origin = CallContext::from_trusted_host(&owner, &agent, &project).unwrap();
     let stop = CancellationToken::new();
-    let permits = tokio::sync::Semaphore::new(8);
+    let permits = tokio::sync::Semaphore::new(10);
     let charge = || {
         permits
             .try_acquire()
@@ -51,6 +51,36 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
     };
     let request = origin.for_request(&stop, Instant::now() + Duration::from_secs(30), &charge);
     let agents = service.agents();
+    struct TitlePrefix(&'static str);
+    #[derive(Debug, PartialEq)]
+    struct TitleMetrics {
+        suffix_bytes: usize,
+    }
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct MeasureTitle(Arc<AtomicUsize>);
+    impl aw_agent_core::AsyncView for MeasureTitle {
+        type Resource = aw_host::service::AgentSnapshot;
+        type Query = TitlePrefix;
+        type Output = TitleMetrics;
+        async fn read_async(
+            &self,
+            agent: &Self::Resource,
+            query: TitlePrefix,
+        ) -> Result<TitleMetrics, ViewFailure> {
+            tokio::task::yield_now().await;
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let suffix = agent
+                .title
+                .strip_prefix(query.0)
+                .ok_or(ViewFailure::Denied)?;
+            Ok(TitleMetrics {
+                suffix_bytes: suffix.len(),
+            })
+        }
+    }
     struct Title;
     impl View for Title {
         type Resource = aw_host::service::AgentSnapshot;
@@ -61,9 +91,39 @@ async fn scoped_calls_share_admission_and_watch_only_detaches_the_reader() {
         }
     }
     let registry = ExtensionRegistry::new();
-    let title = registry
-        .register("cards", None, |r| r.view("title", 1, Title))
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (title, measure) = registry
+        .register("cards", None, |r| {
+            Ok((
+                r.view("title", 1, Title)?,
+                r.view("measure", 1, MeasureTitle(calls.clone()))?,
+            ))
+        })
         .unwrap();
+    let expected = agents.get(&origin, ".").unwrap();
+    for (approved, result) in [
+        (&[][..], Err(ViewFailure::Unknown)),
+        (
+            std::slice::from_ref(&measure),
+            Ok(TitleMetrics { suffix_bytes: 3 }),
+        ),
+    ] {
+        let reply = agents
+            .get_with_view(
+                request,
+                ".",
+                &registry,
+                approved,
+                "cards.measure",
+                TitlePrefix("obser"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.core, expected);
+        assert_eq!(reply.view, result);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(permits.available_permits(), 8);
     let mut labels = TextViews::new(&registry, &["cards.title", "cards.unknown"]).unwrap();
     labels.approve(&title).unwrap();
     let view = agents.get_with_views(request, ".", labels).unwrap();
@@ -338,6 +398,18 @@ async fn process_views_require_the_bound_read_and_a_separate_snapshot_release(
         reply.extensions["scribe.count"].as_deref(),
         Ok("Review (open/held)")
     );
+    for (revoked, selected) in [(&origin, &[][..]), (&target, approved)] {
+        assert!(matches!(
+            agents
+                .get_with_process_views(&context, &target, &registry, names, deadline, |_| {
+                    access(revoked, None).unwrap();
+                    selected
+                })
+                .await,
+            Err(Error::Denied(_))
+        ));
+        access(revoked, Some(AgentPermissions::VIEW_ONLY))?;
+    }
 
     let timed = agents
         .get_with_process_views(&context, &target, &registry, names, Instant::now(), |_| {
@@ -419,6 +491,7 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
         Panic,
         Large,
         Cancel(CancellationToken),
+        Archive(SessionStore, PrincipalId, String),
     }
     impl View for Fault {
         type Resource = ProjectSummary;
@@ -432,6 +505,10 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
                     stop.cancel();
                     Err(ViewFailure::Denied)
                 }
+                Self::Archive(store, owner, workspace) => {
+                    store.archive_workspace(owner, None, workspace).unwrap();
+                    Ok("archived during View".into())
+                }
             }
         }
     }
@@ -444,6 +521,9 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
         &PrincipalId::new("internal:fixture:view-other")?,
         "Other",
     );
+    let archive_target = store.create_workspace(&owner, None, "Archive target")?.id;
+    let project_prefix = project.rsplit_once("/p:").unwrap().0;
+    let other_project = format!("{project_prefix}/p:{archive_target}");
     let service = Service::from_store(store.clone());
     let origin = CallContext::from_trusted_host(&owner, &agent, &project)?;
     let stop = CancellationToken::new();
@@ -462,7 +542,7 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
     let mut registry = ExtensionRegistry::new();
     let old = registry.register("meta", None, |r| r.view("old", 1, label()))?;
     registry.remove_view(&old, None)?;
-    let (good, broken, large, cancel) = registry.register("meta", None, |r| {
+    let (good, broken, large, cancel, archive) = registry.register("meta", None, |r| {
         r.view("old", 1, label())?;
         r.view("hidden", 1, label())?;
         Ok((
@@ -470,6 +550,11 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
             r.view("broken", 1, Fault::Panic)?,
             r.view("large", 1, Fault::Large)?,
             r.view("cancel", 1, Fault::Cancel(stop.clone()))?,
+            r.view(
+                "archive",
+                1,
+                Fault::Archive(store.clone(), owner.clone(), archive_target),
+            )?,
         ))
     })?;
     let mut views = TextViews::new(
@@ -511,6 +596,20 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
         reads.project_with_views(&foreign, denied),
         Err(Error::Denied(_))
     ));
+    let mut archived = TextViews::new(&registry, &["meta.archive", "meta.label"])?;
+    archived.approve(&archive)?;
+    archived.approve(&good)?;
+    assert!(matches!(
+        reads.project_with_views(&other_project, archived),
+        Err(Error::Denied("Project is unavailable or not permitted"))
+    ));
+    assert_eq!(charges.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        service.metadata(&origin).project_get(&project)?,
+        result.core
+    );
+
     let mut interrupted = TextViews::new(&registry, &["meta.cancel", "meta.label"])?;
     interrupted.approve(&cancel)?;
     interrupted.approve(&good)?;
@@ -522,8 +621,8 @@ fn metadata_views_require_exact_handles_and_isolate_failures() -> aw_agent_core:
     Ok(())
 }
 
-#[test]
-fn environment_views_require_the_origin_and_their_own_resource_authority(
+#[tokio::test]
+async fn environment_views_require_the_origin_and_their_own_resource_authority(
 ) -> aw_agent_core::Result<()> {
     use aw_host::service::{CheckpointMetadata, SandboxMetadata};
     use std::sync::{
@@ -531,14 +630,40 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
         Arc,
     };
 
-    struct Boundary(Arc<AtomicUsize>);
+    struct Boundary(Arc<AtomicUsize>, Option<Box<dyn Fn() + Send + Sync>>);
     impl View for Boundary {
         type Resource = CheckpointMetadata;
         type Query = ();
         type Output = String;
         fn read(&self, item: &CheckpointMetadata, (): ()) -> Result<String, ViewFailure> {
             self.0.fetch_add(1, Ordering::Relaxed);
+            if let Some(action) = &self.1 {
+                action();
+            }
             Ok(item.history_head.clone())
+        }
+    }
+    enum BoundaryQuery {
+        HeadBytes,
+        RetireDuringRead,
+    }
+    #[derive(Debug, PartialEq)]
+    struct HeadBytes(usize);
+    struct MeasureBoundary(SessionStore, PrincipalId);
+    impl aw_agent_core::AsyncView for MeasureBoundary {
+        type Resource = CheckpointMetadata;
+        type Query = BoundaryQuery;
+        type Output = HeadBytes;
+        async fn read_async(
+            &self,
+            item: &CheckpointMetadata,
+            query: BoundaryQuery,
+        ) -> Result<HeadBytes, ViewFailure> {
+            tokio::task::yield_now().await;
+            if matches!(query, BoundaryQuery::RetireDuringRead) {
+                self.0.checkpoint_delete(&self.1, &item.id).unwrap();
+            }
+            Ok(HeadBytes(item.history_head.len()))
         }
     }
     struct Bindings(Arc<AtomicUsize>);
@@ -580,10 +705,11 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
 
     let calls = Arc::new(AtomicUsize::new(0));
     let registry = ExtensionRegistry::new();
-    let (boundary, bindings) = registry.register("env", None, |r| {
+    let (boundary, bindings, measure) = registry.register("env", None, |r| {
         Ok((
-            r.view("boundary", 1, Boundary(calls.clone()))?,
+            r.view("boundary", 1, Boundary(calls.clone(), None))?,
             r.view("bindings", 1, Bindings(calls.clone()))?,
+            r.view("measure", 1, MeasureBoundary(store.clone(), owner.clone()))?,
         ))
     })?;
     let history_views = || {
@@ -608,6 +734,18 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
     let view = sandboxes.get_with_views(&ctx, sandbox, sandbox_views())?;
     assert_eq!(view.core.canonical_ref, sandbox.as_str());
     assert_eq!(view.extensions["env.bindings"].as_deref(), Ok("0 bindings"));
+    let typed = sandboxes
+        .get_with_view(
+            &ctx,
+            sandbox,
+            &registry,
+            std::slice::from_ref(&bindings),
+            "env.bindings",
+            (),
+        )
+        .await?;
+    assert_eq!(typed.core, view.core);
+    assert_eq!(typed.view.as_deref(), Ok("0 bindings"));
     // Sharing both Agents does not share Project metadata.
     assert!(matches!(
         sandboxes.list(&reader, &request),
@@ -630,6 +768,12 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
     assert!(checkpoints.list(&reader, &target, None, 65).is_err());
     let first = checkpoints.list(&reader, &target, None, 1)?.pop().unwrap();
     store.checkpoint_delete(&owner, &first.id)?;
+    assert!(matches!(
+        store.require_checkpoint_metadata_view(reader.metadata_caller(), &first),
+        Err(Error::Conflict(
+            "checkpoint lifecycle changed before disclosure"
+        ))
+    ));
     assert_eq!(
         checkpoints.get(&reader, &first.id)?.lifecycle,
         aw_store::CheckpointLifecycle::Retired
@@ -639,7 +783,7 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
         .pop()
         .unwrap();
     assert_ne!(first.id, next.id);
-    let budget = tokio::sync::Semaphore::new(1);
+    let budget = tokio::sync::Semaphore::new(2);
     let charge = || {
         budget
             .try_acquire()
@@ -658,6 +802,19 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
         result.extensions["aw.source_metadata"],
         Err(ViewFailure::Unknown)
     );
+    assert_eq!(budget.available_permits(), 1);
+    let typed = checkpoints
+        .get_with_view(
+            scoped,
+            &next.id,
+            &registry,
+            std::slice::from_ref(&measure),
+            "env.measure",
+            BoundaryQuery::HeadBytes,
+        )
+        .await?;
+    assert_eq!(typed.core, next);
+    assert_eq!(typed.view, Ok(HeadBytes(next.history_head.len())));
     assert_eq!(budget.available_permits(), 0);
     stop.cancel();
     assert!(matches!(
@@ -680,7 +837,29 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
         .get_with_views(&reader, &other_sandbox, sandbox_views())
         .is_err());
 
-    agents.access_set(&ctx, &origin, &group.reference, None, granted.rev)?;
+    let revoke = {
+        let (store, owner, origin, group) = (
+            store.clone(),
+            owner.clone(),
+            origin.clone(),
+            group.reference.clone(),
+        );
+        let action = Box::new(move || {
+            store
+                .agent_access_set_ref(&owner, &origin, &group, None, granted.rev)
+                .unwrap();
+        });
+        registry.register("auth", None, |r| {
+            r.view("revoke", 1, Boundary(calls.clone(), Some(action)))
+        })?
+    };
+    let mut revoke_views = TextViews::new(&registry, &["auth.revoke", "env.boundary"])?;
+    revoke_views.approve(&revoke)?;
+    revoke_views.approve(&boundary)?;
+    assert!(matches!(
+        checkpoints.get_with_views(&reader, &next.id, revoke_views),
+        Err(Error::Denied(_))
+    ));
     assert_eq!(checkpoints.get(&via_target, &next.id)?, next);
     for (context, source, id) in [
         (&reader, &target, &next.id),
@@ -695,7 +874,26 @@ fn environment_views_require_the_origin_and_their_own_resource_authority(
             Err(Error::Denied(_))
         ));
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        checkpoints
+            .get_with_view(
+                &via_target,
+                &next.id,
+                &registry,
+                std::slice::from_ref(&measure),
+                "env.measure",
+                BoundaryQuery::RetireDuringRead
+            )
+            .await,
+        Err(Error::Conflict(
+            "checkpoint lifecycle changed before disclosure"
+        ))
+    ));
+    assert_eq!(
+        checkpoints.get(&via_target, &next.id)?.lifecycle,
+        aw_store::CheckpointLifecycle::Retired
+    );
     Ok(())
 }
 
@@ -1040,9 +1238,61 @@ fn subscription_replay_skips_selection_and_marker_replay_skips_notification(
     }
     assert_eq!(runtime.selected.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.notified.load(Ordering::SeqCst), 1);
-    assert!(store
-        .events_subscriptions_list(&owner, &agent, None, 8)?
+
+    let events = service.events();
+    assert!(events
+        .list_subscriptions(&ctx, &rule.recipient_ref, None, 8)?
         .is_empty());
+    for name in ["#second", "#first"] {
+        let subject = EventSubject::from_resource_ref(&agent, name).unwrap();
+        rule.subject = EventPattern::parse_absolute(subject.as_str()).unwrap();
+        events.subscribe(&ctx, &key(name.trim_start_matches('#')), &rule)?;
+    }
+
+    let viewer = PrincipalId::new("internal:fixture:subscription-viewer")?;
+    let (origin, origin_project) = create_agent(&store, &owner, "reader origin");
+    let group = store.create_principal_group(
+        &owner,
+        None,
+        "Subscription readers",
+        std::slice::from_ref(&viewer),
+    )?;
+    let access = |reference: &str, permissions| {
+        store.agent_access_set_ref(
+            &owner,
+            reference,
+            &group.reference,
+            permissions,
+            store.agent_get(&owner, reference)?.rev,
+        )
+    };
+    access(&origin, Some(AgentPermissions::VIEW_ONLY))?;
+    access(&agent, Some(AgentPermissions::VIEW_ONLY))?;
+    let reader = CallContext::from_trusted_host(&viewer, &origin, &origin_project)?;
+    let list = |after| events.list_subscriptions(&reader, &rule.recipient_ref, after, 1);
+    assert!(matches!(list(None), Err(Error::Denied(_))));
+
+    access(
+        &agent,
+        Some(AgentPermissions {
+            control: true,
+            ..AgentPermissions::VIEW_ONLY
+        }),
+    )?;
+    let first = list(None)?;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].subject.ends_with("#first"));
+    let after = Some(first[0].subject.as_str());
+    let second = list(after)?;
+    assert_eq!(second.len(), 1);
+    assert!(second[0].subject.ends_with("#second"));
+    assert!(matches!(
+        list(Some(marker.subject.as_str())),
+        Err(Error::Denied(_))
+    ));
+
+    access(&origin, None)?;
+    assert!(matches!(list(after), Err(Error::Denied(_))));
     Ok(())
 }
 
@@ -1401,21 +1651,33 @@ fn public_service_shares_store_revisions_and_current_authority() {
         Arc,
     };
 
-    struct Work(Arc<AtomicUsize>);
-    impl View for Work {
+    struct Inspect<F>(F);
+    impl<F> View for Inspect<F>
+    where
+        F: Fn(&AgentInspection) -> Result<String, ViewFailure> + Send + Sync + 'static,
+    {
         type Resource = AgentInspection;
         type Query = ();
         type Output = String;
         fn read(&self, detail: &AgentInspection, (): ()) -> Result<String, ViewFailure> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let work = detail.work.as_ref().ok_or(ViewFailure::Denied)?;
-            Ok(format!("{} queued", work.queued.get()))
+            (self.0)(detail)
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
+    let work_calls = calls.clone();
     let registry = ExtensionRegistry::new();
     let work = registry
-        .register("cards", None, |r| r.view("work", 1, Work(calls.clone())))
+        .register("cards", None, |r| {
+            r.view(
+                "work",
+                1,
+                Inspect(move |detail: &AgentInspection| {
+                    work_calls.fetch_add(1, Ordering::Relaxed);
+                    let work = detail.work.as_ref().ok_or(ViewFailure::Denied)?;
+                    Ok(format!("{} queued", work.queued.get()))
+                }),
+            )
+        })
         .unwrap();
     let views = || {
         let mut selection = TextViews::new(&registry, &["cards.work"]).unwrap();
@@ -1464,10 +1726,45 @@ fn public_service_shares_store_revisions_and_current_authority() {
             "edited by collaborator",
         )
         .unwrap();
-    let revoked = agents
-        .access_set(&context, ".", &group.reference, None, shared_edit.rev)
-        .unwrap();
-    assert_eq!(revoked, store.agent_get(&owner, &agent_ref).unwrap());
+    // Revoke the origin in the first approved View. The exact target remains
+    // readable on its own, but the next View and result must be withheld.
+    let revoke = {
+        let store = store.clone();
+        let owner = owner.clone();
+        let origin = agent_ref.clone();
+        let group = group.reference.clone();
+        registry
+            .register("revoke", None, |r| {
+                r.view(
+                    "origin",
+                    1,
+                    Inspect(move |_: &AgentInspection| {
+                        store
+                            .host_agent_access_set(
+                                &owner,
+                                origin.as_str(),
+                                &origin,
+                                &group,
+                                None,
+                                shared_edit.rev,
+                            )
+                            .unwrap();
+                        Ok("revoked".into())
+                    }),
+                )
+            })
+            .unwrap()
+    };
+    let mut selection = TextViews::new(&registry, &["revoke.origin", "cards.work"]).unwrap();
+    selection.approve(&revoke).unwrap();
+    selection.approve(&work).unwrap();
+    assert!(matches!(
+        agents.inspect_with_views(&collaborator_context, &own, selection),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let revoked = store.agent_get(&owner, &agent_ref).unwrap();
+    assert_eq!(revoked.rev, shared_edit.rev + 1);
     assert!(matches!(
         agents.get(&collaborator_context, "."),
         Err(Error::Denied(_))

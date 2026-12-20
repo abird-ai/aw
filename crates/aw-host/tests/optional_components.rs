@@ -251,9 +251,9 @@ fn evaluator_requires_an_exact_published_registration_even_if_metadata_exists() 
 async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it() -> Result<()> {
     use aw_agent_core::{Agent, AgentOptions, Outcome};
     use aw_control::{
-        ActivateHarnessRequest, DiffHarnessResult, HarnessActivationBoundary, HarnessBinding,
-        HarnessField, JobLookup, TurnAttachment, TurnHarnessLookup, TurnObservation, TurnRef,
-        TurnResult, TurnStatus,
+        ActivateHarnessRequest, DiffHarnessResult, GetJobRequest, HarnessActivationBoundary,
+        HarnessBinding, HarnessField, JobLookup, JobSnapshot, JobSnapshotValue, TurnAttachment,
+        TurnHarnessLookup, TurnObservation, TurnRef, TurnResult, TurnStatus,
     };
     use aw_host::{CallContext, Service};
     use aw_store::{SessionBinding, SessionStore};
@@ -278,18 +278,15 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
     let root = PrivateRoot(path);
     let store = SessionStore::open(&root.0)?;
     let caller = PrincipalId::new("local")?;
-    let (session, branch) = store.create(
-        &caller,
-        "evaluator",
-        SessionBinding {
-            working_directory: root.0.clone(),
-            tool_root: root.0.clone(),
-            system_prompt: "ordinary".into(),
-            profile_hint: "local".into(),
-            model_hint: "m".into(),
-            destination_fingerprint: "0".repeat(64),
-        },
-    )?;
+    let layout = SessionBinding {
+        working_directory: root.0.clone(),
+        tool_root: root.0.clone(),
+        system_prompt: "ordinary".into(),
+        profile_hint: "local".into(),
+        model_hint: "m".into(),
+        destination_fingerprint: "0".repeat(64),
+    };
+    let (session, branch) = store.create(&caller, "evaluator", layout.clone())?;
     let address = store.agent_binding(&caller, &session.id, &branch.id)?;
     let name = AgentRef::new(format!(
         "/d:{}/i:{}/p:{}/a:{}",
@@ -310,7 +307,7 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
     let (view, journal) = store.activate(&caller, &session.id, &branch.id)?;
     agent.load_history(view.history, Some(Arc::new(journal)))?;
     agent.bind_execution_owner(store.agent_execution_binding(&caller, name.as_str())?)?;
-    let service = Service::from_store(store);
+    let service = Service::from_store(store.clone());
     let context = CallContext::from_trusted_host(&caller, name.as_str(), name.project_ref())?;
     let h = service.harnesses();
     let definition = graph();
@@ -349,6 +346,178 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
             aw_store::TurnAttachment::Attached
         )
     );
+    // Revoke View on the call origin inside the callback. The exact Turn
+    // remains readable from the original owner context.
+    use aw_agent_core::{View, ViewFailure};
+    use aw_host::service::{AgentPermissions, TextViews};
+    struct Revoke<T, F>(F, fn(&T));
+    impl<T: Send + Sync + 'static, F: Fn() + Send + Sync + 'static> View for Revoke<T, F> {
+        type Resource = T;
+        type Query = ();
+        type Output = String;
+        fn read(&self, view: &T, (): ()) -> std::result::Result<String, ViewFailure> {
+            (self.1)(view);
+            (self.0)();
+            Ok("private presentation".into())
+        }
+    }
+    let reviewer = PrincipalId::new("internal:fixture:scorer-reviewer")?;
+    let (origin_session, origin_branch) = store.create(&reviewer, "reviewer", layout)?;
+    let origin = store.branch_agent_snapshot(&reviewer, &origin_session.id, &origin_branch.id)?;
+    let group = store.create_principal_group(
+        &reviewer,
+        None,
+        "Reviewers",
+        std::slice::from_ref(&caller),
+    )?;
+    let access = {
+        let store = store.clone();
+        let origin = origin.canonical_ref.clone();
+        move |permissions| {
+            let rev = store.host_agent_get(&reviewer, &origin, &origin)?.rev;
+            store.host_agent_access_set(
+                &reviewer,
+                origin.as_str(),
+                &origin,
+                &group.reference,
+                permissions,
+                rev,
+            )
+        }
+    };
+    access(Some(AgentPermissions::VIEW_ONLY))?;
+    let review =
+        CallContext::from_trusted_host(&caller, &origin.canonical_ref, &origin.project_ref)?;
+    assert_eq!(
+        service
+            .jobs()
+            .get(&review, execution.as_str())
+            .expect("View on both call endpoints"),
+        Some(observed.clone())
+    );
+    let registry = ExtensionRegistry::new();
+    let revoke_origin = {
+        let access = access.clone();
+        move || {
+            access(None).unwrap();
+        }
+    };
+    #[derive(Debug, PartialEq)]
+    struct StatusLabel(bool);
+    struct LabelStatus;
+    impl View for LabelStatus {
+        type Resource = JobSnapshotValue;
+        type Query = TurnStatus;
+        type Output = StatusLabel;
+        fn read(
+            &self,
+            value: &JobSnapshotValue,
+            status: TurnStatus,
+        ) -> std::result::Result<StatusLabel, ViewFailure> {
+            let JobSnapshotValue::Turn { job, .. } = value else {
+                panic!("expected exact Turn");
+            };
+            let observation = job.observation.as_ref().unwrap();
+            assert!(observation.result.is_none());
+            Ok(StatusLabel(observation.status == status))
+        }
+    }
+    let (revoke_turn, revoke_snapshot, label) = registry.register("review", None, |reg| {
+        let turn = reg.view(
+            "answer",
+            1,
+            Revoke(revoke_origin.clone(), |view: &aw_store::AgentTurnView| {
+                assert_eq!(view.result.as_ref().unwrap().answer, "retained answer");
+            }),
+        )?;
+        let snapshot = reg.view(
+            "snapshot",
+            1,
+            Revoke(revoke_origin, |value: &JobSnapshotValue| {
+                let JobSnapshotValue::Turn { job, .. } = value else {
+                    panic!("expected exact Turn")
+                };
+                let result = job.observation.as_ref().unwrap().result.as_ref().unwrap();
+                assert_eq!(result.answer, "retained answer");
+            }),
+        )?;
+        Ok((turn, snapshot, reg.view("status", 1, LabelStatus)?))
+    })?;
+    let mut views = TextViews::new(&registry, &["review.answer"])?;
+    views.approve(&revoke_turn)?;
+    assert!(matches!(
+        service
+            .jobs()
+            .get_with_views(&review, execution.as_str(), views),
+        Err(Error::Denied(_))
+    ));
+    access(Some(AgentPermissions::VIEW_ONLY))?;
+    let request = GetJobRequest::from(execution.clone());
+    let jobs = service.jobs();
+    let admissions = AtomicUsize::new(0);
+    let charge = || {
+        admissions.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    let stop = aw_agent_core::CancellationToken::new();
+    let window = review.for_request(
+        &stop,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        &charge,
+    );
+    let status = jobs
+        .status_snapshot_with_view(
+            window,
+            &request,
+            &registry,
+            std::slice::from_ref(&label),
+            "review.status",
+            TurnStatus::Completed,
+        )
+        .await?;
+    assert_eq!(status.view, Ok(StatusLabel(true)));
+    assert_eq!(status.core, jobs.status_snapshot(&review, &request).await?);
+    let JobSnapshot::Snapshot { version, .. } = status.core else {
+        panic!("expected retained Turn status");
+    };
+    let compared = jobs
+        .status_snapshot_with_view(
+            window,
+            &GetJobRequest {
+                after: Some(version.clone()),
+                wait_ms: 1,
+                ..request.clone()
+            },
+            &registry,
+            std::slice::from_ref(&label),
+            "review.status",
+            TurnStatus::Completed,
+        )
+        .await?;
+    assert_eq!(compared.core, JobSnapshot::Unchanged { version });
+    assert_eq!(compared.view, Err(ViewFailure::Unavailable));
+    assert!(matches!(
+        jobs.snapshot_with_view(
+            window,
+            &request,
+            &registry,
+            std::slice::from_ref(&revoke_snapshot),
+            "review.snapshot",
+            (),
+        )
+        .await,
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(admissions.load(Ordering::Relaxed), 3);
+    assert!(matches!(
+        service.agents().get(&review, "."),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(
+        service.jobs().get(&context, execution.as_str())?,
+        Some(observed.clone())
+    );
+
     let result = observed.result.unwrap();
     let lookup = JobLookup {
         execution_ref: observed.execution_ref.parse().unwrap(),

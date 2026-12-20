@@ -5,10 +5,13 @@
 //! Inputs. No model ToolContext, hidden draft, runtime registry or retry ledger
 //! is synthesized by this facade.
 
-use super::{Agents, InputOwner, InputRuntime, ScopedCall, Service, TextViews, WithViews};
+use super::{
+    Agents, InputOwner, InputRuntime, ScopedCall, Service, TextViews, WithView, WithViews,
+};
 use aw_agent_core::{
     extension_registry::authoring::{Action, ActionHandle},
-    CancellationToken, Error, ExtensionRegistrySnapshot, Result,
+    AsyncView, CancellationToken, Error, ExtensionRegistry, ExtensionRegistrySnapshot, Result,
+    ViewFailure, ViewHandle,
 };
 use aw_control::job_contracts::payload::{AckNodeRequest, AckReceipt};
 use aw_control::{
@@ -635,7 +638,7 @@ impl Jobs<'_> {
     ) -> Result<WithViews<JobSnapshot>> {
         let call = context.into();
         let snapshot = self.snapshot(call, request).await?;
-        Self::present(call, request, snapshot, views)
+        self.present(call, request, snapshot, views)
     }
 
     /// Use the original status-only projection before both comparison and
@@ -648,36 +651,173 @@ impl Jobs<'_> {
     ) -> Result<WithViews<JobSnapshot>> {
         let call = context.into();
         let snapshot = self.status_snapshot(call, request).await?;
-        Self::present(call, request, snapshot, views)
+        self.present(call, request, snapshot, views)
+    }
+
+    /// Include one native typed View on a full observation. The View sees the
+    /// captured value (which may include an answer), not the comparison version.
+    /// If there is no presentable value, the core is returned with
+    /// [`ViewFailure::Unavailable`]. A wait and its View share one admission.
+    pub async fn snapshot_with_view<'c, V: AsyncView<Resource = JobSnapshotValue>>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &GetJobRequest,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<JobSnapshot, V::Output>> {
+        let call = context.into().enter()?;
+        let snapshot = self.snapshot(call, request).await?;
+        Self::validate_view_snapshot(&snapshot, request)?;
+        self.present_typed(call, snapshot, registry, approved, name, query)
+            .await
+    }
+
+    /// Include one native typed View without fetching a Turn result, even for
+    /// comparison. Approve handles for this caller, target and projection.
+    /// Otherwise follows [`Self::snapshot_with_view`].
+    pub async fn status_snapshot_with_view<'c, V: AsyncView<Resource = JobSnapshotValue>>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        request: &GetJobRequest,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<JobSnapshot, V::Output>> {
+        let call = context.into().enter()?;
+        let snapshot = self.status_snapshot(call, request).await?;
+        Self::validate_view_snapshot(&snapshot, request)?;
+        self.present_typed(call, snapshot, registry, approved, name, query)
+            .await
     }
 
     fn present(
+        &self,
         call: ScopedCall<'_>,
         request: &GetJobRequest,
         snapshot: JobSnapshot,
         views: TextViews<'_, JobSnapshotValue>,
     ) -> Result<WithViews<JobSnapshot>> {
-        // A finite runtime supplies its own reply. An approval for the
-        // requested Job cannot release a different resource to callbacks.
+        Self::validate_view_snapshot(&snapshot, request)?;
+        views.read_from_guarded(
+            snapshot,
+            |reply| match reply {
+                JobSnapshot::Snapshot { value, .. } if Self::has_view_value(value) => Some(value),
+                _ => None,
+            },
+            |reply| {
+                super::check_view(call, || match reply {
+                    JobSnapshot::Snapshot { value, version } => {
+                        self.require_job_view(call, value, version)
+                    }
+                    _ => Ok(()),
+                })
+            },
+        )
+    }
+
+    async fn present_typed<V: AsyncView<Resource = JobSnapshotValue>>(
+        &self,
+        call: ScopedCall<'_>,
+        snapshot: JobSnapshot,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<JobSnapshot, V::Output>> {
+        let JobSnapshot::Snapshot { value, version } = snapshot else {
+            call.check()?;
+            return Ok(WithView {
+                core: snapshot,
+                view: Err(ViewFailure::Unavailable),
+            });
+        };
+        let WithView { core: value, view } = if Self::has_view_value(&value) {
+            super::read_typed_view(call, value, registry, approved, name, query, |value| {
+                self.require_job_view(call, value, &version)
+            })
+            .await?
+        } else {
+            super::check_view(call, || self.require_job_view(call, &value, &version))?;
+            WithView {
+                core: value,
+                view: Err(ViewFailure::Unavailable),
+            }
+        };
+        Ok(WithView {
+            core: JobSnapshot::Snapshot { value, version },
+            view,
+        })
+    }
+
+    fn validate_view_snapshot(snapshot: &JobSnapshot, request: &GetJobRequest) -> Result<()> {
+        // Finite runtimes supply their own replies; do not release a different Job.
         snapshot
             .validate_for(request)
             .and_then(|()| snapshot.validate())
-            .map_err(|_| Error::Protocol("invalid Job observation for requested target"))?;
-        views.read_from(
-            snapshot,
-            |reply| {
-                let JobSnapshot::Snapshot { value, .. } = reply else {
-                    return None;
-                };
-                // Waiting or inherited activity isn't a retained Turn observation.
-                match value {
-                    JobSnapshotValue::Turn { job, .. } if job.observation.is_none() => None,
-                    JobSnapshotValue::Source { job } if job.observation.is_none() => None,
-                    _ => Some(value),
-                }
-            },
-            || call.check(),
-        )
+            .map_err(|_| Error::Protocol("invalid Job observation for requested target"))
+    }
+
+    fn has_view_value(value: &JobSnapshotValue) -> bool {
+        // Waiting or inherited activity isn't a retained Turn observation.
+        match value {
+            JobSnapshotValue::Turn { job, .. } => job.observation.is_some(),
+            JobSnapshotValue::Source { job } => job.observation.is_some(),
+            _ => true,
+        }
+    }
+
+    fn require_job_view(
+        &self,
+        call: ScopedCall<'_>,
+        value: &JobSnapshotValue,
+        version: &JobVersion,
+    ) -> Result<()> {
+        match value {
+            JobSnapshotValue::Finite { job } => {
+                self.require_finite_view(call, &job.job_ref, version)
+            }
+            _ => self.store.require_host_job_view(
+                call.origin.caller(),
+                call.origin.current_agent_ref(),
+                value,
+            ),
+        }
+    }
+
+    fn require_finite_view(
+        &self,
+        call: ScopedCall<'_>,
+        reference: &FiniteRef,
+        version: &JobVersion,
+    ) -> Result<()> {
+        // The original manager's comparison fences the live registration and
+        // grants. A different state in the same scope does not replace this read.
+        let stop = call.cancellation().cloned().unwrap_or_default();
+        let (current, _) = self.finite_jobs()?.get_finite_job(
+            self.store,
+            call.origin,
+            reference,
+            Some(version),
+            false,
+            &stop,
+        )?;
+        current
+            .validate()
+            .map_err(|_| Error::Protocol("invalid finite Job observation"))?;
+        match current {
+            JobSnapshot::Stale => Err(Error::Denied("original finite Job authority changed")),
+            JobSnapshot::Unchanged { version: current } if &current == version => Ok(()),
+            JobSnapshot::Snapshot {
+                value: JobSnapshotValue::Finite { job },
+                version: current,
+            } if &job.job_ref == reference && &current != version => Ok(()),
+            _ => Err(Error::Protocol(
+                "finite Job reply differs from requested observation",
+            )),
+        }
     }
 
     pub(super) async fn snapshot_with(
@@ -817,7 +957,8 @@ impl Jobs<'_> {
     }
 
     /// Present an exact original Turn only if retained and readable.
-    /// This is a full read, not the status-only projection.
+    /// This is a full read, not the status-only projection. Recheck the
+    /// original disclosure before each callback and before returning.
     pub fn get_with_views<'c>(
         &self,
         context: impl Into<ScopedCall<'c>>,
@@ -826,7 +967,17 @@ impl Jobs<'_> {
     ) -> Result<WithViews<Option<AgentTurnView>>> {
         let call = context.into();
         let turn = self.get(call, canonical_turn_ref)?;
-        views.read_from(turn, Option::as_ref, || call.check())
+        views.read_from_guarded(turn, Option::as_ref, |turn| {
+            call.check()?;
+            if let Some(turn) = turn {
+                self.store.require_host_turn_view(
+                    call.origin.caller(),
+                    call.origin.current_agent_ref(),
+                    &turn.execution_ref,
+                )?;
+            }
+            call.check()
+        })
     }
 
     /// Deliver text or EOF to the original interactive Process. An observed OS

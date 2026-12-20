@@ -195,6 +195,13 @@ pub struct TextViews<'a, R> {
     approved: Vec<&'a dyn TextKey<R>>,
 }
 
+/// An authorized core read with one typed presentation result.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WithView<R, O> {
+    pub core: R,
+    pub view: std::result::Result<O, ViewFailure>,
+}
+
 /// Native text, not a transport envelope or a disclosure manifest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WithViews<R> {
@@ -240,9 +247,20 @@ impl<'a, R: Send + Sync + 'static> TextViews<'a, R> {
         resource: impl FnOnce(&T) -> Option<&R>,
         check: impl Fn() -> Result<()>,
     ) -> Result<WithViews<T>> {
+        self.read_from_guarded(core, resource, |_| check())
+    }
+
+    /// Check the original reply before each authorized callback and before
+    /// returning it. The host can recheck disclosure without rebuilding it.
+    pub fn read_from_guarded<T>(
+        self,
+        core: T,
+        resource: impl FnOnce(&T) -> Option<&R>,
+        check: impl Fn(&T) -> Result<()>,
+    ) -> Result<WithViews<T>> {
         let mut extensions = BTreeMap::new();
         let Some(resource) = resource(&core) else {
-            check()?;
+            check(&core)?;
             return Ok(WithViews { core, extensions });
         };
         let mut pending = Vec::new();
@@ -262,7 +280,7 @@ impl<'a, R: Send + Sync + 'static> TextViews<'a, R> {
             }
         }
         for (name, view) in pending {
-            check()?;
+            check(&core)?;
             let value = isolated(|| {
                 let text = view.read(resource, ())?;
                 if text.len() > MAX_VIEW_RESULT_BYTES {
@@ -272,7 +290,7 @@ impl<'a, R: Send + Sync + 'static> TextViews<'a, R> {
             });
             extensions.insert(name.to_owned(), value);
         }
-        check()?;
+        check(&core)?;
         Ok(WithViews { core, extensions })
     }
 }

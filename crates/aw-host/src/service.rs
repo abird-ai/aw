@@ -19,10 +19,8 @@
 //! facts) or [`ScopedCall::admit_port`] immediately before original effect
 //! entry. The port's exact authority and settlement are still required.
 
-pub use aw_agent_core::view::{TextViews, WithViews};
-#[cfg(feature = "process-views")]
-use aw_agent_core::ViewHandle;
-use aw_agent_core::{Error, PrincipalId, Result};
+pub use aw_agent_core::view::{TextViews, WithView, WithViews};
+use aw_agent_core::{AsyncView, Error, ExtensionRegistry, PrincipalId, Result, ViewHandle};
 #[cfg(feature = "process-views")]
 use aw_extensions::{ProcessAgentView, ProcessViewRequest};
 use aw_store::SessionStore;
@@ -70,6 +68,33 @@ pub use metadata::{
     SourceCoverage, SourceDescription,
 };
 pub use operations::Operations;
+
+fn check_view(call: ScopedCall<'_>, require_disclosure: impl FnOnce() -> Result<()>) -> Result<()> {
+    call.check()?;
+    require_disclosure()?;
+    call.check()
+}
+
+async fn read_typed_view<V: AsyncView>(
+    call: ScopedCall<'_>,
+    core: V::Resource,
+    registry: &ExtensionRegistry,
+    approved: &[ViewHandle<V>],
+    name: &str,
+    query: V::Query,
+    require_disclosure: impl Fn(&V::Resource) -> Result<()>,
+) -> Result<WithView<V::Resource, V::Output>> {
+    check_view(call, || require_disclosure(&core))?;
+    let view = call
+        .watch(async {
+            Ok(registry
+                .read_included_view(approved, name, &core, query)
+                .await)
+        })
+        .await?;
+    check_view(call, || require_disclosure(&core))?;
+    Ok(WithView { core, view })
+}
 
 /// Reusable native service over the host's existing durable Store.
 ///
@@ -299,7 +324,46 @@ impl Agents<'_> {
         views: TextViews<'_, AgentSnapshot>,
     ) -> Result<WithViews<AgentSnapshot>> {
         let call = context.into();
-        views.read(self.get(call, reference)?, || call.check())
+        views.read_from_guarded(
+            self.get(call, reference)?,
+            |agent| Some(agent),
+            |agent| check_view(call, || self.require_snapshot_view(call.origin, agent)),
+        )
+    }
+
+    /// Include one typed native presentation result, without a wire codec.
+    /// The trusted Host selects exact handles for this caller and target.
+    /// Registration or callback failure leaves the core intact; loss of the
+    /// original read authority or request window withholds the entire result.
+    pub async fn get_with_view<'c, V: AsyncView<Resource = AgentSnapshot>>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        reference: &str,
+        registry: &ExtensionRegistry,
+        approved: &[ViewHandle<V>],
+        name: &str,
+        query: V::Query,
+    ) -> Result<WithView<AgentSnapshot, V::Output>> {
+        let call = context.into().enter()?;
+        read_typed_view(
+            call,
+            self.get(call, reference)?,
+            registry,
+            approved,
+            name,
+            query,
+            |agent| self.require_snapshot_view(call.origin, agent),
+        )
+        .await
+    }
+
+    fn require_snapshot_view(&self, origin: CallContext<'_>, agent: &AgentSnapshot) -> Result<()> {
+        self.store.require_host_agent_view(
+            origin.caller,
+            origin.current_agent_ref,
+            &agent.canonical_ref,
+            agent.active_turn,
+        )
     }
 
     /// Read the same public Agent projection as Control, then ask the trusted
@@ -328,8 +392,20 @@ impl Agents<'_> {
                 .deadline()
                 .map_or(view_deadline, |d| d.min(view_deadline));
             let cancellation = call.cancellation().cloned().unwrap_or_default();
+            let require_view = |visible_turn| {
+                self.store.require_host_agent_view(
+                    call.origin.caller,
+                    call.origin.current_agent_ref,
+                    core.agent_ref.as_str(),
+                    visible_turn,
+                )
+            };
             for &name in names {
                 call.check()?;
+                if !approved.is_empty() {
+                    // Approval is not a lasting release. The peer gets no Turn.
+                    require_view(None)?;
+                }
                 let query = ProcessViewRequest {
                     deadline,
                     cancellation: cancellation.clone(),
@@ -342,6 +418,9 @@ impl Agents<'_> {
                     .map(String::into_boxed_str);
                 extensions.insert(name.to_owned(), value);
             }
+            call.check()?;
+            // No rebase: the caller may also see a Turn from the original cut.
+            require_view(core.active_turn.map(|turn| turn.get()))?;
         }
         call.check()?;
         Ok(WithViews { core, extensions })
@@ -355,7 +434,19 @@ impl Agents<'_> {
         views: TextViews<'_, AgentInspection>,
     ) -> Result<WithViews<AgentInspection>> {
         let call = context.into();
-        views.read(self.get_with_summaries(call, reference)?, || call.check())
+        views.read_from_guarded(
+            self.get_with_summaries(call, reference)?,
+            |inspection| Some(inspection),
+            |inspection| {
+                call.check()?;
+                self.store.require_host_agent_inspection(
+                    call.origin.caller,
+                    call.origin.current_agent_ref,
+                    inspection,
+                )?;
+                call.check()
+            },
+        )
     }
 
     /// Replay-safe state change for a host with stable authenticated IDs.
