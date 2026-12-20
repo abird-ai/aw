@@ -6,8 +6,22 @@ No HTTP client, model provider, agent loop, filesystem tool, SQLite or UI is a d
 
 `Client::connect` opens an explicit socket; `snapshot` reads state; `call` submits typed commands; `start_follow`/`next_event` observe one run. Use another authenticated connection for cancellation while following. An ambiguous call is not automatically retried. Retain the exact `PromptInput` and use lookup-only `PromptStatus` on reconnect. Model credentials remain in the configured owner in this phase; the personal local inference bridge is future work.
 
-For a saved prompt, retain its original owner instance and exact
-`PromptInput`. `client.observe_prompt(&original_instance, original_input,
+On an owner offering `agent-history-inspect`, call
+`Command::InspectAgentHistory { agent_ref }` for the exact local Agent's
+retained history. It requires current disclosure authority and does not
+switch the shared view. Older owners keep `Command::Inspect`.
+With `agent-open`, `Command::OpenAgent { agent_ref, expected_revision }`
+explicitly changes the shared idle view and returns a `Snapshot`. It uses the
+owner's existing startup checks and does not submit or resume a prompt. Use
+the current view revision; a stale one is not retried.
+
+Retain the original owner instance and exact `PromptInput`.
+`client.lookup_prompt(&original_instance, original_input)` only reads the
+receipt. It prefers saved-locator status when supported and refuses
+volatile receipts from a different instance.
+
+For live observation of a saved prompt,
+`client.observe_prompt(&original_instance, original_input,
 |packet| { /* render matching live event */ Ok(()) })` checks the original
 receipt, observes only the matching live run on the same instance, then
 returns its exact `PromptStatus`. On a cold reopen it performs only
@@ -15,16 +29,44 @@ fingerprint lookup. Callback failure detaches; it never cancels, retries,
 or submits anything. Use the final linked Turn, not a later snapshot's
 last answer.
 
-For a private Linux owner with `prompt-resume`, explicitly call
-`Command::ResumePrompt { original, expected_revision }` with the
-complete original saved plain-text Input and the current idle view
-revision. The exclusive Store must prove acceptance before owner loss
+With `saved-prompt-submit-v2`, call `Command::SubmitSavedPrompt { locator }`
+with a v2 locator for the already-selected idle Actor. Use a new request
+ID, the current view revision and the bound account/model. Retain that
+locator for status or observation; no Session coordinates, retry operation,
+or view switch is needed. The command returns the ordinary `Receipt`.
+
+If the private durable owner offers `saved-prompt-status-v2`, use
+`client.lookup_saved_prompt(&original_instance, locator)` with
+`SavedPromptLocator::V1 { original }` to recover the receipt's canonical
+`agent_ref`. Later read that same receipt with
+`SavedPromptLocator::V2 { agent_ref, original }`, omitting only `session_id`
+and `branch_id` from the original Input. This is lookup only; it works
+without a saved view on the same owner Store.
+On an owner offering `saved-prompt-follow-v2`, pass the saved locator to
+`client.observe_saved_prompt(&original_instance, locator, callback)` for
+exact live observation and canonical status. On a different instance it
+uses only durable status. Keep the v1 pair for older owners. See the
+[locator contract](../../.agents/docs/LOCAL-PROTOCOL.md#migrate-a-saved-prompt-locator-for-lookup).
+
+To handle interrupts between frames, use
+`client.start_saved_prompt_follow(&original_instance, locator)`.
+`protocol::SavedPromptFollow::Status` is a lookup result, not a stream.
+Only `Following(run_id)` enters `next_event` mode. After End, read the
+same locator for the authoritative result. On `context_revoked`, discard
+derived content instead.
+
+For a private Linux owner with `saved-prompt-resume-v2`, explicitly call
+`Command::ResumeSavedPrompt { locator, expected_revision }` with a
+verified saved locator and the current idle view revision. Older owners with
+`prompt-resume` accept `Command::ResumePrompt { original, expected_revision }`
+with the complete original saved plain-text Input. The exclusive Store
+must prove acceptance before owner loss
 without any dispatch. A fresh immutable admission retains the original
 logical receipt and exact Turn anchor; the original rejected admission
 is not revived. Only one recovery attempt is supported. Plain
 `Prompt`/ `PromptStatus` never wake an interrupted receipt.
-After acceptance use the current instance with `observe_prompt`
-and the unchanged original Input. See the
+After acceptance, observe the same locator and current instance (or use
+`observe_prompt` with the original v1 Input on an older owner). See the
 [recovery contract](../../.agents/docs/LOCAL-PROTOCOL.md#explicit-recovery-of-an-unstarted-saved-text-input).
 
 Same-Turn steering uses `Command::Steer(ComposerCommand)` on an owner

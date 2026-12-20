@@ -37,8 +37,8 @@ def exercise(root, aw, consumer, provider):
               "--tools-mode", "off", "--provider-profile", "llama", "--model-id", "fixture",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
 
-    def run(argv, *, ok=True):
-        proc = subprocess.run(argv, cwd=root, env=env, input=b"", capture_output=True, timeout=15)
+    def run(argv, *, data=b"", ok=True):
+        proc = subprocess.run(argv, cwd=root, env=env, input=data, capture_output=True, timeout=15)
         assert (proc.returncode == 0) == ok, (argv, proc.stdout, proc.stderr)
         return proc.stdout
 
@@ -88,8 +88,16 @@ def exercise(root, aw, consumer, provider):
         assert process.returncode == code, (process.returncode, out, err)
 
     with owner_profile("none") as origin:
-        run([*attach, "--attach-send", "Record a first Turn."])
-        first, = json.loads(run([*attach, "--attach-snapshot"]))["turns"]
+        view = json.loads(run([*attach, "--attach-snapshot"]))
+        prompt = json.dumps({"expected_instance": view["instance"], "locator": {
+            "version": "v2", "agent_ref": origin, "original": {
+                "request_id": "first-turn", "expected_revision": view["revision"],
+                "prompt": "Record a first Turn.", "account_id": view["identity"]["account_id"],
+                "model": view["identity"]["model"]}}}).encode()
+        run([*attach, "--attach-submit"], data=prompt)  # Discard the acceptance reply.
+        last = json.loads(run([*attach, "--attach-observe"], data=prompt).splitlines()[-1])
+        assert last["kind"] == "result" and last["value"]["agent_ref"] == origin, last
+        first = last["value"]["turn"]
         sibling = f"{origin}/t:{first['id']}"
         mcp = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
         run([*mcp, "--mcp-turn-history"], ok=False)
@@ -176,6 +184,9 @@ def exercise(root, aw, consumer, provider):
         next_session = json.loads(run([*attach, "--attach-snapshot"]))["saved"]["session_id"]
 
     with owner_profile("jobs.cancel", "--server-control-turn-history", "--session-id", next_session) as origin:
+        # The original locator survives a cold restart on a different active Agent.
+        assert origin != last["value"]["agent_ref"]
+        assert json.loads(run([*attach, "--attach-status"], data=prompt)) == last["value"]
         inspect = [aw, "mcp", "attach", "--stdio", "--server-socket", socket, origin]
         work = [*inspect, "--mcp-profile", "work", "--mcp-writes", "jobs.cancel"]
 

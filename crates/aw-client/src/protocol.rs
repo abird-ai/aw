@@ -14,6 +14,18 @@ pub const PROMPT_QUESTION: &str = "prompt-question";
 pub const PROMPT_APPROVAL: &str = "prompt-approval";
 /// Explicit fresh admission of a proven unstarted original private text Input.
 pub const PROMPT_RESUME: &str = "prompt-resume";
+/// Read and migrate the exact locator of an existing durable prompt.
+pub const SAVED_PROMPT_STATUS: &str = "saved-prompt-status-v2";
+/// Submit on the existing foreground Actor using its canonical Agent locator.
+pub const SAVED_PROMPT_SUBMIT: &str = "saved-prompt-submit-v2";
+/// Explicit resume of a proven unstarted prompt by its retained locator.
+pub const SAVED_PROMPT_RESUME: &str = "saved-prompt-resume-v2";
+/// Follow an exact retained prompt on its live owner instance.
+pub const SAVED_PROMPT_FOLLOW: &str = "saved-prompt-follow-v2";
+/// Inspect a local Agent's retained ancestry without selecting it.
+pub const AGENT_HISTORY_INSPECT: &str = "agent-history-inspect";
+/// Explicitly select the shared foreground view by exact local Agent ref.
+pub const AGENT_OPEN: &str = "agent-open";
 /// Hello capability for an exclusive transition from this protocol to bound Control v2.
 pub const CONTROL_V2: &str = "control-v2";
 /// Same-user stream upgrade to the bound owner's MCP submission Tasks profile.
@@ -139,6 +151,9 @@ pub enum Command {
         session_id: String,
         branch: String,
     },
+    InspectAgentHistory {
+        agent_ref: aw_control::AgentRef,
+    },
     Prompt(PromptInput),
     /// Original text request plus the current idle view revision.
     ResumePrompt {
@@ -148,6 +163,23 @@ pub enum Command {
     /// Lookup only. A missing receipt never starts a call.
     PromptStatus {
         original: PromptInput,
+    },
+    /// Submit a new prompt or recover the original receipt; V2 only.
+    SubmitSavedPrompt {
+        locator: SavedPromptLocator,
+    },
+    /// Lookup only, under an explicitly retained versioned durable locator.
+    SavedPromptStatus {
+        locator: SavedPromptLocator,
+    },
+    /// Explicit recovery under the original locator and current idle view revision.
+    ResumeSavedPrompt {
+        locator: SavedPromptLocator,
+        expected_revision: u64,
+    },
+    /// Observe only the original saved prompt, never submit or change the view.
+    FollowSavedPrompt {
+        locator: SavedPromptLocator,
     },
     /// Read the original scoped receipt and any settled structured result by key.
     PromptReceipt {
@@ -171,6 +203,11 @@ pub enum Command {
         expected_revision: u64,
         session_id: String,
         branch: String,
+    },
+    /// Select an existing local Agent without submitting an Input.
+    OpenAgent {
+        expected_revision: u64,
+        agent_ref: aw_control::AgentRef,
     },
     Fork {
         expected_revision: u64,
@@ -341,6 +378,42 @@ pub struct PromptInput {
     pub output_schema: Option<Value>,
 }
 
+/// Exact retained prompt. Only V1 accepts backing Session/branch coordinates.
+/// V2 resolves the original Agent on the owner, not the connection's active view.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "version", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SavedPromptLocator {
+    V1 {
+        original: PromptInput,
+    },
+    V2 {
+        agent_ref: aw_control::AgentRef,
+        original: PromptInput,
+    },
+}
+
+impl SavedPromptLocator {
+    fn validated_original(&self) -> Result<&PromptInput, &'static str> {
+        let (original, legacy) = match self {
+            Self::V1 { original } => (original, true),
+            Self::V2 { original, .. } => (original, false),
+        };
+        original.validate()?;
+        if legacy != original.session_id.is_some() {
+            return Err("saved prompt locator has the wrong target for its version");
+        }
+        Ok(original)
+    }
+}
+
+/// Initial result for an exact follow. Only `Following` enters stream mode.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedPromptFollow {
+    Following(u64),
+    Status(Value),
+}
+
 fn present_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(de).map(Some)
 }
@@ -381,6 +454,13 @@ impl PromptInput {
             .flatten()
         {
             label(text, 256)?;
+        }
+        Ok(())
+    }
+
+    fn validate_resume_options(&self) -> Result<(), &'static str> {
+        if self.output_schema.is_some() || self.retry_operation_id.is_some() {
+            return Err("resume requires an original saved plain-text Input");
         }
         Ok(())
     }
@@ -430,15 +510,27 @@ impl Command {
             Self::Question(command) => validate_prompt_id(command.ids().0),
             Self::Approval(command) => validate_prompt_id(&command.request_id),
             Self::Prompt(p) | Self::PromptStatus { original: p } => p.validate(),
-            Self::ResumePrompt { original, .. } => {
-                original.validate()?;
-                if original.session_id.is_none()
-                    || original.output_schema.is_some()
+            Self::SubmitSavedPrompt { locator } => {
+                let original = locator.validated_original()?;
+                if !matches!(locator, SavedPromptLocator::V2 { .. })
                     || original.retry_operation_id.is_some()
                 {
-                    return Err("resume requires an original saved plain-text Input");
+                    return Err("submission requires a v2 locator and no retry operation");
                 }
                 Ok(())
+            }
+            Self::SavedPromptStatus { locator } | Self::FollowSavedPrompt { locator } => {
+                locator.validated_original().map(|_| ())
+            }
+            Self::ResumeSavedPrompt { locator, .. } => {
+                locator.validated_original()?.validate_resume_options()
+            }
+            Self::ResumePrompt { original, .. } => {
+                original.validate()?;
+                if original.session_id.is_none() {
+                    return Err("resume requires an original saved plain-text Input");
+                }
+                original.validate_resume_options()
             }
             Self::Inspect { session_id, branch }
             | Self::Open {

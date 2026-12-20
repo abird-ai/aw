@@ -380,6 +380,13 @@ pub(crate) enum AgentCommand {
         #[arg(value_name = "AGENT_REF")]
         reference: AgentRef,
     },
+    /// Inspect retained local Agent history without selecting or starting it.
+    History {
+        #[command(flatten)]
+        options: InspectionArgs,
+        #[arg(value_name = "AGENT_REF")]
+        reference: AgentRef,
+    },
     /// Inspect and edit staged Inputs without submitting work or starting an Agent.
     Inputs {
         #[command(subcommand)]
@@ -500,6 +507,14 @@ pub(crate) fn agent(command: AgentCommand) -> Result<u8> {
                 crate::agent_snapshot_value(&store.agent_get(&actor, reference.as_str())?)
             };
             print(&value, options.json)?;
+        }
+        AgentCommand::History { options, reference } => {
+            let (store, actor) = options.open()?;
+            let (title, history) = store.inspect_local_agent_history(&actor, reference.as_str())?;
+            print(
+                &aw::presentation::agent_history_inspection(reference.as_str(), title, history),
+                options.json,
+            )?;
         }
     }
     Ok(0)
@@ -2807,7 +2822,7 @@ pub(crate) enum SessionCommand {
         #[arg(long)]
         workspace: Option<String>,
     },
-    /// Read private history for an exact saved locator. For Agent status use 'aw agent get'.
+    /// Read history from a saved Session locator. For SQLite Agent refs use 'aw agent history'.
     Show {
         id: String,
         #[arg(long, default_value = "main")]

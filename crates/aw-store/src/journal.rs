@@ -3680,6 +3680,21 @@ pub(crate) fn reserve_web_in(
     Ok((receipt, true))
 }
 
+fn web_prompt_agent_view(
+    tx: &Connection,
+    actor: &PrincipalId,
+    original: (&str, &str),
+) -> Result<()> {
+    let agent = crate::agent_owner::AgentKey::new(original.0, original.1);
+    crate::agent_owner::authorize_permission(
+        tx,
+        actor,
+        agent,
+        crate::agent_owner::AgentPermission::View,
+    )?;
+    Ok(())
+}
+
 fn web_receipt_row(
     connection: &Connection,
     actor: &PrincipalId,
@@ -4016,6 +4031,29 @@ impl SessionStore {
         self.authorized_web_receipt(actor, request, Some(fingerprint))
     }
 
+    /// Recover only a receipt on the exact Agent with current View. Unlike
+    /// result observation this never decodes the linked Turn.
+    pub fn lookup_web_for_agent(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        fingerprint: &str,
+        reference: &str,
+    ) -> Result<Option<WebReceipt>> {
+        self.read_agent_snapshot(|tx| {
+            let receipt = Self::authorized_web_receipt_in(tx, actor, request, Some(fingerprint))?;
+            if let Some(receipt) = &receipt {
+                let (session, branch, _) = crate::agent_owner::view_for_ref(tx, actor, reference)?;
+                if (session.as_str(), branch.as_str())
+                    != (receipt.session_id.as_str(), receipt.branch_id.as_str())
+                {
+                    return Err(Error::Conflict("original prompt target changed"));
+                }
+            }
+            Ok(receipt)
+        })
+    }
+
     /// Observe the caller's original receipt without submitting or disclosing prompt content.
     pub fn web_receipt(&self, actor: &PrincipalId, request: &str) -> Result<Option<WebReceipt>> {
         self.authorized_web_receipt(actor, request, None)
@@ -4183,7 +4221,7 @@ impl SessionStore {
         } else {
             context::authorize_tree(connection, &receipt.session_id, actor)?;
         }
-        if session_in(connection, &receipt.session_id)?.imported
+        if session_imported_in(connection, &receipt.session_id)?
             || !principal_is_session_owner(connection, &receipt.session_id, actor)?
         {
             return Err(Error::Denied("an owned native Session is required"));
@@ -4201,10 +4239,19 @@ impl SessionStore {
         fingerprint: Option<&str>,
     ) -> Result<Option<WebReceipt>> {
         let c = self.connection()?;
-        let Some((digest, receipt)) = web_receipt_row(&c, actor, request)? else {
+        Self::authorized_web_receipt_in(&c, actor, request, fingerprint)
+    }
+
+    fn authorized_web_receipt_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        request: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<Option<WebReceipt>> {
+        let Some((digest, receipt)) = web_receipt_row(c, actor, request)? else {
             return Ok(None);
         };
-        context::authorize_tree(&c, &receipt.session_id, actor)?;
+        context::authorize_tree(c, &receipt.session_id, actor)?;
         if fingerprint.is_some_and(|expected| digest != expected) {
             return Err(Error::Conflict("request ID collision"));
         }
@@ -4219,6 +4266,50 @@ impl SessionStore {
         request: &str,
         fingerprint: &str,
     ) -> Result<Option<(WebReceipt, Option<Turn>)>> {
+        self.read_web_result(actor, request, fingerprint, |_, _| Ok(()))
+            .map(|result| result.map(|((), receipt, turn)| (receipt, turn)))
+    }
+
+    /// Recover a durable prompt's canonical locator without changing its
+    /// fingerprint or substituting the active Agent. Check View on the exact
+    /// original branch in the same snapshot that selects its linked result.
+    pub fn web_saved_prompt_result(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        fingerprint: &str,
+        original: (&str, &str),
+    ) -> Result<Option<(String, WebReceipt, Option<Turn>)>> {
+        self.read_web_result(actor, request, fingerprint, |tx, receipt| {
+            if original != (receipt.session_id.as_str(), receipt.branch_id.as_str()) {
+                return Err(Error::Conflict("original prompt target changed"));
+            }
+            web_prompt_agent_view(tx, actor, original)?;
+            let agent = crate::agent_owner::AgentKey::new(original.0, original.1);
+            crate::agent_owner::canonical_ref(tx, agent)
+        })
+    }
+
+    /// Revalidate disclosed context and exact branch View for an already
+    /// resolved prompt observer. Does not select a receipt or decode a Turn.
+    pub fn require_saved_prompt_view(
+        &self,
+        actor: &PrincipalId,
+        original: (&str, &str),
+    ) -> Result<()> {
+        self.read_agent_snapshot(|tx| {
+            context::authorize_tree(tx, original.0, actor)?;
+            web_prompt_agent_view(tx, actor, original)
+        })
+    }
+
+    fn read_web_result<T>(
+        &self,
+        actor: &PrincipalId,
+        request: &str,
+        fingerprint: &str,
+        project: impl FnOnce(&Connection, &WebReceipt) -> Result<T>,
+    ) -> Result<Option<(T, WebReceipt, Option<Turn>)>> {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
         let Some((digest, receipt)) = web_receipt_row(&tx, actor, request)? else {
@@ -4228,6 +4319,7 @@ impl SessionStore {
         if digest != fingerprint {
             return Err(Error::Conflict("request ID collision"));
         }
+        let projection = project(&tx, &receipt)?;
         let text = web_final_turn_json(&tx, &receipt)?;
         drop(tx);
         drop(connection);
@@ -4235,7 +4327,7 @@ impl SessionStore {
             .as_deref()
             .map(|json| decode_web_turn(json, &receipt))
             .transpose()?;
-        Ok(Some((receipt, turn)))
+        Ok(Some((projection, receipt, turn)))
     }
 
     /// Read receipt, pinned answer contract, and its exact final Turn from one snapshot.

@@ -97,7 +97,7 @@ def exercise(root, aw, observer, provider):
     args = ["--config-file", config, "--state-dir", root / "state", "--workspace-directory", workspace,
             "--provider-profile", "llama", "--model-id", "fixture",
             "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1"]
-    file_grants = ["--tools-root", workspace, "--tools-mode", "workspace", "--tools-allow", "ls,read,write"]
+    file_grants = ["--tools-root", workspace, "--tools-mode", "rw", "--tools-allow", "ls,read,write"]
     attach = [aw, "attach", "--server-socket", path]
 
     def run(argv, *, denied=False):

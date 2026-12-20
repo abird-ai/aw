@@ -368,9 +368,13 @@ async fn verified_peer_handshake_and_snapshot() {
             local::effective_uid().unwrap()
         );
         let mut r = framing::Reader::new();
-        serve_hello(&mut s, &mut r).await;
+        let mut h = hello();
+        h.capabilities
+            .extend([PROMPT_RESUME.into(), SAVED_PROMPT_STATUS.into()]);
+        reply_hello(&mut s, &mut r, h).await;
         let c: Request = r.next(&mut s, MAX_REQUEST_BYTES).await.unwrap().unwrap();
         assert_eq!(c.expected_instance, Some("a".repeat(64)));
+        assert!(matches!(c.command, Command::Accounts));
         framing::write(
             &mut s,
             &Response {
@@ -386,12 +390,84 @@ async fn verified_peer_handshake_and_snapshot() {
         .unwrap();
     });
     let mut c = Client::connect(&d.socket()).await.unwrap();
-    // A legacy hello declines the upgrade locally; ordinary v1 calls still work.
+    // Neither lookup nor legacy resume advertises canonical resume.
     assert!(matches!(c.control_origin().await, Err(Error::Protocol(_))));
+    assert!(matches!(
+        c.call::<Value>(Command::ResumeSavedPrompt {
+            locator: SavedPromptLocator::V2 {
+                agent_ref: aw_control::AgentRef::new("/d:local/i:me/p:default/a:original").unwrap(),
+                original: prompt(),
+            },
+            expected_revision: 2,
+        })
+        .await,
+        Err(Error::Protocol(_))
+    ));
     let v: Value = c.call(Command::Accounts).await.unwrap();
     assert_eq!(v["fixture"], true);
     task.await.unwrap();
 }
+#[tokio::test]
+async fn replaced_owner_lookup_reads_durable_but_refuses_volatile_receipts() {
+    let d = Dir::new();
+    let bound = local::BoundSocket::bind(&d.socket()).unwrap();
+    let mut saved = prompt();
+    saved.session_id = Some("s_saved".into());
+    saved.branch_id = Some("b_original".into());
+    let original = saved.clone();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = bound.listener.accept().await.unwrap();
+        let mut reader = framing::Reader::new();
+        let mut greeting = hello();
+        greeting.capabilities.push(SAVED_PROMPT_STATUS.into());
+        reply_hello(&mut socket, &mut reader, greeting).await;
+        for durable in [true, false] {
+            let request: Request = reader
+                .next(&mut socket, MAX_REQUEST_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.expected_instance, Some(hello().instance));
+            match request.command {
+                Command::SavedPromptStatus {
+                    locator: SavedPromptLocator::V1 { original: input },
+                } if durable => assert_eq!(input, original),
+                Command::PromptStatus { original } if !durable => assert_eq!(original, prompt()),
+                _ => panic!("recovery must issue only the exact status command"),
+            }
+            framing::write(
+                &mut socket,
+                &Response {
+                    version: VERSION,
+                    id: request.id,
+                    packet: Packet::Result {
+                        value: json!({"found":true,"durable":durable,"receipt":{"state":"accepted","run_id":1}}),
+                    },
+                },
+                MAX_RESPONSE_BYTES,
+            ).await.unwrap();
+        }
+        assert!(reader
+            .next::<_, Request>(&mut socket, MAX_REQUEST_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+    });
+    let original_instance = "b".repeat(64);
+    let mut client = Client::connect(&d.socket()).await.unwrap();
+    let status = client
+        .lookup_prompt(&original_instance, saved)
+        .await
+        .unwrap();
+    assert_eq!(status["receipt"]["state"], "accepted");
+    assert!(matches!(
+        client.lookup_prompt(&original_instance, prompt()).await,
+        Err(Error::Protocol(_))
+    ));
+    drop(client);
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn control_upgrade_rejects_a_different_origin_before_exposing_the_stream() {
     for profile in [

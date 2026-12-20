@@ -234,7 +234,7 @@ def exercise(root, aw, copy_finite, provider, vscode=None, extra=()):
     server = [aw, "agent", "--server-control", "--server-socket", socket_path,
               "--server-control-writes", "jobs.cancel,jobs.send,jobs.ack",
               "--state-dir", root / "state", "--workspace-directory", root, "--tools-root", root,
-              "--tools-mode", "trusted", "--tools-allow", "bash,batch", "--tools-process-input",
+              "--tools-mode", "full", "--tools-allow", "bash,batch", "--tools-process-input",
               "--provider-profile", "llama",
               "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1", "--model-id", "fixture"]
 

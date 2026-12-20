@@ -3,6 +3,22 @@
 
 ## Submit and observe an exact prompt
 
+A private SQLite owner advertising `saved-prompt-submit-v2` accepts
+`{"expected_instance":"…","locator":SAVED_PROMPT_LOCATOR}` on
+`aw attach --server-socket PATH --attach-submit`. Use the v2 locator
+below with the exact selected Agent, no Session/branch fields, and a
+new request ID. The original input still specifies the current idle
+view revision and the bound account and model. The owner does not open
+the Agent, create a Session, transfer context, or fall back to direct
+execution. A retry-operation ID is not accepted here.
+
+The command returns the ordinary receipt. Retain the locator and instance
+for [read-only observation](#observe-through-the-saved-locator) after a lost
+reply. This is neither a retry nor explicit resume. Equivalent legacy and
+canonical submissions share one receipt and fingerprint.
+
+### Submit with a legacy locator
+
 The same-user v1 prompt supports an optional `output_schema` JSON object on
 a private durable Actor when the snapshot advertises `structured_answers`.
 It uses the browser's original Input, fingerprint, schema validation and
@@ -57,7 +73,59 @@ On a replaced owner instance, only the original input fingerprint is looked
 up; an old ephemeral run number is never followed. Context revocation
 ends observation and requires discarding derived content. Closing the
 subprocess detaches without cancelling or resubmitting the Input.
-Rust consumers use `Client::observe_prompt` for the same operation.
+Rust consumers use `Client::observe_prompt` for the same operation on
+older owners, or `Client::observe_saved_prompt` with a retained locator.
+
+### Migrate a saved prompt locator for lookup
+
+A private SQLite owner advertising `saved-prompt-status-v2` accepts the
+ordinary read-only command `{"op":"saved_prompt_status","locator":…}`.
+Use the current authenticated transport instance (also set it in the
+`--attach-command` envelope). Do not replace any fields of the saved Input:
+
+- To migrate an existing saved v1 prompt, send
+  `{"version":"v1","original":ORIGINAL_PROMPT_INPUT}`. The owner verifies
+  its recorded fingerprint and View on the actual receipt branch before
+  returning `agent_ref` and the original receipt and linked Turn.
+- For later lookups, retain
+  `{"version":"v2","agent_ref":"…","original":ORIGINAL_PROMPT_INPUT}`
+  with only `session_id` and `branch_id` omitted from the original Input.
+  The owner resolves the saved Agent on its configured Store, not the
+  current view. Keep the original key, revision, text, model, account and
+  optional schema. A valid sibling Agent is not an alternate locator.
+
+For lookup without streaming, pipe the same retained `--attach-submit`
+JSON to `aw attach --server-socket PATH --attach-status`. Supply the
+**original** instance in `expected_instance`: after restart only a durable
+receipt can be returned. The `input` form prefers saved status when the owner
+supports it and can still read exact v1 status on an older owner. The
+`locator` form requires `saved-prompt-status-v2`. The command prints one
+JSON status and never submits, resumes, follows, or rewrites the receipt.
+A missing result is not permission to retry. Keep the v1 pair for legacy
+owners.
+
+### Observe through the saved locator
+
+With `saved-prompt-follow-v2`, `--attach-observe` accepts
+`{"expected_instance":"…","locator":SAVED_PROMPT_LOCATOR}` in addition to the
+original `input` form. Use the instance that admitted the prompt (or
+explicitly resumed it). The owner verifies the exact receipt before
+streaming and forwards snapshots only while that Agent and run match.
+On another instance the client reads saved status without following.
+There is no view switch or submission. A terminal receipt is returned
+without opening a stream; after live End the client reads status by the
+same locator. The final `Packet::Result` carries the canonical status.
+
+Interactive sends and `--attach-send` use the same exact Follow for
+accepted prompts on an already saved target when the owner advertises
+it. A refusal never falls back to following a run number. Explicit
+`/follow`, unsaved prompts and older owners retain run-based Follow.
+`/recover` remains lookup-only.
+
+Native clients use `follow_saved_prompt` only on the original instance.
+The Result value is `{"following":RUN_ID}` before Event/End packets, or
+`{"status":SAVED_PROMPT_STATUS}` for an immediately final read. Use
+`saved_prompt_status` after End. This is not an `--attach-command` operation.
 
 ### Ordinary commands and same-Turn steering
 
@@ -70,14 +138,21 @@ adapter.
 
 #### Explicit recovery of an unstarted saved text Input
 
-A private Linux owner advertising `prompt-resume` accepts the ordinary
-native command `{"op":"resume_prompt","expected_revision":CURRENT_REVISION,"original":ORIGINAL_PROMPT_INPUT}`.
-Select the current owner instance at the transport boundary, retain the
-original complete prompt (including its original expected revision, account,
-model, Session, branch and request key), and obtain the current view revision
-separately. Review the original interrupted receipt before choosing this
-effectful action. Normal Prompt and PromptStatus remain lookup-only for
-existing keys.
+Review the original interrupted receipt before choosing this effectful
+command. Select the current owner instance at the transport boundary and
+use its current idle revision separately from the original Input revision.
+The idle view must be on the exact original Actor.
+
+- A private Linux owner offering `saved-prompt-resume-v2` accepts
+  `{"op":"resume_saved_prompt","expected_revision":CURRENT_REVISION,"locator":SAVED_PROMPT_LOCATOR}`.
+  Use the verified v2 Agent locator or the v1 locator above. The owner resolves
+  the locator without opening or switching views; it uses the same admission
+  as `resume_prompt`.
+- With the legacy `prompt-resume` capability, send
+  `{"op":"resume_prompt","expected_revision":CURRENT_REVISION,"original":ORIGINAL_PROMPT_INPUT}`
+  with the complete original Session/branch pair.
+
+Prompt and status commands remain lookup-only for existing interrupted keys.
 
 The exclusive Store recovery must prove that the original accepted Actor
 Input was lost before dispatch and has no native Run or admitted Turn.
@@ -97,10 +172,9 @@ provider call or model fallback on refusal.
 Initial scope: caller-retained plain text on the exact original saved
 private Actor, not media, structured output, transferred context,
 ephemeral prompts, or recovery of a live required-question continuation.
-After explicit acceptance, observe the same original Input fingerprint
-through the newly selected transport instance; do not change the inner
-original revision or request key. This is not automatic recovery on
-owner startup.
+After explicit acceptance, use the same locator for durable status or
+exact observation on the current instance. Do not change the original
+revision or request key. Startup never resumes automatically.
 
 For a durable local owner advertising `prompt-steer`, the snapshot's
 `pending.steer` names the admitted original request and Turn. Use the
@@ -161,10 +235,28 @@ still selects which original native calls require review.
 
 These capabilities describe routes, not independent tool grants.
 
-For read-only history, `sessions` returns the bounded authorized catalog
-and branch IDs. `inspect` takes exact `session_id` and `branch`; it
-does not switch the active owner or submit work. Its history is the
-retained ancestry/context projection, not an unlimited journal export.
+### Inspect a saved Agent without selecting it
+
+On a private SQLite owner offering `agent-history-inspect`, send
+`{"op":"inspect_agent_history","agent_ref":"…"}`. The owner resolves the
+exact local Agent and checks Agent View and backing history disclosure
+in one Store snapshot. The result has `inspection_only`, `agent_ref`,
+`title` and retained `history`, without backing Session/branch coordinates,
+invocation metadata or provider-context messages. The target must have no
+active or unreconciled Run. This does not switch views, attach a journal,
+or submit work. There is no fallback to the current Agent.
+
+To change the shared foreground view explicitly, a private SQLite owner
+offering `agent-open` accepts
+`{"op":"open_agent","expected_revision":CURRENT_VIEW_REVISION,"agent_ref":"…"}`.
+Use the current instance in the command envelope. This uses the original
+local Agent startup checks and idle view revision; it does not create or
+resume an Input, transfer context, or substitute configuration. The result
+is the usual snapshot. The legacy `open` operation remains available for
+older clients.
+
+Older owners retain `sessions` and `inspect` with `session_id` and `branch`.
+Neither observation route is an unlimited journal export.
 
 
 The [VS Code selection consumer](../../examples/vscode/README.md) uses this
@@ -346,7 +438,8 @@ Exact Serde definitions: [protocol.rs](../../crates/aw-client/src/protocol.rs).
 | `op` | Fields / meaning |
 |---|---|
 | `snapshot`, `accounts`, `sessions`, `branches`, `tree`, `usage` | Existing authorized owner projections; no model dispatch. |
-| `inspect` | `session_id`, `branch`; independent read-only stored ancestry, not shared view selection. |
+| `inspect` | Legacy `session_id`, `branch`; independent read-only stored ancestry. |
+| `inspect_agent_history` | Exact `agent_ref`; local retained ancestry without changing the shared view. |
 | `prompt` | `request_id`, `expected_revision`, `prompt`, explicit `account_id` and `model`, `session_id?`, `branch_id?`. Normal current account/tool/journal gates. |
 | `prompt_status` | `original` exact PromptInput; lookup only, including exact linked final turn where retained. |
 | `prompt_receipt` | `request_id` from the original submission. Returns `{"receipt": null}` when absent, or the authorized receipt with its pinned schema digest and any settled structured answer and usage. Advertised as `prompt-receipt`. |
@@ -389,6 +482,13 @@ While following, do not interleave commands on that stream. Use another verified
 The existing prompt fingerprint includes exact expected view revision, text, resolved account/model, authenticated actor, saved session and branch. Durable lookup occurs before checking the new active view so a previously admitted exact request can be recovered after reset/switch/restart. Current session read access is still checked before its result is disclosed.
 
 `prompt_status` returns `{found,receipt,completion,turn,durable}`. A durable result comes from the actual native-run/final-node link. A preflight failure may have a settled receipt but no native turn; report unknown/failed preparation rather than success. Memory-only receipts may retain completion metadata after reset without old answer bytes. `found:false` never runs anything and is not proof that another owner/database never executed the request.
+
+Interactive `/recover` retains the original input and owner instance.
+It reads the receipt; it never follows an accepted run number, cancels,
+or resubmits. A replacement owner can supply only durable evidence for
+that request, not a volatile receipt. Use `--attach-observe` with the
+retained locator and instance to observe the exact prompt, or `/follow`
+to explicitly observe the current view.
 
 Open/reset/fork/checkpoint are shared execution-view operations with expected revision but no separate durable idempotency key in this slice. If their reply is lost, inspect the owner/tree before another explicit mutation. They never invoke inference as a side effect of inspection.
 

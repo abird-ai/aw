@@ -106,8 +106,18 @@ fn hello(
         ]);
         if !app.0.owned_sessions_only {
             capabilities.push(protocol::PROMPT_APPROVAL.into());
+            capabilities.extend([
+                protocol::SAVED_PROMPT_STATUS.into(),
+                protocol::SAVED_PROMPT_FOLLOW.into(),
+                protocol::AGENT_HISTORY_INSPECT.into(),
+                protocol::AGENT_OPEN.into(),
+            ]);
             if cfg!(target_os = "linux") {
-                capabilities.push(protocol::PROMPT_RESUME.into());
+                capabilities.extend([
+                    protocol::PROMPT_RESUME.into(),
+                    protocol::SAVED_PROMPT_RESUME.into(),
+                    protocol::SAVED_PROMPT_SUBMIT.into(),
+                ]);
             }
         }
     }
@@ -251,7 +261,11 @@ async fn connection(
             continue;
         }
         if let Command::Follow { run_id } = &request.command {
-            follow(&app, &mut socket, request.id, *run_id).await?;
+            follow(&app, &mut socket, request.id, *run_id, None).await?;
+            continue;
+        }
+        if let Command::FollowSavedPrompt { locator } = request.command {
+            follow_saved_prompt(&app, &mut socket, request.id, locator).await?;
             continue;
         }
         #[cfg(feature = "mcp-server")]
@@ -435,6 +449,7 @@ fn prompt_command(p: PromptInput) -> ApiResult<PromptCommand> {
     }
     Ok(PromptCommand {
         resume_revision: None,
+        canonical_agent: None,
         #[cfg(feature = "prompt-media")]
         attachments: Vec::new(),
         #[cfg(feature = "structured-output")]
@@ -508,13 +523,32 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         Command::ResumePrompt {
             original,
             expected_revision,
-        } => {
+        } => resume_prompt(app, original, expected_revision).await,
+        Command::SubmitSavedPrompt { locator } => {
+            let store = private_native_store(app)?;
+            let (original, Some(agent_ref)) =
+                resolve_saved_prompt(&store, &app.0.session.actor, locator).await?
+            else {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "v2 prompt locator required",
+                ));
+            };
             let mut command = prompt_command(original)?;
-            command.resume_revision = Some(expected_revision);
+            command.canonical_agent = Some(agent_ref);
             let (_, Json(receipt)) = submit_prompt(app.clone(), command).await?;
             as_value(receipt)
         }
         Command::PromptStatus { original } => receipt_status(app, original).await,
+        Command::SavedPromptStatus { locator } => saved_prompt_status(app, locator).await,
+        Command::ResumeSavedPrompt {
+            locator,
+            expected_revision,
+        } => {
+            let store = private_native_store(app)?;
+            let (original, _) = resolve_saved_prompt(&store, &app.0.session.actor, locator).await?;
+            resume_prompt(app, original, expected_revision).await
+        }
         Command::PromptReceipt { request_id } => read_prompt_receipt(app, request_id).await,
         Command::Steer(command) => as_value(composer_input::native_steer(app, command).await?),
         Command::Followup(command) => {
@@ -548,6 +582,17 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
                 .await?
                 .0,
         ),
+        Command::OpenAgent {
+            expected_revision,
+            agent_ref,
+        } => {
+            private_native_store(app)?;
+            as_value(
+                change_view(app, expected_revision, ViewChange::OpenAgent(agent_ref))
+                    .await?
+                    .0,
+            )
+        }
         Command::Fork {
             expected_revision,
             name,
@@ -594,6 +639,22 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             }).await?;
             Ok(view)
         }
+        Command::InspectAgentHistory { agent_ref } => {
+            let store = private_native_store(app)?;
+            let actor = app.0.session.actor.clone();
+            let (agent_ref, title, history) = store_work(move || {
+                let (title, history) =
+                    store.inspect_local_agent_history(&actor, agent_ref.as_str())?;
+                Ok((agent_ref, title, history))
+            })
+            .await?;
+            require_native_read_authority(app)?;
+            as_value(crate::presentation::agent_history_inspection(
+                agent_ref.as_str(),
+                title,
+                history,
+            ))
+        }
         Command::ControlOrigin => {
             let binding = control::binding(app, None, control::Projection::default()).await?;
             as_value(protocol::ControlAttachment {
@@ -611,14 +672,18 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         | Command::AttachChildAgent { .. }
         | Command::AttachChildHistory { .. }
         | Command::AttachMcpTasks { .. }
-        | Command::Follow { .. } => Err(ApiError(
+        | Command::Follow { .. }
+        | Command::FollowSavedPrompt { .. } => Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid dispatcher command",
         )),
     }
 }
-async fn receipt_status(app: &AppState, p: PromptInput) -> ApiResult<serde_json::Value> {
-    let command = prompt_command(p)?;
+async fn receipt_fingerprint(
+    app: &AppState,
+    input: PromptInput,
+) -> ApiResult<(PromptCommand, [u8; 32])> {
+    let command = prompt_command(input)?;
     let account = command
         .account_id
         .as_deref()
@@ -630,27 +695,169 @@ async fn receipt_status(app: &AppState, p: PromptInput) -> ApiResult<serde_json:
     let fingerprint =
         prompt_input::fingerprint(&command, account, model, app.0.session.actor.as_str())?;
     let (command, _, fingerprint) = prompt_input::prepare(command, fingerprint).await?;
-    let digest = fingerprint
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let persistent = lock(&app.0.session.persistence).clone();
-    if let Some(saved) = persistent {
+    Ok((command, fingerprint))
+}
+
+fn durable_prompt_status(found: Option<(aw_store::WebReceipt, Option<Turn>)>) -> serde_json::Value {
+    match found {
+        Some((receipt, turn)) => serde_json::json!({
+            "found":true,"receipt":receipt,
+            "completion":turn.as_ref().map(|t|serde_json::json!({"turn_id":t.id,"outcome":t.outcome,"error":t.error,"needs_reconciliation":t.needs_reconciliation})),
+            "turn":turn,"durable":true,
+        }),
+        None => {
+            serde_json::json!({"found":false,"receipt":null,"completion":null,"turn":null,"durable":true})
+        }
+    }
+}
+
+fn require_native_read_authority(app: &AppState) -> ApiResult<()> {
+    if !auth_alive(app) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "session expired before disclosure",
+        ));
+    }
+    Ok(())
+}
+
+async fn resume_prompt(
+    app: &AppState,
+    original: PromptInput,
+    expected_revision: u64,
+) -> ApiResult<serde_json::Value> {
+    let mut command = prompt_command(original)?;
+    command.resume_revision = Some(expected_revision);
+    let (_, Json(receipt)) = submit_prompt(app.clone(), command).await?;
+    as_value(receipt)
+}
+
+fn private_native_store(app: &AppState) -> ApiResult<SessionStore> {
+    if app.0.owned_sessions_only {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "private durable owner required",
+        ));
+    }
+    current_store(app)
+}
+
+async fn resolve_saved_prompt(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    locator: protocol::SavedPromptLocator,
+) -> ApiResult<(PromptInput, Option<aw_control::AgentRef>)> {
+    use protocol::SavedPromptLocator;
+    let (expected_agent, mut original) = match locator {
+        SavedPromptLocator::V1 { original } => (None, original),
+        SavedPromptLocator::V2 {
+            agent_ref,
+            original,
+        } => (Some(agent_ref), original),
+    };
+    if let Some(reference) = &expected_agent {
+        if original.session_id.is_some() || original.branch_id.is_some() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "mixed saved prompt targets",
+            ));
+        }
+        let owner = store.clone();
+        let caller = actor.clone();
+        let reference = reference.clone();
+        let binding =
+            store_work(move || owner.agent_execution_binding(&caller, reference.as_str())).await?;
+        original.session_id = Some(binding.session_id().to_owned());
+        original.branch_id = Some(binding.branch_id().to_owned());
+    }
+    Ok((original, expected_agent))
+}
+
+type SavedPromptResult = (String, aw_store::WebReceipt, Option<Turn>);
+
+async fn read_saved_prompt(
+    app: &AppState,
+    locator: protocol::SavedPromptLocator,
+) -> ApiResult<Option<SavedPromptResult>> {
+    let store = private_native_store(app)?;
+    let actor = app.0.session.actor.clone();
+    let (original, expected_agent) = resolve_saved_prompt(&store, &actor, locator).await?;
+    let (command, fingerprint) = receipt_fingerprint(app, original).await?;
+    let Some((session, branch)) = command.session_id.zip(command.branch_id) else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "original saved prompt target required",
+        ));
+    };
+    let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(fingerprint));
+    let found = store_work(move || {
+        store.web_saved_prompt_result(&actor, &command.request_id, &digest, (&session, &branch))
+    })
+    .await?;
+    require_native_read_authority(app)?;
+    if expected_agent
+        .as_ref()
+        .zip(found.as_ref())
+        .is_some_and(|(expected, (agent_ref, _, _))| expected.as_str() != agent_ref)
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "original Agent locator changed",
+        ));
+    }
+    Ok(found)
+}
+
+async fn saved_prompt_status(
+    app: &AppState,
+    locator: protocol::SavedPromptLocator,
+) -> ApiResult<serde_json::Value> {
+    Ok(project_saved_prompt(read_saved_prompt(app, locator).await?))
+}
+
+fn project_saved_prompt(found: Option<SavedPromptResult>) -> serde_json::Value {
+    let Some((agent_ref, receipt, turn)) = found else {
+        return durable_prompt_status(None);
+    };
+    let mut status = durable_prompt_status(Some((receipt, turn)));
+    status["agent_ref"] = agent_ref.into();
+    if let Some(receipt) = status["receipt"].as_object_mut() {
+        receipt.remove("session_id");
+        receipt.remove("branch_id");
+        receipt.remove("native_run_id");
+    }
+    status
+}
+
+async fn receipt_status(app: &AppState, original: PromptInput) -> ApiResult<serde_json::Value> {
+    let (command, fingerprint) = receipt_fingerprint(app, original).await?;
+    // A configured Store survives an unsaved view; that view cannot become the
+    // authority for lookup of an already accepted durable prompt.
+    let store = app.0.session.store.clone();
+    if let Some(store) = &store {
+        let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(fingerprint));
+        let store = store.clone();
+        let actor = app.0.session.actor.clone();
+        let request = command.request_id.clone();
+        let owned_only = app.0.owned_sessions_only;
         let found = store_work(move || {
-            saved
-                .store
-                .web_result(&saved.actor, &command.request_id, &digest)
+            let result = store.web_result(&actor, &request, &digest)?;
+            if let Some((receipt, _)) = &result {
+                if owned_only && store.session(&actor, &receipt.session_id)?.owner != actor {
+                    return Err(Error::Denied(
+                        "receipt outside participant's private history",
+                    ));
+                }
+            }
+            Ok(result)
         })
         .await?;
-        return Ok(match found {
-            Some((receipt, turn)) => {
-                serde_json::json!({"found":true,"receipt":receipt,"completion":turn.as_ref().map(|t|serde_json::json!({"turn_id":t.id,"outcome":t.outcome,"error":t.error,"needs_reconciliation":t.needs_reconciliation})),"turn":turn,"durable":true})
-            }
-            None => {
-                serde_json::json!({"found":false,"receipt":null,"completion":null,"turn":null,"durable":true})
-            }
-        });
+        require_native_read_authority(app)?;
+        if found.is_some() || command.session_id.is_some() {
+            return Ok(durable_prompt_status(found));
+        }
     }
+    require_native_read_authority(app)?;
     let key = format!("{}:{}", app.0.session.actor.as_str(), command.request_id);
     let state = lock(&app.0.session.state);
     match state.receipts.get(&key) {
@@ -666,15 +873,77 @@ async fn receipt_status(app: &AppState, p: PromptInput) -> ApiResult<serde_json:
         ),
     }
 }
+async fn follow_saved_prompt(
+    app: &AppState,
+    socket: &mut UnixStream,
+    id: u64,
+    locator: protocol::SavedPromptLocator,
+) -> aw_client::Result<()> {
+    let found = match read_saved_prompt(app, locator).await {
+        Ok(found) => found,
+        Err(error) => return send(socket, id, failure(error)).await,
+    };
+    let found = match found {
+        Some((_, receipt, _))
+            if receipt.state == "accepted"
+                && matches_saved_follow(&lock(&app.0.session.state).snapshot, &receipt) =>
+        {
+            return follow(app, socket, id, receipt.run_id, Some(Arc::new(receipt))).await;
+        }
+        found => found,
+    };
+    let value = protocol::SavedPromptFollow::Status(project_saved_prompt(found));
+    send(
+        socket,
+        id,
+        Packet::Result {
+            value: serde_json::json!(value),
+        },
+    )
+    .await
+}
+
+fn matches_saved_follow(snapshot: &Snapshot, receipt: &aw_store::WebReceipt) -> bool {
+    snapshot
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.run_id == receipt.run_id)
+        && snapshot.saved.as_ref().is_some_and(|saved| {
+            saved.session_id == receipt.session_id && saved.branch_id == receipt.branch_id
+        })
+}
+
+async fn follow_visible(
+    app: &AppState,
+    exact: Option<&Arc<aw_store::WebReceipt>>,
+) -> ApiResult<()> {
+    let Some(receipt) = exact else {
+        return context_flow::visible(app).await;
+    };
+    let receipt = receipt.clone();
+    let store = current_store(app)?;
+    let actor = app.0.session.actor.clone();
+    store_work(move || {
+        store.require_saved_prompt_view(&actor, (&receipt.session_id, &receipt.branch_id))
+    })
+    .await?;
+    require_native_read_authority(app)
+}
+
 async fn send_snapshot(
     app: &AppState,
     socket: &mut UnixStream,
     id: u64,
-) -> aw_client::Result<Snapshot> {
+    run_id: u64,
+    exact: Option<&aw_store::WebReceipt>,
+) -> aw_client::Result<Option<u64>> {
     let snapshot = snapshot(State(app.clone()))
         .await
         .map_err(|_| aw_client::Error::Protocol("current derived context access denied"))?
         .0;
+    if exact.is_some_and(|receipt| !matches_saved_follow(&snapshot, receipt)) {
+        return Ok(None);
+    }
     send(
         socket,
         id,
@@ -686,13 +955,29 @@ async fn send_snapshot(
         },
     )
     .await?;
-    Ok(snapshot)
+    Ok(snapshot
+        .pending
+        .is_some_and(|p| p.run_id == run_id)
+        .then_some(snapshot.sequence))
 }
+
+async fn revoked_follow(socket: &mut UnixStream, id: u64) -> aw_client::Result<()> {
+    send(
+        socket,
+        id,
+        Packet::End {
+            reason: "context_revoked; discard cached derived content".into(),
+        },
+    )
+    .await
+}
+
 async fn follow(
     app: &AppState,
     socket: &mut UnixStream,
     id: u64,
     run_id: u64,
+    exact: Option<Arc<aw_store::WebReceipt>>,
 ) -> aw_client::Result<()> {
     let permit = match app.0.event_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
@@ -711,40 +996,32 @@ async fn follow(
     let _permit = permit;
     // Subscribe BEFORE snapshot to establish a high-water mark, as with SSE.
     let mut receiver = app.0.session.events.subscribe();
+    // SavedPromptFollow::Following has the same acknowledgement as legacy Follow.
     send(
         socket,
         id,
         Packet::Result {
-            value: serde_json::json!({"following":run_id}),
+            value: serde_json::json!(protocol::SavedPromptFollow::Following(run_id)),
         },
     )
     .await?;
-    let mut last = send_snapshot(app, socket, id).await?;
-    loop {
-        if last.pending.as_ref().is_none_or(|p| p.run_id != run_id) {
-            return send(
-                socket,
-                id,
-                Packet::End {
-                    reason: "requested_run_not_active; inspect correlated receipt/history".into(),
-                },
-            )
-            .await;
-        }
+    if exact.is_some() && follow_visible(app, exact.as_ref()).await.is_err() {
+        return revoked_follow(socket, id).await;
+    }
+    let mut last = send_snapshot(app, socket, id, run_id, exact.as_deref()).await?;
+    while let Some(sequence) = last {
         let event = tokio::select! {
             _ = app.0.shutdown.cancelled() => return send(socket,id,Packet::End{reason:"owner_stopping; execution outcome may need recovery".into()}).await,
             value = receiver.recv() => Some(value),
             _ = tokio::time::sleep(Duration::from_secs(15)) => None,
         };
-        if context_flow::visible(app).await.is_err() {
-            return send(
-                socket,
-                id,
-                Packet::End {
-                    reason: "context_revoked; discard cached derived content".into(),
-                },
-            )
-            .await;
+        if follow_visible(app, exact.as_ref()).await.is_err() {
+            return revoked_follow(socket, id).await;
+        }
+        if exact.as_ref().is_some_and(|receipt| {
+            !matches_saved_follow(&lock(&app.0.session.state).snapshot, receipt)
+        }) {
+            break;
         }
         match event {
             None => {
@@ -752,7 +1029,7 @@ async fn follow(
                     socket,
                     id,
                     Packet::Event {
-                        sequence: last.sequence,
+                        sequence,
                         event: "keepalive".into(),
                         data: serde_json::json!({}),
                     },
@@ -760,13 +1037,13 @@ async fn follow(
                 .await?
             }
             Some(Ok(event)) if event.kind == "auth_expired" => {} // browser-only authority; local peer remains authenticated
-            Some(Ok(event)) if event.sequence <= last.sequence => {}
+            Some(Ok(event)) if event.sequence <= sequence => {}
             Some(Ok(event))
                 if event.kind == "delta"
                     && event.data.get("run_id").and_then(serde_json::Value::as_u64)
                         == Some(run_id) =>
             {
-                last.sequence = event.sequence;
+                last = Some(event.sequence);
                 send(
                     socket,
                     id,
@@ -779,11 +1056,19 @@ async fn follow(
                 .await?;
             }
             Some(Ok(_)) | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                last = send_snapshot(app, socket, id).await?;
+                last = send_snapshot(app, socket, id, run_id, exact.as_deref()).await?;
             }
             Some(Err(broadcast::error::RecvError::Closed)) => return Ok(()),
         }
     }
+    send(
+        socket,
+        id,
+        Packet::End {
+            reason: "requested_run_not_active; inspect correlated receipt/history".into(),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -796,6 +1081,7 @@ mod tests {
     struct Fixture {
         calls: Arc<AtomicUsize>,
         delay: Duration,
+        start: Option<Arc<tokio::sync::Notify>>,
     }
     impl Provider for Fixture {
         fn stream<'a>(
@@ -806,6 +1092,9 @@ mod tests {
         ) -> CompletionFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(start) = &self.start {
+                    start.notified().await;
+                }
                 sink("fixture ")?;
                 tokio::time::sleep(self.delay).await;
                 sink("answer")?;
@@ -816,13 +1105,18 @@ mod tests {
             })
         }
     }
-    fn fixture_agent(actor: &PrincipalId, calls: Arc<AtomicUsize>) -> Agent {
+    fn fixture_agent(
+        actor: &PrincipalId,
+        calls: Arc<AtomicUsize>,
+        start: Option<Arc<tokio::sync::Notify>>,
+    ) -> Agent {
         let mut options = AgentOptions::new("fixture", "tiny");
         options.system_prompt = "test".into();
         Agent::builder(
             Arc::new(Fixture {
                 calls,
                 delay: Duration::from_millis(25),
+                start,
             }),
             options,
         )
@@ -839,7 +1133,7 @@ mod tests {
         let uid = aw_client::local::effective_uid().unwrap();
         let actor = PrincipalId::new(format!("unix:{uid}")).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let agent = fixture_agent(&actor, calls.clone());
+        let agent = fixture_agent(&actor, calls.clone(), None);
         let persistence = if durable {
             let store = aw_store::SessionStore::in_memory().unwrap();
             Some(
@@ -929,6 +1223,7 @@ mod tests {
     #[tokio::test]
     async fn resume_original_unstarted_text_after_owner_reopen() {
         use aw_store::{InputAdmissionState, SessionBinding, SessionStore, WebInputRequest};
+        use aw_store_api::SessionBackend as _;
 
         struct Temp(std::path::PathBuf);
         impl Drop for Temp {
@@ -958,9 +1253,10 @@ mod tests {
             model_hint: "tiny".into(),
             destination_fingerprint: "f".repeat(64),
         };
+        let start = Arc::new(tokio::sync::Notify::new());
         let open = |persistence| {
             let (_, app) = application_configured(
-                fixture_agent(&actor, calls.clone()),
+                fixture_agent(&actor, calls.clone(), Some(start.clone())),
                 Some(persistence),
                 None,
                 SocketAddr::from(([127, 0, 0, 1], 8888)),
@@ -982,7 +1278,7 @@ mod tests {
             *lock(&app.0.session.web_actor) = Some(owner.clone());
             owner
         };
-        let (original, receipt, session, branch, original_input, digest) = {
+        let (original, receipt, session, branch, original_input, digest, old_instance) = {
             let store = SessionStore::open(&temp.0).unwrap();
             let p =
                 PersistentSession::create(store, actor.clone(), binding.clone(), "Native resume")
@@ -1019,8 +1315,17 @@ mod tests {
                 InputAdmissionState::Accepted
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let old_instance = lock(&app.0.session.state).snapshot.instance.clone();
             // Drop all original Runtime and Store custody before dispatch.
-            (original, receipt, session, branch, original_input, digest)
+            (
+                original,
+                receipt,
+                session,
+                branch,
+                original_input,
+                digest,
+                old_instance,
+            )
         };
         let store = SessionStore::open(&temp.0).unwrap();
         let p = PersistentSession::open(
@@ -1042,11 +1347,15 @@ mod tests {
         let bound = BoundSocket::bind(&socket).unwrap();
         let server = tokio::spawn(serve(app.clone(), bound, LocalControlOptions::default()));
         let mut client = aw_client::Client::connect(&socket).await.unwrap();
-        assert!(client
-            .hello()
-            .capabilities
-            .iter()
-            .any(|c| c == protocol::PROMPT_RESUME));
+        for capability in [
+            protocol::PROMPT_RESUME,
+            protocol::SAVED_PROMPT_RESUME,
+            protocol::SAVED_PROMPT_FOLLOW,
+            protocol::SAVED_PROMPT_SUBMIT,
+            protocol::AGENT_OPEN,
+        ] {
+            assert!(client.hello().capabilities.iter().any(|c| c == capability));
+        }
         let interrupted: serde_json::Value = client
             .call(Command::PromptStatus {
                 original: original.clone(),
@@ -1056,40 +1365,103 @@ mod tests {
         assert_eq!(interrupted["receipt"]["state"], "interrupted");
         assert_eq!(interrupted["receipt"]["input_id"], original_input);
         assert!(interrupted["turn"].is_null());
+        let migrated: serde_json::Value = client
+            .call(Command::SavedPromptStatus {
+                locator: protocol::SavedPromptLocator::V1 {
+                    original: original.clone(),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(migrated["receipt"]["input_id"], original_input);
+        assert!(migrated["receipt"].get("session_id").is_none());
+        assert!(migrated["receipt"].get("branch_id").is_none());
+        let agent_ref = aw_control::AgentRef::new(migrated["agent_ref"].as_str().unwrap()).unwrap();
+        let mut body = original.clone();
+        body.session_id = None;
+        body.branch_id = None;
+        let locator = |agent_ref, original| protocol::SavedPromptLocator::V2 {
+            agent_ref,
+            original,
+        };
+        let saved_status = |agent_ref, original| Command::SavedPromptStatus {
+            locator: locator(agent_ref, original),
+        };
+        let resume = |agent_ref, original, expected_revision| Command::ResumeSavedPrompt {
+            locator: locator(agent_ref, original),
+            expected_revision,
+        };
+        let canonical: serde_json::Value = client
+            .call(saved_status(agent_ref.clone(), body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(canonical, migrated);
         let ordinary: serde_json::Value = client
             .call(Command::Prompt(original.clone()))
             .await
             .unwrap();
         assert_eq!(ordinary["state"], "interrupted");
         let revision = lock(&app.0.session.state).snapshot.revision;
-        let resume = |original: PromptInput, expected_revision| Command::ResumePrompt {
-            original,
-            expected_revision,
-        };
-        let mut changed = original.clone();
+        let mut changed = body.clone();
         changed.prompt.push_str(" changed");
-        assert!(client
-            .call::<serde_json::Value>(resume(changed, revision))
-            .await
-            .is_err());
-        assert!(client
-            .call::<serde_json::Value>(resume(original.clone(), revision + 1))
-            .await
-            .is_err());
+        let mut missing = body.clone();
+        missing.request_id = "missing".into();
+        for (input, view_revision) in [
+            (changed, revision),
+            (missing, revision),
+            (body.clone(), revision + 1),
+        ] {
+            assert!(matches!(
+                client
+                    .call::<serde_json::Value>(resume(agent_ref.clone(), input, view_revision))
+                    .await,
+                Err(aw_client::Error::Rejected { code: 409, .. })
+            ));
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let accepted: serde_json::Value = client
-            .call(resume(original.clone(), revision))
+            .call(resume(agent_ref.clone(), body.clone(), revision))
             .await
             .unwrap();
         assert_eq!(accepted["run_id"], receipt.run_id);
         assert_eq!(accepted["state"], "accepted");
         let replay: serde_json::Value = client
-            .call(resume(original.clone(), revision))
+            .call(Command::ResumePrompt {
+                original: original.clone(),
+                expected_revision: revision,
+            })
             .await
             .unwrap();
         assert_eq!(replay["run_id"], receipt.run_id);
         let instance = client.hello().instance.clone();
+        assert_ne!(instance, old_instance);
+        let saved = locator(agent_ref.clone(), body.clone());
+        let cold = client
+            .observe_saved_prompt(&old_instance, saved.clone(), |_| {
+                panic!("replaced owner must not follow the active run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(cold["receipt"]["state"], "accepted");
+        let mut saw_snapshot = false;
+        let canonical = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.observe_saved_prompt(&instance, saved, |packet| {
+                if let Packet::Event { event, data, .. } = &packet {
+                    if event == "snapshot" {
+                        assert_eq!(data["pending"]["run_id"], receipt.run_id);
+                        saw_snapshot = true;
+                        start.notify_one();
+                    }
+                }
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(saw_snapshot);
         let result = client
             .observe_prompt(&instance, original.clone(), |_| Ok(()))
             .await
@@ -1107,6 +1479,64 @@ mod tests {
         assert_eq!(result["turn"]["id"], 1);
         assert_eq!(result["turn"]["prompt"], original.prompt);
         assert_eq!(result["turn"]["answer"], "fixture answer");
+        assert_eq!(canonical["receipt"]["input_id"], resumed_id);
+        assert_eq!(canonical["turn"], result["turn"]);
+        assert_eq!(canonical["agent_ref"], agent_ref.as_str());
+        let final_status = client
+            .observe_saved_prompt(&instance, locator(agent_ref.clone(), body.clone()), |_| {
+                panic!("settled receipt must not open a Follow stream")
+            })
+            .await
+            .unwrap();
+        assert_eq!(final_status, canonical);
+        let head = current_persistence(&app)
+            .unwrap()
+            .handle
+            .branch()
+            .unwrap()
+            .head;
+        let sibling = store.fork(&actor, &session, "other", &head).unwrap();
+        let other = store.agent_binding(&actor, &session, &sibling.id).unwrap();
+        let other = aw_control::AgentRef::new(other.canonical_ref()).unwrap();
+        for command in [
+            saved_status(other.clone(), body.clone()),
+            resume(other.clone(), body, revision),
+        ] {
+            assert!(matches!(
+                client.call::<serde_json::Value>(command).await,
+                Err(aw_client::Error::Rejected { code: 409, .. })
+            ));
+        }
+        let before = client.snapshot().await.unwrap();
+        let open = |expected_revision| Command::OpenAgent {
+            expected_revision,
+            agent_ref: other.clone(),
+        };
+        assert!(matches!(
+            client
+                .call::<protocol::Snapshot>(open(before.revision - 1))
+                .await,
+            Err(aw_client::Error::Rejected { code: 409, .. })
+        ));
+        assert_eq!(
+            client.snapshot().await.unwrap().saved.unwrap().branch_id,
+            branch
+        );
+        let selected: protocol::Snapshot = client.call(open(before.revision)).await.unwrap();
+        assert_eq!(selected.revision, before.revision + 1);
+        assert_eq!(selected.saved.unwrap().branch_id, sibling.id);
+        assert_eq!(
+            app.0
+                .session
+                .agent
+                .lock()
+                .await
+                .execution_binding()
+                .unwrap()
+                .canonical_ref(),
+            other.as_str()
+        );
+        assert!(lock(&app.0.session.web_actor).is_none());
         assert_eq!(
             store
                 .actor_input_fact(&actor, &session, &original_input)
@@ -1123,6 +1553,52 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(lock(&app.0.session.state).snapshot.turns.len(), 1);
+
+        let legacy = input(&app, "canonical-fresh").await;
+        let mut by_agent = legacy.clone();
+        by_agent.session_id = None;
+        by_agent.branch_id = None;
+        let submit = |agent, original| Command::SubmitSavedPrompt {
+            locator: locator(agent, original),
+        };
+        // No direct-prompt fallback when the selected Actor is not attached.
+        assert!(matches!(
+            client
+                .call::<protocol::Receipt>(submit(other.clone(), by_agent.clone()))
+                .await,
+            Err(aw_client::Error::Rejected { code: 403, .. })
+        ));
+        {
+            let agent = app.0.session.agent.lock().await;
+            attach(&app, &agent);
+        }
+        assert!(matches!(
+            client
+                .call::<protocol::Receipt>(submit(agent_ref, by_agent.clone()))
+                .await,
+            Err(aw_client::Error::Rejected { code: 409, .. })
+        ));
+        let fresh: protocol::Receipt = client
+            .call(submit(other.clone(), by_agent.clone()))
+            .await
+            .unwrap();
+        assert_eq!(fresh.state, "accepted");
+        let legacy_replay: protocol::Receipt = client.call(Command::Prompt(legacy)).await.unwrap();
+        assert_eq!(fresh.run_id, legacy_replay.run_id);
+        assert_eq!(fresh.revision, legacy_replay.revision);
+        start.notify_one();
+        let saved = locator(other.clone(), by_agent.clone());
+        let result = client
+            .observe_saved_prompt(&instance, saved, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(result["agent_ref"], other.as_str());
+        assert_eq!(result["receipt"]["run_id"], fresh.run_id);
+        assert_eq!(result["receipt"]["state"], "settled");
+        let replay: protocol::Receipt = client.call(submit(other, by_agent)).await.unwrap();
+        assert_eq!(replay.run_id, fresh.run_id);
+        assert_eq!(replay.state, "settled");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         drop(client);
         app.0.shutdown.cancel();
         server.await.unwrap().unwrap();
@@ -1136,7 +1612,7 @@ mod tests {
         assert_eq!(cold.run_id, receipt.run_id);
         assert_eq!(cold.input_id.as_deref(), Some(resumed_id.as_str()));
         assert_eq!(turn.unwrap().answer, "fixture answer");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1216,6 +1692,8 @@ mod tests {
     }
     #[tokio::test]
     async fn inspect_other_branch_does_not_select_or_dispatch() {
+        use aw_store_api::SessionBackend as _;
+
         let (app, calls) = setup(true, true);
         let current = current_persistence(&app).unwrap();
         let b = current.handle.branch().unwrap();
@@ -1228,6 +1706,9 @@ mod tests {
                 &b.head,
             )
             .unwrap();
+        let original = input(&app, "current-only").await;
+        dispatch(&app, Command::Prompt(original)).await.unwrap();
+        settled(&app).await;
         let before = dispatch(&app, Command::Snapshot).await.unwrap();
         let read = dispatch(
             &app,
@@ -1238,11 +1719,53 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = dispatch(&app, Command::Snapshot).await.unwrap();
         assert_eq!(read["branch"]["id"], other.id);
-        assert_eq!(before["saved"], after["saved"]);
-        assert_eq!(before["revision"], after["revision"]);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let agent_ref_for = |branch: &str| {
+            let binding = current
+                .store
+                .agent_binding(&current.actor, current.handle.session_id(), branch)
+                .unwrap();
+            aw_control::AgentRef::new(binding.canonical_ref()).unwrap()
+        };
+        for (branch, turns) in [(&other, 0), (&b, 1)] {
+            let agent_ref = agent_ref_for(&branch.id);
+            let read = dispatch(
+                &app,
+                Command::InspectAgentHistory {
+                    agent_ref: agent_ref.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(read["agent_ref"], agent_ref.as_str());
+            assert_eq!(read["history"]["turns"].as_array().unwrap().len(), turns);
+            assert!(read.get("session").is_none() && read.get("branch").is_none());
+            if turns == 1 {
+                assert_eq!(read["history"]["turns"][0]["answer"], "fixture answer");
+                assert_eq!(
+                    read["history"]["turns"][0]["invocations"],
+                    serde_json::json!([])
+                );
+                assert_eq!(
+                    read["history"]["turns"][0]["context_messages"],
+                    serde_json::json!([])
+                );
+            }
+        }
+        let current_ref = agent_ref_for(&b.id);
+        let missing =
+            aw_control::AgentRef::new(format!("{}/a:missing", current_ref.project_ref())).unwrap();
+        assert_eq!(
+            dispatch(&app, Command::InspectAgentHistory { agent_ref: missing })
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let after = dispatch(&app, Command::Snapshot).await.unwrap();
+        assert_eq!(before, after);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     #[tokio::test]
     async fn durable_result_is_correlated_after_active_view_switch() {
@@ -1259,11 +1782,24 @@ mod tests {
         )
         .await
         .unwrap();
-        let status = dispatch(&app, Command::PromptStatus { original: p })
-            .await
-            .unwrap();
+        let status = dispatch(
+            &app,
+            Command::PromptStatus {
+                original: p.clone(),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(status["turn"]["answer"], "fixture answer");
         assert_eq!(status["completion"]["outcome"], "completed");
+        // A configured owner can also start with no saved view selected.
+        *lock(&app.0.session.persistence) = None;
+        lock(&app.0.session.state).snapshot.saved = None;
+        let unsaved = dispatch(&app, Command::PromptStatus { original: p })
+            .await
+            .unwrap();
+        assert_eq!(unsaved, status);
+        assert!(lock(&app.0.session.state).snapshot.saved.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     #[tokio::test]

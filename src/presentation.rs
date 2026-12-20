@@ -1,6 +1,32 @@
 use aw_agent_core::{conversation::Turn, Role, ToolRecord, ToolStatus};
 use std::borrow::Cow;
 
+/// Redacted transport projection of already-authorized local Agent ancestry.
+pub fn agent_history_inspection(
+    reference: &str,
+    title: String,
+    mut history: aw_agent_core::HistoryState,
+) -> impl serde::Serialize + '_ {
+    #[derive(serde::Serialize)]
+    struct Inspection<'a> {
+        inspection_only: bool,
+        agent_ref: &'a str,
+        title: String,
+        history: aw_agent_core::HistoryState,
+    }
+
+    for turn in &mut history.turns {
+        turn.invocations.clear();
+        turn.context_messages.clear();
+    }
+    Inspection {
+        inspection_only: true,
+        agent_ref: reference,
+        title,
+        history,
+    }
+}
+
 /// Stock application prompt shared by the terminal and browser side conversations.
 pub fn side_prompt(question: &str) -> String {
     format!("Answer this side question directly using the current conversation context. This answer is out-of-band and will not be added to Agent history. Do not call tools or claim to change workspace state.\n\n{question}")

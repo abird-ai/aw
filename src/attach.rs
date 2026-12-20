@@ -1,7 +1,7 @@
 //! Native same-user client. Dispatch occurs before loading local config or a
 //! SessionStore: connecting never exports a key or starts a competing owner.
 use aw::{terminal, Error, Result};
-use aw_client::{Client, Command, Packet, PromptInput, Receipt, Snapshot};
+use aw_client::{Client, Command, Packet, PromptInput, Receipt, SavedPromptLocator, Snapshot};
 use clap::Args as ClapArgs;
 use rustyline::{history::MemHistory, Cmd, Editor, KeyCode, KeyEvent, Modifiers};
 use serde_json::Value;
@@ -13,7 +13,7 @@ use std::{
 #[derive(ClapArgs, Debug)]
 #[command(group(clap::ArgGroup::new("control_attachment")
     .args(["control_origin", "control_stdio", "control_command"])
-    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe", "command"])))]
+    .conflicts_with_all(["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe", "status", "command"])))]
 pub(crate) struct Args {
     /// Explicit context command JSON file. Provider credentials remain at their executor.
     #[arg(long)]
@@ -35,12 +35,15 @@ pub(crate) struct Args {
     /// Observe an accepted receipt on this owner until the original run ends.
     #[arg(long, requires = "receipt")]
     wait: bool,
-    /// Submit one exact owner-bound PromptInput JSON from stdin; print its acceptance receipt.
+    /// Submit exact PromptInput or a v2 Agent locator from stdin; print the original receipt.
     #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt"])]
     submit: bool,
-    /// Inspect one exact original PromptInput JSON from stdin; stream native packets as JSON lines.
+    /// Observe one exact original prompt or saved locator; stream native packets as JSON lines.
     #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit"])]
     observe: bool,
+    /// Read exact prompt status from a saved submission or locator; never follow or submit.
+    #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe", "command"])]
+    status: bool,
     /// Execute one explicit ordinary native command from piped JSON on the pinned owner.
     #[arg(long, conflicts_with_all = ["context_action", "send", "print", "snapshot", "sessions", "tree", "inspect", "branch", "account", "model", "request_id", "receipt", "submit", "observe"])]
     command: bool,
@@ -55,9 +58,10 @@ pub(crate) struct Args {
     sessions: bool,
     #[arg(long, conflicts_with = "inspect")]
     tree: bool,
-    /// Read this accessible session/branch WITHOUT switching the owner.
-    #[arg(long)]
+    /// Inspect a saved Agent ref (or legacy Session) without switching the owner.
+    #[arg(long, value_name = "AGENT_REF_OR_SESSION")]
     inspect: Option<String>,
+    /// Legacy Session inspection only.
     #[arg(long, requires = "inspect")]
     branch: Option<String>,
     /// Opaque permitted account ID; never a local config/profile or credential.
@@ -69,11 +73,25 @@ pub(crate) struct Args {
     #[arg(long, requires = "send")]
     request_id: Option<String>,
 }
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submission {
     expected_instance: String,
     input: PromptInput,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocatedPrompt {
+    expected_instance: String,
+    locator: SavedPromptLocator,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PromptEnvelope {
+    Original(Submission),
+    Saved(LocatedPrompt),
 }
 
 #[derive(serde::Deserialize)]
@@ -198,6 +216,28 @@ fn append_output(emitted: &mut String, complete: &str) -> aw_client::Result<()> 
     *emitted = complete.to_owned();
     Ok(())
 }
+fn agent_target(target: &str, branch: Option<&str>) -> Result<Option<aw_control::AgentRef>> {
+    if !target.starts_with('/') {
+        return Ok(None);
+    }
+    if branch.is_some() {
+        return Err(Error::Config("an Agent ref cannot take a branch selector".into()));
+    }
+    aw_control::AgentRef::new(target)
+        .map(Some)
+        .map_err(|_| Error::Config("invalid canonical Agent ref".into()))
+}
+
+fn inspect_command(target: &str, branch: Option<&str>) -> Result<Command> {
+    if let Some(agent_ref) = agent_target(target, branch)? {
+        return Ok(Command::InspectAgentHistory { agent_ref });
+    }
+    Ok(Command::Inspect {
+        session_id: target.into(),
+        branch: branch.unwrap_or("main").into(),
+    })
+}
+
 fn target(snapshot: &Snapshot) -> Option<(&str, &str)> {
     snapshot
         .saved
@@ -212,8 +252,8 @@ struct Attached {
     client: Client,
     view: Snapshot,
     selected: Option<(String, String)>,
-    /// Retain exact input after an ambiguous call; /recover is lookup-only.
-    unresolved: Option<PromptInput>,
+    /// Retain input and owner instance across ambiguous calls and reconnects.
+    unresolved: Option<Submission>,
 }
 impl Attached {
     async fn connect(
@@ -325,21 +365,66 @@ impl Attached {
             terminal::safe_text(&input.account_id),
             terminal::safe_text(&input.model)
         );
-        self.unresolved = Some(input.clone());
-        let receipt: Receipt = self.client.call(Command::Prompt(input.clone())).await?;
+        let submission = Submission {
+            expected_instance: self.client.hello().instance.clone(),
+            input,
+        };
+        self.unresolved = Some(submission.clone());
+        let receipt: Receipt = self
+            .client
+            .call(Command::Prompt(submission.input.clone()))
+            .await?;
         eprintln!(
             "accepted receipt {} ({})",
             receipt.run_id,
             terminal::safe_text(&receipt.state)
         );
         let mut emitted = String::new();
-        if receipt.state == "accepted" {
-            self.observe(receipt.run_id, &mut emitted).await?;
-        }
-        self.finish(input, &mut emitted).await
+        let status = if receipt.state == "accepted" {
+            self.observe(receipt.run_id, Some(&submission), &mut emitted)
+                .await?
+        } else {
+            None
+        };
+        self.finish(submission, status, &mut emitted).await
     }
-    async fn observe(&mut self, run_id: u64, emitted: &mut String) -> aw_client::Result<()> {
-        self.client.start_follow(run_id).await?;
+    async fn observe(
+        &mut self,
+        run_id: u64,
+        submission: Option<&Submission>,
+        emitted: &mut String,
+    ) -> aw_client::Result<Option<Value>> {
+        use aw_client::protocol::{SavedPromptFollow, SAVED_PROMPT_FOLLOW};
+        let exact = submission.filter(|s| {
+            s.input.session_id.is_some()
+                && self
+                    .client
+                    .hello()
+                    .capabilities
+                    .iter()
+                    .any(|c| c == SAVED_PROMPT_FOLLOW)
+        });
+        if let Some(original) = exact {
+            let locator = SavedPromptLocator::V1 {
+                original: original.input.clone(),
+            };
+            match self
+                .client
+                .start_saved_prompt_follow(&original.expected_instance, locator)
+                .await?
+            {
+                SavedPromptFollow::Status(status) => return Ok(Some(status)),
+                SavedPromptFollow::Following(id) if id == run_id => {}
+                _ => {
+                    return Err(aw_client::Error::Protocol(
+                        "original prompt run changed; reconnect",
+                    ))
+                }
+            }
+        } else {
+            // Explicit /follow, unsaved prompts and older owners have no saved locator.
+            self.client.start_follow(run_id).await?;
+        }
         let mut interrupts = 0;
         loop {
             let next = tokio::select! {
@@ -360,6 +445,11 @@ impl Attached {
                 Packet::Event { event, data, .. } if event == "snapshot" => {
                     let snapshot: Snapshot = serde_json::from_value(data)
                         .map_err(|_| aw_client::Error::Protocol("invalid owner snapshot"))?;
+                    if exact.is_some_and(|s| target(&snapshot) != input_target(&s.input)) {
+                        return Err(aw_client::Error::Protocol(
+                            "unexpected saved prompt snapshot",
+                        ));
+                    }
                     if let Some(p) = snapshot.pending.as_ref().filter(|p| p.run_id == run_id) {
                         append_output(emitted, &p.answer)?;
                     }
@@ -384,19 +474,34 @@ impl Attached {
                 Packet::Event { .. } => {}
                 Packet::End { reason } => {
                     eprintln!("\n[{}]", terminal::safe_text(&reason));
-                    return Ok(());
+                    if reason.starts_with("context_revoked") {
+                        return Err(aw_client::Error::Protocol(
+                            "context revoked; discard cached derived content",
+                        ));
+                    }
+                    return Ok(None);
                 }
                 _ => return Err(aw_client::Error::Protocol("unexpected observation packet")),
             }
         }
     }
-    async fn finish(&mut self, input: PromptInput, emitted: &mut String) -> aw_client::Result<u8> {
-        let status: Value = self
-            .client
-            .call(Command::PromptStatus {
-                original: input.clone(),
-            })
-            .await?;
+    async fn finish(
+        &mut self,
+        submission: Submission,
+        observed: Option<Value>,
+        emitted: &mut String,
+    ) -> aw_client::Result<u8> {
+        let Submission {
+            expected_instance,
+            input,
+        } = submission;
+        let original_view =
+            self.view.instance == expected_instance && target(&self.view) == input_target(&input);
+        let request_id = input.request_id.clone();
+        let status = match observed {
+            Some(status) => status,
+            None => self.client.lookup_prompt(&expected_instance, input).await?,
+        };
         if status["found"].as_bool() != Some(true) {
             eprintln!("No matching receipt at this owner. This is not proof that an earlier owner never executed it; inspect before a deliberate new request.");
             return Ok(4);
@@ -406,14 +511,14 @@ impl Attached {
         }
         let receipt_state = status["receipt"]["state"].as_str().unwrap_or("unknown");
         if receipt_state == "accepted" {
-            eprintln!("The exact request remains accepted/active. Use /recover; it has not been resubmitted.");
+            eprintln!("The original receipt is still accepted. Nothing was resumed or resubmitted; inspect again or use exact observation.");
             return Ok(4);
         }
         let completion = &status["completion"];
         // Memory owners retain small outcome receipts across reset. Only use the
         // current answer when its view revision still identifies this settlement.
         if status["durable"].as_bool() == Some(false)
-            && target(&self.view) == input_target(&input)
+            && original_view
             && self.view.revision
                 == status["receipt"]["revision"]
                     .as_u64()
@@ -433,10 +538,7 @@ impl Attached {
             }
         }
         let outcome = completion["outcome"].as_str().unwrap_or("unknown");
-        eprintln!(
-            "\nrequest {}: receipt {receipt_state}, outcome {outcome}",
-            input.request_id
-        );
+        eprintln!("\nrequest {request_id}: receipt {receipt_state}, outcome {outcome}");
         if let Some(error) = completion["error"].as_str() {
             eprintln!("{}", terminal::safe_text(error));
         }
@@ -504,31 +606,14 @@ impl Attached {
             .await
     }
     async fn recover(&mut self) -> aw_client::Result<()> {
-        let input = self
+        let submission = self
             .unresolved
             .clone()
             .ok_or(aw_client::Error::Protocol("no unresolved local request"))?;
         if !self.client.is_connected() {
             self.reconnect().await?;
         }
-        let status: Value = self
-            .client
-            .call(Command::PromptStatus {
-                original: input.clone(),
-            })
-            .await?;
-        if status["found"].as_bool() != Some(true) {
-            eprintln!("No receipt found. Nothing was resubmitted. Inspect the original owner/state before discarding recovery.");
-            return Ok(());
-        }
-        let mut emitted = String::new();
-        if status["receipt"]["state"].as_str() == Some("accepted") {
-            let id = status["receipt"]["run_id"]
-                .as_u64()
-                .ok_or(aw_client::Error::Protocol("invalid recovered receipt"))?;
-            self.observe(id, &mut emitted).await?;
-        }
-        self.finish(input, &mut emitted).await?;
+        self.finish(submission, None, &mut String::new()).await?;
         Ok(())
     }
     async fn manage(&mut self, command: Command) -> aw_client::Result<()> {
@@ -540,7 +625,7 @@ impl Attached {
         Ok(())
     }
 }
-const HELP:&str="/context-flow {JSON}: explicit prepare/generate/apply; /summary-cancel REQUEST_ID\n/help /quit /status /refresh /reconnect /history /accounts\n/use ACCOUNT MODEL | /use default (next prompt only, owner-registered targets)\n/sessions /branches /tree /usage /inspect SESSION [BRANCH] (read only)\n/open SESSION [BRANCH] /new /fork NAME [NODE] /checkpoint TEXT (change shared active view)\n/follow /cancel /acknowledge inspected\n/retry OPERATION retries an offered durable attempt from its exact original head.\n/recover looks up the exact unresolved request; never submits it again.\n/discard-request abandons LOCAL recovery metadata only; not effect acknowledgement.\nEnter sends; Alt+Enter newline; Ctrl-C requests cancellation during a stream; Ctrl-D detaches.\nNo local credentials/config/store are loaded by attach. No remote fullscreen client yet.";
+const HELP:&str="/context-flow {JSON}: explicit prepare/generate/apply; /summary-cancel REQUEST_ID\n/help /quit /status /refresh /reconnect /history /accounts\n/use ACCOUNT MODEL | /use default (next prompt only, owner-registered targets)\n/sessions /branches /tree /usage /inspect AGENT_REF (or SESSION [BRANCH], read only)\n/open AGENT_REF (or SESSION [BRANCH]) /new /fork NAME [NODE] /checkpoint TEXT (change shared active view)\n/follow /cancel /acknowledge inspected\n/retry OPERATION retries an offered durable attempt from its exact original head.\n/recover reads the original receipt only; never follows, cancels or resubmits.\n/discard-request abandons LOCAL recovery metadata only; not effect acknowledgement.\nEnter sends; Alt+Enter newline; Ctrl-C requests cancellation during a stream; Ctrl-D detaches.\nNo local credentials/config/store are loaded by attach. No remote fullscreen client yet.";
 
 /// Relay the greeting, then each request followed by its response. An interrupted frame
 /// closes the attachment. The bridge has no mutation retry or independent dispatch.
@@ -643,19 +728,40 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
         return Ok(0);
     }
     if args.submit {
-        let submission: Submission = read_submission()?;
+        let (instance, command) = match read_submission()? {
+            PromptEnvelope::Original(request) => (request.expected_instance, Command::Prompt(request.input)),
+            PromptEnvelope::Saved(request) => (request.expected_instance, Command::SubmitSavedPrompt { locator: request.locator }),
+        };
         let result: Receipt = rt
             .block_on(async {
                 let mut client = Client::connect(&args.socket).await?;
-                if client.hello().instance != submission.expected_instance {
+                if client.hello().instance != instance {
                     return Err(aw_client::Error::Protocol(
                         "original owner instance changed; submission not started",
                     ));
                 }
-                client.call(Command::Prompt(submission.input)).await
+                client.call(command).await
             })
             .map_err(convert)?;
         json(&result)?;
+        return Ok(0);
+    }
+    if args.status {
+        let request: PromptEnvelope = read_submission()?;
+        let status = rt
+            .block_on(async {
+                let mut client = Client::connect(&args.socket).await?;
+                match request {
+                    PromptEnvelope::Original(saved) => {
+                        client.lookup_prompt(&saved.expected_instance, saved.input).await
+                    }
+                    PromptEnvelope::Saved(saved) => {
+                        client.lookup_saved_prompt(&saved.expected_instance, saved.locator).await
+                    }
+                }
+            })
+            .map_err(convert)?;
+        json(&status)?;
         return Ok(0);
     }
     if args.observe {
@@ -664,15 +770,19 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
                 "attach observation requires piped JSON output".into(),
             ));
         }
-        let original: Submission = read_submission()?;
+        let observation: PromptEnvelope = read_submission()?;
         let mut output = io::stdout().lock();
         rt.block_on(async {
             let mut client = Client::connect(&args.socket).await?;
-            let result = client
-                .observe_prompt(&original.expected_instance, original.input, |packet| {
-                    json_packet(&mut output, &packet)
-                })
-                .await?;
+            let observe = |packet| json_packet(&mut output, &packet);
+            let result = match observation {
+                PromptEnvelope::Original(original) => {
+                    client.observe_prompt(&original.expected_instance, original.input, observe).await?
+                }
+                PromptEnvelope::Saved(saved) => {
+                    client.observe_saved_prompt(&saved.expected_instance, saved.locator, observe).await?
+                }
+            };
             json_packet(&mut output, &Packet::Result { value: result })
         })
         .map_err(convert)?;
@@ -697,6 +807,14 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
                     Ok(observed)
                 }
             })
+            .map_err(convert)?;
+        json(&result)?;
+        return Ok(0);
+    }
+    if let Some(target) = args.inspect {
+        let command = inspect_command(&target, args.branch.as_deref())?;
+        let result: Value = rt
+            .block_on(async { Client::connect(&args.socket).await?.call(command).await })
             .map_err(convert)?;
         json(&result)?;
         return Ok(0);
@@ -733,16 +851,6 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
         json(
             &rt.block_on(host.client.call::<Value>(Command::Tree))
                 .map_err(convert)?,
-        )?;
-        return Ok(0);
-    }
-    if let Some(session_id) = args.inspect {
-        json(
-            &rt.block_on(host.client.call::<Value>(Command::Inspect {
-                session_id,
-                branch: args.branch.unwrap_or_else(|| "main".into()),
-            }))
-            .map_err(convert)?,
         )?;
         return Ok(0);
     }
@@ -837,20 +945,26 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
                         .map_err(convert)
                         .and_then(|v| json(&v))
                 }
-                "/inspect" if (1..=2).contains(&words.len()) => rt
-                    .block_on(host.client.call::<Value>(Command::Inspect {
-                        session_id: words[0].into(),
-                        branch: words.get(1).unwrap_or(&"main").to_string(),
-                    }))
-                    .map_err(convert)
-                    .and_then(|v| json(&v)),
-                "/open" if (1..=2).contains(&words.len()) => rt
-                    .block_on(host.manage(Command::Open {
-                        expected_revision: host.view.revision,
-                        session_id: words[0].into(),
-                        branch: words.get(1).unwrap_or(&"main").to_string(),
-                    }))
-                    .map_err(convert),
+                "/inspect" if (1..=2).contains(&words.len()) => {
+                    inspect_command(words[0], words.get(1).copied())
+                        .and_then(|command| rt.block_on(host.client.call::<Value>(command)).map_err(convert))
+                        .and_then(|v| json(&v))
+                }
+                "/open" if (1..=2).contains(&words.len()) => {
+                    let (target, branch) = (words[0], words.get(1).copied());
+                    let expected_revision = host.view.revision;
+                    agent_target(target, branch).and_then(|reference| {
+                        let command = match reference {
+                            Some(agent_ref) => Command::OpenAgent { expected_revision, agent_ref },
+                            None => Command::Open {
+                                expected_revision,
+                                session_id: target.into(),
+                                branch: branch.unwrap_or("main").into(),
+                            },
+                        };
+                        rt.block_on(host.manage(command)).map_err(convert)
+                    })
+                }
                 "/new" => rt
                     .block_on(host.manage(Command::Reset {
                         expected_revision: host.view.revision,
@@ -921,7 +1035,8 @@ pub(crate) fn run_args(args: Args) -> Result<u8> {
                 "/follow" => {
                     if let Some(p) = &host.view.pending {
                         let id = p.run_id;
-                        rt.block_on(host.observe(id, &mut String::new()))
+                        rt.block_on(host.observe(id, None, &mut String::new()))
+                            .map(drop)
                             .map_err(convert)
                     } else {
                         Err(Error::Config(

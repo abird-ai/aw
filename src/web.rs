@@ -576,6 +576,9 @@ struct PromptCommand {
     /// Internal explicit recovery selection; never part of the Input fingerprint.
     #[serde(skip)]
     resume_revision: Option<u64>,
+    /// Canonical native submission must use the original durable Actor.
+    #[serde(skip)]
+    canonical_agent: Option<aw_control::AgentRef>,
     #[cfg(feature = "structured-output")]
     #[serde(default, deserialize_with = "prompt_input::present_schema")]
     output_schema: Option<Box<serde_json::value::RawValue>>,
@@ -3669,7 +3672,9 @@ async fn admit_prompt(
         let actor = app.0.session.actor.clone();
         let request = command.request_id.clone();
         let d = digest.clone();
-        store_work(move || store.lookup_web(&actor, &request, &d)).await?
+        let agent = command.canonical_agent.clone();
+        store_work(move || prompt_input::lookup(&store, &actor, &request, &d, agent.as_ref()))
+            .await?
     } else {
         None
     };
@@ -3687,7 +3692,7 @@ async fn admit_prompt(
         ));
     }
     if let Some((prior, receipt)) = lock(&app.0.session.state).receipts.get(&receipt_key) {
-        if prior == &fingerprint {
+        if command.canonical_agent.is_none() && prior == &fingerprint {
             return Ok((StatusCode::ACCEPTED, Json(receipt.clone())));
         }
         return Err(ApiError(
@@ -3754,8 +3759,11 @@ async fn admit_prompt(
             ));
         }
     }
-    let persistence =
-        ensure_local_persistence(&app, &selected, &command.prompt, !options.is_empty()).await?;
+    let persistence = if command.canonical_agent.is_some() {
+        Some(current_persistence(&app)?)
+    } else {
+        ensure_local_persistence(&app, &selected, &command.prompt, !options.is_empty()).await?
+    };
     let created_here = originally_unsaved && persistence.is_some();
     let next_revision = {
         let state = lock(&app.0.session.state);
@@ -4143,6 +4151,8 @@ fn update_projection(
 enum ViewChange {
     New,
     Open(String, String),
+    #[cfg(target_os = "linux")]
+    OpenAgent(aw_control::AgentRef),
     Fork(String, Option<String>),
     Checkpoint(String),
 }
@@ -4175,8 +4185,11 @@ async fn change_view_with_membership(
     let store = current_store(app)?;
     let actor = app.0.session.actor.clone();
     let setup = if p.is_none() {
-        if !matches!(&change, ViewChange::Open(_, _)) {
-            return Err(ApiError(StatusCode::CONFLICT, "no saved Session selected"));
+        match &change {
+            ViewChange::Open(..) => {}
+            #[cfg(target_os = "linux")]
+            ViewChange::OpenAgent(_) => {}
+            _ => return Err(ApiError(StatusCode::CONFLICT, "no saved Session selected")),
         }
         let settings = local_settings_guard(app)?;
         Some((
@@ -4199,6 +4212,11 @@ async fn change_view_with_membership(
                 ));
             }
         }
+        let configured_binding = || {
+            let (settings, context, tools) =
+                setup.ok_or(Error::Denied("local Session binding unavailable"))?;
+            sessions::binding(&settings, &context, &tools)
+        };
         let next = match (p, change) {
             (Some(p), ViewChange::New) => p.new_session("New owner conversation")?,
             (Some(p), ViewChange::Open(s, b)) => {
@@ -4208,13 +4226,19 @@ async fn change_view_with_membership(
                     p.open_session(&s, &b)?
                 }
             }
+            #[cfg(target_os = "linux")]
+            (p, ViewChange::OpenAgent(reference)) => {
+                let (_, startup) = store.select_local_agent(&actor, reference.as_str(), None)?;
+                let binding = match p {
+                    Some(current) => current.binding,
+                    None => configured_binding()?,
+                };
+                PersistentSession::open_local_agent(store, actor, binding, &startup)?
+            }
             (Some(p), ViewChange::Fork(n, at)) => p.fork(&n, at.as_deref())?,
             (Some(p), ViewChange::Checkpoint(s)) => p.checkpoint(&s)?,
             (None, ViewChange::Open(s, b)) => {
-                let (settings, context, tools) =
-                    setup.ok_or(Error::Denied("local Session binding unavailable"))?;
-                let binding = sessions::binding(&settings, &context, &tools)?;
-                PersistentSession::open(store, actor, binding, &s, &b, false)?
+                PersistentSession::open(store, actor, configured_binding()?, &s, &b, false)?
             }
             _ => return Err(Error::Denied("no saved Session selected")),
         };

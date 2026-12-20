@@ -78,7 +78,7 @@ def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash"
     args.extend(["--web-listen", "127.0.0.1:0", "--state-dir", root / "state", "--workspace-directory", workspace,
                  "--tools-root", workspace])
     if not single_user:
-        args.extend(["--tools-mode", "trusted", "--tools-allow", tools_allow])
+        args.extend(["--tools-mode", "full", "--tools-allow", tools_allow])
     args.extend(extra_args)
     if session_id is not None:
         args.extend(["--session-id", session_id])

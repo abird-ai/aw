@@ -69,7 +69,7 @@ def exercise(root, aw, observer, provider):
 
     @contextmanager
     def foreground(writes, *options):
-        tools = ["--tools-mode", "off"] if writes == "none" else ["--tools-mode", "workspace", "--tools-allow", "write"]
+        tools = ["--tools-mode", "off"] if writes == "none" else ["--tools-mode", "rw", "--tools-allow", "write"]
         argv = [aw, "agent", *args, *tools, "--server-socket", path, "--server-control", "--server-control-writes", writes, *options]
         with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as owner:

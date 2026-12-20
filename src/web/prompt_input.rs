@@ -146,6 +146,21 @@ pub(super) enum Reservation {
     OptionsUnavailable,
 }
 
+pub(super) fn lookup(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    request_id: &str,
+    fingerprint: &str,
+    agent: Option<&aw_control::AgentRef>,
+) -> Result<Option<WebReceipt>> {
+    match agent {
+        Some(reference) => {
+            store.lookup_web_for_agent(actor, request_id, fingerprint, reference.as_str())
+        }
+        None => store.lookup_web(actor, request_id, fingerprint),
+    }
+}
+
 pub(super) fn reserve(
     host: &AppInner,
     agent: &Agent,
@@ -161,6 +176,14 @@ pub(super) fn reserve(
         || command.branch_id.as_deref().is_some_and(|b| b != branch)
     {
         return Err(Error::Conflict("original web target changed"));
+    }
+    if command.canonical_agent.as_ref().is_some_and(|expected| {
+        p.allow_transfer
+            || agent
+                .execution_binding()
+                .is_none_or(|binding| binding.canonical_ref() != expected.as_str())
+    }) {
+        return Err(Error::Conflict("original foreground Agent changed"));
     }
     // Preserve the existing direct prompt for inputs outside the Actor envelope
     // and retries whose original operation still owns the admission.
@@ -194,10 +217,12 @@ pub(super) fn reserve(
                     if command.resume_revision.is_some() {
                         return Err(error);
                     }
-                    return match p.store.lookup_web(
+                    return match lookup(
+                        &p.store,
                         &p.actor,
                         &command.request_id,
                         web.fingerprint,
+                        command.canonical_agent.as_ref(),
                     )? {
                         Some(receipt) => Ok(Reservation::Observed(receipt)),
                         None => Err(error),
@@ -220,6 +245,11 @@ pub(super) fn reserve(
     if command.resume_revision.is_some() {
         return Err(Error::Denied(
             "resume requires the original ordinary Actor owner",
+        ));
+    }
+    if command.canonical_agent.is_some() {
+        return Err(Error::Denied(
+            "canonical submission requires the original bound Actor",
         ));
     }
     if !options.is_empty() {

@@ -441,7 +441,7 @@ aw mcp attach --stdio --server-socket "$SOCKET" --mcp-turn "$TURN_REF" \
   --mcp-profile work --mcp-writes jobs.cancel "$origin"
 ```
 
-The Linux workflow uses a local provider fixture to observe and cancel running Turns, recover a dropped cancellation reply and let a later Turn finish after a delayed request for its predecessor.
+The Linux workflow submits its first prompt by [canonical Agent locator](../../.agents/docs/LOCAL-PROTOCOL.md#submit-and-observe-an-exact-prompt), discards the reply, and recovers the same Turn after restarting on another Agent. It also observes and cancels running Turns, recovers a dropped cancellation reply and lets a later Turn finish after a delayed request for its predecessor. All inference uses a local fixture.
 
 ```sh
 cargo build --locked -p aw-cli --bin aw

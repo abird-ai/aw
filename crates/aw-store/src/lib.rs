@@ -2359,6 +2359,28 @@ impl SessionStore {
         read_branch_view_in(&c, actor, session_id, branch_id, true)
     }
 
+    /// Inspect a local Agent's retained ancestry without acquiring a journal
+    /// or requiring execution admission. Resolve the public ref, Agent View,
+    /// and backing history disclosure in one read snapshot.
+    pub fn inspect_local_agent_history(
+        &self,
+        actor: &PrincipalId,
+        agent_ref: &str,
+    ) -> Result<(String, HistoryState)> {
+        self.read_agent_snapshot(|tx| {
+            let (session, branch, _) = agent_owner::view_for_ref(tx, actor, agent_ref)?;
+            if !matches!(
+                resources::session_target_in(tx, &session)?,
+                SessionExecutionTarget::Local { .. }
+            ) {
+                return Err(Error::Denied("remote Agent ancestry is unavailable"));
+            }
+            let view = read_branch_view_in(tx, actor, &session, &branch, true)?;
+            let title = agent_owner::title(tx, agent_owner::AgentKey::new(&session, &branch))?;
+            Ok((title, view.history))
+        })
+    }
+
     /// Exact Agent snapshot read after the v38 access cutover. Agent ACL owns
     /// disclosure; Session membership remains only a backing Session API rule.
     pub fn read_agent_branch_view(

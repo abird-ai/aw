@@ -11,7 +11,9 @@ pub use control::{AgentCreation, AgentRun, Candidate, RunWait, StdioClient};
 pub mod framing;
 pub mod local;
 pub mod protocol;
-pub use protocol::{AccountChoice, Command, Hello, Packet, PromptInput, Receipt, Snapshot};
+pub use protocol::{
+    AccountChoice, Command, Hello, Packet, PromptInput, Receipt, SavedPromptLocator, Snapshot,
+};
 use protocol::{Request, Response, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, VERSION};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -69,8 +71,14 @@ pub struct Client {
     reader: framing::Reader,
     next_id: u64,
     hello: Hello,
-    following: Option<u64>,
+    following: Option<Follow>,
     timeout: Duration,
+}
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct Follow {
+    request_id: u64,
+    saved_run: Option<u64>,
 }
 #[cfg(target_os = "linux")]
 impl Client {
@@ -485,10 +493,11 @@ impl Client {
         self.call(Command::Snapshot).await
     }
     pub async fn call<T: DeserializeOwned>(&mut self, command: Command) -> Result<T> {
-        if matches!(&command, Command::Follow { .. }) {
-            return Err(Error::Protocol(
-                "use start_follow to preserve the connection state",
-            ));
+        if matches!(
+            &command,
+            Command::Follow { .. } | Command::FollowSavedPrompt { .. }
+        ) {
+            return Err(Error::Protocol("use the typed Follow API for this command"));
         }
         if command.control_upgrade().is_some() || matches!(command, Command::AttachMcpTasks { .. })
         {
@@ -513,19 +522,24 @@ impl Client {
         {
             return Err(Error::Protocol("local owner does not offer Control v2"));
         }
-        let composer_capability = match &command {
+        let capability = match &command {
             Command::Steer(_) => Some(protocol::PROMPT_STEER),
             Command::Followup(_) => Some(protocol::PROMPT_FOLLOWUP),
             Command::Question(_) => Some(protocol::PROMPT_QUESTION),
             Command::Approval(_) => Some(protocol::PROMPT_APPROVAL),
             Command::ResumePrompt { .. } => Some(protocol::PROMPT_RESUME),
+            Command::SavedPromptStatus { .. } => Some(protocol::SAVED_PROMPT_STATUS),
+            Command::SubmitSavedPrompt { .. } => Some(protocol::SAVED_PROMPT_SUBMIT),
+            Command::ResumeSavedPrompt { .. } => Some(protocol::SAVED_PROMPT_RESUME),
+            Command::FollowSavedPrompt { .. } => Some(protocol::SAVED_PROMPT_FOLLOW),
+            Command::InspectAgentHistory { .. } => Some(protocol::AGENT_HISTORY_INSPECT),
+            Command::OpenAgent { .. } => Some(protocol::AGENT_OPEN),
             _ => None,
         };
-        if composer_capability
-            .is_some_and(|required| !self.hello.capabilities.iter().any(|c| c == required))
+        if capability.is_some_and(|required| !self.hello.capabilities.iter().any(|c| c == required))
         {
             return Err(Error::Protocol(
-                "local owner does not offer the selected composer action",
+                "local owner does not offer the selected native command",
             ));
         }
         command.validate().map_err(Error::Protocol)?;
@@ -570,13 +584,16 @@ impl Client {
     pub async fn start_follow(&mut self, run_id: u64) -> Result<()> {
         let id = self.next_id;
         let _: Value = self.exchange(Command::Follow { run_id }).await?;
-        self.following = Some(id);
+        self.following = Some(Follow {
+            request_id: id,
+            saved_run: None,
+        });
         Ok(())
     }
     /// Cancellation-safe while waiting for a frame. A control request must use
     /// another authenticated connection; dropping this client merely detaches.
     pub async fn next_event(&mut self) -> Result<Option<Packet>> {
-        let id = self
+        let follow = self
             .following
             .ok_or(Error::Protocol("not following a run"))?;
         let socket = self.stream.as_mut().ok_or(Error::Closed)?;
@@ -597,7 +614,7 @@ impl Client {
                 return Err(error);
             }
         };
-        if let Err(e) = validate_response(&response, id) {
+        if let Err(e) = validate_response(&response, follow.request_id) {
             self.stream = None;
             self.following = None;
             return Err(e);
@@ -607,7 +624,25 @@ impl Client {
                 self.following = None;
                 Ok(Some(Packet::End { reason }))
             }
-            packet @ Packet::Event { .. } => Ok(Some(packet)),
+            packet @ Packet::Event { .. } => {
+                if let (Some(run), Packet::Event { event, data, .. }) = (follow.saved_run, &packet)
+                {
+                    let matches = match event.as_str() {
+                        "snapshot" => {
+                            data["instance"].as_str() == Some(self.hello.instance.as_str())
+                                && data["pending"]["run_id"].as_u64() == Some(run)
+                        }
+                        "delta" => data["run_id"].as_u64() == Some(run),
+                        _ => true,
+                    };
+                    if !matches {
+                        self.stream = None;
+                        self.following = None;
+                        return Err(Error::Protocol("unexpected saved prompt event"));
+                    }
+                }
+                Ok(Some(packet))
+            }
             Packet::Error { code, message } => {
                 self.stream = None;
                 self.following = None;
@@ -620,6 +655,69 @@ impl Client {
             }
         }
     }
+    /// Inspect a retained prompt without following, submitting, or retrying.
+    /// Use the recorded owner instance, not this connection's instance.
+    /// Prefer the exact saved-Agent path when the original has both coordinates
+    /// and the owner advertises it. Volatile receipts cannot cross instances.
+    pub async fn lookup_prompt(
+        &mut self,
+        original_instance: &str,
+        original: PromptInput,
+    ) -> Result<Value> {
+        let command = if original.session_id.is_some()
+            && original.branch_id.is_some()
+            && self
+                .hello
+                .capabilities
+                .iter()
+                .any(|c| c == protocol::SAVED_PROMPT_STATUS)
+        {
+            Command::SavedPromptStatus {
+                locator: SavedPromptLocator::V1 { original },
+            }
+        } else {
+            Command::PromptStatus { original }
+        };
+        self.read_prompt_status(original_instance, command).await
+    }
+
+    /// Look up a retained v1 or v2 locator without following the Run.
+    /// Use the recorded instance. Only durable receipts cross owner instances.
+    pub async fn lookup_saved_prompt(
+        &mut self,
+        original_instance: &str,
+        locator: SavedPromptLocator,
+    ) -> Result<Value> {
+        self.read_prompt_status(original_instance, Command::SavedPromptStatus { locator })
+            .await
+    }
+
+    async fn read_prompt_status(
+        &mut self,
+        original_instance: &str,
+        command: Command,
+    ) -> Result<Value> {
+        let status = self.call(command).await?;
+        self.require_prompt_receipt_instance(original_instance, &status)?;
+        Ok(status)
+    }
+
+    fn require_prompt_receipt_instance(
+        &self,
+        original_instance: &str,
+        status: &Value,
+    ) -> Result<()> {
+        if self.hello.instance != original_instance
+            && status["found"].as_bool() == Some(true)
+            && status["durable"].as_bool() != Some(true)
+        {
+            return Err(Error::Protocol(
+                "volatile receipt belongs to a different owner instance",
+            ));
+        }
+        Ok(())
+    }
+
     /// Observe the exact saved prompt, returning its authoritative
     /// PromptStatus. Live run numbers are instance-local. After owner
     /// replacement, recover only by the original input fingerprint.
@@ -641,6 +739,7 @@ impl Client {
             original: original.clone(),
         };
         let result: Value = self.call(status.clone()).await?;
+        self.require_prompt_receipt_instance(original_instance, &result)?;
         if result["found"].as_bool() != Some(true) || result["durable"].as_bool() != Some(true) {
             return Ok(result);
         }
@@ -676,15 +775,7 @@ impl Client {
                     }
                     observe(packet)?;
                 }
-                Packet::End { reason } => {
-                    let revoked = reason.starts_with("context_revoked");
-                    observe(packet)?;
-                    if revoked {
-                        return Err(Error::Protocol(
-                            "context revoked; discard cached derived content",
-                        ));
-                    }
-                }
+                Packet::End { .. } => observe_prompt_end(packet, &mut observe)?,
                 _ => {}
             }
             Ok(())
@@ -693,14 +784,81 @@ impl Client {
         self.call(status).await
     }
 
+    /// Begin exact observation for a caller driving `next_event` itself.
+    /// Only `Following` borrows the stream. A replacement owner can only
+    /// return durable status, never follow a previous instance's run.
+    pub async fn start_saved_prompt_follow(
+        &mut self,
+        original_instance: &str,
+        locator: SavedPromptLocator,
+    ) -> Result<protocol::SavedPromptFollow> {
+        use protocol::SavedPromptFollow;
+        if self.hello.instance != original_instance {
+            return self
+                .lookup_saved_prompt(original_instance, locator)
+                .await
+                .map(SavedPromptFollow::Status);
+        }
+        let id = self.next_id;
+        let reply = self
+            .exchange(Command::FollowSavedPrompt { locator })
+            .await?;
+        match reply {
+            SavedPromptFollow::Status(_) => {}
+            SavedPromptFollow::Following(0) => {
+                self.stream = None;
+                return Err(Error::Protocol("invalid saved prompt follow reply"));
+            }
+            SavedPromptFollow::Following(run) => {
+                self.following = Some(Follow {
+                    request_id: id,
+                    saved_run: Some(run),
+                });
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Observe a retained v1 or v2 locator. On a replaced owner only read
+    /// durable status; never follow a run number from an earlier instance.
+    pub async fn observe_saved_prompt(
+        &mut self,
+        original_instance: &str,
+        locator: SavedPromptLocator,
+        mut observe: impl FnMut(Packet) -> Result<()>,
+    ) -> Result<Value> {
+        if let protocol::SavedPromptFollow::Status(status) = self
+            .start_saved_prompt_follow(original_instance, locator.clone())
+            .await?
+        {
+            return Ok(status);
+        }
+        self.receive_follow(|packet| match &packet {
+            Packet::Event { event, .. } if matches!(event.as_str(), "snapshot" | "delta") => {
+                observe(packet)
+            }
+            Packet::End { .. } => observe_prompt_end(packet, &mut observe),
+            _ => Ok(()),
+        })
+        .await?;
+        self.call(Command::SavedPromptStatus { locator }).await
+    }
+
     /// Convenience observer. Returning an error detaches locally without
     /// claiming the owner stopped. Do not use observation as an approval hook.
     pub async fn follow(
         &mut self,
         run_id: u64,
-        mut observe: impl FnMut(Packet) -> Result<()>,
+        observe: impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
         self.start_follow(run_id).await?;
+        self.receive_follow(observe).await
+    }
+
+    async fn receive_follow(
+        &mut self,
+        mut observe: impl FnMut(Packet) -> Result<()>,
+    ) -> Result<()> {
         loop {
             let event = self.next_event().await?.ok_or(Error::Closed)?;
             let end = matches!(&event, Packet::End { .. });
@@ -714,6 +872,21 @@ impl Client {
             }
         }
     }
+}
+
+fn observe_prompt_end(
+    packet: Packet,
+    observe: &mut impl FnMut(Packet) -> Result<()>,
+) -> Result<()> {
+    let revoked =
+        matches!(&packet, Packet::End { reason } if reason.starts_with("context_revoked"));
+    observe(packet)?;
+    if revoked {
+        return Err(Error::Protocol(
+            "context revoked; discard cached derived content",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_response(frame: &Response, id: u64) -> Result<()> {

@@ -137,6 +137,20 @@ def exercise(root, aw, provider, vscode=None, vscode_args=()):
     with owner("--session-id", observed["receipts"][0]["session_id"]):
         for request, expected in zip(observed["requests"], observed["receipts"], strict=True):
             assert receipt(request["input"]["request_id"]) == expected
+
+        def lookup(request):
+            return json.loads(subprocess.check_output(
+                [aw, "attach", "--server-socket", socket, "--attach-status"],
+                input=json.dumps(request).encode(), cwd=root, env=env, timeout=15))
+
+        request = conversation["request"]
+        status = lookup(request)
+        assert status["found"] and status["durable"]
+        assert status["turn"] == conversation["result"]["turn"]
+        assert "session_id" not in status["receipt"] and "branch_id" not in status["receipt"]
+        locator = {"version": "v2", "agent_ref": status["agent_ref"], "original": {
+            key: value for key, value in request["input"].items() if key not in ("session_id", "branch_id")}}
+        assert lookup({"expected_instance": request["expected_instance"], "locator": locator}) == status
         packets = subprocess.check_output(
             [aw, "attach", "--server-socket", socket, "--attach-observe"], input=json.dumps(conversation["request"]).encode(),
             cwd=root, env=env, timeout=15)
