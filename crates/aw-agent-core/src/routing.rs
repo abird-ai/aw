@@ -9,7 +9,10 @@ use crate::{
     InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
     ProviderSelection, Result, Role,
 };
-use aw_routing::{parse_proposal, RoutingEvidence, RoutingProposal, MAX_ROUTING_OUTPUT_BYTES};
+use aw_routing::{
+    parse_proposal, PreparedRoutingEvidence, RoutingEvidence, RoutingProposal,
+    MAX_ROUTING_OUTPUT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -22,27 +25,40 @@ pub struct RoutingInput {
     pub timeout_seconds: u64,
 }
 
+fn routing_messages(prepared: PreparedRoutingEvidence<'_>) -> Vec<Message> {
+    vec![
+        Message::text(0, Role::System, ROUTING_SYSTEM),
+        Message::text(1, Role::User, prepared.into_user_json()),
+    ]
+}
+
 impl RoutingInput {
     pub fn validate(&self) -> Result<()> {
-        self.evidence
-            .validate()
+        self.prepare().map(drop)
+    }
+
+    fn prepare(&self) -> Result<PreparedRoutingEvidence<'_>> {
+        let prepared = self
+            .evidence
+            .prepare()
             .map_err(|_| Error::Limit("invalid or oversized routing evidence"))?;
         if !(1..=600).contains(&self.timeout_seconds) {
             return Err(Error::Limit("routing timeout must be 1..600 seconds"));
         }
-        Ok(())
+        Ok(prepared)
     }
 
     pub fn messages(&self) -> Result<Vec<Message>> {
-        self.validate()?;
-        let user = self
-            .evidence
-            .user_json()
-            .map_err(|_| Error::Limit("routing evidence exceeds configured bound"))?;
-        Ok(vec![
-            Message::text(0, Role::System, ROUTING_SYSTEM),
-            Message::text(1, Role::User, user),
-        ])
+        Ok(routing_messages(self.prepare()?))
+    }
+
+    /// Input and ordered candidate-ID digests for one validated admission.
+    pub fn digests(&self) -> Result<(String, String)> {
+        let prepared = self.prepare()?;
+        let ids = prepared
+            .candidate_ids_sha256()
+            .map_err(|_| Error::Protocol("cannot digest routing candidates"))?;
+        Ok((prepared.sha256(), ids))
     }
 
     pub fn digest(&self) -> Result<String> {
@@ -168,7 +184,7 @@ impl RoutingExecutor {
     where
         C: Future<Output = ()> + Send,
     {
-        let messages = input.messages()?;
+        let prepared = input.prepare()?;
         let mut reader = selected.reader()?;
         let mut sink_reader = selected.reader()?;
         reader.revalidate()?;
@@ -241,9 +257,12 @@ impl RoutingExecutor {
                         strategy_revision_id,
                         candidate_ids_sha256,
                         ..
-                    } if input_sha256 == &input.digest()?
+                    } if input_sha256 == &prepared.sha256()
                         && strategy_revision_id == &input.evidence.strategy_revision_id
-                        && candidate_ids_sha256 == &input.candidate_ids_digest()?
+                        && candidate_ids_sha256
+                            == &prepared.candidate_ids_sha256().map_err(|_| {
+                                Error::Protocol("cannot digest routing candidates")
+                            })?
                         && &invocation.identity == selected.identity()
                         && invocation.ordinal > 0 => {}
                     _ => {
@@ -252,6 +271,7 @@ impl RoutingExecutor {
                         ))
                     }
                 }
+                let messages = routing_messages(prepared);
                 delivery
                     .window
                     .run(async {

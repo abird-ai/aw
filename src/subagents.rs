@@ -9,10 +9,7 @@ use aw_agent_core::{
     ToolEffect, ToolFuture, ToolOutput, ToolSpec,
 };
 #[cfg(feature = "routing")]
-use aw_agent_core::{
-    InvocationContext, InvocationIdentity, JournalFuture, RoutingExecutor, RoutingInput,
-    RoutingJournal, RoutingResult,
-};
+use aw_agent_core::{RoutingExecutor, RoutingInput};
 use aw_host::{
     execute_with_strategy, AuthenticatedToolGrantEvidence, DelegateAdmissionAuthority,
     DelegateAgentPort, DelegateExecution, DelegatedExecutionGate, DelegationRequest,
@@ -45,7 +42,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -224,109 +221,7 @@ struct Inner {
     git: Option<PathBuf>,
     active_background: AtomicUsize,
     child_actors: Option<crate::child_actors::Service>,
-    agent_jobs: Mutex<Option<Arc<aw::agent_jobs::Router>>>,
-}
-
-#[cfg(feature = "routing")]
-struct BudgetRoutingJournal {
-    inner: Arc<dyn RoutingJournal>,
-    store: SessionStore,
-    actor: aw_agent_core::PrincipalId,
-    root_id: String,
-    allocation_id: String,
-    operation_id: String,
-    classifier_identity: InvocationIdentity,
-}
-#[cfg(feature = "routing")]
-impl RoutingJournal for BudgetRoutingJournal {
-    fn authorize<'a>(
-        &'a self,
-        input: &'a RoutingInput,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        self.authorize_with_harness(input, identity, None)
-    }
-
-    fn authorize_with_harness<'a>(
-        &'a self,
-        input: &'a RoutingInput,
-        identity: &'a InvocationIdentity,
-        harness: Option<&'a aw_agent_core::HarnessExecutionScope>,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            self.store.authorize_delegation_routing(
-                &self.actor,
-                &self.root_id,
-                &self.allocation_id,
-                &self.operation_id,
-            )?;
-            self.inner
-                .authorize_with_harness(input, identity, harness)
-                .await
-        })
-    }
-
-    fn begin<'a>(
-        &'a self,
-        input: &'a RoutingInput,
-        identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, InvocationContext> {
-        self.begin_with_harness(input, identity, None)
-    }
-
-    fn begin_with_harness<'a>(
-        &'a self,
-        input: &'a RoutingInput,
-        identity: &'a InvocationIdentity,
-        harness: Option<&'a aw_agent_core::HarnessExecutionScope>,
-    ) -> JournalFuture<'a, InvocationContext> {
-        Box::pin(async move {
-            if identity != &self.classifier_identity {
-                return Err(Error::Denied(
-                    "delegation routing classifier identity changed before dispatch",
-                ));
-            }
-            self.store.reserve_delegation_routing_attempt(
-                &self.actor,
-                &self.root_id,
-                &self.allocation_id,
-                &self.operation_id,
-                identity,
-            )?;
-            match self
-                .inner
-                .begin_with_harness(input, identity, harness)
-                .await
-            {
-                Ok(context) => Ok(context),
-                Err(error) => {
-                    let detail = format!(
-                        "ordinary routing intent failed after delegation budget reservation: {error}"
-                    );
-                    let bounded = detail.chars().take(2048).collect::<String>();
-                    let _ = self.store.mark_delegation_routing_attempt_unknown(
-                        &self.actor,
-                        &self.allocation_id,
-                        &bounded,
-                    );
-                    Err(error)
-                }
-            }
-        })
-    }
-
-    fn finish<'a>(&'a self, result: &'a RoutingResult) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            self.inner.finish(result).await?;
-            self.store.finish_delegation_routing_attempt(
-                &self.actor,
-                &self.allocation_id,
-                &self.classifier_identity,
-                result,
-            )?;
-            Ok(())
-        })
-    }
+    agent_jobs: OnceLock<Arc<aw::agent_jobs::Router>>,
 }
 
 fn unix_micros() -> i64 {
@@ -1651,7 +1546,7 @@ impl Service {
                 git,
                 active_background: AtomicUsize::new(0),
                 child_actors,
-                agent_jobs: Mutex::new(None),
+                agent_jobs: OnceLock::new(),
             }),
             lineage: None,
         })
@@ -1686,32 +1581,19 @@ impl Service {
     }
 
     pub fn bind_agent_jobs_router(&self, router: Arc<aw::agent_jobs::Router>) -> Result<()> {
-        let mut slot = self
-            .inner
-            .agent_jobs
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs router binding poisoned"))?;
-        if let Some(existing) = slot.as_ref() {
-            if !Arc::ptr_eq(existing, &router) {
-                return Err(Error::Conflict(
-                    "subagent Service cannot be rebound to another Agent jobs router",
-                ));
-            }
-            return Ok(());
+        let original = self.inner.agent_jobs.get_or_init(|| router.clone());
+        if !Arc::ptr_eq(original, &router) {
+            return Err(Error::Conflict(
+                "subagent Service cannot be rebound to another Agent jobs router",
+            ));
         }
-        *slot = Some(router);
         Ok(())
     }
 
-    fn agent_jobs_router(&self) -> Result<Arc<aw::agent_jobs::Router>> {
-        self.inner
-            .agent_jobs
-            .lock()
-            .map_err(|_| Error::Storage("Agent jobs router binding poisoned"))?
-            .clone()
-            .ok_or(Error::Denied(
-                "stable agent constructor requires the live Agent jobs router",
-            ))
+    fn agent_jobs_router(&self) -> Result<&Arc<aw::agent_jobs::Router>> {
+        self.inner.agent_jobs.get().ok_or(Error::Denied(
+            "stable agent constructor requires the live Agent jobs router",
+        ))
     }
 
     pub fn agent_tool(&self) -> Arc<dyn Tool> {
@@ -1793,109 +1675,75 @@ impl Service {
                     .request_timeout
                     .min(Duration::from_micros(remaining_micros as u64)),
             )?;
-            let input_sha = input.digest()?;
-            let candidate_sha = input.candidate_ids_digest()?;
             let strategy = &config.strategy.definition;
-
-            let (selection, operation) = match strategy.mode {
-                RoutingMode::Fixed => {
-                    let target_id = strategy
+            let affinity = if strategy.mode == RoutingMode::RouteOnce {
+                self.inner.store.routing_affinity(
+                    &ctx.actor,
+                    &scope.session_id,
+                    &scope.branch_id,
+                    &input.evidence.role,
+                    &input.evidence.lineage,
+                )?
+            } else {
+                None
+            };
+            let resolved = match strategy.mode {
+                RoutingMode::Fixed => Some((
+                    RoutingSelectionSource::Fixed,
+                    strategy
                         .fixed_target
                         .as_deref()
-                        .ok_or(Error::Storage("fixed child route lost its target"))?;
-                    let target = routing_target(strategy, target_id)
-                        .map_err(|error| Error::Config(error.to_string()))?;
-                    let selection = crate::routing_runtime::register_child_target(
-                        &scratch,
-                        &self.inner.store,
-                        &config.profiles,
-                        target,
-                        config.idle_timeout,
-                        &parent_selection,
-                    )?;
-                    selection.revalidate()?;
-                    let operation = self.inner.store.routing_admit_resolved(
-                        &ctx.actor,
-                        &config.strategy.revision_id,
-                        &scope.session_id,
-                        &scope.branch_id,
-                        "worker",
-                        "subagents",
-                        &input_sha,
-                        &candidate_sha,
-                        RoutingSelectionSource::Fixed,
-                        target_id,
-                    )?;
-                    (selection, operation)
-                }
-                RoutingMode::RouteOnce => {
-                    let affinity = self.inner.store.routing_affinity(
-                        &ctx.actor,
-                        &scope.session_id,
-                        &scope.branch_id,
-                        "worker",
-                        "subagents",
-                    )?;
-                    if let Some(affinity) = affinity
-                        .as_ref()
-                        .filter(|value| value.strategy_revision_id == config.strategy.revision_id)
-                    {
-                        let target = routing_target(strategy, &affinity.target_id)
-                            .map_err(|error| Error::Config(error.to_string()))?;
-                        let selection = crate::routing_runtime::register_child_target(
-                            &scratch,
-                            &self.inner.store,
-                            &config.profiles,
-                            target,
-                            config.idle_timeout,
-                            &parent_selection,
-                        )?;
-                        selection.revalidate()?;
-                        let operation = self.inner.store.routing_admit_resolved(
-                            &ctx.actor,
-                            &config.strategy.revision_id,
-                            &scope.session_id,
-                            &scope.branch_id,
-                            "worker",
-                            "subagents",
-                            &input_sha,
-                            &candidate_sha,
-                            RoutingSelectionSource::Affinity,
-                            &affinity.target_id,
-                        )?;
-                        (selection, operation)
-                    } else {
-                        self.classify_child_target(
-                            ctx,
-                            root,
-                            allocation,
-                            &scratch,
-                            &parent_selection,
-                            config,
-                            input,
-                            affinity.map(|value| value.revision),
-                        )
-                        .await?
-                    }
-                }
-                RoutingMode::RouteEachPrompt => {
-                    self.classify_child_target(
-                        ctx,
-                        root,
-                        allocation,
-                        &scratch,
-                        &parent_selection,
-                        config,
-                        input,
-                        None,
-                    )
-                    .await?
-                }
+                        .ok_or(Error::Storage("fixed child route lost its target"))?,
+                )),
+                RoutingMode::RouteOnce => affinity
+                    .as_ref()
+                    .filter(|value| value.strategy_revision_id == config.strategy.revision_id)
+                    .map(|value| (RoutingSelectionSource::Affinity, value.target_id.as_str())),
+                RoutingMode::RouteEachPrompt => None,
+            };
+            let (selection, operation_id) = if let Some((source, target_id)) = resolved {
+                let target = routing_target(strategy, target_id)
+                    .map_err(|error| Error::Config(error.to_string()))?;
+                let selection = crate::routing_runtime::register_child_target(
+                    &scratch,
+                    &self.inner.store,
+                    &config.profiles,
+                    target,
+                    config.idle_timeout,
+                    &parent_selection,
+                )?;
+                selection.revalidate()?;
+                let (input_sha256, candidate_ids_sha256) = input.digests()?;
+                let operation = self.inner.store.routing_admit_resolved(
+                    &ctx.actor,
+                    &config.strategy.revision_id,
+                    &scope.session_id,
+                    &scope.branch_id,
+                    &input.evidence.role,
+                    &input.evidence.lineage,
+                    &input_sha256,
+                    &candidate_ids_sha256,
+                    source,
+                    target_id,
+                )?;
+                (selection, operation.id)
+            } else {
+                self.classify_child_target(
+                    ctx,
+                    root,
+                    allocation,
+                    &scratch,
+                    &parent_selection,
+                    config,
+                    input,
+                    affinity.map(|value| value.revision),
+                )
+                .await?
             };
             ctx.check_cancellation()?;
             self.inner.store.routing_consume_for_delegation(
                 &ctx.actor,
-                &operation.id,
+                &operation_id,
                 &allocation.id,
                 selection.identity(),
             )?;
@@ -1920,7 +1768,7 @@ impl Service {
         config: &ChildRoutingConfig,
         input: RoutingInput,
         affinity_expected_revision: Option<u64>,
-    ) -> Result<(ProviderSelection, aw_store::RoutingOperationInfo)> {
+    ) -> Result<(ProviderSelection, String)> {
         let strategy = &config.strategy.definition;
         let classifier = strategy
             .classifier
@@ -1942,15 +1790,16 @@ impl Service {
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "classified child routing requires direct parent Session/branch",
         ))?;
+        let (input_sha256, candidate_ids_sha256) = input.digests()?;
         let operation = self.inner.store.routing_admit_classifier(
             &ctx.actor,
             &config.strategy.revision_id,
             &scope.session_id,
             &scope.branch_id,
-            "worker",
-            "subagents",
-            &input.digest()?,
-            &input.candidate_ids_digest()?,
+            &input.evidence.role,
+            &input.evidence.lineage,
+            &input_sha256,
+            &candidate_ids_sha256,
         )?;
         let inner_journal = match self
             .inner
@@ -1968,15 +1817,8 @@ impl Service {
                 return Err(error);
             }
         };
-        let journal = BudgetRoutingJournal {
-            inner: Arc::new(inner_journal),
-            store: self.inner.store.clone(),
-            actor: ctx.actor.clone(),
-            root_id: root.id.clone(),
-            allocation_id: allocation.id.clone(),
-            operation_id: operation.id.clone(),
-            classifier_identity: classifier_selection.identity().clone(),
-        };
+        let journal =
+            inner_journal.for_delegation(&root.id, &allocation.id, classifier_selection.identity());
         let result = match config
             .executor
             .execute(&classifier_selection, &input, &journal, ctx.cancelled())
@@ -2001,19 +1843,10 @@ impl Service {
         ctx.check_cancellation()?;
         let target_id = result
             .proposal
-            .as_ref()
             .ok_or(Error::Protocol(
                 "completed child routing decision has no candidate",
             ))?
-            .candidate_id
-            .clone();
-        if strategy.mode == RoutingMode::RouteOnce {
-            self.inner.store.routing_affinity_establish(
-                &ctx.actor,
-                &operation.id,
-                affinity_expected_revision,
-            )?;
-        }
+            .candidate_id;
         let target = routing_target(strategy, &target_id)
             .map_err(|error| Error::Config(error.to_string()))?;
         let selection = crate::routing_runtime::register_child_target(
@@ -2025,11 +1858,15 @@ impl Service {
             parent_selection,
         )?;
         selection.revalidate()?;
-        let operation = self
-            .inner
-            .store
-            .routing_operation(&ctx.actor, &operation.id)?;
-        Ok((selection, operation))
+        if strategy.mode == RoutingMode::RouteOnce {
+            ctx.check_cancellation()?;
+            self.inner.store.routing_affinity_establish(
+                &ctx.actor,
+                &operation.id,
+                affinity_expected_revision,
+            )?;
+        }
+        Ok((selection, operation.id))
     }
 
     fn resolve_agent_history_from(&self, ctx: &ToolContext, reference: &str) -> Result<String> {
@@ -2600,12 +2437,13 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                     ToolMode::Off => Vec::new(),
                     ToolMode::Trusted => unreachable!("child mode validated"),
                 };
+                let router = self.agent_jobs_router()?;
+                if child_tool_mode != ToolMode::Off {
+                    // Pin the managed checkout through actual worker exit, not just Turn exit.
+                    child_tools.agent_jobs.replace(router.clone())?;
+                }
                 if visible_subscribe {
-                    let router = self.agent_jobs_router()?;
-                    let event_slot =
-                        Arc::new(aw_tools_adapter::events::EventRouterSlot::default());
-                    event_slot.replace(router)?;
-                    child_tools.events = event_slot;
+                    child_tools.events.replace(router.clone())?;
                     for name in [
                         aw_tools_adapter::events::EVENTS_PUBLISH,
                         aw_tools_adapter::events::EVENTS_SUBSCRIBE,
@@ -2649,7 +2487,6 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             if stable_agent && allocation.depth < root.limits.max_depth {
                 let descendant_service =
                     self.for_child(root.id.clone(), allocation.id.clone(), allocation.depth);
-                let _ = descendant_service.agent_jobs_router()?;
                 agent.register_host_tool(descendant_service.agent_tool())?;
             }
             let (view, handle) =
@@ -2884,7 +2721,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             binding.branch_id(),
             &prepared.agent,
         )?;
-        let router = self.agent_jobs_router()?;
+        let router = self.agent_jobs_router()?.clone();
         let (wake_handle, receiver, control) = live_agent_channel();
         let wake: Arc<dyn aw::agent_jobs::LiveAgentWake> = Arc::new(wake_handle);
         let canonical_ref = binding.canonical_ref().to_owned();

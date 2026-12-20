@@ -746,13 +746,12 @@ fn admitted_digest_in(
 /// original receipt separately before calling the common admission owner.
 #[cfg(feature = "routing")]
 pub(crate) fn source_constraint_in(
-    connection: &Connection,
+    connection: &rusqlite::Transaction<'_>,
     caller: &PrincipalId,
-    session: &str,
-    branch: &str,
+    source: &crate::BranchInfo,
 ) -> Result<HarnessConstraint> {
+    let session = &source.session_id;
     crate::authorize(connection, session, caller, true)?;
-    let source = crate::branch_in(connection, session, branch)?;
     crate::context::authorize_node(connection, session, &source.head, caller)?;
     let constraint = if let Some(run) = source.active_run.as_deref() {
         let owned: bool = db(connection.query_row(

@@ -10603,6 +10603,9 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         )
         .unwrap();
     assert_eq!(restored.writer_epoch, 3);
+    assert!(store
+        .reserve_delegation_child(&actor, &s.id, &b.id, 1, delegation_limits(), None, 1)
+        .is_err());
     assert!(
         handle
             .append(

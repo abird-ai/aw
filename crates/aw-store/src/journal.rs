@@ -833,9 +833,9 @@ impl SessionHandle {
     #[cfg(feature = "routing")]
     pub(crate) fn routing_source_constraint_in(
         &self,
-        connection: &Connection,
+        connection: &rusqlite::Transaction<'_>,
         prompt: &str,
-        cursor: &BranchInfo,
+        branch: &BranchInfo,
     ) -> Result<crate::harness_binding::HarnessConstraint> {
         #[cfg(not(feature = "pipelines"))]
         let _ = prompt;
@@ -859,19 +859,8 @@ impl SessionHandle {
                 "a route is already awaiting working admission",
             ));
         }
-        let branch = branch_in(connection, &self.session, &cursor.id)?;
-        if branch.head != cursor.head || branch.revision != cursor.revision {
-            return Err(Error::Conflict(
-                "routing source changed; reload before admission",
-            ));
-        }
         if branch.active_run.is_some() {
-            return crate::harness_binding::source_constraint_in(
-                connection,
-                &self.actor,
-                &self.session,
-                &branch.id,
-            );
+            return crate::harness_binding::source_constraint_in(connection, &self.actor, branch);
         }
         #[cfg(feature = "pipelines")]
         if let Some(pipeline) = self
@@ -893,12 +882,7 @@ impl SessionHandle {
                 Some(prompt),
             );
         }
-        crate::harness_binding::source_constraint_in(
-            connection,
-            &self.actor,
-            &self.session,
-            &branch.id,
-        )
+        crate::harness_binding::source_constraint_in(connection, &self.actor, branch)
     }
 
     /// Host-only causal binding. The durable accepted HTTP receipt already
@@ -932,7 +916,7 @@ impl SessionHandle {
     #[allow(clippy::too_many_arguments)]
     fn harness_constraint_in(
         &self,
-        connection: &Connection,
+        connection: &rusqlite::Transaction<'_>,
         identity: &aw_agent_core::InvocationIdentity,
         prompt: &str,
         branch: &BranchInfo,
@@ -1009,12 +993,11 @@ impl SessionHandle {
                 }
                 let constraint = crate::routing::routing_harness_constraint_in(
                     connection,
-                    &identity.actor,
                     routing,
                     &self.session,
                     &branch.id,
                     prompt,
-                    Some(identity),
+                    identity,
                 )?;
                 if selected
                     .as_ref()
@@ -1222,21 +1205,15 @@ impl SessionHandle {
         }
         context::authorize_node(&tx, &self.session, &b.head, &start.identity.actor)?;
         // A retained journal handle does not reserve admission for a future Turn.
-        crate::agent_owner::require_open_admission(
-            &tx,
-            crate::agent_owner::AgentKey::new(&self.session, &b.id),
-        )?;
+        let agent = crate::agent_owner::AgentKey::new(&self.session, &b.id);
+        crate::agent_owner::require_open_admission(&tx, agent)?;
+        let identity_json = json(&start.identity)?;
         #[cfg(feature = "routing")]
         if let Some(operation) = routing_operation.as_deref() {
-            crate::routing::consume_working_route_in(
-                &tx,
-                &start.identity.actor,
-                operation,
-                &self.session,
-                &b,
-                &start.prompt,
-                &start.identity,
-            )?;
+            // harness_constraint_in checked this exact route, prompt and identity in tx.
+            if !crate::routing::mark_route_consumed_in(&tx, operation, &identity_json, now())? {
+                return Err(Error::Conflict("routing receipt was already consumed"));
+            }
         }
         if let Some(source) = source.as_ref() {
             if receipt.is_some()
@@ -1252,7 +1229,7 @@ impl SessionHandle {
             crate::sandbox_owner::execution::require_future_in(
                 &tx,
                 &start.identity.actor,
-                crate::agent_owner::AgentKey::new(&self.session, &b.id),
+                agent,
                 Some(source),
             )?;
             crate::model_agent_pause::require_future_admission(&tx, &self.session, &b.id)?;
@@ -1474,7 +1451,7 @@ impl SessionHandle {
             } else {
                 "interactive"
             };
-            db(tx.execute("INSERT INTO llm_operations(id,session_id,origin_branch_id,origin_head,origin_revision,prompt_node,actor,identity_json,retry_policy_json,kind,state,created_at,origin_writer_epoch,routing_operation_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'running',?11,?12,?13)",params![operation,self.session,b.id,b.head,b.revision,node,start.identity.actor.as_str(),json(&start.identity)?,json(&policy)?,kind,now(),writer.writer_epoch,routing_operation]))?;
+            db(tx.execute("INSERT INTO llm_operations(id,session_id,origin_branch_id,origin_head,origin_revision,prompt_node,actor,identity_json,retry_policy_json,kind,state,created_at,origin_writer_epoch,routing_operation_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'running',?11,?12,?13)",params![operation,self.session,b.id,b.head,b.revision,node,start.identity.actor.as_str(),identity_json,json(&policy)?,kind,now(),writer.writer_epoch,routing_operation]))?;
             (operation, 1, policy)
         };
         if attempt_no > policy.max_attempts.max(1) {
@@ -1496,7 +1473,7 @@ impl SessionHandle {
                 b.id,
                 start.turn_id,
                 node,
-                json(&start.identity)?,
+                identity_json,
                 root,
                 now(),
                 operation,
@@ -1618,7 +1595,7 @@ impl SessionHandle {
             params![now(), self.session],
         ))?;
         let next = branch_in(&tx, &self.session, &b.id)?;
-        crate::agent_owner::changed(&tx, crate::agent_owner::AgentKey::new(&self.session, &b.id))?;
+        crate::agent_owner::changed(&tx, agent)?;
         db(tx.commit())?;
         self.store.signal_event_wake();
         if let Some(proof) = queue_execution {

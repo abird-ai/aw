@@ -474,9 +474,26 @@ impl ProviderSelection {
         if !self.shares_registration(other) {
             return false;
         }
-        let mut identity = self.identity.clone();
-        identity.model.clone_from(&other.identity.model);
-        identity == other.identity
+        let InvocationIdentity {
+            actor,
+            account_id,
+            account_owner,
+            payer,
+            credential_custody,
+            credential_version,
+            inference_executor,
+            model: _,
+            grant_revision,
+        } = &self.identity;
+        let other = &other.identity;
+        actor == &other.actor
+            && account_id == &other.account_id
+            && account_owner == &other.account_owner
+            && payer == &other.payer
+            && credential_custody == &other.credential_custody
+            && credential_version == &other.credential_version
+            && inference_executor == &other.inference_executor
+            && grant_revision == &other.grant_revision
     }
 
     /// Validate a model-only change within the original account registration.

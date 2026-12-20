@@ -4,7 +4,7 @@
 //! Session or authentication authority. A host must resolve every target
 //! reference against its current authorized provider/account registry.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -206,8 +206,40 @@ pub fn target<'a>(
         .ok_or(RoutingError::UnknownCandidate)
 }
 
+/// One validated classifier input. Holds no provider or dispatch authority.
+pub struct PreparedRoutingEvidence<'a> {
+    user_json: String,
+    candidates: &'a [RoutingCandidateOption],
+}
+
+impl PreparedRoutingEvidence<'_> {
+    pub fn into_user_json(self) -> String {
+        self.user_json
+    }
+
+    pub fn sha256(&self) -> String {
+        format!("{:x}", Sha256::digest(self.user_json.as_bytes()))
+    }
+
+    pub fn candidate_ids_sha256(&self) -> Result<String> {
+        let ids = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.id.as_str());
+        let mut hash = Sha256::new();
+        serde_json::Serializer::new(&mut hash)
+            .collect_seq(ids)
+            .map_err(|_| RoutingError::EvidenceLimit)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+}
+
 impl RoutingEvidence {
     pub fn validate(&self) -> Result<()> {
+        self.prepare().map(drop)
+    }
+
+    pub fn prepare(&self) -> Result<PreparedRoutingEvidence<'_>> {
         if !portable_label(&self.strategy_revision_id, 128)
             || !portable_label(&self.role, 64)
             || !portable_label(&self.lineage, 128)
@@ -227,10 +259,10 @@ impl RoutingEvidence {
                 return Err(RoutingError::EvidenceLimit);
             }
         }
-        if self.user_json()?.len() > MAX_ROUTING_INPUT_BYTES {
-            return Err(RoutingError::EvidenceLimit);
-        }
-        Ok(())
+        Ok(PreparedRoutingEvidence {
+            user_json: self.user_json()?,
+            candidates: &self.candidates,
+        })
     }
 
     /// Classifier-visible evidence contains candidate IDs/descriptions only.
@@ -244,22 +276,11 @@ impl RoutingEvidence {
     }
 
     pub fn sha256(&self) -> Result<String> {
-        self.validate()?;
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(self.user_json()?.as_bytes())
-        ))
+        Ok(self.prepare()?.sha256())
     }
 
     pub fn candidate_ids_sha256(&self) -> Result<String> {
-        self.validate()?;
-        let ids = self
-            .candidates
-            .iter()
-            .map(|candidate| candidate.id.as_str())
-            .collect::<Vec<_>>();
-        let encoded = serde_json::to_vec(&ids).map_err(|_| RoutingError::EvidenceLimit)?;
-        Ok(format!("{:x}", Sha256::digest(encoded)))
+        self.prepare()?.candidate_ids_sha256()
     }
 }
 
@@ -345,7 +366,17 @@ mod tests {
             prompt: "fix the parser".into(),
             candidates: candidate_options(&strategy).unwrap(),
         };
-        let json = evidence.user_json().unwrap();
+        let prepared = evidence.prepare().unwrap();
+        let json = serde_json::to_string(&evidence).unwrap();
+        assert_eq!(prepared.sha256(), format!("{:x}", Sha256::digest(&json)));
+        assert_eq!(
+            prepared.candidate_ids_sha256().unwrap(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&["fast", "deep"]).unwrap())
+            )
+        );
+        assert_eq!(prepared.into_user_json(), json);
         assert!(json.contains("fast workload"));
         assert!(!json.contains("fast-account"));
         assert!(!json.contains("fast-model"));

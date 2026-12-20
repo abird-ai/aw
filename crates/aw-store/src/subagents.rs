@@ -841,19 +841,18 @@ pub(crate) fn require_active_parent_turn(
     let active_run = branch.active_run.as_deref().ok_or(Error::Conflict(
         "subagent execution admission requires the active parent Agent turn",
     ))?;
-    let active_turn: Option<u64> = db(c
-        .query_row(
-            "SELECT turn_id FROM runs
-             WHERE id=?1 AND session_id=?2 AND branch_id=?3 AND status='running'",
-            params![active_run, parent_session, branch.id],
-            |r| r.get(0),
-        )
-        .optional())?;
-    if active_turn != Some(parent_turn_id) {
-        return Err(Error::Conflict(
-            "subagent execution admission does not match the active parent turn",
-        ));
-    }
+    let (_, epoch) = crate::turn_observation::running_turn_with_epoch_in(
+        c,
+        parent_session,
+        &branch.id,
+        Some(active_run),
+    )?
+    .filter(|(turn, _)| *turn == parent_turn_id)
+    .ok_or(Error::Conflict(
+        "subagent execution admission does not match the active parent turn",
+    ))?;
+    crate::workspace_writer::require_workspace_writer(c, &parent.workspace_id)?
+        .require_epoch(epoch)?;
     // Delegated work retains the original parent Turn's source authority. A
     // later desired harness never rewrites that admission, and this does not
     // select or install a harness for the separate child execution.
@@ -883,22 +882,17 @@ pub(crate) fn model_only_child_run_key(
 /// A child classifier is still provisioning work of its exact original parent
 /// Turn. Running child Agents have their own lifetime and do not use this gate.
 #[cfg(feature = "routing")]
-pub(crate) fn require_delegation_routing_source_in(
+pub(crate) fn delegation_route_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
-    root_id: &str,
+    expected_root: Option<&str>,
     allocation_id: &str,
-    operation_id: &str,
-) -> Result<()> {
-    let root = delegation_root_row(c, root_id)?;
-    if !principal_is_session_owner(c, &root.root_session_id, actor)? {
-        return Err(Error::Denied("delegation routing belongs to another owner"));
-    }
-    if root.state != "active" || now() >= root.deadline_at {
-        return Err(Error::Limit("delegation root deadline is exhausted"));
-    }
+    op: &crate::routing::RoutingOperationInfo,
+) -> Result<DelegationRootInfo> {
+    use crate::routing::RoutingSelectionSource;
+
     let allocation = delegation_allocation_row(c, allocation_id)?;
-    if allocation.root_id != root_id
+    if expected_root.is_some_and(|id| id != allocation.root_id)
         || allocation.state != "reserved"
         || allocation.child_session_id.is_some()
         || allocation.routing_operation_id.is_some()
@@ -908,6 +902,13 @@ pub(crate) fn require_delegation_routing_source_in(
             "delegation routing allocation is not reserved",
         ));
     }
+    let root = delegation_root_row(c, &allocation.root_id)?;
+    if !principal_is_session_owner(c, &root.root_session_id, actor)? {
+        return Err(Error::Denied("delegation routing belongs to another owner"));
+    }
+    if root.state != "active" || now() >= root.deadline_at {
+        return Err(Error::Limit("delegation root deadline is exhausted"));
+    }
     let (_, branch) = require_active_parent_turn(
         c,
         actor,
@@ -915,34 +916,51 @@ pub(crate) fn require_delegation_routing_source_in(
         &allocation.parent_branch_id,
         allocation.parent_turn_id,
     )?;
-    let user = ensure_user_for_principal(c, actor)?;
-    let matches: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM routing_operations
-         WHERE id=?1 AND actor_user_id=?2 AND session_id=?3 AND branch_id=?4
-           AND branch_head=?5 AND branch_revision=?6 AND revision_id=?7
-           AND role='worker' AND state IN ('admitted','classifier_started','selected')
-           AND consumed_at IS NULL)",
-        params![
-            operation_id,
-            user,
-            allocation.parent_session_id,
-            branch.id,
-            branch.head,
-            branch.revision,
-            root.child_routing_revision_id,
-        ],
-        |row| row.get(0),
-    ))?;
-    if !matches {
+    if op.actor_user_id != ensure_user_for_principal(c, actor)?
+        || op.session_id != allocation.parent_session_id
+        || op.branch_id != branch.id
+        || op.branch_head != branch.head
+        || op.branch_revision != branch.revision
+        || op.role != "worker"
+        || op.consumed_at.is_some()
+        || root.child_routing_revision_id.as_deref() != Some(op.revision_id.as_str())
+    {
         return Err(Error::Denied(
             "routing operation differs from its original child source",
+        ));
+    }
+
+    // Either unique ID can reveal a conflicting reservation.
+    let budget: Option<bool> = db(c
+        .query_row(
+            "SELECT root_id=?1 AND allocation_id=?2 AND routing_operation_id=?3
+                AND CASE WHEN ?4='selected' THEN state='finished' AND outcome IS 'completed'
+                         ELSE state='started' END
+             FROM delegation_routing_attempts WHERE allocation_id=?2 OR routing_operation_id=?3",
+            params![root.id, allocation_id, op.id, op.state],
+            |row| row.get(0),
+        )
+        .optional())?;
+    let valid = match (op.selection_source, op.state.as_str()) {
+        (RoutingSelectionSource::Classifier, "admitted") => budget != Some(false),
+        (RoutingSelectionSource::Classifier, "classifier_started" | "selected") => {
+            budget == Some(true)
+        }
+        (RoutingSelectionSource::Fixed | RoutingSelectionSource::Affinity, "selected") => {
+            budget.is_none()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::Denied(
+            "child routing operation differs from its budget reservation",
         ));
     }
     let run = branch.active_run.as_deref().ok_or(Error::Storage(
         "verified delegation parent lost its active Turn",
     ))?;
     let parent = crate::harness_binding::constraint_from_run_in(c, run)?;
-    let route = crate::routing::constraint_from_route_in(c, operation_id)?;
+    let route = crate::routing::constraint_from_route_in(c, &op.id)?;
     if route != parent {
         return Err(Error::Conflict(
             "child route and original parent harness constraints disagree",
@@ -978,7 +996,7 @@ pub(crate) fn validate_child_routing_revision(
             "child routing revision must be an active actor-owned worker strategy",
         ));
     }
-    Ok(())
+    Ok(root)
 }
 
 impl SessionStore {
@@ -1350,13 +1368,8 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction())?;
-        require_delegation_routing_source_in(
-            &tx,
-            actor,
-            root_id,
-            allocation_id,
-            routing_operation_id,
-        )?;
+        let op = crate::routing::operation_row(&tx, routing_operation_id)?;
+        delegation_route_in(&tx, actor, Some(root_id), allocation_id, &op)?;
         db(tx.commit())
     }
 
@@ -1371,57 +1384,11 @@ impl SessionStore {
     ) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        require_delegation_routing_source_in(
-            &tx,
-            actor,
-            root_id,
-            allocation_id,
-            routing_operation_id,
-        )?;
-        let root = delegation_root_row(&tx, root_id)?;
-        let user = ensure_user_for_principal(&tx, actor)?;
-        if !principal_is_session_owner(&tx, &root.root_session_id, actor)?
-            || identity.actor != *actor
-        {
+        let op = crate::routing::operation_row(&tx, routing_operation_id)?;
+        let root = delegation_route_in(&tx, actor, Some(root_id), allocation_id, &op)?;
+        if identity.actor != *actor || op.state != "admitted" {
             return Err(Error::Denied(
-                "delegation routing attempt belongs to another owner",
-            ));
-        }
-        let allocation = delegation_allocation_row(&tx, allocation_id)?;
-        if allocation.root_id != root_id || allocation.state != "reserved" {
-            return Err(Error::Denied(
-                "delegation routing attempt allocation is not reserved",
-            ));
-        }
-        let operation: Option<(String, String, String, String, String, String)> = db(tx
-            .query_row(
-                "SELECT actor_user_id,session_id,branch_id,revision_id,role,state
-                 FROM routing_operations WHERE id=?1",
-                [routing_operation_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .optional())?;
-        let Some((op_user, session, branch, revision, role, state)) = operation else {
-            return Err(Error::Denied("routing operation unavailable"));
-        };
-        if op_user != user
-            || session != allocation.parent_session_id
-            || branch != allocation.parent_branch_id
-            || role != "worker"
-            || state != "admitted"
-            || root.child_routing_revision_id.as_deref() != Some(revision.as_str())
-        {
-            return Err(Error::Denied(
-                "routing operation does not match this child allocation/root",
+                "delegation routing attempt requires the original admitted classifier",
             ));
         }
         let existing: Option<String> = db(tx
@@ -1539,26 +1506,50 @@ impl SessionStore {
                 "delegation routing attempt belongs to another owner",
             ));
         }
-        let row: Option<(String, String)> = db(tx
+        let row: Option<(String, String, String, Option<String>)> = db(tx
             .query_row(
-                "SELECT state,classifier_identity_json FROM delegation_routing_attempts
-                 WHERE allocation_id=?1",
-                [allocation_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT state,classifier_identity_json,routing_operation_id,outcome
+                 FROM delegation_routing_attempts WHERE allocation_id=?1 AND root_id=?2",
+                params![allocation_id, root.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional())?;
-        let Some((state, identity_json)) = row else {
+        let Some((state, identity_json, operation_id, recorded)) = row else {
             return Err(Error::Conflict(
                 "delegation routing attempt was not reserved",
             ));
         };
+        // The ordinary journal commits first. Settlement accounts for that
+        // paid attempt even if the parent has since lost authority to run.
         let stored: InvocationIdentity = decode(&identity_json)?;
-        if stored != *identity {
+        let attempt = crate::routing::attempt_row(&tx, &operation_id)?
+            .ok_or(Error::Conflict("original routing attempt missing"))?;
+        let terminal = match result.outcome {
+            aw_agent_core::Outcome::Completed => "completed",
+            aw_agent_core::Outcome::Cancelled => "cancelled",
+            aw_agent_core::Outcome::Failed | aw_agent_core::Outcome::Incomplete => "failed",
+        };
+        if stored != *identity
+            || attempt.classifier_identity != *identity
+            || attempt.state != terminal
+            || attempt.metadata != result.meta
+            || attempt.selected_target_id.as_deref()
+                != result
+                    .proposal
+                    .as_ref()
+                    .map(|proposal| proposal.candidate_id.as_str())
+            || attempt.error != result.error
+        {
             return Err(Error::Conflict(
-                "delegation routing classifier identity changed",
+                "delegation usage differs from original routing result",
             ));
         }
-        if state == "finished" {
+        let outcome = if result.outcome == aw_agent_core::Outcome::Incomplete {
+            "incomplete"
+        } else {
+            terminal
+        };
+        if state == "finished" && recorded.as_deref() == Some(outcome) {
             return Ok(());
         }
         if state != "started" {
@@ -1570,12 +1561,6 @@ impl SessionStore {
         let input = usage.and_then(|usage| usage.input_tokens);
         let output = usage.and_then(|usage| usage.output_tokens);
         let complete = input.is_some() && output.is_some();
-        let outcome = match result.outcome {
-            aw_agent_core::Outcome::Completed => "completed",
-            aw_agent_core::Outcome::Cancelled => "cancelled",
-            aw_agent_core::Outcome::Failed => "failed",
-            aw_agent_core::Outcome::Incomplete => "incomplete",
-        };
         let at = now();
         db(tx.execute(
             "UPDATE delegation_routing_attempts
