@@ -1,6 +1,6 @@
 //! Native user-message parts. Media stays on its original projected message.
 use super::UserParts;
-use crate::config::ProviderKind;
+use crate::config::{Adapter, PromptFormat, Protocol};
 use aw_agent_core::{Error, Message, PromptPart, Result, TurnOptions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -10,19 +10,20 @@ enum Encoding {
     ChatImage,
     AnthropicImage,
     ChatAudio(&'static str),
+    AudioString,
     GeminiInline,
 }
 
 impl Encoding {
-    fn select(kind: ProviderKind, mime: &str, bytes: &[u8]) -> Result<Self> {
+    fn select(adapter: Adapter, mime: &str, bytes: &[u8]) -> Result<Self> {
         let image = matches!(
             mime,
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
         );
-        match (kind, mime) {
-            (ProviderKind::OpenaiResponses, _) if image => Ok(Self::ResponsesImage),
-            (ProviderKind::Openai, _) if image => Ok(Self::ChatImage),
-            (ProviderKind::Anthropic, _) if image => {
+        match (adapter.protocol, mime) {
+            (Protocol::Responses(_), _) if image => Ok(Self::ResponsesImage),
+            (Protocol::Chat(_), _) if image => Ok(Self::ChatImage),
+            (Protocol::Messages(_), _) if image => {
                 // Direct Messages API limit is measured after base64 encoding.
                 if bytes.len().div_ceil(3) * 4 > 10 * 1024 * 1024 {
                     return Err(Error::Limit(
@@ -31,26 +32,29 @@ impl Encoding {
                 }
                 Ok(Self::AnthropicImage)
             }
-            (ProviderKind::Openai, "audio/wav") => Ok(Self::ChatAudio("wav")),
-            (ProviderKind::Openai, "audio/mpeg") => Ok(Self::ChatAudio("mp3")),
+            (Protocol::Chat(_), "audio/wav" | "audio/mpeg")
+                if adapter.prompt == PromptFormat::Base64Audio =>
+            {
+                Ok(Self::AudioString)
+            }
+            (Protocol::Chat(_), "audio/wav") => Ok(Self::ChatAudio("wav")),
+            (Protocol::Chat(_), "audio/mpeg") => Ok(Self::ChatAudio("mp3")),
             (
-                ProviderKind::Gemini,
+                Protocol::Gemini,
                 "image/png" | "image/jpeg" | "image/webp" | "audio/wav" | "audio/mpeg"
                 | "audio/ogg" | "audio/flac" | "audio/webm" | "audio/mp4" | "video/mp4"
                 | "video/webm",
             ) => Ok(Self::GeminiInline),
-            (ProviderKind::OpenaiResponses | ProviderKind::Anthropic, _) => {
-                Err(Error::Unavailable(
-                    "this adapter accepts only static PNG, JPEG, GIF or WebP prompt images",
-                ))
-            }
-            (ProviderKind::Openai, _) => Err(Error::Unavailable(
+            (Protocol::Responses(_) | Protocol::Messages(_), _) => Err(Error::Unavailable(
+                "this adapter accepts only static PNG, JPEG, GIF or WebP prompt images",
+            )),
+            (Protocol::Chat(_), _) => Err(Error::Unavailable(
                 "Chat Completions accepts static images or WAV/MP3 prompt audio",
             )),
-            (ProviderKind::Gemini, _) => Err(Error::Unavailable(
+            (Protocol::Gemini, _) => Err(Error::Unavailable(
                 "this media type is unavailable on the native Gemini adapter",
             )),
-            (ProviderKind::Ollama, _) => Err(Error::Unavailable(
+            (Protocol::Ollama, _) => Err(Error::Unavailable(
                 "native Ollama cannot encode ordered prompt parts",
             )),
         }
@@ -77,6 +81,7 @@ impl Encoding {
                 part["source"]["data"] = STANDARD.encode(bytes).into();
                 part
             }
+            Self::AudioString => json!({"type":"input_audio","input_audio":STANDARD.encode(bytes)}),
             Self::ChatAudio(format) => {
                 let mut part = json!({"type":"input_audio","input_audio":{"format":format}});
                 part["input_audio"]["data"] = STANDARD.encode(bytes).into();
@@ -91,40 +96,34 @@ impl Encoding {
     }
 }
 
-pub(super) fn validate(kind: ProviderKind, options: &TurnOptions) -> Result<()> {
-    if !matches!(
-        kind,
-        ProviderKind::Openai
-            | ProviderKind::OpenaiResponses
-            | ProviderKind::Gemini
-            | ProviderKind::Anthropic
-    ) {
+pub(super) fn validate(adapter: Adapter, options: &TurnOptions) -> Result<()> {
+    if adapter.prompt == PromptFormat::TextOnly {
         return Err(Error::Unavailable(
-            "selected provider adapter cannot send ordered prompt parts",
+            "selected provider adapter requires a plain text prompt",
         ));
     }
     if let Some(image) = &options.image {
-        Encoding::select(kind, "image/png", image.bytes())?;
+        Encoding::select(adapter, "image/png", image.bytes())?;
     }
     for part in &options.parts {
         if let PromptPart::Media(media) = part {
-            Encoding::select(kind, media.mime_type(), media.bytes())?;
+            Encoding::select(adapter, media.mime_type(), media.bytes())?;
         }
     }
     Ok(())
 }
 
-fn text_part(kind: ProviderKind, text: &str) -> Value {
+fn text_part(kind: Protocol, text: &str) -> Value {
     match kind {
-        ProviderKind::Gemini => json!({"text":text}),
-        ProviderKind::OpenaiResponses => json!({"type":"input_text","text":text}),
-        ProviderKind::Openai | ProviderKind::Anthropic => json!({"type":"text","text":text}),
+        Protocol::Gemini => json!({"text":text}),
+        Protocol::Responses(_) => json!({"type":"input_text","text":text}),
+        Protocol::Chat(_) | Protocol::Messages(_) => json!({"type":"text","text":text}),
         _ => unreachable!("validated media profile"),
     }
 }
 
 pub(super) fn user_parts(
-    kind: ProviderKind,
+    adapter: Adapter,
     messages: &[Message],
     turn_id: u64,
     options: &TurnOptions,
@@ -132,18 +131,19 @@ pub(super) fn user_parts(
     let message = options.projected_user_message(turn_id, messages)?;
     let content = if let Some(image) = &options.image {
         vec![
-            text_part(kind, &message.content),
-            Encoding::select(kind, "image/png", image.bytes())?.encode("image/png", image.bytes()),
+            text_part(adapter.protocol, &message.content),
+            Encoding::select(adapter, "image/png", image.bytes())?
+                .encode("image/png", image.bytes()),
         ]
     } else {
         options
             .parts
             .iter()
             .map(|part| match part {
-                PromptPart::Text(text) => Ok(text_part(kind, text)),
+                PromptPart::Text(text) => Ok(text_part(adapter.protocol, text)),
                 PromptPart::Media(media) => {
                     let mime = media.mime_type();
-                    Ok(Encoding::select(kind, mime, media.bytes())?.encode(mime, media.bytes()))
+                    Ok(Encoding::select(adapter, mime, media.bytes())?.encode(mime, media.bytes()))
                 }
             })
             .collect::<Result<_>>()?
@@ -177,9 +177,9 @@ mod tests {
             Message::text(1024, Role::User, "previous"),
             Message::text(2048, Role::User, "[attachment image/png]\ncaption"),
         ];
-        let parts = user_parts(ProviderKind::Anthropic, &messages, 2, &options).unwrap();
+        let parts = user_parts(provider.adapter, &messages, 2, &options).unwrap();
         let body = provider
-            .request_body(&messages, "fixture", &[], Some(parts))
+            .request_body(&messages, "fixture", &[], Some(parts), None)
             .unwrap();
         assert_eq!(
             body["messages"][0]["content"],
@@ -194,7 +194,7 @@ mod tests {
         );
         messages[1].content = "redacted".into();
         assert!(matches!(
-            user_parts(ProviderKind::Anthropic, &messages, 2, &options),
+            user_parts(provider.adapter, &messages, 2, &options),
             Err(Error::BeforeDispatch(_))
         ));
     }

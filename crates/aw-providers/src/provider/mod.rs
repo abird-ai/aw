@@ -1,19 +1,20 @@
 //! Real HTTP adapters. No model discovery, auth refresh, redirects or retries.
 mod anthropic;
+mod chat;
+mod continuation;
 pub mod decode;
 pub mod framing;
 mod gemini;
 #[cfg(feature = "prompt-image")]
 mod media;
+mod stream;
 
 use crate::{
-    config::{Profile, ProviderKind, TokenField},
+    config::{Adapter, ChatFormat, Profile, Protocol, SystemPrompt, ToolSupport},
     Error, Message, Result,
 };
-use decode::{Decoded, OllamaDecoder, OpenAiDecoder, ResponsesDecoder};
-use framing::{Lines, Sse};
-use futures_util::StreamExt;
-use serde_json::{json, Map, Value};
+use continuation::Continuation;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
@@ -24,14 +25,14 @@ use aw_agent_core::{InvocationContext, Role, ToolSpec, TurnOptions};
 pub struct HttpProvider {
     client: reqwest::Client,
     profile: Profile,
-    bearer: Option<Zeroizing<String>>,
+    adapter: Adapter,
+    credential: Option<Zeroizing<String>>,
     // Pins the selected environment credential for this provider object's
     // lifetime. A changed secret value cannot silently change billing/custody
     // mid-session or across a streamed tool-use continuation.
     pinned_env_credential: tokio::sync::OnceCell<[u8; 32]>,
     idle_timeout: Duration,
 }
-const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Encoded content belongs to exactly one original user message across tool rounds.
 struct UserParts {
@@ -51,11 +52,19 @@ impl HttpProvider {
         Self::build(profile, None, idle_timeout)
     }
 
-    /// Explicit server/shared credential path. The bearer value is in-memory
-    /// only and is never inserted into Profile/config/history metadata.
+    /// Backwards-compatible name. The selected adapter determines the header.
     pub fn new_with_bearer(
         profile: Profile,
         bearer: Zeroizing<String>,
+        idle_timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_with_credential(profile, bearer, idle_timeout)
+    }
+
+    /// In-memory server credential; never put the value in profile metadata.
+    pub fn new_with_credential(
+        profile: Profile,
+        credential: Zeroizing<String>,
         idle_timeout: Duration,
     ) -> Result<Self> {
         if profile.api_key_env.is_some() {
@@ -63,17 +72,17 @@ impl HttpProvider {
                 "SecretStore-backed provider profile must not also select api_key_env".into(),
             ));
         }
-        if bearer.trim().is_empty() || bearer.contains('\r') || bearer.contains('\n') {
+        if credential.trim().is_empty() || credential.contains(['\r', '\n']) {
             return Err(Error::Config(
                 "selected server credential is empty or invalid".into(),
             ));
         }
-        Self::build(profile, Some(bearer), idle_timeout)
+        Self::build(profile, Some(credential), idle_timeout)
     }
 
     fn build(
         profile: Profile,
-        bearer: Option<Zeroizing<String>>,
+        credential: Option<Zeroizing<String>>,
         idle_timeout: Duration,
     ) -> Result<Self> {
         profile.validate()?;
@@ -96,8 +105,9 @@ impl HttpProvider {
         let client = builder.build().map_err(crate::transport)?;
         Ok(Self {
             client,
+            adapter: profile.adapter(),
             profile,
-            bearer,
+            credential,
             pinned_env_credential: tokio::sync::OnceCell::new(),
             idle_timeout,
         })
@@ -130,11 +140,14 @@ impl HttpProvider {
         messages: &[Message],
         model: &str,
         mut parts: Option<UserParts>,
-    ) -> Value {
+        continuation: Option<&Continuation>,
+    ) -> Result<Value> {
         let mut input = Vec::new();
         let mut instructions = Vec::new();
         for message in messages {
-            if message.role == Role::System {
+            if message.role == Role::System
+                && self.adapter.protocol == Protocol::Responses(SystemPrompt::Instructions)
+            {
                 if !message.content.is_empty() {
                     instructions.push(message.content.as_str());
                 }
@@ -148,11 +161,15 @@ impl HttpProvider {
                 }));
                 continue;
             }
-            if let Some(private) = &message.provider_context {
-                let items: Value = serde_json::from_str(private).unwrap_or(Value::Null);
-                if let Value::Array(items) = items {
-                    input.extend(items);
+            if let Some(private) = Continuation::replay(continuation, message)? {
+                let items: Vec<Value> = serde_json::from_str(private)
+                    .map_err(|_| Error::Protocol("invalid Responses continuation"))?;
+                if items.iter().any(|item| {
+                    item["type"] != "reasoning" || !item["encrypted_content"].is_string()
+                }) {
+                    return Err(Error::Protocol("invalid Responses reasoning item"));
                 }
+                input.extend(items);
             }
             if !message.content.is_empty() || message.tool_calls.is_empty() {
                 let mut entry = json!({"role": message.role});
@@ -191,12 +208,15 @@ impl HttpProvider {
                 body["temperature"] = json!(t);
             }
         }
-        body
+        Ok(body)
     }
 
     pub fn body(&self, messages: &[Message], model: &str) -> Value {
-        // Diagnostic convenience. Real execution preserves body construction errors.
-        self.request_body(messages, model, &[], None)
+        // A diagnostic preview must not expose a live private continuation.
+        if messages.iter().any(|m| m.provider_context.is_some()) {
+            return Value::Null;
+        }
+        self.request_body(messages, model, &[], None, None)
             .unwrap_or(Value::Null)
     }
 
@@ -205,98 +225,69 @@ impl HttpProvider {
         messages: &[Message],
         model: &str,
         tools: &[ToolSpec],
-        mut parts: Option<UserParts>,
+        parts: Option<UserParts>,
+        continuation: Option<&Continuation>,
     ) -> Result<Value> {
-        match self.profile.kind {
-            ProviderKind::Gemini => {
+        if self.adapter.tools == ToolSupport::Disabled
+            && (!tools.is_empty()
+                || messages
+                    .iter()
+                    .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty()))
+        {
+            return Err(Error::Unavailable(
+                "this endpoint cannot accept tools or tool history",
+            ));
+        }
+        let protocol = self.adapter.protocol;
+        let mut body = match protocol {
+            Protocol::Gemini => {
                 return gemini::body_with_parts(&self.profile, messages, model, tools, parts)
             }
-            ProviderKind::Anthropic => {
+            Protocol::Messages(_) => {
                 return anthropic::body_with_parts(&self.profile, messages, model, tools, parts)
             }
-            ProviderKind::OpenaiResponses => return Ok(self.responses_body(messages, model, parts)),
-            ProviderKind::Openai | ProviderKind::Ollama => {}
-        }
-        let messages:Vec<Value>=messages.iter().map(|m| {
-            let mut value=json!({"role":m.role});
-            value["content"] = take_user_parts(&mut parts, m).unwrap_or_else(|| json!(m.content));
-            if !m.tool_calls.is_empty() {
-                value["tool_calls"]=Value::Array(m.tool_calls.iter().enumerate().map(|(index,c)|match self.profile.kind {
-                    ProviderKind::Openai=>json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}}),
-                    ProviderKind::OpenaiResponses=>unreachable!("Responses requests use responses_body"),
-                    ProviderKind::Anthropic=>unreachable!("Anthropic requests use native body"),
-                    ProviderKind::Gemini=>unreachable!("Gemini requests use native body"),
-                    ProviderKind::Ollama=>json!({"type":"function","function":{"index":index,"name":c.name,"arguments":c.arguments}}),
-                }).collect());
+            Protocol::Responses(_) => self.responses_body(messages, model, parts, continuation)?,
+            Protocol::Chat(_) | Protocol::Ollama => chat::body(
+                &self.profile,
+                protocol,
+                messages,
+                model,
+                parts,
+                continuation,
+            )?,
+        };
+        if !tools.is_empty() {
+            let responses = matches!(protocol, Protocol::Responses(_));
+            if responses
+                && (self.profile.oauth_connector.is_some()
+                    || self.adapter.request_encrypted_reasoning)
+            {
+                // store:false needs the encrypted item to continue a reasoning tool round.
+                body["include"] = json!(["reasoning.encrypted_content"]);
             }
-            if m.role==Role::Tool {
-                match self.profile.kind {
-                    ProviderKind::Openai=>{value["tool_call_id"]=json!(m.tool_call_id);},
-                    ProviderKind::OpenaiResponses=>unreachable!("Responses requests use responses_body"),
-                    ProviderKind::Anthropic=>unreachable!("Anthropic requests use native body"),
-                    ProviderKind::Gemini=>unreachable!("Gemini requests use native body"),
-                    ProviderKind::Ollama=>{value["tool_name"]=json!(m.name);},
-                }
-            }
-            if self.profile.kind==ProviderKind::Ollama {
-                if let Some(private)=&m.provider_context{value["thinking"]=json!(private);}
-            }
-            value
-        }).collect();
-        let mut body = json!({"model":model,"stream":true});
-        body["messages"] = Value::Array(messages);
-        match self.profile.kind {
-            ProviderKind::Openai => {
-                if let Some(n) = self.profile.max_tokens {
-                    body[match self.profile.token_field {
-                        TokenField::MaxTokens => "max_tokens",
-                        TokenField::MaxCompletionTokens => "max_completion_tokens",
-                    }] = json!(n);
-                }
-                if let Some(effort) = self.profile.reasoning_effort {
-                    body["reasoning_effort"] = json!(effort.api_value());
-                }
-                if self.profile.reasoning_effort.is_none()
-                    || self.profile.reasoning_effort
-                        == Some(crate::config::ReasoningEffort::Instant)
-                {
-                    if let Some(t) = self.profile.temperature {
-                        body["temperature"] = json!(t);
-                    }
-                }
-                if self.profile.include_usage {
-                    body["stream_options"] = json!({"include_usage":true});
-                }
-            }
-            ProviderKind::OpenaiResponses => {
-                unreachable!("Responses requests use responses_body")
-            }
-            ProviderKind::Anthropic => {
-                unreachable!("Anthropic requests use native body")
-            }
-            ProviderKind::Gemini => {
-                unreachable!("Gemini requests use native body")
-            }
-            ProviderKind::Ollama => {
-                let mut options = Map::new();
-                if let Some(n) = self.profile.max_tokens {
-                    options.insert("num_predict".into(), json!(n));
-                }
-                if let Some(t) = self.profile.temperature {
-                    options.insert("temperature".into(), json!(t));
-                }
-                if !options.is_empty() {
-                    body["options"] = Value::Object(options);
-                }
-                // Keep provider-private reasoning out of the public transcript by
-                // default. Reasoning-capable Ollama models can otherwise emit only
-                // `message.thinking` and finish with empty visible content.
-                let think = self.profile.think.unwrap_or_else(|| {
-                    self.profile
-                        .reasoning_effort
-                        .is_some_and(|effort| effort != crate::config::ReasoningEffort::Instant)
+            let definitions = tools.iter().map(|tool| {
+                let mut function = json!({
+                    "name": tool.name, "description": tool.description, "parameters": tool.parameters,
                 });
-                body["think"] = json!(think);
+                if responses {
+                    function["type"] = json!("function");
+                    function["strict"] = json!(false);
+                    function
+                } else {
+                    json!({"type":"function","function":function})
+                }
+            }).collect::<Vec<_>>();
+            if responses && self.profile.oauth_connector.is_some() {
+                // Subscription routing requires an additional_tools developer item.
+                let input = body["input"]
+                    .as_array_mut()
+                    .ok_or(Error::Protocol("Responses request input is not an array"))?;
+                input.insert(
+                    0,
+                    json!({"type":"additional_tools","role":"developer","tools":definitions}),
+                );
+            } else {
+                body["tools"] = Value::Array(definitions);
             }
         }
         Ok(body)
@@ -312,13 +303,13 @@ impl HttpProvider {
     ) -> Result<ModelReply> {
         aw_agent_core::validate_messages(messages)?;
         if let Some((_, options)) = turn {
-            validate_options(&self.profile, options)?;
+            self.profile.validate_turn_options(options)?;
         }
         let output_schema = turn.and_then(|(_, options)| options.output_schema());
         #[cfg(feature = "prompt-image")]
         let parts = match turn {
             Some((context, options)) if options.has_input_parts() => Some(media::user_parts(
-                self.profile.kind,
+                self.adapter,
                 messages,
                 context.turn_id,
                 options,
@@ -327,229 +318,124 @@ impl HttpProvider {
         };
         #[cfg(not(feature = "prompt-image"))]
         let parts = None;
-        let mut body = self.request_body(messages, model, tools, parts)?;
+        let protocol = self.adapter.protocol;
+        let continuation = if matches!(
+            protocol,
+            Protocol::Chat(ChatFormat::ReasoningContent)
+                | Protocol::Ollama
+                | Protocol::Responses(_)
+        ) && (!tools.is_empty()
+            || messages.iter().any(|m| m.provider_context.is_some()))
+        {
+            Some(Continuation::new(
+                &self.profile,
+                model,
+                turn.map(|(ctx, _)| ctx),
+            )?)
+        } else {
+            None
+        };
+        let vision = parts
+            .as_ref()
+            .is_some_and(|p: &UserParts| p.content.iter().any(|v| v.get("image_url").is_some()));
+        let agent = messages
+            .iter()
+            .any(|m| matches!(m.role, Role::Assistant | Role::Tool));
+        let mut body = self.request_body(messages, model, tools, parts, continuation.as_ref())?;
         if let Some(schema) = output_schema {
+            if !tools.is_empty() && self.adapter.tools == ToolSupport::WithoutSchema {
+                return Err(Error::Unavailable(
+                    "this endpoint cannot combine tools and strict schemas",
+                ));
+            }
             body["text"] = json!({"format": {"type":"json_schema","name":"answer","strict":true,"schema":schema}});
         }
-        if !tools.is_empty()
-            && !matches!(
-                self.profile.kind,
-                ProviderKind::Anthropic | ProviderKind::Gemini
-            )
-        {
-            let definitions = tools
-                .iter()
-                .map(|tool| match self.profile.kind {
-                    ProviderKind::OpenaiResponses => json!({
-                        "type": "function",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                        "strict": false,
-                    }),
-                    ProviderKind::Openai | ProviderKind::Ollama => json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        }
-                    }),
-                    ProviderKind::Anthropic => unreachable!("Anthropic tools are built natively"),
-                    ProviderKind::Gemini => unreachable!("Gemini tools are built natively"),
-                })
-                .collect::<Vec<_>>();
-            if self.profile.kind == ProviderKind::OpenaiResponses
-                && self.profile.oauth_connector.is_some()
-            {
-                // ChatGPT-plan direct routing currently accepts client functions
-                // through an additional_tools developer input item rather than
-                // arbitrary top-level tool configurations.
-                let input = body
-                    .get_mut("input")
-                    .and_then(Value::as_array_mut)
-                    .ok_or(Error::Protocol("Responses request input is not an array"))?;
-                input.insert(
-                    0,
-                    json!({
-                        "type": "additional_tools",
-                        "role": "developer",
-                        "tools": definitions,
-                    }),
-                );
-            } else {
-                body["tools"] = Value::Array(definitions);
-            }
-        }
-        let mut request = self
+        let request = self
             .client
             .post(self.profile.inference_endpoint(model)?)
             .json(&body);
         drop(body);
-        if self.profile.kind == ProviderKind::Anthropic {
-            request = request.header("anthropic-version", "2023-06-01");
-        }
-        if let Some(key) = &self.bearer {
-            request = if self.profile.kind == ProviderKind::Gemini {
-                request.header("x-goog-api-key", key.as_str())
-            } else {
-                request.bearer_auth(key.as_str())
-            };
-        } else if let Some(name) = &self.profile.api_key_env {
+        let request = self.adapter.inference_headers(request, agent, vision)?;
+        let request = if let Some(name) = &self.profile.api_key_env {
             let key = self.selected_env_credential(name).await?;
-            request = if self.profile.kind == ProviderKind::Gemini {
-                request.header("x-goog-api-key", key.as_str())
-            } else {
-                request.bearer_auth(key.as_str())
-            };
-        } else if self.profile.kind == ProviderKind::Gemini {
-            return Err(Error::Config(
-                "Gemini API requires a selected credential reference".into(),
-            ));
-        }
+            self.adapter.authorize_http(request, Some(key.as_str()))?
+        } else {
+            self.adapter
+                .authorize_http(request, self.credential.as_ref().map(|k| k.as_str()))?
+        };
         let response = request.send().await.map_err(crate::transport)?;
         if !response.status().is_success() {
             return Err(Error::http(response.status().as_u16()));
         }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        match self.profile.kind {
-            ProviderKind::Openai if content_type != "text/event-stream" => {
-                return Err(Error::Protocol(
-                    "expected SSE text/event-stream; this adapter requires streaming chat completions",
-                ))
-            }
-            ProviderKind::OpenaiResponses if content_type != "text/event-stream" => {
-                return Err(Error::Protocol(
-                    "expected SSE text/event-stream; this adapter requires streaming Responses API",
-                ))
-            }
-            ProviderKind::Anthropic if content_type != "text/event-stream" => {
-                return Err(Error::Protocol("expected native Anthropic SSE text/event-stream"))
-            }
-            ProviderKind::Gemini if content_type != "text/event-stream" => {
-                return Err(Error::Protocol("expected native Gemini SSE text/event-stream"))
-            }
-            ProviderKind::Ollama
-                if !matches!(
-                    content_type.as_str(),
-                    "application/x-ndjson" | "application/json" | "application/jsonl"
-                ) =>
-            {
-                return Err(Error::Protocol("expected an Ollama JSON-line stream"))
-            }
-            _ => {}
+        let mut reply = stream::Decoder::new(
+            protocol,
+            &self.profile,
+            model,
+            !tools.is_empty(),
+            output_schema.is_some(),
+        )
+        .read(response, self.idle_timeout, sink)
+        .await?;
+        if let Some(scope) = continuation {
+            scope.bind(&mut reply)?;
         }
-        let mut stream = response.bytes_stream();
-        let mut lines = Lines::default();
-        let mut sse = Sse::default();
-        let mut openai = OpenAiDecoder::with_tools(!tools.is_empty());
-        let mut responses = ResponsesDecoder::with_tools(!tools.is_empty());
-        responses.structured_answer = output_schema.is_some();
-        let mut ollama = OllamaDecoder::with_tools(!tools.is_empty());
-        let mut claude = anthropic::Decoder::new(!tools.is_empty(), model, &self.profile);
-        let mut google = gemini::Decoder::new(!tools.is_empty(), model, &self.profile);
-        let mut wire_bytes = 0usize;
-        loop {
-            let chunk = tokio::time::timeout(self.idle_timeout, stream.next())
-                .await
-                .map_err(|_| Error::Timeout)?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            let chunk = chunk.map_err(crate::transport)?;
-            wire_bytes = wire_bytes.saturating_add(chunk.len());
-            if wire_bytes > MAX_WIRE_BYTES {
-                return Err(Error::Limit("provider stream exceeds 32 MiB"));
-            }
-            for line in lines.push(&chunk)? {
-                let item = match self.profile.kind {
-                    ProviderKind::Openai => match sse.line(&line)? {
-                        Some(event) => openai.event(&event)?,
-                        None => continue,
-                    },
-                    ProviderKind::OpenaiResponses => match sse.line(&line)? {
-                        Some(event) => responses.event(&event)?,
-                        None => continue,
-                    },
-                    ProviderKind::Ollama => ollama.line(&line)?,
-                    ProviderKind::Anthropic => match sse.line(&line)? {
-                        Some(event) => claude.event(&event)?,
-                        None => continue,
-                    },
-                    ProviderKind::Gemini => match sse.line(&line)? {
-                        Some(event) => google.event(&event)?,
-                        None => continue,
-                    },
-                };
-                if emit(item, sink)? {
-                    return match self.profile.kind {
-                        ProviderKind::Openai => openai.finish(),
-                        ProviderKind::OpenaiResponses => responses.finish(),
-                        ProviderKind::Ollama => ollama.finish(),
-                        ProviderKind::Anthropic => claude.finish(),
-                        ProviderKind::Gemini => google.finish(),
-                    };
-                }
-            }
-        }
-        if let Some(line) = lines.finish()? {
-            if self.profile.kind == ProviderKind::Ollama && emit(ollama.line(&line)?, sink)? {
-                return ollama.finish();
-            }
-        }
-        if self.profile.kind == ProviderKind::Gemini {
-            // Gemini SSE has no [DONE] marker. Require explicit finishReason
-            // and successful EOF; a truncated stream cannot dispatch tools.
-            return google.finish();
-        }
-        Err(Error::Protocol("stream ended without its completion marker; partial output was not committed to context"))
+        Ok(reply)
     }
 }
-fn emit(item: Decoded, sink: &mut DeltaSink<'_>) -> Result<bool> {
-    if let Some(text) = item.text {
-        if !text.is_empty() {
-            sink(&text)?;
+
+impl Profile {
+    /// Credential-free preflight shared by direct, lazy and hosted providers.
+    pub fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        options.validate_input_parts()?;
+        if options.is_empty() {
+            return Ok(());
         }
+        if self.oauth_connector.is_some() {
+            return Err(Error::Unavailable(
+                "Turn options are unavailable for this OAuth adapter",
+            ));
+        }
+        if options.output_schema().is_some()
+            && !matches!(self.adapter().protocol, Protocol::Responses(_))
+        {
+            return Err(Error::Unavailable(
+                "strict final schemas require the Responses adapter",
+            ));
+        }
+        if options.has_input_parts() {
+            #[cfg(feature = "prompt-image")]
+            media::validate(self.adapter(), options)?;
+            #[cfg(not(feature = "prompt-image"))]
+            return Err(Error::Unavailable(
+                "this provider build cannot encode prompt parts",
+            ));
+        }
+        Ok(())
     }
-    Ok(item.done)
-}
-fn validate_options(profile: &Profile, options: &TurnOptions) -> Result<()> {
-    options.validate_input_parts()?;
-    if options.is_empty() {
-        return Ok(());
-    }
-    if profile.oauth_connector.is_some() {
-        return Err(Error::Unavailable(
-            "Turn options are unavailable for this OAuth adapter",
-        ));
-    }
-    if options.output_schema().is_some() && profile.kind != ProviderKind::OpenaiResponses {
-        return Err(Error::Unavailable(
-            "strict final schemas require the Responses adapter",
-        ));
-    }
-    if options.has_input_parts() {
-        #[cfg(feature = "prompt-image")]
-        media::validate(profile.kind, options)?;
-        #[cfg(not(feature = "prompt-image"))]
-        return Err(Error::Unavailable(
-            "this provider build cannot encode prompt parts",
-        ));
-    }
-    Ok(())
 }
 impl Provider for HttpProvider {
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        validate_options(&self.profile, options)
+        self.profile.validate_turn_options(options)
+    }
+    fn invoke<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.invoke_with_options(
+                context,
+                messages,
+                model,
+                tools,
+                sink,
+                &TurnOptions::default(),
+            )
+            .await
+        })
     }
     fn invoke_with_options<'a>(
         &'a self,
@@ -563,7 +449,7 @@ impl Provider for HttpProvider {
         Box::pin(self.execute(messages, model, tools, sink, Some((context, options))))
     }
     fn supports_tools(&self) -> bool {
-        true
+        self.profile.supports_tools()
     }
     fn stream_tools<'a>(
         &'a self,
@@ -592,6 +478,13 @@ pub struct LazyHttpProvider {
     client: tokio::sync::OnceCell<HttpProvider>,
 }
 impl LazyHttpProvider {
+    async fn get(&self) -> Result<&HttpProvider> {
+        self.client
+            .get_or_try_init(|| async {
+                HttpProvider::new(self.profile.clone(), self.idle_timeout)
+            })
+            .await
+    }
     pub fn new(profile: Profile, idle_timeout: Duration) -> Result<Self> {
         profile.validate()?;
         Ok(Self {
@@ -603,7 +496,27 @@ impl LazyHttpProvider {
 }
 impl Provider for LazyHttpProvider {
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        validate_options(&self.profile, options)
+        self.profile.validate_turn_options(options)
+    }
+    fn invoke<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.invoke_with_options(
+                context,
+                messages,
+                model,
+                tools,
+                sink,
+                &TurnOptions::default(),
+            )
+            .await
+        })
     }
     fn invoke_with_options<'a>(
         &'a self,
@@ -616,19 +529,14 @@ impl Provider for LazyHttpProvider {
     ) -> ModelFuture<'a> {
         Box::pin(async move {
             self.validate_turn_options(options)?;
-            let client = self
-                .client
-                .get_or_try_init(|| async {
-                    HttpProvider::new(self.profile.clone(), self.idle_timeout)
-                })
-                .await?;
+            let client = self.get().await?;
             client
                 .invoke_with_options(context, messages, model, tools, sink, options)
                 .await
         })
     }
     fn supports_tools(&self) -> bool {
-        true
+        self.profile.supports_tools()
     }
     fn stream_tools<'a>(
         &'a self,
@@ -638,12 +546,7 @@ impl Provider for LazyHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            let client = self
-                .client
-                .get_or_try_init(|| async {
-                    HttpProvider::new(self.profile.clone(), self.idle_timeout)
-                })
-                .await?;
+            let client = self.get().await?;
             client.stream_tools(messages, model, tools, sink).await
         })
     }
@@ -654,12 +557,7 @@ impl Provider for LazyHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
-            let client = self
-                .client
-                .get_or_try_init(|| async {
-                    HttpProvider::new(self.profile.clone(), self.idle_timeout)
-                })
-                .await?;
+            let client = self.get().await?;
             client.stream(messages, model, sink).await
         })
     }
@@ -689,6 +587,74 @@ mod tool_body_tests {
         ));
         std::env::remove_var(ENV);
         assert!(adapter.selected_env_credential(ENV).await.is_err());
+    }
+
+    #[test]
+    fn route_capabilities_control_preflight_and_wire_body() {
+        let presets = crate::config::builtins();
+        for name in ["perplexity", "hyperbolic", "mira"] {
+            let profile = presets[name].clone();
+            let eager = HttpProvider::new(profile.clone(), Duration::from_secs(1)).unwrap();
+            let lazy = LazyHttpProvider::new(profile, Duration::from_secs(1)).unwrap();
+            assert!(!eager.supports_tools() && !lazy.supports_tools());
+            let history = [Message::text(1, Role::Tool, "result")];
+            assert!(eager
+                .request_body(&history, "model", &[], None, None)
+                .is_err());
+        }
+        let xai =
+            HttpProvider::new(presets["xai-responses"].clone(), Duration::from_secs(1)).unwrap();
+        let messages = [
+            Message::text(1, Role::System, "system"),
+            Message::text(2, Role::User, "hello"),
+        ];
+        let body = xai.body(&messages, "model");
+        assert!(body.get("instructions").is_none());
+        assert_eq!(body["input"][0]["role"], "system");
+        assert_eq!(body["input"][0]["content"], "system");
+    }
+
+    #[test]
+    fn chat_continuation_is_private_and_bound_to_model_endpoint_and_calls() {
+        use decode::OpenAiDecoder;
+        let profile = crate::config::Preset::named("deepseek").unwrap().profile();
+        let scope = Continuation::new(&profile, "m", None).unwrap();
+        let mut decoder = OpenAiDecoder::for_chat(true, ChatFormat::ReasoningContent);
+        let event = json!({"choices":[{"delta":{"reasoning_content":"private fixture",
+            "tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"}]});
+        assert!(decoder.event(&event.to_string()).unwrap().text.is_none());
+        decoder.event("[DONE]").unwrap();
+        let mut reply = decoder.finish().unwrap();
+        scope.bind(&mut reply).unwrap();
+        assert!(!serde_json::to_string(&reply)
+            .unwrap()
+            .contains("private fixture"));
+        let mut assistant = Message::text(1, Role::Assistant, "");
+        assert!(!format!("{reply:?}").contains("private fixture"));
+        assistant.tool_calls = reply.tool_calls;
+        assistant.provider_context = reply.provider_context;
+        assert!(!format!("{assistant:?}").contains("private fixture"));
+        let encode = |p: &Profile, model: &str, m: &Message| {
+            let scope = Continuation::new(p, model, None).unwrap();
+            chat::body(
+                p,
+                p.adapter().protocol,
+                std::slice::from_ref(m),
+                model,
+                None,
+                Some(&scope),
+            )
+        };
+        assert_eq!(
+            encode(&profile, "m", &assistant).unwrap()["messages"][0]["reasoning_content"],
+            "private fixture"
+        );
+        assert!(encode(&profile, "other", &assistant).is_err());
+        let other = crate::config::Preset::named("moonshot").unwrap().profile();
+        assert!(encode(&other, "m", &assistant).is_err());
+        assistant.tool_calls[0].id = "b".into();
+        assert!(encode(&profile, "m", &assistant).is_err());
     }
 
     #[test]
@@ -727,6 +693,32 @@ mod tool_body_tests {
         assert_eq!(body["stream"], true);
     }
 
+    fn private_tool_body(
+        h: &HttpProvider,
+        mut assistant: Message,
+        tool: Message,
+        private: &str,
+    ) -> Value {
+        let scope = Continuation::new(&h.profile, "m", None).unwrap();
+        let mut reply = ModelReply {
+            tool_calls: assistant.tool_calls.clone(),
+            provider_context: Some(private.into()),
+            ..ModelReply::default()
+        };
+        scope.bind(&mut reply).unwrap();
+        assistant.provider_context = reply.provider_context;
+        let messages = [assistant, tool];
+        assert!(h.body(&messages, "m").is_null());
+        let mut sibling = h.profile.clone();
+        sibling.base_url = "http://127.0.0.1:10099".into();
+        let other = Continuation::new(&sibling, "m", None).unwrap();
+        assert!(h
+            .request_body(&messages, "m", &[], None, Some(&other))
+            .is_err());
+        h.request_body(&messages, "m", &[], None, Some(&scope))
+            .unwrap()
+    }
+
     #[test]
     fn responses_body_is_stateless_and_replays_opaque_reasoning_items() {
         let p = crate::config::builtins()
@@ -734,10 +726,6 @@ mod tool_body_tests {
             .unwrap();
         let h = HttpProvider::new(p, Duration::from_secs(10)).unwrap();
         let mut assistant = Message::text(1, Role::Assistant, "");
-        assistant.provider_context = Some(
-            r#"[{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"}]"#
-                .into(),
-        );
         assistant.tool_calls.push(ToolCall {
             id: "call_1".into(),
             name: "read".into(),
@@ -746,7 +734,12 @@ mod tool_body_tests {
         let mut tool = Message::text(2, Role::Tool, "result");
         tool.tool_call_id = Some("call_1".into());
         tool.name = Some("read".into());
-        let body = h.body(&[assistant, tool], "m");
+        let body = private_tool_body(
+            &h,
+            assistant,
+            tool,
+            r#"[{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"}]"#,
+        );
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
         assert_eq!(body["input"][0]["type"], "reasoning");
@@ -827,11 +820,10 @@ mod tool_body_tests {
             name: "read".into(),
             arguments: json!({"path":"a"}),
         });
-        a.provider_context = Some("private continuation".into());
         let mut t = Message::text(2, Role::Tool, "result");
         t.tool_call_id = Some("c1".into());
         t.name = Some("read".into());
-        let body = h.body(&[a, t], "m");
+        let body = private_tool_body(&h, a, t, "private continuation");
         assert!(body["messages"][0]["tool_calls"][0]["function"]["arguments"].is_object());
         assert_eq!(body["messages"][1]["tool_name"], "read");
         assert_eq!(body["messages"][0]["thinking"], "private continuation");

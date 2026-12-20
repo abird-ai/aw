@@ -2,7 +2,7 @@
 //! a grant to run a model, change account, or automatically select a new route.
 use crate::{
     catalog::{ModelInfo, ModelOrigin, PriceOrigin, Pricing},
-    config::{validate_model, Profile, ProviderKind},
+    config::{validate_model, CatalogRoute, Profile, ProviderKind},
     transport, Error, Result,
 };
 use futures_util::StreamExt;
@@ -52,6 +52,13 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
     }
     let client = builder.build().map_err(transport)?;
     let base = discovery_endpoint(profile)?;
+    let adapter = profile.adapter();
+    let public = matches!(adapter.catalog, CatalogRoute::Public(_));
+    let format = if public {
+        ProviderKind::Openai
+    } else {
+        profile.kind
+    };
     if profile.kind == ProviderKind::Gemini && secret.is_empty() {
         return Err(Error::Config(
             "Gemini model discovery requires an API key".into(),
@@ -62,8 +69,10 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
             "discovery API key lacks an explicit credential reference",
         ));
     }
-    let official_openrouter = profile.kind == ProviderKind::Openai
-        && base.host_str() == Some("openrouter.ai")
+    let official_openrouter = matches!(
+        profile.kind,
+        ProviderKind::Openai | ProviderKind::OpenaiResponses
+    ) && base.host_str() == Some("openrouter.ai")
         && base.path() == "/api/v1/models";
     let mut models = Vec::new();
     let mut names = BTreeSet::new();
@@ -73,7 +82,7 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
     for page in 0..MAX_PAGES {
         let mut endpoint = base.clone();
         if let Some(next) = cursor.as_deref() {
-            match profile.kind {
+            match format {
                 ProviderKind::Anthropic => {
                     endpoint.query_pairs_mut().append_pair("after_id", next);
                 }
@@ -83,19 +92,7 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
                 _ => return Err(Error::Protocol("provider returned unsupported pagination")),
             }
         }
-        let mut request = client.get(endpoint);
-        if profile.kind == ProviderKind::Anthropic {
-            request = request.header("anthropic-version", "2023-06-01");
-        }
-        if !secret.is_empty() {
-            let key = std::str::from_utf8(secret)
-                .map_err(|_| Error::Denied("invalid selected discovery credential"))?;
-            request = if profile.kind == ProviderKind::Gemini {
-                request.header("x-goog-api-key", key)
-            } else {
-                request.bearer_auth(key)
-            };
-        }
+        let request = adapter.catalog_request(client.get(endpoint), secret)?;
         let response = request.send().await.map_err(transport)?;
         if !response.status().is_success() {
             return Err(Error::http(response.status().as_u16()));
@@ -122,8 +119,11 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|_| Error::Protocol("invalid model discovery JSON"))?;
-        let (entries, next) = parse_page(profile.kind, &value, official_openrouter)?;
-        for info in entries {
+        let (entries, next) = parse_page(format, &value, official_openrouter)?;
+        for mut info in entries {
+            if !profile.supports_tools() {
+                info.supports_tools = Some(false);
+            }
             if names.insert(info.id.clone()) {
                 if models.len() >= MAX_MODELS {
                     return Err(Error::Limit("model list too large"));
@@ -160,14 +160,14 @@ pub(crate) fn discovery_endpoint(profile: &Profile) -> Result<Url> {
     let mut url = Url::parse(&profile.base_url)
         .map_err(|_| Error::Config("invalid provider base_url".into()))?;
     let prefix = url.path().trim_end_matches('/');
-    let suffix = match profile.kind {
-        ProviderKind::Openai
-        | ProviderKind::OpenaiResponses
-        | ProviderKind::Anthropic
-        | ProviderKind::Gemini => "models",
-        ProviderKind::Ollama => "api/tags",
-    };
-    url.set_path(&format!("{prefix}/{suffix}"));
+    match profile.adapter().catalog {
+        CatalogRoute::Manual => {
+            return Err(Error::Unavailable("configure deployment names explicitly"))
+        }
+        CatalogRoute::Public(path) => url.set_path(path),
+        CatalogRoute::Models => url.set_path(&format!("{prefix}/models")),
+        CatalogRoute::Tags => url.set_path(&format!("{prefix}/api/tags")),
+    }
     Ok(url)
 }
 
@@ -177,9 +177,11 @@ pub(crate) fn parse_page(
     openrouter: bool,
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
     let (field, primary) = match kind {
-        ProviderKind::Openai | ProviderKind::OpenaiResponses | ProviderKind::Anthropic => {
-            ("data", "id")
-        }
+        ProviderKind::Openai
+        | ProviderKind::OpenaiText
+        | ProviderKind::Azure
+        | ProviderKind::OpenaiResponses
+        | ProviderKind::Anthropic => ("data", "id"),
         ProviderKind::Gemini | ProviderKind::Ollama => ("models", "name"),
     };
     let entries = value
@@ -249,18 +251,28 @@ pub(crate) fn parse_page(
                 info.output_tokens = entry.get("outputTokenLimit").and_then(positive);
                 info.supports_thinking = entry.get("thinking").and_then(Value::as_bool);
             }
-            ProviderKind::Openai | ProviderKind::OpenaiResponses => {
+            ProviderKind::Openai
+            | ProviderKind::OpenaiText
+            | ProviderKind::Azure
+            | ProviderKind::OpenaiResponses => {
                 info.display_name = label(entry, "name");
                 info.context_tokens = entry.get("context_length").and_then(positive);
                 info.input_tokens = info.context_tokens;
                 info.output_tokens = entry
                     .pointer("/top_provider/max_completion_tokens")
-                    .and_then(positive);
+                    .and_then(positive)
+                    .or_else(|| entry.get("max_output_tokens").and_then(positive));
+                info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
                 if let Some(parameters) =
                     entry.get("supported_parameters").and_then(Value::as_array)
                 {
                     info.supports_tools =
                         Some(parameters.iter().any(|p| p.as_str() == Some("tools")));
+                }
+                if info.supports_tools.is_none() {
+                    info.supports_tools = entry
+                        .pointer("/capabilities/supports/tool_calls")
+                        .and_then(Value::as_bool);
                 }
                 if openrouter {
                     if let Some(pricing) = entry.get("pricing") {
@@ -378,6 +390,16 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn local_model_limits_are_not_inferred_from_the_display_name() {
+        let data = serde_json::json!({"data":[{"id":"local","name":"Example/ArbitraryText","context_length":512,"max_output_tokens":128,"reasoning":false}]});
+        let (models, _) = parse_page(ProviderKind::OpenaiText, &data, false).unwrap();
+        assert_eq!(models[0].id, "local");
+        assert_eq!(models[0].context_tokens, Some(512));
+        assert_eq!(models[0].output_tokens, Some(128));
+        assert_eq!(models[0].supports_thinking, Some(false));
+    }
+
     #[test]
     fn parses_provider_metadata_and_self_reported_rates_without_inventing_unknowns() {
         let (openai, _) = parse_page(

@@ -71,9 +71,9 @@ fn portable_id(value: &str, what: &'static str) -> Result<()> {
 }
 
 fn validate_provider_kind(kind: &str) -> Result<()> {
-    if !matches!(kind, "openai" | "ollama" | "anthropic" | "gemini") {
+    if !matches!(kind, "openai" | "azure" | "ollama" | "anthropic" | "gemini") {
         return Err(Error::Config(
-            "provider kind must be openai, ollama, anthropic or gemini".into(),
+            "provider kind must be openai, azure, ollama, anthropic or gemini".into(),
         ));
     }
     Ok(())
@@ -761,6 +761,7 @@ mod tests {
 
     #[test]
     fn native_gemini_account_kind_uses_existing_versioned_secret_custody() {
+        assert!(validate_provider_kind("azure").is_ok());
         assert!(validate_provider_kind("gemini").is_ok());
         assert!(validate_provider_kind("unknown-google-host").is_err());
         let store = SessionStore::in_memory().unwrap();

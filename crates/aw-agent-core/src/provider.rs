@@ -12,13 +12,22 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ModelReply {
     pub meta: CompletionMeta,
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip)]
     pub provider_context: Option<String>,
 }
+impl core::fmt::Debug for ModelReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModelReply")
+            .field("meta", &self.meta)
+            .field("tool_calls", &self.tool_calls)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Caller-owned options for a single admitted Turn. Auxiliary calls and later Turns
 /// keep their own independent input and output contracts.
 #[derive(Debug, Default, Clone)]

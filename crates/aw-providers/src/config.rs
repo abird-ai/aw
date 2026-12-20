@@ -20,6 +20,10 @@ pub use aw_agent_core::limits::{
 pub enum ProviderKind {
     /// OpenAI-compatible Chat Completions wire protocol.
     Openai,
+    /// Chat Completions with text-only input and deterministic generation.
+    OpenaiText,
+    /// Azure OpenAI Chat Completions, addressed by deployment.
+    Azure,
     /// OpenAI Responses-compatible wire protocol.
     OpenaiResponses,
     /// Native Anthropic Messages protocol, not OpenAI-compatible Chat.
@@ -30,9 +34,19 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// Chat and Responses share an account family, not Azure resource keys.
+    pub const fn account_kind(self) -> &'static str {
+        match self {
+            Self::OpenaiText | Self::OpenaiResponses => "openai",
+            _ => self.label(),
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Openai => "openai",
+            Self::OpenaiText => "openai-text",
+            Self::Azure => "azure",
             Self::OpenaiResponses => "responses",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
@@ -521,135 +535,12 @@ pub fn destination_fingerprint(profile: &Profile) -> Result<String> {
     ))
 }
 
-pub fn builtins() -> BTreeMap<String, Profile> {
-    let mk = |kind, url: &str, key: Option<&str>, token_field| Profile {
-        kind,
-        base_url: url.into(),
-        model: None,
-        models: Vec::new(),
-        api_key_env: key.map(str::to_owned),
-        oauth_connector: None,
-        oauth_host_id: None,
-        allow_insecure_http: false,
-        token_field,
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: None,
-        think: None,
-        ca_file: None,
-        include_usage: key.is_some(),
-    };
-    BTreeMap::from([
-        (
-            "ollama".into(),
-            mk(
-                ProviderKind::Ollama,
-                "http://127.0.0.1:11434",
-                None,
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "llama".into(),
-            mk(
-                ProviderKind::Openai,
-                "http://127.0.0.1:8080/v1",
-                None,
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "openai".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.openai.com/v1",
-                Some("OPENAI_API_KEY"),
-                TokenField::MaxCompletionTokens,
-            ),
-        ),
-        (
-            "anthropic".into(),
-            mk(
-                ProviderKind::Anthropic,
-                "https://api.anthropic.com/v1",
-                Some("ANTHROPIC_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "gemini".into(),
-            mk(
-                ProviderKind::Gemini,
-                "https://generativelanguage.googleapis.com/v1beta",
-                Some("GEMINI_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "openrouter".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://openrouter.ai/api/v1",
-                Some("OPENROUTER_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "xai".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.x.ai/v1",
-                Some("XAI_API_KEY"),
-                TokenField::MaxCompletionTokens,
-            ),
-        ),
-        (
-            "deepseek".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.deepseek.com/v1",
-                Some("DEEPSEEK_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "groq".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.groq.com/openai/v1",
-                Some("GROQ_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "mistral".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.mistral.ai/v1",
-                Some("MISTRAL_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "together".into(),
-            mk(
-                ProviderKind::Openai,
-                "https://api.together.xyz/v1",
-                Some("TOGETHER_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-        (
-            "openai-responses".into(),
-            mk(
-                ProviderKind::OpenaiResponses,
-                "https://api.openai.com/v1",
-                Some("OPENAI_API_KEY"),
-                TokenField::MaxTokens,
-            ),
-        ),
-    ])
-}
+mod presets;
+pub(crate) use presets::RequestHeaders;
+pub use presets::{
+    builtins, Adapter, CatalogRoute, ChatFormat, CredentialHeader, Preset, PromptFormat, Protocol,
+    SystemPrompt, ThinkingSignatures, ToolSupport, PRESETS,
+};
 
 pub fn default_config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -942,6 +833,11 @@ impl Profile {
                 ));
             }
         }
+        if self.kind == ProviderKind::Azure {
+            for model in self.model.iter().chain(&self.models) {
+                self.inference_endpoint(model)?;
+            }
+        }
         if let Some(env) = &self.api_key_env {
             if env.is_empty()
                 || !env.bytes().enumerate().all(|(i, b)| {
@@ -983,6 +879,16 @@ impl Profile {
         {
             return Err(Error::Config(
                 "temperature must be finite and between 0 and 2".into(),
+            ));
+        }
+        if self.kind == ProviderKind::OpenaiText
+            && (self
+                .reasoning_effort
+                .is_some_and(|e| e != ReasoningEffort::Instant)
+                || self.temperature.is_some_and(|t| t != 0.0))
+        {
+            return Err(Error::Config(
+                "openai-text supports deterministic text generation without reasoning".into(),
             ));
         }
         if self.kind != ProviderKind::Ollama && self.think.is_some() {
@@ -1056,7 +962,15 @@ impl Profile {
             ));
         }
         let suffix = match self.kind {
-            ProviderKind::Openai => "chat/completions",
+            ProviderKind::Openai | ProviderKind::OpenaiText => "chat/completions",
+            ProviderKind::Azure => {
+                if !prefix.is_empty() {
+                    return Err(Error::Config(
+                        "Azure requires the resource origin without a path".into(),
+                    ));
+                }
+                "openai/deployments"
+            }
             ProviderKind::OpenaiResponses => "responses",
             ProviderKind::Anthropic => "messages",
             // This is only a validated API-root placeholder: inference needs
@@ -1076,6 +990,25 @@ impl Profile {
     /// or a user-controlled query component.
     pub fn inference_endpoint(&self, model: &str) -> Result<Url> {
         let mut url = self.endpoint()?;
+        if self.kind == ProviderKind::Azure {
+            if model.is_empty()
+                || model.len() > 64
+                || matches!(model, "." | "..")
+                || !model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(Error::Config(
+                    "Azure model must be a single deployment name".into(),
+                ));
+            }
+            url.path_segments_mut()
+                .expect("validated HTTP URL")
+                .extend([model, "chat", "completions"]);
+            url.query_pairs_mut()
+                .append_pair("api-version", "2024-10-21");
+            return Ok(url);
+        }
         if self.kind != ProviderKind::Gemini {
             return Ok(url);
         }
@@ -1150,6 +1083,12 @@ pub fn apply_profile_update(
         return Err(Error::Config("reserved profile name".into()));
     }
     validate_profile_name(&update.name)?;
+    // Settings edits only the fields in ProfileUpdate. Preserve file-only options
+    // for this connection, never copy them to a different API or server.
+    let retained = current
+        .profiles
+        .get(&update.name)
+        .filter(|p| p.kind == update.kind && p.base_url == update.base_url);
     let profile = Profile {
         kind: update.kind,
         base_url: update.base_url,
@@ -1170,15 +1109,17 @@ pub fn apply_profile_update(
             .filter(|value| !value.trim().is_empty()),
         allow_insecure_http: update.allow_insecure_http,
         token_field: update.token_field,
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: None,
-        think: None,
-        ca_file: None,
+        max_tokens: retained.and_then(|p| p.max_tokens),
+        temperature: retained.and_then(|p| p.temperature),
+        reasoning_effort: retained.and_then(|p| p.reasoning_effort),
+        think: retained.and_then(|p| p.think),
+        ca_file: retained.and_then(|p| p.ca_file.clone()),
         include_usage: update.include_usage,
     };
     profile.validate()?;
-    if update.make_default && profile.model.is_none() {
+    if (update.make_default || current.default_profile.as_ref() == Some(&update.name))
+        && profile.model.is_none()
+    {
         return Err(Error::Config(
             "default profile needs an explicit default model".into(),
         ));
@@ -1503,12 +1444,15 @@ impl std::str::FromStr for ProviderKind {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "openai" => Ok(Self::Openai),
+            "openai-text" => Ok(Self::OpenaiText),
+            "azure" => Ok(Self::Azure),
             "openai-responses" => Ok(Self::OpenaiResponses),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" => Ok(Self::Gemini),
             "ollama" => Ok(Self::Ollama),
             _ => Err(
-                "provider must be openai, openai-responses, anthropic, gemini, or ollama".into(),
+                "provider must be openai, openai-text, openai-responses, azure, anthropic, gemini, or ollama"
+                    .into(),
             ),
         }
     }
@@ -1517,7 +1461,9 @@ impl std::fmt::Display for ProviderKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Openai => "openai",
+            Self::OpenaiText => "openai-text",
             Self::OpenaiResponses => "openai-responses",
+            Self::Azure => "azure",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
@@ -1880,30 +1826,41 @@ status_lines=[{region='below-composer',items=['branch']}]
     #[test]
     fn profile_update_is_secret_free_validated_and_can_be_default() {
         let current = FileConfig::default();
-        let (next, profile) = apply_profile_update(
-            &current,
-            ProfileUpdate {
-                name: "cloud".into(),
-                kind: ProviderKind::Ollama,
-                base_url: "https://ollama.com".into(),
-                default_model: Some("glm-5.3:cloud".into()),
-                models: vec!["glm-5.3:cloud".into()],
-                api_key_env: Some("OLLAMA_API_KEY".into()),
-                oauth_connector: None,
-                oauth_host_id: None,
-                allow_insecure_http: false,
-                token_field: TokenField::MaxTokens,
-                include_usage: false,
-                make_default: true,
-            },
-        )
-        .unwrap();
+        let mut update = ProfileUpdate {
+            name: "cloud".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "https://ollama.com".into(),
+            default_model: Some("glm-5.3:cloud".into()),
+            models: vec!["glm-5.3:cloud".into()],
+            api_key_env: Some("OLLAMA_API_KEY".into()),
+            oauth_connector: None,
+            oauth_host_id: None,
+            allow_insecure_http: false,
+            token_field: TokenField::MaxTokens,
+            include_usage: false,
+            make_default: true,
+        };
+        let (mut next, profile) = apply_profile_update(&current, update.clone()).unwrap();
         assert_eq!(next.default_profile.as_deref(), Some("cloud"));
         assert_eq!(profile.api_key_env.as_deref(), Some("OLLAMA_API_KEY"));
         assert_eq!(
             profile.endpoint().unwrap().as_str(),
             "https://ollama.com/api/chat"
         );
+        let saved = next.profiles.get_mut("cloud").unwrap();
+        saved.max_tokens = Some(64);
+        saved.think = Some(false);
+        saved.ca_file = Some("private-ca.pem".into());
+        update.default_model = Some("new".into());
+        let (_, edited) = apply_profile_update(&next, update.clone()).unwrap();
+        assert_eq!(edited.max_tokens, Some(64));
+        assert_eq!(edited.think, Some(false));
+        assert_eq!(edited.ca_file, next.profiles["cloud"].ca_file);
+        update.base_url = "http://localhost:11434".into();
+        update.api_key_env = None;
+        let (_, moved) = apply_profile_update(&next, update).unwrap();
+        assert!(moved.max_tokens.is_none() && moved.think.is_none() && moved.ca_file.is_none());
+
         assert!(apply_profile_update(
             &current,
             ProfileUpdate {

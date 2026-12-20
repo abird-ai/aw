@@ -1,7 +1,10 @@
 //! Native Anthropic Messages wire adapter: bounded streaming blocks, exact
 //! tool-use/result pairing and opaque same-model thinking continuation.
 //! No durable/private history exports, independent Agent loop or hidden retries.
-use crate::{config::Profile, Error, Message, Result};
+use crate::{
+    config::{Profile, Protocol, ThinkingSignatures},
+    Error, Message, Result,
+};
 use aw_agent_core::{
     completion::CompletionMeta,
     tool::{MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_ROUND},
@@ -58,6 +61,10 @@ fn append(out: &mut String, part: &str, cap: usize) -> Result<()> {
     Ok(())
 }
 
+fn requires_signature(profile: &Profile) -> bool {
+    profile.adapter().protocol != Protocol::Messages(ThinkingSignatures::Optional)
+}
+
 /// Opaque provider-private blocks are re-included ONLY within an active, same
 /// model and destination context. The SDK does not journal/serialize this data.
 /// Any mismatch fails before a new network request (no history fallback).
@@ -91,7 +98,9 @@ fn private_blocks(message: &Message, model: &str, profile: &Profile) -> Result<V
     for part in parts {
         match part["type"].as_str() {
             Some("thinking") => {
-                if str_field(part, "signature")?.is_empty() || part["thinking"].as_str().is_none() {
+                if (requires_signature(profile) && str_field(part, "signature")?.is_empty())
+                    || part["thinking"].as_str().is_none()
+                {
                     return Err(Error::Protocol("incomplete Anthropic thinking signature"));
                 }
             }
@@ -293,6 +302,7 @@ pub(super) struct Decoder {
     pub(super) meta: CompletionMeta,
     blocks: BTreeMap<usize, Block>,
     allow_tools: bool,
+    require_signature: bool,
     started: bool,
     delta_received: bool,
     ended: bool,
@@ -306,6 +316,7 @@ impl Decoder {
             meta: CompletionMeta::default(),
             blocks: BTreeMap::new(),
             allow_tools,
+            require_signature: requires_signature(profile),
             started: false,
             delta_received: false,
             ended: false,
@@ -589,11 +600,14 @@ impl Decoder {
                     signature,
                     ..
                 } => {
-                    if signature.is_empty() {
+                    if self.require_signature && signature.is_empty() {
                         return Err(Error::Protocol("Anthropic thinking signature missing"));
                     }
-                    blocks.push(json!({"type":"thinking","thinking":thinking,
-                        "signature":signature}));
+                    let mut block = json!({"type":"thinking","thinking":thinking});
+                    if !signature.is_empty() {
+                        block["signature"] = signature.into();
+                    }
+                    blocks.push(block);
                     requires_continuation = true;
                 }
                 Block::Redacted { data, .. } => {
@@ -957,6 +971,15 @@ mod tests {
         events.extend(end("end_turn"));
         pass(&mut unsigned, &events).unwrap();
         assert!(unsigned.finish().is_err());
+        let gateway = crate::config::Preset::named("moonshot-anthropic")
+            .unwrap()
+            .profile();
+        let mut compatible = Decoder::new(true, "claude-test", &gateway);
+        assert!(pass(&mut compatible, &events).unwrap().is_empty());
+        let mut message = Message::text(1, Role::Assistant, "");
+        message.provider_context = compatible.finish().unwrap().provider_context;
+        assert!(private_blocks(&message, "claude-test", &gateway).is_ok());
+        assert!(private_blocks(&message, "claude-test", &profile).is_err());
         let mut wrong_model = Decoder::new(false, "claude-test", &profile);
         assert!(wrong_model
             .event(&event(json!({"type":"message_start","message":{

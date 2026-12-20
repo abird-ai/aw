@@ -2,7 +2,7 @@
 //! on `aw-agent-core` (and, when needed, `aw-providers`), not on the CLI package.
 use aw_agent_core::provider::{CompletionFuture, DeltaSink, Provider};
 #[cfg(feature = "durable")]
-use aw_agent_core::provider::{InvocationContext, ModelFuture};
+use aw_agent_core::provider::{InvocationContext, ModelFuture, TurnOptions};
 use aw_agent_core::Message;
 #[cfg(feature = "durable")]
 use aw_agent_core::ToolSpec;
@@ -101,25 +101,19 @@ impl SecretStoreHttpProvider {
             self.expected_version,
             &secrets,
         )?;
-        let expected_kind = match self.profile.kind {
-            config::ProviderKind::Openai | config::ProviderKind::OpenaiResponses => "openai",
-            config::ProviderKind::Ollama => "ollama",
-            config::ProviderKind::Anthropic => "anthropic",
-            config::ProviderKind::Gemini => "gemini",
-        };
+        let expected_kind = self.profile.kind.account_kind();
         if resolved.account.provider_kind != expected_kind {
             return Err(Error::Denied(
                 "selected provider account kind does not match the selected profile",
             ));
         }
-        let bearer = std::str::from_utf8(resolved.secret.as_slice()).map_err(|_| {
-            Error::Config("selected server credential must be a UTF-8 bearer token".into())
-        })?;
+        let credential = std::str::from_utf8(resolved.secret.as_slice())
+            .map_err(|_| Error::Config("selected server credential must be UTF-8".into()))?;
         let mut profile = self.profile.clone();
         profile.api_key_env = None;
-        provider::HttpProvider::new_with_bearer(
+        provider::HttpProvider::new_with_credential(
             profile,
-            Zeroizing::new(bearer.to_owned()),
+            Zeroizing::new(credential.to_owned()),
             self.idle_timeout,
         )
     }
@@ -128,7 +122,7 @@ impl SecretStoreHttpProvider {
 #[cfg(feature = "durable")]
 impl Provider for SecretStoreHttpProvider {
     fn supports_tools(&self) -> bool {
-        true
+        self.profile.supports_tools()
     }
 
     fn invoke<'a>(
@@ -139,19 +133,44 @@ impl Provider for SecretStoreHttpProvider {
         tools: &'a [ToolSpec],
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
-        let provider = if context.identity.account_id != self.account_id
-            || context.identity.credential_version != Some(self.expected_version)
-            || context.identity.actor != self.actor
-        {
-            Err(Error::Denied(
-                "provider invocation identity does not match the selected SecretStore account/version",
-            ))
-        } else {
-            self.resolve(model)
-        };
         Box::pin(async move {
-            let provider = provider?;
-            provider.invoke(context, messages, model, tools, sink).await
+            self.invoke_with_options(
+                context,
+                messages,
+                model,
+                tools,
+                sink,
+                &TurnOptions::default(),
+            )
+            .await
+        })
+    }
+    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        self.profile.validate_turn_options(options)
+    }
+
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.validate_turn_options(options)?;
+            if context.identity.account_id != self.account_id
+                || context.identity.credential_version != Some(self.expected_version)
+                || context.identity.actor != self.actor
+            {
+                return Err(Error::Denied(
+                    "provider invocation identity does not match the selected SecretStore account/version",
+                ));
+            }
+            self.resolve(model)?
+                .invoke_with_options(context, messages, model, tools, sink, options)
+                .await
         })
     }
 
@@ -215,7 +234,7 @@ impl OAuthStoreHttpProvider {
         // unsupported request fields on this credential path.
         profile.max_tokens = None;
         profile.temperature = None;
-        provider::HttpProvider::new_with_bearer(profile, token, self.idle_timeout)
+        provider::HttpProvider::new_with_credential(profile, token, self.idle_timeout)
     }
 }
 
@@ -227,7 +246,7 @@ impl Provider for OAuthStoreHttpProvider {
 
     fn invoke<'a>(
         &'a self,
-        _context: &'a InvocationContext,
+        context: &'a InvocationContext,
         messages: &'a [Message],
         model: &'a str,
         tools: &'a [ToolSpec],
@@ -235,7 +254,7 @@ impl Provider for OAuthStoreHttpProvider {
     ) -> ModelFuture<'a> {
         Box::pin(async move {
             let provider = self.resolve().await?;
-            provider.stream_tools(messages, model, tools, sink).await
+            provider.invoke(context, messages, model, tools, sink).await
         })
     }
 
@@ -386,12 +405,7 @@ fn persisted_server_provider_account(
     let version = info.secret_version.ok_or(Error::Denied(
         "selected server provider account has no active credential version",
     ))?;
-    let expected_kind = match settings.profile.kind {
-        config::ProviderKind::Openai | config::ProviderKind::OpenaiResponses => "openai",
-        config::ProviderKind::Ollama => "ollama",
-        config::ProviderKind::Anthropic => "anthropic",
-        config::ProviderKind::Gemini => "gemini",
-    };
+    let expected_kind = settings.profile.kind.account_kind();
     if info.provider_kind != expected_kind {
         return Err(Error::Denied(
             "selected provider account kind does not match the selected profile",

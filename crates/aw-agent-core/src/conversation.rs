@@ -16,7 +16,7 @@ pub enum Role {
     Assistant,
     Tool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: u64,
     pub role: Role,
@@ -32,6 +32,20 @@ pub struct Message {
     #[serde(skip)]
     pub provider_context: Option<String>,
 }
+// The transient continuation is not part of the public transcript, even in diagnostics.
+impl core::fmt::Debug for Message {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Message")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("content", &self.content)
+            .field("tool_calls", &self.tool_calls)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Message {
     pub fn text(id: u64, role: Role, content: impl Into<String>) -> Self {
         Self {

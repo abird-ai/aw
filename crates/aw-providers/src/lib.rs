@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod config;
 pub mod discovery;
 pub mod provider;
+mod request;
 pub use aw_agent_core::{Error, Message, Result};
 pub use provider::{HttpProvider, LazyHttpProvider};
 

@@ -16,7 +16,7 @@ async fn fixture(
     status: u16,
     content_type: &str,
     body: Vec<u8>,
-) -> (String, oneshot::Receiver<Value>) {
+) -> (String, oneshot::Receiver<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -45,7 +45,7 @@ async fn fixture(
                 if request.len() >= end + 4 + len {
                     let value: Value =
                         serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
-                    let _ = tx.send(value);
+                    let _ = tx.send((headers.into_owned(), value));
                     break;
                 }
             }
@@ -104,13 +104,158 @@ async fn openai_stream_and_request_shape() {
         .unwrap();
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(seen, "héllo 🐦");
-    let sent = request.await.unwrap();
+    let (_, sent) = request.await.unwrap();
     assert_eq!(sent["stream"], true);
     assert_eq!(sent["messages"][0]["role"], "system");
     assert_eq!(sent["messages"][1]["content"], "question");
     assert!(sent.get("tools").is_none());
     assert!(sent["messages"][0].get("id").is_none());
 }
+#[tokio::test]
+async fn azure_uses_deployment_path_and_only_api_key_header() {
+    use aw::provider::Provider;
+    let (base, request) = fixture(200, "text/event-stream", sse("answer")).await;
+    let mut profile = config::builtins().remove("ollama").unwrap();
+    profile
+        .apply_api_overrides(Some(config::ProviderKind::Azure), Some(&base), None)
+        .unwrap();
+    for invalid in ["..", "a/b", "x?api-version=y", "%2F"] {
+        assert!(profile.inference_endpoint(invalid).is_err());
+    }
+    let provider = HttpProvider::new_with_credential(
+        profile,
+        "fixture-only".to_owned().into(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let messages = [aw::conversation::Message::text(
+        1,
+        aw_agent_core::Role::User,
+        "hello",
+    )];
+    let mut answer = String::new();
+    provider
+        .stream(&messages, "deploy-1", &mut |t| {
+            answer.push_str(t);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer, "answer");
+    let (headers, body) = request.await.unwrap();
+    assert!(headers.starts_with(
+        "POST /openai/deployments/deploy-1/chat/completions?api-version=2024-10-21 HTTP/1.1"
+    ));
+    assert!(headers.contains("\r\napi-key: fixture-only"));
+    assert!(!headers.contains("authorization:"));
+    assert!(!body.to_string().contains("fixture-only"));
+}
+
+#[tokio::test]
+async fn named_runtime_instances_keep_same_model_and_credentials_separate() {
+    use aw::provider::Provider;
+    let ollama = |answer: &str| {
+        serde_json::json!({"message":{"content":answer},"done":true,"done_reason":"stop"})
+            .to_string()
+            .into_bytes()
+    };
+    let (first, left) = fixture(200, "application/x-ndjson", ollama("left")).await;
+    let (second, right) = fixture(200, "application/x-ndjson", ollama("right")).await;
+    let mut config = config::FileConfig::default();
+    for (name, url) in [("desk", first), ("lab", second)] {
+        let mut p = config.connection("ollama").unwrap();
+        p.apply_api_overrides(None, Some(&url), None).unwrap();
+        p.model = Some("shared-alias".into());
+        config.add_connection(name, p).unwrap();
+    }
+    assert!(config
+        .add_connection("desk", config.connection("lab").unwrap())
+        .is_err());
+    let connections = config.connections();
+    assert_eq!(
+        connections["ollama-cloud"].api_key_env.as_deref(),
+        Some("OLLAMA_API_KEY")
+    );
+    assert_ne!(
+        config::destination_fingerprint(&connections["desk"]).unwrap(),
+        config::destination_fingerprint(&connections["lab"]).unwrap()
+    );
+    let send = |name: &'static str, key: &'static str| {
+        let p = config.connection(name).unwrap();
+        async move {
+            let model = p.model.clone().unwrap();
+            let provider =
+                HttpProvider::new_with_credential(p, key.to_owned().into(), Duration::from_secs(2))
+                    .unwrap();
+            let mut answer = String::new();
+            provider
+                .stream(
+                    &[aw::conversation::Message::text(
+                        1,
+                        aw_agent_core::Role::User,
+                        "hello",
+                    )],
+                    &model,
+                    &mut |t| {
+                        answer.push_str(t);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            answer
+        }
+    };
+    let (a, b) = tokio::join!(send("desk", "desk-key"), send("lab", "lab-key"));
+    assert_eq!((a.as_str(), b.as_str()), ("left", "right"));
+    for (rx, key) in [(left, "desk-key"), (right, "lab-key")] {
+        let (headers, body) = rx.await.unwrap();
+        assert!(headers.starts_with("POST /api/chat "));
+        assert!(headers.contains(&format!("authorization: Bearer {key}\r\n")));
+        assert_eq!(body["model"], "shared-alias");
+    }
+}
+
+#[tokio::test]
+async fn text_runtime_contract_survives_a_different_listener() {
+    use aw::provider::Provider;
+    let (base, request) = fixture(200, "text/event-stream", sse("local answer")).await;
+    let mut p = config::Preset::named("zerogravity").unwrap().profile();
+    p.apply_api_overrides(None, Some(&format!("{base}/v1")), None)
+        .unwrap();
+    assert!(!p.supports_tools());
+    assert!(
+        config::Profile::for_endpoint(config::ProviderKind::Openai, &p.base_url).supports_tools()
+    );
+    p.reasoning_effort = Some(config::ReasoningEffort::High);
+    assert!(p.validate().is_err());
+    p.reasoning_effort = Some(config::ReasoningEffort::Instant);
+    let provider = HttpProvider::new(p, Duration::from_secs(2)).unwrap();
+    let mut text = String::new();
+    provider
+        .stream(
+            &[aw::conversation::Message::text(
+                1,
+                aw_agent_core::Role::User,
+                "question",
+            )],
+            "local",
+            &mut |t| {
+                text.push_str(t);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(text, "local answer");
+    let (headers, body) = request.await.unwrap();
+    assert!(headers.starts_with("POST /v1/chat/completions "));
+    assert!(!headers.contains("authorization:"));
+    assert!(body.get("tools").is_none() && body.get("reasoning_effort").is_none());
+    assert_eq!(body["temperature"], 0);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+}
+
 #[tokio::test]
 async fn ollama_stream_and_usage() {
     let body="{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"message\":{\"content\":\" world\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":2}";
@@ -135,7 +280,7 @@ async fn ollama_stream_and_usage() {
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(t.answer, "hello world");
     assert_eq!(t.meta.as_ref().unwrap().usage.output_tokens, Some(2));
-    let sent = request.await.unwrap();
+    let (_, sent) = request.await.unwrap();
     assert_eq!(sent["think"], false);
 }
 #[tokio::test]

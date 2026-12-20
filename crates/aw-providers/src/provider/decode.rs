@@ -1,6 +1,7 @@
 //! Bounded decoders. Tools are buffered until an explicit complete response;
 //! streamed argument fragments are never execution notifications.
-use crate::{Error, Result};
+use super::continuation::MAX_REASONING;
+use crate::{config::ChatFormat, Error, Result};
 pub use aw_agent_core::completion::{CompletionMeta, Usage};
 use aw_agent_core::{
     tool::{MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_ROUND},
@@ -36,8 +37,21 @@ pub struct OpenAiDecoder {
     pub meta: CompletionMeta,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
+    ended: bool,
+    extended_finish: bool,
+    capture_reasoning: bool,
+    saw_reasoning: bool,
+    saw_text: bool,
+    reasoning: String,
 }
 impl OpenAiDecoder {
+    pub(super) fn for_chat(allow_tools: bool, format: ChatFormat) -> Self {
+        Self {
+            extended_finish: format == ChatFormat::ExtendedFinish,
+            capture_reasoning: allow_tools && format == ChatFormat::ReasoningContent,
+            ..Self::with_tools(allow_tools)
+        }
+    }
     pub fn with_tools(allow: bool) -> Self {
         Self {
             allow_tools: allow,
@@ -45,6 +59,9 @@ impl OpenAiDecoder {
         }
     }
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
+        if self.ended {
+            return Err(Error::Protocol("data after provider completion"));
+        }
         if data.trim() == "[DONE]" {
             if !self.calls.is_empty() && self.meta.finish_reason != "tool_calls" {
                 return Err(Error::Protocol(
@@ -54,6 +71,7 @@ impl OpenAiDecoder {
             if self.meta.finish_reason.is_empty() {
                 self.meta.finish_reason = "stop".into();
             }
+            self.ended = true;
             return Ok(Decoded {
                 text: None,
                 done: true,
@@ -82,6 +100,9 @@ impl OpenAiDecoder {
         let Some(choice) = choices.first() else {
             return Ok(Decoded::default());
         };
+        if !self.meta.finish_reason.is_empty() {
+            return Err(Error::Protocol("choice after Chat finish reason"));
+        }
         if choices.len() != 1
             || choice
                 .get("index")
@@ -93,6 +114,18 @@ impl OpenAiDecoder {
         let d = choice
             .get("delta")
             .ok_or(Error::Protocol("missing delta"))?;
+        if let Some(part) = d.get("reasoning_content").filter(|v| !v.is_null()) {
+            let part = part
+                .as_str()
+                .ok_or(Error::Protocol("invalid chat continuation delta"))?;
+            self.saw_reasoning |= !part.is_empty();
+            if self.capture_reasoning {
+                if self.reasoning.len().saturating_add(part.len()) > MAX_REASONING {
+                    return Err(Error::Limit("chat continuation exceeds 128 KiB"));
+                }
+                self.reasoning.push_str(part);
+            }
+        }
         if d.get("function_call").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("legacy function_call protocol unsupported"));
         }
@@ -137,16 +170,33 @@ impl OpenAiDecoder {
             if r == "tool_calls" && !self.allow_tools {
                 return Err(Error::Protocol("tools not enabled"));
             }
-            self.meta.finish_reason = reason(r).into();
+            self.meta.finish_reason = match r {
+                "model_context_window_exceeded" if self.extended_finish => "length",
+                "sensitive" if self.extended_finish => "content_filter",
+                _ => reason(r),
+            }
+            .into();
         }
-        Ok(Decoded {
-            text: text(d.get("content"))?,
-            done: false,
-        })
+        let text = text(d.get("content"))?;
+        self.saw_text |= text.as_deref().is_some_and(|value| !value.is_empty());
+        Ok(Decoded { text, done: false })
     }
     pub fn finish(self) -> Result<ModelReply> {
+        if !self.ended {
+            return Err(Error::Protocol(
+                "stream ended without its completion marker",
+            ));
+        }
+        if self.saw_reasoning && !self.saw_text && self.calls.is_empty() && self.meta.complete() {
+            return Err(Error::Protocol(
+                "Chat returned private reasoning without a visible answer",
+            ));
+        }
         let mut calls = Vec::new();
-        for (_, c) in self.calls {
+        for (index, c) in self.calls {
+            if index != calls.len() as u64 {
+                return Err(Error::Protocol("missing Chat tool-call fragment"));
+            }
             let arguments = serde_json::from_str(&c.arguments).map_err(|_| {
                 Error::Protocol("incomplete/malformed tool arguments; no execution")
             })?;
@@ -161,10 +211,12 @@ impl OpenAiDecoder {
         if self.meta.finish_reason == "tool_calls" && calls.is_empty() {
             return Err(Error::Protocol("tool finish without a call"));
         }
+        let provider_context =
+            (!calls.is_empty() && !self.reasoning.is_empty()).then_some(self.reasoning);
         Ok(ModelReply {
             meta: self.meta,
             tool_calls: calls,
-            provider_context: None,
+            provider_context,
         })
     }
 }
@@ -172,10 +224,12 @@ impl OpenAiDecoder {
 pub struct ResponsesDecoder {
     pub meta: CompletionMeta,
     pub(super) structured_answer: bool,
+    ended: bool,
     refused: bool,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
-    reasoning: Vec<Value>,
+    reasoning: String,
+    missing_continuation: bool,
 }
 
 fn message_refuses(item: &Value) -> bool {
@@ -185,6 +239,68 @@ fn message_refuses(item: &Value) -> bool {
 }
 
 impl ResponsesDecoder {
+    fn confirm_calls(&mut self, response: &Value) -> Result<()> {
+        // Some compatible streams omit the aggregate. When present,
+        // it must confirm every streamed tool, not replace it.
+        if let Some(output) = response.get("output") {
+            let items = output
+                .as_array()
+                .ok_or(Error::Protocol("invalid Responses output"))?;
+            let mut confirmed = 0;
+            for (index, item) in items.iter().enumerate() {
+                if item["type"] == "function_call" {
+                    if !self.calls.contains_key(&(index as u64)) {
+                        return Err(Error::Protocol("unannounced Responses function call"));
+                    }
+                    self.function_item(index as u64, item, true)?;
+                    confirmed += 1;
+                }
+            }
+            if confirmed != self.calls.len() {
+                return Err(Error::Protocol(
+                    "Responses completion omitted a streamed call",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn function_item(&mut self, index: u64, item: &Value, complete: bool) -> Result<()> {
+        if !self.allow_tools {
+            return Err(Error::Protocol("tools not enabled"));
+        }
+        if self.calls.len() >= MAX_TOOL_CALLS_PER_ROUND && !self.calls.contains_key(&index) {
+            return Err(Error::Limit("too many tool calls"));
+        }
+        let mut call = Fragments::default();
+        append(&mut call.id, item.get("call_id"), 128)?;
+        append(&mut call.name, item.get("name"), 128)?;
+        append(
+            &mut call.arguments,
+            item.get("arguments"),
+            MAX_TOOL_ARGUMENT_BYTES,
+        )?;
+        if complete
+            && (call.id.is_empty()
+                || call.name.is_empty()
+                || call.arguments.is_empty()
+                || item.get("status").is_some_and(|s| s != "completed"))
+        {
+            return Err(Error::Protocol("incomplete Responses function item"));
+        }
+        if let Some(old) = self.calls.get(&index) {
+            if !complete
+                || old.id != call.id
+                || old.name != call.name
+                || (!old.arguments.is_empty() && call.arguments != old.arguments)
+            {
+                return Err(Error::Protocol("conflicting Responses function items"));
+            }
+        }
+        self.calls.insert(index, call);
+        Ok(())
+    }
+
     pub fn with_tools(allow: bool) -> Self {
         Self {
             allow_tools: allow,
@@ -193,6 +309,9 @@ impl ResponsesDecoder {
     }
 
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
+        if self.ended {
+            return Err(Error::Protocol("data after provider completion"));
+        }
         if data.trim() == "[DONE]" {
             return Err(Error::Protocol(
                 "Responses stream ended without response.completed",
@@ -203,10 +322,21 @@ impl ResponsesDecoder {
         }
         let event: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
+        if event.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(Error::Protocol("Responses API error event (body withheld)"));
+        }
         let kind = event
             .get("type")
             .and_then(Value::as_str)
             .ok_or(Error::Protocol("Responses API event has no type"))?;
+        let output_index = || {
+            event
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .ok_or(Error::Protocol(
+                    "Responses function call has no output index",
+                ))
+        };
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
                 self.refused |= kind == "response.refusal.delta";
@@ -230,24 +360,8 @@ impl ResponsesDecoder {
                     return Err(Error::Protocol("Responses output item missing"));
                 };
                 self.refused |= self.structured_answer && message_refuses(item);
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    if !self.allow_tools {
-                        return Err(Error::Protocol("tools not enabled"));
-                    }
-                    let index = event.get("output_index").and_then(Value::as_u64).ok_or(
-                        Error::Protocol("Responses function call has no output index"),
-                    )?;
-                    if index >= MAX_TOOL_CALLS_PER_ROUND as u64 {
-                        return Err(Error::Limit("too many tool calls"));
-                    }
-                    let call = self.calls.entry(index).or_default();
-                    append(&mut call.id, item.get("call_id"), 128)?;
-                    append(&mut call.name, item.get("name"), 128)?;
-                    append(
-                        &mut call.arguments,
-                        item.get("arguments"),
-                        MAX_TOOL_ARGUMENT_BYTES,
-                    )?;
+                if item["type"] == "function_call" {
+                    self.function_item(output_index()?, item, false)?;
                 }
                 Ok(Decoded::default())
             }
@@ -255,10 +369,7 @@ impl ResponsesDecoder {
                 if !self.allow_tools {
                     return Err(Error::Protocol("tools not enabled"));
                 }
-                let index = event
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .ok_or(Error::Protocol("Responses tool delta has no output index"))?;
+                let index = output_index()?;
                 let call = self.calls.get_mut(&index).ok_or(Error::Protocol(
                     "Responses tool delta preceded its call item",
                 ))?;
@@ -272,25 +383,23 @@ impl ResponsesDecoder {
             "response.output_item.done" => {
                 if let Some(item) = event.get("item") {
                     self.refused |= self.structured_answer && message_refuses(item);
-                    if item.get("type").and_then(Value::as_str) == Some("reasoning") {
-                        let encoded = serde_json::to_vec(item)
+                    if item["type"] == "function_call" {
+                        self.function_item(output_index()?, item, true)?;
+                    } else if self.allow_tools && item["type"] == "reasoning" {
+                        if item["encrypted_content"].as_str().is_none_or(str::is_empty) {
+                            self.missing_continuation = true;
+                            return Ok(Decoded::default());
+                        }
+                        let encoded = serde_json::to_string(item)
                             .map_err(|_| Error::Protocol("invalid Responses reasoning item"))?;
-                        let existing: usize = self
-                            .reasoning
-                            .iter()
-                            .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
-                            .sum();
-                        if existing.saturating_add(encoded.len()) > 128 * 1024 {
+                        if self.reasoning.len() + encoded.len() + 2 > MAX_REASONING {
                             return Err(Error::Limit(
                                 "provider-private reasoning continuation exceeds 128 KiB",
                             ));
                         }
-                        if !item.get("encrypted_content").is_some_and(Value::is_string) {
-                            return Err(Error::Protocol(
-                                "stateless Responses reasoning item lacks encrypted continuation",
-                            ));
-                        }
-                        self.reasoning.push(item.clone());
+                        self.reasoning
+                            .push(if self.reasoning.is_empty() { '[' } else { ',' });
+                        self.reasoning.push_str(&encoded);
                     }
                 }
                 Ok(Decoded::default())
@@ -306,10 +415,12 @@ impl ResponsesDecoder {
                     if arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
                         return Err(Error::Limit("tool delta too large"));
                     }
-                    // Some servers stream all argument deltas and repeat the final
-                    // aggregate in .done. Prefer the explicit final aggregate.
-                    call.arguments.clear();
-                    call.arguments.push_str(arguments);
+                    // A repeated aggregate may complete an absent value, never replace a call.
+                    if call.arguments.is_empty() {
+                        call.arguments.push_str(arguments);
+                    } else if call.arguments != arguments {
+                        return Err(Error::Protocol("conflicting Responses function arguments"));
+                    }
                 }
                 Ok(Decoded::default())
             }
@@ -325,11 +436,11 @@ impl ResponsesDecoder {
                     self.meta.usage.output_tokens =
                         usage.get("output_tokens").and_then(Value::as_u64);
                 }
-                if self.structured_answer
-                    && (!response.is_object()
-                        || response
-                            .get("status")
-                            .is_some_and(|status| status != "completed" && status != "incomplete"))
+                if !response.is_object()
+                    || response.get("status").is_some_and(|status| {
+                        status != "completed" && !(self.structured_answer && status == "incomplete")
+                    })
+                    || response.get("error").is_some_and(|v| !v.is_null())
                 {
                     return Err(Error::Protocol(
                         "Responses terminal status is inconsistent with completion",
@@ -348,11 +459,15 @@ impl ResponsesDecoder {
                 } else if refused {
                     self.calls.clear();
                     "refusal".into()
-                } else if self.calls.is_empty() {
-                    "stop".into()
                 } else {
-                    "tool_calls".into()
+                    self.confirm_calls(response)?;
+                    if self.calls.is_empty() {
+                        "stop".into()
+                    } else {
+                        "tool_calls".into()
+                    }
                 };
+                self.ended = true;
                 Ok(Decoded {
                     text: None,
                     done: true,
@@ -372,6 +487,11 @@ impl ResponsesDecoder {
     }
 
     pub fn finish(self) -> Result<ModelReply> {
+        if !self.ended {
+            return Err(Error::Protocol(
+                "stream ended without its completion marker",
+            ));
+        }
         let mut calls = Vec::new();
         for (_, call) in self.calls {
             if call.id.is_empty() || call.name.is_empty() {
@@ -391,13 +511,17 @@ impl ResponsesDecoder {
         if self.meta.finish_reason == "tool_calls" && calls.is_empty() {
             return Err(Error::Protocol("tool finish without a call"));
         }
-        let provider_context = if self.reasoning.is_empty() {
+        if !calls.is_empty() && self.missing_continuation {
+            return Err(Error::Protocol(
+                "stateless Responses tool round lacks encrypted continuation",
+            ));
+        }
+        let provider_context = if self.reasoning.is_empty() || calls.is_empty() {
             None
         } else {
-            Some(
-                serde_json::to_string(&self.reasoning)
-                    .map_err(|_| Error::Protocol("cannot encode Responses continuation"))?,
-            )
+            let mut reasoning = self.reasoning;
+            reasoning.push(']');
+            Some(reasoning)
         };
         Ok(ModelReply {
             meta: self.meta,
@@ -438,6 +562,7 @@ pub struct OllamaDecoder {
     thinking: String,
     saw_thinking: bool,
     saw_visible_text: bool,
+    ended: bool,
     nonce: u64,
 }
 impl Default for OllamaDecoder {
@@ -449,6 +574,7 @@ impl Default for OllamaDecoder {
             thinking: String::new(),
             saw_thinking: false,
             saw_visible_text: false,
+            ended: false,
             nonce: OLLAMA_INVOCATION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -461,6 +587,9 @@ impl OllamaDecoder {
         }
     }
     pub fn line(&mut self, line: &str) -> Result<Decoded> {
+        if self.ended {
+            return Err(Error::Protocol("data after Ollama completion"));
+        }
         if line.trim().is_empty() {
             return Ok(Decoded::default());
         }
@@ -518,7 +647,7 @@ impl OllamaDecoder {
             append(
                 &mut self.thinking,
                 m.and_then(|v| v.get("thinking")),
-                128 * 1024,
+                MAX_REASONING,
             )?;
         }
         let visible = text(m.and_then(|v| v.get("content")))?;
@@ -526,6 +655,7 @@ impl OllamaDecoder {
             self.saw_visible_text = true;
         }
         if done {
+            self.ended = true;
             self.meta.finish_reason = reason(
                 o.get("done_reason")
                     .and_then(Value::as_str)
@@ -541,6 +671,14 @@ impl OllamaDecoder {
         })
     }
     pub fn finish(self) -> Result<ModelReply> {
+        if !self.ended {
+            return Err(Error::Protocol("Ollama stream ended without completion"));
+        }
+        if !self.calls.is_empty()
+            && !matches!(self.meta.finish_reason.as_str(), "stop" | "tool_calls")
+        {
+            return Err(Error::Protocol("incomplete Ollama tool round"));
+        }
         if self.calls.is_empty() && self.saw_thinking && !self.saw_visible_text {
             return Err(Error::Protocol(
                 "Ollama returned private reasoning without a visible answer; ordinary aw turns request think=false",
@@ -548,12 +686,9 @@ impl OllamaDecoder {
         }
         Ok(ModelReply {
             meta: self.meta,
+            provider_context: (!self.calls.is_empty() && !self.thinking.is_empty())
+                .then_some(self.thinking),
             tool_calls: self.calls,
-            provider_context: if self.thinking.is_empty() {
-                None
-            } else {
-                Some(self.thinking)
-            },
         })
     }
 }
@@ -632,10 +767,38 @@ mod tests {
     fn responses_incomplete_is_not_success() {
         let mut decoder = ResponsesDecoder::with_tools(false);
         assert!(decoder
+            .event(r#"{"type":"response.completed","response":{"status":"failed"}}"#)
+            .is_err());
+        assert!(decoder
             .event(
                 r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#
             )
             .is_err());
+    }
+
+    #[test]
+    fn completed_function_items_still_require_terminal_success() {
+        let done = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}}"#;
+        assert!(ResponsesDecoder::default().event(done).is_err());
+        let mut truncated = ResponsesDecoder::with_tools(true);
+        assert!(!truncated.event(done).unwrap().done);
+        assert!(truncated.finish().is_err());
+        let mut conflict = ResponsesDecoder::with_tools(true);
+        conflict.event(done).unwrap();
+        assert!(conflict.event(&done.replace("c1", "different")).is_err());
+        let mut dropped = ResponsesDecoder::with_tools(true);
+        dropped.event(done).unwrap();
+        assert!(dropped
+            .event(r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#)
+            .is_err());
+        let mut decoder = ResponsesDecoder::with_tools(true);
+        decoder.event(done).unwrap();
+        decoder
+            .event(r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}]}}"#)
+            .unwrap();
+        let reply = decoder.finish().unwrap();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "c1");
     }
 
     #[test]
@@ -708,11 +871,14 @@ mod tests {
     }
     #[test]
     fn reasoning_is_not_output() {
-        assert!(OpenAiDecoder::default()
+        let mut decoder = OpenAiDecoder::default();
+        assert!(decoder
             .event(r#"{"choices":[{"delta":{"reasoning_content":"private"}}]}"#)
             .unwrap()
             .text
             .is_none());
+        decoder.event("[DONE]").unwrap();
+        assert!(decoder.finish().is_err());
     }
     #[test]
     fn ollama_final_usage() {
@@ -781,6 +947,19 @@ mod tool_tests {
         d.event(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]}).to_string()).unwrap();
         assert!(d.event("[DONE]").is_err());
     }
+    #[test]
+    fn contradictory_or_truncated_tool_streams_never_release_calls() {
+        let mut chat = OpenAiDecoder::with_tools(true);
+        chat.event(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#)
+            .unwrap();
+        assert!(chat.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#).is_err());
+        for done in [false, true] {
+            let mut ollama = OllamaDecoder::with_tools(true);
+            ollama.line(&json!({"message":{"tool_calls":[{"function":{"name":"read","arguments":{}}}]},"done":done,"done_reason":"length"}).to_string()).unwrap();
+            assert!(ollama.finish().is_err());
+        }
+    }
+
     #[test]
     fn tool_call_cap_is_enforced() {
         let mut d = OpenAiDecoder::with_tools(true);

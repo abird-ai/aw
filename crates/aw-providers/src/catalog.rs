@@ -704,6 +704,11 @@ impl View {
                 models.insert(item.id.clone(), item.clone());
             }
         }
+        if !profile.supports_tools() {
+            for model in models.values_mut() {
+                model.supports_tools = Some(false);
+            }
+        }
         // A local override is descriptive only; never makes a model available
         // to an account, and never grants permission to run a discovered ID.
         for (id, price) in prices {
@@ -727,6 +732,9 @@ impl Cache {
         View::merge(profile, snapshot.as_ref(), &prices, now()?)
     }
     pub async fn refresh(&self, profile: &Profile) -> Result<View> {
+        if profile.adapter().catalog == crate::config::CatalogRoute::Manual {
+            return Err(Error::Unavailable("configure deployment names explicitly"));
+        }
         let secret = credential(profile)?;
         let models = crate::discovery::fetch_catalog(profile, &secret).await?;
         let saved = self.store_with_selected_key(profile, models, now()?, &secret)?;

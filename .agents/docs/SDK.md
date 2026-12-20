@@ -1480,6 +1480,47 @@ Return the projection to the Agent. The callback describes a proposal. Admission
 
 The example compares the admitted items with the messages the fixture provider received. One Turn selects the same status note twice, once as a seven-byte heading and once in full. Only the shortened occurrence records `prefix_bytes` for that note. Both carry its original source references. The application keeps its own discard reasons. A later reader of the Turn sees the admitted evidence. Run `cargo run --locked --offline -p aw-context-example --example recent_pinned`. [Example source](../../examples/sdk-context/examples/recent_pinned.rs)
 
+## Choose an HTTP adapter
+
+```rust
+use aw_providers::{config::{Preset, Profile, ProviderKind}, LazyHttpProvider};
+use std::time::Duration;
+
+let profile = Preset::named("moonshot-anthropic").unwrap().profile();
+assert!(profile.supports_tools()); // wire capability, not a grant
+let http = LazyHttpProvider::new(profile, Duration::from_secs(60))?;
+
+let local = Profile::for_endpoint(ProviderKind::Openai, "http://127.0.0.1:8080/v1");
+assert!(local.api_key_env.is_none());
+```
+
+A profile is a connection, not a singleton per provider or model:
+
+```rust
+use aw_providers::config::{FileConfig, Profile, ProviderKind};
+
+let mut file = FileConfig::default();
+for (name, port) in [("desk", 11434), ("lab", 11435)] {
+    let url = format!("http://127.0.0.1:{port}");
+    let mut profile = Profile::for_endpoint(ProviderKind::Ollama, url);
+    profile.model = Some("shared".into());
+    file.add_connection(name, profile)?;
+}
+let lab = file.connection("lab").unwrap();
+assert_eq!(lab.base_url, "http://127.0.0.1:11435");
+```
+
+`add_connection` validates and inserts in memory. It rejects duplicate saved
+names; it does not persist, select a default or grant access. `connection`
+and `connections` resolve saved names ahead of built-ins, offline.
+Use `ProviderKind::Openai` for llama.cpp or `ProviderKind::OpenaiText`
+for ZeroGravity's deterministic text listener, independent of port.
+
+`Preset::profile` includes the preset's key reference, if any; `Profile::for_endpoint` selects none.
+Neither reads credentials nor discovers models. Inspect `profile.adapter()` for
+protocol, catalog, prompt and tool constraints. Bind accounts and tools separately.
+See [provider routes](../../crates/aw-providers/README.md#extend-a-route).
+
 ## Pin the Provider behind a native Route
 
 A native Extension can stage a local adapter with `stage.provider(id, version, Arc::new(adapter))`. Publication does not add an account. A definition snapshot lists names and pins; only the trusted `ExtensionRegistry` owner can call `bind_provider(&handle, &accounts, descriptor)`. Binding uses the existing `ProviderAccounts::register_versioned` checks; selecting an Actor, account and model is still separate. Revoking an account invalidates its selections, not the definition. See the [local SDK consumer](../../examples/sdk-host/src/main.rs).
