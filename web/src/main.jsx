@@ -1332,6 +1332,7 @@ function Settings(props) {
   const [draft, setDraft] = createSignal({
     name: "",
     kind: "ollama",
+    dialect: "",
     base_url: "http://127.0.0.1:11434",
     default_model: "",
     models: "",
@@ -1347,6 +1348,40 @@ function Settings(props) {
     state()?.profiles?.find(profile => profile.name === selected()) || null
   );
   const oauthSelected = createMemo(() => Boolean(selectedProfile()?.profile?.oauth_connector));
+  const dialects = createMemo(() =>
+    state()?.dialects?.find(([kind]) => kind === draft().kind)?.[1] || []
+  );
+  const [inspection, setInspection] = createSignal(null);
+  const savedModel = createMemo(() => {
+    const entry = selectedProfile();
+    const p = entry?.profile;
+    const d = draft();
+    return entry?.local && entry.name === d.name && entry.dialect === d.dialect &&
+      p.kind === d.kind && p.base_url === d.base_url && p.model === d.default_model &&
+      (p.api_key_env || "") === d.api_key_env ? entry : null;
+  });
+  const modelDetail = () => savedModel() && inspection()?.entry === savedModel() ? inspection().detail : null;
+  const modelCaps = () => modelDetail()?.projected || savedModel()?.local.capabilities;
+  const capability = value => value == null ? "unknown" : value ? "yes" : "no";
+
+  async function inspectModel() {
+    const entry = savedModel();
+    if (!entry) return;
+    setError("");
+    setInspection({ entry });
+    try {
+      const detail = await api("/api/settings/model", { name: entry.name });
+      if (savedModel() !== entry) return;
+      if (detail.info.id !== entry.profile.model || detail.local.dialect !== entry.dialect ||
+          detail.local.protocol !== entry.local.protocol) {
+        setError("The saved selection changed. Reopen Settings to inspect it.");
+        return;
+      }
+      setInspection({ entry, detail });
+    } catch (e) {
+      if (savedModel() === entry) setError(e.message);
+    }
+  }
   let chatPoll;
 
   onCleanup(() => {
@@ -1452,6 +1487,7 @@ function Settings(props) {
     setDraft({
       name: entry.name,
       kind: p.kind,
+      dialect: entry.dialect,
       base_url: p.base_url,
       default_model: p.model || "",
       models: (p.models || []).join("\n"),
@@ -1463,26 +1499,27 @@ function Settings(props) {
 
   function changeDestination(kind, base_url) {
     setDraft({
-      ...draft(), kind, base_url, api_key_env: "", allow_insecure_http: false,
+      ...draft(), kind, base_url, dialect: kind === draft().kind ? draft().dialect : "",
+      api_key_env: "", allow_insecure_http: false,
       default_model: "", models: "",
     });
   }
 
   function anotherConnection() {
-    // Reuse only the API and address. Models and credentials need a fresh choice.
-    const { name, kind, base_url } = draft();
+    // Models and credentials need a fresh choice.
+    const { name, kind, dialect, base_url } = draft();
     const taken = new Set(state().profiles.map(profile => profile.name));
     let suffix = 2;
     while (taken.has(name + "-" + suffix)) suffix++;
-    customProfile(kind, name + "-" + suffix, base_url);
+    customProfile(kind, name + "-" + suffix, base_url, dialect);
     connectionName?.select();
   }
 
-  function customProfile(kind, name, base_url = "") {
+  function customProfile(kind, name, base_url = "", dialect = "") {
     setSelected("");
     setError("");
     setDraft({
-      name, kind, base_url, default_model: "", models: "", api_key_env: "",
+      name, kind, dialect, base_url, default_model: "", models: "", api_key_env: "",
       allow_insecure_http: false, make_default: !state()?.default_profile,
     });
   }
@@ -1493,6 +1530,7 @@ function Settings(props) {
     try {
       const body = {
         ...draft(),
+        dialect: draft().dialect || null,
         create_only: selected() !== draft().name || Boolean(selectedProfile()?.builtin),
         default_model: draft().default_model.trim() || null,
         models: draft().models.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
@@ -1739,7 +1777,7 @@ function Settings(props) {
               <Show when={selectedProfile()}>
                 <div class="row">
                   <button class="quiet" type="button" onClick={anotherConnection}>Add another connection</button>
-                  <span class="settings-note">Reuse the API and address with a separate name, models and key.</span>
+                  <span class="settings-note">Reuse the API, dialect and address with a separate name, models and key.</span>
                 </div>
               </Show>
               <div class="settings-grid">
@@ -1755,10 +1793,23 @@ function Settings(props) {
                     <option value="gemini">Google Gemini</option>
                     <option value="azure">Azure OpenAI</option>
                     <option value="openai">Chat Completions</option>
-                    <option value="openai-text">Chat Completions · deterministic text only</option>
+                    <Show when={draft().kind === "openai-text"}>
+                      <option value="openai-text">Chat Completions · deterministic text only</option>
+                    </Show>
                     <option value="openai-responses">Responses API</option>
                   </select>
                 </label>
+                <Show when={dialects().length > 1}>
+                  <label class="field settings-wide">
+                    <span>Request dialect</span>
+                    <select aria-describedby="dialect-hint" value={draft().dialect}
+                      onChange={event => setDraft({ ...draft(), dialect: event.currentTarget.value })}>
+                      <Show when={!draft().dialect}><option value="">Use the endpoint default</option></Show>
+                      <For each={dialects()}>{value => <option value={value} selected={value === draft().dialect}>{value}</option>}</For>
+                    </select>
+                    <small id="dialect-hint" class="settings-note">Controls request formatting, not authentication or discovery. Set native options in config.toml.</small>
+                  </label>
+                </Show>
                 <label class="field settings-wide">
                   <span>{draft().kind === "azure" ? "Resource origin" : "Base URL"}</span>
                   <input type="url" required value={draft().base_url} onInput={event => changeDestination(draft().kind, event.currentTarget.value)}
@@ -1780,6 +1831,21 @@ function Settings(props) {
                   <input autocapitalize="none" spellcheck={false} value={draft().api_key_env} onInput={event => setDraft({ ...draft(), api_key_env: event.currentTarget.value })} placeholder="Secret value is never saved here" />
                 </label>
               </div>
+              <Show when={savedModel()}>
+                <div class="context-card">
+                  <strong>{savedModel().profile.model} · {savedModel().local.protocol} / {savedModel().dialect}</strong>
+                  <p class="settings-note" aria-live="polite">
+                    {modelDetail() ? "Projected" : "Local"} · context {modelCaps().context_tokens ?? "unknown"} · tools {capability(modelCaps().tools)} · thinking {capability(modelCaps().thinking)}
+                    {" · "}image {capability(modelCaps().image_input)} · audio {capability(modelCaps().audio_input)} · video {capability(modelCaps().video_input)}
+                    <Show when={modelDetail()}>{detail => <>
+                      <br />{detail().info.origin.replaceAll("_", " ")} · {detail().fresh == null ? "no discovery observation" : detail().fresh ? "fresh cache" : "stale cache"}
+                      {" · "}{detail().pricing ? detail().pricing.origin.replaceAll("_", " ") + " rates" : "fixed token rates unknown"}
+                    </>}</Show>
+                  </p>
+                  <button type="button" class="quiet" onClick={inspectModel} aria-describedby="model-cache-hint">Inspect cached model</button>
+                  <small id="model-cache-hint" class="settings-note"> Local key verification only. No network request or model switch.</small>
+                </div>
+              </Show>
               <div class="row">
                 <label><input type="checkbox" checked={draft().make_default} onChange={event => setDraft({ ...draft(), make_default: event.currentTarget.checked })} /> Make default</label>
                 <label><input type="checkbox" checked={draft().allow_insecure_http} onChange={event => setDraft({ ...draft(), allow_insecure_http: event.currentTarget.checked })} /> Allow non-loopback HTTP</label>

@@ -89,9 +89,16 @@ settings such as custom CA and token limits. Azure OpenAI uses a resource
 origin and deployment name. [Profiles and limits](../../crates/aw-providers/README.md#choose-a-provider).
 
 For a second server or account, select a profile and click **Add another connection**.
-Only the API and address carry over. Give it a distinct name, confirm the
+Only the API, dialect and address carry over. Give it a distinct name, confirm the
 inference URL and choose its model and optional key reference. Leave the
 default unchecked to keep your current selection. See [runtime URLs and limits](../../crates/aw-providers/README.md#connect-local-runtimes).
+
+**Request dialect** controls wire behavior independently of credentials.
+For a saved HTTP profile with a default model, review the local limits or
+choose **Inspect cached model** to include matching observations and rate
+source. This may verify the selected key locally. It does not refresh the
+catalog or change an active Agent. Use [the model CLI](CLI.md) for explicit
+refresh and serving variants.
 
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
