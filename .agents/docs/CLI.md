@@ -555,6 +555,22 @@ This phase deliberately admits project files only in the local single-user Agent
 Canonical options, full and JSONL-minimal unless noted:
 
 - --provider-pre-dispatch-retries 0..2 (default 0), only trusted positive no-request-dispatch before any bytes; ordinary HTTP failures and partial streams never auto-retry.
+- `/compaction` shows the current method, default, revision and installed
+  choices. Use `/compaction recent`, `/compaction off` or `/compaction default`
+  between Turns. `--context-compact-method METHOD` starts with a Session
+  override. These controls are local to the running Agent and its selected
+  provider/model. They neither rewrite the profile nor invoke a model.
+- To set a profile default, add `compaction = { method = "recent", keep_recent = 8 }`
+  under `[profiles.NAME]`. Recent keeps whole completed Turns **in the request**;
+  off uses the full active history. Neither erases Turns nor undoes a saved
+  checkpoint. Without configuration, JSONL keeps its summary policy; other
+  stores make no automatic cut. `--context-compact-mode off` permits only off.
+- `summary` requires JSONL. To offer `in-band`, set a positive
+  `compaction.compact_threshold` on a non-OAuth encrypted Responses profile
+  and use a scoped Session journal. It uses the next ordinary request, not
+  a separate summary call. Unsupported choices fail without fallback.
+  [Standalone paid compaction](SDK.md#compact-a-live-responses-session)
+  needs a native owner journal. No remote control or durable override.
 - --context-compact-mode ask|off|auto (default ask), --context-keep-recent 16 (1..64), --context-trigger-turns 64 (2..256), --context-known-window-bytes optional, --context-auto-spend off by default. Auto requires both trusted known context metadata and explicit paid consent; otherwise asks. No auto if unresolved effects.
 - --context-compact-now explicitly runs one paid, tool-free summary+append-only JSONL CAS for an already-bound exact provider/owner, then exits; in minimal interactive mode /compact does the same. Previous raw turns remain immutable in the JSONL Session log. Full SQLite uses the pre-existing explicit context prepare/generate/apply workflow (not this JSONL shortcut). After crash, a completed saved summary can apply without any second paid model request.
 
@@ -734,6 +750,42 @@ A built-in `anthropic` profile selects the native Anthropic Messages API. Provid
 
 The built-in `gemini` profile uses Google AI Studio `GEMINI_API_KEY` as an explicitly named environment key reference; full-build `aw provider-account create --provider-kind gemini` may instead use the existing versioned SecretStore. Use `aw --provider-profile gemini --model-id gemini-3.8-flash --output-print "Hello"` to call native `/v1beta/models/<model>:streamGenerateContent?alt=sse` with `x-goog-api-key` (never Bearer or URL key). Deliberate `--provider-base-url` changes clear a default key reference: provide `--auth-api-key-env GEMINI_API_KEY` again only after confirming the new destination. The first-run wizard offers Gemini API (Google). Tool outputs require explicit current `--tools-mode` and optional `--tools-allow`; signed Gemini function-call continuation is deliberately not stored in ordinary Session JSONL. Only GenerateContent native text/tool interaction is implemented; model-dependent legacy budgets, Interactions API, Vertex credentials, production account compatibility and billing are outside R3b.
 
+### Model policy and discovery scopes
+
+**No policy is required.** Use your provider as usual. To set one personal
+preference, add `model_policy.user.all.defaults.max_tokens = 2048` at the
+top of your [config file](../../examples/config.toml), before any tables.
+For a one-off change use `--model-max-tokens 1024` or `--model-policy` below.
+
+The [resolver](../../crates/aw-providers/README.md#layer-model-settings)
+uses the current principal and exact working directory. SQLite also
+resolves the selected Domain and Workspace to IDs. Model inspection accepts
+`--model-organization ID`, `--model-workspace ID` and `--model-project DIR`
+to preview a scope without activating it or granting membership.
+
+```sh
+aw model list --provider-profile work --model-policy '{"include":["writer"]}'
+aw model show writer --provider-profile work --model-workspace ID --output-json
+aw --provider-profile work --model-policy '{"max_tokens":1024}'
+```
+
+In the local Agent:
+
+- `/models` lists in-scope candidates offline. `/models refresh` explicitly
+  requests this provider's catalog, if supported and allowed.
+- `/model-policy` and `aw model show` explain sources, limits, permitted
+  writers and inactive personal preferences. Saved preferences are not
+  deleted when unavailable; an explicit disallowed override fails.
+- `/model-policy {"temperature":0.2}` **replaces** the live override.
+  For just one model use `/model-policy {"models":{"writer":{"temperature":0.2}}}`.
+  Use either settings shorthand or a complete policy, not a mixture.
+  `/model-policy default` clears the override and restores inherited values.
+  `/think` edits the current model's Session preference. Use `/model` to
+  explicitly select a different model.
+- Changes do not spend, rewrite the profile or edit a frozen harness.
+  A local runtime rebuild keeps public history, not private continuation
+  items. Overrides end with this Session. No remote RPC policy editor.
+
 ### R4 shared provider/model catalog (2026-10-09)
 
 Both std full and std JSONL-minimal builds expose the same typed aw model namespace:
@@ -742,13 +794,60 @@ Both std full and std JSONL-minimal builds expose the same typed aw model namesp
 aw model list --provider-profile gemini               # offline; no API call
 aw model show gemini-3.8-flash --provider-profile gemini
 aw model refresh --provider-profile anthropic         # explicit network
+aw model endpoints AUTHOR/MODEL --provider-profile openrouter --output-json  # public variants
 aw model list --provider-profile gemini --model-refresh      # explicit network
 aw model price set gemini-3.8-flash --provider-profile gemini --model-input-usd-per-mtok 0.5 --model-output-usd-per-mtok 3
-aw model price estimate gemini-3.8-flash --provider-profile gemini --model-input-tokens 1000 --model-output-tokens 1000 --output-json
+aw model price estimate gemini-3.8-flash --provider-profile gemini --model-input-tokens 1000 --model-output-tokens 1000 --model-reported-usd 0.0036 --output-json
 aw model price remove gemini-3.8-flash --provider-profile gemini
 ```
 
-Bundled reference IDs are informational and only shown on their official built-in endpoints. Configured models, discovered model metadata and user-priced overrides have explicit source labels. Listing a model does not authorize account/model execution or verify model availability, price, quota or invoice. Provider discovery is bounded and accepts no model-provider fallback: Anthropic after_id, Gemini pageToken, and OpenAI/Ollama native endpoints share one cache source with first-run onboarding. A fresh cache expires after 24h; stale/offline catalog remains readable, only explicit refresh initiates network. Metadata and user price cache files are private, salt-credential-scoped, endpoint-bound and atomically written. Changed/missing selected API keys cannot inherit cached models or rates; no unsalted API-key hash or raw credential is persisted. Full OAuth plan discovery remains through its separate supported account authority. No background polling or hidden key refresh occurs.
+- [Dialects and native options](../../crates/aw-providers/README.md#choose-a-request-dialect)
+  are connection settings. Use `model_options."<id>"` for exact overrides.
+  When overriding the provider URL to a different destination, select
+  `--model-id` and any required key reference again. Settings shows the
+  saved default model's local limits; **Inspect cached
+  model** verifies matching local metadata without contacting the provider.
+- `model show --output-json` exposes `selection.info` (source facts),
+  `local` (request settings and local ceilings), `projected` (corrected
+  capabilities under ceilings), `policy_sources`, `pricing`, `fetched_at` and
+  `fresh` (null without a discovery observation). Model cache v2 uses
+  a separate file. Refresh explicitly; old prices keep their scope.
+- `model endpoints` is an independent public lookup, not part of refresh.
+  It accepts one OpenRouter author/model, sends no inference key, and
+  neither caches nor selects the advertised serving variants.
+
+`--model-price-scope connection` (default) writes only the selected name.
+Lookup: named override → shared endpoint override → reported model rate.
+Each rate replaces the whole card; a missing cache price is not borrowed.
+Existing overrides keep their original endpoint and credential scope.
+Use `--model-price-scope endpoint` to inspect or change that layer across
+names. Removing a named override reveals lower layers, not necessarily
+an unknown price. Renaming a connection does not move its rates.
+
+For `model price estimate`, supply **disjoint** quantities for one request:
+
+- Exclude reads, writes and reasoning from ordinary input/output. Supply
+  `--model-cache-read-tokens`, `--model-cache-write-tokens`,
+  `--model-cache-write-1h-tokens` (additional, not part of ordinary writes)
+  and `--model-reasoning-tokens` separately. Use `--model-input-images`
+  for a count of images, not image tokens, and `--model-web-searches`
+  for billed searches, not tool calls. Optional counts default to zero.
+- The example above estimates 3,500 microUSD at the supplied rates.
+  `--model-reported-usd` is a caller-supplied amount, not an invoice lookup.
+  The signed difference (supplied minus estimated) is the decimal string
+  `comparison.reported_minus_estimated_pico_usd` in trillionths of USD.
+- Inspect `coverage.lines`, `coverage.gaps` and `coverage.subtotal_pico_usd`.
+  Missing or inapplicable prices, stale discovery and unsupported terms
+  leave `estimated_micro_usd` and `comparison` null. Explicit zero is valid.
+  Conditional prices use the current evaluation time, not a historical bill.
+
+[Per-connection and per-model declarations](../../examples/config.toml)
+constrain tools, prompt modalities and explicit requests for active thinking.
+Context limits are descriptive. Editing a declaration cannot grant a model,
+enable a missing encoder or make the provider accept a request. A cached
+claim is informational; it does not change an active Agent.
+
+Bundled reference IDs are informational and only shown on their official built-in endpoints. Configured models, discovered model metadata and user-priced overrides have explicit source labels. Listing a model does not authorize account/model execution or verify model availability, price, quota or invoice. Provider discovery is bounded and accepts no model-provider fallback: Anthropic after_id, Gemini pageToken, and OpenAI/Ollama native endpoints share one cache source with first-run onboarding. A fresh cache expires after 24h; stale/offline catalog remains readable, only explicit refresh updates the model cache. Metadata and user price cache files are private, salt-credential-scoped, endpoint-bound and atomically written. Changed/missing selected API keys cannot inherit cached models or rates; no unsalted API-key hash or raw credential is persisted. Full OAuth plan discovery remains through its separate supported account authority. No background polling or hidden key refresh occurs.
 
 ### R5a explicit MCP tools (2026-10-09)
 

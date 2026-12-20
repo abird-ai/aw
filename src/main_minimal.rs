@@ -99,6 +99,9 @@ struct Cli {
     #[arg(long = "skill", value_name = "NAME[=PATH]")]
     #[arg(help_heading = "Provider & model")]
     skills: Vec<skills::SkillSpec>,
+    /// Override this Session's typed model policy without changing the saved provider.
+    #[arg(long = "model-policy", value_name = "JSON", help_heading = "Provider & model")]
+    model_policy: Option<String>,
     /// Provider output-token limit override.
     #[arg(long)]
     #[arg(help_heading = "Provider & model")]
@@ -198,6 +201,9 @@ struct Cli {
     #[cfg(feature = "jsonl")]
     #[arg(long, help_heading = "Sessions & context")]
     list_sessions: bool,
+    /// Override this Session's provider default without running a summary.
+    #[arg(long, value_parser = ["default","off","recent","summary","in-band"], help_heading = "Context & compaction")]
+    context_compact_method: Option<String>,
     /// Context compaction policy. Ask (default) never spends silently.
     #[cfg(feature = "jsonl")]
     #[arg(long = "context-compact-mode", default_value = "ask", value_parser = ["off","ask","auto"], help_heading = "Sessions & context")]
@@ -269,6 +275,7 @@ struct Host {
     resources: resource_cli_args::ResourcesArgs,
     resource_config_path: Option<PathBuf>,
     provider_pre_dispatch_retries: u8,
+    initial_compaction: Option<String>,
     #[cfg(feature = "jsonl")]
     compaction_policy: aw_agent_core::CompactionPolicy,
 }
@@ -356,7 +363,14 @@ impl Host {
                 "inspect and acknowledge uncertain effects before switching Sessions",
             ));
         }
+        let previous = self.settings.profile.clone();
+        let pending = self.initial_compaction.clone();
         let outcome = (|| {
+            if self.sessions.as_ref().and_then(|s| s.current_id()).is_some() {
+                old_agent.check_profile_change()?;
+                self.settings.profile = previous.with_session_policy(None)?;
+                self.initial_compaction = None;
+            }
             // Agent identity is immutable for one live instance. A Session
             // switch therefore rebuilds the configured host and binds the
             // fresh Agent to the selected authoritative Session/branch.
@@ -372,6 +386,8 @@ impl Host {
                 .map(|_| ())
         })();
         if outcome.is_err() {
+            self.settings.profile = previous;
+            self.initial_compaction = pending;
             self.agent = Some(old_agent);
         }
         outcome
@@ -382,15 +398,16 @@ impl Host {
         if self.sessions.is_some() {
             return self.switch_session(minimal_sessions::Selection::New);
         }
-        if let Some(agent) = &mut self.agent {
-            agent.reset()?;
-        }
-        Ok(())
+        self.reset_memory_session()
     }
 
     fn change_model(&mut self, model: &str) -> Result<()> {
-        config::validate_model(model)?;
-        let previous = self.settings.profile.model.replace(model.into());
+        let mut next = self.settings.profile.clone();
+        next.model = Some(model.into());
+        self.install_runtime_profile(next)
+    }
+
+    fn rebuild_agent_for_runtime_profile(&mut self) -> Result<()> {
         let old_agent = self.agent.take();
         let history = old_agent.as_ref().map(Agent::history_state);
         let outcome = (|| {
@@ -408,7 +425,6 @@ impl Host {
             Ok(())
         })();
         if outcome.is_err() {
-            self.settings.profile.model = previous;
             self.agent = old_agent;
         }
         outcome
@@ -439,35 +455,7 @@ impl Host {
         Ok(())
     }
 
-    fn set_reasoning_effort(&mut self, effort: config::ReasoningEffort) -> Result<()> {
-        let previous_effort = self.settings.profile.reasoning_effort;
-        let previous_think = self.settings.profile.think;
-        let old_agent = self.agent.take();
-        let history = old_agent.as_ref().map(Agent::history_state);
-        self.settings.profile.reasoning_effort = Some(effort);
-        self.settings.profile.think = None;
-        let outcome = (|| {
-            self.settings.profile.validate()?;
-            self.rebuild()?;
-            if let (Some(history), Some(agent)) = (history, self.agent.as_mut()) {
-                #[cfg(feature = "jsonl")]
-                if let Some(sessions) = &self.sessions {
-                    sessions.restore_current(agent, &self.settings, &self.context, &self.tools)?;
-                } else {
-                    agent.load_history(history, None)?;
-                }
-                #[cfg(not(feature = "jsonl"))]
-                agent.load_history(history, None)?;
-            }
-            Ok(())
-        })();
-        if outcome.is_err() {
-            self.settings.profile.reasoning_effort = previous_effort;
-            self.settings.profile.think = previous_think;
-            self.agent = old_agent;
-        }
-        outcome
-    }
+
 
     fn apply_ui(&mut self, ui: config::UiConfig) -> Result<()> {
         self.ui = ui.clone();
@@ -504,9 +492,22 @@ impl Host {
         Ok(())
     }
 
+    fn configure_compaction(&mut self, command: compaction_cli::Command<'_>) -> Result<()> {
+        #[cfg(feature = "jsonl")]
+        self.ensure_session()?;
+        #[cfg(feature = "jsonl")]
+        let (policy, jsonl) = (&self.compaction_policy, self.sessions.is_some());
+        #[cfg(not(feature = "jsonl"))]
+        let (policy, jsonl) = (&aw_agent_core::CompactionPolicy::default(), false);
+        compaction_cli::configure(
+            self.agent.as_mut(), &self.settings.profile, policy, jsonl,
+            &mut self.initial_compaction, command,
+        )
+    }
+
     #[cfg(feature = "jsonl")]
     fn compact(&mut self) -> Result<usize> {
-        self.ensure_session()?;
+        self.configure_compaction(compaction_cli::Command::Ensure)?;
         let manager=self.sessions.as_mut().ok_or(Error::Denied(
             "compaction needs a current durable JSONL Session; --state-memory-only is incompatible",
         ))?;
@@ -520,6 +521,9 @@ impl Host {
     #[cfg(feature = "jsonl")]
     fn maybe_compact(&mut self) -> Result<()> {
         let Some(agent)=self.agent.as_ref() else {return Ok(());};
+        if self.sessions.is_none() || !agent.summary_enabled(&agent.default_selection()?)? {
+            return Ok(());
+        }
         let decision=self.compaction_policy.decision(&agent.history_state())?;
         match decision {
             aw_agent_core::CompactionDecision::AutoAllowed => {
@@ -554,11 +558,9 @@ impl Host {
     ) -> Result<aw::conversation::Turn> {
         self.verify_project()?;
         let text = self.resources.render_prompt(self.project.as_ref(), &text)?;
+        self.configure_compaction(compaction_cli::Command::Ensure)?;
         #[cfg(feature = "jsonl")]
-        {
-            self.ensure_session()?;
-            self.maybe_compact()?;
-        }
+        self.maybe_compact()?;
         let agent = self
             .agent
             .as_mut()
@@ -887,6 +889,9 @@ fn run() -> Result<u8> {
         .as_deref()
         .unwrap_or(Path::new("."));
     let context = aw::context::ExecutionContext::capture(working_directory)?;
+    file_config.model_scope.project = Some(context.working_directory.clone());
+    file_config.model_scope.user = Some(aw::PrincipalId::new(aw_platform::local_principal()?)?);
+    profiles = file_config.connections();
     let project = args.resources.admit(&file_config, &context.working_directory)?;
 
     let mut profile_name = args
@@ -907,10 +912,15 @@ fn run() -> Result<u8> {
     if let Some(model) = &args.model {
         profile.model = Some(model.clone());
     }
-    if let Some(max_tokens) = args.max_tokens {
-        profile.max_tokens = Some(max_tokens);
-    }
     profile.allow_insecure_http |= args.allow_insecure_http;
+    #[cfg(feature = "jsonl")]
+    let resuming = args.session.is_some() || args.resume;
+    #[cfg(not(feature = "jsonl"))]
+    let resuming = false;
+    model_cli::apply_startup(
+        &mut profile, args.model_policy.as_deref(), args.max_tokens,
+        args.model.is_none() && !resuming,
+    )?;
     profile.validate()?;
     let selected_project_skills = args.skills.iter()
         .filter(|spec| spec.source().is_none()
@@ -1105,6 +1115,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         resources: args.resources.clone(),
         resource_config_path: args.config.clone(),
         provider_pre_dispatch_retries: args.provider_pre_dispatch_retries as u8,
+        initial_compaction: args.context_compact_method.clone(),
         #[cfg(feature = "jsonl")]
         compaction_policy: aw_agent_core::CompactionPolicy {
             mode: match args.context_compact_mode.as_str() {
@@ -1274,7 +1285,7 @@ fn interactive(
                             effort: host
                                 .settings
                                 .profile
-                                .reasoning_effort
+                                .selected_reasoning_effort()
                                 .map_or("", |effort| effort.label()),
                             model: &model,
                             agent: "main",
@@ -1436,7 +1447,7 @@ fn interactive(
                             "Thinking effort: {}",
                             host.settings
                                 .profile
-                                .reasoning_effort
+                                .selected_reasoning_effort()
                                 .map_or("provider default", |effort| effort.label())
                         );
                     } else if let Some(effort) = config::ReasoningEffort::parse(rest) {
@@ -1610,6 +1621,25 @@ aw: {}",
                     continue;
                 }
             },
+            Input::Models(input) => {
+                if let Err(error) = model_cli::session_models(&host.settings, input) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
+            Input::ModelPolicy(input) => {
+                if let Err(error) = host.model_policy_command(input) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
+            Input::Compaction(method) => {
+                let command = compaction_cli::Command::Interactive(method);
+                if let Err(error) = host.configure_compaction(command) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
             Input::Model(None) => {
                 eprintln!(
                     "next model: {}",
@@ -1653,11 +1683,17 @@ aw: {}",
                     eprintln!("Inspect uncertain effects before switching profile.");
                     continue;
                 }
-                let Some(profile) = profiles.get(name).cloned() else {
+                let Some(mut profile) = profiles.get(name).cloned() else {
                     eprintln!("Unknown profile.");
                     if !palette_command { draft = line; }
                     continue;
                 };
+                if let Err(error) = model_cli::apply_startup(&mut profile, None, None, true)
+                    .and_then(|_| profile.validate())
+                {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                    continue;
+                }
                 if profile.model.is_none() {
                     eprintln!("Profile has no model; set /model or use --model-id.");
                     if !palette_command { draft = line; }
@@ -1751,7 +1787,7 @@ aw: {}",
                     effort: host
                         .settings
                         .profile
-                        .reasoning_effort
+                        .selected_reasoning_effort()
                         .map_or("", |effort| effort.label()),
                     model: &model,
                     agent: "main",

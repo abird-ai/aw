@@ -414,6 +414,9 @@ pub(crate) struct ProviderCliArgs {
     /// Explicit named UTF-8 instruction skill: NAME=PATH. Repeatable; never auto-discovered.
     #[arg(long = "skill", value_name = "NAME[=PATH]")]
     skills: Vec<skills::SkillSpec>,
+    /// Override this Session's typed model policy without changing the saved provider.
+    #[arg(long = "model-policy", value_name = "JSON", help_heading = "Provider & model")]
+    model_policy: Option<String>,
     /// Provider output-token limit override.
     #[arg(long)]
     max_tokens: Option<u32>,
@@ -446,6 +449,7 @@ impl Default for ProviderCliArgs {
             system: None,
             instructions: Vec::new(),
             skills: Vec::new(),
+            model_policy: None,
             max_tokens: None,
             timeout: 600,
             idle_timeout: 120,
@@ -587,6 +591,9 @@ pub(crate) struct TargetCliArgs {
     /// Acknowledge disclosing saved context to changed provider custody/endpoint.
     #[arg(long)]
     allow_context_transfer: bool,
+    /// Override this Session's provider default without running a summary.
+    #[arg(long, value_parser = ["default","off","recent","summary","in-band"], help_heading = "Context & compaction")]
+    context_compact_method: Option<String>,
     /// JSONL context policy: ask by default; auto needs known window and paid consent.
     #[arg(long="context-compact-mode",default_value="ask",value_parser=["off","ask","auto"],help_heading="Context & compaction")]
     context_compact_mode: String,
@@ -622,6 +629,7 @@ impl Default for TargetCliArgs {
             branch: "main".into(),
             title: None,
             allow_context_transfer: false,
+            context_compact_method: None,
             context_compact_mode: "ask".into(),
             context_keep_recent: 16,
             context_trigger_turns: 64,
@@ -1485,6 +1493,7 @@ pub(crate) struct RunArgs {
     system: Option<String>,
     instructions: Vec<PathBuf>,
     skills: Vec<skills::SkillSpec>,
+    model_policy: Option<String>,
     max_tokens: Option<u32>,
     timeout: u64,
     idle_timeout: u64,
@@ -1507,6 +1516,7 @@ pub(crate) struct RunArgs {
     backup: Option<PathBuf>,
     allow_context_transfer: bool,
     context_compaction_policy: aw_agent_core::CompactionPolicy,
+    context_compact_method: Option<String>,
     context_compact_now: bool,
     #[cfg(feature = "routing")]
     route: Option<String>,
@@ -1697,6 +1707,7 @@ impl RunArgs {
             system: provider.system,
             instructions: provider.instructions,
             skills: provider.skills,
+            model_policy: provider.model_policy,
             max_tokens: provider.max_tokens,
             timeout: provider.timeout,
             idle_timeout: provider.idle_timeout,
@@ -1730,6 +1741,7 @@ impl RunArgs {
                 allow_paid_auto: target.context_auto_spend,
                 ..aw_agent_core::CompactionPolicy::default()
             },
+            context_compact_method: target.context_compact_method,
             context_compact_now: target.context_compact_now,
             #[cfg(feature = "routing")]
             route: None,
@@ -2428,6 +2440,8 @@ fn run_agent_with_shell_containment(
             || args.rpc_vault_maintenance
             || args.rpc_signing_vault_root.is_some()
             || args.context_compact_now
+            || args.context_compact_method.is_some()
+            || args.model_policy.is_some()
             || args.context_action.is_some()
             || !args.instructions.is_empty()
             || !args.skills.is_empty()
@@ -2461,6 +2475,9 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    if args.model_policy.is_some() && (wants_host || args.agent_ref.is_some() || args.account.is_some()) {
+        return Err(Error::Denied("--model-policy requires a directly selected local profile"));
+    }
     if (args.web_approve_write || args.web_approve_bash)
         && (!cfg!(all(feature = "web", target_os = "linux"))
             || !wants_web
@@ -2851,7 +2868,8 @@ fn run_agent_with_shell_containment(
             || args.resume
             || args.import.is_some()
             || args.workspace.is_some()
-            || args.domain.is_some())
+            || args.domain.is_some()
+            || (directory.is_some() && file_config.model_policy.needs_workspace()))
     {
         let path = directory
             .as_deref()
@@ -2977,6 +2995,25 @@ fn run_agent_with_shell_containment(
     } else {
         initial_ctx
     };
+    file_config.model_scope.project = Some(ctx.working_directory.clone());
+    file_config.model_scope.user = Some(actor.clone());
+    if let Some(s) = &store {
+        if file_config.model_policy.needs_workspace() {
+            let workspace = if let Some(info) = &saved {
+                s.workspace(&actor, None, &info.workspace_id)?
+            } else {
+                let domain = match args.domain.as_deref() {
+                    Some(id) => Some(s.domain(&actor, id)?.id),
+                    None if args.workspace.is_none() => Some(s.default_domain(&actor)?.id),
+                    None => None,
+                };
+                s.workspace(&actor, domain.as_deref(), args.workspace.as_deref().unwrap_or("local"))?
+            };
+            file_config.model_scope.organization = Some(workspace.domain_id);
+            file_config.model_scope.workspace = Some(workspace.id);
+        }
+    }
+    profiles = file_config.connections();
     let project = args.resources.admit(&file_config, &ctx.working_directory)?;
     if project.is_some() && (wants_host || wants_web || wants_workspace) {
         return Err(Error::Denied(
@@ -3008,10 +3045,11 @@ fn run_agent_with_shell_containment(
             }
         }
     }
-    if let Some(v) = args.max_tokens {
-        profile.max_tokens = Some(v);
-    }
     profile.allow_insecure_http |= args.allow_insecure_http;
+    model_cli::apply_startup(
+        &mut profile, args.model_policy.as_deref(), args.max_tokens,
+        args.model.is_none() && saved.is_none() && !wants_host,
+    )?;
     profile.validate()?;
     let selected_project_skills = args
         .skills
@@ -3956,6 +3994,7 @@ fn run_agent_with_shell_containment(
     host.project = project;
     host.resources = args.resources.clone();
     host.resource_config_path = args.config.clone();
+    host.initial_compaction = args.context_compact_method.clone();
     host.context_compaction_policy = args.context_compaction_policy.clone();
     host.context_compaction_policy.validate()?;
     host.mcp = args.mcp.clone();
@@ -4588,6 +4627,7 @@ struct Host {
     source_retention: source_retention_rpc::RetentionApprovals,
     pre_dispatch_retries: u8,
     context_compaction_policy: aw_agent_core::CompactionPolicy,
+    initial_compaction: Option<String>,
     project: Option<aw::project_resources::Catalog>,
     resources: resource_cli_args::ResourcesArgs,
     resource_config_path: Option<PathBuf>,
@@ -6244,6 +6284,9 @@ impl Host {
         Ok(request)
     }
     fn rebuild_agent_for_runtime_profile(&mut self) -> Result<()> {
+        if self.agent.is_none() {
+            return Ok(());
+        }
         let history = if self.has_persistence() {
             None
         } else {
@@ -6265,27 +6308,6 @@ impl Host {
                 Err(error)
             }
         }
-    }
-
-    fn set_reasoning_effort(&mut self, effort: config::ReasoningEffort) -> Result<()> {
-        let previous_effort = self.settings.profile.reasoning_effort;
-        let previous_think = self.settings.profile.think;
-        self.settings.profile.reasoning_effort = Some(effort);
-        self.settings.profile.think = None;
-        if let Err(error) = self.settings.profile.validate() {
-            self.settings.profile.reasoning_effort = previous_effort;
-            self.settings.profile.think = previous_think;
-            return Err(error);
-        }
-        if self.agent.is_none() {
-            return Ok(());
-        }
-        if let Err(error) = self.rebuild_agent_for_runtime_profile() {
-            self.settings.profile.reasoning_effort = previous_effort;
-            self.settings.profile.think = previous_think;
-            return Err(error);
-        }
-        Ok(())
     }
 
     #[cfg(feature = "mcp-server")]
@@ -6635,6 +6657,7 @@ impl Host {
             #[cfg(feature = "workspace")]
             source_retention: Default::default(),
             pre_dispatch_retries: 0,
+            initial_compaction: None,
             context_compaction_policy: aw_agent_core::CompactionPolicy::default(),
             project: None,
             resources: resource_cli_args::ResourcesArgs::default(),
@@ -6726,18 +6749,22 @@ impl Host {
 
     #[cfg(feature = "jsonl")]
     fn replace_jsonl(&mut self, p: JsonlPersistentSession) -> Result<()> {
+        let switching = self.jsonl_persistent.as_ref().is_some_and(|old| old.session_id() != p.session_id());
+        if switching && self.settings.profile.session_policy().is_some() {
+            return self.with_new_model_scope(self.file_config.model_scope.clone(), |host| host.replace_jsonl_bound(p, true));
+        }
+        self.replace_jsonl_bound(p, false)
+    }
+
+    #[cfg(feature = "jsonl")]
+    fn replace_jsonl_bound(&mut self, p: JsonlPersistentSession, rebind: bool) -> Result<()> {
         let branch = p.branch()?.id;
         let same_binding = self.agent.as_ref().is_some_and(|agent| {
-            agent.execution_binding().is_some_and(|binding| {
+            agent.execution_binding().is_none_or(|binding| {
                 binding.session_id() == p.session_id() && binding.branch_id() == branch
             })
         });
-        if self
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.execution_binding().is_none())
-            || same_binding
-        {
+        if !rebind && same_binding {
             if let Some(agent) = &mut self.agent {
                 p.apply(agent)?;
             }
@@ -6772,8 +6799,38 @@ impl Host {
         }
     }
 
+    fn configure_compaction(&mut self, command: compaction_cli::Command<'_>) -> Result<()> {
+        if !command.requested(&self.initial_compaction, &self.settings.profile) {
+            return Ok(());
+        }
+        #[cfg(feature = "routing")]
+        if self.routing_enabled && self.account_selector.is_none() {
+            if let Some(p) = &self.persistent {
+                let branch = p.handle.branch()?;
+                if p.store.routing_resolve(
+                    &p.actor, self.routing.selector.as_deref(), self.routing.revision.as_deref(),
+                    p.handle.session_id(), &branch.id, &self.routing.role,
+                )?.is_some() {
+                    return Err(Error::Denied("configure compaction on the exact routed Agent"));
+                }
+            }
+        }
+        if self.actor_owner.is_some() || self.account_selector.is_some() {
+            return Err(Error::Denied("configure compaction on the executing Agent"));
+        }
+        #[cfg(feature = "jsonl")]
+        let jsonl = self.jsonl_persistent.is_some();
+        #[cfg(not(feature = "jsonl"))]
+        let jsonl = false;
+        compaction_cli::configure(
+            self.agent.as_mut(), &self.settings.profile, &self.context_compaction_policy,
+            jsonl, &mut self.initial_compaction, command,
+        )
+    }
+
     #[cfg(feature = "jsonl")]
     fn compact_jsonl(&mut self) -> Result<u64> {
+        self.configure_compaction(compaction_cli::Command::Ensure)?;
         let cursor = self.jsonl_stored()?.cursor.clone();
         let agent = self
             .agent
@@ -6796,6 +6853,11 @@ impl Host {
         let Some(p) = self.jsonl_persistent.as_ref() else {
             return Ok(());
         };
+        if let Some(agent) = &self.agent {
+            if !agent.summary_enabled(&agent.default_selection()?)? {
+                return Ok(());
+            }
+        }
         let history = p.view()?.history;
         match self.context_compaction_policy.decision(&history)? {
             aw_agent_core::CompactionDecision::AutoAllowed => {
@@ -6922,6 +6984,9 @@ impl Host {
             if build_tools.selected_tools.is_empty() {
                 build_tools.mode = aw::ToolMode::Off;
             }
+        }
+        if let Some(model) = &self.settings.profile.model {
+            self.settings.profile.resolve_model(model)?;
         }
         let host_tools = aw_host::LocalTools::from(&build_tools);
         #[cfg(target_os = "linux")]
@@ -7455,6 +7520,7 @@ impl Host {
                 "durable Actor dispatch cannot retain per-Turn input parts or schema",
             ));
         }
+        self.configure_compaction(compaction_cli::Command::Ensure)?;
         #[cfg(feature = "jsonl")]
         self.maybe_compact_jsonl()?;
         self.last_performance = None;
@@ -7662,18 +7728,22 @@ impl Host {
         result
     }
     fn replace(&mut self, p: PersistentSession) -> Result<()> {
+        let scope = self.sqlite_model_scope(&p)?;
+        let switching = self.persistent.as_ref().is_some_and(|old| old.handle.session_id() != p.handle.session_id());
+        if scope != self.file_config.model_scope || (switching && self.settings.profile.session_policy().is_some()) {
+            return self.with_new_model_scope(scope, |host| host.replace_bound(p, true));
+        }
+        self.replace_bound(p, false)
+    }
+
+    fn replace_bound(&mut self, p: PersistentSession, rebind: bool) -> Result<()> {
         let branch = p.handle.branch()?.id;
         let same_binding = self.agent.as_ref().is_some_and(|agent| {
-            agent.execution_binding().is_some_and(|binding| {
+            agent.execution_binding().is_none_or(|binding| {
                 binding.session_id() == p.handle.session_id() && binding.branch_id() == branch
             })
         });
-        if self
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.execution_binding().is_none())
-            || same_binding
-        {
+        if !rebind && same_binding {
             if let Some(agent) = &mut self.agent {
                 p.apply(agent)?;
             }
@@ -7708,8 +7778,32 @@ impl Host {
         }
     }
 
+    fn sqlite_model_scope(&self, p: &PersistentSession) -> Result<config::ModelScope> {
+        let mut scope = config::ModelScope {
+            user: Some(p.actor.clone()),
+            project: Some(p.binding.working_directory.canonicalize()?),
+            ..Default::default()
+        };
+        if self.file_config.model_policy.needs_workspace() {
+            let id = p.store.session(&p.actor, p.handle.session_id())?.workspace_id;
+            let workspace = p.store.workspace(&p.actor, None, &id)?;
+            scope.organization = Some(workspace.domain_id);
+            scope.workspace = Some(workspace.id);
+        }
+        Ok(scope)
+    }
+
     #[cfg(feature = "workspace")]
     fn activate_saved_session(&mut self, p: PersistentSession) -> Result<()> {
+        let scope = self.sqlite_model_scope(&p)?;
+        if scope != self.file_config.model_scope || self.settings.profile.session_policy().is_some() {
+            return self.with_new_model_scope(scope, |host| host.activate_saved_session_bound(p));
+        }
+        self.activate_saved_session_bound(p)
+    }
+
+    #[cfg(feature = "workspace")]
+    fn activate_saved_session_bound(&mut self, p: PersistentSession) -> Result<()> {
         if let Some(agent) = &self.agent {
             if agent.needs_reconciliation() {
                 let current = self
@@ -8026,7 +8120,7 @@ impl Host {
                         "Thinking effort: {}",
                         self.settings
                             .profile
-                            .reasoning_effort
+                            .selected_reasoning_effort()
                             .map_or("provider default", |effort| effort.label())
                     );
                 } else {
@@ -9251,7 +9345,7 @@ fn interactive(
                     effort: host
                         .settings
                         .profile
-                        .reasoning_effort
+                        .selected_reasoning_effort()
                         .map_or("", |effort| effort.label()),
                     model: &model,
                     agent: &branch,
@@ -9417,10 +9511,8 @@ fn interactive(
                     resources_cli::SessionStoreBackendArg::Sqlite => {
                         if let Some(p) = &host.persistent {
                             p.new_session("New agent").and_then(|new| host.replace(new))
-                        } else if let Some(a) = &mut host.agent {
-                            a.reset()
                         } else {
-                            Ok(())
+                            host.reset_memory_session()
                         }
                     }
                     resources_cli::SessionStoreBackendArg::Jsonl => {
@@ -9429,10 +9521,8 @@ fn interactive(
                             if let Some(p) = host.jsonl_persistent.clone() {
                                 p.new_session("New agent")
                                     .and_then(|new| host.replace_jsonl(new))
-                            } else if let Some(a) = &mut host.agent {
-                                a.reset()
                             } else {
-                                Ok(())
+                                host.reset_memory_session()
                             }
                         }
                         #[cfg(not(feature = "jsonl"))]
@@ -9479,6 +9569,26 @@ fn interactive(
                 }
                 continue;
             }
+            Input::Models(input) => {
+                if let Err(error) = model_cli::session_models(&host.settings, input) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
+            Input::ModelPolicy(input) => {
+                if let Err(error) = host.model_policy_command(input) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
+            Input::Compaction(method) => {
+                let command = compaction_cli::Command::Interactive(method);
+                if let Err(error) = host.ensure(false, "Session compaction")
+                    .and_then(|_| host.configure_compaction(command)) {
+                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                }
+                continue;
+            }
             Input::Model(None) => {
                 eprintln!(
                     "next model: {}",
@@ -9489,7 +9599,7 @@ fn interactive(
                 continue;
             }
             Input::Model(Some(model)) => {
-                let res = config::validate_model(model).and_then(|_| {
+                let res = host.settings.profile.resolve_model(model).and_then(|_| {
                     if let Some(a) = &mut host.agent {
                         a.set_model(model)?;
                     }
@@ -9518,7 +9628,15 @@ fn interactive(
                     continue;
                 }
                 if let Some(p) = profiles.get(name) {
-                    host.settings.profile = p.clone();
+                    let mut next = p.clone();
+                    host.file_config.bind_model_policy(name, &mut next);
+                    if let Err(error) = model_cli::apply_startup(&mut next, None, None, true)
+                        .and_then(|_| next.validate())
+                    {
+                        eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                        continue;
+                    }
+                    host.settings.profile = next;
                     host.settings.profile_name = name.into();
                     host.agent = None;
                     host.persistent = None;
@@ -9679,7 +9797,7 @@ fn interactive(
             effort: host
                 .settings
                 .profile
-                .reasoning_effort
+                .selected_reasoning_effort()
                 .map_or("", |effort| effort.label()),
             model: &model,
             agent: &branch,

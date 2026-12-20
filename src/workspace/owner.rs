@@ -121,7 +121,7 @@ impl Snapshot {
             effort: host
                 .settings
                 .profile
-                .reasoning_effort
+                .selected_reasoning_effort()
                 .map_or_else(String::new, |effort| effort.label().into()),
             actor: format!(
                 "unix:{}",
@@ -531,7 +531,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         s.effort = host
             .settings
             .profile
-            .reasoning_effort
+            .selected_reasoning_effort()
             .map_or_else(String::new, |effort| effort.label().into());
         s.root = host.tools.root.display().to_string();
         s.agent_root = agent_root;

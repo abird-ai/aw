@@ -161,6 +161,9 @@ pub enum Input<'a> {
     Retry,
     Title(Option<&'a str>),
     Model(Option<&'a str>),
+    Models(Option<&'a str>),
+    ModelPolicy(Option<&'a str>),
+    Compaction(Option<&'a str>),
     Profile(Option<&'a str>),
     Unknown,
 }
@@ -182,6 +185,9 @@ pub fn parse_input(line: &str) -> Input<'_> {
         ("/retry", None) => Input::Retry,
         ("/title", v) => Input::Title(v),
         ("/model", v) => Input::Model(v),
+        ("/models", v) => Input::Models(v),
+        ("/model-policy", v) => Input::ModelPolicy(v),
+        ("/compaction", v) => Input::Compaction(v),
         ("/profile", v) => Input::Profile(v),
         _ => Input::Unknown,
     }

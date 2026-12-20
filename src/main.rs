@@ -1,8 +1,10 @@
 mod cli_taxonomy;
+mod compaction_cli;
 mod config_persistence;
 mod extension_cli;
 mod mcp_cli;
 mod model_cli;
+mod model_session;
 mod skills;
 #[cfg(test)]
 mod test_support;

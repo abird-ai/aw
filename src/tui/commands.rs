@@ -111,6 +111,27 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         supports_inline_args: true,
     },
     SlashCommand {
+        name: "models",
+        usage: "/models [refresh]",
+        description: "list models in scope; refresh explicitly contacts this provider",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    SlashCommand {
+        name: "model-policy",
+        usage: "/model-policy [JSON|default]",
+        description: "inspect, replace or clear this Session’s model settings",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    SlashCommand {
+        name: "compaction",
+        usage: "/compaction [METHOD|default]",
+        description: "show or change how this Session compacts context on this provider",
+        surface: CommandSurface::Agent,
+        supports_inline_args: true,
+    },
+    SlashCommand {
         name: "think",
         usage: "/think instant|low|med|high|xhigh|max",
         description: "set reasoning effort for subsequent model calls",
