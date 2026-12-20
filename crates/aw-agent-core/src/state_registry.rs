@@ -347,6 +347,38 @@ pub struct StateRegistryReader {
     owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
 }
 
+/// Exact, shareable durable registration fence. Holds neither a snapshot reader
+/// nor authority over any values, and cannot keep the owning registry alive.
+pub struct RegisteredState<T: Send + Sync + 'static> {
+    fence: std::sync::Weak<publication::Publisher<DefinitionSnapshot>>,
+    key: StateKey<T>,
+}
+
+impl<T: Send + Sync + 'static> RegisteredState<T> {
+    pub fn descriptor(&self) -> &StateDescriptor {
+        self.key.descriptor()
+    }
+
+    /// Fence a prepared commit against withdrawal; do not call application code.
+    pub fn try_while_registered<R>(&self, commit: impl FnOnce() -> Result<R>) -> Result<R> {
+        with_durable(&self.fence, &self.key, commit)
+    }
+}
+
+fn with_durable<T: Send + Sync + 'static, R>(
+    fence: &std::sync::Weak<publication::Publisher<DefinitionSnapshot>>,
+    key: &StateKey<T>,
+    commit: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    fence
+        .upgrade()
+        .ok_or(Error::Unavailable("State registry unavailable"))?
+        .try_with_latest(|current| {
+            entry_in(&current.value.states, &key.0)?;
+            commit()
+        })
+}
+
 impl Default for StateRegistry {
     fn default() -> Self {
         Self::new()
@@ -370,6 +402,19 @@ impl StateRegistry {
         Ok(StateRegistryReader {
             reader: self.owner.reader_factory().reader()?,
             owner: Arc::downgrade(&self.owner),
+        })
+    }
+
+    /// Select a durable registration without taking a thread-local reader.
+    pub fn bind_durable<T: Send + Sync + 'static>(
+        &self,
+        key: &StateKey<T>,
+    ) -> Result<RegisteredState<T>> {
+        let fence = self.owner.commit_fence();
+        with_durable(&fence, key, || Ok(()))?;
+        Ok(RegisteredState {
+            fence,
+            key: key.clone(),
         })
     }
 

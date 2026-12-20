@@ -2,6 +2,8 @@
 use std::future::Future;
 use tokio::time::Instant;
 
+pub mod blocking;
+
 tokio::task_local! {
     static DEADLINE: Instant;
 }
