@@ -8850,29 +8850,6 @@ impl aw::headless::Driver for Host {
         }
         #[cfg(feature = "jsonl")]
         {
-            // The lightweight backend has no cross-Session root coordinator:
-            // inspect siblings explicitly before creating an overlapping
-            // owner/root Session. An unknown prior tool effect blocks creation.
-            let state_dir = self.state_dir.as_deref().ok_or(Error::Denied(
-                "new JSONL Session requires private state directory",
-            ))?;
-            let store = self
-                .jsonl_store
-                .clone()
-                .map(Ok)
-                .unwrap_or_else(|| sessions::jsonl_store(state_dir))?;
-            let actor = sessions::actor(&self.context, false)?;
-            let root = self.tools.root.canonicalize()?;
-            for entry in store.list(&actor)? {
-                if entry.binding.tool_root == root {
-                    let history = store.open(&actor, &entry.id, "main")?.view()?.history;
-                    if history.needs_reconciliation {
-                        return Err(Error::Denied(
-                            "a sibling Session at the same tool root has unknown effects; inspect before creating another",
-                        ));
-                    }
-                }
-            }
             if let Some(current) = &self.jsonl_persistent {
                 let next = current.new_session("New Agent")?;
                 let id = next.session_id().to_owned();

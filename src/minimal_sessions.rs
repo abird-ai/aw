@@ -113,28 +113,6 @@ impl Sessions {
         Ok(())
     }
 
-    fn ensure_no_other_unresolved_effects(
-        &self,
-        root: &Path,
-        selected: Option<&str>,
-    ) -> Result<()> {
-        // JSONL does not have SQLite's root coordination table. Conservatively
-        // inspect other locally owned Sessions only at the explicit activation
-        // boundary, before allowing fresh work at the same tool root.
-        for session in self.store.list(&self.actor)? {
-            if session.binding.tool_root != root || selected == Some(session.id.as_str()) {
-                continue;
-            }
-            let view = self.store.open(&self.actor, &session.id, "main")?.view()?;
-            if view.history.needs_reconciliation {
-                return Err(Error::Denied(
-                    "another JSONL Session at this tool root has uncertain external effects; inspect and acknowledge that Session first",
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub fn activate(
         &mut self,
         agent: &mut Agent,
@@ -146,7 +124,8 @@ impl Sessions {
         let current = Self::binding(settings, context, tools)?;
         let cursor: Arc<dyn SessionCursor> = match selection {
             Selection::New => {
-                self.ensure_no_other_unresolved_effects(&current.tool_root, None)?;
+                self.store
+                    .check_new_session(&self.actor, &current.tool_root)?;
                 let (_, _, cursor) =
                     self.store
                         .create(&self.actor, "New Agent", current.clone())?;
@@ -167,11 +146,10 @@ impl Sessions {
         };
         let view = cursor.view()?;
         Self::validate_binding(&view.session.binding, &current)?;
-        self.ensure_no_other_unresolved_effects(&current.tool_root, Some(cursor.session_id()))?;
         let id = cursor.session_id().to_owned();
-        let execution = self
-            .store
-            .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
+        let execution =
+            self.store
+                .activation_binding(&self.actor, &view.session.id, &view.branch.id)?;
         agent.load_history(view.history, Some(cursor.journal()))?;
         agent.bind_execution_owner(execution.into_execution_binding()?)?;
         self.current = Some(cursor);
@@ -193,7 +171,7 @@ impl Sessions {
             )?;
             let execution =
                 self.store
-                    .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
+                    .activation_binding(&self.actor, &view.session.id, &view.branch.id)?;
             agent.load_history(view.history, Some(cursor.journal()))?;
             agent.bind_execution_owner(execution.into_execution_binding()?)?;
         }

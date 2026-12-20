@@ -412,6 +412,7 @@ impl JsonlPersistentSession {
         binding: SessionBinding,
         title: &str,
     ) -> Result<Self> {
+        store.check_new_session(&actor, &binding.tool_root)?;
         let (_, _, cursor) = store.create(&actor, title, binding.clone())?;
         Ok(Self {
             store,
@@ -448,9 +449,9 @@ impl JsonlPersistentSession {
 
     pub fn apply(&self, agent: &mut Agent) -> Result<()> {
         let view = self.view()?;
-        let binding = self
-            .store
-            .agent_binding(&self.actor, &view.session.id, &view.branch.id)?;
+        let binding =
+            self.store
+                .activation_binding(&self.actor, &view.session.id, &view.branch.id)?;
         agent.load_history(view.history, Some(self.cursor.journal()))?;
         agent.bind_execution_owner(binding.into_execution_binding()?)
     }
@@ -489,6 +490,8 @@ impl JsonlPersistentSession {
                 "JSONL forks snapshot the current Session file; --at/NODE_ID requires SQLite",
             ));
         }
+        self.store
+            .check_new_session(&self.actor, &self.binding.tool_root)?;
         let cursor = self
             .store
             .fork(&self.actor, self.session_id(), "main", name)?;

@@ -775,6 +775,93 @@ impl JsonlStore {
         })
     }
 
+    // Caller holds the gate. Only skip a log already validated in this same read.
+    fn visit_owned(
+        &self,
+        owner: &PrincipalId,
+        already_read: Option<&str>,
+        mut remaining: usize,
+        mut visit: impl FnMut(SessionInfo, bool) -> Result<()>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(&self.inner.root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if Some(id) == already_read || validate_id(id).is_err() {
+                continue;
+            }
+            let loaded = self.load(id)?;
+            if &loaded.header.session.owner != owner {
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(Error::Limit("too many JSONL sessions"))?;
+            visit(loaded.header.session, loaded.history.needs_reconciliation)?;
+        }
+        Ok(())
+    }
+
+    /// Preflight a new file or fork for an activating host. No reservation:
+    /// recheck siblings with `activation_binding` before attaching the Agent.
+    pub fn check_new_session(&self, owner: &PrincipalId, tool_root: &Path) -> Result<()> {
+        let _gate = self.gate()?;
+        self.visit_owned(owner, None, MAX_SESSIONS - 1, |session, unresolved| {
+            check_sibling(tool_root, &session, unresolved)
+        })
+    }
+
+    /// Resolve the exact Agent and check other logs at its saved tool root.
+    /// The selected journal retains its own recovery and admission checks.
+    pub fn activation_binding(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<AgentBindingInfo> {
+        self.resolve_binding(owner, session, branch, true)
+    }
+
+    fn resolve_binding(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        branch: &str,
+        activating: bool,
+    ) -> Result<AgentBindingInfo> {
+        if branch != MAIN_BRANCH {
+            return Err(Error::Denied(
+                "JSONL Agent binding requires the existing main branch",
+            ));
+        }
+        let _gate = self.gate()?;
+        let selected = self.load(session)?.header.session;
+        if &selected.owner != owner {
+            return Err(Error::Denied(
+                "JSONL session belongs to another local principal",
+            ));
+        }
+        // Exact discovery remains available for inspection beyond the list bound.
+        let limit = if activating {
+            MAX_SESSIONS - 1
+        } else {
+            usize::MAX
+        };
+        let mut primary = true;
+        self.visit_owned(owner, Some(session), limit, |other, unresolved| {
+            if activating {
+                check_sibling(&selected.binding.tool_root, &other, unresolved)?;
+            }
+            primary &= (selected.created_at, session) < (other.created_at, other.id.as_str());
+            Ok(())
+        })?;
+        Ok(agent_root(selected.created_at, selected.id, primary))
+    }
+
     fn cursor(&self, owner: PrincipalId, session: String) -> Arc<dyn SessionCursor> {
         Arc::new(JsonlCursor {
             store: self.clone(),
@@ -981,6 +1068,32 @@ impl StoreBackend for JsonlStore {
     }
 }
 
+fn check_sibling(tool_root: &Path, other: &SessionInfo, unresolved: bool) -> Result<()> {
+    if unresolved && other.binding.tool_root == tool_root {
+        return Err(Error::Denied(
+            "another JSONL Session at this tool root has uncertain external effects; inspect and acknowledge that Session first",
+        ));
+    }
+    Ok(())
+}
+
+fn agent_root(created_at: i64, session_id: String, primary: bool) -> AgentBindingInfo {
+    AgentBindingInfo {
+        agent_handle: if primary {
+            "0".into()
+        } else {
+            session_id.clone()
+        },
+        session_id,
+        branch_id: MAIN_BRANCH.into(),
+        domain_handle: "0".into(),
+        identity_handle: "0".into(),
+        project_handle: "0".into(),
+        session_created_at: created_at,
+        branch_created_at: created_at,
+    }
+}
+
 impl SessionBackend for JsonlStore {
     fn create(
         &self,
@@ -1042,27 +1155,11 @@ impl SessionBackend for JsonlStore {
     fn list(&self, owner: &PrincipalId) -> Result<Vec<SessionInfo>> {
         let _gate = self.gate()?;
         let mut sessions = Vec::new();
-        for entry in fs::read_dir(&self.inner.root)? {
-            let entry = entry?;
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(Error::Limit("too many JSONL sessions"));
-            }
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if validate_id(id).is_err() {
-                continue;
-            }
-            let loaded = self.load(id)?;
-            if &loaded.header.session.owner == owner {
-                sessions.push(loaded.header.session);
-            }
-        }
-        sessions.sort_by(|a, b| {
+        self.visit_owned(owner, None, MAX_SESSIONS, |session, _| {
+            sessions.push(session);
+            Ok(())
+        })?;
+        sessions.sort_unstable_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
@@ -1106,116 +1203,24 @@ impl SessionBackend for JsonlStore {
         session: &str,
         branch: &str,
     ) -> Result<AgentBindingInfo> {
-        if branch != MAIN_BRANCH {
-            return Err(Error::Denied(
-                "JSONL Agent binding requires the existing main branch",
-            ));
-        }
-        let _gate = self.gate()?;
-        let loaded = self.load(session)?;
-        if &loaded.header.session.owner != owner {
-            return Err(Error::Denied(
-                "JSONL session belongs to another local principal",
-            ));
-        }
-        let mut earliest: Option<(i64, String)> = None;
-        for entry in fs::read_dir(&self.inner.root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if validate_id(id).is_err() {
-                continue;
-            }
-            let candidate = self.load(id)?;
-            if &candidate.header.session.owner != owner {
-                continue;
-            }
-            let key = (
-                candidate.header.session.created_at,
-                candidate.header.session.id.clone(),
-            );
-            if earliest.as_ref().is_none_or(|current| key < *current) {
-                earliest = Some(key);
-            }
-        }
-        let primary = earliest.ok_or(Error::Storage(
-            "JSONL Agent namespace has no primary Session",
-        ))?;
-        let agent_handle = if primary.1 == loaded.header.session.id {
-            "0".to_owned()
-        } else {
-            loaded.header.session.id.clone()
-        };
-        Ok(AgentBindingInfo {
-            session_id: loaded.header.session.id,
-            branch_id: loaded.header.branch.id,
-            domain_handle: "0".into(),
-            identity_handle: "0".into(),
-            project_handle: "0".into(),
-            agent_handle,
-            session_created_at: loaded.header.session.created_at,
-            branch_created_at: loaded.header.session.created_at,
-        })
+        self.resolve_binding(owner, session, branch, false)
     }
 
     fn agent_bindings(&self, owner: &PrincipalId) -> Result<Vec<AgentBindingInfo>> {
         let _gate = self.gate()?;
-        let mut loaded = Vec::new();
-        for entry in fs::read_dir(&self.inner.root)? {
-            if loaded.len() >= MAX_SESSIONS {
-                return Err(Error::Limit("too many JSONL sessions"));
-            }
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if validate_id(id).is_err() {
-                continue;
-            }
-            let session = self.load(id)?;
-            if &session.header.session.owner == owner {
-                loaded.push(session);
-            }
+        let mut roots = Vec::new();
+        self.visit_owned(owner, None, MAX_SESSIONS, |session, _| {
+            roots.push((session.created_at, session.id));
+            Ok(())
+        })?;
+        if roots.is_empty() {
+            return Err(Error::Denied("no JSONL Agent Sessions available"));
         }
-        loaded.sort_by(|a, b| {
-            a.header
-                .session
-                .created_at
-                .cmp(&b.header.session.created_at)
-                .then_with(|| a.header.session.id.cmp(&b.header.session.id))
-        });
-        let primary = loaded
-            .first()
-            .map(|entry| entry.header.session.id.clone())
-            .ok_or(Error::Denied("no JSONL Agent Sessions available"))?;
-        Ok(loaded
+        roots.sort_unstable();
+        Ok(roots
             .into_iter()
-            .map(|entry| {
-                let session = entry.header.session;
-                AgentBindingInfo {
-                    agent_handle: if session.id == primary {
-                        "0".into()
-                    } else {
-                        session.id.clone()
-                    },
-                    session_id: session.id,
-                    branch_id: entry.header.branch.id,
-                    domain_handle: "0".into(),
-                    identity_handle: "0".into(),
-                    project_handle: "0".into(),
-                    session_created_at: session.created_at,
-                    branch_created_at: session.created_at,
-                }
-            })
+            .enumerate()
+            .map(|(index, (created_at, id))| agent_root(created_at, id, index == 0))
             .collect())
     }
 
@@ -1900,6 +1905,18 @@ mod tests {
         assert_ne!(fork.session_id(), session.id);
         assert_eq!(fork.view().unwrap().history.turns.len(), 1);
         assert!(root.join(format!("{}.jsonl", fork.session_id())).is_file());
+        let roots = store.agent_bindings(&actor).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].agent_handle, "0");
+        assert_eq!(roots[1].agent_handle, roots[1].session_id);
+        for root in roots {
+            assert_eq!(
+                store
+                    .agent_binding(&actor, &root.session_id, MAIN_BRANCH)
+                    .unwrap(),
+                root
+            );
+        }
         drop(store);
         let _ = fs::remove_dir_all(root);
     }
@@ -2128,6 +2145,7 @@ mod tests {
         let store = JsonlStore::open(&root).unwrap();
         let actor = owner();
         let (_, _, cursor) = store.create(&actor, "first", binding(&root)).unwrap();
+        let (sibling, _, _) = store.create(&actor, "sibling", binding(&root)).unwrap();
         let journal = cursor.journal();
         let start = TurnStart {
             turn_id: 1,
@@ -2165,7 +2183,17 @@ mod tests {
         .unwrap();
         assert!(cursor.view().unwrap().history.needs_reconciliation);
         assert!(futures_lite::future::block_on(journal.begin(start)).is_err());
+        let activate = |id: &str| store.activation_binding(&actor, id, MAIN_BRANCH);
+        let observed = store
+            .agent_binding(&actor, &sibling.id, MAIN_BRANCH)
+            .unwrap();
+        assert!(matches!(activate(&sibling.id), Err(Error::Denied(_))));
+        activate(cursor.session_id()).unwrap();
+        store
+            .check_new_session(&actor, &root.join("other"))
+            .unwrap();
         futures_lite::future::block_on(journal.acknowledge("inspected".into())).unwrap();
+        assert_eq!(activate(&sibling.id).unwrap(), observed);
         assert!(!cursor.view().unwrap().history.needs_reconciliation);
         drop(store);
         let _ = fs::remove_dir_all(root);

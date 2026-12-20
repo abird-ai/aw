@@ -95,6 +95,16 @@ async fn fresh_compaction_needs_the_retained_payer_but_apply_does_not() -> Resul
     accounts.revoke("fixture")?;
     drop((journal, current, original, cursor, store));
     let reopened = JsonlStore::open(&root)?;
+    #[cfg(feature = "durable")]
+    assert!(matches!(
+        crate::sessions::JsonlPersistentSession::create(
+            reopened.clone(),
+            owner.clone(),
+            session.binding.clone(),
+            "sibling"
+        ),
+        Err(Error::Denied(_))
+    ));
     let cursor = reopened.open(&owner, &session.id, "main")?;
     assert_eq!(compact(&mut explicit_only, &cursor, &policy).await?, 2);
     assert_eq!(cursor.view()?.history.next_turn_id, 4);
