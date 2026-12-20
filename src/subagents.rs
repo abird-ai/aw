@@ -2380,7 +2380,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 Agent::builder_from_selection(selected.clone(), options)
             };
             let mut job_runtime = None;
-            let visible_subscribe = stable_agent && selected.supports_tools();
+            let visible_subscribe = stable_agent && selected.supports_tools()?;
             if child_tool_mode != ToolMode::Off || visible_subscribe {
                 let mut child_tools =
                     LocalToolOptions::new(child.binding.tool_root.clone(), child_tool_mode);

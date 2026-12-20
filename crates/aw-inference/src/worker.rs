@@ -267,8 +267,15 @@ impl DeviceWorker {
             Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
         };
         let tools: Vec<_> = request.tools.iter().map(|t| t.spec()).collect();
-        if !tools.is_empty() && !self.provider.supports_tools() {
-            return Self::fail(tx, &request.id, sequence, Failure::Denied).await;
+        if !tools.is_empty() {
+            match self
+                .provider
+                .model_supports_tools(&self.grant.binding.model)
+            {
+                Ok(true) => {}
+                Ok(false) => return Self::fail(tx, &request.id, sequence, Failure::Denied).await,
+                Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
+            }
         }
         if let Err(error) = self.receipts.begin(request, &self.grant, grant::now()?) {
             if matches!(error, Error::Storage(_) | Error::Io(_)) {

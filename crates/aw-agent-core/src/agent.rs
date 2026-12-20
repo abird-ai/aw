@@ -2115,7 +2115,7 @@ impl Agent {
             })
             .collect::<Vec<_>>();
         let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
-        if !specs.is_empty() && !selected.provider().supports_tools() {
+        if !specs.is_empty() && !selected.supports_tools()? {
             return Err(Error::Protocol(
                 "selected provider does not support configured tool protocol",
             ));

@@ -215,3 +215,16 @@ pub trait Provider: Send + Sync {
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a>;
 }
+
+impl dyn Provider + '_ {
+    /// A protocol implementation is necessary, but an explicit model refusal
+    /// still wins. Unknown keeps the protocol's existing behavior.
+    pub fn model_supports_tools(&self, model: &str) -> Result<bool> {
+        if !self.supports_tools() {
+            return Ok(false);
+        }
+        Ok(!self
+            .recorded_inference(model)?
+            .is_some_and(|facts| facts.supports_tools == Some(false)))
+    }
+}

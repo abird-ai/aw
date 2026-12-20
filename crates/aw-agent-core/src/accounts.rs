@@ -600,8 +600,12 @@ impl ProviderSelection {
         Ok(())
     }
 
-    pub fn supports_tools(&self) -> bool {
-        self.provider.supports_tools()
+    pub fn supports_tools(&self) -> Result<bool> {
+        let mut reader = self.reader()?;
+        reader.revalidate()?;
+        let result = self.provider.model_supports_tools(&self.identity.model);
+        reader.revalidate()?;
+        result
     }
 
     pub(crate) fn provider(&self) -> &dyn Provider {
