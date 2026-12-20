@@ -9,33 +9,30 @@ use crate::{
     actor_admission, actor_control, audit, branch_in, current_facts, db,
     principal_is_session_owner, session_in, workspace_writer, SecretStore, SessionStore,
 };
-use aw_agent_core::{
-    Error, InvocationIdentity, JournalEntry, PrincipalId, Result, Role, ToolCall, ToolEffect,
-    ToolRecord, ToolSourceEvidence, ToolStatus,
-};
+use aw_agent_core::{Error, InvocationIdentity, PrincipalId, Result};
 use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ops::ControlFlow};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 use zeroize::Zeroizing;
 
 pub(super) const ACTION: &str = "actor.queue";
 const EXECUTION_SCOPE_ACTION: &str = "actor.queue.execution_scope";
 pub(super) const MAX_EVENTS: usize = 8192;
+const AUDIT: crate::ActorAudit = crate::ActorAudit {
+    action: ACTION,
+    limit: MAX_EVENTS,
+    overflow: "Actor queue audit requires review",
+    invalid_data: "invalid Queue audit data",
+};
 pub(super) const MAX_PENDING_PER_RECIPIENT: usize = 32;
 const MAX_BODY: usize = 64 * 1024;
 
-/// AW-P6-9D2B1: one immutable disposition per original journaled Turn.
-/// This is a derived audit action in existing SQLite v33, not a new queue.
-const MODEL_DISPOSITION_ACTION: &str = "actor.model.queue_disposition";
-const MAX_MODEL_DISPOSITIONS: usize = 4096;
-const MAX_MODEL_EDIT: usize = 4096;
-
-/// AW-P6-10C: canonical, stable original Queue Update/Delete identity.
-/// The same Session/branch/Turn hash is used by BOTH the owning Agent and
-/// existing SQLite writer; `md_` spelling alone cannot authorize aliases.
-/// This preserves the 9D2B1 original hash domain and stored IDs unchanged.
+/// Original model Queue update/delete audit ID; not a mutation capability.
 pub fn model_queue_disposition_id(session: &str, branch: &str, turn: u64) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-model-queue-disposition-per-turn-v1\0");
@@ -44,83 +41,6 @@ pub fn model_queue_disposition_id(session: &str, branch: &str, turn: u64) -> Str
         hash.update(part);
     }
     format!("md_{:x}", hash.finalize())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelQueueDispositionKind {
-    Update,
-    Delete,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelQueueDispositionRequest {
-    pub intent_id: String,
-    pub originating_input_request_id: String,
-    pub originating_turn_id: u64,
-    pub session_id: String,
-    pub branch_id: String,
-    pub recipient_site: String,
-    pub sender: String,
-    pub writer_epoch: u64,
-    pub target_request_id: String,
-    pub expected_revision: u64,
-    pub kind: ModelQueueDispositionKind,
-}
-impl ModelQueueDispositionRequest {
-    fn validate(&self) -> Result<()> {
-        if !token(&self.intent_id, 128)
-            || !token(&self.originating_input_request_id, 128)
-            || !token(&self.session_id, 128)
-            || !token(&self.branch_id, 128)
-            || !token(&self.recipient_site, 128)
-            || !token(&self.sender, 128)
-            || !token(&self.target_request_id, 128)
-            || !self.target_request_id.starts_with("mq_")
-            || self.originating_turn_id == 0
-            || self.expected_revision == 0
-            || self.writer_epoch == 0
-            || self.intent_id
-                != model_queue_disposition_id(
-                    &self.session_id,
-                    &self.branch_id,
-                    self.originating_turn_id,
-                )
-        {
-            return Err(Error::Denied(
-                "invalid current model queue disposition authority",
-            ));
-        }
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelQueueDispositionFact {
-    request: ModelQueueDispositionRequest,
-    resulting_revision: u64,
-    resulting_state: QueueState,
-}
-fn model_disposition_events(
-    conn: &rusqlite::Connection,
-    session: &str,
-) -> Result<Vec<ModelQueueDispositionFact>> {
-    let mut query = db(conn.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 4097",
-    ))?;
-    let rows = db(
-        query.query_map(params![session, MODEL_DISPOSITION_ACTION], |row| {
-            row.get::<_, String>(0)
-        }),
-    )?;
-    let encoded = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if encoded.len() > MAX_MODEL_DISPOSITIONS {
-        return Err(Error::Limit(
-            "model queue disposition ledger requires owner inspection",
-        ));
-    }
-    encoded.iter().map(|value| crate::decode(value)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +146,33 @@ pub struct ActorQueueFact {
 }
 
 impl ActorQueueFact {
+    pub(super) fn is_original_custody(&self) -> bool {
+        self.revision == 1
+            && self.state == QueueState::Pending
+            && self.claim.is_none()
+            && crate::is_sha256_id(&self.payload_ref, "sec_")
+    }
+
+    fn occupies_slot(&self, branch: &str, site: &str) -> bool {
+        matches!(self.state, QueueState::Pending | QueueState::Claimed)
+            && self.request.branch_id == branch
+            && self.request.recipient_site == site
+    }
+
+    pub(super) fn sender_sequence(&self, sender: &str) -> u64 {
+        let enqueue = if self.request.sender == sender {
+            self.request.message_id
+        } else {
+            0
+        };
+        let claim = self
+            .claim
+            .as_ref()
+            .filter(|claim| claim.recipient_actor == sender)
+            .map_or(0, |claim| claim.message_id);
+        enqueue.max(claim)
+    }
+
     /// Match the durable delivery independently of live Process custody.
     pub(crate) fn matches_input(&self, input: &crate::ActorInputAdmission) -> bool {
         self.claim.as_ref().is_some_and(|claim| {
@@ -418,10 +365,8 @@ pub struct ClaimedQueueInput {
     pub fact: ActorQueueFact,
     pub payload: Zeroizing<String>,
 }
-/// Same domain-separated deterministic D2A model enqueue identity used by
-/// the original owning Service and by D2B provenance checks. A model-created
-/// `mq_` prefix WITHOUT this origin Turn proof is never enough to grant an
-/// effectful update/delete over the original user's queue.
+/// Original model Queue enqueue ID for retained audit facts. The spelling
+/// does not grant Queue authority.
 pub fn model_queue_request_id(session: &str, branch: &str, turn: u64) -> String {
     let mut sha = Sha256::new();
     sha.update(b"aw-model-queue-one-intent-per-turn-v1\0");
@@ -455,6 +400,8 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     Ok(format!("sec_{:x}", hash.finalize()))
 }
 
+pub(super) const JOB_EVENT_QUEUE_ID_PREFIX: &str = "jc_";
+
 /// Factual queue identity shared by finite Job wakes and the v54 bridge.
 /// Auto and Queue have the same effective scheduling mode.
 pub fn job_event_queue_id(
@@ -475,26 +422,41 @@ pub fn job_event_queue_id(
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    format!("jc_{:x}", hash.finalize())
+    format!("{JOB_EVENT_QUEUE_ID_PREFIX}{:x}", hash.finalize())
 }
 
 pub(crate) fn hash_payload(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
 }
 pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorQueueFact>> {
-    let mut query = db(c.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 8193",
-    ))?;
-    let items = db(query.query_map(params![session, ACTION], |row| row.get::<_, String>(0)))?;
-    let encoded = db(items.collect::<rusqlite::Result<Vec<_>>>())?;
-    if encoded.len() > MAX_EVENTS {
-        return Err(Error::Limit("Actor queue audit requires review"));
-    }
-    encoded
-        .into_iter()
-        .map(|value| crate::decode::<ActorQueueFact>(&value))
-        .collect()
+    let mut facts = Vec::new();
+    scan_events(c, session, |fact| facts.push(fact))?;
+    Ok(facts)
 }
+
+pub(super) fn scan_events(
+    c: &rusqlite::Connection,
+    session: &str,
+    accept: impl FnMut(ActorQueueFact),
+) -> Result<()> {
+    AUDIT.scan(c, session, accept)
+}
+
+/// IDs and enqueue/claim sequences remain reserved across all branches,
+/// even when the latest disposition no longer holds Queue custody.
+pub(super) fn sender_history_in<'a>(
+    c: &rusqlite::Connection,
+    session: &str,
+    sender: &'a str,
+    request_id: Option<&'a str>,
+) -> Result<crate::ActorSenderHistory<'a>> {
+    let mut history = crate::ActorSenderHistory::new(sender, request_id);
+    scan_events(c, session, |fact| {
+        history.record_sequence(&fact.request.request_id, fact.sender_sequence(sender));
+    })?;
+    Ok(history)
+}
+
 pub(super) enum QueueEnd {
     Original,
     Current,
@@ -532,10 +494,7 @@ fn decode_exact_fact(
     session: &str,
     request_id: &str,
 ) -> Result<ActorQueueFact> {
-    let encoded = db(row.get_ref(column))?
-        .as_str()
-        .map_err(|_| Error::Storage("invalid Queue audit data"))?;
-    let fact: ActorQueueFact = crate::decode(encoded)?;
+    let fact: ActorQueueFact = AUDIT.decode(row, column)?;
     if fact.request.session_id != session || fact.request.request_id != request_id {
         return Err(Error::Storage("invalid Queue audit identity"));
     }
@@ -573,10 +532,7 @@ pub(super) fn custody_in(
     let current = decode_exact_fact(row, 1, session, request_id)?;
     if original.request.branch_id != branch
         || current.request.branch_id != branch
-        || original.revision != 1
-        || original.state != QueueState::Pending
-        || original.claim.is_some()
-        || !crate::is_sha256_id(&original.payload_ref, "sec_")
+        || !original.is_original_custody()
     {
         return Err(Error::Storage("invalid original Queue custody"));
     }
@@ -588,13 +544,14 @@ pub(super) fn custody_in(
     })
 }
 
-pub(crate) fn owner_queue_in(
+pub(super) fn owner_queue_matching_in(
     c: &rusqlite::Connection,
     owner: &PrincipalId,
     session: &str,
-) -> Result<Vec<ActorQueueFact>> {
+    keep: impl Fn(&ActorQueueFact) -> bool,
+) -> Result<impl Iterator<Item = ActorQueueFact>> {
     require_metadata_owner_in(c, owner, session)?;
-    Ok(queue_by_id_in(c, session)?.into_values().collect())
+    Ok(queue_by_id_matching_in(c, session, keep)?.into_values())
 }
 
 pub(super) fn require_metadata_owner_in(
@@ -614,32 +571,61 @@ pub(super) fn queue_by_id_in(
     c: &rusqlite::Connection,
     session: &str,
 ) -> Result<BTreeMap<String, ActorQueueFact>> {
-    Ok(latest(&events(c, session)?))
+    queue_by_id_matching_in(c, session, |_| true)
 }
 
-fn latest(items: &[ActorQueueFact]) -> BTreeMap<String, ActorQueueFact> {
+// A later nonmatching fact supersedes an earlier match. Still decode the
+// whole bounded ledger; only the retained projection is smaller.
+pub(super) fn queue_by_id_matching_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    keep: impl Fn(&ActorQueueFact) -> bool,
+) -> Result<BTreeMap<String, ActorQueueFact>> {
     let mut state = BTreeMap::new();
-    for item in items {
-        state.insert(item.request.request_id.clone(), item.clone());
-    }
-    state
+    scan_events(c, session, |fact| {
+        crate::retain_current_fact(&mut state, fact, |f| &f.request.request_id, &keep);
+    })?;
+    Ok(state)
 }
-/// Reserve the remaining immutable facts for every already-accepted item.
-/// A future claim, native acceptance and factual closure must never fail
-/// solely because subsequent new queue requests filled an audit limit.
+
+// Mutations still require the complete bounded scan, even for one fact.
+fn scan_current(
+    c: &rusqlite::Connection,
+    session: &str,
+    request_id: &str,
+) -> Result<Option<ActorQueueFact>> {
+    let mut current = None;
+    scan_events(c, session, |fact| {
+        if fact.request.request_id == request_id {
+            current = Some(fact);
+        }
+    })?;
+    Ok(current)
+}
+
+fn current_fact<'a>(facts: &'a [ActorQueueFact], request_id: &str) -> Option<&'a ActorQueueFact> {
+    facts
+        .iter()
+        .rev()
+        .find(|fact| fact.request.request_id == request_id)
+}
+/// Reserve remaining immutable facts for claim, acceptance and closure.
+fn remaining_facts(state: QueueState) -> usize {
+    match state {
+        QueueState::Pending => 3,  // claimed / ACKed / settled
+        QueueState::Claimed => 2,  // ACKed / settled (or inspection)
+        QueueState::Accepted => 1, // original Turn factual closure
+        QueueState::Settled | QueueState::Deleted | QueueState::Inspected => 0,
+    }
+}
+
 pub(super) fn future_facts(all: &[ActorQueueFact]) -> usize {
     current_facts(all, |f| f.request.request_id.as_str())
-        .map(|fact| match fact.state {
-            QueueState::Pending => 3,  // claimed / ACKed / settled
-            QueueState::Claimed => 2,  // ACKed / settled (or inspection)
-            QueueState::Accepted => 1, // original Turn factual closure
-            QueueState::Settled | QueueState::Deleted | QueueState::Inspected => 0,
-        })
+        .map(|fact| remaining_facts(fact.state))
         .sum()
 }
-fn reserve_audit(all: &[ActorQueueFact], next_count: usize, next_reserve: usize) -> Result<()> {
-    let total = all
-        .len()
+fn reserve_audit(count: usize, next_count: usize, next_reserve: usize) -> Result<()> {
+    let total = count
         .checked_add(next_count)
         .and_then(|sum| sum.checked_add(next_reserve))
         .ok_or(Error::Limit(
@@ -685,7 +671,7 @@ pub(crate) fn retire_recovered_in(
     note: &str,
 ) -> Result<(Option<ActorQueueFact>, bool)> {
     writer(c, owner, &input.session_id, input.writer_epoch)?;
-    let mut matches = latest(&events(c, &input.session_id)?)
+    let mut matches = queue_by_id_in(c, &input.session_id)?
         .into_values()
         .filter(|f| {
             queued_input_request_id(&input.session_id, &f.request.request_id) == input.request_id
@@ -772,105 +758,155 @@ fn retire_in(
     Ok(fact)
 }
 
-fn collision(c: &rusqlite::Connection, session: &str, request_id: &str) -> Result<bool> {
-    Ok(crate::actor_notice::events(c, session)?
-        .iter()
-        .any(|x| x.request.request_id == request_id)
-        || actor_admission::events(c, session)?
-            .iter()
-            .any(|x| x.admission.request_id == request_id)
-        || actor_control::events(c, session)?
-            .iter()
-            .any(|x| x.admission.request_id == request_id))
+/// Check cross-ledger IDs before capacity and reuse the same scan for the sequence.
+fn other_enqueue_sequence(c: &rusqlite::Connection, request: &ActorQueueRequest) -> Result<u64> {
+    let mut history = crate::ActorSenderHistory::new(&request.sender, Some(&request.request_id));
+    crate::actor_notice::scan_sender_history(c, &request.session_id, &mut history)?;
+    history.scan_input_and_control(c, &request.session_id)?;
+    if history.request_used {
+        return Err(Error::Conflict("Actor request ID already used"));
+    }
+    Ok(history.last_message_id)
 }
-fn max_sequence(
+
+/// Historical sender sequences across the original Actor audits in this Session.
+pub(super) fn sender_sequence_in(
     c: &rusqlite::Connection,
     session: &str,
     sender: &str,
-    qs: &[ActorQueueFact],
 ) -> Result<u64> {
-    let mut max = qs
-        .iter()
-        .filter(|x| x.request.sender == sender)
-        .map(|x| x.request.message_id)
-        .max()
-        .unwrap_or(0);
-    for x in qs.iter().filter_map(|x| x.claim.as_ref()) {
-        if x.recipient_actor == sender {
-            max = max.max(x.message_id);
-        }
-    }
-    for x in actor_admission::events(c, session)? {
-        if x.admission.sender == sender {
-            max = max.max(x.admission.message_id);
-        }
-    }
-    for x in actor_control::events(c, session)? {
-        if x.admission.sender == sender {
-            max = max.max(x.admission.message_id);
-        }
-    }
-    for x in crate::actor_notice::events(c, session)? {
-        if x.request.sender == sender {
-            max = max.max(x.request.message_id);
-        }
-    }
-    Ok(max)
+    let other = nonqueue_sender_sequence_in(c, session, sender)?;
+    Ok(other.max(sender_history_in(c, session, sender, None)?.last_message_id))
 }
-fn same_recipient(fact: &ActorQueueFact, branch: &str, site: &str) -> bool {
-    fact.request.branch_id == branch && fact.request.recipient_site == site
+
+fn nonqueue_sender_sequence_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    sender: &str,
+) -> Result<u64> {
+    let mut history = crate::ActorSenderHistory::new(sender, None);
+    history.scan_input_and_control(c, session)?;
+    crate::actor_notice::scan_sender_history(c, session, &mut history)?;
+    Ok(history.last_message_id)
 }
-/// Order by priority and original enqueue position. After four urgent claims
-/// prefer an eligible normal Input. A prospective enqueue is the final fact.
-fn next_pending<'a>(
-    facts: impl Iterator<Item = &'a ActorQueueFact>,
-    branch: &str,
-    site: &str,
-    turn: u64,
-) -> Result<Option<&'a ActorQueueFact>> {
-    let mut latest = BTreeMap::new();
-    let mut urgent_claims = 0;
-    for (order, fact) in facts.enumerate() {
-        // Keep the first position even when an edit changes the priority.
-        latest
-            .entry(fact.request.request_id.as_str())
-            .or_insert((order, fact))
-            .1 = fact;
-        if fact.state == QueueState::Claimed && same_recipient(fact, branch, site) {
-            urgent_claims = if fact.request.priority < 0 {
-                urgent_claims + 1
+
+#[derive(Default)]
+struct EnqueueAudit {
+    existing: Option<ActorQueueFact>,
+    count: usize,
+    remaining: usize,
+    pending: usize,
+    sender_sequence: u64,
+}
+
+impl EnqueueAudit {
+    fn read_in(
+        c: &rusqlite::Connection,
+        request: &ActorQueueRequest,
+        mut foreground_order: Option<&mut MailboxOrder>,
+    ) -> Result<Self> {
+        let mut audit = Self::default();
+        let mut live = BTreeMap::new();
+        scan_events(c, &request.session_id, |fact| {
+            audit.count += 1;
+            audit.sender_sequence = audit
+                .sender_sequence
+                .max(fact.sender_sequence(&request.sender));
+            let remaining = remaining_facts(fact.state);
+            let occupies_slot = fact.occupies_slot(&request.branch_id, &request.recipient_site);
+            let id = if fact.request.request_id == request.request_id {
+                let id = fact.request.request_id.clone();
+                audit.existing = Some(fact);
+                id
+            } else if let Some(order) = foreground_order.as_deref_mut() {
+                let id = fact.request.request_id.clone();
+                order.record(fact, occupies_slot);
+                id
+            } else {
+                fact.request.request_id
+            };
+            if remaining != 0 {
+                live.insert(id, (remaining, occupies_slot));
+            } else {
+                live.remove(&id);
+            }
+        })?;
+        for (remaining, occupies_slot) in live.into_values() {
+            audit.remaining += remaining;
+            audit.pending += usize::from(occupies_slot);
+        }
+        Ok(audit)
+    }
+
+    fn admit_fresh(&self, c: &rusqlite::Connection, request: &ActorQueueRequest) -> Result<u64> {
+        let other_sequence = other_enqueue_sequence(c, request)?;
+        if self.pending >= MAX_PENDING_PER_RECIPIENT {
+            return Err(Error::Limit("Actor pending queue capacity reached"));
+        }
+        reserve_audit(self.count, 1, self.remaining + 3)?;
+        Ok(self.sender_sequence.max(other_sequence))
+    }
+}
+
+/// Only live slots affect selection. Retired claims still count toward
+/// the four-urgent fairness cap; edits keep the original enqueue order.
+#[derive(Default)]
+struct MailboxOrder {
+    live: BTreeMap<String, (usize, ActorQueueFact)>,
+    next_order: usize,
+    urgent_claims: usize,
+}
+
+impl MailboxOrder {
+    fn record(&mut self, fact: ActorQueueFact, occupies_slot: bool) {
+        let id = &fact.request.request_id;
+        if !occupies_slot {
+            self.live.remove(id);
+            return;
+        }
+        if fact.state == QueueState::Claimed {
+            self.urgent_claims = if fact.request.priority < 0 {
+                self.urgent_claims + 1
             } else {
                 0
             };
         }
+        if let Some((_, current)) = self.live.get_mut(id) {
+            *current = fact;
+        } else {
+            self.live.insert(id.clone(), (self.next_order, fact));
+            self.next_order += 1;
+        }
     }
-    let mut head = None;
-    for (order, fact) in latest
-        .into_values()
-        .filter(|(_, f)| same_recipient(f, branch, site))
-    {
-        if fact.state.needs_inspection() {
-            return Err(Error::Conflict(
-                "claimed queue item requires inspection, not replay",
-            ));
-        }
-        if fact.state != QueueState::Pending {
-            continue;
-        }
-        if matches!(fact.request.target, QueueTarget::Exact(t) if t < turn) {
-            return Err(Error::Conflict(
-                "stale explicit Turn needs pending queue deletion",
-            ));
-        }
-        if fact.request.target.matches_next(turn) {
-            let priority = fact.request.priority;
-            let rank = (urgent_claims >= 4 && priority < 0, priority, order);
-            if head.is_none_or(|(best, _)| rank < best) {
-                head = Some((rank, fact));
+
+    fn next_pending(
+        self,
+        turn: u64,
+        prospective: Option<ActorQueueFact>,
+    ) -> Result<Option<ActorQueueFact>> {
+        let mut head = None;
+        let incoming = prospective.map(|fact| (self.next_order, fact));
+        for (order, fact) in self.live.into_values().chain(incoming) {
+            if fact.state.needs_inspection() {
+                return Err(Error::Conflict(
+                    "claimed queue item requires inspection, not replay",
+                ));
+            }
+            if matches!(fact.request.target, QueueTarget::Exact(t) if t < turn) {
+                return Err(Error::Conflict(
+                    "stale explicit Turn needs pending queue deletion",
+                ));
+            }
+            if fact.request.target.matches_next(turn) {
+                let priority = fact.request.priority;
+                let rank = (self.urgent_claims >= 4 && priority < 0, priority, order);
+                if head.as_ref().is_none_or(|(best, _)| rank < *best) {
+                    head = Some((rank, fact));
+                }
             }
         }
+        Ok(head.map(|(_, fact)| fact))
     }
-    Ok(head.map(|(_, fact)| fact))
 }
 
 fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
@@ -882,13 +918,11 @@ fn idle_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u6
     Ok(current.next_turn)
 }
 
-/// A single unsettled Input may own the current Run. Hazards and Controls
-/// remain unconditional fences, including when publishing a successor.
-fn unsettled_input_in(
+fn require_effect_hazards_clear_in(
     c: &rusqlite::Connection,
     session: &str,
     branch: Option<&str>,
-) -> Result<Option<crate::ActorInputFact>> {
+) -> Result<()> {
     let hazardous: Option<i64> = db(c.query_row(
         "SELECT 1 FROM hazards h WHERE h.session_id=?1 AND h.state IN ('running','needs_inspection')
            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.id=h.run_id AND r.branch_id=?2))
@@ -900,24 +934,30 @@ fn unsettled_input_in(
             "queue receiver has unresolved effect hazards",
         ));
     }
-    if current_facts(&actor_control::events(c, session)?, |f| {
-        &f.admission.request_id
-    })
-    .any(|f| branch.is_none_or(|b| f.admission.branch_id == b) && f.state.needs_inspection())
-    {
+    Ok(())
+}
+
+fn require_controls_clear(blocked: bool) -> Result<()> {
+    if blocked {
         return Err(Error::Conflict(
             "uncertain Actor Control forbids queue delivery",
         ));
     }
-    let inputs = actor_admission::events(c, session)?;
-    let mut unresolved = current_facts(&inputs, |f| &f.admission.request_id).filter(|f| {
+    Ok(())
+}
+
+/// A single unsettled Input may own the current Run. Hazards and Controls
+/// remain unconditional fences, including when publishing a successor.
+fn unsettled_input_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    branch: Option<&str>,
+) -> Result<Option<crate::ActorInputFact>> {
+    require_effect_hazards_clear_in(c, session, branch)?;
+    require_controls_clear(actor_control::has_current_matching_in(c, session, |f| {
         branch.is_none_or(|b| f.admission.branch_id == b) && f.state.needs_inspection()
-    });
-    let input = unresolved.next();
-    if unresolved.next().is_some() {
-        return Err(Error::Conflict("multiple unsettled Actor Inputs"));
-    }
-    Ok(input.cloned())
+    })?)?;
+    actor_admission::one_unsettled_in(c, session, branch)
 }
 
 /// Closing an Agent neither consumes nor waits on a sibling branch's custody.
@@ -926,8 +966,10 @@ pub(crate) fn require_close_boundary_in(
     agent: crate::agent_owner::AgentKey<'_>,
 ) -> Result<()> {
     if unsettled_input_in(c, agent.session, Some(agent.branch))?.is_some()
-        || current_facts(&events(c, agent.session)?, |f| &f.request.request_id)
-            .any(|f| f.outstanding_on(agent.session, agent.branch))
+        || !queue_by_id_matching_in(c, agent.session, |fact| {
+            fact.outstanding_on(agent.session, agent.branch)
+        })?
+        .is_empty()
     {
         return Err(Error::Conflict("Agent still has outstanding Input custody"));
     }
@@ -957,19 +999,94 @@ pub(crate) fn require_structural_quiescence_in(
     require_queue_boundary_in(c, session, None)
 }
 
+struct BoundaryCustody {
+    input: Option<crate::ActorInputFact>,
+    queue: BTreeMap<String, ActorQueueFact>,
+}
+
+/// Structural checks need all three ledgers. Read the Session's audit range
+/// once, with the same decoder and independent bound for each ledger.
+fn boundary_custody_in(c: &rusqlite::Connection, session: &str) -> Result<BoundaryCustody> {
+    let mut query = db(c.prepare_cached(
+        "SELECT data_json,action FROM audit
+         WHERE session_id=?1 AND action IN (?2,?3,?4) ORDER BY seq",
+    ))?;
+    let mut rows = db(query.query(params![
+        session,
+        actor_control::ACTION,
+        actor_admission::ACTION,
+        ACTION
+    ]))?;
+    let (mut controls, mut inputs, mut queue) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut control_count, mut input_count, mut queue_count) = (0, 0, 0);
+    while let Some(row) = db(rows.next())? {
+        let action = db(row.get_ref(1))?
+            .as_str()
+            .map_err(|_| Error::Storage("invalid Actor audit action"))?;
+        match action {
+            actor_control::ACTION => {
+                actor_control::AUDIT.count_row(&mut control_count)?;
+                let fact: crate::ActorControlFact = actor_control::AUDIT.decode(row, 0)?;
+                if fact.state.needs_inspection() {
+                    controls.insert(fact.admission.request_id);
+                } else {
+                    controls.remove(&fact.admission.request_id);
+                }
+            }
+            actor_admission::ACTION => {
+                actor_admission::AUDIT.count_row(&mut input_count)?;
+                actor_admission::retain_unsettled(
+                    &mut inputs,
+                    actor_admission::AUDIT.decode(row, 0)?,
+                    None,
+                );
+            }
+            ACTION => {
+                AUDIT.count_row(&mut queue_count)?;
+                crate::retain_current_fact(
+                    &mut queue,
+                    AUDIT.decode(row, 0)?,
+                    |f: &ActorQueueFact| &f.request.request_id,
+                    |f| matches!(f.state, QueueState::Claimed | QueueState::Accepted),
+                );
+            }
+            _ => return Err(Error::Storage("unexpected Actor audit action")),
+        }
+    }
+    require_controls_clear(!controls.is_empty())?;
+    Ok(BoundaryCustody {
+        input: actor_admission::take_one_unsettled(inputs)?,
+        queue,
+    })
+}
+
+type LiveQueueOverlap<'a> = (
+    &'a str,
+    &'a crate::coordination::ProcessIdentity,
+    &'a crate::harness_binding::LiveInput,
+);
+
 pub(crate) fn require_queue_boundary_in(
     c: &rusqlite::Connection,
     session: &str,
-    overlapping: Option<(
-        &str,
-        &crate::coordination::ProcessIdentity,
-        &crate::harness_binding::LiveInput,
-    )>,
+    overlapping: Option<LiveQueueOverlap<'_>>,
 ) -> Result<()> {
-    let input = unsettled_input_in(c, session, None)?;
-    let queue = events(c, session)?;
-    let mut unresolved = current_facts(&queue, |f| &f.request.request_id)
-        .filter(|fact| matches!(fact.state, QueueState::Claimed | QueueState::Accepted));
+    require_effect_hazards_clear_in(c, session, None)?;
+    require_actor_custody_in(c, session, overlapping)
+}
+
+/// Cold layout check after the layout owner has checked hazards in this snapshot.
+pub(crate) fn require_cold_actor_custody_in(c: &rusqlite::Connection, session: &str) -> Result<()> {
+    require_actor_custody_in(c, session, None)
+}
+
+fn require_actor_custody_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    overlapping: Option<LiveQueueOverlap<'_>>,
+) -> Result<()> {
+    let BoundaryCustody { input, queue } = boundary_custody_in(c, session)?;
+    let mut unresolved = queue.values();
     match (unresolved.next(), input, overlapping) {
         (None, None, _) => Ok(()),
         (Some(queue), Some(fact), Some((run, process, live)))
@@ -1046,28 +1163,11 @@ pub(crate) fn publish_prepared_queue_in(
     }
     writer(connection, owner, &request.session_id, request.writer_epoch)?;
     branch_in(connection, &request.session_id, &request.branch_id)?;
-    let all = events(connection, &request.session_id)?;
-    if all
-        .iter()
-        .any(|item| item.request.request_id == request.request_id)
-        || collision(connection, &request.session_id, &request.request_id)?
-    {
+    let audit = EnqueueAudit::read_in(connection, &request, None)?;
+    if audit.existing.is_some() {
         return Err(Error::Conflict("Actor request ID already used"));
     }
-    let current = latest(&all);
-    if current
-        .values()
-        .filter(|fact| {
-            same_recipient(fact, &request.branch_id, &request.recipient_site)
-                && matches!(fact.state, QueueState::Pending | QueueState::Claimed)
-        })
-        .count()
-        >= MAX_PENDING_PER_RECIPIENT
-    {
-        return Err(Error::Limit("Actor pending queue capacity reached"));
-    }
-    reserve_audit(&all, 1, future_facts(&all) + 3)?;
-    let last_sequence = max_sequence(connection, &request.session_id, &request.sender, &all)?;
+    let last_sequence = audit.admit_fresh(connection, &request)?;
     if request.message_id <= last_sequence {
         return Err(Error::Denied(
             "Actor queued source sequence is stale or duplicated",
@@ -1094,8 +1194,7 @@ pub(crate) fn next_message_id_in(
     if !token(session, 128) || !token(sender, 128) {
         return Err(Error::Denied("invalid Actor queue sender sequence scope"));
     }
-    let all = events(connection, session)?;
-    max_sequence(connection, session, sender, &all)?
+    sender_sequence_in(connection, session, sender)?
         .checked_add(1)
         .ok_or(Error::Limit("Actor queue sender sequence exhausted"))
 }
@@ -1370,10 +1469,7 @@ impl SessionStore {
             host.authorize_in(&tx, crate::AgentPermission::View)?;
             if host.queue_replay_in(&tx)?.is_some() {
                 // Return the original fact without opening the vault.
-                let existing = events(&tx, &request.session_id)?
-                    .into_iter()
-                    .rev()
-                    .find(|fact| fact.request.request_id == request.request_id)
+                let existing = scan_current(&tx, &request.session_id, &request.request_id)?
                     .ok_or(Error::Storage("host send lost original queue fact"))?;
                 db(tx.commit())?;
                 return Ok((existing, false));
@@ -1415,13 +1511,17 @@ impl SessionStore {
         if projection.is_none() {
             require_fresh()?;
         }
-        let all = events(&tx, &request.session_id)?;
+        // Only a bound foreground submit must also compare the prospective
+        // item with the original FIFO and claim-fairness history.
+        let foreground_turn = direct_send.and_then(|(_, turn)| turn);
+        let mut foreground_order = MailboxOrder::default();
+        let mut audit = EnqueueAudit::read_in(
+            &tx,
+            &request,
+            foreground_turn.map(|_| &mut foreground_order),
+        )?;
         if let Some(projection) = projection {
-            if let Some(existing) = all
-                .iter()
-                .rev()
-                .find(|item| item.request.request_id == request.request_id)
-            {
+            if let Some(existing) = audit.existing.take() {
                 if existing.request.branch_id != request.branch_id
                     || existing.request.sender != request.sender
                     || existing.payload_sha256 != hash_payload(payload.as_bytes())
@@ -1438,7 +1538,6 @@ impl SessionStore {
                         }
                     }));
                 }
-                let existing = existing.clone();
                 db(tx.commit())?;
                 return Ok((existing, false));
             }
@@ -1449,26 +1548,10 @@ impl SessionStore {
                 })?;
             }
         }
-        if (projection.is_none()
-            && all
-                .iter()
-                .any(|item| item.request.request_id == request.request_id))
-            || collision(&tx, &request.session_id, &request.request_id)?
-        {
+        if audit.existing.is_some() {
             return Err(Error::Conflict("Actor request ID already used"));
         }
-        if current_facts(&all, |f| f.request.request_id.as_str())
-            .filter(|f| {
-                same_recipient(f, &request.branch_id, &request.recipient_site)
-                    && matches!(f.state, QueueState::Pending | QueueState::Claimed)
-            })
-            .count()
-            >= MAX_PENDING_PER_RECIPIENT
-        {
-            return Err(Error::Limit("Actor pending queue capacity reached"));
-        }
-        reserve_audit(&all, 1, future_facts(&all) + 3)?;
-        let last_sequence = max_sequence(&tx, &request.session_id, &request.sender, &all)?;
+        let last_sequence = audit.admit_fresh(&tx, &request)?;
         if mint_sequence {
             request.message_id = last_sequence
                 .checked_add(1)
@@ -1488,19 +1571,16 @@ impl SessionStore {
             claim: None,
             note: None,
         };
-        if let Some((_, Some(turn))) = direct_send {
-            let head = next_pending(
-                all.iter().chain([&fact]),
-                &fact.request.branch_id,
-                &fact.request.recipient_site,
-                turn,
-            )?;
-            if head.is_none_or(|head| head.request.request_id != fact.request.request_id) {
-                return Err(Error::Conflict(
+        let fact = if let Some((send, Some(turn))) = direct_send {
+            foreground_order
+                .next_pending(turn, Some(fact))?
+                .filter(|head| head.request.request_id == send.request_id())
+                .ok_or(Error::Conflict(
                     "another Input is next for this foreground Agent",
-                ));
-            }
-        }
+                ))?
+        } else {
+            fact
+        };
         if matches!(projection, Some(QueueProjection::Continuation)) {
             Self::reserve_delegation_continuation_in(
                 &tx,
@@ -1549,9 +1629,8 @@ impl SessionStore {
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, expected_epoch)?;
         let all = events(&tx, session)?;
-        let old = latest(&all)
-            .remove(request_id)
-            .ok_or(Error::Denied("queue item does not exist"))?;
+        let old =
+            current_fact(&all, request_id).ok_or(Error::Denied("queue item does not exist"))?;
         if old.state != QueueState::Pending || old.revision != expected_revision {
             return Err(Error::Conflict(
                 "queue edit requires exact pending revision",
@@ -1561,10 +1640,10 @@ impl SessionStore {
             return Err(Error::Denied("accepted EventInput cannot be edited"));
         }
         old.request.require_open_for_payload(&tx)?;
-        reserve_audit(&all, 1, future_facts(&all))?;
+        reserve_audit(all.len(), 1, future_facts(&all))?;
         let vault = self.existing_local_secret_store()?;
         let new_ref = random_secret_ref(session, request_id)?;
-        let mut next = old;
+        let mut next = old.clone();
         let retired = std::mem::replace(&mut next.payload_ref, new_ref);
         next.revision += 1;
         next.payload_sha256 = hash_payload(payload.as_bytes());
@@ -1578,360 +1657,6 @@ impl SessionStore {
         Ok(next)
     }
 
-    /// AW-P6-10D: a matching `mq_` hash plus a Settled Input is NOT proof
-    /// that the original model actually requested and received a successful
-    /// `queue_enqueue` Tool receipt. Inspect the ONE existing immutable
-    /// TurnJournal in the SAME SQLite writer transaction as disposition.
-    /// Never copy provider-private data, model arguments or queue ciphertext
-    /// into the disposition/queue audit. No second journal/provenance table.
-    fn original_model_enqueue_receipt(
-        conn: &rusqlite::Connection,
-        owner: &PrincipalId,
-        origin: &actor_admission::ActorInputFact,
-        initial: &ActorQueueFact,
-    ) -> Result<bool> {
-        let session = &origin.admission.session_id;
-        let branch = &origin.admission.branch_id;
-        let mut runs = db(conn.prepare(
-            "SELECT id,identity_json FROM runs
-             WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3
-               AND produced_from_writer_epoch=?4
-               AND status='completed' AND attach_status='attached'
-             ORDER BY id LIMIT 2",
-        ))?;
-        let matches = db(runs.query_map(
-            params![
-                session,
-                branch,
-                origin.admission.turn_id,
-                origin.admission.writer_epoch
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ))?;
-        let matches = db(matches.collect::<rusqlite::Result<Vec<_>>>())?;
-        if matches.len() != 1 {
-            return Ok(false);
-        }
-        let (run_id, identity) = &matches[0];
-        let identity: InvocationIdentity = crate::decode(identity)?;
-        if identity.actor != *owner {
-            return Ok(false);
-        }
-        let mut query =
-            db(conn
-                .prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513"))?;
-        let entries = db(query.query_map([run_id], |row| row.get::<_, String>(0)))?;
-        let mut invocation_started = BTreeMap::<
-            u32,
-            (
-                InvocationIdentity,
-                Option<aw_agent_core::ToolDeclarationEvidence>,
-            ),
-        >::new();
-        let mut model_reply_received = false;
-        let mut proposals = BTreeMap::<String, ToolCall>::new();
-        let mut revisions = BTreeMap::<String, ToolCall>::new();
-        let mut started = BTreeMap::<String, ToolRecord>::new();
-        let mut matched_receipts = 0u32;
-        let mut count = 0;
-        for encoded in entries {
-            count += 1;
-            if count > 512 {
-                return Err(Error::Limit(
-                    "original model ToolJournal requires owner inspection",
-                ));
-            }
-            let entry: JournalEntry = crate::decode(&db(encoded)?)?;
-            match entry {
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity,
-                    tool_declarations,
-                } if identity.actor == *owner => {
-                    invocation_started.insert(ordinal, (identity, tool_declarations));
-                }
-                JournalEntry::InvocationFinished { record } => {
-                    model_reply_received = record.outcome == "response_received"
-                        && record.meta.is_some()
-                        && invocation_started.get(&record.ordinal).is_some_and(
-                            |(identity, declarations)| {
-                                identity == &record.identity
-                                    && declarations == &record.tool_declarations
-                            },
-                        );
-                }
-                JournalEntry::Assistant { message } => {
-                    if message.role == Role::Assistant && model_reply_received {
-                        for call in message.tool_calls {
-                            if call.name == "queue_enqueue" {
-                                proposals.insert(call.id.clone(), call);
-                            }
-                        }
-                    }
-                    model_reply_received = false;
-                }
-                JournalEntry::ToolRevised {
-                    original,
-                    revised,
-                    source_id,
-                    source_kind,
-                    source_epoch,
-                    effect,
-                } if proposals.get(&original.id) == Some(&original)
-                    && revised.name == "queue_enqueue"
-                    && revised.id == original.id
-                    && effect == ToolEffect::Write
-                    && source_kind == "host"
-                    && source_id == "trusted-host"
-                    && source_epoch == 1 =>
-                {
-                    revisions.insert(original.id, revised);
-                }
-                JournalEntry::ToolStarted { record, source } => {
-                    // Exact original Host/trusted-host/epoch1 provenance is
-                    // recorded by the SAME trusted Agent/ToolRegistry before
-                    // effect dispatch. Legacy/unattributed or foreign intents
-                    // remain readable but cannot claim model-owned Queue.
-                    if source.as_ref() != Some(&ToolSourceEvidence::trusted_host()) {
-                        continue;
-                    }
-                    if record.call.name != "queue_enqueue"
-                        || record.effect != ToolEffect::Write
-                        || record.status != ToolStatus::Running
-                        || record.execution_site != initial.request.recipient_site
-                    {
-                        continue;
-                    }
-                    let proposed = proposals.get(&record.call.id) == Some(&record.call)
-                        || revisions.get(&record.call.id) == Some(&record.call);
-                    let args = record.call.arguments.as_object();
-                    let text = args.and_then(|args| {
-                        (args.len() == 2
-                            && args.get("op").and_then(|v| v.as_str()) == Some("enqueue"))
-                        .then(|| args.get("text").and_then(|v| v.as_str()))
-                        .flatten()
-                    });
-                    if proposed
-                        && text
-                            .is_some_and(|t| hash_payload(t.as_bytes()) == initial.payload_sha256)
-                    {
-                        started.insert(record.call.id.clone(), record);
-                    }
-                }
-                JournalEntry::ToolFinished { record } => {
-                    let started_matches = started.get(&record.call.id).is_some_and(|intent| {
-                        intent.call == record.call
-                            && intent.effect == record.effect
-                            && intent.execution_site == record.execution_site
-                    });
-                    if !started_matches || record.status != ToolStatus::Succeeded {
-                        continue;
-                    }
-                    let Some(output) = &record.output else {
-                        continue;
-                    };
-                    if output.is_error || output.truncated {
-                        continue;
-                    }
-                    let Ok(output) = serde_json::from_str::<serde_json::Value>(&output.content)
-                    else {
-                        continue;
-                    };
-                    if output.get("kind").and_then(|v| v.as_str()) == Some("queued_future_input")
-                        && output.get("request_id").and_then(|v| v.as_str())
-                            == Some(&initial.request.request_id)
-                        && output.get("state").and_then(|v| v.as_str()) == Some("pending")
-                        && output.get("revision").and_then(|v| v.as_u64()) == Some(1)
-                        && output.get("target").and_then(|v| v.as_str()) == Some("auto")
-                        && output.get("priority").and_then(|v| v.as_i64()) == Some(0)
-                        && output.get("execution").and_then(|v| v.as_str())
-                            == Some("NOT_DISPATCHED")
-                        && output.get("retry").and_then(|v| v.as_str()) == Some("NEVER_AUTOMATIC")
-                    {
-                        matched_receipts += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(matched_receipts == 1)
-    }
-
-    /// Original actor queue UPDATE/DELETE under exactly one original
-    /// active journaled model Turn, without a model-controlled sender/target.
-    /// BOTH the queue fact and the stable per-Turn disposition audit marker
-    /// commit atomically in the SAME original SQLite v33 BEGIN IMMEDIATE.
-    /// The model may only edit an *unclaimed* prior model-created `mq_` item
-    /// from this same original sender/branch/site, at an exact revision.
-    /// No standalone call may retry after an uncertain postcommit unlink.
-    pub fn actor_queue_model_disposition(
-        &self,
-        owner: &PrincipalId,
-        request: ModelQueueDispositionRequest,
-        replacement: Option<&str>,
-    ) -> Result<ActorQueueView> {
-        request.validate()?;
-        match (request.kind, replacement) {
-            (ModelQueueDispositionKind::Update, Some(text))
-                if !text.is_empty()
-                    && text.len() <= MAX_MODEL_EDIT
-                    && !text.contains('\0')
-                    && !text
-                        .chars()
-                        .any(|c| c.is_control() && c != '\n' && c != '\t') => {}
-            (ModelQueueDispositionKind::Delete, None) => {}
-            _ => {
-                return Err(Error::Denied(
-                    "model queue disposition requires exact update text or deletion-only intent",
-                ))
-            }
-        }
-        let mut conn = self.connection()?;
-        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-        branch_in(&tx, &request.session_id, &request.branch_id)?;
-        // No caller-supplied ToolContext can substitute for the latest
-        // ORIGINAL immutable Input Dispatching fact during this CAS.
-        let origin = actor_admission::events(&tx, &request.session_id)?
-            .into_iter()
-            .rev()
-            .find(|fact| fact.admission.request_id == request.originating_input_request_id)
-            .ok_or(Error::Denied(
-                "model disposition has no original Input admission",
-            ))?;
-        if origin.state != actor_admission::InputAdmissionState::Dispatching
-            || origin.admission.session_id != request.session_id
-            || origin.admission.branch_id != request.branch_id
-            || origin.admission.writer_epoch != request.writer_epoch
-            || origin.admission.turn_id != request.originating_turn_id
-            || origin.admission.sender != request.sender
-            || origin.admission.target != request.sender
-        {
-            return Err(Error::Denied(
-                "model disposition must match original running Input",
-            ));
-        }
-        // A string beginning `mq_` is NOT provenance. The target must
-        // literally be the D2A deterministic receipt of an EARLIER,
-        // factually settled original owning Agent Turn in this Session,
-        // branch and exact same Actor generation. A forged queued item
-        // with a model-looking ID cannot be modified as model-owned.
-        let mut historical = BTreeMap::new();
-        for fact in actor_admission::events(&tx, &request.session_id)? {
-            historical.insert(fact.admission.request_id.clone(), fact);
-        }
-        let original_origin = historical
-            .values()
-            .find(|fact| {
-                fact.state == actor_admission::InputAdmissionState::Settled
-                    && fact.admission.turn_id < request.originating_turn_id
-                    && fact.admission.session_id == request.session_id
-                    && fact.admission.branch_id == request.branch_id
-                    && fact.admission.sender == request.sender
-                    && fact.admission.target == request.sender
-                    && model_queue_request_id(
-                        &request.session_id,
-                        &request.branch_id,
-                        fact.admission.turn_id,
-                    ) == request.target_request_id
-            })
-            .ok_or(Error::Denied(
-                "model queue target lacks settled original model-enqueue Turn provenance",
-            ))?;
-        let dispositions = model_disposition_events(&tx, &request.session_id)?;
-        if dispositions.len() >= MAX_MODEL_DISPOSITIONS
-            || dispositions.iter().any(|fact| {
-                fact.request.intent_id == request.intent_id
-                    || (fact.request.branch_id == request.branch_id
-                        && fact.request.originating_turn_id == request.originating_turn_id)
-            })
-        {
-            return Err(Error::Conflict(
-                "original Turn already committed one model queue disposition",
-            ));
-        }
-        let all = events(&tx, &request.session_id)?;
-        let old = latest(&all)
-            .remove(&request.target_request_id)
-            .ok_or(Error::Denied("model queue target does not exist"))?;
-        if old.request.branch_id != request.branch_id
-            || old.request.recipient_site != request.recipient_site
-            || old.request.sender != request.sender
-            || old.state != QueueState::Pending
-            || old.revision != request.expected_revision
-        {
-            return Err(Error::Conflict(
-                "model queue target must be same owner, site, and exact Pending revision",
-            ));
-        }
-        // The FIRST immutable queue fact is the Tool's original encrypted
-        // Pending payload, even if a later owner edited its ciphertext.
-        // Verify actual original journal evidence atomically with the new
-        // model disposition; the old mq_ name alone proves nothing.
-        let initial = all
-            .iter()
-            .find(|fact| fact.request.request_id == old.request.request_id)
-            .ok_or(Error::Denied("original model queue creation fact missing"))?;
-        if initial.state != QueueState::Pending
-            || initial.revision != 1
-            || initial.request.target != QueueTarget::Auto
-            || initial.request.priority != 0
-            || initial.request.branch_id != old.request.branch_id
-            || initial.request.recipient_site != old.request.recipient_site
-            || initial.request.sender != old.request.sender
-            || initial.request.message_id != old.request.message_id
-            || !Self::original_model_enqueue_receipt(&tx, owner, original_origin, initial)?
-        {
-            return Err(Error::Denied(
-                "model queue disposition lacks original successful queue_enqueue Tool receipt",
-            ));
-        }
-        let revision = old
-            .revision
-            .checked_add(1)
-            .ok_or(Error::Limit("model queue target revision exhausted"))?;
-        // Queue service still reserves all claims/acceptance/closure facts.
-        // One separately immutable disposition audit must also fit.
-        reserve_audit(&all, 1, future_facts(&all))?;
-        let mut next = old;
-        next.revision = revision;
-        let record = |tx: &rusqlite::Connection, next: &ActorQueueFact| {
-            audit_fact(tx, owner, next)?;
-            audit(
-                tx,
-                &request.session_id,
-                owner,
-                MODEL_DISPOSITION_ACTION,
-                serde_json::to_value(ModelQueueDispositionFact {
-                    request: request.clone(),
-                    resulting_revision: revision,
-                    resulting_state: next.state,
-                })
-                .map_err(|_| {
-                    Error::Storage("cannot serialize bounded model disposition receipt")
-                })?,
-            )
-        };
-        if let Some(body) = replacement {
-            next.request.require_open_for_payload(&tx)?;
-            let vault = self.existing_local_secret_store()?;
-            let new_ref = random_secret_ref(&request.session_id, &request.intent_id)?;
-            let retired = std::mem::replace(&mut next.payload_ref, new_ref);
-            next.payload_sha256 = hash_payload(body.as_bytes());
-            vault.put_then_publish(&next.payload_ref, body.as_bytes(), || {
-                record(&tx, &next)?;
-                db(tx.commit())
-            })?;
-            drop(conn);
-            vault.delete(&retired)?;
-        } else {
-            next.state = QueueState::Deleted;
-            record(&tx, &next)?;
-            self.commit_queue_retirement(tx, owner, &next)?;
-        }
-        Ok(ActorQueueView::from(&next))
-    }
-
     /// An owner-only metadata snapshot never returns plaintext. Even the
     /// encrypted custody reference is not an authorization to read it.
     pub fn actor_queue_list(
@@ -1940,7 +1665,7 @@ impl SessionStore {
         session: &str,
     ) -> Result<Vec<ActorQueueFact>> {
         let conn = self.connection()?;
-        owner_queue_in(&conn, owner, session)
+        Ok(owner_queue_matching_in(&conn, owner, session, |_| true)?.collect())
     }
     pub fn actor_queue_fact(
         &self,
@@ -1977,8 +1702,7 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
-        let current = latest(&events(&tx, session)?);
-        let fact = current.get(request_id).ok_or(Error::Denied(
+        let fact = scan_current(&tx, session, request_id)?.ok_or(Error::Denied(
             "queued execution owner requires an existing queue fact",
         ))?;
         if fact.state != QueueState::Pending {
@@ -2119,57 +1843,8 @@ impl SessionStore {
         )
     }
 
-    /// Reserve the execution root in the same transaction as the original queue claim.
-    #[allow(clippy::too_many_arguments)]
-    pub fn actor_queue_claim_next_for_driver(
-        &self,
-        agent: &aw_agent_core::Agent,
-        scope: &aw_agent_core::InvocationScope,
-        site: &str,
-        recipient_actor: &str,
-        writer_epoch: u64,
-        source: Option<&crate::SandboxExecution>,
-        identity: &InvocationIdentity,
-    ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
-        self.actor_queue_claim_selected_for_driver(
-            agent,
-            scope,
-            site,
-            recipient_actor,
-            writer_epoch,
-            source,
-            identity,
-            QueueDriverInput::Next,
-        )
-    }
-
-    /// With a bound send, only that untouched Input may claim the next ordinary
-    /// mailbox slot. Earlier work keeps its priority and remains Pending.
-    #[allow(clippy::too_many_arguments)]
-    pub fn actor_queue_claim_for_driver(
-        &self,
-        agent: &aw_agent_core::Agent,
-        scope: &aw_agent_core::InvocationScope,
-        site: &str,
-        recipient_actor: &str,
-        writer_epoch: u64,
-        source: Option<&crate::SandboxExecution>,
-        identity: &InvocationIdentity,
-        bound_send: Option<&crate::PreparedAgentSend>,
-    ) -> Result<QueueAdmission<(ClaimedQueueInput, crate::QueueExecutionPermit)>> {
-        self.actor_queue_claim_selected_for_driver(
-            agent,
-            scope,
-            site,
-            recipient_actor,
-            writer_epoch,
-            source,
-            identity,
-            bound_send.map_or(QueueDriverInput::Next, QueueDriverInput::Direct),
-        )
-    }
-
-    /// A scoped hint may claim only its untouched original Input when selected by the mailbox.
+    /// Reserve the execution root with the original Queue claim. A scoped
+    /// selection can claim only its untouched Input at the mailbox head.
     #[allow(clippy::too_many_arguments)]
     pub fn actor_queue_claim_selected_for_driver(
         &self,
@@ -2356,8 +2031,14 @@ impl SessionStore {
                 "queue receiver branch/Turn/mailbox is not ready",
             ));
         }
-        let all = events(&tx, session)?;
-        let Some(selected) = next_pending(all.iter(), branch, site, turn)? else {
+        let mut order = MailboxOrder::default();
+        let mut queue_sequence = 0;
+        scan_events(&tx, session, |fact| {
+            queue_sequence = queue_sequence.max(fact.sender_sequence(recipient_actor));
+            let occupies_slot = fact.occupies_slot(branch, site);
+            order.record(fact, occupies_slot);
+        })?;
+        let Some(selected) = order.next_pending(turn, None)? else {
             return Ok(QueueAdmission::Idle);
         };
         let original = match input {
@@ -2368,7 +2049,7 @@ impl SessionStore {
                 if selected.request.request_id != send.queue().request_id {
                     return Ok(QueueAdmission::Idle);
                 }
-                send.require_original(selected)?;
+                send.require_original(&selected)?;
                 None
             }
             QueueDriverInput::ChildSend(send) => {
@@ -2377,7 +2058,7 @@ impl SessionStore {
                 }
                 // A cold receiver has a new ActorKey. The original audit fact binds
                 // the old sender, pristine revision, and exact encrypted payload.
-                send.require_original(selected)?;
+                send.require_original(&selected)?;
                 None
             }
         };
@@ -2411,7 +2092,7 @@ impl SessionStore {
         // A claim is non-replayable. Fence the receiver before opening the payload.
         crate::harness_binding::current_constraint_in(&tx, owner, session, branch)?
             .require_prepared(prepared)?;
-        let reservation = match reserve(&tx, process, turn, selected) {
+        let reservation = match reserve(&tx, process, turn, &selected) {
             Ok(ControlFlow::Continue(reservation)) => reservation,
             Ok(ControlFlow::Break(wait)) => return Ok(QueueAdmission::Deferred(wait)),
             Err(error) => return QueueAdmission::preclaim_error(error),
@@ -2441,7 +2122,8 @@ impl SessionStore {
             String::from_utf8(bytes.to_vec())
                 .map_err(|_| Error::Denied("queued private payload is not UTF-8"))?,
         );
-        let next_id = max_sequence(&tx, session, recipient_actor, &all)?
+        let next_id = queue_sequence
+            .max(nonqueue_sender_sequence_in(&tx, session, recipient_actor)?)
             .checked_add(1)
             .ok_or(Error::Limit("Actor sender sequence exhausted"))?;
         let claim = QueueClaim {
@@ -2456,7 +2138,7 @@ impl SessionStore {
             state: QueueState::Claimed,
             revision: selected.revision + 1,
             claim: Some(claim),
-            ..selected.clone()
+            ..selected
         };
         audit_fact(&tx, owner, &fact)?;
         self.commit_and_wake(tx)?;
@@ -2494,16 +2176,17 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, &expected.request.session_id, claim.writer_epoch)?;
-        let all = events(&tx, &expected.request.session_id)?;
-        if latest(&all).get(&expected.request.request_id) != Some(expected) {
+        let current = scan_current(
+            &tx,
+            &expected.request.session_id,
+            &expected.request.request_id,
+        )?;
+        if current.as_ref() != Some(expected) {
             return Err(Error::Conflict("queue ACK claim CAS changed"));
         }
         let input_id =
             queued_input_request_id(&expected.request.session_id, &expected.request.request_id);
-        let accepted = actor_admission::events(&tx, &expected.request.session_id)?
-            .into_iter()
-            .rev()
-            .find(|x| x.admission.request_id == input_id)
+        let accepted = actor_admission::current_in(&tx, &expected.request.session_id, &input_id)?
             .ok_or(Error::Denied("queue has no original accepted Actor Input"))?;
         if accepted.state != actor_admission::InputAdmissionState::Accepted
             || !expected.matches_input(&accepted.admission)
@@ -2551,10 +2234,13 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, &input.session_id, input.writer_epoch)?;
-        let all = events(&tx, &input.session_id)?;
-        let Some(old) = latest(&all).into_values().find(|f| {
-            queued_input_request_id(&input.session_id, &f.request.request_id) == input.request_id
-        }) else {
+        let Some(old) = queue_by_id_in(&tx, &input.session_id)?
+            .into_values()
+            .find(|f| {
+                queued_input_request_id(&input.session_id, &f.request.request_id)
+                    == input.request_id
+            })
+        else {
             return Ok(None);
         };
         let process = self
@@ -2566,10 +2252,7 @@ impl SessionStore {
             ));
         }
         require_input_claim(&old, input, &process.process_id, process.store_generation)?;
-        let input_fact = actor_admission::events(&tx, &input.session_id)?
-            .into_iter()
-            .rev()
-            .find(|x| x.admission.request_id == input.request_id)
+        let input_fact = actor_admission::current_in(&tx, &input.session_id, &input.request_id)?
             .ok_or(Error::Denied("queue lacks original settled Input fact"))?;
         if input_fact.admission != *input
             || input_fact.state != actor_admission::InputAdmissionState::Settled
@@ -2595,8 +2278,7 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
-        let old = latest(&events(&tx, session)?)
-            .remove(id)
+        let old = scan_current(&tx, session, id)?
             .ok_or(Error::Denied("queued request does not exist"))?;
         if old.state != QueueState::Pending {
             return Err(Error::Conflict("only pending queue can be deleted"));
@@ -2626,9 +2308,7 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
-        let old = latest(&events(&tx, session)?)
-            .remove(id)
-            .ok_or(Error::Denied("queue claim not found"))?;
+        let old = scan_current(&tx, session, id)?.ok_or(Error::Denied("queue claim not found"))?;
         if !matches!(old.state, QueueState::Claimed | QueueState::Accepted) {
             return Err(Error::Conflict(
                 "only uncertain queue delivery needs inspection",

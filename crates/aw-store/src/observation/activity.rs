@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 // Queue details require the original Session owner and an accessible
 // Session tree, in addition to the Agent View checked by the outer read.
-fn queue_visible(c: &Connection, caller: &PrincipalId, session: &str) -> Result<bool> {
+pub(crate) fn queue_visible(c: &Connection, caller: &PrincipalId, session: &str) -> Result<bool> {
     if !principal_is_session_owner(c, session, caller)? {
         return Ok(false);
     }
@@ -35,10 +35,21 @@ pub(super) fn agent_activity_in(
         AgentLifecycle::Closed => (AgentJobState::Closed, 0),
         AgentLifecycle::Closing => (AgentJobState::Closing, 0),
         AgentLifecycle::Open => {
-            let queue = actor_queue::owner_queue_in(c, caller, session)?;
-            let controls = actor_control::owner_controls_in(c, caller, session)?;
-            let blocked = queue.iter().any(|f| f.state.needs_inspection())
-                || controls.iter().any(|f| f.state.needs_inspection())
+            let queue = actor_queue::owner_queue_matching_in(c, caller, session, |fact| {
+                fact.state.needs_inspection() || fact.outstanding_on(session, branch)
+            })?;
+            let mut queue_blocked = false;
+            let mut queued = 0;
+            for fact in queue {
+                queue_blocked |= fact.state.needs_inspection();
+                queued += u64::from(fact.outstanding_on(session, branch));
+            }
+            let control_blocked =
+                actor_control::owner_has_current_matching_in(c, caller, session, |f| {
+                    f.state.needs_inspection()
+                })?;
+            let blocked = queue_blocked
+                || control_blocked
                 || !branch_activity.has_active_run
                     && context::needs_reconciliation_in(c, &session_in(c, session)?)?;
             let state = if blocked {
@@ -48,10 +59,6 @@ pub(super) fn agent_activity_in(
             } else {
                 AgentJobState::Idle
             };
-            let queued = queue
-                .iter()
-                .filter(|f| f.outstanding_on(session, branch))
-                .count() as u64;
             (state, queued)
         }
     };
@@ -63,6 +70,16 @@ pub(super) fn agent_activity_in(
             .unwrap_or(branch_activity.next_turn)
             .into(),
     }))
+}
+
+pub(super) fn settled_outcome(outcome: aw_agent_core::Outcome) -> SettledTurnOutcome {
+    use aw_agent_core::Outcome;
+    match outcome {
+        Outcome::Completed => SettledTurnOutcome::Completed,
+        Outcome::Failed => SettledTurnOutcome::Failed,
+        Outcome::Cancelled => SettledTurnOutcome::Cancelled,
+        Outcome::Incomplete => SettledTurnOutcome::Incomplete,
+    }
 }
 
 pub(super) fn turn_activity_in(
@@ -77,19 +94,17 @@ pub(super) fn turn_activity_in(
         let activity = match observation.status {
             TurnStatus::Running => {
                 let cancelling = queue_visible(c, caller, session)?
-                    && actor_control::owner_controls_in(c, caller, session)?
-                        .iter()
-                        .any(|f| {
-                            f.admission.branch_id == *branch
-                                && f.admission.turn_id == turn
-                                && f.admission.action == crate::ActorControlAction::CancelTurn
-                                && matches!(
-                                    f.state,
-                                    crate::ActorControlState::Prepared
-                                        | crate::ActorControlState::Applied
-                                        | crate::ActorControlState::Unknown
-                                )
-                        });
+                    && actor_control::owner_has_current_matching_in(c, caller, session, |f| {
+                        f.admission.branch_id == *branch
+                            && f.admission.turn_id == turn
+                            && f.admission.action == crate::ActorControlAction::CancelTurn
+                            && matches!(
+                                f.state,
+                                crate::ActorControlState::Prepared
+                                    | crate::ActorControlState::Applied
+                                    | crate::ActorControlState::Unknown
+                            )
+                    })?;
                 if cancelling {
                     TurnJobActivity::Cancelling
                 } else {
@@ -115,21 +130,18 @@ pub(super) fn turn_activity_in(
         let branch_activity = turn_observation::branch_activity_in(c, session, branch)?;
         if turn >= branch_activity.next_turn {
             let waiting = turn == branch_activity.next_turn
-                && actor_queue::owner_queue_in(c, caller, session)?
-                    .iter()
-                    .any(|f| f.waits_for_next(session, branch, turn));
+                && actor_queue::owner_queue_matching_in(c, caller, session, |fact| {
+                    fact.waits_for_next(session, branch, turn)
+                })?
+                .next()
+                .is_some();
             return Ok((waiting.then_some(TurnJobActivity::Waiting), None));
         }
     }
     Ok(
         match crate::history_owner::inherited_outcome_in(c, caller, session, branch, turn)? {
             Some((outcome, scope)) => {
-                let outcome = match outcome {
-                    aw_agent_core::Outcome::Completed => SettledTurnOutcome::Completed,
-                    aw_agent_core::Outcome::Failed => SettledTurnOutcome::Failed,
-                    aw_agent_core::Outcome::Cancelled => SettledTurnOutcome::Cancelled,
-                    aw_agent_core::Outcome::Incomplete => SettledTurnOutcome::Incomplete,
-                };
+                let outcome = settled_outcome(outcome);
                 (Some(TurnJobActivity::Settled { outcome }), Some(scope))
             }
             None => (None, None),

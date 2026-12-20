@@ -9072,11 +9072,15 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
             let (a, model_calls, _) = agent();
             let owner = a.actor().clone();
             let identity = a.default_identity().unwrap();
+            let workspace = store.create_workspace(&owner, None, "receipt").unwrap();
             let (session, branch) = store
-                .create(
+                .create_in_workspace(
                     &owner,
                     "Tool receipt crossing original owner crash",
                     binding(),
+                    None,
+                    Some(&workspace.id),
+                    None,
                 )
                 .unwrap();
             let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
@@ -9093,8 +9097,12 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
                 name: "write".into(),
                 arguments: serde_json::json!({"path":"/fixture/observed", "content":"once"}),
             };
+            let later = ToolCall {
+                id: "after_archive".into(),
+                ..call.clone()
+            };
             let mut proposed = Message::text(2, Role::Assistant, "");
-            proposed.tool_calls = vec![call.clone()];
+            proposed.tool_calls = vec![call.clone(), later.clone()];
             journal
                 .append(1, JournalEntry::Assistant { message: proposed })
                 .await
@@ -9117,6 +9125,25 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
                 )
                 .await
                 .unwrap();
+            // Withdrawal fences the next intent, not the original receipt or restart.
+            store
+                .archive_workspace(&owner, None, &workspace.id)
+                .unwrap();
+            assert!(matches!(
+                journal
+                    .append(
+                        1,
+                        JournalEntry::ToolStarted {
+                            record: ToolRecord {
+                                call: later,
+                                ..started.clone()
+                            },
+                            source: Some(ToolSourceEvidence::trusted_host()),
+                        }
+                    )
+                    .await,
+                Err(Error::Denied("Project is unavailable or not permitted"))
+            ));
             let mut finished = started;
             finished.status = ToolStatus::Succeeded;
             finished.output = Some(ToolOutput::text("original OS write completed"));
@@ -11851,12 +11878,15 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
     use aw_store_api::SessionBackend as _;
 
     let temp = Temp::new();
-    let (actor, session_id, control) = {
+    let (actor, session_id, sibling_id, control) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (agent, _, _) = agent();
         let actor = agent.actor().clone();
         let identity = agent.default_identity().unwrap();
         let (session, branch) = store.create(&actor, "Control crash", binding()).unwrap();
+        let sibling = store
+            .fork(&actor, &session.id, "sibling", &session.root_node)
+            .unwrap();
         let epoch = store
             .workspace_writer(&actor, None, &session.workspace_id)
             .unwrap()
@@ -11902,6 +11932,31 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             })
             .await
             .unwrap();
+        let queued = store
+            .actor_queue_enqueue(
+                &actor,
+                ActorQueueRequest {
+                    request_id: "sibling_queue".into(),
+                    session_id: session.id.clone(),
+                    branch_id: sibling.id.clone(),
+                    recipient_site: "local".into(),
+                    sender: input.sender.clone(),
+                    message_id: 2,
+                    writer_epoch: epoch,
+                    target: QueueTarget::Auto,
+                    priority: 0,
+                },
+                "retired sibling message",
+            )
+            .unwrap();
+        let retired = store
+            .actor_queue_delete(&actor, &session.id, &queued.request.request_id, epoch)
+            .unwrap();
+        assert_eq!(retired.state, QueueState::Deleted);
+        let next = store
+            .actor_control_next_message_id(&actor, &session.id, epoch, &input.sender)
+            .unwrap();
+        assert_eq!(next, 3);
         let control = ActorControlAdmission {
             request_id: "control2".into(),
             input_request_id: "req_paid".into(),
@@ -11909,11 +11964,46 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             branch_id: branch.id.clone(),
             writer_epoch: epoch,
             turn_id: 1,
-            sender: "r9g1a1g1".into(),
-            target: "r9g1a1g1".into(),
-            message_id: 2,
+            sender: input.sender.clone(),
+            target: input.target.clone(),
+            message_id: next,
             action: ActorControlAction::CancelTurn,
         };
+        let used = ActorControlAdmission {
+            request_id: retired.request.request_id,
+            ..control.clone()
+        };
+        assert!(matches!(
+            store.actor_control_prepare(&actor, used),
+            Err(Error::Conflict(
+                "Control ID already used by Input or Control fact"
+            ))
+        ));
+        let stale = ActorControlAdmission {
+            message_id: retired.request.message_id,
+            ..control.clone()
+        };
+        assert!(matches!(
+            store.actor_control_prepare(&actor, stale),
+            Err(Error::Denied(
+                "Actor Control source sequence was reused/out of order"
+            ))
+        ));
+        let notice = ActorNoticeRequest {
+            sender: input.sender.clone(),
+            recipient: "r9g1a2g1".into(),
+            ..notice_req(
+                &session.id,
+                &branch.id,
+                epoch,
+                "stale_notice",
+                retired.request.message_id,
+            )
+        };
+        assert!(matches!(
+            store.actor_notice_prepare(&actor, notice, "must not prepare"),
+            Err(Error::Denied("Notify sender sequence was reused or stale"))
+        ));
         let impostor = ActorControlAdmission {
             sender: "r9g1a3g1".into(),
             ..control.clone()
@@ -11974,6 +12064,27 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
         ));
         assert_eq!(prepared.state, ActorControlState::Prepared);
         assert!(prepared.owner_process_id.is_some());
+        without_vault_material(&temp, || {
+            let notify = |id, sequence| {
+                store.actor_notice_prepare(
+                    &actor,
+                    ActorNoticeRequest {
+                        sender: input.sender.clone(),
+                        recipient: "r9g1a2g1".into(),
+                        ..notice_req(&session.id, &branch.id, epoch, id, sequence)
+                    },
+                    "must not prepare",
+                )
+            };
+            assert!(matches!(
+                notify(&control.request_id, control.message_id + 1),
+                Err(Error::Conflict("Actor request ID already used"))
+            ));
+            assert!(matches!(
+                notify("notice_after_control", control.message_id),
+                Err(Error::Denied("Notify sender sequence was reused or stale"))
+            ));
+        });
         assert!(store
             .actor_control_prepare(&actor, control.clone())
             .is_err());
@@ -11984,7 +12095,7 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
         // This is a prepared intent only; if the owner dies before sending
         // the memory-only Control, the new process may inspect but not apply.
         drop(journal);
-        (actor, session.id, control)
+        (actor, session.id, sibling.id, control)
     };
     {
         let reopened = SessionStore::open(&temp.0).unwrap();
@@ -12034,6 +12145,20 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             )
             .unwrap();
         assert_eq!(done.state, ActorControlState::Inspected);
+        let sibling = reopened
+            .branch_agent_snapshot(&actor, &session_id, &sibling_id)
+            .unwrap()
+            .canonical_ref;
+        reopened
+            .agent_request_close(&actor, &sibling, None)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .agent_finish_close(&actor, &sibling)
+                .unwrap()
+                .lifecycle,
+            AgentLifecycle::Closed
+        );
         assert!(matches!(
             finish(),
             Err(Error::Conflict("Agent still has outstanding Input custody"))
@@ -12219,6 +12344,11 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         )
         .unwrap();
     assert_eq!(inspected.state, QueueState::Inspected);
+    let prior_claim = claimed_fact.claim.as_ref().unwrap();
+    let next_id = store
+        .actor_control_next_message_id(&owner, &session, writer, &prior_claim.recipient_actor)
+        .unwrap();
+    assert_eq!(next_id, prior_claim.message_id + 1);
     let next = store
         .actor_queue_claim_next(&owner, &session, &branch, "local", "r22g5a9g2", writer)
         .unwrap()
@@ -12227,6 +12357,11 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         next.fact.request.request_id, "q_one",
         "unclaimed second payload is safely recoverable"
     );
+    assert_eq!(
+        next.fact.claim.as_ref().unwrap().message_id,
+        1,
+        "a different recipient Actor has its own sequence"
+    );
     assert!(store
         .actor_queue_inspect(&owner, &session, &claimed_req, writer, "duplicate")
         .is_err());
@@ -12234,28 +12369,35 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         .actor_queue_claim_next(&owner, &session, &branch, "other-site", "r22g5a9g2", writer)
         .unwrap()
         .is_none());
-    let accepted_id = queued_input_request_id(&session, &next.fact.request.request_id);
-    let claim = next.fact.claim.as_ref().unwrap();
+    let current = store.branches(&owner, &session).unwrap().remove(0);
+    let admission = |fact: &ActorQueueFact| {
+        let claim = fact.claim.as_ref().unwrap();
+        ActorInputAdmission {
+            request_id: queued_input_request_id(&session, &fact.request.request_id),
+            session_id: session.clone(),
+            branch_id: branch.clone(),
+            branch_head: current.head.clone(),
+            branch_revision: current.revision,
+            writer_epoch: writer,
+            turn_id: claim.turn_id,
+            sender: claim.recipient_actor.clone(),
+            target: claim.recipient_actor.clone(),
+            message_id: claim.message_id,
+            payload_sha256: fact.payload_sha256.clone(),
+            priority: fact.request.priority,
+            participant: None,
+        }
+    };
+    assert!(matches!(
+        store.actor_input_prepare(&owner, admission(&inspected)),
+        Err(Error::Denied(
+            "reserved queue Input ID requires its exact current claim"
+        ))
+    ));
     let original = store
-        .actor_input_prepare(
-            &owner,
-            ActorInputAdmission {
-                request_id: accepted_id,
-                session_id: session.clone(),
-                branch_id: branch.clone(),
-                branch_head: store.branches(&owner, &session).unwrap()[0].head.clone(),
-                branch_revision: store.branches(&owner, &session).unwrap()[0].revision,
-                writer_epoch: writer,
-                turn_id: claim.turn_id,
-                sender: claim.recipient_actor.clone(),
-                target: claim.recipient_actor.clone(),
-                message_id: claim.message_id,
-                payload_sha256: next.fact.payload_sha256.clone(),
-                priority: next.fact.request.priority,
-                participant: None,
-            },
-        )
+        .actor_input_prepare(&owner, admission(&next.fact))
         .unwrap();
+    let claim = next.fact.claim.as_ref().unwrap();
     assert!(
         store.actor_queue_ack(&owner, &next.fact).is_err(),
         "prepared Input is not a mailbox acceptance receipt"
@@ -12270,6 +12412,18 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         .unwrap();
     let ack = store.actor_queue_ack(&owner, &next.fact).unwrap();
     assert_eq!(ack.state, QueueState::Accepted);
+    assert!(matches!(
+        store.actor_queue_finalize(&owner, &original.admission),
+        Err(Error::Denied(
+            "queue cannot finalize before factual settled Input"
+        ))
+    ));
+    assert_eq!(
+        store
+            .actor_queue_fact(&owner, &session, &ack.request.request_id)
+            .unwrap(),
+        ack
+    );
     // Auto stops following the allocator once the original receiver claims a Turn.
     for fact in [&next.fact, &ack] {
         assert!(fact.waits_for_next(&session, &branch, claim.turn_id));
@@ -12666,7 +12820,7 @@ fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() -> 
     let (mut competitor, _, _) = agent();
     activate(&mut competitor, &other)?;
     let claim = |receiver: &Agent, scope, site, epoch| {
-        store.actor_queue_claim_next_for_driver(
+        store.actor_queue_claim_selected_for_driver(
             receiver,
             scope,
             site,
@@ -12674,6 +12828,7 @@ fn aw_p6_9b2_queue_missing_master_key_refuses_restart_without_reencrypting() -> 
             epoch,
             None,
             &receiver.default_identity()?,
+            QueueDriverInput::Next,
         )
     };
     let QueueAdmission::Claimed((_, permit)) =
@@ -12767,22 +12922,32 @@ fn aw_p6_9b2_queue_capacity_is_bounded_without_eviction_or_replay() {
         .actor_queue_delete(&owner, &session.id, "msg_1", epoch)
         .unwrap();
     assert_eq!(deleted.state, QueueState::Deleted);
-    let added = store
-        .actor_queue_enqueue(
+    let next = ActorQueueRequest {
+        request_id: "after_delete".into(),
+        session_id: session.id.clone(),
+        branch_id: branch.id.clone(),
+        recipient_site: "local".into(),
+        sender: "r9g1a1g1".into(),
+        message_id: 34,
+        writer_epoch: epoch,
+        target: QueueTarget::Auto,
+        priority: 0,
+    };
+    assert!(matches!(
+        store.actor_queue_enqueue(
             &owner,
             ActorQueueRequest {
-                request_id: "after_delete".into(),
-                session_id: session.id.clone(),
-                branch_id: branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: "r9g1a1g1".into(),
-                message_id: 34,
-                writer_epoch: epoch,
-                target: QueueTarget::Auto,
-                priority: 0,
+                request_id: "msg_1".into(),
+                ..next.clone()
             },
-            "new unique work",
-        )
+            "cannot reuse a deleted identity",
+        ),
+        Err(aw_agent_core::Error::Conflict(
+            "Actor request ID already used"
+        ))
+    ));
+    let added = store
+        .actor_queue_enqueue(&owner, next, "new unique work")
         .unwrap();
     assert_eq!(added.state, QueueState::Pending);
 }
@@ -13303,19 +13468,24 @@ fn aw_p6_9b2b_notice_capacity_and_cross_class_sequence_are_fenced() {
         store.actor_notice_list(&owner, &session.id).unwrap().len(),
         32
     );
+    let retired = store
+        .actor_notice_inspect(&owner, &session.id, "notice_31", epoch, "not enqueued")
+        .unwrap();
+    assert_eq!(retired.state, ActorNoticeState::Inspected);
     assert_eq!(
         store
-            .actor_notice_inspect(
-                &owner,
-                &session.id,
-                &first.request.request_id,
-                epoch,
-                "not enqueued"
-            )
-            .unwrap()
-            .state,
-        ActorNoticeState::Inspected
+            .actor_control_next_message_id(&owner, &session.id, epoch, &retired.request.sender)
+            .unwrap(),
+        retired.request.message_id + 1
     );
+    assert!(matches!(
+        prepare(&branch.id, "notice_31", 44),
+        Err(Error::Conflict("Actor request ID already used"))
+    ));
+    assert!(matches!(
+        prepare(&branch.id, "notice_33", retired.request.message_id),
+        Err(Error::Denied("Notify sender sequence was reused or stale"))
+    ));
     assert_eq!(
         prepare(&branch.id, "notice_33", 44).unwrap().state,
         ActorNoticeState::Prepared
@@ -14230,871 +14400,6 @@ fn aw_p6_9d2a_host_minted_queue_sequence_is_atomic_collision_safe_and_restart_du
     );
 }
 
-/// A MODEL-origin `mq_` prefix is NOT provenance. The original ToolCall,
-/// started intent and factual success receipt must be present in the ONE
-/// immutable TurnJournal. These are trusted native fixture events, separate
-/// from the real original Agent/provider test suites in src/actor_owner.rs.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelEnqueueFixtureReceipt {
-    /// An exactly model-shaped queue ID minted through host-only Store APIs.
-    /// It must NEVER become model-owned without original journaled effects.
-    NoTool,
-    Succeeded,
-    Failed,
-    WrongToolName,
-    WrongReceiptId,
-    WrongOriginalText,
-    WrongExecutionSite,
-    WrongEffect,
-    TruncatedReceipt,
-    StartedWithoutReceipt,
-    NoModelInvocation,
-    MissingSourceEvidence,
-    WrongSourceKind,
-    WrongSourceEpoch,
-    WrongSourceId,
-}
-#[cfg(unix)]
-async fn aw_p6_9d2b_seed_actual_prior_model_turn(
-    store: &SessionStore,
-    owner: &PrincipalId,
-    session: &SessionInfo,
-    branch: &BranchInfo,
-    sender: &str,
-    body: &str,
-    proof: ModelEnqueueFixtureReceipt,
-) -> ActorQueueFact {
-    let epoch = store
-        .workspace_writer(owner, None, &session.workspace_id)
-        .unwrap()
-        .writer_epoch;
-    let prior = ActorInputAdmission {
-        request_id: "prior_actual_model_origin".into(),
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        branch_head: branch.head.clone(),
-        branch_revision: branch.revision,
-        writer_epoch: epoch,
-        turn_id: 1,
-        sender: sender.into(),
-        target: sender.into(),
-        message_id: 1,
-        payload_sha256: "f".repeat(64),
-        priority: 0,
-        participant: None,
-    };
-    store.actor_input_prepare(owner, prior.clone()).unwrap();
-    store
-        .actor_input_transition(
-            owner,
-            &prior,
-            InputAdmissionState::Prepared,
-            InputAdmissionState::Accepted,
-        )
-        .unwrap();
-    store
-        .actor_input_transition(
-            owner,
-            &prior,
-            InputAdmissionState::Accepted,
-            InputAdmissionState::Dispatching,
-        )
-        .unwrap();
-    let a = agent().0;
-    let identity = a.default_identity().unwrap();
-    let (_, journal) = store.activate(owner, &session.id, &branch.id).unwrap();
-    journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "first model queue enqueue".into(),
-            identity: identity.clone(),
-        })
-        .await
-        .unwrap();
-    let id = model_queue_request_id(&session.id, &branch.id, 1);
-    let mut tool_record = None;
-    let mut invocation_record = None;
-    if proof != ModelEnqueueFixtureReceipt::NoTool {
-        if proof != ModelEnqueueFixtureReceipt::NoModelInvocation {
-            journal
-                .append(
-                    1,
-                    JournalEntry::InvocationStarted {
-                        tool_declarations: None,
-                        ordinal: 1,
-                        identity: identity.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-            let factual = InvocationRecord {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-                meta: Some(CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                }),
-                outcome: "response_received".into(),
-                usage_verified: false,
-            };
-            journal
-                .append(
-                    1,
-                    JournalEntry::InvocationFinished {
-                        record: factual.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-            invocation_record = Some(factual);
-        }
-        let call = ToolCall {
-            id: "model_queue_enqueue_original_call".into(),
-            name: if proof == ModelEnqueueFixtureReceipt::WrongToolName {
-                "read"
-            } else {
-                "queue_enqueue"
-            }
-            .into(),
-            arguments: serde_json::json!({
-                "op":"enqueue",
-                "text": if proof == ModelEnqueueFixtureReceipt::WrongOriginalText {
-                    "DIFFERENT_PROPOSED_MODEL_TEXT"
-                } else {
-                    body
-                },
-            }),
-        };
-        let mut assistant = Message::text(2, Role::Assistant, "");
-        assistant.tool_calls = vec![call.clone()];
-        journal
-            .append(1, JournalEntry::Assistant { message: assistant })
-            .await
-            .unwrap();
-        let record = ToolRecord {
-            authored: None,
-            call,
-            effect: if proof == ModelEnqueueFixtureReceipt::WrongEffect {
-                ToolEffect::Read
-            } else {
-                ToolEffect::Write
-            },
-            execution_site: if proof == ModelEnqueueFixtureReceipt::WrongExecutionSite {
-                "another-site"
-            } else {
-                "local"
-            }
-            .into(),
-            status: ToolStatus::Running,
-            output: None,
-        };
-        journal
-            .append(
-                1,
-                JournalEntry::ToolStarted {
-                    record: record.clone(),
-                    source: match proof {
-                        ModelEnqueueFixtureReceipt::MissingSourceEvidence => None,
-                        ModelEnqueueFixtureReceipt::WrongSourceKind => {
-                            let mut source = aw_agent_core::ToolSourceEvidence::trusted_host();
-                            source.kind = "extension".into();
-                            Some(source)
-                        }
-                        ModelEnqueueFixtureReceipt::WrongSourceEpoch => {
-                            let mut source = aw_agent_core::ToolSourceEvidence::trusted_host();
-                            source.epoch = 7;
-                            Some(source)
-                        }
-                        ModelEnqueueFixtureReceipt::WrongSourceId => {
-                            let mut source = aw_agent_core::ToolSourceEvidence::trusted_host();
-                            source.id = "other-host".into();
-                            Some(source)
-                        }
-                        _ => Some(aw_agent_core::ToolSourceEvidence::trusted_host()),
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        tool_record = Some(record);
-    }
-    let queued = store
-        .actor_queue_enqueue_minted(
-            owner,
-            ActorQueueRequest {
-                request_id: id,
-                session_id: session.id.clone(),
-                branch_id: branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: sender.into(),
-                message_id: 0,
-                writer_epoch: epoch,
-                target: QueueTarget::Auto,
-                priority: 0,
-            },
-            body,
-        )
-        .unwrap();
-    if let Some(record) = tool_record.as_mut() {
-        if proof == ModelEnqueueFixtureReceipt::StartedWithoutReceipt {
-            // The original durable ToolStarted is NOT factual success. A
-            // failed Turn must conservatively expose Interrupted and await
-            // inspection, without synthesizing any ToolFinished event.
-            record.status = ToolStatus::Interrupted;
-        } else {
-            let result_id = if proof == ModelEnqueueFixtureReceipt::WrongReceiptId {
-                "mq_unrelated_host_item".to_string()
-            } else {
-                queued.request.request_id.clone()
-            };
-            let result = serde_json::json!({
-                "kind":"queued_future_input",
-                "request_id":result_id,
-                "state":"pending",
-                "revision":1,
-                "target":"auto",
-                "priority":0,
-                "execution":"NOT_DISPATCHED",
-                "retry":"NEVER_AUTOMATIC",
-            });
-            record.status = if proof == ModelEnqueueFixtureReceipt::Failed {
-                ToolStatus::Failed
-            } else {
-                ToolStatus::Succeeded
-            };
-            record.output = Some(if proof == ModelEnqueueFixtureReceipt::Failed {
-                ToolOutput::error("original queue effect failed or uncertain")
-            } else {
-                let mut output = ToolOutput::text(result.to_string());
-                if proof == ModelEnqueueFixtureReceipt::TruncatedReceipt {
-                    output.truncated = true;
-                }
-                output
-            });
-            journal
-                .append(
-                    1,
-                    JournalEntry::ToolFinished {
-                        record: record.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-        }
-    }
-    journal
-        .finish(Turn {
-            id: 1,
-            prompt: "first model queue enqueue".into(),
-            answer: "queued future".into(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: if proof == ModelEnqueueFixtureReceipt::StartedWithoutReceipt {
-                Outcome::Failed
-            } else {
-                Outcome::Completed
-            },
-            meta: invocation_record
-                .as_ref()
-                .and_then(|v: &InvocationRecord| v.meta.clone()),
-            error: (proof == ModelEnqueueFixtureReceipt::StartedWithoutReceipt)
-                .then(|| "original Tool effect started but no terminal receipt".into()),
-            actor: Some(identity.actor),
-            tool_records: tool_record.into_iter().collect(),
-            invocations: invocation_record.into_iter().collect(),
-            context_messages: vec![],
-            needs_reconciliation: proof == ModelEnqueueFixtureReceipt::StartedWithoutReceipt,
-        })
-        .await
-        .unwrap();
-    if proof == ModelEnqueueFixtureReceipt::StartedWithoutReceipt {
-        // The original Tool is still uncertain; a new Input cannot be
-        // settled/admitted until the Host explicitly inspects that hazard.
-        // Inspection never retroactively creates a ToolFinished success.
-        assert!(store
-            .actor_input_transition(
-                owner,
-                &prior,
-                InputAdmissionState::Dispatching,
-                InputAdmissionState::Settled,
-            )
-            .is_err());
-        journal
-            .acknowledge("host inspected the original incomplete Tool, without replay".into())
-            .await
-            .unwrap();
-    }
-    store
-        .actor_input_transition(
-            owner,
-            &prior,
-            InputAdmissionState::Dispatching,
-            InputAdmissionState::Settled,
-        )
-        .unwrap();
-    queued
-}
-#[cfg(unix)]
-fn aw_p6_9d2b_current_disposition_input(
-    store: &SessionStore,
-    owner: &PrincipalId,
-    session: &SessionInfo,
-    branch: &BranchInfo,
-    sender: &str,
-    message_id: u64,
-) -> ActorInputAdmission {
-    let epoch = store
-        .workspace_writer(owner, None, &session.workspace_id)
-        .unwrap()
-        .writer_epoch;
-    let updated = store
-        .branches(owner, &session.id)
-        .unwrap()
-        .into_iter()
-        .find(|b| b.id == branch.id)
-        .unwrap();
-    let current = store.session(owner, &session.id).unwrap();
-    let original = ActorInputAdmission {
-        request_id: "current_model_disposition".into(),
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        branch_head: updated.head,
-        branch_revision: updated.revision,
-        writer_epoch: epoch,
-        turn_id: current.next_turn,
-        sender: sender.into(),
-        target: sender.into(),
-        message_id,
-        payload_sha256: "a".repeat(64),
-        priority: 0,
-        participant: None,
-    };
-    store.actor_input_prepare(owner, original.clone()).unwrap();
-    store
-        .actor_input_transition(
-            owner,
-            &original,
-            InputAdmissionState::Prepared,
-            InputAdmissionState::Accepted,
-        )
-        .unwrap();
-    store
-        .actor_input_transition(
-            owner,
-            &original,
-            InputAdmissionState::Accepted,
-            InputAdmissionState::Dispatching,
-        )
-        .unwrap();
-    original
-}
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_10d_host_minted_mq_from_settled_turn_without_tool_receipt_is_not_model_owned() {
-    // An exact mq_ hash and factually Settled Input/Turn are NOT original
-    // provider ToolStarted/ToolFinished evidence for queue_enqueue.
-    let temp = Temp::new();
-    let owner = PrincipalId::new("local").unwrap();
-    let store = SessionStore::open(&temp.0).unwrap();
-    let (session, branch) = store
-        .create(&owner, "forged host queue model provenance", binding())
-        .unwrap();
-    let sender = "r9g1a1g1";
-    let queued = aw_p6_9d2b_seed_actual_prior_model_turn(
-        &store,
-        &owner,
-        &session,
-        &branch,
-        sender,
-        "SECRET_HOST_ONLY_NO_MODEL_TOOL",
-        ModelEnqueueFixtureReceipt::NoTool,
-    )
-    .await;
-    let current =
-        aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-    let request = ModelQueueDispositionRequest {
-        intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-        originating_input_request_id: current.request_id.clone(),
-        originating_turn_id: current.turn_id,
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        recipient_site: "local".into(),
-        sender: sender.into(),
-        writer_epoch: current.writer_epoch,
-        target_request_id: queued.request.request_id.clone(),
-        expected_revision: 1,
-        kind: ModelQueueDispositionKind::Delete,
-    };
-    assert!(
-        store
-            .actor_queue_model_disposition(&owner, request, None)
-            .is_err(),
-        "a model must not delete exact-shape host-minted mq_ without original Tool success"
-    );
-    let untouched = store
-        .actor_queue_fact(&owner, &session.id, &queued.request.request_id)
-        .unwrap();
-    assert_eq!(untouched.state, QueueState::Pending);
-    assert_eq!(untouched.revision, 1);
-    assert_eq!(untouched.payload_ref, queued.payload_ref);
-    assert!(store
-        .local_secret_store()
-        .unwrap()
-        .exists(&queued.payload_ref)
-        .unwrap());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_10d_wrong_tool_status_output_text_or_model_invocation_never_grants_queue_write() {
-    for proof in [
-        ModelEnqueueFixtureReceipt::Failed,
-        ModelEnqueueFixtureReceipt::WrongToolName,
-        ModelEnqueueFixtureReceipt::WrongReceiptId,
-        ModelEnqueueFixtureReceipt::WrongOriginalText,
-        ModelEnqueueFixtureReceipt::WrongExecutionSite,
-        ModelEnqueueFixtureReceipt::WrongEffect,
-        ModelEnqueueFixtureReceipt::TruncatedReceipt,
-        ModelEnqueueFixtureReceipt::StartedWithoutReceipt,
-        ModelEnqueueFixtureReceipt::NoModelInvocation,
-    ] {
-        let temp = Temp::new();
-        let owner = PrincipalId::new("local").unwrap();
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(&owner, "malformed model Tool ancestry", binding())
-            .unwrap();
-        let sender = "r9g1a1g1";
-        let queued = aw_p6_9d2b_seed_actual_prior_model_turn(
-            &store,
-            &owner,
-            &session,
-            &branch,
-            sender,
-            "PRIVATE_HOST_DATA_NOT_A_VALID_MODEL_RESULT",
-            proof,
-        )
-        .await;
-        let current =
-            aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-        let intent = ModelQueueDispositionRequest {
-            intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-            originating_input_request_id: current.request_id.clone(),
-            originating_turn_id: current.turn_id,
-            session_id: session.id.clone(),
-            branch_id: branch.id.clone(),
-            recipient_site: "local".into(),
-            sender: sender.into(),
-            writer_epoch: current.writer_epoch,
-            target_request_id: queued.request.request_id.clone(),
-            expected_revision: 1,
-            kind: ModelQueueDispositionKind::Update,
-        };
-        assert!(
-            store
-                .actor_queue_model_disposition(&owner, intent, Some("MALICIOUS_EDIT"))
-                .is_err(),
-            "{proof:?} must not prove original successful queue_enqueue"
-        );
-        let unchanged = store
-            .actor_queue_fact(&owner, &session.id, &queued.request.request_id)
-            .unwrap();
-        assert_eq!(unchanged.state, QueueState::Pending, "{proof:?}");
-        assert_eq!(unchanged.revision, 1, "{proof:?}");
-        assert_eq!(unchanged.payload_ref, queued.payload_ref, "{proof:?}");
-        assert!(
-            store
-                .local_secret_store()
-                .unwrap()
-                .exists(&unchanged.payload_ref)
-                .unwrap(),
-            "{proof:?}"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_10e_model_queue_requires_exact_original_tool_source_evidence() {
-    // A correct-looking ToolCall, result, writer and original Turn do not
-    // authorize a model Queue Update/Delete through a foreign tool source.
-    for proof in [
-        ModelEnqueueFixtureReceipt::MissingSourceEvidence,
-        ModelEnqueueFixtureReceipt::WrongSourceKind,
-        ModelEnqueueFixtureReceipt::WrongSourceEpoch,
-        ModelEnqueueFixtureReceipt::WrongSourceId,
-    ] {
-        let temp = Temp::new();
-        let owner = PrincipalId::new("local").unwrap();
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(&owner, "P6-10E original host source evidence", binding())
-            .unwrap();
-        let sender = "r9g1a1g1";
-        let queued = aw_p6_9d2b_seed_actual_prior_model_turn(
-            &store,
-            &owner,
-            &session,
-            &branch,
-            sender,
-            "ORIGINAL_REAL_PENDING_PRIVATE_MODEL_QUEUE_TEXT",
-            proof,
-        )
-        .await;
-        let current =
-            aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-        let request = ModelQueueDispositionRequest {
-            intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-            originating_input_request_id: current.request_id,
-            originating_turn_id: current.turn_id,
-            session_id: session.id.clone(),
-            branch_id: branch.id.clone(),
-            recipient_site: "local".into(),
-            sender: sender.into(),
-            writer_epoch: current.writer_epoch,
-            target_request_id: queued.request.request_id.clone(),
-            expected_revision: 1,
-            kind: ModelQueueDispositionKind::Delete,
-        };
-        assert!(
-            store
-                .actor_queue_model_disposition(&owner, request, None)
-                .is_err(),
-            "{proof:?} must never grant original model-owned queue deletion"
-        );
-        let unchanged = store
-            .actor_queue_fact(&owner, &session.id, &queued.request.request_id)
-            .unwrap();
-        assert_eq!(unchanged.state, QueueState::Pending, "{proof:?}");
-        assert_eq!(unchanged.revision, 1, "{proof:?}");
-        assert_eq!(unchanged.payload_ref, queued.payload_ref, "{proof:?}");
-        assert!(store
-            .local_secret_store()
-            .unwrap()
-            .exists(&queued.payload_ref)
-            .unwrap());
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_10d_original_provenance_survives_host_only_pending_edit() {
-    let temp = Temp::new();
-    let owner = PrincipalId::new("local").unwrap();
-    let store = SessionStore::open(&temp.0).unwrap();
-    let (session, branch) = store
-        .create(
-            &owner,
-            "original model queue after host-only edit",
-            binding(),
-        )
-        .unwrap();
-    let sender = "r9g1a1g1";
-    let original = aw_p6_9d2b_seed_actual_prior_model_turn(
-        &store,
-        &owner,
-        &session,
-        &branch,
-        sender,
-        "ORIGINAL_TOOL_PROPOSAL_PRIVATE_CONTENT",
-        ModelEnqueueFixtureReceipt::Succeeded,
-    )
-    .await;
-    let epoch = store
-        .workspace_writer(&owner, None, &session.workspace_id)
-        .unwrap()
-        .writer_epoch;
-    let changed = store
-        .actor_queue_update(
-            &owner,
-            &session.id,
-            &original.request.request_id,
-            epoch,
-            1,
-            "OWNER_CHANGED_PENDING_PRIVATE_CONTENT",
-            3,
-        )
-        .unwrap();
-    assert_eq!(changed.revision, 2);
-    assert_eq!(changed.request.priority, 3);
-    let current =
-        aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-    let deleted = store
-        .actor_queue_model_disposition(
-            &owner,
-            ModelQueueDispositionRequest {
-                intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-                originating_input_request_id: current.request_id,
-                originating_turn_id: current.turn_id,
-                session_id: session.id.clone(),
-                branch_id: branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: sender.into(),
-                writer_epoch: epoch,
-                target_request_id: changed.request.request_id.clone(),
-                expected_revision: 2,
-                kind: ModelQueueDispositionKind::Delete,
-            },
-            None,
-        )
-        .unwrap();
-    assert_eq!(deleted.state, QueueState::Deleted);
-    assert_eq!(deleted.revision, 3);
-    // The parent WriterEpoch/ToolJournal remains original; a host's later
-    // ciphertext/priority edit cannot fabricate or erase its real ancestry.
-    assert!(!store
-        .local_secret_store()
-        .unwrap()
-        .exists(&changed.payload_ref)
-        .unwrap());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_9d2b_model_disposition_is_same_tx_once_per_turn_and_owner_restart_safe() {
-    let temp = Temp::new();
-    let owner = PrincipalId::new("local").unwrap();
-    let (session, branch, epoch, target_id, prior_ref, updated_ref) = {
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(&owner, "D2B model disposition", binding())
-            .unwrap();
-        let sender = "r9g1a1g1";
-        let seed = aw_p6_9d2b_seed_actual_prior_model_turn(
-            &store,
-            &owner,
-            &session,
-            &branch,
-            sender,
-            "PRIVATE_ORIGINAL_MODEL_QUEUE_BODY",
-            ModelEnqueueFixtureReceipt::Succeeded,
-        )
-        .await;
-        let epoch = store
-            .workspace_writer(&owner, None, &session.workspace_id)
-            .unwrap()
-            .writer_epoch;
-        // Forged mq_ ID can be inserted by a highly trusted host API, but
-        // may NEVER become a model-authorized target without real origin.
-        let fake_id = format!("mq_{}", "b".repeat(64));
-        let fake = store
-            .actor_queue_enqueue_minted(
-                &owner,
-                ActorQueueRequest {
-                    request_id: fake_id.clone(),
-                    session_id: session.id.clone(),
-                    branch_id: branch.id.clone(),
-                    recipient_site: "local".into(),
-                    sender: sender.into(),
-                    message_id: 0,
-                    writer_epoch: epoch,
-                    target: QueueTarget::Auto,
-                    priority: 0,
-                },
-                "NOT_AN_ACTUAL_MODEL_SOURCE",
-            )
-            .unwrap();
-        let current =
-            aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-        let input = ModelQueueDispositionRequest {
-            intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-            originating_input_request_id: current.request_id.clone(),
-            originating_turn_id: current.turn_id,
-            session_id: session.id.clone(),
-            branch_id: branch.id.clone(),
-            recipient_site: "local".into(),
-            sender: sender.into(),
-            writer_epoch: epoch,
-            target_request_id: seed.request.request_id.clone(),
-            expected_revision: 1,
-            kind: ModelQueueDispositionKind::Update,
-        };
-        // AW-P6-10C: arbitrary md_ IDs do not grant an alternative original
-        // model-effect alias, even from a valid current original owner/Turn.
-        assert!(
-            store
-                .actor_queue_model_disposition(
-                    &owner,
-                    ModelQueueDispositionRequest {
-                        intent_id: format!("md_{}", "f".repeat(64)),
-                        ..input.clone()
-                    },
-                    Some("FORGED_ALIASED_MODEL_DISPOSITION"),
-                )
-                .is_err(),
-            "noncanonical disposition aliases may not mutate original queue"
-        );
-        assert!(store
-            .actor_queue_model_disposition(
-                &PrincipalId::new("other").unwrap(),
-                input.clone(),
-                Some("DENIED")
-            )
-            .is_err());
-        assert!(store
-            .actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    writer_epoch: epoch + 1,
-                    ..input.clone()
-                },
-                Some("DENIED")
-            )
-            .is_err());
-        assert!(store
-            .actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    originating_turn_id: 1,
-                    ..input.clone()
-                },
-                Some("DENIED")
-            )
-            .is_err());
-        assert!(store
-            .actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    recipient_site: "other".into(),
-                    ..input.clone()
-                },
-                Some("DENIED")
-            )
-            .is_err());
-        assert!(
-            store
-                .actor_queue_model_disposition(
-                    &owner,
-                    ModelQueueDispositionRequest {
-                        target_request_id: fake_id.clone(),
-                        ..input.clone()
-                    },
-                    Some("DENIED")
-                )
-                .is_err(),
-            "mq_ prefix alone cannot impersonate an ACTUAL prior settled original model Turn"
-        );
-        let updated = store
-            .actor_queue_model_disposition(
-                &owner,
-                input.clone(),
-                Some("NEW_REPLACEMENT_ENCRYPTED_BODY"),
-            )
-            .unwrap();
-        assert_eq!(updated.state, QueueState::Pending);
-        assert_eq!(updated.revision, 2);
-        let latest = store
-            .actor_queue_fact(&owner, &session.id, &seed.request.request_id)
-            .unwrap();
-        assert_eq!(
-            latest.request.priority, seed.request.priority,
-            "model cannot change priority/source/recipient as part of UPDATE"
-        );
-        assert_ne!(latest.payload_ref, seed.payload_ref);
-        assert!(!store
-            .local_secret_store()
-            .unwrap()
-            .exists(&seed.payload_ref)
-            .unwrap());
-        assert!(store
-            .local_secret_store()
-            .unwrap()
-            .exists(&latest.payload_ref)
-            .unwrap());
-        assert!(store
-            .actor_queue_model_disposition(&owner, input.clone(), Some("DUPLICATE_WRITE"))
-            .is_err());
-        assert!(
-            store
-                .actor_queue_model_disposition(
-                    &owner,
-                    ModelQueueDispositionRequest {
-                        target_request_id: fake_id.clone(),
-                        kind: ModelQueueDispositionKind::Delete,
-                        ..input.clone()
-                    },
-                    None
-                )
-                .is_err(),
-            "second contradictory model operation from same Turn denied"
-        );
-        assert_eq!(
-            store
-                .actor_queue_fact(&owner, &session.id, &fake_id)
-                .unwrap(),
-            fake
-        );
-        let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-        let count:i64=db.query_row("SELECT count(*) FROM audit WHERE session_id=?1 AND action='actor.model.queue_disposition'",
-            [&session.id],|r|r.get(0)).unwrap();
-        assert_eq!(
-            count, 1,
-            "queue update and once-per-Turn disposition fact were one SQLite transaction"
-        );
-        let mut statement=db.prepare("SELECT data_json FROM audit WHERE session_id=?1 AND action IN ('actor.queue','actor.model.queue_disposition')").unwrap();
-        let facts = statement
-            .query_map([&session.id], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-            .join("\n");
-        assert!(!facts.contains("NEW_REPLACEMENT_ENCRYPTED_BODY"));
-        assert!(!facts.contains("DUPLICATE_WRITE"));
-        (
-            session.id,
-            branch.id,
-            epoch,
-            seed.request.request_id,
-            seed.payload_ref,
-            latest.payload_ref,
-        )
-    };
-    let store = SessionStore::open(&temp.0).unwrap();
-    assert!(
-        store
-            .actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    intent_id: model_queue_disposition_id(&session, &branch, 2),
-                    originating_input_request_id: "current_model_disposition".into(),
-                    originating_turn_id: 2,
-                    session_id: session.clone(),
-                    branch_id: branch,
-                    recipient_site: "local".into(),
-                    sender: "r9g1a1g1".into(),
-                    writer_epoch: epoch,
-                    target_request_id: target_id.clone(),
-                    expected_revision: 2,
-                    kind: ModelQueueDispositionKind::Delete,
-                },
-                None
-            )
-            .is_err(),
-        "restart cannot recycle original immutable model Turn disposition ID"
-    );
-    assert_eq!(
-        store
-            .actor_queue_fact(&owner, &session, &target_id)
-            .unwrap()
-            .revision,
-        2
-    );
-    assert!(!store
-        .local_secret_store()
-        .unwrap()
-        .exists(&prior_ref)
-        .unwrap());
-    assert!(store
-        .local_secret_store()
-        .unwrap()
-        .exists(&updated_ref)
-        .unwrap());
-}
 #[cfg(unix)]
 #[tokio::test]
 async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Result<()> {
@@ -15465,26 +14770,45 @@ async fn prepared_steer_cannot_be_accepted_for_a_later_turn() -> Result<()> {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<()> {
+fn queue_custody_fixture(
+    store: &SessionStore,
+    owner: &PrincipalId,
+    session: &SessionInfo,
+    branch: &BranchInfo,
+    id: String,
+    body: &str,
+) -> Result<ActorQueueFact> {
+    let epoch = store
+        .workspace_writer(owner, None, &session.workspace_id)?
+        .writer_epoch;
+    store.actor_queue_enqueue_minted(
+        owner,
+        ActorQueueRequest {
+            request_id: id,
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            recipient_site: "local".into(),
+            sender: "r9g1a1g1".into(),
+            message_id: 0,
+            writer_epoch: epoch,
+            target: QueueTarget::Auto,
+            priority: 0,
+        },
+        body,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<()> {
     use aw_store_api::SessionBackend as _;
     let temp = Temp::new();
     let store = SessionStore::open(&temp.0)?;
     let owner = PrincipalId::new("local")?;
     let (session, branch) = store.create(&owner, "queue close boundary", binding())?;
-    let queued = aw_p6_9d2b_seed_actual_prior_model_turn(
-        &store,
-        &owner,
-        &session,
-        &branch,
-        "r9g1a1g1",
-        "first",
-        ModelEnqueueFixtureReceipt::Succeeded,
-    )
-    .await;
+    let queued =
+        queue_custody_fixture(&store, &owner, &session, &branch, "pending".into(), "first")?;
     let req = &queued.request;
-    let current =
-        aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, &req.sender, 4);
     let agent = turn_children_owner(&store.agent_binding(&owner, &session.id, &branch.id)?);
     let target = agent.canonical_ref();
     let edit = |revision, text| {
@@ -15507,23 +14831,6 @@ async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<
         edit(saved.revision, "host edit"),
         Err(Error::Denied("Agent is closing or closed"))
     ));
-    let model = ModelQueueDispositionRequest {
-        intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-        originating_input_request_id: current.request_id.clone(),
-        originating_turn_id: current.turn_id,
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        recipient_site: req.recipient_site.clone(),
-        sender: req.sender.clone(),
-        writer_epoch: req.writer_epoch,
-        target_request_id: req.request_id.clone(),
-        expected_revision: saved.revision,
-        kind: ModelQueueDispositionKind::Update,
-    };
-    assert!(matches!(
-        store.actor_queue_model_disposition(&owner, model, Some("model edit")),
-        Err(Error::Denied("Agent is closing or closed"))
-    ));
     assert_eq!(store.agent_get(&owner, target)?, closing);
     assert_eq!(
         store.actor_queue_fact(&owner, &session.id, &req.request_id)?,
@@ -15531,12 +14838,6 @@ async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<
     );
     let vault = store.local_secret_store()?;
     assert_eq!(vault.get(&saved.payload_ref)?.as_slice(), b"keep this");
-    assert_eq!(
-        store
-            .actor_input_fact(&owner, &session.id, &current.request_id)?
-            .state,
-        InputAdmissionState::Dispatching
-    );
     let deleted =
         store.actor_queue_delete(&owner, &session.id, &req.request_id, req.writer_epoch)?;
     assert_eq!(deleted.state, QueueState::Deleted);
@@ -15545,136 +14846,88 @@ async fn closing_freezes_pending_queue_payloads_but_a_hold_does_not() -> Result<
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_9d2b_model_delete_rejects_user_and_retains_unrelated_private_custody() {
+#[test]
+fn aw_p6_9b2_queue_legacy_disposition_preserves_exact_private_custody() -> Result<()> {
     let temp = Temp::new();
-    let owner = PrincipalId::new("local").unwrap();
-    let store = SessionStore::open(&temp.0).unwrap();
-    let (session, branch) = store
-        .create(&owner, "model delete restricted", binding())
-        .unwrap();
-    let sender = "r9g1a1g1";
-    let actual = aw_p6_9d2b_seed_actual_prior_model_turn(
+    let store = SessionStore::open(&temp.0)?;
+    let owner = PrincipalId::new("local")?;
+    let (session, branch) = store.create(&owner, "pre-cutover Queue custody", binding())?;
+    let queued = queue_custody_fixture(
         &store,
         &owner,
         &session,
         &branch,
-        sender,
-        "PRIVATE_DELETE_MODEL_QUEUE_BODY",
-        ModelEnqueueFixtureReceipt::Succeeded,
-    )
-    .await;
-    let epoch = store
-        .workspace_writer(&owner, None, &session.workspace_id)
-        .unwrap()
-        .writer_epoch;
-    let user = store
-        .actor_queue_enqueue_minted(
-            &owner,
-            ActorQueueRequest {
-                request_id: "ordinary_user_item".into(),
-                session_id: session.id.clone(),
-                branch_id: branch.id.clone(),
-                recipient_site: "local".into(),
-                sender: sender.into(),
-                message_id: 0,
-                writer_epoch: epoch,
-                target: QueueTarget::Auto,
-                priority: 0,
+        model_queue_request_id(&session.id, &branch.id, 1),
+        "old Queue body",
+    )?;
+    let user = queue_custody_fixture(
+        &store,
+        &owner,
+        &session,
+        &branch,
+        "ordinary_user_item".into(),
+        "unrelated private Queue body",
+    )?;
+    let id = &queued.request.request_id;
+    let epoch = queued.request.writer_epoch;
+    let update = |rev, text| store.actor_queue_update(&owner, &session.id, id, epoch, rev, text, 0);
+    let actual = update(queued.revision, "retained edited Queue body")?;
+    seed_legacy_actor_fact(
+        &temp.0,
+        &owner,
+        &session.id,
+        "actor.model.queue_disposition",
+        &serde_json::json!({
+            "request": {
+                "intent_id": model_queue_disposition_id(&session.id, &branch.id, 2),
+                "originating_input_request_id": "pre_cutover_input", "originating_turn_id": 2,
+                "session_id": session.id, "branch_id": branch.id,
+                "recipient_site": queued.request.recipient_site, "sender": queued.request.sender,
+                "writer_epoch": epoch, "target_request_id": id,
+                "expected_revision": queued.revision, "kind": "update"
             },
-            "PRIVATE_USER_BODY_NOT_MODEL_OWNED",
-        )
-        .unwrap();
-    let current =
-        aw_p6_9d2b_current_disposition_input(&store, &owner, &session, &branch, sender, 4);
-    let disposition = ModelQueueDispositionRequest {
-        intent_id: model_queue_disposition_id(&session.id, &branch.id, current.turn_id),
-        originating_input_request_id: current.request_id.clone(),
-        originating_turn_id: current.turn_id,
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        recipient_site: "local".into(),
-        sender: sender.into(),
-        writer_epoch: epoch,
-        target_request_id: actual.request.request_id.clone(),
-        expected_revision: 1,
-        kind: ModelQueueDispositionKind::Delete,
-    };
-    assert!(
-        store
-            .actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    target_request_id: user.request.request_id.clone(),
-                    ..disposition.clone()
-                },
-                None
-            )
-            .is_err(),
-        "an ordinary queued item remains privileged to only the original user/host"
+            "resulting_revision": actual.revision, "resulting_state": actual.state,
+        }),
     );
-    assert!(store
-        .actor_queue_model_disposition(&owner, disposition.clone(), Some("smuggled"))
-        .is_err());
     without_vault_material(&temp, || {
-        let update = |rev| {
-            store.actor_queue_model_disposition(
-                &owner,
-                ModelQueueDispositionRequest {
-                    kind: ModelQueueDispositionKind::Update,
-                    expected_revision: rev,
-                    ..disposition.clone()
-                },
-                Some("replacement"),
-            )
-        };
         assert!(matches!(
-            update(2),
-            Err(Error::Conflict(
-                "model queue target must be same owner, site, and exact Pending revision"
-            ))
+            update(queued.revision, "stale"),
+            Err(Error::Conflict(_))
         ));
-        assert!(matches!(update(1), Err(Error::Io(_))));
+        assert!(matches!(
+            update(actual.revision, "replacement"),
+            Err(Error::Io(_))
+        ));
         assert_eq!(
-            store
-                .actor_queue_fact(&owner, &session.id, &actual.request.request_id)
-                .unwrap(),
+            store.actor_queue_fact(&owner, &session.id, id).unwrap(),
             actual
         );
         assert!(matches!(
-            store.actor_queue_model_disposition(&owner, disposition.clone(), None),
+            store.actor_queue_delete(&owner, &session.id, id, epoch),
             Err(Error::Io(_))
-        ));
-        assert!(matches!(
-            update(1),
-            Err(Error::Conflict(
-                "original Turn already committed one model queue disposition"
-            ))
         ));
     });
     drop(store);
-    let store = SessionStore::open(&temp.0).unwrap();
-    let deleted = store
-        .actor_queue_fact(&owner, &session.id, &actual.request.request_id)
-        .unwrap();
-    assert_eq!((deleted.state, deleted.revision), (QueueState::Deleted, 2));
-    let vault = store.local_secret_store().unwrap();
-    assert!(vault.exists(&actual.payload_ref).unwrap());
-    let sweep = store
-        .actor_reclaim_retired_custody(&owner, &session.id, epoch, 8)
-        .unwrap();
+    let store = SessionStore::open(&temp.0)?;
+    let deleted = store.actor_queue_fact(&owner, &session.id, id)?;
+    assert_eq!(
+        (deleted.state, deleted.revision),
+        (QueueState::Deleted, actual.revision + 1)
+    );
+    let vault = store.local_secret_store()?;
+    assert!(vault.exists(&actual.payload_ref)?);
+    let sweep = store.actor_reclaim_retired_custody(&owner, &session.id, epoch, 8)?;
     assert_eq!(
         (sweep.examined, sweep.unlinked, sweep.already_absent),
-        (1, 1, 0)
+        (2, 1, 1)
     );
-    assert!(!vault.exists(&actual.payload_ref).unwrap());
-    assert!(vault.exists(&user.payload_ref).unwrap());
+    assert!(!vault.exists(&actual.payload_ref)?);
+    assert!(vault.exists(&user.payload_ref)?);
     assert_eq!(
-        store
-            .actor_queue_fact(&owner, &session.id, &user.request.request_id)
-            .unwrap(),
+        store.actor_queue_fact(&owner, &session.id, &user.request.request_id)?,
         user
     );
+    Ok(())
 }
 
 #[test]
@@ -15705,12 +14958,12 @@ fn aw_p6_10c_original_model_intent_ids_are_stable_domain_separated_and_scoped() 
 }
 
 #[cfg(unix)]
-fn aw_p6_9d2b2a_running_model_process_input(
+fn legacy_model_process_input(
     store: &SessionStore,
     principal: &PrincipalId,
     session: &SessionInfo,
     branch: &BranchInfo,
-) -> (ActorInputAdmission, u64) {
+) -> ActorInputAdmission {
     let epoch = store
         .workspace_writer(principal, None, &session.workspace_id)
         .unwrap()
@@ -15747,435 +15000,252 @@ fn aw_p6_9d2b2a_running_model_process_input(
             InputAdmissionState::Dispatching,
         )
         .unwrap();
-    (input, epoch)
+    input
 }
+
 #[cfg(unix)]
-fn aw_p6_9d2b2a_model_process_request(
-    input: &ActorInputAdmission,
-    handle: &str,
-) -> ModelProcessRequest {
-    ModelProcessRequest {
-        intent_id: model_process_intent_id(&input.session_id, &input.branch_id, input.turn_id),
-        input_request_id: input.request_id.clone(),
-        session_id: input.session_id.clone(),
-        branch_id: input.branch_id.clone(),
-        recipient_site: "local".into(),
-        sender: input.sender.clone(),
-        writer_epoch: input.writer_epoch,
-        turn_id: input.turn_id,
-        handle: handle.into(),
-        action: ModelProcessAction::CloseStdin,
-        process_binding: String::new(),
-    }
-}
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_10_model_process_requires_real_process_incarnation_for_effect_receipts() {
-    // An in-memory store has no registered persistent Process incarnation.
-    // Absence on BOTH sides of a receipt check must never prove same-owner
-    // execution of external Process I/O or its terminal result.
-    let store = SessionStore::in_memory().unwrap();
-    let owner = PrincipalId::new("local").unwrap();
-    let (session, branch) = store
-        .create(&owner, "in-memory Process receipt fence", binding())
+fn seed_legacy_actor_fact(
+    directory: &std::path::Path,
+    owner: &PrincipalId,
+    session: &str,
+    action: &str,
+    fact: &impl serde::Serialize,
+) {
+    // Old writer's immutable fact, in disposable State only.
+    rusqlite::Connection::open(directory.join("sessions.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO audit(session_id,actor,action,data_json,created_at) VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![
+                session,
+                owner.as_str(),
+                action,
+                serde_json::to_string(fact).unwrap()
+            ],
+        )
         .unwrap();
-    let (input, _) = aw_p6_9d2b2a_running_model_process_input(&store, &owner, &session, &branch);
+}
+
+#[cfg(unix)]
+async fn seed_legacy_model_process(
+    directory: &std::path::Path,
+    store: &SessionStore,
+    owner: &PrincipalId,
+    action: ModelProcessAction,
+) -> ModelProcessFact {
+    use aw_store_api::SessionBackend as _;
+
+    let (session, branch) = store
+        .create(owner, "legacy Process intent", binding())
+        .unwrap();
+    let input = legacy_model_process_input(store, owner, &session, &branch);
     let identity = agent().0.default_identity().unwrap();
-    let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    let (_, journal) = store.activate(owner, &session.id, &branch.id).unwrap();
     journal
         .begin(TurnStart {
-            turn_id: 1,
+            turn_id: input.turn_id,
             prompt: "original Process intent".into(),
             identity,
         })
         .await
         .unwrap();
-    assert!(
-        store
-            .model_process_prepare(
-                &owner,
-                aw_p6_9d2b2a_model_process_request(&input, "opaque_process"),
-            )
-            .is_err(),
-        "an uncoordinated Store cannot mint a Process effect receipt"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_9d2b2a_process_control_intent_is_immutable_owner_and_turn_fenced() {
-    let tmp = Temp::new();
-    let principal = PrincipalId::new("local").unwrap();
-    let store = SessionStore::open(&tmp.0).unwrap();
-    let (session, branch) = store
-        .create(&principal, "process close original", binding())
-        .unwrap();
-    let (input, epoch) =
-        aw_p6_9d2b2a_running_model_process_input(&store, &principal, &session, &branch);
-    let agent = agent().0;
-    let identity = agent.default_identity().unwrap();
-    let (_, journal) = store.activate(&principal, &session.id, &branch.id).unwrap();
-    journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "close approved Process stdin".into(),
-            identity,
-        })
-        .await
-        .unwrap();
-    let valid = aw_p6_9d2b2a_model_process_request(&input, "opaque_original_process");
-    // AW-P6-10C: even a current Session owner may not substitute a new
-    // syntactically plausible per-Turn ID for the original host-minted one.
-    assert!(
-        store
-            .model_process_prepare(
-                &principal,
-                ModelProcessRequest {
-                    intent_id: format!("mp_{}", "f".repeat(64)),
-                    ..valid.clone()
-                },
-            )
-            .is_err(),
-        "a forged Process ID alias must never create an effect intent"
-    );
-    assert!(store
-        .model_process_prepare(&PrincipalId::new("not_owner").unwrap(), valid.clone())
-        .is_err());
-    assert!(store
-        .model_process_prepare(
-            &principal,
-            ModelProcessRequest {
-                writer_epoch: epoch + 1,
-                ..valid.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_process_prepare(
-            &principal,
-            ModelProcessRequest {
-                sender: "r9g1a9g9".into(),
-                ..valid.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_process_prepare(
-            &principal,
-            ModelProcessRequest {
-                turn_id: 2,
-                ..valid.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_process_prepare(
-            &principal,
-            ModelProcessRequest {
-                input_request_id: "fake".into(),
-                ..valid.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_process_prepare(
-            &principal,
-            ModelProcessRequest {
-                intent_id: "unsafe".into(),
-                ..valid.clone()
-            }
-        )
-        .is_err());
-    let prepared = store
-        .model_process_prepare(&principal, valid.clone())
-        .unwrap();
-    assert_eq!(prepared.state, ModelProcessState::Prepared);
-    assert!(
-        store
-            .model_process_prepare(
-                &principal,
-                ModelProcessRequest {
-                    handle: "a_second_process".into(),
-                    intent_id: valid.intent_id.clone(),
-                    ..valid.clone()
-                }
-            )
-            .is_err(),
-        "one original paid Turn cannot close two independent Process stdin handles"
-    );
-    let encoded = serde_json::to_string(&prepared).unwrap();
-    assert!(
-        !encoded.contains("pid")
-            && !encoded.contains("stdin_content")
-            && !encoded.contains("command")
-            && !encoded.contains("/bin")
-    );
-    assert!(store
-        .model_process_transition(
-            &PrincipalId::new("other").unwrap(),
-            &prepared,
-            ModelProcessState::Applied
-        )
-        .is_err());
-    assert!(store
-        .model_process_transition(&principal, &prepared, ModelProcessState::Inspected)
-        .is_err());
-    let committed = store
-        .model_process_transition(&principal, &prepared, ModelProcessState::Applied)
-        .unwrap();
-    assert_eq!(committed.state, ModelProcessState::Applied);
-    assert!(store
-        .model_process_transition(&principal, &prepared, ModelProcessState::Applied)
-        .is_err());
-    assert_eq!(
-        store
-            .model_process_fact(&principal, &session.id, &valid.intent_id)
-            .unwrap(),
-        committed
-    );
-    assert!(store
-        .model_process_inspect(
-            &principal,
-            &session.id,
-            &valid.intent_id,
-            epoch,
-            "not uncertain"
-        )
-        .is_err());
-    assert!(store
-        .model_process_fact(
-            &PrincipalId::new("other").unwrap(),
-            &session.id,
-            &valid.intent_id
-        )
-        .is_err());
-}
-#[cfg(unix)]
-#[tokio::test]
-async fn aw_p6_9d2b2a_process_prepared_crash_restart_cannot_claim_effect_applied() {
-    let tmp = Temp::new();
-    let principal = PrincipalId::new("local").unwrap();
-    let (session, epoch, original) = {
-        let store = SessionStore::open(&tmp.0).unwrap();
-        let (session, branch) = store
-            .create(&principal, "process crash intent", binding())
-            .unwrap();
-        let (input, epoch) =
-            aw_p6_9d2b2a_running_model_process_input(&store, &principal, &session, &branch);
-        let agent = agent().0;
-        let identity = agent.default_identity().unwrap();
-        let (_, journal) = store.activate(&principal, &session.id, &branch.id).unwrap();
-        journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "original running Tool".into(),
-                identity,
-            })
-            .await
-            .unwrap();
-        let prepared = store
-            .model_process_prepare(
-                &principal,
-                aw_p6_9d2b2a_model_process_request(&input, "host_process"),
-            )
-            .unwrap();
-        assert_eq!(prepared.state, ModelProcessState::Prepared);
-        (session.id, epoch, prepared)
+    let incarnation = store.local_process_info().unwrap();
+    let fact = ModelProcessFact {
+        request: ModelProcessRequest {
+            intent_id: model_process_intent_id(&session.id, &branch.id, input.turn_id),
+            input_request_id: input.request_id,
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            recipient_site: "local".into(),
+            sender: input.sender.clone(),
+            writer_epoch: input.writer_epoch,
+            turn_id: input.turn_id,
+            handle: "original_process".into(),
+            action,
+            process_binding: match action {
+                ModelProcessAction::CloseStdin => String::new(),
+                ModelProcessAction::Terminate => "b".repeat(64),
+            },
+        },
+        state: ModelProcessState::Prepared,
+        provenance: Some(ModelProcessProvenance {
+            canonical_agent_ref: store
+                .agent_binding(owner, &session.id, &branch.id)
+                .unwrap()
+                .canonical_ref(),
+            original_turn: input.turn_id,
+            initiating_actor: input.sender,
+        }),
+        owner_process_id: Some(incarnation.process_id),
+        owner_store_generation: Some(incarnation.store_generation),
+        note: None,
     };
-    let restored = SessionStore::open(&tmp.0).unwrap();
-    let factual = restored
-        .model_process_fact(&principal, &session, &original.request.intent_id)
-        .unwrap();
-    assert_eq!(factual.state, ModelProcessState::Prepared);
-    assert!(
-        restored
-            .model_process_transition(&principal, &factual, ModelProcessState::Applied)
-            .is_err(),
-        "another Process owner incarnation must NOT claim a precrash external effect was Applied"
-    );
-    let inspected = restored
-        .model_process_inspect(
-            &principal,
-            &session,
-            &original.request.intent_id,
-            epoch,
-            "owner reviewed crash; Process stdin disposition unknown",
-        )
-        .unwrap();
-    assert_eq!(inspected.state, ModelProcessState::Inspected);
-    assert!(restored
-        .model_process_inspect(
-            &principal,
-            &session,
-            &original.request.intent_id,
-            epoch,
-            "do not replay"
-        )
-        .is_err());
-    assert!(restored
-        .model_process_transition(&principal, &factual, ModelProcessState::Applied)
-        .is_err());
+    seed_legacy_actor_fact(directory, owner, &session.id, "actor.model.process", &fact);
+    fact
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn aw_p6_9d2b2b1_terminate_intent_pins_process_binding_and_original_turn() {
-    let tmp = Temp::new();
-    let actor = PrincipalId::new("local").unwrap();
-    let store = SessionStore::open(&tmp.0).unwrap();
-    let (session, branch) = store
-        .create(&actor, "terminate owned Process", binding())
-        .unwrap();
-    let (input, epoch) =
-        aw_p6_9d2b2a_running_model_process_input(&store, &actor, &session, &branch);
-    let identity = agent().0.default_identity().unwrap();
-    let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
-    journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "terminate approved original Process".into(),
-            identity,
-        })
-        .await
-        .unwrap();
-    let mut term = aw_p6_9d2b2a_model_process_request(&input, "opaque_approved_process");
-    term.action = ModelProcessAction::Terminate;
-    term.process_binding = "b".repeat(64);
-    assert!(
-        store
-            .model_process_prepare(
-                &actor,
-                ModelProcessRequest {
-                    process_binding: String::new(),
-                    ..term.clone()
-                }
-            )
-            .is_err(),
-        "Process TERMINATE MUST pin an immutable random host-minted Process incarnation"
-    );
+async fn aw_p6_9d2b2_legacy_process_receipt_settles_only_with_exact_owner_and_fact() {
+    let directory = Temp::new();
+    let owner = PrincipalId::new("local").unwrap();
+    let other = PrincipalId::new("other").unwrap();
+    let store = SessionStore::open(&directory.0).unwrap();
+    let fact =
+        seed_legacy_model_process(&directory.0, &store, &owner, ModelProcessAction::CloseStdin)
+            .await;
+    let request = &fact.request;
+    let read = |reader| store.model_process_fact(reader, &request.session_id, &request.intent_id);
+    assert_eq!(read(&owner).unwrap(), fact);
+    assert!(read(&other).is_err());
     assert!(store
-        .model_process_prepare(
-            &actor,
-            ModelProcessRequest {
-                process_binding: "forged-os-pid".into(),
-                ..term.clone()
-            }
-        )
+        .model_process_transition(&other, &fact, ModelProcessState::Applied)
+        .is_err());
+    let mut changed = fact.clone();
+    changed.request.handle = "different_process".into();
+    assert!(store
+        .model_process_transition(&owner, &changed, ModelProcessState::Applied)
         .is_err());
     assert!(store
-        .model_process_prepare(
-            &actor,
-            ModelProcessRequest {
-                writer_epoch: epoch + 1,
-                ..term.clone()
-            }
-        )
+        .model_process_transition(&owner, &fact, ModelProcessState::Inspected)
         .is_err());
-    assert!(store
-        .model_process_prepare(&PrincipalId::new("attacker").unwrap(), term.clone())
-        .is_err());
-    let prep = store.model_process_prepare(&actor, term.clone()).unwrap();
-    assert_eq!(prep.state, ModelProcessState::Prepared);
-    assert_eq!(prep.request.process_binding, "b".repeat(64));
-    assert!(
-        store
-            .model_process_prepare(
-                &actor,
-                ModelProcessRequest {
-                    intent_id: term.intent_id.clone(),
-                    action: ModelProcessAction::CloseStdin,
-                    process_binding: String::new(),
-                    ..term.clone()
-                }
-            )
-            .is_err(),
-        "a single real paid Turn cannot mix terminate and close-ststdin Process effects"
-    );
-    let observed: serde_json::Value = serde_json::to_value(&prep).unwrap();
-    assert_eq!(observed["request"]["action"], "terminate");
-    assert!(!observed.to_string().contains("pid"));
-    assert!(!observed.to_string().contains("command"));
     let applied = store
-        .model_process_transition(&actor, &prep, ModelProcessState::Applied)
+        .model_process_transition(&owner, &fact, ModelProcessState::Applied)
         .unwrap();
     assert_eq!(applied.state, ModelProcessState::Applied);
+    assert_eq!(read(&owner).unwrap(), applied);
     assert!(store
-        .model_process_transition(&actor, &prep, ModelProcessState::Applied)
+        .model_process_transition(&owner, &fact, ModelProcessState::Applied)
         .is_err());
     assert!(store
         .model_process_inspect(
-            &actor,
-            &session.id,
-            &term.intent_id,
-            epoch,
+            &owner,
+            &request.session_id,
+            &request.intent_id,
+            request.writer_epoch,
             "already applied"
         )
         .is_err());
 }
+
 #[cfg(unix)]
 #[tokio::test]
-async fn aw_p6_9d2b2b1_terminate_prepared_restart_inspection_only_no_signal_replay() {
-    let tmp = Temp::new();
-    let actor = PrincipalId::new("local").unwrap();
-    let (session, epoch, original) = {
-        let store = SessionStore::open(&tmp.0).unwrap();
-        let (session, branch) = store
-            .create(&actor, "terminate crash-fence", binding())
-            .unwrap();
-        let (input, epoch) =
-            aw_p6_9d2b2a_running_model_process_input(&store, &actor, &session, &branch);
-        let identity = agent().0.default_identity().unwrap();
-        let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
-        journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "original paid Process terminate".into(),
-                identity,
-            })
-            .await
-            .unwrap();
-        let mut request = aw_p6_9d2b2a_model_process_request(&input, "host_terminable");
-        request.action = ModelProcessAction::Terminate;
-        request.process_binding = "a".repeat(64);
-        let prepared = store.model_process_prepare(&actor, request).unwrap();
-        (session.id, epoch, prepared)
+async fn legacy_process_inspection_stays_in_its_session_and_readable_at_capacity() -> Result<()> {
+    let directory = Temp::new();
+    let owner = PrincipalId::new("local")?;
+    let store = SessionStore::open(&directory.0)?;
+    let fact =
+        seed_legacy_model_process(&directory.0, &store, &owner, ModelProcessAction::CloseStdin)
+            .await;
+    let request = &fact.request;
+    let inspect = |session: &str, epoch| {
+        store.model_process_inspect(&owner, session, &request.intent_id, epoch, "unknown")
     };
-    let reopened = SessionStore::open(&tmp.0).unwrap();
-    let seen = reopened
-        .model_process_fact(&actor, &session, &original.request.intent_id)
-        .unwrap();
-    assert_eq!(seen.state, ModelProcessState::Prepared);
-    assert!(
-        reopened
-            .model_process_transition(&actor, &seen, ModelProcessState::Applied)
-            .is_err(),
-        "new owner-process incarnation must not fake prior OS Process termination success"
+
+    // A misplaced receipt must not redirect the inspection into its payload's Session.
+    let (other, _) = store.create(&owner, "other", binding())?;
+    let epoch = store
+        .workspace_writer(&owner, None, &other.workspace_id)?
+        .writer_epoch;
+    seed_legacy_actor_fact(
+        &directory.0,
+        &owner,
+        &other.id,
+        "actor.model.process",
+        &fact,
     );
-    assert!(reopened
-        .model_process_transition(&actor, &seen, ModelProcessState::Rejected)
-        .is_err());
-    let inspected = reopened
-        .model_process_inspect(
-            &actor,
-            &session,
-            &seen.request.intent_id,
-            epoch,
-            "terminated Process outcome after crash remains externally uncertain",
+    assert!(matches!(inspect(&other.id, epoch), Err(Error::Denied(_))));
+
+    // The bound counts audit rows, not distinct intents.
+    rusqlite::Connection::open(directory.0.join("sessions.sqlite3"))
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE copies(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM copies WHERE n<4095)
+             INSERT INTO audit(session_id,actor,action,data_json,created_at)
+             SELECT session_id,actor,action,data_json,created_at FROM audit,copies
+             WHERE session_id=?1 AND action='actor.model.process'",
+            [&request.session_id],
         )
         .unwrap();
-    assert_eq!(inspected.state, ModelProcessState::Inspected);
-    assert!(
-        reopened
-            .model_process_prepare(&actor, original.request.clone())
-            .is_err(),
-        "original paid Turn's Process terminate must never replay after inspection"
+    assert!(matches!(
+        inspect(&request.session_id, request.writer_epoch),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(
+        store.model_process_fact(&owner, &request.session_id, &request.intent_id)?,
+        fact
     );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn aw_p6_9d2b2b2_model_agent_future_pause_is_writer_atomic_and_owner_released_only_after_settlement(
-) {
+async fn aw_p6_9d2b2_legacy_process_receipt_is_inspection_only_after_restart() {
+    let directory = Temp::new();
+    let owner = PrincipalId::new("local").unwrap();
+    let original = {
+        let store = SessionStore::open(&directory.0).unwrap();
+        seed_legacy_model_process(&directory.0, &store, &owner, ModelProcessAction::Terminate).await
+    };
+    let restored = SessionStore::open(&directory.0).unwrap();
+    let request = &original.request;
+    let seen = restored
+        .model_process_fact(&owner, &request.session_id, &request.intent_id)
+        .unwrap();
+    assert_eq!(seen, original);
+    for next in [ModelProcessState::Applied, ModelProcessState::Rejected] {
+        assert!(restored
+            .model_process_transition(&owner, &seen, next)
+            .is_err());
+    }
+    let inspect = |epoch| {
+        restored.model_process_inspect(
+            &owner,
+            &request.session_id,
+            &request.intent_id,
+            epoch,
+            "outcome after restart remains unknown",
+        )
+    };
+    assert!(inspect(request.writer_epoch + 1).is_err());
+    let inspected = inspect(request.writer_epoch).unwrap();
+    assert_eq!(inspected.state, ModelProcessState::Inspected);
+    assert_eq!(inspected.request, original.request);
+    assert!(inspect(request.writer_epoch).is_err());
+}
+
+#[cfg(unix)]
+fn seed_legacy_agent_pause(
+    directory: &std::path::Path,
+    owner: &PrincipalId,
+    input: &ActorInputAdmission,
+) -> ModelAgentPauseFact {
+    let fact = ModelAgentPauseFact {
+        request: ModelAgentPauseRequest {
+            intent_id: model_agent_pause_id(&input.session_id, &input.branch_id, input.turn_id),
+            input_request_id: input.request_id.clone(),
+            session_id: input.session_id.clone(),
+            branch_id: input.branch_id.clone(),
+            sender: input.sender.clone(),
+            writer_epoch: input.writer_epoch,
+            turn_id: input.turn_id,
+        },
+        state: ModelAgentPauseState::Armed,
+        owner_note: None,
+    };
+    seed_legacy_actor_fact(
+        directory,
+        owner,
+        &input.session_id,
+        "actor.model.future_pause",
+        &fact,
+    );
+    fact
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aw_p6_9d2b2b2_model_agent_legacy_pause_holds_input_and_queue_until_exact_owner_release() {
     let temp = Temp::new();
     let actor = PrincipalId::new("local").unwrap();
     let store = SessionStore::open(&temp.0).unwrap();
@@ -16228,76 +15298,15 @@ async fn aw_p6_9d2b2b2_model_agent_future_pause_is_writer_atomic_and_owner_relea
         })
         .await
         .unwrap();
-    let request = ModelAgentPauseRequest {
-        intent_id: model_agent_pause_id(&session.id, &branch.id, 1),
-        input_request_id: active.request_id.clone(),
-        session_id: session.id.clone(),
-        branch_id: branch.id.clone(),
-        sender: active.sender.clone(),
-        writer_epoch: epoch,
-        turn_id: 1,
-    };
-    assert!(store
-        .model_agent_pause_after_turn(&PrincipalId::new("not_owner").unwrap(), request.clone())
-        .is_err());
-    assert!(store
-        .model_agent_pause_after_turn(
-            &actor,
-            ModelAgentPauseRequest {
-                writer_epoch: epoch + 1,
-                ..request.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_agent_pause_after_turn(
-            &actor,
-            ModelAgentPauseRequest {
-                sender: "r9g2a2g2".into(),
-                ..request.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_agent_pause_after_turn(
-            &actor,
-            ModelAgentPauseRequest {
-                turn_id: 2,
-                ..request.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_agent_pause_after_turn(
-            &actor,
-            ModelAgentPauseRequest {
-                input_request_id: "forged".into(),
-                ..request.clone()
-            }
-        )
-        .is_err());
-    assert!(store
-        .model_agent_pause_after_turn(
-            &actor,
-            ModelAgentPauseRequest {
-                intent_id: format!("ap_{}", "f".repeat(64)),
-                ..request.clone()
-            }
-        )
-        .is_err());
-    let armed = store
-        .model_agent_pause_after_turn(&actor, request.clone())
-        .unwrap();
-    assert_eq!(armed.state, ModelAgentPauseState::Armed);
+    let armed = seed_legacy_agent_pause(&temp.0, &actor, &active);
+    let request = &armed.request;
     assert_eq!(
         store
             .model_agent_pause_current(&actor, &session.id, &branch.id, epoch)
-            .unwrap(),
-        Some(armed.clone())
+            .unwrap()
+            .as_ref(),
+        Some(&armed)
     );
-    assert!(store
-        .model_agent_pause_after_turn(&actor, request.clone())
-        .is_err());
     assert!(
         store
             .model_agent_pause_release(
@@ -16558,23 +15567,8 @@ async fn aw_p6_9d2b2b2_model_agent_pause_survives_crash_and_unknown_turn_cannot_
             })
             .await
             .unwrap();
-        let request = ModelAgentPauseRequest {
-            intent_id: model_agent_pause_id(&session.id, &branch.id, 1),
-            input_request_id: input.request_id.clone(),
-            session_id: session.id.clone(),
-            branch_id: branch.id.clone(),
-            sender: input.sender.clone(),
-            writer_epoch: epoch,
-            turn_id: 1,
-        };
-        assert_eq!(
-            store
-                .model_agent_pause_after_turn(&actor, request.clone())
-                .unwrap()
-                .state,
-            ModelAgentPauseState::Armed
-        );
-        (session.id, branch.id, epoch, request)
+        let armed = seed_legacy_agent_pause(&temp.0, &actor, &input);
+        (session.id, branch.id, epoch, armed.request)
     };
     let restored = SessionStore::open(&temp.0).unwrap();
     assert!(
@@ -16672,21 +15666,7 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
             })
             .await
             .unwrap();
-        let armed = store
-            .model_agent_pause_after_turn(
-                &owner,
-                ModelAgentPauseRequest {
-                    intent_id: model_agent_pause_id(&session.id, &branch.id, 1),
-                    input_request_id: original.request_id.clone(),
-                    session_id: session.id.clone(),
-                    branch_id: branch.id.clone(),
-                    sender: original.sender.clone(),
-                    writer_epoch: epoch,
-                    turn_id: 1,
-                },
-            )
-            .unwrap();
-        assert_eq!(armed.state, ModelAgentPauseState::Armed);
+        seed_legacy_agent_pause(&temp.0, &owner, &original);
         let binding = turn_children_owner(
             &store
                 .agent_binding(&owner, &session.id, &branch.id)

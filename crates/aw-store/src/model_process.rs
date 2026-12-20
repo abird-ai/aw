@@ -1,26 +1,17 @@
-//! AW-P6-9D2B2A: a bounded model-requested Process **stdin-close** intent
-//! over original SQLite v33 immutable Session audit, never another Process
-//! runner, grant engine, Hook, Message kind, or payment/external-effect ACK.
+//! Recovery of pre-cutover model-requested Process effects in the original audit.
 //!
-//! Prepare is durable BEFORE the original PipeProcess resource is touched.
-//! Both prepare and terminal receipt require a concrete coordinated original
-//! Process incarnation; an uncoordinated in-memory Store is never equivalent
-//! to a verified external OS effect owner. After crash, Prepared requires
-//! explicit inspection, never replay of the original paid/model Tool/OS effect.
+//! New EOF and cancellation use canonical Jobs controls. A retained Prepared
+//! receipt can settle only in its original Process incarnation. After restart,
+//! inspection records uncertainty without replaying OS I/O.
 use crate::{
-    actor_admission, agent_owner, audit, branch_in, db, principal_is_session_owner,
-    workspace_writer, SessionStore,
+    audit, branch_in, db, principal_is_session_owner, workspace_writer, ActorAudit, SessionStore,
 };
 use aw_agent_core::{Error, PrincipalId, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
-/// AW-P6-10C: canonical, domain-separated original Process Write identity.
-/// Used by BOTH the trusted owning Agent Service and lower SQLite writer,
-/// so no caller-supplied `mp_` alias may become a distinct effect intent.
-/// Preserve the original 9D2B2A/B1 encoding for already-journaled Turns.
+/// Original domain-separated Process Write identity for retained receipts.
 pub fn model_process_intent_id(session: &str, branch: &str, turn: u64) -> String {
     let mut digest = Sha256::new();
     digest.update(b"aw-model-process-one-io-intent-per-turn-v1\0");
@@ -31,8 +22,13 @@ pub fn model_process_intent_id(session: &str, branch: &str, turn: u64) -> String
     format!("mp_{:x}", digest.finalize())
 }
 
-const ACTION: &str = "actor.model.process";
-const MAX_FACTS: usize = 4096;
+const AUDIT: ActorAudit = ActorAudit {
+    action: "actor.model.process",
+    limit: 4096,
+    overflow: "model Process audit limit requires inspection",
+    invalid_data: "invalid model Process audit payload",
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelProcessAction {
@@ -124,31 +120,30 @@ pub struct ModelProcessFact {
     pub owner_store_generation: Option<u64>,
     pub note: Option<String>,
 }
-fn events(dbconn: &rusqlite::Connection, session: &str) -> Result<Vec<ModelProcessFact>> {
-    let mut q = db(dbconn.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 4097",
-    ))?;
-    let rows = db(q.query_map(params![session, ACTION], |r| r.get::<_, String>(0)))?;
-    let stored = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if stored.len() > MAX_FACTS {
-        return Err(Error::Limit(
-            "model Process audit limit requires inspection",
-        ));
-    }
-    stored
-        .iter()
-        .map(|encoded| crate::decode(encoded))
-        .collect()
+
+/// Decode the full ledger, retaining only the latest matching receipt.
+fn latest_in(
+    conn: &Connection,
+    session: &str,
+    id: &str,
+) -> Result<(Option<ModelProcessFact>, usize)> {
+    let mut latest = None;
+    let count = AUDIT.scan_indexed(conn, session, |_, fact: ModelProcessFact| {
+        if fact.request.session_id != session {
+            return Err(Error::Denied(
+                "model Process intent belongs to another Session",
+            ));
+        }
+        if fact.request.intent_id == id {
+            latest = Some(fact);
+        }
+        Ok(())
+    })?;
+    Ok((latest, count))
 }
-fn last(records: &[ModelProcessFact], id: &str) -> Option<ModelProcessFact> {
-    records
-        .iter()
-        .rev()
-        .find(|record| record.request.intent_id == id)
-        .cloned()
-}
+
 fn original_writer(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     principal: &PrincipalId,
     request: &ModelProcessRequest,
 ) -> Result<()> {
@@ -168,96 +163,26 @@ fn original_writer(
     branch_in(conn, &request.session_id, &request.branch_id)?;
     Ok(())
 }
-fn append(conn: &rusqlite::Connection, owner: &PrincipalId, fact: &ModelProcessFact) -> Result<()> {
+
+fn append(
+    conn: &Connection,
+    owner: &PrincipalId,
+    fact: &ModelProcessFact,
+    count: usize,
+) -> Result<()> {
+    if count >= AUDIT.limit {
+        return Err(Error::Limit(AUDIT.overflow));
+    }
     audit(
         conn,
         &fact.request.session_id,
         owner,
-        ACTION,
+        AUDIT.action,
         serde_json::to_value(fact)
             .map_err(|_| Error::Storage("cannot encode model Process audit fact"))?,
     )
 }
 impl SessionStore {
-    /// One immutable intent per original active journaled Agent Turn,
-    /// regardless of handle or ToolCall ID. Source/current-run checks occur
-    /// inside the same original SQLite BEGIN IMMEDIATE writer transaction.
-    pub fn model_process_prepare(
-        &self,
-        owner: &PrincipalId,
-        request: ModelProcessRequest,
-    ) -> Result<ModelProcessFact> {
-        request.validate()?;
-        let incarnation = self.coordinated_process()?;
-        let mut conn = self.connection()?;
-        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        original_writer(&tx, owner, &request)?;
-        let active: Option<u64> = db(tx
-            .query_row(
-                "SELECT r.turn_id FROM runs r JOIN branches b ON b.active_run=r.id
-             WHERE b.id=?1 AND r.session_id=?2 AND r.branch_id=?1
-               AND r.status='running' AND r.produced_from_writer_epoch=?3",
-                params![request.branch_id, request.session_id, request.writer_epoch],
-                |r| r.get(0),
-            )
-            .optional())?;
-        if active != Some(request.turn_id) {
-            return Err(Error::Denied(
-                "model Process intent requires the currently running original Turn",
-            ));
-        }
-        let mut current = BTreeMap::new();
-        for fact in actor_admission::events(&tx, &request.session_id)? {
-            current.insert(fact.admission.request_id.clone(), fact);
-        }
-        let origin = current
-            .get(&request.input_request_id)
-            .ok_or(Error::Denied("model Process intent has no original Input"))?;
-        if origin.state != actor_admission::InputAdmissionState::Dispatching
-            || origin.admission.session_id != request.session_id
-            || origin.admission.branch_id != request.branch_id
-            || origin.admission.sender != request.sender
-            || origin.admission.target != request.sender
-            || origin.admission.turn_id != request.turn_id
-            || origin.admission.writer_epoch != request.writer_epoch
-        {
-            return Err(Error::Denied(
-                "model Process intent differs from actual original Input",
-            ));
-        }
-        let facts = events(&tx, &request.session_id)?;
-        if facts.len() >= MAX_FACTS
-            || facts.iter().any(|f| {
-                f.request.intent_id == request.intent_id
-                    || (f.request.branch_id == request.branch_id
-                        && f.request.turn_id == request.turn_id)
-            })
-        {
-            return Err(Error::Conflict(
-                "original Turn already attempted model Process effect",
-            ));
-        }
-        let canonical_agent_ref = agent_owner::canonical_ref(
-            &tx,
-            agent_owner::AgentKey::new(&request.session_id, &request.branch_id),
-        )?;
-        let provenance = ModelProcessProvenance {
-            canonical_agent_ref,
-            original_turn: request.turn_id,
-            initiating_actor: request.sender.clone(),
-        };
-        let fact = ModelProcessFact {
-            request,
-            state: ModelProcessState::Prepared,
-            provenance: Some(provenance),
-            owner_process_id: Some(incarnation.process_id.clone()),
-            owner_store_generation: Some(incarnation.store_generation),
-            note: None,
-        };
-        append(&tx, owner, &fact)?;
-        db(tx.commit())?;
-        Ok(fact)
-    }
     /// Commit Applied/Rejected/Unknown only from the SAME owner Process
     /// incarnation as Prepared. A restarted owner can INSPECT but cannot
     /// manufacture success or retry OS I/O after a crash.
@@ -282,11 +207,12 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         original_writer(&tx, owner, &expected.request)?;
-        let old = last(
-            &events(&tx, &expected.request.session_id)?,
+        let (old, count) = latest_in(
+            &tx,
+            &expected.request.session_id,
             &expected.request.intent_id,
-        )
-        .ok_or(Error::Denied("missing prepared model Process intent"))?;
+        )?;
+        let old = old.ok_or(Error::Denied("missing prepared model Process intent"))?;
         if &old != expected {
             return Err(Error::Conflict(
                 "model Process intent changed before terminal receipt",
@@ -300,7 +226,7 @@ impl SessionStore {
             ));
         }
         let fact = ModelProcessFact { state: next, ..old };
-        append(&tx, owner, &fact)?;
+        append(&tx, owner, &fact, count)?;
         db(tx.commit())?;
         Ok(fact)
     }
@@ -314,7 +240,8 @@ impl SessionStore {
         if !principal_is_session_owner(&conn, session, owner)? {
             return Err(Error::Denied("model Process fact belongs to Session owner"));
         }
-        last(&events(&conn, session)?, id).ok_or(Error::Denied("model Process intent not found"))
+        let (fact, _) = latest_in(&conn, session, id)?;
+        fact.ok_or(Error::Denied("model Process intent not found"))
     }
     pub fn model_process_inspect(
         &self,
@@ -337,8 +264,8 @@ impl SessionStore {
             ));
         }
         workspace_writer::verify_writer_epoch_for_session(&tx, session, epoch)?;
-        let old = last(&events(&tx, session)?, id)
-            .ok_or(Error::Denied("model Process intent not found"))?;
+        let (old, count) = latest_in(&tx, session, id)?;
+        let old = old.ok_or(Error::Denied("model Process intent not found"))?;
         if !old.state.needs_inspection() {
             return Err(Error::Conflict("model Process receipt already terminal"));
         }
@@ -347,7 +274,7 @@ impl SessionStore {
             note: Some(note.into()),
             ..old
         };
-        append(&tx, owner, &fact)?;
+        append(&tx, owner, &fact, count)?;
         db(tx.commit())?;
         Ok(fact)
     }

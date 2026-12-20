@@ -10,8 +10,14 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const ACTION: &str = "actor.control";
+pub(super) const ACTION: &str = "actor.control";
 const MAX_EVENTS: usize = 8192;
+pub(super) const AUDIT: crate::ActorAudit = crate::ActorAudit {
+    action: ACTION,
+    limit: MAX_EVENTS,
+    overflow: "Actor control fact audit needs explicit rotation/review",
+    invalid_data: "invalid Control audit data",
+};
 const MAX_LABEL: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,35 +94,75 @@ pub struct ActorControlFact {
     pub owner_store_generation: Option<u64>,
 }
 pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorControlFact>> {
-    let mut q = db(c.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-         ORDER BY seq LIMIT 8193",
-    ))?;
-    let rows = db(q.query_map(params![session, ACTION], |r| r.get::<_, String>(0)))?;
-    let payloads = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if payloads.len() > MAX_EVENTS {
-        return Err(Error::Limit(
-            "Actor control fact audit needs explicit rotation/review",
-        ));
-    }
-    payloads
-        .iter()
-        .map(|s| crate::decode::<ActorControlFact>(s))
-        .collect()
+    let mut facts = Vec::new();
+    scan_events(c, session, |fact| facts.push(fact))?;
+    Ok(facts)
 }
-pub(crate) fn owner_controls_in(
+
+pub(super) fn scan_sender_history(
+    c: &rusqlite::Connection,
+    session: &str,
+    history: &mut crate::ActorSenderHistory<'_>,
+) -> Result<()> {
+    scan_events(c, session, |fact| {
+        let admission = &fact.admission;
+        history.record(
+            &admission.request_id,
+            &admission.sender,
+            admission.message_id,
+        );
+    })
+}
+
+fn scan_events(
+    c: &rusqlite::Connection,
+    session: &str,
+    visit: impl FnMut(ActorControlFact),
+) -> Result<()> {
+    AUDIT.scan(c, session, visit)
+}
+
+fn current_matching_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    keep: impl Fn(&ActorControlFact) -> bool,
+) -> Result<BTreeMap<String, ActorControlFact>> {
+    let mut by_id = BTreeMap::new();
+    scan_events(c, session, |fact| {
+        crate::retain_current_fact(&mut by_id, fact, |f| &f.admission.request_id, &keep);
+    })?;
+    Ok(by_id)
+}
+
+/// A superseded fact cannot keep a layout or Turn fenced. Read the whole
+/// bounded audit even when an earlier fact matches.
+pub(crate) fn has_current_matching_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    keep: impl Fn(&ActorControlFact) -> bool,
+) -> Result<bool> {
+    Ok(!current_matching_in(c, session, keep)?.is_empty())
+}
+
+pub(crate) fn owner_has_current_matching_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     session: &str,
-) -> Result<Vec<ActorControlFact>> {
+    keep: impl Fn(&ActorControlFact) -> bool,
+) -> Result<bool> {
+    require_metadata_owner_in(c, actor, session)?;
+    has_current_matching_in(c, session, keep)
+}
+
+fn require_metadata_owner_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    session: &str,
+) -> Result<()> {
     if !principal_is_session_owner(c, session, actor)? {
         return Err(Error::Denied("Control audit belongs to Session owner"));
     }
-    let mut by_id = BTreeMap::new();
-    for fact in events(c, session)? {
-        by_id.insert(fact.admission.request_id.clone(), fact);
-    }
-    Ok(by_id.into_values().collect())
+    Ok(())
 }
 
 fn latest(events: &[ActorControlFact], id: &str) -> Option<ActorControlFact> {
@@ -221,35 +267,8 @@ impl SessionStore {
         }
         let c = self.connection()?;
         verify_writer(&c, actor, session, writer_epoch)?;
-        let mut max = 0u64;
-        for input in actor_admission::events(&c, session)? {
-            if input.admission.sender == sender {
-                max = max.max(input.admission.message_id);
-            }
-        }
-        for control in events(&c, session)? {
-            if control.admission.sender == sender {
-                max = max.max(control.admission.message_id);
-            }
-        }
-        for notice in crate::actor_notice::events(&c, session)? {
-            if notice.request.sender == sender {
-                max = max.max(notice.request.message_id);
-            }
-        }
-        for queued in crate::actor_queue::events(&c, session)? {
-            if queued.request.sender == sender {
-                max = max.max(queued.request.message_id);
-            }
-            if queued
-                .claim
-                .as_ref()
-                .is_some_and(|claim| claim.recipient_actor == sender)
-            {
-                max = max.max(queued.claim.as_ref().map_or(0, |claim| claim.message_id));
-            }
-        }
-        max.checked_add(1)
+        crate::actor_queue::sender_sequence_in(&c, session, sender)?
+            .checked_add(1)
             .ok_or(Error::Limit("Actor Control sender sequence exhausted"))
     }
 
@@ -364,10 +383,18 @@ impl SessionStore {
             || inputs
                 .iter()
                 .any(|old| old.admission.request_id == admission.request_id)
-            || crate::actor_queue::events(&tx, &admission.session_id)?
-                .iter()
-                .any(|old| old.request.request_id == admission.request_id)
         {
+            return Err(Error::Conflict(
+                "Control ID already used by Input or Control fact",
+            ));
+        }
+        let queue = crate::actor_queue::sender_history_in(
+            &tx,
+            &admission.session_id,
+            &admission.sender,
+            Some(&admission.request_id),
+        )?;
+        if queue.request_used {
             return Err(Error::Conflict(
                 "Control ID already used by Input or Control fact",
             ));
@@ -381,28 +408,20 @@ impl SessionStore {
                 "unsettled Control fact requires inspection",
             ));
         }
-        let notices = crate::actor_notice::events(&tx, &admission.session_id)?;
-        if notices.iter().any(|event| {
-            event.request.request_id == admission.request_id
-                || (event.request.sender == admission.sender
-                    && event.request.message_id >= admission.message_id)
-        }) {
+        let mut notices =
+            crate::ActorSenderHistory::new(&admission.sender, Some(&admission.request_id));
+        crate::actor_notice::scan_sender_history(&tx, &admission.session_id, &mut notices)?;
+        if notices.request_used || admission.message_id <= notices.last_message_id {
             return Err(Error::Denied(
                 "Actor Control ID/sequence was already used by Notify",
             ));
         }
-        let queue = crate::actor_queue::events(&tx, &admission.session_id)?;
-        if prior.iter().any(|event| {
-            event.admission.sender == admission.sender
-                && event.admission.message_id >= admission.message_id
-        }) || queue.iter().any(|event| {
-            (event.request.sender == admission.sender
-                && event.request.message_id >= admission.message_id)
-                || event.claim.as_ref().is_some_and(|claim| {
-                    claim.recipient_actor == admission.sender
-                        && claim.message_id >= admission.message_id
-                })
-        }) {
+        if admission.message_id <= queue.last_message_id
+            || prior.iter().any(|event| {
+                event.admission.sender == admission.sender
+                    && event.admission.message_id >= admission.message_id
+            })
+        {
             return Err(Error::Denied(
                 "Actor Control source sequence was reused/out of order",
             ));
@@ -502,7 +521,10 @@ impl SessionStore {
         session: &str,
     ) -> Result<Vec<ActorControlFact>> {
         let c = self.connection()?;
-        owner_controls_in(&c, actor, session)
+        require_metadata_owner_in(&c, actor, session)?;
+        Ok(current_matching_in(&c, session, |_| true)?
+            .into_values()
+            .collect())
     }
     /// A crashed/stale control never resumes its effect. Explicit inspection
     /// records a new fact, while *independent* paid/effect hazards remain.
@@ -545,9 +567,10 @@ mod tests {
     use super::*;
     use crate::{
         actor_admission::InputAdmissionState as Input, harness_binding::tests::turn_start,
-        HostControlStart,
+        HostControlStart, ObservationOutcome, ObservationValue, SnapshotContent,
     };
     use aw_agent_core::TurnJournal;
+    use aw_control::TurnJobActivity;
 
     #[tokio::test]
     async fn control_capacity_keeps_room_for_unknown_and_inspection() -> Result<()> {
@@ -595,10 +618,25 @@ mod tests {
                 "outcome unconfirmed; do not resend",
             )
         };
+        let origin = store
+            .branch_agent_snapshot(&owner, &input.session_id, &input.branch_id)?
+            .canonical_ref;
+        let turn = format!("{origin}/t:{}", input.turn_id);
+        let activity = || -> Result<Option<TurnJobActivity>> {
+            let ObservationOutcome::Snapshot {
+                value: ObservationValue::Turn { activity, .. },
+                ..
+            } = store.observation_read(SnapshotContent::Status, &owner, &origin, &turn, None)?
+            else {
+                panic!("expected current Turn observation");
+            };
+            Ok(activity)
+        };
         let HostControlStart::Prepared(first) = prepare(2, 5)? else {
             panic!("expected original intent")
         };
         uncertain(&first)?;
+        assert_eq!(activity()?, Some(TurnJobActivity::Cancelling));
         assert!(matches!(
             prepare(3, 5),
             Err(Error::Conflict(
@@ -607,6 +645,7 @@ mod tests {
         ));
         let inspected = inspect("cancel-2")?;
         assert_eq!(inspected.state, ActorControlState::Inspected);
+        assert_eq!(activity()?, Some(TurnJobActivity::Running));
         // Three records used. Two slots cannot close the next uncertain Control; three can.
         assert!(matches!(
             prepare(3, 5),

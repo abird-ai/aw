@@ -422,7 +422,9 @@ fn validate_proposed_start(
     Ok(())
 }
 
-fn same_tool_intent(started: &ToolRecord, record: &ToolRecord) -> bool {
+/// Compare the original call, effect, site and authored origin, not its
+/// changing status or result. Journal order and authority are separate.
+pub fn same_tool_intent(started: &ToolRecord, record: &ToolRecord) -> bool {
     started.call == record.call
         && started.effect == record.effect
         && started.execution_site == record.execution_site

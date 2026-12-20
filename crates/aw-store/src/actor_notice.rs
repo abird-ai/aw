@@ -7,12 +7,12 @@
 //! may be read after restart under a CURRENT Session owner/writer without
 //! reviving their original sender/Actor generation.
 use crate::{
-    actor_admission, actor_control, actor_queue, audit, branch_in, db, principal_is_session_owner,
-    workspace_writer, QueueTarget, SecretStore, SessionStore,
+    actor_queue, audit, branch_in, db, principal_is_session_owner, retain_current_fact,
+    workspace_writer, ActorAudit, QueueTarget, SecretStore, SessionStore,
 };
 use aw_agent_core::{Error, PrincipalId, Result};
 use getrandom::fill;
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,6 +22,12 @@ const ACTION: &str = "actor.notice";
 const MAX_EVENTS: usize = 8192;
 const MAX_LIVE: usize = 32;
 const MAX_BODY: usize = 64 * 1024;
+const AUDIT: ActorAudit = ActorAudit {
+    action: ACTION,
+    limit: MAX_EVENTS,
+    overflow: "Notify fact audit requires review",
+    invalid_data: "invalid Notify audit data",
+};
 
 fn token(s: &str) -> bool {
     !s.is_empty()
@@ -53,6 +59,15 @@ pub enum ActorNoticeState {
     Rejected,
     Unknown,
     Inspected,
+}
+impl ActorNoticeState {
+    fn remaining_facts(self) -> usize {
+        match self {
+            Self::Prepared => 2, // accepted then Read, or Unknown then Inspected
+            Self::Accepted | Self::Unknown => 1,
+            Self::Read | Self::Rejected | Self::Inspected => 0,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,38 +139,45 @@ impl From<&ActorNoticeFact> for ActorNoticeView {
     }
 }
 
-pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorNoticeFact>> {
-    let mut query = db(c.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 8193",
-    ))?;
-    let rows = db(query.query_map(params![session, ACTION], |r| r.get::<_, String>(0)))?;
-    let encoded = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if encoded.len() > MAX_EVENTS {
-        return Err(Error::Limit("Notify fact audit requires review"));
+pub(super) fn scan_sender_history(
+    c: &Connection,
+    session: &str,
+    history: &mut crate::ActorSenderHistory<'_>,
+) -> Result<()> {
+    scan_events(c, session, |fact| {
+        let request = &fact.request;
+        history.record(&request.request_id, &request.sender, request.message_id);
+    })
+}
+
+fn scan_events(c: &Connection, session: &str, visit: impl FnMut(ActorNoticeFact)) -> Result<()> {
+    AUDIT.scan(c, session, visit)
+}
+
+pub(crate) fn events(c: &Connection, session: &str) -> Result<Vec<ActorNoticeFact>> {
+    let mut facts = Vec::new();
+    scan_events(c, session, |fact| facts.push(fact))?;
+    Ok(facts)
+}
+
+fn current(c: &Connection, session: &str, id: &str) -> Result<Option<ActorNoticeFact>> {
+    let mut latest = None;
+    scan_events(c, session, |fact| {
+        if fact.request.request_id == id {
+            latest = Some(fact);
+        }
+    })?;
+    Ok(latest)
+}
+
+fn require_metadata_owner(c: &Connection, owner: &PrincipalId, session: &str) -> Result<()> {
+    if !principal_is_session_owner(c, session, owner)? {
+        return Err(Error::Denied("Notify metadata belongs to Session owner"));
     }
-    encoded
-        .into_iter()
-        .map(|s| crate::decode::<ActorNoticeFact>(&s))
-        .collect()
+    Ok(())
 }
-fn latest(all: &[ActorNoticeFact]) -> BTreeMap<String, ActorNoticeFact> {
-    let mut result = BTreeMap::new();
-    for fact in all {
-        result.insert(fact.request.request_id.clone(), fact.clone());
-    }
-    result
-}
-fn future_facts(all: &[ActorNoticeFact]) -> usize {
-    latest(all)
-        .values()
-        .map(|f| match f.state {
-            ActorNoticeState::Prepared => 2, // accepted then Read, or Unknown then Inspected
-            ActorNoticeState::Accepted | ActorNoticeState::Unknown => 1,
-            ActorNoticeState::Read | ActorNoticeState::Rejected | ActorNoticeState::Inspected => 0,
-        })
-        .sum()
-}
-fn writer(c: &rusqlite::Connection, owner: &PrincipalId, session: &str, epoch: u64) -> Result<()> {
+
+fn writer(c: &Connection, owner: &PrincipalId, session: &str, epoch: u64) -> Result<()> {
     if !principal_is_session_owner(c, session, owner)? {
         return Err(Error::Denied("Notify belongs to the current Session owner"));
     }
@@ -165,7 +187,7 @@ fn writer(c: &rusqlite::Connection, owner: &PrincipalId, session: &str, epoch: u
     }
     Ok(())
 }
-fn append(c: &rusqlite::Connection, owner: &PrincipalId, fact: &ActorNoticeFact) -> Result<()> {
+fn append(c: &Connection, owner: &PrincipalId, fact: &ActorNoticeFact) -> Result<()> {
     audit(
         c,
         &fact.request.session_id,
@@ -175,36 +197,6 @@ fn append(c: &rusqlite::Connection, owner: &PrincipalId, fact: &ActorNoticeFact)
             .map_err(|_| Error::Storage("cannot serialize immutable Notify fact"))?,
     )
 }
-fn source_sequence(c: &rusqlite::Connection, session: &str, sender: &str) -> Result<u64> {
-    let mut max = 0;
-    for f in actor_queue::events(c, session)? {
-        if f.request.sender == sender {
-            max = max.max(f.request.message_id);
-        }
-        if let Some(claim) = f.claim {
-            if claim.recipient_actor == sender {
-                max = max.max(claim.message_id);
-            }
-        }
-    }
-    for f in actor_admission::events(c, session)? {
-        if f.admission.sender == sender {
-            max = max.max(f.admission.message_id);
-        }
-    }
-    for f in actor_control::events(c, session)? {
-        if f.admission.sender == sender {
-            max = max.max(f.admission.message_id);
-        }
-    }
-    for f in events(c, session)? {
-        if f.request.sender == sender {
-            max = max.max(f.request.message_id);
-        }
-    }
-    Ok(max)
-}
-
 impl SessionStore {
     /// Two durable actions precede Runtime delivery: encrypt private body,
     /// then append immutable Prepared intent. This MUST be followed by an
@@ -227,43 +219,53 @@ impl SessionStore {
             "durable Notify requires a real owner process",
         ))?;
         branch_in(&tx, &request.session_id, &request.branch_id)?;
-        let all = events(&tx, &request.session_id)?;
-        if all
-            .iter()
-            .any(|f| f.request.request_id == request.request_id)
-            || actor_admission::events(&tx, &request.session_id)?
-                .iter()
-                .any(|f| f.admission.request_id == request.request_id)
-            || actor_control::events(&tx, &request.session_id)?
-                .iter()
-                .any(|f| f.admission.request_id == request.request_id)
-            || actor_queue::events(&tx, &request.session_id)?
-                .iter()
-                .any(|f| f.request.request_id == request.request_id)
-        {
+        let mut live = BTreeMap::new();
+        let mut count = 0;
+        let mut history =
+            crate::ActorSenderHistory::new(&request.sender, Some(&request.request_id));
+        scan_events(&tx, &request.session_id, |fact| {
+            count += 1;
+            history.record(
+                &fact.request.request_id,
+                &fact.request.sender,
+                fact.request.message_id,
+            );
+            retain_current_fact(
+                &mut live,
+                fact,
+                |f| &f.request.request_id,
+                |f| f.state.remaining_facts() != 0,
+            );
+        })?;
+        history.scan_input_and_control(&tx, &request.session_id)?;
+        if history.request_used {
             return Err(Error::Conflict("Actor request ID already used"));
         }
-        if all.len() + future_facts(&all) + 3 > MAX_EVENTS {
+        let queue = actor_queue::sender_history_in(
+            &tx,
+            &request.session_id,
+            &request.sender,
+            Some(&request.request_id),
+        )?;
+        if queue.request_used {
+            return Err(Error::Conflict("Actor request ID already used"));
+        }
+        let reserved: usize = live.values().map(|f| f.state.remaining_facts()).sum();
+        if count + reserved + 3 > MAX_EVENTS {
             return Err(Error::Limit("Notify audit reserves closure facts"));
         }
-        if latest(&all)
+        if live
             .values()
             .filter(|f| {
                 f.request.branch_id == request.branch_id
                     && f.request.recipient_site == request.recipient_site
-                    && matches!(
-                        f.state,
-                        ActorNoticeState::Prepared
-                            | ActorNoticeState::Accepted
-                            | ActorNoticeState::Unknown
-                    )
             })
             .count()
             >= MAX_LIVE
         {
             return Err(Error::Limit("unacknowledged Notify capacity reached"));
         }
-        if request.message_id <= source_sequence(&tx, &request.session_id, &request.sender)? {
+        if request.message_id <= history.last_message_id.max(queue.last_message_id) {
             return Err(Error::Denied("Notify sender sequence was reused or stale"));
         }
         let blob = new_blob_ref(&request.session_id, &request.request_id)?;
@@ -321,7 +323,12 @@ impl SessionStore {
             &expected.request.session_id,
             expected.request.writer_epoch,
         )?;
-        if latest(&events(&tx, &expected.request.session_id)?).get(&expected.request.request_id)
+        if current(
+            &tx,
+            &expected.request.session_id,
+            &expected.request.request_id,
+        )?
+        .as_ref()
             != Some(expected)
         {
             return Err(Error::Conflict("Notify outcome CAS changed"));
@@ -348,10 +355,12 @@ impl SessionStore {
         session: &str,
     ) -> Result<Vec<ActorNoticeFact>> {
         let c = self.connection()?;
-        if !principal_is_session_owner(&c, session, owner)? {
-            return Err(Error::Denied("Notify metadata belongs to Session owner"));
-        }
-        Ok(latest(&events(&c, session)?).into_values().collect())
+        require_metadata_owner(&c, owner, session)?;
+        let mut latest = BTreeMap::new();
+        scan_events(&c, session, |fact| {
+            retain_current_fact(&mut latest, fact, |f| &f.request.request_id, |_| true);
+        })?;
+        Ok(latest.into_values().collect())
     }
     pub fn actor_notice_fact(
         &self,
@@ -359,10 +368,9 @@ impl SessionStore {
         session: &str,
         id: &str,
     ) -> Result<ActorNoticeFact> {
-        self.actor_notice_list(owner, session)?
-            .into_iter()
-            .find(|f| f.request.request_id == id)
-            .ok_or(Error::Denied("Notify fact not found"))
+        let c = self.connection()?;
+        require_metadata_owner(&c, owner, session)?;
+        current(&c, session, id)?.ok_or(Error::Denied("Notify fact not found"))
     }
     /// Explicit current-writer private observation. Read does NOT re-inject
     /// a notification, contact the Agent, or mark it user-observed.
@@ -375,9 +383,7 @@ impl SessionStore {
     ) -> Result<Zeroizing<String>> {
         let c = self.connection()?;
         writer(&c, owner, session, epoch)?;
-        let fact = latest(&events(&c, session)?)
-            .remove(id)
-            .ok_or(Error::Denied("Notify not found"))?;
+        let fact = current(&c, session, id)?.ok_or(Error::Denied("Notify not found"))?;
         if fact.state != ActorNoticeState::Accepted {
             return Err(Error::Conflict(
                 "Notify body not accepted or already acknowledged",
@@ -405,9 +411,7 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, epoch)?;
-        let old = latest(&events(&tx, session)?)
-            .remove(id)
-            .ok_or(Error::Denied("Notify not found"))?;
+        let old = current(&tx, session, id)?.ok_or(Error::Denied("Notify not found"))?;
         if old.state != ActorNoticeState::Accepted || old.revision != expected_revision {
             return Err(Error::Conflict(
                 "Notify read ACK requires exact Accepted revision",
@@ -442,9 +446,7 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, epoch)?;
-        let old = latest(&events(&tx, session)?)
-            .remove(id)
-            .ok_or(Error::Denied("Notify not found"))?;
+        let old = current(&tx, session, id)?.ok_or(Error::Denied("Notify not found"))?;
         if !matches!(
             old.state,
             ActorNoticeState::Prepared | ActorNoticeState::Unknown

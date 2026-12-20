@@ -1,16 +1,11 @@
-//! AW-P6-9D2B2B2: opt-in model-origin *future-admission hold* for an ORIGINAL
-//! journaled Agent. This is not CancelTurn, FreezeActor, an OS signal, an
-//! additional Agent runner, or approval from the model as a human user.
+//! Recovery of pre-cutover future-admission holds. Fresh holds use Agent admission.
 //!
-//! The original currently executing Turn remains untouched and must settle
-//! in its original immutable Journal. A same-writer SQLite v33 audit event
-//! blocks ALL later original Actor Input admission and queue claims. Only
-//! an independently authenticated original owner can append a later release
-//! after confirming the originating Input factually Settled. A crashed or
-//! Unknown Turn stays held for inspection, never auto-resumes or replays.
+//! An original Armed audit fact still blocks later Input admission and Queue
+//! claims. Only the current authenticated owner can release it after the
+//! original Input factually settles; Unknown remains held.
 use crate::{
-    actor_admission, audit, branch_in, db, principal_is_session_owner, workspace_writer,
-    SessionStore,
+    actor_admission, audit, branch_in, db, principal_is_session_owner, retain_current_fact,
+    workspace_writer, ActorAudit, SessionStore,
 };
 use aw_agent_core::{Error, PrincipalId, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -18,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const ACTION: &str = "actor.model.future_pause";
-const MAX_EVENTS: usize = 4096;
+const AUDIT: ActorAudit = ActorAudit {
+    action: "actor.model.future_pause",
+    limit: 4096,
+    overflow: "original model Agent pause audit requires explicit owner review",
+    invalid_data: "invalid original model Agent pause audit payload",
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,29 +77,39 @@ impl ModelAgentPauseRequest {
         Ok(())
     }
 }
-fn records(conn: &rusqlite::Connection, session: &str) -> Result<Vec<ModelAgentPauseFact>> {
-    let mut query = db(conn.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 4097",
-    ))?;
-    let rows = db(query.query_map(params![session, ACTION], |row| row.get::<_, String>(0)))?;
-    let serialized = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if serialized.len() > MAX_EVENTS {
-        return Err(Error::Limit(
-            "original model Agent pause audit requires explicit owner review",
-        ));
-    }
-    serialized.iter().map(|json| crate::decode(json)).collect()
-}
-fn latest(
+fn scan_facts(
     conn: &rusqlite::Connection,
     session: &str,
-) -> Result<BTreeMap<String, ModelAgentPauseFact>> {
-    let mut found = BTreeMap::new();
-    for fact in records(conn, session)? {
+    mut visit: impl FnMut(ModelAgentPauseFact),
+) -> Result<usize> {
+    // Even facts outside the selected branch or intent count and must validate.
+    AUDIT.scan_indexed(conn, session, |_, fact: ModelAgentPauseFact| {
+        if fact.request.session_id != session {
+            return Err(Error::Denied(
+                "model Agent pause belongs to another Session",
+            ));
+        }
         fact.request.validate()?;
-        found.insert(fact.request.intent_id.clone(), fact);
-    }
-    Ok(found)
+        visit(fact);
+        Ok(())
+    })
+}
+
+fn current_armed(
+    conn: &rusqlite::Connection,
+    session: &str,
+    branch: &str,
+) -> Result<Option<ModelAgentPauseFact>> {
+    let mut armed = BTreeMap::new();
+    scan_facts(conn, session, |fact| {
+        retain_current_fact(
+            &mut armed,
+            fact,
+            |fact| &fact.request.intent_id,
+            |fact| fact.request.branch_id == branch && fact.state == ModelAgentPauseState::Armed,
+        );
+    })?;
+    Ok(armed.into_values().next())
 }
 fn writer(
     conn: &rusqlite::Connection,
@@ -130,7 +139,7 @@ fn append(
         conn,
         &fact.request.session_id,
         owner,
-        ACTION,
+        AUDIT.action,
         serde_json::to_value(fact)
             .map_err(|_| Error::Storage("cannot encode original Agent future pause fact"))?,
     )
@@ -143,10 +152,7 @@ pub(crate) fn require_future_admission(
     session: &str,
     branch: &str,
 ) -> Result<()> {
-    if latest(conn, session)?
-        .values()
-        .any(|fact| fact.request.branch_id == branch && fact.state == ModelAgentPauseState::Armed)
-    {
+    if current_armed(conn, session, branch)?.is_some() {
         return Err(Error::Conflict(
             "original Agent future turn admission is held; exact current owner must explicitly release after Turn settlement",
         ));
@@ -154,73 +160,6 @@ pub(crate) fn require_future_admission(
     Ok(())
 }
 impl SessionStore {
-    /// Durable, non-interrupting request from a Tool in the ONE original
-    /// currently journaled paid Turn. Strict active-run and Input evidence
-    /// is checked inside the SAME SQLite writer transaction as Armed.
-    pub fn model_agent_pause_after_turn(
-        &self,
-        owner: &PrincipalId,
-        request: ModelAgentPauseRequest,
-    ) -> Result<ModelAgentPauseFact> {
-        request.validate()?;
-        let mut conn = self.connection()?;
-        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        writer(&tx, owner, &request.session_id, request.writer_epoch)?;
-        branch_in(&tx, &request.session_id, &request.branch_id)?;
-        let active: Option<u64> = db(tx
-            .query_row(
-                "SELECT r.turn_id FROM runs r JOIN branches b ON b.active_run=r.id
-              WHERE b.id=?1 AND r.session_id=?2 AND r.branch_id=?1
-                AND r.status='running' AND r.produced_from_writer_epoch=?3",
-                params![request.branch_id, request.session_id, request.writer_epoch],
-                |r| r.get(0),
-            )
-            .optional())?;
-        if active != Some(request.turn_id) {
-            return Err(Error::Denied(
-                "model Agent pause requires actual original running Turn",
-            ));
-        }
-        let mut inputs = BTreeMap::new();
-        for fact in actor_admission::events(&tx, &request.session_id)? {
-            inputs.insert(fact.admission.request_id.clone(), fact);
-        }
-        let current = inputs.get(&request.input_request_id).ok_or(Error::Denied(
-            "model Agent pause has no original admitted Input",
-        ))?;
-        if current.state != actor_admission::InputAdmissionState::Dispatching
-            || current.admission.session_id != request.session_id
-            || current.admission.branch_id != request.branch_id
-            || current.admission.turn_id != request.turn_id
-            || current.admission.writer_epoch != request.writer_epoch
-            || current.admission.sender != request.sender
-            || current.admission.target != request.sender
-        {
-            return Err(Error::Denied(
-                "model Agent pause does not match original active Input",
-            ));
-        }
-        let previous = latest(&tx, &request.session_id)?;
-        if previous.len() >= MAX_EVENTS / 2
-            || previous.contains_key(&request.intent_id)
-            || previous.values().any(|fact| {
-                fact.request.branch_id == request.branch_id
-                    && fact.state == ModelAgentPauseState::Armed
-            })
-        {
-            return Err(Error::Conflict(
-                "model Agent pause already recorded or unresolved",
-            ));
-        }
-        let fact = ModelAgentPauseFact {
-            request,
-            state: ModelAgentPauseState::Armed,
-            owner_note: None,
-        };
-        append(&tx, owner, &fact)?;
-        db(tx.commit())?;
-        Ok(fact)
-    }
     /// Read-only current-writer-bound factual pause view, NEVER a means
     /// of granting model Agent/Control or clearing an Unknown paid effect.
     pub fn model_agent_pause_current(
@@ -233,9 +172,7 @@ impl SessionStore {
         let conn = self.connection()?;
         writer(&conn, owner, session, epoch)?;
         branch_in(&conn, session, branch)?;
-        Ok(latest(&conn, session)?.into_values().find(|fact| {
-            fact.request.branch_id == branch && fact.state == ModelAgentPauseState::Armed
-        }))
+        current_armed(&conn, session, branch)
     }
     /// Independently explicit owning host approval AFTER the original paid
     /// source Input is FACTUALLY Settled. The model cannot call this API.
@@ -258,10 +195,13 @@ impl SessionStore {
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, epoch)?;
         branch_in(&tx, session, branch)?;
-        let mut all = latest(&tx, session)?;
-        let prior = all
-            .remove(intent_id)
-            .ok_or(Error::Denied("no exact model Agent pause to release"))?;
+        let mut prior = None;
+        let count = scan_facts(&tx, session, |fact| {
+            if fact.request.intent_id == intent_id {
+                prior = Some(fact);
+            }
+        })?;
+        let prior = prior.ok_or(Error::Denied("no exact model Agent pause to release"))?;
         if prior.request.branch_id != branch || prior.state != ModelAgentPauseState::Armed {
             return Err(Error::Conflict(
                 "Agent future pause is not Armed on this branch",
@@ -279,13 +219,17 @@ impl SessionStore {
                 "cannot release pause while original paid Turn is running",
             ));
         }
-        let mut input_states = BTreeMap::new();
-        for fact in actor_admission::events(&tx, session)? {
-            input_states.insert(fact.admission.request_id.clone(), fact);
-        }
-        let original = input_states
-            .get(&prior.request.input_request_id)
-            .ok_or(Error::Denied("paused original Turn disappeared"))?;
+        // Keep the original Input and unresolved siblings across the Session.
+        let mut original = None;
+        let mut siblings = BTreeMap::new();
+        actor_admission::scan_events(&tx, session, |fact| {
+            if fact.admission.request_id == prior.request.input_request_id {
+                original = Some(fact);
+            } else {
+                actor_admission::retain_unsettled(&mut siblings, fact, None);
+            }
+        })?;
+        let original = original.ok_or(Error::Denied("paused original Turn disappeared"))?;
         if original.state != actor_admission::InputAdmissionState::Settled
             || original.admission.turn_id != prior.request.turn_id
             || original.admission.sender != prior.request.sender
@@ -296,10 +240,7 @@ impl SessionStore {
                 "cannot release model Agent future pause until its original Turn actually Settled",
             ));
         }
-        if input_states
-            .values()
-            .any(|item| item.state.needs_inspection())
-        {
+        if !siblings.is_empty() {
             return Err(Error::Conflict(
                 "unsettled separate Actor Input hazard requires inspection before pause release",
             ));
@@ -309,7 +250,7 @@ impl SessionStore {
             owner_note: Some(note.to_owned()),
             ..prior
         };
-        if records(&tx, session)?.len() >= MAX_EVENTS {
+        if count >= AUDIT.limit {
             return Err(Error::Limit("model Agent pause log full; require review"));
         }
         append(&tx, owner, &result)?;

@@ -114,8 +114,7 @@ pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
     job_event_queue_id, model_queue_disposition_id, model_queue_request_id,
     queued_input_request_id, ActorQueueFact, ActorQueueRequest, ActorQueueView, AgentSendAdmission,
-    ClaimedQueueInput, ModelQueueDispositionKind, ModelQueueDispositionRequest, QueueAdmission,
-    QueueClaim, QueueDriverInput, QueueState, QueueTarget,
+    ClaimedQueueInput, QueueAdmission, QueueClaim, QueueDriverInput, QueueState, QueueTarget,
 };
 pub use agent_extension_state::{AgentExtensionState, StateSnapshot};
 pub use agent_host::{
@@ -963,6 +962,121 @@ fn current_facts<'a, T>(
 ) -> impl Iterator<Item = &'a T> {
     let mut seen = BTreeSet::new();
     facts.iter().rev().filter(move |fact| seen.insert(id(fact)))
+}
+
+/// Fold facts in audit order. A newer nonmatch supersedes an older match.
+fn retain_current_fact<T>(
+    state: &mut BTreeMap<String, T>,
+    fact: T,
+    id: impl FnOnce(&T) -> &str,
+    keep: impl FnOnce(&T) -> bool,
+) {
+    let id = id(&fact);
+    if keep(&fact) {
+        state.insert(id.to_owned(), fact);
+    } else {
+        state.remove(id);
+    }
+}
+
+/// An original Actor audit ledger and its independent decoding budget.
+struct ActorAudit {
+    action: &'static str,
+    limit: usize,
+    overflow: &'static str,
+    invalid_data: &'static str,
+}
+
+impl ActorAudit {
+    fn count_row(&self, count: &mut usize) -> Result<()> {
+        if *count == self.limit {
+            return Err(Error::Limit(self.overflow));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        row: &rusqlite::Row<'_>,
+        column: usize,
+    ) -> Result<T> {
+        let encoded = db(row.get_ref(column))?
+            .as_str()
+            .map_err(|_| Error::Storage(self.invalid_data))?;
+        decode(encoded)
+    }
+
+    fn scan<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        session: &str,
+        mut visit: impl FnMut(T),
+    ) -> Result<()> {
+        self.scan_indexed(conn, session, |_, fact| {
+            visit(fact);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Zero-based audit order and total rows, including facts the caller discards.
+    fn scan_indexed<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        session: &str,
+        mut visit: impl FnMut(usize, T) -> Result<()>,
+    ) -> Result<usize> {
+        let mut query = db(conn.prepare_cached(
+            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT ?3",
+        ))?;
+        let mut rows = db(query.query(params![session, self.action, self.limit + 1]))?;
+        let mut count = 0;
+        while let Some(row) = db(rows.next())? {
+            let position = count;
+            self.count_row(&mut count)?;
+            visit(position, self.decode(row, 0)?)?;
+        }
+        Ok(count)
+    }
+}
+
+/// Request IDs and sender sequences stay reserved by historical Actor facts.
+struct ActorSenderHistory<'a> {
+    sender: &'a str,
+    request_id: Option<&'a str>,
+    request_used: bool,
+    last_message_id: u64,
+}
+
+impl<'a> ActorSenderHistory<'a> {
+    fn new(sender: &'a str, request_id: Option<&'a str>) -> Self {
+        Self {
+            sender,
+            request_id,
+            request_used: false,
+            last_message_id: 0,
+        }
+    }
+
+    fn record(&mut self, request_id: &str, sender: &str, sequence: u64) {
+        self.record_sequence(request_id, if self.sender == sender { sequence } else { 0 });
+    }
+
+    fn record_sequence(&mut self, request_id: &str, sequence: u64) {
+        self.request_used |= self.request_id == Some(request_id);
+        self.last_message_id = self.last_message_id.max(sequence);
+    }
+
+    fn scan_input_and_control(&mut self, c: &Connection, session: &str) -> Result<()> {
+        if !self.request_used {
+            actor_admission::scan_sender_history(c, session, self)?;
+        }
+        if !self.request_used {
+            actor_control::scan_sender_history(c, session, self)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn audit(

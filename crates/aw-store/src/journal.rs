@@ -5,10 +5,7 @@ use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,
     JournalFuture, ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Clone, Copy)]
 enum InvocationFunding<'a> {
@@ -1244,6 +1241,8 @@ impl SessionHandle {
                 &start.prompt,
                 true,
             )?;
+        } else {
+            crate::resources::project::require_active_agent_project(&tx, agent)?;
         }
         let mut pending = context::authorize_model_context_with_source(
             &tx,
@@ -1729,6 +1728,7 @@ impl SessionHandle {
         let (run, actor, root) = active_run(&tx, &self.session, &cursor.id, turn_id)?;
         authorize_append_or_shared_run(&tx, &actor, &run, &self.session)?;
         let branch = branch_in(&tx, &self.session, &cursor.id)?;
+        let agent = crate::agent_owner::AgentKey::new(&self.session, &branch.id);
         context::authorize_node(&tx, &self.session, &branch.head, &actor)?;
         // AW-P6-10F: no stale original WriterEpoch may START another paid
         // invocation, approve a NEW tool-argument revision or START another
@@ -1747,6 +1747,9 @@ impl SessionHandle {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ))?;
             workspace_writer::verify_writer_epoch_for_session(&tx, &self.session, admitted_epoch)?;
+            if source.is_none() {
+                crate::resources::project::require_active_agent_project(&tx, agent)?;
+            }
             let prior_segment = latest_segment_in(&tx, &run)?;
             let segment = match &entry {
                 JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
@@ -1758,11 +1761,7 @@ impl SessionHandle {
                 let caller = segment
                     .and_then(|s| s.evidence.as_ref())
                     .map_or(&actor, |e| &e.actor);
-                let scope = crate::harness::authorize_agent(
-                    &tx,
-                    caller,
-                    crate::agent_owner::AgentKey::new(&self.session, &branch.id),
-                )?;
+                let scope = crate::harness::authorize_agent(&tx, caller, agent)?;
                 crate::harness::candidate_digest_in(&tx, caller, &scope, &revision)?;
             }
             if let Some(segment) = segment.filter(|segment| segment.evidence.is_some()) {
@@ -1774,10 +1773,7 @@ impl SessionHandle {
                     "participant journal segment lacks exact provider identity",
                 ))?;
                 let action = crate::session_participation::require_segment_in(
-                    &tx,
-                    crate::agent_owner::AgentKey::new(&self.session, &branch.id),
-                    segment,
-                    identity,
+                    &tx, agent, segment, identity,
                 )?;
                 if !matches!(
                     &entry,
@@ -1799,7 +1795,7 @@ impl SessionHandle {
                 {
                     participant_segment_input_in(
                         &tx,
-                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                        agent,
                         &run,
                         turn_id,
                         admitted_epoch,
@@ -1875,6 +1871,7 @@ impl SessionHandle {
         if count >= 512 {
             return Err(Error::Limit("journal event limit reached"));
         }
+        let mut prior_events = None;
         // Every tool fact is checked against the exact prior Assistant and
         // durable run events. A denial is not a started tool, while an effect
         // result cannot be invented without a matching started intent.
@@ -1890,27 +1887,23 @@ impl SessionHandle {
             [&run],
             |row| row.get::<_, bool>(0),
         ))? {
-            let mut q =
-                db(tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq"))?;
-            let prior = db(q.query_map([&run], |r| r.get::<_, String>(0)))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|_| Error::Storage("cannot load prior tool events"))?
-                .into_iter()
-                .map(|encoded| decode::<JournalEntry>(&encoded))
-                .collect::<Result<Vec<_>>>()?;
-            aw_agent_core::journal::validate_tool_entry(&prior, &entry)?;
+            let prior = prior_run_events_in(
+                &tx,
+                &run,
+                &mut prior_events,
+                "cannot load prior tool events",
+            )?;
+            aw_agent_core::journal::validate_tool_entry(prior, &entry)?;
         }
-        let kind = match &entry {
+        match &entry {
             JournalEntry::AuthoritySegmentStarted { segment } => {
                 segment.validate()?;
-                let mut q =
-                    db(tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq"))?;
-                let prior = db(q.query_map([&run], |row| row.get::<_, String>(0)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|_| Error::Storage("cannot load prior AuthoritySegments"))?
-                    .into_iter()
-                    .map(|encoded| decode::<JournalEntry>(&encoded))
-                    .collect::<Result<Vec<_>>>()?;
+                let prior = prior_run_events_in(
+                    &tx,
+                    &run,
+                    &mut prior_events,
+                    "cannot load prior AuthoritySegments",
+                )?;
                 let pending_provider: u32 = db(tx.query_row(
                     "SELECT COUNT(*) - COUNT(CASE WHEN state='received' THEN 1 END)
                      FROM invocation_receipts WHERE run_id=?1",
@@ -1918,7 +1911,7 @@ impl SessionHandle {
                     |row| row.get(0),
                 ))?;
                 let mut open_tools = std::collections::BTreeSet::<String>::new();
-                for event in &prior {
+                for event in prior {
                     match event {
                         JournalEntry::ToolStarted { record, .. } => {
                             open_tools.insert(record.call.id.clone());
@@ -1953,18 +1946,15 @@ impl SessionHandle {
                         "AuthoritySegment ordinal must advance exactly once",
                     ));
                 }
-                "authority_segment_started"
             }
             JournalEntry::ModelInvocationAdmitted { admission } => {
                 admission.validate()?;
-                let mut q =
-                    db(tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq"))?;
-                let prior = db(q.query_map([&run], |row| row.get::<_, String>(0)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|_| Error::Storage("cannot load prior model admissions"))?
-                    .into_iter()
-                    .map(|encoded| decode::<JournalEntry>(&encoded))
-                    .collect::<Result<Vec<_>>>()?;
+                let prior = prior_run_events_in(
+                    &tx,
+                    &run,
+                    &mut prior_events,
+                    "cannot load prior model admissions",
+                )?;
                 let latest = prior
                     .iter()
                     .rev()
@@ -2045,7 +2035,6 @@ impl SessionHandle {
                         "ModelInvocationAdmission overlaps or skips a paid attempt",
                     ));
                 }
-                "model_invocation_admitted"
             }
             JournalEntry::InvocationStarted {
                 ordinal,
@@ -2058,14 +2047,12 @@ impl SessionHandle {
                 if *ordinal == 0 || *ordinal > 32 {
                     return Err(Error::Denied("invocation identity/ordinal mismatch"));
                 }
-                let mut q =
-                    db(tx.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq"))?;
-                let prior = db(q.query_map([&run], |row| row.get::<_, String>(0)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|_| Error::Storage("cannot load prior invocation admission"))?
-                    .into_iter()
-                    .map(|encoded| decode::<JournalEntry>(&encoded))
-                    .collect::<Result<Vec<_>>>()?;
+                let prior = prior_run_events_in(
+                    &tx,
+                    &run,
+                    &mut prior_events,
+                    "cannot load prior invocation admission",
+                )?;
                 if let Some(segment) = prior.iter().rev().find_map(|event| match event {
                     JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
                     _ => None,
@@ -2200,7 +2187,7 @@ impl SessionHandle {
                         &tx,
                         &self.actor,
                         root_id,
-                        crate::agent_owner::AgentKey::new(&self.session, &branch.id),
+                        agent,
                         turn_id,
                         *ordinal,
                         identity,
@@ -2208,7 +2195,6 @@ impl SessionHandle {
                     if let Err(expired) = reserved.check_deadline() {
                         // Only the exhausted-root marker was written. Acquire the
                         // execution lease and journal provider intent on fresh starts.
-                        drop(q);
                         db(tx.commit())?;
                         return Err(expired);
                     }
@@ -2227,7 +2213,6 @@ impl SessionHandle {
                 // terminal. A NEW original ordinal must mark the attempt as
                 // provider_started until its own factual terminal receipt.
                 db(tx.execute("UPDATE llm_attempts SET dispatch_state='provider_started' WHERE run_id=?1 AND dispatch_state IN ('admitted','provider_settled')",[&run]))?;
-                "invocation_started"
             }
             JournalEntry::InvocationFinished { record } => {
                 let mut q = db(tx.prepare(
@@ -2320,33 +2305,28 @@ impl SessionHandle {
                         run
                     ],
                 ))?;
-                "invocation_finished"
             }
             JournalEntry::Assistant { message } => {
                 if message.role != Role::Assistant || message.provider_context.is_some() {
                     return Err(Error::Denied("invalid durable assistant record"));
                 }
-                "assistant"
             }
-            JournalEntry::ToolDenied { .. } => "tool_denied",
-            JournalEntry::ToolRevised { .. } => "tool_revised",
+            JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {}
             JournalEntry::ToolStarted { record, .. } => {
                 if record.effect != ToolEffect::Read {
                     db(tx.execute("UPDATE runs SET possible_effect=1 WHERE id=?1", [&run]))?;
                     db(tx.execute("INSERT INTO hazards(run_id,session_id,root_key,state,updated_at) VALUES(?1,?2,?3,'running',?4) ON CONFLICT(run_id) DO NOTHING",params![run,self.session,root,now()]))?;
                 }
-                "tool_started"
             }
             JournalEntry::ToolFinished { record } => {
                 if let Some(output) = &record.output {
                     output.validate()?;
                 }
-                "tool_finished"
             }
-        };
+        }
         db(tx.execute(
             "INSERT INTO run_events(run_id,kind,payload,created_at) VALUES(?1,?2,?3,?4)",
-            params![run, kind, encoded, now()],
+            params![run, journal_entry_kind(&entry), encoded, now()],
         ))?;
         db(tx.commit())?;
         Ok(())
@@ -3061,15 +3041,73 @@ fn phase34_after_result_commit_crash_hook() {
 #[cfg(not(test))]
 fn phase34_after_result_commit_crash_hook() {}
 
+const RUN_EVENT_PAYLOADS: &str =
+    "SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513";
+
+fn journal_entry_kind(entry: &JournalEntry) -> &'static str {
+    match entry {
+        JournalEntry::AuthoritySegmentStarted { .. } => "authority_segment_started",
+        JournalEntry::ModelInvocationAdmitted { .. } => "model_invocation_admitted",
+        JournalEntry::InvocationStarted { .. } => "invocation_started",
+        JournalEntry::InvocationFinished { .. } => "invocation_finished",
+        JournalEntry::Assistant { .. } => "assistant",
+        JournalEntry::ToolDenied { .. } => "tool_denied",
+        JournalEntry::ToolRevised { .. } => "tool_revised",
+        JournalEntry::ToolStarted { .. } => "tool_started",
+        JournalEntry::ToolFinished { .. } => "tool_finished",
+    }
+}
+
+/// Original (payload, seq, kind) projection. A mismatched index must not
+/// hide a Tool intent, receipt or authority boundary during recovery.
+pub(crate) fn sequenced_journal_row(row: &rusqlite::Row<'_>) -> Result<(u64, JournalEntry)> {
+    let entry = db(decode_journal_row(row))??;
+    let kind = db(row.get_ref(2))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid original journal kind"))?;
+    if kind != journal_entry_kind(&entry) {
+        return Err(Error::Conflict(
+            "original Run journal kind differs from payload",
+        ));
+    }
+    Ok((db(row.get(1))?, entry))
+}
+
+fn decode_journal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<JournalEntry>> {
+    let value = row.get_ref(0)?;
+    let payload = value.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
+    })?;
+    Ok(decode(payload))
+}
+
+/// Share the original history only within this append transaction. The
+/// caller checks the event bound before reading any prior entries.
+fn prior_run_events_in<'a>(
+    c: &Connection,
+    run: &str,
+    cache: &'a mut Option<Vec<JournalEntry>>,
+    cannot_load: &'static str,
+) -> Result<&'a [JournalEntry]> {
+    if cache.is_none() {
+        let mut query = db(c.prepare_cached(RUN_EVENT_PAYLOADS))?;
+        let rows = db(query.query_map([run], decode_journal_row))?;
+        *cache = Some(
+            rows.map(|row| row.map_err(|_| Error::Storage(cannot_load))?)
+                .collect::<Result<_>>()?,
+        );
+    }
+    Ok(cache.as_deref().expect("loaded prior Run events"))
+}
+
 /// Read the original receipt projection under the same settlement transaction.
 pub(crate) fn original_run_receipts(
     c: &Connection,
     run: &str,
 ) -> Result<aw_agent_core::journal::OriginalRunReceipts> {
-    let mut q =
-        db(c.prepare("SELECT payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513"))?;
-    let rows = db(q.query_map([run], |r| r.get::<_, String>(0)))?;
-    aw_agent_core::journal::project_run_receipts(rows.map(|row| decode(&db(row)?)))
+    let mut query = db(c.prepare_cached(RUN_EVENT_PAYLOADS))?;
+    let rows = db(query.query_map([run], decode_journal_row))?;
+    aw_agent_core::journal::project_run_receipts(rows.map(|row| db(row)?))
 }
 
 /// AW-P6-10J: `context_messages` is only a future MODEL-CONTEXT projection.
@@ -3111,11 +3149,8 @@ fn validate_original_context_projection(
         .iter()
         .filter(|segment| segment.boundary != AuthorityBoundaryKind::Input)
         .collect::<Vec<_>>();
-    let steer_events = crate::actor_authority_steer::events(c, session)?;
-    let mut steer_facts = BTreeMap::<String, crate::AuthoritySteerFact>::new();
-    for fact in steer_events {
-        steer_facts.insert(fact.request.request_id.clone(), fact);
-    }
+    let steer_facts =
+        crate::actor_authority_steer::current_for_segments_in(c, session, &steer_segments)?;
     let mut next_steer = 0usize;
     let mut next_assistant = 0usize;
     for message in rest {

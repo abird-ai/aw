@@ -8,10 +8,18 @@ use crate::{
 use aw_agent_core::{AuthoritySegmentEvidence, Error, InvocationIdentity, PrincipalId, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub(super) const ACTION: &str = "actor.input";
 pub(super) const OUTPUT_SCHEMA_ACTION: &str = "actor.input.output_schema";
 const MAX_ADMISSIONS_PER_SESSION: i64 = 4096;
+const MAX_EVENTS: usize = 32_768;
+pub(super) const AUDIT: crate::ActorAudit = crate::ActorAudit {
+    action: ACTION,
+    limit: MAX_EVENTS,
+    overflow: "Actor Input admission ledger requires review",
+    invalid_data: "invalid Input audit data",
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,20 +217,84 @@ pub struct ActorInputFact {
 }
 
 pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<ActorInputFact>> {
-    let mut query = db(c.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-         ORDER BY seq ASC LIMIT 32769",
-    ))?;
-    let list = db(query.query_map(params![session, ACTION], |row| row.get::<_, String>(0)))?;
-    let encoded = db(list.collect::<rusqlite::Result<Vec<_>>>())?;
-    if encoded.len() > 32768 {
-        return Err(Error::Limit("Actor Input admission ledger requires review"));
-    }
-    encoded
-        .into_iter()
-        .map(|s| crate::decode::<ActorInputFact>(&s))
-        .collect()
+    let mut facts = Vec::new();
+    scan_events(c, session, |fact| facts.push(fact))?;
+    Ok(facts)
 }
+
+pub(super) fn scan_sender_history(
+    c: &rusqlite::Connection,
+    session: &str,
+    history: &mut crate::ActorSenderHistory<'_>,
+) -> Result<()> {
+    scan_events(c, session, |fact| {
+        let admission = &fact.admission;
+        history.record(
+            &admission.request_id,
+            &admission.sender,
+            admission.message_id,
+        );
+    })
+}
+
+pub(super) fn scan_events(
+    c: &rusqlite::Connection,
+    session: &str,
+    visit: impl FnMut(ActorInputFact),
+) -> Result<()> {
+    AUDIT.scan(c, session, visit)
+}
+
+pub(super) fn current_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    request_id: &str,
+) -> Result<Option<ActorInputFact>> {
+    let mut latest = None;
+    scan_events(c, session, |fact| {
+        if fact.admission.request_id == request_id {
+            latest = Some(fact);
+        }
+    })?;
+    Ok(latest)
+}
+
+/// Return the one unsettled Input only after checking the whole bounded ledger.
+/// Scope to one branch for Agent close, or to the Session for execution custody.
+pub(super) fn one_unsettled_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    branch: Option<&str>,
+) -> Result<Option<ActorInputFact>> {
+    let mut state = BTreeMap::new();
+    scan_events(c, session, |fact| {
+        retain_unsettled(&mut state, fact, branch)
+    })?;
+    take_one_unsettled(state)
+}
+
+pub(super) fn retain_unsettled(
+    state: &mut BTreeMap<String, ActorInputFact>,
+    fact: ActorInputFact,
+    branch: Option<&str>,
+) {
+    crate::retain_current_fact(
+        state,
+        fact,
+        |f| &f.admission.request_id,
+        |f| f.state.needs_inspection() && branch.is_none_or(|b| f.admission.branch_id == b),
+    );
+}
+
+pub(super) fn take_one_unsettled(
+    state: BTreeMap<String, ActorInputFact>,
+) -> Result<Option<ActorInputFact>> {
+    if state.len() > 1 {
+        return Err(Error::Conflict("multiple unsettled Actor Inputs"));
+    }
+    Ok(state.into_values().next())
+}
+
 pub(crate) fn web_input_fact_in(
     c: &rusqlite::Connection,
     session: &str,
@@ -504,8 +576,7 @@ fn dispatch_in(
 ) -> Result<ActorInputAdmission> {
     use sha2::{Digest, Sha256};
     let digest = format!("{:x}", Sha256::digest(prompt.as_bytes()));
-    let all = events(c, session)?;
-    let matches = |fact: &&ActorInputFact| {
+    let matches = |fact: &ActorInputFact| {
         fact.state == InputAdmissionState::Dispatching
             && fact.admission.branch_id == branch
             && fact.admission.branch_head == head
@@ -519,27 +590,29 @@ fn dispatch_in(
                 _ => false,
             }
     };
-    let mut matched = all.iter().filter(matches);
-    let fact = matched
-        .next()
-        .ok_or(Error::Denied(if participant.is_some() {
-            "participant Turn requires its exact original Actor Input dispatch"
-        } else {
-            "source Turn requires its exact original Actor Input dispatch"
-        }))?;
-    if matched.next().is_some()
-        || (require_current
-            && all
-                .iter()
-                .rev()
-                .find(|later| later.admission.request_id == fact.admission.request_id)
-                .is_none_or(|latest| latest.state != InputAdmissionState::Dispatching))
-    {
+    let mut original: Option<(ActorInputAdmission, InputAdmissionState)> = None;
+    let mut ambiguous = false;
+    scan_events(c, session, |fact| {
+        if let Some((admission, latest)) = &mut original {
+            ambiguous |= matches(&fact);
+            if admission.request_id == fact.admission.request_id {
+                *latest = fact.state;
+            }
+        } else if matches(&fact) {
+            original = Some((fact.admission, fact.state));
+        }
+    })?;
+    let (admission, latest) = original.ok_or(Error::Denied(if participant.is_some() {
+        "participant Turn requires its exact original Actor Input dispatch"
+    } else {
+        "source Turn requires its exact original Actor Input dispatch"
+    }))?;
+    if ambiguous || (require_current && latest != InputAdmissionState::Dispatching) {
         return Err(Error::Denied(
             "Actor Input dispatch is ambiguous or no longer current",
         ));
     }
-    Ok(fact.admission.clone())
+    Ok(admission)
 }
 
 /// Retire exactly the original dispatched Input after its Run has
@@ -551,7 +624,7 @@ pub(crate) fn inspect_recovered_in(
     note: &str,
 ) -> Result<(InputAdmissionState, bool)> {
     writer_guard(c, actor, admission, false)?;
-    let old = current(&events(c, &admission.session_id)?, &admission.request_id)
+    let old = current_in(c, &admission.session_id, &admission.request_id)?
         .ok_or(Error::Denied("original recovered Input unavailable"))?;
     if old.admission != *admission {
         return Err(Error::Conflict("recovered Input identity changed"));
@@ -854,6 +927,7 @@ impl SessionStore {
             &admission.session_id,
             &admission.branch_id,
         )?;
+        let duplicate = || Error::Conflict("Actor request ID already used by Input or Control");
         let prior = events(&tx, &admission.session_id)?;
         if prior
             .iter()
@@ -861,16 +935,22 @@ impl SessionStore {
             || crate::actor_control::events(&tx, &admission.session_id)?
                 .iter()
                 .any(|event| event.admission.request_id == admission.request_id)
-            || crate::actor_queue::events(&tx, &admission.session_id)?
-                .iter()
-                .any(|event| event.request.request_id == admission.request_id)
-            || crate::actor_notice::events(&tx, &admission.session_id)?
-                .iter()
-                .any(|event| event.request.request_id == admission.request_id)
         {
-            return Err(Error::Conflict(
-                "Actor request ID already used by Input or Control",
-            ));
+            return Err(duplicate());
+        }
+        let queue =
+            crate::actor_queue::queue_by_id_matching_in(&tx, &admission.session_id, |fact| {
+                fact.request.request_id == admission.request_id
+                    || fact.sender_sequence(&admission.sender) >= admission.message_id
+            })?;
+        if queue.contains_key(&admission.request_id) {
+            return Err(duplicate());
+        }
+        let mut notices =
+            crate::ActorSenderHistory::new(&admission.sender, Some(&admission.request_id));
+        crate::actor_notice::scan_sender_history(&tx, &admission.session_id, &mut notices)?;
+        if notices.request_used {
+            return Err(duplicate());
         }
         let mut latest = std::collections::BTreeMap::new();
         for event in &prior {
@@ -881,74 +961,39 @@ impl SessionStore {
                 "an unsettled Actor Input blocks automatic replay",
             ));
         }
-        // A pending enqueue reserves its original source sequence. One
-        // queue claim may *consume its own* newly minted Runtime sequence
-        // exactly once; other claims, earlier sequences and forged IDs may
-        // not borrow that exemption.
-        if crate::actor_notice::events(&tx, &admission.session_id)?
-            .iter()
-            .any(|event| {
-                event.request.sender == admission.sender
-                    && event.request.message_id >= admission.message_id
-            })
-        {
+        if admission.message_id <= notices.last_message_id {
             return Err(Error::Denied(
                 "Actor Input source sequence already used by Notify",
             ));
         }
-        let queue = crate::actor_queue::events(&tx, &admission.session_id)?;
-        let mut current_queue = std::collections::BTreeMap::new();
-        for fact in queue {
-            current_queue.insert(fact.request.request_id.clone(), fact);
+        // One exact Queue claim may consume its own receiver sequence, not
+        // the enqueue sequence or any other claim's sequence.
+        let from_queue = admission.request_id.starts_with("qi_");
+        let (mut exact_claim, mut reused_sequence) = (false, false);
+        for fact in queue.into_values() {
+            let consumes_claim = from_queue
+                && fact.state == crate::QueueState::Claimed
+                && fact.matches_input(&admission)
+                && admission.request_id
+                    == crate::queued_input_request_id(
+                        &admission.session_id,
+                        &fact.request.request_id,
+                    );
+            exact_claim |= consumes_claim;
+            reused_sequence |= if consumes_claim {
+                // The exception covers the receiver claim, not the enqueue sequence.
+                fact.request.sender == admission.sender
+                    && fact.request.message_id >= admission.message_id
+            } else {
+                fact.sender_sequence(&admission.sender) >= admission.message_id
+            };
         }
-        if admission.request_id.starts_with("qi_")
-            && !current_queue.values().any(|event| {
-                event.state == crate::QueueState::Claimed
-                    && event.claim.as_ref().is_some_and(|claim| {
-                        admission.request_id
-                            == crate::queued_input_request_id(
-                                &admission.session_id,
-                                &event.request.request_id,
-                            )
-                            && claim.recipient_actor == admission.sender
-                            && claim.recipient_actor == admission.target
-                            && claim.message_id == admission.message_id
-                            && claim.turn_id == admission.turn_id
-                            && claim.writer_epoch == admission.writer_epoch
-                            && event.request.branch_id == admission.branch_id
-                            && event.payload_sha256 == admission.payload_sha256
-                            && event.request.priority == admission.priority
-                    })
-            })
-        {
+        if from_queue && !exact_claim {
             return Err(Error::Denied(
                 "reserved queue Input ID requires its exact current claim",
             ));
         }
-        if current_queue.values().any(|event| {
-            (event.request.sender == admission.sender
-                && event.request.message_id >= admission.message_id)
-                || event.claim.as_ref().is_some_and(|claim| {
-                    if claim.recipient_actor != admission.sender
-                        || claim.message_id < admission.message_id
-                    {
-                        return false;
-                    }
-                    !(event.state == crate::QueueState::Claimed
-                        && claim.message_id == admission.message_id
-                        && claim.turn_id == admission.turn_id
-                        && claim.writer_epoch == admission.writer_epoch
-                        && claim.recipient_actor == admission.target
-                        && event.request.branch_id == admission.branch_id
-                        && event.payload_sha256 == admission.payload_sha256
-                        && event.request.priority == admission.priority
-                        && admission.request_id
-                            == crate::queued_input_request_id(
-                                &admission.session_id,
-                                &event.request.request_id,
-                            ))
-                })
-        }) {
+        if reused_sequence {
             return Err(Error::Denied(
                 "Actor Input sender sequence was already reserved by the queue",
             ));
@@ -1267,8 +1312,7 @@ impl SessionStore {
         if !principal_is_session_owner(c, session, actor)? {
             return Err(Error::Denied("Actor queue facts belong to Session owner"));
         }
-        current(&events(c, session)?, request_id)
-            .ok_or(Error::Denied("Actor Input admission not found"))
+        current_in(c, session, request_id)?.ok_or(Error::Denied("Actor Input admission not found"))
     }
     /// Human-reviewed disposition of a prepared, accepted, dispatched or
     /// Unknown admission. Never starts/resumes any model/tool/process effect
@@ -1292,9 +1336,8 @@ impl SessionStore {
             return Err(Error::Denied("only Session owner can inspect Actor queue"));
         }
         workspace_writer::verify_writer_epoch_for_session(&tx, session, expected_writer_epoch)?;
-        let facts = events(&tx, session)?;
-        let old =
-            current(&facts, request_id).ok_or(Error::Denied("Actor Input admission not found"))?;
+        let old = current_in(&tx, session, request_id)?
+            .ok_or(Error::Denied("Actor Input admission not found"))?;
         if !old.state.needs_inspection() {
             return Err(Error::Conflict("Actor Input admission already terminal"));
         }
@@ -1511,8 +1554,23 @@ pub(crate) mod tests {
     async fn sqlite_prepare_accept_dispatch_is_cas_and_never_a_receipt() {
         use crate::{AgentAdmission, ObservationOutcome, ObservationValue, SnapshotContent};
         use InputAdmissionState::{Accepted, Dispatching, Prepared, Unknown};
-        let (store, request) = store();
+        let (store, mut request) = store();
+        let prompt = "original dispatch";
+        request.payload_sha256 = crate::actor_queue::hash_payload(prompt.as_bytes());
         let principal = owner();
+        let proof = |current| {
+            source_dispatch_in(
+                &store.connection().unwrap(),
+                &request.session_id,
+                &request.branch_id,
+                &request.branch_head,
+                request.branch_revision,
+                request.turn_id,
+                request.writer_epoch,
+                prompt,
+                current,
+            )
+        };
         let reference = agent_owner::canonical_ref(
             &store.connection().unwrap(),
             agent_owner::AgentKey::new(&request.session_id, &request.branch_id),
@@ -1629,6 +1687,7 @@ pub(crate) mod tests {
         refuse_while_held(&accepted, Dispatching);
         transition(Accepted, Dispatching).unwrap();
         assert_eq!(fact().state, Dispatching);
+        assert_eq!(proof(true).unwrap(), request);
         assert!(store
             .actor_input_prepare(
                 &PrincipalId::new("another").unwrap(),
@@ -1641,6 +1700,13 @@ pub(crate) mod tests {
             .is_err());
         set(AgentAdmission::Held);
         transition(Dispatching, Unknown).unwrap();
+        assert!(matches!(
+            proof(true),
+            Err(Error::Denied(
+                "Actor Input dispatch is ambiguous or no longer current"
+            ))
+        ));
+        assert_eq!(proof(false).unwrap(), request);
         set(AgentAdmission::Open);
         assert!(store
             .actor_input_prepare(
@@ -1674,7 +1740,23 @@ pub(crate) mod tests {
                 .state,
             InputAdmissionState::Inspected
         );
-        assert!(store.actor_input_prepare(&principal, request).is_err());
+        assert!(store
+            .actor_input_prepare(&principal, request.clone())
+            .is_err());
+
+        let c = store.connection().unwrap();
+        crate::audit(
+            &c,
+            &request.session_id,
+            &principal,
+            ACTION,
+            serde_json::json!({"admission": {"request_id": "unrelated"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            SessionStore::actor_input_fact_in(&c, &principal, &request.session_id, "req1"),
+            Err(Error::Storage("invalid or unsupported stored record"))
+        ));
     }
     #[test]
     fn queued_input_rejects_stale_writer_branch_and_unbounded_metadata() {

@@ -6,20 +6,28 @@
 //! prevent replay after ambiguous delivery.
 
 use crate::{
-    audit, branch_in, context, db, principal_is_session_owner, workspace_writer, Error,
-    ParticipantInputAdmission, PrincipalId, Result, SecretStore, SessionParticipationAction,
-    SessionStore,
+    audit, branch_in, context, db, principal_is_session_owner, retain_current_fact,
+    workspace_writer, ActorAudit, Error, ParticipantInputAdmission, PrincipalId, Result,
+    SecretStore, SessionParticipationAction, SessionStore,
 };
 use aw_agent_core::{AuthorityBoundaryKind, AuthoritySegment};
 use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 const ACTION: &str = "actor.authority_steer";
 const MAX_EVENTS: usize = 4096;
 const MAX_BODY: usize = 64 * 1024;
+const AUDIT_LIMIT: &str = "AuthoritySteer audit requires inspection";
+const AUDIT: ActorAudit = ActorAudit {
+    action: ACTION,
+    limit: MAX_EVENTS,
+    overflow: AUDIT_LIMIT,
+    invalid_data: "invalid AuthoritySteer audit data",
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,29 +219,54 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
     Ok(format!("sec_{:x}", hash.finalize()))
 }
 
-pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<AuthoritySteerFact>> {
-    let mut query = db(c.prepare(
-        "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2 ORDER BY seq LIMIT 4097",
-    ))?;
-    let rows = db(query.query_map(params![session, ACTION], |row| row.get::<_, String>(0)))?;
-    let encoded = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if encoded.len() > MAX_EVENTS {
-        return Err(Error::Limit("AuthoritySteer audit requires inspection"));
-    }
-    encoded
-        .into_iter()
-        .map(|value| crate::decode::<AuthoritySteerFact>(&value))
-        .collect()
+fn scan_events(
+    c: &rusqlite::Connection,
+    session: &str,
+    mut visit: impl FnMut(usize, AuthoritySteerFact),
+) -> Result<usize> {
+    AUDIT.scan_indexed(c, session, |position, fact| {
+        visit(position, fact);
+        Ok(())
+    })
 }
 
-fn latest<'a>(
-    events: &'a [AuthoritySteerFact],
+#[cfg(test)]
+pub(crate) fn events(c: &rusqlite::Connection, session: &str) -> Result<Vec<AuthoritySteerFact>> {
+    let mut facts = Vec::new();
+    scan_events(c, session, |_, fact| facts.push(fact))?;
+    Ok(facts)
+}
+
+fn current(
+    c: &rusqlite::Connection,
+    session: &str,
     request_id: &str,
-) -> Option<&'a AuthoritySteerFact> {
-    events
+) -> Result<Option<AuthoritySteerFact>> {
+    let mut current = None;
+    scan_events(c, session, |_, fact| {
+        if fact.request.request_id == request_id {
+            current = Some(fact);
+        }
+    })?;
+    Ok(current)
+}
+
+pub(crate) fn current_for_segments_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    segments: &[&AuthoritySegment],
+) -> Result<BTreeMap<String, AuthoritySteerFact>> {
+    let ids: BTreeSet<_> = segments
         .iter()
-        .rev()
-        .find(|fact| fact.request.request_id == request_id)
+        .map(|segment| segment.boundary_id.as_str())
+        .collect();
+    let mut current = BTreeMap::new();
+    scan_events(c, session, |_, fact| {
+        if ids.contains(fact.request.request_id.as_str()) {
+            current.insert(fact.request.request_id.clone(), fact);
+        }
+    })?;
+    Ok(current)
 }
 
 /// An accepted update can outlive the Input that carried its Turn. Only
@@ -243,14 +276,21 @@ pub(crate) fn require_close_boundary_in(
     c: &rusqlite::Connection,
     agent: crate::agent_owner::AgentKey<'_>,
 ) -> Result<()> {
-    let all = events(c, agent.session)?;
-    if crate::current_facts(&all, |f| &f.request.request_id).any(|fact| {
-        fact.request.branch_id == agent.branch
+    let mut outstanding = BTreeSet::new();
+    scan_events(c, agent.session, |_, fact| {
+        let id = fact.request.request_id;
+        if fact.request.branch_id == agent.branch
             && matches!(
                 fact.state,
                 AuthoritySteerState::Prepared | AuthoritySteerState::Accepted
             )
-    }) {
+        {
+            outstanding.insert(id);
+        } else {
+            outstanding.remove(&id);
+        }
+    })?;
+    if !outstanding.is_empty() {
         return Err(Error::Conflict(
             "Agent still has outstanding steering custody",
         ));
@@ -290,10 +330,13 @@ pub(crate) fn require_prepared_in(
     connection: &rusqlite::Connection,
     prepared: &AuthoritySteerFact,
 ) -> Result<()> {
-    let all = events(connection, &prepared.request.session_id)?;
-    let current = latest(&all, &prepared.request.request_id)
-        .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
-    if prepared.state != AuthoritySteerState::Prepared || current != prepared {
+    let current = current(
+        connection,
+        &prepared.request.session_id,
+        &prepared.request.request_id,
+    )?
+    .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
+    if prepared.state != AuthoritySteerState::Prepared || &current != prepared {
         return Err(Error::Conflict("AuthoritySteer preparation changed"));
     }
     Ok(())
@@ -380,8 +423,7 @@ pub(crate) fn require_accepted_segment_in(
     admitted_epoch: u64,
     segment: &AuthoritySegment,
 ) -> Result<()> {
-    let all = events(c, session)?;
-    let Some(fact) = latest(&all, &segment.boundary_id) else {
+    let Some(fact) = current(c, session, &segment.boundary_id)? else {
         if segment.evidence.is_some() {
             return Err(Error::Denied(
                 "participant Control lacks its exact accepted receipt",
@@ -462,22 +504,32 @@ impl SessionStore {
                 context::ModelContextScope::Admitted,
             )?;
         }
-        let all = events(&tx, &request.session_id)?;
         // Count history once; reserve the longest remaining path for each live receipt.
-        let mut needed = all.len() + 3; // new Prepared, Accepted, then Applied or Unknown
-        for current in crate::current_facts(&all, |f| &f.request.request_id) {
-            if current.request.request_id == request.request_id {
-                return Err(Error::Conflict("AuthoritySteer request ID already used"));
-            }
-            needed += match current.state {
-                AuthoritySteerState::Prepared => 2,
-                AuthoritySteerState::Accepted => 1,
+        let mut remaining = BTreeMap::new();
+        let mut request_used = false;
+        let count = scan_events(&tx, &request.session_id, |_, fact| {
+            let id = fact.request.request_id;
+            request_used |= id == request.request_id;
+            match fact.state {
+                AuthoritySteerState::Prepared => {
+                    remaining.insert(id, 2usize);
+                }
+                AuthoritySteerState::Accepted => {
+                    remaining.insert(id, 1);
+                }
                 AuthoritySteerState::Applied
                 | AuthoritySteerState::Rejected
                 | AuthoritySteerState::Unknown
-                | AuthoritySteerState::Inspected => 0,
-            };
+                | AuthoritySteerState::Inspected => {
+                    remaining.remove(&id);
+                }
+            }
+        })?;
+        if request_used {
+            return Err(Error::Conflict("AuthoritySteer request ID already used"));
         }
+        // New Prepared, Accepted, then Applied or Unknown.
+        let needed = count + 3 + remaining.into_values().sum::<usize>();
         if needed > audit_limit {
             return Err(Error::Limit(
                 "AuthoritySteer audit reserves closure capacity",
@@ -516,9 +568,7 @@ impl SessionStore {
                 "AuthoritySteer fact belongs to Session owner",
             ));
         }
-        let all = events(&connection, session)?;
-        latest(&all, request_id)
-            .cloned()
+        current(&connection, session, request_id)?
             .ok_or(Error::Denied("AuthoritySteer fact unavailable"))
     }
 
@@ -539,8 +589,7 @@ impl SessionStore {
         {
             return Err(Error::Denied("invalid participant Control replay or owner"));
         }
-        let all = events(&tx, &request.session_id)?;
-        let Some(existing) = latest(&all, &request.request_id) else {
+        let Some(existing) = current(&tx, &request.session_id, &request.request_id)? else {
             return Ok(None);
         };
         let original = &existing.request;
@@ -570,8 +619,8 @@ impl SessionStore {
             original.turn_id,
             false,
         )?;
-        match proof.boundary(existing)? {
-            Some(kind) if kind == boundary => Ok(Some(existing.clone())),
+        match proof.boundary(&existing)? {
+            Some(kind) if kind == boundary => Ok(Some(existing)),
             Some(_) => Err(Error::Denied("participant Control boundary changed")),
             None => Err(Error::Conflict(
                 "participant Control boundary unconfirmed; inspect, do not replay",
@@ -657,10 +706,9 @@ impl SessionStore {
             &fact.request.session_id,
             fact.request.writer_epoch,
         )?;
-        let all = events(&tx, &fact.request.session_id)?;
-        let current = latest(&all, &fact.request.request_id)
+        let current = current(&tx, &fact.request.session_id, &fact.request.request_id)?
             .ok_or(Error::Denied("AuthoritySteer fact disappeared"))?;
-        if current != fact
+        if &current != fact
             || !matches!(
                 fact.state,
                 AuthoritySteerState::Prepared | AuthoritySteerState::Accepted
@@ -698,33 +746,39 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
-        let all = events(&tx, session)?;
-        let accepted = crate::current_facts(&all, |fact| &fact.request.request_id)
-            .filter(|fact| {
-                fact.request.session_id == session
-                    && fact.request.branch_id == branch
-                    && fact.request.turn_id == turn_id
-                    && fact.state == AuthoritySteerState::Accepted
-            })
-            .collect::<Vec<_>>();
+        let mut accepted = BTreeMap::new();
+        let count = scan_events(&tx, session, |position, fact| {
+            retain_current_fact(
+                &mut accepted,
+                (position, fact),
+                |(_, fact)| &fact.request.request_id,
+                |(_, fact)| {
+                    fact.request.session_id == session
+                        && fact.request.branch_id == branch
+                        && fact.request.turn_id == turn_id
+                        && fact.state == AuthoritySteerState::Accepted
+                },
+            );
+        })?;
         if accepted.is_empty() {
             db(tx.commit())?;
             return Ok(());
         }
         // Every Accepted receipt reserves one terminal record. Don't
         // overflow an already overcommitted historical audit.
-        if all.len() + accepted.len() > MAX_EVENTS {
-            return Err(Error::Limit("AuthoritySteer audit requires inspection"));
+        if count + accepted.len() > MAX_EVENTS {
+            return Err(Error::Limit(AUDIT_LIMIT));
         }
         let proof = SteeringProof::load(&tx, session, branch, turn_id, true)?;
         let mut unmatched = false;
         // Keep the original chronological order of Applied audit entries.
-        for fact in accepted.into_iter().rev() {
-            if proof.boundary(fact)?.is_none() {
+        let mut ordered: Vec<_> = accepted.into_values().collect();
+        ordered.sort_unstable_by_key(|(position, _)| *position);
+        for (_, mut next) in ordered {
+            if proof.boundary(&next)?.is_none() {
                 unmatched = true;
                 continue;
             }
-            let mut next = fact.clone();
             next.state = AuthoritySteerState::Applied;
             next.revision = next
                 .revision
@@ -759,8 +813,8 @@ impl SessionStore {
             &fact.request.session_id,
             fact.request.writer_epoch,
         )?;
-        let all = events(&tx, &fact.request.session_id)?;
-        if latest(&all, &fact.request.request_id) != Some(fact) {
+        if current(&tx, &fact.request.session_id, &fact.request.request_id)?.as_ref() != Some(fact)
+        {
             return Err(Error::Conflict("AuthoritySteer payload receipt changed"));
         }
         let bytes = self.existing_local_secret_store()?.get(&fact.payload_ref)?;
@@ -945,6 +999,20 @@ mod tests {
         assert!(matches!(
             store.authority_steer_fact(&actor, &session.id, "d"),
             Err(Error::Denied("AuthoritySteer fact unavailable"))
+        ));
+        {
+            let conn = store.connection()?;
+            audit(
+                &conn,
+                &session.id,
+                &actor,
+                ACTION,
+                serde_json::json!({"request": {"request_id": "d"}}),
+            )?;
+        }
+        assert!(matches!(
+            store.authority_steer_fact(&actor, &session.id, "a"),
+            Err(Error::Storage("invalid or unsupported stored record"))
         ));
         Ok(())
     }
