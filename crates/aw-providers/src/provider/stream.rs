@@ -7,7 +7,7 @@ use super::{
     gemini, DeltaSink, ModelReply,
 };
 use crate::{
-    config::{Profile, Protocol},
+    config::{Adapter, Profile, Protocol},
     Error, Result,
 };
 use futures_util::StreamExt;
@@ -25,37 +25,43 @@ pub(super) enum Decoder {
 
 impl Decoder {
     pub(super) fn new(
-        protocol: Protocol,
+        adapter: Adapter,
         profile: &Profile,
         model: &str,
         tools: bool,
         structured: bool,
     ) -> Self {
-        match protocol {
-            Protocol::Chat(format) => Self::Chat(OpenAiDecoder::for_chat(tools, format)),
-            Protocol::Responses(_) => {
+        match adapter.protocol {
+            Protocol::Chat => Self::Chat(OpenAiDecoder::for_chat(tools, adapter.dialect)),
+            Protocol::Responses => {
                 let mut decoder = ResponsesDecoder::with_tools(tools);
                 decoder.structured_answer = structured;
                 Self::Responses(decoder)
             }
-            Protocol::Messages(_) => Self::Messages(anthropic::Decoder::new(tools, model, profile)),
+            Protocol::Messages => Self::Messages(anthropic::Decoder::new(tools, model, profile)),
             Protocol::Gemini => Self::Gemini(gemini::Decoder::new(tools, model, profile)),
             Protocol::Ollama => Self::Ollama(OllamaDecoder::with_tools(tools)),
         }
     }
 
-    fn line(&mut self, sse: &mut Sse, line: &str) -> Result<Decoded> {
+    fn line(
+        &mut self,
+        sse: &mut Sse,
+        line: &str,
+        observation: Option<&mut crate::metering::Observation>,
+        capture: Option<&mut super::compaction::Capture>,
+    ) -> Result<Decoded> {
         if let Self::Ollama(d) = self {
-            return d.line(line);
+            return d.line_observed(line, observation);
         }
         let Some(event) = sse.line(line)? else {
             return Ok(Decoded::default());
         };
         match self {
-            Self::Chat(d) => d.event(&event),
-            Self::Responses(d) => d.event(&event),
-            Self::Messages(d) => d.event(&event),
-            Self::Gemini(d) => d.event(&event),
+            Self::Chat(d) => d.event_observed(&event, observation),
+            Self::Responses(d) => d.event_captured(&event, observation, capture),
+            Self::Messages(d) => d.event_observed(&event, observation),
+            Self::Gemini(d) => d.event_observed(&event, observation),
             Self::Ollama(_) => unreachable!("NDJSON handled before SSE framing"),
         }
     }
@@ -74,6 +80,8 @@ impl Decoder {
         mut self,
         response: reqwest::Response,
         idle: Duration,
+        mut observation: Option<&mut crate::metering::Observation>,
+        mut capture: Option<&mut super::compaction::Capture>,
         sink: &mut DeltaSink<'_>,
     ) -> Result<ModelReply> {
         let content_type = response
@@ -110,7 +118,15 @@ impl Decoder {
                 return Err(Error::Limit("provider stream exceeds 32 MiB"));
             }
             for line in lines.push(&chunk)? {
-                if emit(self.line(&mut sse, &line)?, sink)? {
+                if emit(
+                    self.line(
+                        &mut sse,
+                        &line,
+                        observation.as_deref_mut(),
+                        capture.as_deref_mut(),
+                    )?,
+                    sink,
+                )? {
                     return self.finish();
                 }
             }
@@ -119,7 +135,7 @@ impl Decoder {
         match self {
             Self::Ollama(mut d) => {
                 if let Some(line) = trailing {
-                    if emit(d.line(&line)?, sink)? {
+                    if emit(d.line_observed(&line, observation)?, sink)? {
                         return d.finish();
                     }
                 }

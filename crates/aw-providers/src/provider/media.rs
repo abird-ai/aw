@@ -21,9 +21,9 @@ impl Encoding {
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
         );
         match (adapter.protocol, mime) {
-            (Protocol::Responses(_), _) if image => Ok(Self::ResponsesImage),
-            (Protocol::Chat(_), _) if image => Ok(Self::ChatImage),
-            (Protocol::Messages(_), _) if image => {
+            (Protocol::Responses, _) if image => Ok(Self::ResponsesImage),
+            (Protocol::Chat, _) if image => Ok(Self::ChatImage),
+            (Protocol::Messages, _) if image => {
                 // Direct Messages API limit is measured after base64 encoding.
                 if bytes.len().div_ceil(3) * 4 > 10 * 1024 * 1024 {
                     return Err(Error::Limit(
@@ -32,23 +32,23 @@ impl Encoding {
                 }
                 Ok(Self::AnthropicImage)
             }
-            (Protocol::Chat(_), "audio/wav" | "audio/mpeg")
+            (Protocol::Chat, "audio/wav" | "audio/mpeg")
                 if adapter.prompt == PromptFormat::Base64Audio =>
             {
                 Ok(Self::AudioString)
             }
-            (Protocol::Chat(_), "audio/wav") => Ok(Self::ChatAudio("wav")),
-            (Protocol::Chat(_), "audio/mpeg") => Ok(Self::ChatAudio("mp3")),
+            (Protocol::Chat, "audio/wav") => Ok(Self::ChatAudio("wav")),
+            (Protocol::Chat, "audio/mpeg") => Ok(Self::ChatAudio("mp3")),
             (
                 Protocol::Gemini,
                 "image/png" | "image/jpeg" | "image/webp" | "audio/wav" | "audio/mpeg"
                 | "audio/ogg" | "audio/flac" | "audio/webm" | "audio/mp4" | "video/mp4"
                 | "video/webm",
             ) => Ok(Self::GeminiInline),
-            (Protocol::Responses(_) | Protocol::Messages(_), _) => Err(Error::Unavailable(
+            (Protocol::Responses | Protocol::Messages, _) => Err(Error::Unavailable(
                 "this adapter accepts only static PNG, JPEG, GIF or WebP prompt images",
             )),
-            (Protocol::Chat(_), _) => Err(Error::Unavailable(
+            (Protocol::Chat, _) => Err(Error::Unavailable(
                 "Chat Completions accepts static images or WAV/MP3 prompt audio",
             )),
             (Protocol::Gemini, _) => Err(Error::Unavailable(
@@ -116,8 +116,8 @@ pub(super) fn validate(adapter: Adapter, options: &TurnOptions) -> Result<()> {
 fn text_part(kind: Protocol, text: &str) -> Value {
     match kind {
         Protocol::Gemini => json!({"text":text}),
-        Protocol::Responses(_) => json!({"type":"input_text","text":text}),
-        Protocol::Chat(_) | Protocol::Messages(_) => json!({"type":"text","text":text}),
+        Protocol::Responses => json!({"type":"input_text","text":text}),
+        Protocol::Chat | Protocol::Messages => json!({"type":"text","text":text}),
         _ => unreachable!("validated media profile"),
     }
 }

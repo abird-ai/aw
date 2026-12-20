@@ -66,6 +66,46 @@ Provider attempts are separately journaled and bounded to 32 per turn; default a
 
 ---
 
+## Scoped model contracts
+
+- The [provider resolver](SDK.md#resolve-a-session-model-policy) takes
+  trusted identities and typed layers. Connection → organization → workspace
+  → project → user → personal workspace → personal project → Session.
+  Within a layer: all, API kind, named connection; defaults then exact model.
+- Shared bounds and delegation intersect independently of preferences.
+  Omitted rules need no setup. An inactive personal value stays saved; an
+  unauthorized direct change fails. Resets never erase limits or authority.
+- Discovery is a separately authorized observation. Filter at read time;
+  never persist a narrowed Session view into a shared snapshot. Generation
+  checks the same local contract without fetching metadata.
+- Account registration, payer, endpoint, credential custody, protocol,
+  tool grants, billing evidence and durable Session identity remain separate
+  owners. A policy cannot patch them or replace a live execution implicitly.
+
+## Session compaction and private Responses projection
+
+- [Selection](SDK.md#choose-compaction-for-a-live-session) belongs to one
+  live Agent and exact provider registration/identity. The host installs a
+  menu and default. A controller selects or resets with the current revision;
+  the host authorizes both the change and subsequent use. No global client
+  state, provider fallback or implicit paid operation.
+- Public projections keep recent Turns or replace an older prefix with a
+  bounded Compactor outline in the request only. JSONL checkpoint execution
+  retains its own intent, paid result and apply checks. A private method
+  must open offline on the selected adapter. Unsettled windows block release.
+- [Remote compaction](SDK.md#compact-a-live-responses-session) changes
+  the next request's input array only. It never replaces history, creates
+  a local summary, publishes a grant or bypasses the TurnMachine.
+- The original Agent supplies borrowed native admission evidence at
+  dispatch. Existing providers delegate to `invoke_with_options`. An
+  opt-in HTTP session also checks the exact selection, journal object,
+  owner, Session, branch and public prefix. No evidence crosses the wire.
+- In-band output follows the original model intent. Standalone dispatch
+  requires a separate owner-journal reservation. Preserve a confirmed
+  private result before awaiting settlement. Publish only against the
+  original live source and grant. No SQLite, JSONL or device protocol
+  support for transferring or restoring this state.
+
 ## R8 implementation — one portable Agent kernel, two host classes (2026-10-10)
 
 The original E1 core-only Source/Catalog/Grant stays no_std without alloc. Its new alloc-only TurnMachine provides the shared deterministic provider/tool transition authority, and the existing std Agent now **uses that machine on real turns**. aw-embedded is the opt-in no_std+alloc host adapter; it uses the same machine with explicit clock, secure entropy, authenticated model, durable journal, exact source-bound grant, schema and tool ports, not a second independent policy/turn loop. A true WASM final image linked with a temporary host allocator and panic handler has zero imports and executes a fake tool-bearing turn. No std libraries, libc wrappers, TLS/database substitutes or negative no_std compile flag have been introduced in that embedded dependency path.

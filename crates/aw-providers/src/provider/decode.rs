@@ -1,7 +1,7 @@
 //! Bounded decoders. Tools are buffered until an explicit complete response;
 //! streamed argument fragments are never execution notifications.
 use super::continuation::MAX_REASONING;
-use crate::{config::ChatFormat, Error, Result};
+use crate::{config::Dialect, Error, Result};
 pub use aw_agent_core::completion::{CompletionMeta, Usage};
 use aw_agent_core::{
     tool::{MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_ROUND},
@@ -45,10 +45,10 @@ pub struct OpenAiDecoder {
     reasoning: String,
 }
 impl OpenAiDecoder {
-    pub(super) fn for_chat(allow_tools: bool, format: ChatFormat) -> Self {
+    pub(super) fn for_chat(allow_tools: bool, format: Dialect) -> Self {
         Self {
-            extended_finish: format == ChatFormat::ExtendedFinish,
-            capture_reasoning: allow_tools && format == ChatFormat::ReasoningContent,
+            extended_finish: format == Dialect::Zai,
+            capture_reasoning: allow_tools && format.reasoning_content(),
             ..Self::with_tools(allow_tools)
         }
     }
@@ -59,6 +59,14 @@ impl OpenAiDecoder {
         }
     }
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
+        self.event_observed(data, None)
+    }
+
+    pub(super) fn event_observed(
+        &mut self,
+        data: &str,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<Decoded> {
         if self.ended {
             return Err(Error::Protocol("data after provider completion"));
         }
@@ -82,6 +90,9 @@ impl OpenAiDecoder {
         }
         let o: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
+        if let Some(obs) = observation {
+            obs.openai(&o, data, false);
+        }
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("provider error event (body withheld)"));
         }
@@ -309,6 +320,23 @@ impl ResponsesDecoder {
     }
 
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
+        self.event_observed(data, None)
+    }
+
+    pub(super) fn event_observed(
+        &mut self,
+        data: &str,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<Decoded> {
+        self.event_captured(data, observation, None)
+    }
+
+    pub(super) fn event_captured(
+        &mut self,
+        data: &str,
+        observation: Option<&mut crate::metering::Observation>,
+        capture: Option<&mut super::compaction::Capture>,
+    ) -> Result<Decoded> {
         if self.ended {
             return Err(Error::Protocol("data after provider completion"));
         }
@@ -322,6 +350,9 @@ impl ResponsesDecoder {
         }
         let event: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
+        if let (Some(obs), Some(response)) = (observation, event.get("response")) {
+            obs.openai(response, data, true);
+        }
         if event.get("error").is_some_and(|e| !e.is_null()) {
             return Err(Error::Protocol("Responses API error event (body withheld)"));
         }
@@ -329,6 +360,10 @@ impl ResponsesDecoder {
             .get("type")
             .and_then(Value::as_str)
             .ok_or(Error::Protocol("Responses API event has no type"))?;
+        let capture_reasoning = self.allow_tools && capture.is_none();
+        if let Some(capture) = capture {
+            capture.event(kind, &event)?;
+        }
         let output_index = || {
             event
                 .get("output_index")
@@ -385,7 +420,7 @@ impl ResponsesDecoder {
                     self.refused |= self.structured_answer && message_refuses(item);
                     if item["type"] == "function_call" {
                         self.function_item(output_index()?, item, true)?;
-                    } else if self.allow_tools && item["type"] == "reasoning" {
+                    } else if capture_reasoning && item["type"] == "reasoning" {
                         if item["encrypted_content"].as_str().is_none_or(str::is_empty) {
                             self.missing_continuation = true;
                             return Ok(Decoded::default());
@@ -587,6 +622,14 @@ impl OllamaDecoder {
         }
     }
     pub fn line(&mut self, line: &str) -> Result<Decoded> {
+        self.line_observed(line, None)
+    }
+
+    pub(super) fn line_observed(
+        &mut self,
+        line: &str,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<Decoded> {
         if self.ended {
             return Err(Error::Protocol("data after Ollama completion"));
         }
@@ -664,6 +707,9 @@ impl OllamaDecoder {
             .into();
             self.meta.usage.input_tokens = o.get("prompt_eval_count").and_then(Value::as_u64);
             self.meta.usage.output_tokens = o.get("eval_count").and_then(Value::as_u64);
+            if let Some(obs) = observation {
+                obs.ollama(&o, &self.meta.usage);
+            }
         }
         Ok(Decoded {
             text: visible,
@@ -707,10 +753,17 @@ mod tests {
                 .as_deref(),
             Some("hello")
         );
+        let mut obs = crate::metering::Observation::default();
         assert!(decoder
-            .event(r#"{"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":2}}}"#)
-            .unwrap()
-            .done);
+            .event_observed(r#"{"type":"response.completed","response":{"service_tier":"default","usage":{"input_tokens":7,"output_tokens":2,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":1},"cost":0}}}"#, Some(&mut obs))
+            .unwrap().done);
+        assert_eq!(obs.usage.cache_read, Some(5));
+        assert_eq!(obs.usage.reasoning, Some(1));
+        assert_eq!(obs.service_tier.as_deref(), Some("default"));
+        assert!(
+            obs.reported_charge.is_none(),
+            "generic cost has no established units"
+        );
         let reply = decoder.finish().unwrap();
         assert_eq!(reply.meta.usage.input_tokens, Some(7));
         assert_eq!(reply.meta.usage.output_tokens, Some(2));

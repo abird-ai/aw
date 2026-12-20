@@ -3,6 +3,9 @@
 # No keys or passwords here: only environment-variable names.
 default_profile = "ollama"
 
+# No model policy required. For a personal default across providers, one line:
+# model_policy.user.all.defaults.max_tokens = 2048
+
 [profiles.ollama]
 kind = "ollama"
 base_url = "http://127.0.0.1:11434"
@@ -26,12 +29,30 @@ api_key_env = "WORK_OLLAMA_KEY"
 # Second ZeroGravity listener (built-in zerogravity uses port 8000).
 # Use --tools-mode off. Add a key reference only if the server requires it.
 [profiles.zg-lab]
-kind = "openai-text"
+kind = "openai"
+dialect = "deterministic-text"
 base_url = "http://127.0.0.1:8001/v1"
 include_usage = true
 max_tokens = 64
 # model = "local"
 # api_key_env = "ZEROGRAVITY_API_KEY"
+
+# Native request controls are independent of the API root. The exact-ID
+# table replaces the connection's entire option set; neither grants a model.
+[profiles.thinking-proxy]
+kind = "openai"
+dialect = "deepseek"
+base_url = "https://proxy.example.invalid/v1"
+options = { type = "deepseek", thinking = false }
+[profiles.thinking-proxy.model_options."reasoning-model"]
+type = "deepseek"
+thinking = true
+effort = "high"
+
+# On Chat with dialect = "openrouter", for example:
+# options = { type = "openrouter", reasoning = { mode = "max_tokens", value = 1024 } }
+# On non-subscription Responses:
+# options = { type = "responses", verbosity = "low" }
 
 [profiles.llama]
 kind = "openai"
@@ -45,6 +66,10 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 # model = "a-chat-completions-model-your-API-account-can-use"
 token_field = "max_completion_tokens"
+# Optional provider default; /compaction default restores it in a live Session.
+# compaction = { method = "recent", keep_recent = 8 }
+# On an encrypted openai-responses profile with a scoped Session journal:
+# compaction = { method = "in-band", compact_threshold = 32768 }
 
 # Arbitrary compatible endpoint: explicit destination, protocol and account.
 # A local-server URL is not proof the server itself runs inference locally.
@@ -54,7 +79,48 @@ base_url = "https://llm.example.internal/v1"
 api_key_env = "PRIVATE_LLM_KEY"
 # ca_file = "internal-ca.pem"
 # model = "your-model-alias"
+# models = ["org/vision", "org/text-only"]
+# Local facts never add a model to the account's allow-list. A false ceiling
+# cannot be lifted by a more specific declaration.
+# [profiles.private-server.capabilities]
+# context_tokens = 128000
+# video_input = false
+# [profiles.private-server.model_capabilities."org/text-only"]
+# tools = false
+# image_input = false
+# audio_input = false
+# thinking = false
+# context_tokens = 16000
 
+# Optional shared defaults and rules. Unspecified settings inherit.
+# [model_policy.organization.all.defaults]
+# max_tokens = 4096
+# constraints.max_tokens = 16384     # hard ceiling, independent of the default
+# overrides.max_tokens = ["workspace", "project", "user", "session"]
+# limits.tools = false               # cannot be raised by a narrower layer
+# [model_policy.workspaces."WORKSPACE_ID".kinds.openai.defaults]
+# max_tokens = 2048
+# constraints.max_tokens = 8192
+# overrides.compaction = []          # lock the inherited compaction settings
+#
+# Personal preferences, not shared workspace edits:
+# [model_policy.user.workspaces."WORKSPACE_ID".providers.private-server.defaults]
+# max_tokens = 6144
+# [model_policy.user.providers.private-server]
+# discovery = "cached"             # no online discovery in this scope
+# [profiles.private-server.policy]
+# include = ["org/vision", "org/text-only"]
+# catalog = ["org/text-only"]       # full local replacement, not a grant
+# [profiles.private-server.policy.defaults]
+# max_tokens = 2048
+# compaction = { method = "recent", keep_recent = 8 }
+# [profiles.private-server.policy.models."org/text-only"]
+# reset = ["capabilities"]          # ignore soft and observed capabilities
+# capabilities = { tools = false, context_tokens = 16000 }
+# [model_policy.workspaces."WORKSPACE_ID".providers.private-server]
+# default_model = "org/text-only"   # must already be configured above
+# [model_policy.projects."/absolute/project".all.defaults]
+# max_tokens = 1024
 
 # Presentation follows the surrounding terminal/browser theme by default.
 # Use "light" or "dark" for an explicit aw-owned palette.

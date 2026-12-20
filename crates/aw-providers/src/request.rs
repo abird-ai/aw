@@ -17,10 +17,10 @@ impl Adapter {
         mut request: RequestBuilder,
         key: Option<&str>,
     ) -> Result<RequestBuilder> {
-        if matches!(self.protocol, Protocol::Messages(_)) {
+        if matches!(self.protocol, Protocol::Messages) {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        if self.headers == RequestHeaders::Copilot {
+        if self.endpoint.headers == RequestHeaders::Copilot {
             // Identify this application, not a different editor or extension.
             request = request
                 .header("copilot-integration-id", "aw")
@@ -30,8 +30,8 @@ impl Adapter {
                 .header("x-request-id", request_id()?);
         }
         let Some(key) = key else {
-            if self.credential != CredentialHeader::Bearer
-                || self.headers == RequestHeaders::Copilot
+            if self.endpoint.credential != CredentialHeader::Bearer
+                || self.endpoint.headers == RequestHeaders::Copilot
             {
                 return Err(Error::Config(
                     "provider requires an explicit credential".into(),
@@ -39,7 +39,7 @@ impl Adapter {
             }
             return Ok(request);
         };
-        let header = match self.credential {
+        let header = match self.endpoint.credential {
             CredentialHeader::AzureKey => "api-key",
             CredentialHeader::GoogleKey => "x-goog-api-key",
             CredentialHeader::ApiKey => "x-api-key",
@@ -57,7 +57,7 @@ impl Adapter {
         request: RequestBuilder,
         secret: &[u8],
     ) -> Result<RequestBuilder> {
-        if matches!(self.catalog, CatalogRoute::Public(_)) {
+        if matches!(self.endpoint.catalog, CatalogRoute::Public(_)) {
             return Ok(request);
         }
         let key = if secret.is_empty() {
@@ -77,7 +77,7 @@ impl Adapter {
         agent: bool,
         vision: bool,
     ) -> Result<RequestBuilder> {
-        match self.headers {
+        match self.endpoint.headers {
             RequestHeaders::Session => {
                 // Never forward AW Session, Actor or Store identifiers.
                 request = request.header("x-opencode-session", request_id()?);
@@ -109,9 +109,10 @@ mod tests {
             validate_profile_name(preset.name).unwrap();
             p.validate().unwrap();
             assert_eq!(p.preset(), Some(preset));
-            assert_eq!(p.adapter(), preset.adapter);
+            assert_eq!(p.adapter().endpoint, preset.endpoint);
+            assert_eq!(p.adapter().dialect, preset.dialect);
             let custom = crate::config::Profile::for_endpoint(p.kind, &p.base_url);
-            assert_eq!(custom.adapter(), preset.adapter);
+            assert_eq!(custom.adapter(), p.adapter());
             assert!(custom.api_key_env.is_none());
             assert_eq!(
                 p.inference_endpoint("fixture").unwrap().origin(),
@@ -163,15 +164,19 @@ mod tests {
         assert!(!public.headers().contains_key("authorization"));
         profile.allow_insecure_http = true;
         profile.ca_file = Some("private-ca.pem".into());
+        profile.model = Some("default-model".into());
         profile.models.push("private-model".into());
         profile
             .apply_api_overrides(None, Some("https://opencode.ai.example.org/v1"), None)
             .unwrap();
         assert!(profile.api_key_env.is_none());
         assert!(!profile.allow_insecure_http && profile.ca_file.is_none());
-        assert!(profile.models.is_empty());
-        assert_eq!(profile.adapter().headers, RequestHeaders::Standard);
-        assert_eq!(profile.adapter().credential, CredentialHeader::Bearer);
+        assert!(profile.models.is_empty() && profile.model.is_none());
+        assert_eq!(profile.adapter().endpoint.headers, RequestHeaders::Standard);
+        assert_eq!(
+            profile.adapter().endpoint.credential,
+            CredentialHeader::Bearer
+        );
         assert_eq!(discovery_endpoint(&profile).unwrap().path(), "/v1/models");
         let copilot = request("copilot-responses");
         assert_eq!(copilot.headers()["x-initiator"], "agent");

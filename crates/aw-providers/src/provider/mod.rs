@@ -1,6 +1,7 @@
 //! Real HTTP adapters. No model discovery, auth refresh, redirects or retries.
 mod anthropic;
 mod chat;
+pub mod compaction;
 mod continuation;
 pub mod decode;
 pub mod framing;
@@ -10,7 +11,7 @@ mod media;
 mod stream;
 
 use crate::{
-    config::{Adapter, ChatFormat, Profile, Protocol, SystemPrompt, ToolSupport},
+    config::{Adapter, Dialect, GenerationOptions, ModelContract, Profile, Protocol, ToolSupport},
     Error, Message, Result,
 };
 use continuation::Continuation;
@@ -26,6 +27,7 @@ pub struct HttpProvider {
     client: reqwest::Client,
     profile: Profile,
     adapter: Adapter,
+    meter: Option<crate::metering::Meter>,
     credential: Option<Zeroizing<String>>,
     // Pins the selected environment credential for this provider object's
     // lifetime. A changed secret value cannot silently change billing/custody
@@ -47,6 +49,11 @@ fn take_user_parts(parts: &mut Option<UserParts>, message: &Message) -> Option<V
 }
 
 impl HttpProvider {
+    pub fn with_meter(mut self, meter: crate::metering::Meter) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
     /// Construct at first admitted request, not while displaying --help/profiles.
     pub fn new(profile: Profile, idle_timeout: Duration) -> Result<Self> {
         Self::build(profile, None, idle_timeout)
@@ -106,6 +113,7 @@ impl HttpProvider {
         Ok(Self {
             client,
             adapter: profile.adapter(),
+            meter: None,
             profile,
             credential,
             pinned_env_credential: tokio::sync::OnceCell::new(),
@@ -137,6 +145,7 @@ impl HttpProvider {
 
     fn responses_body(
         &self,
+        contract: ModelContract,
         messages: &[Message],
         model: &str,
         mut parts: Option<UserParts>,
@@ -144,9 +153,12 @@ impl HttpProvider {
     ) -> Result<Value> {
         let mut input = Vec::new();
         let mut instructions = Vec::new();
-        for message in messages {
+        for (index, message) in messages.iter().enumerate() {
             if message.role == Role::System
-                && self.adapter.protocol == Protocol::Responses(SystemPrompt::Instructions)
+                && !matches!(
+                    contract.dialect,
+                    Dialect::ResponsesInput | Dialect::Openrouter
+                )
             {
                 if !message.content.is_empty() {
                     instructions.push(message.content.as_str());
@@ -161,7 +173,7 @@ impl HttpProvider {
                 }));
                 continue;
             }
-            if let Some(private) = Continuation::replay(continuation, message)? {
+            if let Some(private) = Continuation::replay(continuation, index, message)? {
                 let items: Vec<Value> = serde_json::from_str(private)
                     .map_err(|_| Error::Protocol("invalid Responses continuation"))?;
                 if items.iter().any(|item| {
@@ -195,18 +207,17 @@ impl HttpProvider {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions.join("\n\n"));
         }
-        if let Some(n) = self.profile.max_tokens {
+        if let Some(n) = contract.max_tokens {
             body["max_output_tokens"] = json!(n);
         }
-        if let Some(effort) = self.profile.reasoning_effort {
+        if let Some(GenerationOptions::Responses { verbosity }) = contract.options {
+            body["text"] = json!({"verbosity": verbosity});
+        }
+        if let Some(effort) = contract.reasoning_effort {
             body["reasoning"] = json!({"effort": effort.api_value()});
         }
-        if self.profile.reasoning_effort.is_none()
-            || self.profile.reasoning_effort == Some(crate::config::ReasoningEffort::Instant)
-        {
-            if let Some(t) = self.profile.temperature {
-                body["temperature"] = json!(t);
-            }
+        if let Some(t) = contract.temperature {
+            body["temperature"] = json!(t);
         }
         Ok(body)
     }
@@ -228,28 +239,35 @@ impl HttpProvider {
         parts: Option<UserParts>,
         continuation: Option<&Continuation>,
     ) -> Result<Value> {
-        if self.adapter.tools == ToolSupport::Disabled
-            && (!tools.is_empty()
-                || messages
-                    .iter()
-                    .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty()))
-        {
-            return Err(Error::Unavailable(
-                "this endpoint cannot accept tools or tool history",
-            ));
-        }
+        let contract = self.profile.validate_generation(model, messages, tools)?;
         let protocol = self.adapter.protocol;
         let mut body = match protocol {
             Protocol::Gemini => {
-                return gemini::body_with_parts(&self.profile, messages, model, tools, parts)
+                return gemini::body_with_parts(
+                    &self.profile,
+                    contract,
+                    messages,
+                    model,
+                    tools,
+                    parts,
+                )
             }
-            Protocol::Messages(_) => {
-                return anthropic::body_with_parts(&self.profile, messages, model, tools, parts)
+            Protocol::Messages => {
+                return anthropic::body_with_parts(
+                    &self.profile,
+                    contract,
+                    messages,
+                    model,
+                    tools,
+                    parts,
+                )
             }
-            Protocol::Responses(_) => self.responses_body(messages, model, parts, continuation)?,
-            Protocol::Chat(_) | Protocol::Ollama => chat::body(
+            Protocol::Responses => {
+                self.responses_body(contract, messages, model, parts, continuation)?
+            }
+            Protocol::Chat | Protocol::Ollama => chat::body(
                 &self.profile,
-                protocol,
+                contract,
                 messages,
                 model,
                 parts,
@@ -257,10 +275,10 @@ impl HttpProvider {
             )?,
         };
         if !tools.is_empty() {
-            let responses = matches!(protocol, Protocol::Responses(_));
+            let responses = matches!(protocol, Protocol::Responses);
             if responses
                 && (self.profile.oauth_connector.is_some()
-                    || self.adapter.request_encrypted_reasoning)
+                    || contract.dialect == Dialect::EncryptedResponses)
             {
                 // store:false needs the encrypted item to continue a reasoning tool round.
                 body["include"] = json!(["reasoning.encrypted_content"]);
@@ -300,10 +318,11 @@ impl HttpProvider {
         tools: &[ToolSpec],
         sink: &mut DeltaSink<'_>,
         turn: Option<(&InvocationContext, &TurnOptions)>,
+        admitted: Option<aw_agent_core::provider::AdmittedInvocation<'_>>,
     ) -> Result<ModelReply> {
         aw_agent_core::validate_messages(messages)?;
         if let Some((_, options)) = turn {
-            self.profile.validate_turn_options(options)?;
+            self.profile.validate_model_options(model, options)?;
         }
         let output_schema = turn.and_then(|(_, options)| options.output_schema());
         #[cfg(feature = "prompt-image")]
@@ -319,18 +338,21 @@ impl HttpProvider {
         #[cfg(not(feature = "prompt-image"))]
         let parts = None;
         let protocol = self.adapter.protocol;
-        let continuation = if matches!(
-            protocol,
-            Protocol::Chat(ChatFormat::ReasoningContent)
-                | Protocol::Ollama
-                | Protocol::Responses(_)
-        ) && (!tools.is_empty()
-            || messages.iter().any(|m| m.provider_context.is_some()))
+        let session = admitted
+            .as_ref()
+            .and_then(|a| a.compaction_window())
+            .map(compaction::ResponsesSession::from_window)
+            .transpose()?;
+        let continuation = if session.is_none()
+            && (matches!(protocol, Protocol::Ollama | Protocol::Responses)
+                || self.adapter.dialect.reasoning_content())
+            && (!tools.is_empty() || messages.iter().any(|m| m.provider_context.is_some()))
         {
             Some(Continuation::new(
                 &self.profile,
                 model,
                 turn.map(|(ctx, _)| ctx),
+                messages,
             )?)
         } else {
             None
@@ -341,41 +363,78 @@ impl HttpProvider {
         let agent = messages
             .iter()
             .any(|m| matches!(m.role, Role::Assistant | Role::Tool));
-        let mut body = self.request_body(messages, model, tools, parts, continuation.as_ref())?;
+        let (mut round, mut body) = if let Some(session) = &session {
+            let (round, body) = session.prepare(admitted.as_ref(), turn, model, messages, tools)?;
+            (Some(round), body)
+        } else {
+            (
+                None,
+                self.request_body(messages, model, tools, parts, continuation.as_ref())?,
+            )
+        };
         if let Some(schema) = output_schema {
             if !tools.is_empty() && self.adapter.tools == ToolSupport::WithoutSchema {
                 return Err(Error::Unavailable(
                     "this endpoint cannot combine tools and strict schemas",
                 ));
             }
-            body["text"] = json!({"format": {"type":"json_schema","name":"answer","strict":true,"schema":schema}});
+            body["text"]["format"] =
+                json!({"type":"json_schema","name":"answer","strict":true,"schema":schema});
         }
         let request = self
             .client
             .post(self.profile.inference_endpoint(model)?)
             .json(&body);
+        if let Some(round) = &mut round {
+            round.retain_input(&mut body);
+        }
         drop(body);
         let request = self.adapter.inference_headers(request, agent, vision)?;
-        let request = if let Some(name) = &self.profile.api_key_env {
-            let key = self.selected_env_credential(name).await?;
-            self.adapter.authorize_http(request, Some(key.as_str()))?
-        } else {
-            self.adapter
-                .authorize_http(request, self.credential.as_ref().map(|k| k.as_str()))?
+        let env_key = match &self.profile.api_key_env {
+            Some(name) => Some(self.selected_env_credential(name).await?),
+            None => None,
         };
+        let key = env_key
+            .as_ref()
+            .or(self.credential.as_ref())
+            .map(|k| k.as_str());
+        let request = self.adapter.authorize_http(request, key)?;
+        if let Some(invocation) = admitted {
+            invocation.revalidate()?;
+        }
+        if let Some(round) = &mut round {
+            round.dispatch()?;
+        }
+        let mut attempt = self
+            .meter
+            .as_ref()
+            .map(|meter| meter.begin(&self.profile, model, turn, key));
+        drop(env_key);
         let response = request.send().await.map_err(crate::transport)?;
         if !response.status().is_success() {
             return Err(Error::http(response.status().as_u16()));
         }
         let mut reply = stream::Decoder::new(
-            protocol,
+            self.adapter,
             &self.profile,
             model,
             !tools.is_empty(),
             output_schema.is_some(),
         )
-        .read(response, self.idle_timeout, sink)
+        .read(
+            response,
+            self.idle_timeout,
+            attempt.as_mut().map(|a| a.observation()),
+            round.as_mut().map(|r| &mut r.capture),
+            sink,
+        )
         .await?;
+        if let Some(attempt) = &mut attempt {
+            attempt.terminal(&reply.meta.usage);
+        }
+        if let Some(round) = round {
+            round.finish(messages, &mut reply)?;
+        }
         if let Some(scope) = continuation {
             scope.bind(&mut reply)?;
         }
@@ -384,6 +443,54 @@ impl HttpProvider {
 }
 
 impl Profile {
+    /// Check actual model restrictions before reading a credential or refreshing OAuth.
+    pub fn validate_generation(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<ModelContract> {
+        let contract = self.resolve_model(model)?;
+        let caps = contract.capabilities;
+        if caps.tools == Some(false)
+            && (!tools.is_empty()
+                || messages
+                    .iter()
+                    .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty()))
+        {
+            return Err(Error::Unavailable(
+                "this endpoint or model cannot accept tools or tool history",
+            ));
+        }
+        if caps.thinking == Some(false) && contract.thinking == Some(true) {
+            return Err(Error::Unavailable(
+                "active thinking unavailable on selected model",
+            ));
+        }
+        if contract.requires_replay()
+            && (!tools.is_empty() || messages.iter().any(|m| !m.tool_calls.is_empty()))
+            && messages
+                .iter()
+                .any(|m| m.role == Role::Assistant && m.provider_context.is_none())
+        {
+            return Err(Error::Unavailable(
+                "DeepSeek thinking with tools requires the original live assistant continuations",
+            ));
+        }
+        Ok(contract)
+    }
+
+    pub fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
+        self.validate_turn_options(options)?;
+        #[cfg(feature = "prompt-image")]
+        if options.has_input_parts() {
+            options.check_model_input(&self.resolve_capabilities(model).model_facts())?;
+        }
+        #[cfg(not(feature = "prompt-image"))]
+        let _ = model;
+        Ok(())
+    }
+
     /// Credential-free preflight shared by direct, lazy and hosted providers.
     pub fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         options.validate_input_parts()?;
@@ -396,7 +503,7 @@ impl Profile {
             ));
         }
         if options.output_schema().is_some()
-            && !matches!(self.adapter().protocol, Protocol::Responses(_))
+            && !matches!(self.adapter().protocol, Protocol::Responses)
         {
             return Err(Error::Unavailable(
                 "strict final schemas require the Responses adapter",
@@ -414,6 +521,25 @@ impl Profile {
     }
 }
 impl Provider for HttpProvider {
+    fn open_compaction(
+        self: std::sync::Arc<Self>,
+        config: &(dyn std::any::Any + Send + Sync),
+        source: aw_agent_core::compaction::live::WindowSource,
+    ) -> Result<Box<dyn aw_agent_core::compaction::live::Window>> {
+        compaction::Transport::Direct(self).open(config, source)
+    }
+    fn recorded_inference(
+        &self,
+        model: &str,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        Ok(Some(
+            self.profile
+                .resolve_model(model)?
+                .capabilities
+                .model_facts(),
+        ))
+    }
+
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         self.profile.validate_turn_options(options)
     }
@@ -446,7 +572,25 @@ impl Provider for HttpProvider {
         sink: &'a mut DeltaSink<'_>,
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
-        Box::pin(self.execute(messages, model, tools, sink, Some((context, options))))
+        Box::pin(self.execute(messages, model, tools, sink, Some((context, options)), None))
+    }
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
+        messages: &'a [Message],
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        let ctx = invocation.context();
+        Box::pin(self.execute(
+            messages,
+            &ctx.identity.model,
+            tools,
+            sink,
+            Some((ctx, options)),
+            Some(invocation),
+        ))
     }
     fn supports_tools(&self) -> bool {
         self.profile.supports_tools()
@@ -458,7 +602,7 @@ impl Provider for HttpProvider {
         tools: &'a [ToolSpec],
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
-        Box::pin(self.execute(messages, model, tools, sink, None))
+        Box::pin(self.execute(messages, model, tools, sink, None, None))
     }
     fn stream<'a>(
         &'a self,
@@ -466,7 +610,12 @@ impl Provider for HttpProvider {
         model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
-        Box::pin(async move { Ok(self.execute(messages, model, &[], sink, None).await?.meta) })
+        Box::pin(async move {
+            Ok(self
+                .execute(messages, model, &[], sink, None, None)
+                .await?
+                .meta)
+        })
     }
 }
 
@@ -474,14 +623,25 @@ impl Provider for HttpProvider {
 /// has no socket, credentials read, model discovery or server-side inference.
 pub struct LazyHttpProvider {
     profile: Profile,
+    meter: Option<crate::metering::Meter>,
     idle_timeout: Duration,
     client: tokio::sync::OnceCell<HttpProvider>,
 }
 impl LazyHttpProvider {
+    pub fn with_meter(mut self, meter: crate::metering::Meter) -> Self {
+        if let Some(provider) = self.client.get_mut() {
+            provider.meter = Some(meter.clone());
+        }
+        self.meter = Some(meter);
+        self
+    }
+
     async fn get(&self) -> Result<&HttpProvider> {
         self.client
             .get_or_try_init(|| async {
-                HttpProvider::new(self.profile.clone(), self.idle_timeout)
+                let mut provider = HttpProvider::new(self.profile.clone(), self.idle_timeout)?;
+                provider.meter = self.meter.clone();
+                Ok(provider)
             })
             .await
     }
@@ -491,10 +651,48 @@ impl LazyHttpProvider {
             profile,
             idle_timeout,
             client: tokio::sync::OnceCell::new(),
+            meter: None,
         })
     }
 }
 impl Provider for LazyHttpProvider {
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
+        messages: &'a [Message],
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        Box::pin(async move {
+            let model = &invocation.context().identity.model;
+            self.profile.validate_model_options(model, options)?;
+            self.profile.validate_generation(model, messages, tools)?;
+            self.get()
+                .await?
+                .invoke_admitted(invocation, messages, tools, sink, options)
+                .await
+        })
+    }
+    fn open_compaction(
+        self: std::sync::Arc<Self>,
+        config: &(dyn std::any::Any + Send + Sync),
+        source: aw_agent_core::compaction::live::WindowSource,
+    ) -> Result<Box<dyn aw_agent_core::compaction::live::Window>> {
+        compaction::Transport::Lazy(self).open(config, source)
+    }
+    fn recorded_inference(
+        &self,
+        model: &str,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        Ok(Some(
+            self.profile
+                .resolve_model(model)?
+                .capabilities
+                .model_facts(),
+        ))
+    }
+
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         self.profile.validate_turn_options(options)
     }
@@ -528,7 +726,8 @@ impl Provider for LazyHttpProvider {
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.validate_turn_options(options)?;
+            self.profile.validate_model_options(model, options)?;
+            self.profile.validate_generation(model, messages, tools)?;
             let client = self.get().await?;
             client
                 .invoke_with_options(context, messages, model, tools, sink, options)
@@ -546,6 +745,7 @@ impl Provider for LazyHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            self.profile.validate_generation(model, messages, tools)?;
             let client = self.get().await?;
             client.stream_tools(messages, model, tools, sink).await
         })
@@ -557,6 +757,7 @@ impl Provider for LazyHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
+            self.profile.validate_generation(model, messages, &[])?;
             let client = self.get().await?;
             client.stream(messages, model, sink).await
         })
@@ -618,8 +819,8 @@ mod tool_body_tests {
     fn chat_continuation_is_private_and_bound_to_model_endpoint_and_calls() {
         use decode::OpenAiDecoder;
         let profile = crate::config::Preset::named("deepseek").unwrap().profile();
-        let scope = Continuation::new(&profile, "m", None).unwrap();
-        let mut decoder = OpenAiDecoder::for_chat(true, ChatFormat::ReasoningContent);
+        let scope = Continuation::new(&profile, "m", None, &[]).unwrap();
+        let mut decoder = OpenAiDecoder::for_chat(true, Dialect::Deepseek);
         let event = json!({"choices":[{"delta":{"reasoning_content":"private fixture",
             "tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},
             "finish_reason":"tool_calls"}]});
@@ -636,10 +837,10 @@ mod tool_body_tests {
         assistant.provider_context = reply.provider_context;
         assert!(!format!("{assistant:?}").contains("private fixture"));
         let encode = |p: &Profile, model: &str, m: &Message| {
-            let scope = Continuation::new(p, model, None).unwrap();
+            let scope = Continuation::new(p, model, None, std::slice::from_ref(m)).unwrap();
             chat::body(
                 p,
-                p.adapter().protocol,
+                p.resolve_model(model)?,
                 std::slice::from_ref(m),
                 model,
                 None,
@@ -653,8 +854,62 @@ mod tool_body_tests {
         assert!(encode(&profile, "other", &assistant).is_err());
         let other = crate::config::Preset::named("moonshot").unwrap().profile();
         assert!(encode(&other, "m", &assistant).is_err());
+        let mut sibling = profile.clone();
+        sibling.dialect = Some(Dialect::ReasoningContent);
+        assert!(encode(&sibling, "m", &assistant).is_err());
+        let changed = [Message::text(0, Role::User, "different"), assistant.clone()];
+        let scope = Continuation::new(&profile, "m", None, &changed).unwrap();
+        assert!(Continuation::replay(Some(&scope), 1, &changed[1]).is_err());
+        let mut lost = assistant.clone();
+        lost.provider_context = None;
+        assert!(profile.validate_generation("m", &[lost], &[]).is_err());
         assistant.tool_calls[0].id = "b".into();
         assert!(encode(&profile, "m", &assistant).is_err());
+    }
+
+    #[test]
+    fn native_options_follow_the_recipe_and_the_exact_model() {
+        use crate::config::{Preset, RouterReasoning, Verbosity};
+        let mut router = Preset::named("openrouter").unwrap().profile();
+        router.max_tokens = Some(2048);
+        router.options = Some(GenerationOptions::Openrouter {
+            reasoning: RouterReasoning::MaxTokens(1024),
+        });
+        router
+            .apply_api_overrides(None, Some("https://custom.example/v1"), None)
+            .unwrap();
+        assert_eq!(
+            router.adapter().endpoint.catalog,
+            crate::config::CatalogRoute::Models
+        );
+        let preview = |p: Profile| {
+            HttpProvider::new(p, Duration::from_secs(1))
+                .unwrap()
+                .body(&[], "model")
+        };
+        assert_eq!(
+            preview(router.clone())["reasoning"],
+            json!({"max_tokens":1024})
+        );
+        router.max_tokens = Some(1024);
+        assert!(router.validate().is_err());
+        let mut responses = Preset::named("openai-responses").unwrap().profile();
+        responses.options = Some(GenerationOptions::Responses {
+            verbosity: Verbosity::Low,
+        });
+        assert_eq!(preview(responses.clone())["text"]["verbosity"], "low");
+        responses.temperature = Some(0.7);
+        responses.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+        assert!(responses.resolve_model("model").is_err());
+        responses.temperature = None;
+        let messages = Preset::named("anthropic").unwrap().profile();
+        assert_eq!(
+            messages.resolve_model("model").unwrap().max_tokens,
+            Some(4096)
+        );
+        assert_eq!(preview(messages)["max_tokens"], 4096);
+        responses.dialect = Some(Dialect::Deepseek);
+        assert!(responses.validate().is_err());
     }
 
     #[test]
@@ -699,7 +954,7 @@ mod tool_body_tests {
         tool: Message,
         private: &str,
     ) -> Value {
-        let scope = Continuation::new(&h.profile, "m", None).unwrap();
+        let scope = Continuation::new(&h.profile, "m", None, &[]).unwrap();
         let mut reply = ModelReply {
             tool_calls: assistant.tool_calls.clone(),
             provider_context: Some(private.into()),
@@ -711,7 +966,8 @@ mod tool_body_tests {
         assert!(h.body(&messages, "m").is_null());
         let mut sibling = h.profile.clone();
         sibling.base_url = "http://127.0.0.1:10099".into();
-        let other = Continuation::new(&sibling, "m", None).unwrap();
+        let scope = Continuation::new(&h.profile, "m", None, &messages).unwrap();
+        let other = Continuation::new(&sibling, "m", None, &messages).unwrap();
         assert!(h
             .request_body(&messages, "m", &[], None, Some(&other))
             .is_err());

@@ -1,12 +1,23 @@
 //! Shared typed CLI model/catalog verbs for both std minimal and full builds.
-//! Query/list are offline by default; refresh is the only network path here.
+//! Query/list are offline by default; refresh and endpoints are explicit network operations.
 use aw::{
-    catalog::{parse_usd_per_mtok, Cache, ModelInfo, PriceOrigin, Pricing, View},
+    catalog::{
+        parse_usd_per_mtok, Cache, ModelDetail, ModelInfo, ModelView, PriceOrigin, Pricing, View,
+    },
     config::{self, Profile},
+    metering::{self, Breakdown, Charge, CreditPolicy, Currency},
     terminal, Error, Result,
 };
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PriceScope {
+    /// Per named connection, with shared endpoint rates as defaults.
+    Connection,
+    /// Shared by connections selecting the same endpoint and credential reference.
+    Endpoint,
+}
 
 #[derive(Args, Debug)]
 pub(crate) struct Scope {
@@ -16,6 +27,21 @@ pub(crate) struct Scope {
     /// Explicit aw config file; never search a project config implicitly.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Organization policy ID to inspect; not an authorization or store lookup.
+    #[arg(long = "model-organization")]
+    organization: Option<String>,
+    /// Inspect policy for this exact workspace ID (no store lookup or access grant).
+    #[arg(long = "model-workspace")]
+    workspace: Option<String>,
+    /// Evaluate the exact project root instead of the current directory.
+    #[arg(long = "model-project")]
+    project: Option<PathBuf>,
+    /// Apply a temporary, typed model policy (JSON); never saved.
+    #[arg(long = "model-policy", value_name = "JSON")]
+    model_policy: Option<String>,
+    /// Select the user rate layer to inspect or edit.
+    #[arg(long = "model-price-scope", value_enum, default_value = "connection")]
+    price_scope: PriceScope,
     /// Write structured JSON instead of concise table output.
     #[arg(long)]
     json: bool,
@@ -33,6 +59,12 @@ pub(crate) enum Action {
     },
     /// Show metadata for a single model, including unknown fields.
     Show {
+        model: String,
+        #[command(flatten)]
+        scope: Scope,
+    },
+    /// Query public OpenRouter serving variants for exactly one author/model.
+    Endpoints {
         model: String,
         #[command(flatten)]
         scope: Scope,
@@ -57,7 +89,7 @@ pub(crate) enum PriceAction {
         #[command(flatten)]
         scope: Scope,
     },
-    /// Explicit per-endpoint model rate override; no billed-cost claims.
+    /// Explicit model rate override for the selected scope; no billed-cost claims.
     Set {
         model: String,
         /// USD per one million ordinary input tokens, as a plain decimal.
@@ -75,23 +107,38 @@ pub(crate) enum PriceAction {
         #[command(flatten)]
         scope: Scope,
     },
-    /// Remove a user override; discovered rate (if any) becomes visible again.
+    /// Remove a user override from this layer only; reveal any underlying rate.
     Remove {
         model: String,
         #[command(flatten)]
         scope: Scope,
     },
-    /// Estimate cost from known rates, never an invoice or quota remaining.
+    /// Estimate one request from disjoint quantities, never an invoice.
     Estimate {
         model: String,
+        /// Ordinary input only, excluding all cache counters.
         #[arg(long = "input-tokens")]
         input: u64,
+        /// Ordinary output only, excluding separate reasoning tokens.
         #[arg(long = "output-tokens")]
         output: u64,
         #[arg(long = "cache-read-tokens", default_value_t = 0)]
         cache_read: u64,
         #[arg(long = "cache-write-tokens", default_value_t = 0)]
         cache_write: u64,
+        /// Additional one-hour cache writes, not included in ordinary writes.
+        #[arg(long = "model-cache-write-1h-tokens", default_value_t = 0)]
+        write_1h: u64,
+        #[arg(long = "model-reasoning-tokens", default_value_t = 0)]
+        reasoning: u64,
+        /// Number of input images for cards with a separate per-image fee.
+        #[arg(long = "model-input-images", default_value_t = 0)]
+        input_images: u64,
+        #[arg(long = "model-web-searches", default_value_t = 0)]
+        web_searches: u64,
+        /// Optional user-supplied USD charge to compare (not a billing lookup).
+        #[arg(long = "model-reported-usd")]
+        reported_usd: Option<String>,
         #[command(flatten)]
         scope: Scope,
     },
@@ -133,8 +180,65 @@ pub(crate) enum TopCommand {
         command: Action,
     },
 }
-fn profile(scope: &Scope) -> Result<(String, Profile)> {
-    let file = config::load(scope.config.as_deref())?;
+pub(crate) fn parse_policy(input: &str) -> Result<config::ModelPolicy> {
+    if input.len() > 64 * 1024 {
+        return Err(Error::Limit("model policy exceeds 64 KiB"));
+    }
+    // One setting should not require the full selector tree. Reject mixed shapes.
+    serde_json::from_str(input)
+        .or_else(|_| {
+            serde_json::from_str(input).map(|defaults| config::ModelPolicy {
+                defaults,
+                ..Default::default()
+            })
+        })
+        .map_err(|_| {
+            Error::Config(
+                "expected model settings or a model policy JSON object; see examples/config.toml"
+                    .into(),
+            )
+        })
+}
+
+pub(crate) fn apply_startup(
+    profile: &mut Profile,
+    json: Option<&str>,
+    max_tokens: Option<u32>,
+    fresh: bool,
+) -> Result<()> {
+    if json.is_some() || max_tokens.is_some() {
+        let mut policy = json.map(parse_policy).transpose()?.unwrap_or_default();
+        if let Some(n) = max_tokens {
+            policy.defaults.max_tokens = Some(n);
+            for settings in policy.models.values_mut() {
+                settings.max_tokens = Some(n);
+            }
+        }
+        *profile = profile.with_session_policy(Some(policy))?;
+    }
+    if fresh {
+        profile.select_policy_default()?;
+    }
+    if let Some(id) = &profile.model {
+        profile.resolve_model(id)?;
+    }
+    Ok(())
+}
+
+fn profile(scope: &Scope) -> Result<(String, Profile, Cache)> {
+    let mut file = config::load(scope.config.as_deref())?;
+    file.model_scope = config::ModelScope {
+        organization: scope.organization.clone(),
+        user: Some(aw::PrincipalId::new(aw_platform::local_principal()?)?),
+        workspace: scope.workspace.clone(),
+        project: Some(
+            scope
+                .project
+                .as_deref()
+                .unwrap_or(std::path::Path::new("."))
+                .canonicalize()?,
+        ),
+    };
     let id = scope
         .profile
         .as_deref()
@@ -143,12 +247,28 @@ fn profile(scope: &Scope) -> Result<(String, Profile)> {
     let selected = file
         .connection(id)
         .ok_or_else(|| Error::Config(format!("unknown provider profile '{id}'")))?;
+    let selected = match scope.model_policy.as_deref() {
+        Some(input) => selected.with_session_policy(Some(parse_policy(input)?))?,
+        None => selected,
+    };
     selected.validate()?;
-    Ok((id.to_owned(), selected))
+    let cache = Cache::default_user()?;
+    let cache = match scope.price_scope {
+        PriceScope::Connection => cache.for_connection(id)?,
+        PriceScope::Endpoint => cache,
+    };
+    Ok((id.to_owned(), selected, cache))
 }
-fn catalog(cache: &Cache, profile: &Profile) -> Result<View> {
-    cache.view(profile)
+pub(crate) fn session_models(settings: &config::Settings, input: Option<&str>) -> Result<()> {
+    let cache = Cache::default_user()?.for_connection(&settings.profile_name)?;
+    let view = match input {
+        None => cache.view(&settings.profile)?,
+        Some("refresh") => runtime()?.block_on(cache.refresh(&settings.profile))?,
+        _ => return Err(Error::Config("use /models or /models refresh".into())),
+    };
+    fmt_models(&settings.profile_name, &view, false)
 }
+
 fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
     if json {
         let result = serde_json::json!({
@@ -163,7 +283,7 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
         terminal::safe_text(name),
         terminal::safe_text(&view.provider),
         if view.fetched_at.is_none() {
-            "configured only"
+            "offline · no discovery snapshot"
         } else if view.fresh {
             "fresh cache"
         } else {
@@ -176,12 +296,17 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
         println!("reference candidates and discovered metadata are not account permission grants");
     }
     for m in &view.models {
-        let in_tokens = m
-            .input_tokens
-            .or(m.context_tokens)
+        let context = m
+            .projected
+            .context_tokens
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".into());
+        let input = m
+            .info
+            .input_tokens
+            .map_or_else(|| "?".into(), |n| n.to_string());
         let output = m
+            .info
             .output_tokens
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".into());
@@ -189,18 +314,21 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
             .pricing
             .as_ref()
             .map(|p| match p.origin {
-                PriceOrigin::UserOverride => "user price",
+                PriceOrigin::UserOverride => "endpoint price",
+                PriceOrigin::ConnectionOverride => "connection price",
                 PriceOrigin::ProviderReported => "provider-reported price",
             })
             .unwrap_or("unknown price");
         println!(
-            "{}\tcontext {}\toutput {}\t{}\t{:?}",
-            terminal::safe_text(&m.id),
-            in_tokens,
+            "{}\tcontext {}\tinput {}\toutput {}\t{}\t{}",
+            terminal::safe_text(&m.info.id),
+            context,
+            input,
             output,
             price,
-            match m.origin {
+            match m.info.origin {
                 aw::catalog::ModelOrigin::BundledReference => "bundled reference",
+                aw::catalog::ModelOrigin::Unlisted => "not listed",
                 aw::catalog::ModelOrigin::Configured => "configured",
                 aw::catalog::ModelOrigin::ProviderDiscovery => "provider-discovered",
             },
@@ -208,63 +336,123 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
     }
     Ok(())
 }
-fn print_single(model: &ModelInfo, scope: &Scope) -> Result<()> {
+fn print_single(name: &str, profile: &Profile, detail: &ModelDetail, scope: &Scope) -> Result<()> {
+    let model = &detail.model;
+    let info = &model.info;
+    let policy = profile.explain_model(&info.id)?;
     if scope.json {
         println!(
             "{}",
-            serde_json::to_string(model)
-                .map_err(|_| Error::Config("unable to serialize model metadata".into()))?
+            serde_json::json!({"profile":name,"endpoint":profile.base_url,"selection":detail,"policy":policy})
+        );
+        return Ok(());
+    }
+    println!(
+        "{} · {} · {:?} / {:?}",
+        terminal::safe_text(name),
+        terminal::safe_text(&info.id),
+        model.local.protocol,
+        model.local.dialect
+    );
+    println!("source: {:?}", info.origin);
+    println!(
+        "discovery: {:?} · policy: {:?}",
+        profile.discovery_mode(),
+        model.policy_sources
+    );
+    if !policy.sources.is_empty() {
+        println!("setting sources: {}", serde_json::json!(policy.sources));
+    }
+    if let Some(max) = policy.constraints.max_tokens {
+        println!("output token ceiling: {max}");
+    }
+    if let Some([min, max]) = policy.constraints.temperature {
+        println!("temperature range: {min}–{max}");
+    }
+    if !policy.overrides.is_empty() {
+        println!(
+            "permitted overrides: {}",
+            serde_json::json!(policy.overrides)
+        );
+    }
+    if !policy.inactive.is_empty() {
+        println!(
+            "inactive preferences in this scope: {}",
+            serde_json::json!(policy.inactive)
+        );
+    }
+    if let Some(date) = &info.reference_as_of {
+        println!("reference as of: {date} (not verified for this account)");
+    }
+    if let Some(at) = detail.fetched_at {
+        println!(
+            "observed: {at} Unix seconds · {}",
+            if detail.fresh == Some(true) {
+                "fresh"
+            } else {
+                "stale"
+            }
+        );
+    }
+    let limit = |v: Option<u64>| v.map_or_else(|| "unknown".into(), |v| v.to_string());
+    let flag = |v| match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let caps = model.projected;
+    println!(
+        "context: {} (source {}, local {}) · input: {} · max output: {}",
+        limit(caps.context_tokens.map(u64::from)),
+        limit(info.context_tokens),
+        limit(model.local.capabilities.context_tokens.map(u64::from)),
+        limit(info.input_tokens),
+        limit(info.output_tokens)
+    );
+    println!(
+        "projected: tools {} · thinking {} · image {} · audio {} · video {}",
+        flag(caps.tools),
+        flag(caps.thinking),
+        flag(caps.image_input),
+        flag(caps.audio_input),
+        flag(caps.video_input)
+    );
+    println!(
+        "local controls ({:?}): thinking {} · effort {:?} · native {:?}",
+        model.local.option_source,
+        flag(model.local.thinking),
+        model.local.reasoning_effort,
+        model.local.options
+    );
+    println!(
+        "request limit: {} · temperature: {}",
+        model
+            .local
+            .max_tokens
+            .map_or_else(|| "provider default".into(), |v| v.to_string()),
+        model
+            .local
+            .temperature
+            .map_or_else(|| "provider default".into(), |v| v.to_string())
+    );
+    if info.facets != Default::default() {
+        println!(
+            "reported facets (null = unknown): {}",
+            terminal::safe_text(&serde_json::json!(info.facets).to_string())
+        );
+    }
+    if let Some(price) = &model.pricing {
+        println!(
+            "rates: {} / {} microUSD per million input/output tokens ({:?})",
+            price.input_micro_usd_per_mtok, price.output_micro_usd_per_mtok, price.origin
         );
     } else {
-        println!("model: {}", terminal::safe_text(&model.id));
-        println!("source: {:?}", model.origin);
-        if let Some(date) = &model.reference_as_of {
-            println!("bundled reference as of: {date} (not verified for this account)");
-        }
-        println!(
-            "input/context: {}",
-            model
-                .input_tokens
-                .or(model.context_tokens)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        );
-        println!(
-            "max output: {}",
-            model
-                .output_tokens
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        );
-        println!(
-            "tools: {}",
-            model
-                .supports_tools
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        );
-        println!(
-            "thinking: {}",
-            model
-                .supports_thinking
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        );
-        if let Some(price) = &model.pricing {
-            println!(
-                "rates: {} / {} microUSD per million input/output tokens ({:?})",
-                price.input_micro_usd_per_mtok, price.output_micro_usd_per_mtok, price.origin
-            );
-        } else {
-            println!("rates: unknown");
-        }
+        println!("fixed token rates: unknown");
     }
+    println!("Observations are not grants, route guarantees or invoices.");
     Ok(())
 }
-fn get<'a>(view: &'a View, model: &str) -> Result<&'a ModelInfo> {
-    view.models.iter().find(|m| m.id == model)
-        .ok_or_else(|| Error::Config("model is not configured or in the cached catalog; explicitly refresh or enter it as a profile model".into()))
-}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -274,41 +462,75 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 pub(crate) fn run(command: Action) -> Result<u8> {
     match command {
         Action::List { scope, refresh } => {
-            let (name, profile) = profile(&scope)?;
-            let cache = Cache::default_user()?;
+            let (name, profile, cache) = profile(&scope)?;
             let view = if refresh {
                 runtime()?.block_on(cache.refresh(&profile))?
             } else {
-                catalog(&cache, &profile)?
+                cache.view(&profile)?
             };
             fmt_models(&name, &view, scope.json)?;
         }
         Action::Refresh { scope } => {
-            let (name, profile) = profile(&scope)?;
-            let cache = Cache::default_user()?;
+            let (name, profile, cache) = profile(&scope)?;
             let view = runtime()?.block_on(cache.refresh(&profile))?;
             fmt_models(&name, &view, scope.json)?;
         }
         Action::Show { model, scope } => {
             config::validate_model(&model)?;
-            let (_, profile) = profile(&scope)?;
-            let view = catalog(&Cache::default_user()?, &profile)?;
-            print_single(get(&view, &model)?, &scope)?;
+            let (name, profile, cache) = profile(&scope)?;
+            let item = cache.detail(&profile, &model)?
+                .ok_or_else(|| Error::Config("model is not configured or in the cached catalog; explicitly refresh or enter it as a profile model".into()))?;
+            print_single(&name, &profile, &item, &scope)?;
+        }
+        Action::Endpoints { model, scope } => {
+            let (name, profile, _) = profile(&scope)?;
+            let listing = runtime()?.block_on(aw::discovery::fetch_endpoints(&profile, &model))?;
+            if scope.json {
+                println!("{}", serde_json::json!({"profile":name, "listing":listing}));
+            } else {
+                println!(
+                    "{} · {} · {} advertised variants (not route guarantees)",
+                    terminal::safe_text(&name),
+                    terminal::safe_text(&model),
+                    listing.endpoints.len()
+                );
+                for entry in listing.endpoints {
+                    println!(
+                        "{} · {} · {} · context {} · {}",
+                        terminal::safe_text(&entry.provider_name),
+                        terminal::safe_text(&entry.name),
+                        terminal::safe_text(entry.tag.as_deref().unwrap_or("unknown variant")),
+                        entry
+                            .context_tokens
+                            .map_or_else(|| "unknown".into(), |n| n.to_string()),
+                        terminal::safe_text(&serde_json::json!(entry.facets).to_string())
+                    );
+                }
+            }
         }
         Action::Price { action } => match action {
             PriceAction::Show { model, scope } => {
                 config::validate_model(&model)?;
-                let (_, profile) = profile(&scope)?;
-                let cache = Cache::default_user()?;
-                let view = catalog(&cache, &profile)?;
-                let item = if let Some(info) = view.models.iter().find(|m| m.id == model) {
-                    info.clone()
-                } else {
-                    let mut info = ModelInfo::configured(model);
-                    info.pricing = cache.price(&profile, &info.id)?;
-                    info
+                let (name, profile, cache) = profile(&scope)?;
+                let item = match cache.detail(&profile, &model)? {
+                    Some(item) => item,
+                    None => {
+                        let price = cache.price(&profile, &model)?;
+                        ModelDetail {
+                            model: ModelView::new(
+                                &profile,
+                                ModelInfo {
+                                    origin: aw::catalog::ModelOrigin::Unlisted,
+                                    ..ModelInfo::configured(model)
+                                },
+                                price,
+                            )?,
+                            fetched_at: None,
+                            fresh: None,
+                        }
+                    }
                 };
-                print_single(&item, &scope)?;
+                print_single(&name, &profile, &item, &scope)?;
             }
             PriceAction::Set {
                 model,
@@ -318,7 +540,7 @@ pub(crate) fn run(command: Action) -> Result<u8> {
                 cache_write,
                 scope,
             } => {
-                let (_, profile) = profile(&scope)?;
+                let (_, profile, cache) = profile(&scope)?;
                 let price = Pricing {
                     input_micro_usd_per_mtok: parse_usd_per_mtok(&input)?,
                     output_micro_usd_per_mtok: parse_usd_per_mtok(&output)?,
@@ -330,9 +552,12 @@ pub(crate) fn run(command: Action) -> Result<u8> {
                         .as_deref()
                         .map(parse_usd_per_mtok)
                         .transpose()?,
-                    origin: PriceOrigin::UserOverride,
+                    origin: match scope.price_scope {
+                        PriceScope::Connection => PriceOrigin::ConnectionOverride,
+                        PriceScope::Endpoint => PriceOrigin::UserOverride,
+                    },
                 };
-                Cache::default_user()?.set_price(&profile, &model, price.clone())?;
+                cache.set_price(&profile, &model, price.clone())?;
                 if scope.json {
                     println!(
                         "{}",
@@ -340,21 +565,26 @@ pub(crate) fn run(command: Action) -> Result<u8> {
                     );
                 } else {
                     println!(
-                        "saved user-supplied price for {} (not a provider invoice)",
+                        "saved {:?} price for {} (not a provider invoice)",
+                        scope.price_scope,
                         terminal::safe_text(&model)
                     );
                 }
             }
             PriceAction::Remove { model, scope } => {
-                let (_, profile) = profile(&scope)?;
-                Cache::default_user()?.remove_price(&profile, &model)?;
+                let (_, profile, cache) = profile(&scope)?;
+                cache.remove_price(&profile, &model)?;
                 if scope.json {
                     println!(
                         "{}",
                         serde_json::json!({"model":model,"status":"user_override_removed"})
                     );
                 } else {
-                    println!("removed user override for {}", terminal::safe_text(&model));
+                    println!(
+                        "cleared {:?} override for {}",
+                        scope.price_scope,
+                        terminal::safe_text(&model)
+                    );
                 }
             }
             PriceAction::Estimate {
@@ -363,38 +593,77 @@ pub(crate) fn run(command: Action) -> Result<u8> {
                 output,
                 cache_read,
                 cache_write,
+                write_1h,
+                reasoning,
+                input_images,
+                web_searches,
+                reported_usd,
                 scope,
             } => {
-                config::validate_model(&model)?;
-                let (_, profile) = profile(&scope)?;
-                let cache = Cache::default_user()?;
-                let view = catalog(&cache, &profile)?;
-                let price = match view.models.iter().find(|m| m.id == model) {
-                    Some(info) => info.pricing.clone(),
-                    None => cache.price(&profile, &model)?,
-                };
-                let amount = price.as_ref().and_then(|rate| {
-                    rate.estimate_with_cache_micro_usd(input, output, cache_read, cache_write)
-                });
+                let (_, profile, cache) = profile(&scope)?;
+                let mut usage = Breakdown::from_disjoint_tokens(
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    write_1h,
+                    reasoning,
+                )?;
+                usage.input_images = Some(input_images);
+                if input_images > 0 {
+                    // A count of parts cannot establish their token breakdown.
+                    usage.image_tokens = None;
+                }
+                usage.web_searches = Some(web_searches);
+                let charge = reported_usd
+                    .as_deref()
+                    .map(|s| Charge::parse(Currency::Usd, s))
+                    .transpose()?;
+                let quote = cache.quote(&profile, &model)?;
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs());
+                let estimate = metering::estimate(quote.as_ref(), &usage, at);
+                let amount = estimate.estimated_micro_usd();
+                let comparison = charge.and_then(|c| estimate.compare(c, CreditPolicy::UsdOnly));
                 if scope.json {
                     println!(
                         "{}",
-                        serde_json::json!({"model":model,"estimated_micro_usd":amount,
-                        "input_tokens":input,"output_tokens":output,
-                        "cache_read_tokens":cache_read,"cache_write_tokens":cache_write,
-                        "warning":"estimate from user or provider-reported rate, not an invoice"})
-                    );
-                } else if let Some(amount) = amount {
-                    println!(
-                        "{}: approximately {} microUSD (rate estimate, not billed cost)",
-                        terminal::safe_text(&model),
-                        amount
+                        serde_json::json!({
+                            "model":model,"estimated_micro_usd":amount,"rate_origin":quote.as_ref().map(|q|&q.origin),
+                            "observed_at":quote.as_ref().and_then(|q| q.observed_at),
+                            "fresh":quote.as_ref().and_then(|q| at.and_then(|t|q.fresh_at(t))),
+                            "evaluated_at":at, "usage":usage, "coverage":estimate, "supplied_charge":charge, "comparison":comparison,
+                            "warning":"one-request estimate, not an invoice"
+                        })
                     );
                 } else {
-                    println!(
-                        "{}: cost unknown (missing required input/output/cache rate)",
-                        terminal::safe_text(&model)
-                    );
+                    match amount {
+                        Some(n) => println!(
+                            "{}: approximately {} microUSD (estimate, not billed cost)",
+                            terminal::safe_text(&model),
+                            n
+                        ),
+                        None => println!(
+                            "{}: cost unknown · {:?} · priced subtotal: {}",
+                            terminal::safe_text(&model),
+                            estimate.gaps,
+                            estimate
+                                .subtotal_pico_usd
+                                .map_or_else(|| "unknown".into(), |n| format!("{n} picoUSD"))
+                        ),
+                    }
+                    if let Some(c) = charge {
+                        println!(
+                            "supplied: {} picoUSD · reported minus estimated: {}",
+                            c.pico,
+                            comparison.map_or_else(
+                                || "not comparable".into(),
+                                |v| format!("{} picoUSD", v.reported_minus_estimated_pico_usd)
+                            )
+                        );
+                    }
                 }
             }
         },

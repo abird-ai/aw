@@ -71,7 +71,7 @@ impl ProviderChoice {
             Self::ChatGptPlan => {
                 "Continue with ChatGPT; tokens stay in SecretStore and inference uses Responses"
             }
-            Self::Builtin(p) if p.adapter.tools == aw::config::ToolSupport::Disabled => {
+            Self::Builtin(p) if p.adapter().tools == aw::config::ToolSupport::Disabled => {
                 "Text chat · no tool calling"
             }
             Self::Builtin(p) => p.base_url,
@@ -87,6 +87,7 @@ impl ProviderChoice {
             Self::ChatGptPlan => None,
             Self::Builtin(p) => Some(Setup {
                 name: p.name,
+                dialect: Some(p.dialect),
                 kind: p.kind,
                 base_url: p.base_url,
                 api_key_env: p.api_key_env,
@@ -94,6 +95,7 @@ impl ProviderChoice {
             }),
             Self::Azure => Some(Setup {
                 name: "azure",
+                dialect: None,
                 kind: ProviderKind::Azure,
                 base_url: "",
                 api_key_env: Some("AZURE_API_KEY"),
@@ -101,6 +103,7 @@ impl ProviderChoice {
             }),
             Self::CustomChatCompletions => Some(Setup {
                 name: "openai-compatible",
+                dialect: None,
                 kind: ProviderKind::Openai,
                 base_url: "http://127.0.0.1:8080/v1",
                 api_key_env: None,
@@ -108,6 +111,7 @@ impl ProviderChoice {
             }),
             Self::CustomResponses => Some(Setup {
                 name: "responses-compatible",
+                dialect: None,
                 kind: ProviderKind::OpenaiResponses,
                 base_url: "https://api.openai.com/v1",
                 api_key_env: None,
@@ -120,6 +124,7 @@ impl ProviderChoice {
 
 #[derive(Clone, Copy, Debug)]
 struct Setup {
+    dialect: Option<aw::config::Dialect>,
     name: &'static str,
     kind: ProviderKind,
     base_url: &'static str,
@@ -328,6 +333,7 @@ impl Wizard {
             .and_then(ProviderChoice::preset)
             .ok_or_else(|| Error::Config("provider choice missing".into()))?;
         let mut profile = Profile::for_endpoint(preset.kind, &self.endpoint);
+        profile.dialect = preset.dialect;
         profile.api_key_env = self.key_reference();
         profile.validate()?;
         Ok(profile)
@@ -385,6 +391,7 @@ impl Wizard {
             .expect("chosen preset");
         let (token_field, include_usage) = Preset::wire_defaults(preset.kind, &self.endpoint);
         ProfileUpdate {
+            dialect: preset.dialect,
             name: self.profile_name.clone(),
             kind: preset.kind,
             base_url: self.endpoint.clone(),
@@ -781,9 +788,10 @@ pub fn run_with_discovery(
         terminal.draw(|frame| draw(frame, &mut wizard, config.ui.theme))?;
 
         if wizard.step == Step::Discovering {
-            let result = wizard
-                .discovery_profile()
-                .and_then(|profile| discover(&profile));
+            let result = wizard.discovery_profile().and_then(|mut profile| {
+                config.bind_model_policy(&wizard.profile_name, &mut profile);
+                discover(&profile)
+            });
             wizard.apply_discovery(result);
             continue;
         }

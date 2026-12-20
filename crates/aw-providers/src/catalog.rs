@@ -3,10 +3,15 @@
 //! account, tool, provider fallback, or permission to run network requests.
 //!
 //! Only an explicitly requested refresh or guided setup contacts a provider.
+mod facets;
 use crate::{
-    config::{validate_model, Profile, ProviderKind},
+    config::{
+        validate_model, Capabilities, DiscoveryMode, ModelContract, PolicySource, Profile,
+        ProviderKind,
+    },
     Error, Result,
 };
+pub use facets::{ModelFacets, RateRule, RateUnit, ReasoningInfo, ReportedRate, ReportedTariff};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,15 +23,17 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const VERSION: u8 = 1;
-const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
-const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const PRICE_VERSION: u8 = 1;
+const MODEL_VERSION: u8 = 2;
+pub(crate) const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PRICE_BYTES: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelOrigin {
+    Unlisted,
     Configured,
     BundledReference,
     ProviderDiscovery,
@@ -35,7 +42,10 @@ pub enum ModelOrigin {
 #[serde(rename_all = "snake_case")]
 pub enum PriceOrigin {
     ProviderReported,
+    /// Explicit shared rate for the selected destination and credential.
     UserOverride,
+    /// Effective view only; on disk both user layers use the same rate format.
+    ConnectionOverride,
 }
 
 /// All rate values are **micro-USD per one million tokens**, not floating-point
@@ -72,13 +82,7 @@ impl Pricing {
     /// Exact result is integer micro-USD; ambiguous cached-input accounting
     /// remains unknown rather than double-counting it as new prompt tokens.
     pub fn estimate_micro_usd(&self, ordinary_input: u64, output: u64) -> Option<u64> {
-        self.validate().ok()?;
-        let total = u128::from(self.input_micro_usd_per_mtok)
-            .checked_mul(u128::from(ordinary_input))?
-            .checked_add(
-                u128::from(self.output_micro_usd_per_mtok).checked_mul(u128::from(output))?,
-            )?;
-        u64::try_from(total.checked_add(500_000)? / 1_000_000).ok()
+        self.estimate_with_cache_micro_usd(ordinary_input, output, 0, 0)
     }
     pub fn estimate_with_cache_micro_usd(
         &self,
@@ -88,24 +92,18 @@ impl Pricing {
         cache_write: u64,
     ) -> Option<u64> {
         self.validate().ok()?;
-        let mut numerator = u128::from(self.input_micro_usd_per_mtok)
-            .checked_mul(u128::from(ordinary_input))?
-            .checked_add(
-                u128::from(self.output_micro_usd_per_mtok).checked_mul(u128::from(output))?,
-            )?;
-        if cache_read > 0 {
-            numerator = numerator.checked_add(
-                u128::from(self.cache_read_micro_usd_per_mtok?)
-                    .checked_mul(u128::from(cache_read))?,
-            )?;
-        }
-        if cache_write > 0 {
-            numerator = numerator.checked_add(
-                u128::from(self.cache_write_micro_usd_per_mtok?)
-                    .checked_mul(u128::from(cache_write))?,
-            )?;
-        }
-        u64::try_from(numerator.checked_add(500_000)? / 1_000_000).ok()
+        let usage = crate::metering::Breakdown::from_disjoint_tokens(
+            ordinary_input,
+            output,
+            cache_read,
+            cache_write,
+            0,
+            0,
+        )
+        .ok()?;
+        ReportedTariff::from(self)
+            .estimate(&usage, None)
+            .estimated_micro_usd()
     }
 }
 
@@ -118,7 +116,11 @@ pub fn parse_usd_per_mtok(input: &str) -> Result<u64> {
 /// USD per token (as returned by some provider catalogs), converted to
 /// microUSD per million tokens exactly (scale 10^12).
 pub(crate) fn parse_usd_per_token(input: &str) -> Result<u64> {
-    parse_scaled_decimal(input, 12)
+    crate::metering::parse_pico(input)
+        .filter(|v| *v <= 100_000_000_000)
+        .ok_or(Error::Limit(
+            "token rate outside supported precision or range",
+        ))
 }
 fn parse_scaled_decimal(input: &str, decimals: usize) -> Result<u64> {
     let (whole, fractional) = input.split_once('.').unwrap_or((input, ""));
@@ -181,8 +183,8 @@ pub struct ModelInfo {
     pub supports_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<Pricing>,
+    #[serde(default, skip_serializing_if = "ModelFacets::empty")]
+    pub facets: ModelFacets,
     pub origin: ModelOrigin,
 }
 impl ModelInfo {
@@ -197,7 +199,7 @@ impl ModelInfo {
             supports_tools: None,
             supports_thinking: None,
             lifecycle: None,
-            pricing: None,
+            facets: ModelFacets::default(),
             origin: ModelOrigin::Configured,
         }
     }
@@ -237,10 +239,28 @@ impl ModelInfo {
         {
             return Err(Error::Config("model lifecycle unsupported".into()));
         }
-        if let Some(p) = &self.pricing {
-            p.validate()?
+        self.facets.validate()
+    }
+
+    pub fn token_pricing(&self) -> Option<Pricing> {
+        self.facets.tariff.as_ref()?.token_pricing()
+    }
+
+    pub fn observed_capabilities(&self) -> Capabilities {
+        let input = |kind: &str| {
+            self.facets
+                .input_modalities
+                .as_ref()
+                .map(|list| list.iter().any(|s| s == kind))
+        };
+        Capabilities {
+            tools: self.supports_tools,
+            thinking: self.supports_thinking,
+            context_tokens: self.context_tokens.and_then(|n| n.try_into().ok()),
+            image_input: input("image"),
+            audio_input: input("audio"),
+            video_input: input("video"),
         }
-        Ok(())
     }
 }
 
@@ -260,8 +280,13 @@ impl CatalogSnapshot {
     pub fn fresh(&self, now: u64) -> bool {
         self.fetched_at <= now && now - self.fetched_at <= CACHE_TTL_SECS
     }
+    // A fresh snapshot can have no matches. That is not a cache miss.
+    fn scoped(mut self, profile: &Profile) -> Self {
+        self.models.retain(|info| profile.model_allowed(&info.id));
+        self
+    }
     fn validate(&self) -> Result<()> {
-        if self.version != VERSION
+        if self.version != MODEL_VERSION
             || self.models.is_empty()
             || self.models.len() > MAX_ENTRIES
             || self.salt_hex.len() != 64
@@ -276,6 +301,11 @@ impl CatalogSnapshot {
         let mut ids = std::collections::BTreeSet::new();
         for m in &self.models {
             m.validate()?;
+            if m.origin != ModelOrigin::ProviderDiscovery {
+                return Err(Error::Config(
+                    "only provider observations belong in the discovery cache".into(),
+                ));
+            }
             if !ids.insert(&m.id) {
                 return Err(Error::Config("duplicate model IDs in saved catalog".into()));
             }
@@ -298,7 +328,7 @@ struct PriceOverrides {
 impl PriceOverrides {
     fn fresh(kind: ProviderKind, base_url: String) -> Self {
         Self {
-            version: VERSION,
+            version: PRICE_VERSION,
             kind,
             base_url,
             credential_tag: String::new(),
@@ -307,7 +337,7 @@ impl PriceOverrides {
         }
     }
     fn validate(&self) -> Result<()> {
-        if self.version != VERSION
+        if self.version != PRICE_VERSION
             || self.models.len() > MAX_ENTRIES
             || (self.salt_hex.len() != 64 || self.credential_tag.len() != 64)
                 && (!self.models.is_empty()
@@ -329,7 +359,7 @@ impl PriceOverrides {
     }
 }
 
-fn now() -> Result<u64> {
+pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Config("clock predates Unix epoch".into()))?
@@ -429,13 +459,37 @@ fn profile_key(profile: &Profile) -> String {
 #[derive(Clone, Debug)]
 pub struct Cache {
     root: PathBuf,
+    connection: Option<String>,
 }
 impl Cache {
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            connection: None,
+        }
     }
     pub fn default_user() -> Result<Self> {
         Ok(Self::at(default_cache_dir()?))
+    }
+    /// Scope user price writes to one named connection. Reads prefer that
+    /// layer over endpoint defaults. Neither layer changes discovery identity.
+    pub fn for_connection(mut self, name: &str) -> Result<Self> {
+        crate::config::validate_profile_name(name)?;
+        self.connection = Some(name.to_owned());
+        Ok(self)
+    }
+
+    fn price_path(&self, profile: &Profile) -> PathBuf {
+        match &self.connection {
+            Some(name) => self.path(
+                profile,
+                &format!(
+                    "connection-{:x}.prices.json",
+                    Sha256::digest(name.as_bytes())
+                ),
+            ),
+            None => self.path(profile, "prices.json"),
+        }
     }
     fn path(&self, profile: &Profile, suffix: &str) -> PathBuf {
         self.root
@@ -461,7 +515,10 @@ impl Cache {
     }
     pub fn load(&self, profile: &Profile) -> Result<Option<CatalogSnapshot>> {
         profile.validate()?;
-        let path = self.path(profile, "models.json");
+        if profile.discovery_mode() == DiscoveryMode::Manual {
+            return Ok(None);
+        }
+        let path = self.path(profile, "models-v2.json");
         let Some(bytes) = self.read_bytes(&path, MAX_CATALOG_BYTES)? else {
             return Ok(None);
         };
@@ -483,13 +540,14 @@ impl Cache {
         {
             return Ok(None);
         }
-        Ok(Some(data))
+        Ok(Some(data.scoped(profile)))
     }
     fn write(&self, path: &Path, body: &[u8]) -> Result<()> {
         aw_platform::ensure_private_dir(&self.root)?;
         aw_platform::atomic_write_user_metadata(path, body)?;
         Ok(())
     }
+    /// Store a complete provider observation; return only the scoped listing.
     pub fn store(
         &self,
         profile: &Profile,
@@ -497,6 +555,9 @@ impl Cache {
         at: u64,
     ) -> Result<CatalogSnapshot> {
         profile.validate()?;
+        if profile.discovery_mode() == DiscoveryMode::Manual {
+            return Err(Error::Denied("manual discovery disables the model cache"));
+        }
         let secret = credential(profile)?;
         self.store_with_selected_key(profile, models, at, &secret)
     }
@@ -509,7 +570,7 @@ impl Cache {
     ) -> Result<CatalogSnapshot> {
         let salt = fresh_salt()?;
         let snapshot = CatalogSnapshot {
-            version: VERSION,
+            version: MODEL_VERSION,
             kind: profile.kind,
             base_url: profile.base_url.clone(),
             credential_tag: salted_tag(&salt, secret),
@@ -523,12 +584,12 @@ impl Cache {
         if body.len() > MAX_CATALOG_BYTES {
             return Err(Error::Limit("model catalog exceeds cache capacity"));
         }
-        self.write(&self.path(profile, "models.json"), &body)?;
-        Ok(snapshot)
+        self.write(&self.path(profile, "models-v2.json"), &body)?;
+        Ok(snapshot.scoped(profile))
     }
     fn load_prices(&self, profile: &Profile) -> Result<PriceOverrides> {
         profile.validate()?;
-        let path = self.path(profile, "prices.json");
+        let path = self.price_path(profile);
         let Some(body) = self.read_bytes(&path, MAX_PRICE_BYTES)? else {
             return Ok(PriceOverrides::fresh(
                 profile.kind,
@@ -564,9 +625,19 @@ impl Cache {
         }
         Ok(data)
     }
+    fn effective_prices(&self, profile: &Profile) -> Result<BTreeMap<String, Pricing>> {
+        let mut prices = Self::at(&self.root).load_prices(profile)?.models;
+        if self.connection.is_some() {
+            for (model, mut price) in self.load_prices(profile)?.models {
+                price.origin = PriceOrigin::ConnectionOverride;
+                prices.insert(model, price);
+            }
+        }
+        Ok(prices)
+    }
     pub fn price(&self, profile: &Profile, model: &str) -> Result<Option<Pricing>> {
         validate_model(model)?;
-        Ok(self.load_prices(profile)?.models.get(model).cloned())
+        Ok(self.effective_prices(profile)?.remove(model))
     }
     pub fn set_price(&self, profile: &Profile, model: &str, mut price: Pricing) -> Result<()> {
         validate_model(model)?;
@@ -592,7 +663,7 @@ impl Cache {
         profile: &Profile,
         change: impl FnOnce(&mut PriceOverrides) -> Result<()>,
     ) -> Result<()> {
-        let path = self.path(profile, "prices.json");
+        let path = self.price_path(profile);
         aw_platform::ensure_private_dir(&self.root)?;
         let lock = aw_platform::open_user_metadata_lock(&path.with_extension("prices.lock"))?;
         lock.lock_exclusive()?;
@@ -613,6 +684,23 @@ impl Cache {
         self.write(&path, &data)?;
         drop(lock);
         Ok(())
+    }
+}
+
+/// Configured IDs only, independent of cache location, prices and credentials.
+pub(crate) fn manual_models(profile: &Profile) -> Result<Vec<String>> {
+    profile.validate()?;
+    Ok(configured_ids(profile))
+}
+
+fn configured_ids(profile: &Profile) -> Vec<String> {
+    match profile.catalog_override() {
+        Some(ids) => ids
+            .iter()
+            .filter(|id| profile.model_allowed(id))
+            .cloned()
+            .collect(),
+        None => profile.effective_models().into_iter().collect(),
     }
 }
 
@@ -661,17 +749,63 @@ fn bundled_reference(profile: &Profile) -> Vec<ModelInfo> {
     };
     models
         .iter()
+        .filter(|(id, ..)| profile.model_allowed(id))
         .map(|(id, context, output, thinking)| {
             let mut info = ModelInfo::configured((*id).into());
             info.origin = ModelOrigin::BundledReference;
             info.reference_as_of = Some("2026-10-09".into());
             info.context_tokens = *context;
-            info.input_tokens = *context;
             info.output_tokens = *output;
             info.supports_thinking = *thinking;
             info
         })
         .collect()
+}
+
+/// Keep the original observation, the locally enforceable contract and the
+/// combined display projection distinct. Only the local contract feeds dispatch.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelView {
+    pub info: ModelInfo,
+    pub local: ModelContract,
+    pub projected: Capabilities,
+    pub policy_sources: Vec<PolicySource>,
+    pub pricing: Option<Pricing>,
+}
+
+impl ModelView {
+    pub fn new(profile: &Profile, info: ModelInfo, price: Option<Pricing>) -> Result<Self> {
+        info.validate()?;
+        if profile.discovery_mode() == DiscoveryMode::Manual
+            && matches!(
+                info.origin,
+                ModelOrigin::BundledReference | ModelOrigin::ProviderDiscovery
+            )
+        {
+            return Err(Error::Denied(
+                "manual discovery disables model observations",
+            ));
+        }
+        let local = profile.resolve_model(&info.id)?;
+        let projected = profile.project_capabilities(&info.id, info.observed_capabilities());
+        let policy_sources = profile.policy_sources(&info.id);
+        let pricing = price.or_else(|| info.token_pricing());
+        Ok(Self {
+            info,
+            local,
+            projected,
+            policy_sources,
+            pricing,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelDetail {
+    #[serde(flatten)]
+    pub model: ModelView,
+    pub fetched_at: Option<u64>,
+    pub fresh: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -680,85 +814,198 @@ pub struct View {
     pub endpoint: String,
     pub fetched_at: Option<u64>,
     pub fresh: bool,
-    pub models: Vec<ModelInfo>,
+    pub models: Vec<ModelView>,
 }
 impl View {
-    pub fn merge(
+    fn merge(
         profile: &Profile,
-        snapshot: Option<&CatalogSnapshot>,
+        snapshot: Option<CatalogSnapshot>,
         prices: &BTreeMap<String, Pricing>,
         now: u64,
     ) -> Result<Self> {
         let mut models = BTreeMap::<String, ModelInfo>::new();
-        for info in bundled_reference(profile) {
-            models.insert(info.id.clone(), info);
+        let observations = profile.discovery_mode() != DiscoveryMode::Manual;
+        let snapshot = snapshot.filter(|_| observations);
+        if observations {
+            for info in bundled_reference(profile) {
+                models.insert(info.id.clone(), info);
+            }
         }
-        for id in profile.effective_models() {
+        for id in configured_ids(profile) {
             models
                 .entry(id.clone())
                 .or_insert_with(|| ModelInfo::configured(id));
         }
+        let fetched_at = snapshot.as_ref().map(|s| s.fetched_at);
+        let fresh = snapshot.as_ref().is_some_and(|s| s.fresh(now));
         if let Some(s) = snapshot {
-            for item in &s.models {
-                item.validate()?;
-                models.insert(item.id.clone(), item.clone());
+            for item in s.models {
+                models.insert(item.id.clone(), item);
             }
         }
-        if !profile.supports_tools() {
-            for model in models.values_mut() {
-                model.supports_tools = Some(false);
-            }
-        }
-        // A local override is descriptive only; never makes a model available
-        // to an account, and never grants permission to run a discovered ID.
-        for (id, price) in prices {
-            if let Some(item) = models.get_mut(id) {
-                item.pricing = Some(price.clone());
-            }
-        }
+        let models = models
+            .into_values()
+            .map(|info| {
+                let price = prices.get(&info.id).cloned();
+                ModelView::new(profile, info, price)
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
             provider: profile.kind.label().into(),
             endpoint: profile.base_url.clone(),
-            fetched_at: snapshot.map(|s| s.fetched_at),
-            fresh: snapshot.is_some_and(|s| s.fresh(now)),
-            models: models.into_values().collect(),
+            fetched_at,
+            fresh,
+            models,
         })
     }
 }
+/// A private, preselected verifier; never part of an exported quote.
+#[derive(Clone)]
+pub(crate) struct PinnedQuote {
+    quote: crate::metering::Quote,
+    destination: String,
+    salt: [u8; 32],
+    tag: String,
+}
+
+impl PinnedQuote {
+    pub(crate) fn for_request(
+        &self,
+        destination: &str,
+        key: Option<&str>,
+    ) -> Option<crate::metering::Quote> {
+        let same = self.destination == destination
+            && self.tag == salted_tag(&self.salt, key.unwrap_or_default().as_bytes());
+        same.then(|| self.quote.clone())
+    }
+}
+
 impl Cache {
+    /// Select a whole rate card. Do not fill gaps in an override from a
+    /// different source or claim that a price-only entry is an available model.
+    pub fn quote(&self, profile: &Profile, model: &str) -> Result<Option<crate::metering::Quote>> {
+        Ok(self.pinned_quote(profile, model)?.map(|p| p.quote))
+    }
+
+    pub(crate) fn pinned_quote(
+        &self,
+        profile: &Profile,
+        model: &str,
+    ) -> Result<Option<PinnedQuote>> {
+        use crate::metering::Quote;
+        validate_model(model)?;
+        let destination = crate::config::destination_fingerprint(profile)?;
+        let shared = Self::at(&self.root);
+        for source in self
+            .connection
+            .as_ref()
+            .map(|_| self)
+            .into_iter()
+            .chain([&shared])
+        {
+            let mut layer = source.load_prices(profile)?;
+            if let Some(rate) = layer.models.remove(model) {
+                let origin = if source.connection.is_some() {
+                    PriceOrigin::ConnectionOverride
+                } else {
+                    PriceOrigin::UserOverride
+                };
+                return Ok(Some(PinnedQuote {
+                    quote: Quote {
+                        model: model.into(),
+                        origin,
+                        observed_at: None,
+                        tariff: (&rate).into(),
+                    },
+                    destination,
+                    salt: decode_salt(&layer.salt_hex)?,
+                    tag: layer.credential_tag,
+                }));
+            }
+        }
+        if !profile.model_allowed(model) {
+            return Ok(None);
+        }
+        let Some(snapshot) = self.load(profile)? else {
+            return Ok(None);
+        };
+        let Some(tariff) = snapshot
+            .models
+            .into_iter()
+            .find(|m| m.id == model)
+            .and_then(|m| m.facets.tariff)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PinnedQuote {
+            quote: Quote {
+                model: model.into(),
+                origin: PriceOrigin::ProviderReported,
+                observed_at: Some(snapshot.fetched_at),
+                tariff,
+            },
+            destination,
+            salt: decode_salt(&snapshot.salt_hex)?,
+            tag: snapshot.credential_tag,
+        }))
+    }
+
     pub fn view(&self, profile: &Profile) -> Result<View> {
         let snapshot = self.load(profile)?;
-        let prices = self.load_prices(profile)?.models;
-        View::merge(profile, snapshot.as_ref(), &prices, now()?)
+        let prices = self.effective_prices(profile)?;
+        View::merge(profile, snapshot, &prices, now()?)
+    }
+    /// Offline only. Freshness pertains to this observation, not a bundled
+    /// reference, a local override or some other model in the same listing.
+    pub fn detail(&self, profile: &Profile, id: &str) -> Result<Option<ModelDetail>> {
+        validate_model(id)?;
+        if !profile.model_allowed(id) {
+            return Ok(None);
+        }
+        let view = self.view(profile)?;
+        Ok(view
+            .models
+            .into_iter()
+            .find(|m| m.info.id == id)
+            .map(|model| {
+                let fetched_at = view
+                    .fetched_at
+                    .filter(|_| model.info.origin == ModelOrigin::ProviderDiscovery);
+                ModelDetail {
+                    model,
+                    fetched_at,
+                    fresh: fetched_at.map(|_| view.fresh),
+                }
+            }))
+    }
+
+    async fn refresh_snapshot(&self, profile: &Profile) -> Result<CatalogSnapshot> {
+        crate::discovery::require_online(profile)?;
+        let secret = credential(profile)?;
+        let models = crate::discovery::fetch_catalog_raw(profile, &secret).await?;
+        self.store_with_selected_key(profile, models, now()?, &secret)
     }
     pub async fn refresh(&self, profile: &Profile) -> Result<View> {
-        if profile.adapter().catalog == crate::config::CatalogRoute::Manual {
-            return Err(Error::Unavailable("configure deployment names explicitly"));
-        }
-        let secret = credential(profile)?;
-        let models = crate::discovery::fetch_catalog(profile, &secret).await?;
-        let saved = self.store_with_selected_key(profile, models, now()?, &secret)?;
+        let saved = self.refresh_snapshot(profile).await?;
         View::merge(
             profile,
-            Some(&saved),
-            &self.load_prices(profile)?.models,
+            Some(saved),
+            &self.effective_prices(profile)?,
             now()?,
         )
     }
     pub async fn for_setup(&self, profile: &Profile) -> Result<Vec<String>> {
-        // A first-run model picker must suggest provider-reported candidates,
-        // not bundled reference IDs the selected account may lack.
-        let models = match self.load(profile)? {
-            Some(snapshot) if snapshot.fresh(now()?) => snapshot.models,
-            _ => self
-                .refresh(profile)
-                .await?
-                .models
-                .into_iter()
-                .filter(|item| item.origin == ModelOrigin::ProviderDiscovery)
-                .collect(),
+        let mode = profile.discovery_mode();
+        if mode == DiscoveryMode::Manual {
+            return manual_models(profile);
+        }
+        // Never suggest stale observations or bundled IDs as account models.
+        let snapshot = match self.load(profile)? {
+            Some(snapshot) if snapshot.fresh(now()?) => snapshot,
+            _ if mode == DiscoveryMode::Cached => return Ok(Vec::new()),
+            _ => self.refresh_snapshot(profile).await?,
         };
-        Ok(models.into_iter().map(|item| item.id).collect())
+        Ok(snapshot.models.into_iter().map(|item| item.id).collect())
     }
 }
 
@@ -786,7 +1033,7 @@ mod tests {
         std::env::remove_var(ENV);
         let offline = cache.view(&p).unwrap();
         assert_eq!(offline.models.len(), 1);
-        assert_eq!(offline.models[0].id, "gemini-test");
+        assert_eq!(offline.models[0].info.id, "gemini-test");
         assert!(
             !root.exists(),
             "listing on a cache miss must not create files"
@@ -800,7 +1047,7 @@ mod tests {
         let saved = cache.store(&p, vec![item.clone()], at).unwrap();
         assert!(saved.fresh(at));
         assert!(!saved.fresh(at + CACHE_TTL_SECS + 1));
-        let stored = std::fs::read_to_string(cache.path(&p, "models.json")).unwrap();
+        let stored = std::fs::read_to_string(cache.path(&p, "models-v2.json")).unwrap();
         for forbidden in ["PRIVATE-FIXTURE-KEY-1", "GEMINI_API_KEY"] {
             assert!(
                 !stored.contains(forbidden),
@@ -808,7 +1055,7 @@ mod tests {
             );
         }
         assert_eq!(
-            cache.view(&p).unwrap().models[0].input_tokens,
+            cache.view(&p).unwrap().models[0].info.input_tokens,
             Some(1_000_000)
         );
         std::env::set_var(ENV, "PRIVATE-FIXTURE-KEY-2");
@@ -818,7 +1065,7 @@ mod tests {
         );
         let changed = cache.view(&p).unwrap();
         assert_eq!(changed.models.len(), 1);
-        assert_eq!(changed.models[0].input_tokens, None);
+        assert_eq!(changed.models[0].info.input_tokens, None);
         std::env::remove_var(ENV);
         assert!(cache.load(&p).unwrap().is_none());
         std::env::set_var(ENV, "PRIVATE-FIXTURE-KEY-1");
@@ -843,7 +1090,7 @@ mod tests {
         assert!(bundled
             .models
             .iter()
-            .any(|m| m.origin == ModelOrigin::BundledReference));
+            .any(|m| m.info.origin == ModelOrigin::BundledReference));
         let discovered = ModelInfo {
             origin: ModelOrigin::ProviderDiscovery,
             ..ModelInfo::configured("claude-account-specific".into())
@@ -853,6 +1100,117 @@ mod tests {
             .unwrap();
         let first_run = cache.for_setup(&profile).await.unwrap();
         assert_eq!(first_run, vec!["claude-account-specific"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_reprojects_one_snapshot_and_manual_catalog_replaces_all_sources() {
+        use crate::config::ModelPolicy;
+        let root = temp_dir("scope");
+        let cache = Cache::at(&root);
+        let mut profile =
+            Profile::for_endpoint(ProviderKind::Anthropic, "https://api.anthropic.com/v1");
+        profile.policy = ModelPolicy {
+            discovery: Some(DiscoveryMode::Cached),
+            include: Some(vec!["first".into()]),
+            ..Default::default()
+        };
+        let observed = |id: &str| ModelInfo {
+            origin: ModelOrigin::ProviderDiscovery,
+            context_tokens: Some(4096),
+            ..ModelInfo::configured(id.into())
+        };
+        let models = vec![observed("first"), observed("second")];
+        let saved = cache.store(&profile, models, now().unwrap()).unwrap();
+        assert_eq!(saved.models, [observed("first")]);
+
+        profile.policy.include = Some(vec!["second".into()]);
+        profile.policy.defaults.capabilities.context_tokens = Some(8192);
+        assert_eq!(cache.for_setup(&profile).await.unwrap(), ["second"]);
+        assert!(cache.detail(&profile, "first").unwrap().is_none());
+        let view = cache.view(&profile).unwrap();
+        assert_eq!(view.models.len(), 1);
+        assert_eq!(view.models[0].info, observed("second"));
+        assert_eq!(view.models[0].projected.context_tokens, Some(8192));
+        assert_eq!(view.models[0].policy_sources, [PolicySource::Provider]);
+
+        profile.model = Some("configured".into());
+        profile.policy = ModelPolicy {
+            catalog: Some(vec!["second".into(), "hidden".into()]),
+            exclude: vec!["hidden".into()],
+            ..Default::default()
+        };
+        assert!(cache.load(&profile).unwrap().is_none());
+        assert_eq!(cache.for_setup(&profile).await.unwrap(), ["second"]);
+        let manual = cache.view(&profile).unwrap();
+        assert_eq!(manual.models.len(), 1);
+        assert_eq!(
+            manual.models[0].info,
+            ModelInfo::configured("second".into())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metered_attempt_keeps_its_original_rate_and_accepts_one_matching_late_charge() {
+        use crate::metering::{Breakdown, Charge, CreditPolicy, Currency, Gap, Meter};
+        let root = temp_dir("pin");
+        let cache = Cache::at(&root).for_connection("lab").unwrap();
+        let profile = crate::config::builtins().remove("llama").unwrap();
+        let mut price = Pricing {
+            input_micro_usd_per_mtok: 1_000_000,
+            output_micro_usd_per_mtok: 2_000_000,
+            cache_read_micro_usd_per_mtok: None,
+            cache_write_micro_usd_per_mtok: None,
+            origin: PriceOrigin::ConnectionOverride,
+        };
+        cache.set_price(&profile, "m", price.clone()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let meter = Meter::new("lab", move |attempt| tx.send(attempt).unwrap())
+            .unwrap()
+            .with_rates(&cache, &profile, "m")
+            .unwrap();
+        let mut pending = meter.begin(&profile, "m", None, None);
+        price.input_micro_usd_per_mtok = 0;
+        cache.set_price(&profile, "m", price).unwrap();
+        let usage = Breakdown::from_disjoint_tokens(1, 1, 0, 0, 0, 0).unwrap();
+        pending.terminal(&usage.totals);
+        drop(pending);
+        let mut report = rx.try_recv().unwrap();
+        assert_eq!(report.estimate().estimated_micro_usd(), Some(3));
+        assert_eq!(
+            report.quote.as_ref().unwrap().origin,
+            PriceOrigin::ConnectionOverride
+        );
+        assert!(report.compare(CreditPolicy::UsdOnly).is_none());
+        let late = Charge::parse(Currency::Usd, "0.000003000001").unwrap();
+        report.record_charge(report.id, late).unwrap();
+        assert_eq!(
+            report
+                .compare(CreditPolicy::UsdOnly)
+                .unwrap()
+                .reported_minus_estimated_pico_usd,
+            1
+        );
+        assert!(report
+            .record_charge(report.id, Charge::parse(Currency::Usd, "0").unwrap())
+            .is_err());
+        assert_eq!(report.observation.reported_charge, Some(late));
+        report.observation.reported_model = Some("other".into());
+        assert!(report.estimate().gaps.contains(&Gap::DifferentModel));
+        assert!(report.compare(CreditPolicy::UsdOnly).is_none());
+        drop(meter.begin(&profile, "m", None, Some("different-key")));
+        let unconfirmed = rx.try_recv().unwrap();
+        assert!(
+            unconfirmed.quote.is_none()
+                && unconfirmed
+                    .estimate()
+                    .gaps
+                    .contains(&Gap::UnconfirmedStream)
+        );
+        assert!(!serde_json::to_string(&unconfirmed)
+            .unwrap()
+            .contains("different-key"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -880,6 +1238,18 @@ mod tests {
         b.join().unwrap();
         assert_eq!(cache.price(&p, "alpha").unwrap(), Some(price.clone()));
         assert_eq!(cache.price(&p, "beta").unwrap(), Some(price.clone()));
+        let lab = cache.clone().for_connection("lab").unwrap();
+        let home = cache.clone().for_connection("home").unwrap();
+        let mut discount = price.clone();
+        discount.input_micro_usd_per_mtok = 0;
+        discount.cache_read_micro_usd_per_mtok = None;
+        lab.set_price(&p, "alpha", discount.clone()).unwrap();
+        discount.origin = PriceOrigin::ConnectionOverride;
+        assert_eq!(lab.price(&p, "alpha").unwrap(), Some(discount));
+        assert_eq!(home.price(&p, "alpha").unwrap(), Some(price.clone()));
+        assert_eq!(cache.price(&p, "alpha").unwrap(), Some(price.clone()));
+        lab.remove_price(&p, "alpha").unwrap();
+        assert_eq!(lab.price(&p, "alpha").unwrap(), Some(price.clone()));
         assert_eq!(price.estimate_micro_usd(1000, 1000), Some(21_250));
         assert_eq!(
             price.estimate_with_cache_micro_usd(1000, 1000, 1000, 0),
@@ -915,11 +1285,14 @@ mod tests {
     fn bundled_reference_is_descriptive_not_auto_selected_or_cross_host_available() {
         let mut p = crate::config::builtins().remove("anthropic").unwrap();
         let catalog = View::merge(&p, None, &BTreeMap::new(), 1).unwrap();
-        assert!(catalog.models.iter().any(|m| m.id == "claude-sonnet-5-5"
-            && m.context_tokens == Some(1_000_000)
-            && m.origin == ModelOrigin::BundledReference
-            && m.reference_as_of.as_deref() == Some("2026-10-09")
-            && m.pricing.is_none()));
+        assert!(catalog
+            .models
+            .iter()
+            .any(|m| m.info.id == "claude-sonnet-5-5"
+                && m.projected.context_tokens == Some(1_000_000)
+                && m.info.origin == ModelOrigin::BundledReference
+                && m.info.reference_as_of.as_deref() == Some("2026-10-09")
+                && m.pricing.is_none()));
         assert_eq!(p.model, None, "reference catalog must not select a model");
         p.base_url = "https://custom-provider.example/v1".into();
         assert!(
@@ -933,7 +1306,7 @@ mod tests {
         local.model = Some("my-model".into());
         let catalog = View::merge(&local, None, &BTreeMap::new(), 1).unwrap();
         assert_eq!(catalog.models.len(), 1);
-        assert_eq!(catalog.models[0].origin, ModelOrigin::Configured);
+        assert_eq!(catalog.models[0].info.origin, ModelOrigin::Configured);
         assert_eq!(catalog.models[0].pricing, None);
     }
 

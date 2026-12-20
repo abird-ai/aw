@@ -15,7 +15,7 @@ pub use aw_agent_core::limits::{
     MAX_ATTEMPTS, MAX_CONTEXT_BYTES, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     /// OpenAI-compatible Chat Completions wire protocol.
@@ -63,10 +63,59 @@ pub enum TokenField {
     MaxCompletionTokens,
 }
 
+/// Local harness preferences for this connection, never an effect grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompactMethod {
+    Off,
+    Recent,
+    Summary,
+    InBand,
+}
+
+impl CompactMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Recent => "recent",
+            Self::Summary => "summary",
+            Self::InBand => "in-band",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionDefaults {
+    pub method: Option<CompactMethod>,
+    pub keep_recent: Option<usize>,
+    pub compact_threshold: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "ModelPolicy::empty")]
+    pub policy: ModelPolicy,
+    #[serde(skip)]
+    pub(crate) bound: policy::Bound,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionDefaults>,
     pub kind: ProviderKind,
+    /// If omitted, use the exact preset's recipe or the API default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<Dialect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<GenerationOptions>,
+    /// Whole native option sets, never arbitrary provider JSON.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_options: BTreeMap<String, GenerationOptions>,
+    /// Connection-wide constraints. They never grant access to a model.
+    #[serde(default, skip_serializing_if = "Capabilities::empty")]
+    pub capabilities: Capabilities,
+    /// Exact provider model IDs; independent of the account allow-list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_capabilities: BTreeMap<String, Capabilities>,
     /// OpenAI-compatible API prefix (often /v1); Ollama server root (no /api/chat).
     pub base_url: String,
     pub model: Option<String>,
@@ -90,8 +139,8 @@ pub struct Profile {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     /// Provider-neutral reasoning effort for compatible OpenAI-style APIs.
-    /// "instant" is serialized as the API's "none" effort. Unsupported
-    /// providers may conservatively collapse non-instant effort to think=true.
+    /// "instant" requests thinking off; native adapters validate the
+    /// supported levels and translate the switch rather than guessing.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Ollama compatibility switch retained for profiles that explicitly use
@@ -449,6 +498,7 @@ impl Default for UiConfig {
 #[derive(Debug, Clone)]
 pub struct ProfileUpdate {
     pub name: String,
+    pub dialect: Option<Dialect>,
     pub kind: ProviderKind,
     pub base_url: String,
     pub default_model: Option<String>,
@@ -482,6 +532,11 @@ pub struct ProjectResourceTrust {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    #[serde(default, skip_serializing_if = "ModelPolicies::empty")]
+    pub model_policy: ModelPolicies,
+    /// Host-selected and never read from, or written back to, TOML.
+    #[serde(skip)]
+    pub model_scope: ModelScope,
     pub default_profile: Option<String>,
     pub system_prompt: Option<String>,
     /// Stable per-installation host identity used by the supported ChatGPT
@@ -535,11 +590,22 @@ pub fn destination_fingerprint(profile: &Profile) -> Result<String> {
     ))
 }
 
+mod capabilities;
+mod options;
+mod policy;
 mod presets;
+pub use capabilities::Capabilities;
+pub use options::{
+    DeepseekEffort, GenerationOptions, ModelContract, OptionSource, RouterReasoning, Verbosity,
+};
+pub use policy::{
+    DiscoveryMode, ModelConstraints, ModelExplanation, ModelField, ModelLayer, ModelPolicies,
+    ModelPolicy, ModelScope, ModelSettings, OverrideScope, PersonalModels, PolicySource, Reset,
+};
 pub(crate) use presets::RequestHeaders;
 pub use presets::{
-    builtins, Adapter, CatalogRoute, ChatFormat, CredentialHeader, Preset, PromptFormat, Protocol,
-    SystemPrompt, ThinkingSignatures, ToolSupport, PRESETS,
+    builtins, Adapter, CatalogRoute, CredentialHeader, Dialect, EndpointPolicy, Preset,
+    PromptFormat, Protocol, ToolSupport, PRESETS,
 };
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -709,6 +775,7 @@ pub fn parse(text: &str, relative_to: Option<&Path>) -> Result<FileConfig> {
             "invalid TOML or unknown configuration field; see examples/config.toml".into(),
         )
     })?;
+    cfg.model_policy.validate()?;
     for (name, p) in &mut cfg.profiles {
         validate_profile_name(name)?;
         if let (Some(base), Some(ca)) = (relative_to, &p.ca_file) {
@@ -818,6 +885,8 @@ impl UiConfig {
 impl Profile {
     pub fn validate(&self) -> Result<()> {
         self.endpoint()?;
+        self.validate_capabilities()?;
+
         if let Some(model) = &self.model {
             validate_model(model)?;
         }
@@ -870,57 +939,7 @@ impl Profile {
         if let Some(host_id) = &self.oauth_host_id {
             validate_oauth_host_id(host_id)?;
         }
-        if self.max_tokens == Some(0) {
-            return Err(Error::Config("max_tokens must be positive".into()));
-        }
-        if self
-            .temperature
-            .is_some_and(|v| !v.is_finite() || !(0.0..=2.0).contains(&v))
-        {
-            return Err(Error::Config(
-                "temperature must be finite and between 0 and 2".into(),
-            ));
-        }
-        if self.kind == ProviderKind::OpenaiText
-            && (self
-                .reasoning_effort
-                .is_some_and(|e| e != ReasoningEffort::Instant)
-                || self.temperature.is_some_and(|t| t != 0.0))
-        {
-            return Err(Error::Config(
-                "openai-text supports deterministic text generation without reasoning".into(),
-            ));
-        }
-        if self.kind != ProviderKind::Ollama && self.think.is_some() {
-            return Err(Error::Config(
-                "think is supported only by the native Ollama adapter".into(),
-            ));
-        }
-        if self.think.is_some() && self.reasoning_effort.is_some() {
-            return Err(Error::Config(
-                "configure either reasoning_effort or the legacy Ollama think flag, not both"
-                    .into(),
-            ));
-        }
-        if self.kind == ProviderKind::Gemini {
-            if let Some(effort) = self.reasoning_effort {
-                if matches!(effort, ReasoningEffort::Xhigh | ReasoningEffort::Max) {
-                    return Err(Error::Config(
-                        "Gemini supports only explicitly native low/medium/high thinking; xhigh/max have no exact equivalent".into(),
-                    ));
-                }
-            }
-        }
-        if self.kind == ProviderKind::Ollama
-            && self.reasoning_effort.is_some_and(|effort| {
-                !matches!(effort, ReasoningEffort::Instant | ReasoningEffort::High)
-            })
-        {
-            return Err(Error::Config(
-                "native Ollama reasoning is boolean; use reasoning_effort='instant' or 'high'"
-                    .into(),
-            ));
-        }
+        self.validate_options()?;
         Ok(())
     }
 
@@ -1071,6 +1090,7 @@ impl Profile {
         if let Some(model) = &self.model {
             out.insert(model.clone());
         }
+        out.retain(|id| self.model_allowed(id));
         out
     }
 }
@@ -1089,8 +1109,32 @@ pub fn apply_profile_update(
         .profiles
         .get(&update.name)
         .filter(|p| p.kind == update.kind && p.base_url == update.base_url);
-    let profile = Profile {
+    let dialect = update
+        .dialect
+        .or_else(|| {
+            current
+                .profiles
+                .get(&update.name)
+                .filter(|p| p.kind == update.kind)
+                .map(|p| p.adapter().dialect)
+        })
+        .unwrap_or_else(|| Preset::default_dialect(update.kind, &update.base_url));
+    // An API-compatible edit must not silently discard explicit controls.
+    // Revalidate them for the new dialect or refuse the edit.
+    let mut profile = Profile {
+        policy: retained.map(|p| p.policy.clone()).unwrap_or_default(),
+        bound: Default::default(),
         kind: update.kind,
+        dialect: Some(dialect),
+        compaction: retained.and_then(|p| p.compaction),
+        options: retained.and_then(|p| p.options),
+        model_options: retained
+            .map(|p| p.model_options.clone())
+            .unwrap_or_default(),
+        capabilities: retained.map(|p| p.capabilities).unwrap_or_default(),
+        model_capabilities: retained
+            .map(|p| p.model_capabilities.clone())
+            .unwrap_or_default(),
         base_url: update.base_url,
         model: update
             .default_model
@@ -1126,6 +1170,8 @@ pub fn apply_profile_update(
     }
     let mut next = current.clone();
     next.profiles.insert(update.name.clone(), profile.clone());
+    next.bind_model_policy(&update.name, &mut profile);
+    profile.validate()?;
     if update.make_default {
         next.default_profile = Some(update.name);
     }
@@ -1290,7 +1336,13 @@ pub fn save_changes(
     before: &FileConfig,
     after: &FileConfig,
 ) -> Result<FileConfig> {
-    let (committed, ()) = mutate(path, |current| {
+    let (mut committed, ()) = mutate(path, |current| {
+        apply_changed_value(
+            &mut current.model_policy,
+            &before.model_policy,
+            &after.model_policy,
+            "model policy changed concurrently; reload and retry",
+        )?;
         apply_changed_value(
             &mut current.default_profile,
             &before.default_profile,
@@ -1424,6 +1476,7 @@ pub fn save_changes(
         )?;
         Ok(())
     })?;
+    committed.model_scope = after.model_scope.clone();
     Ok(committed)
 }
 
@@ -1827,6 +1880,7 @@ status_lines=[{region='below-composer',items=['branch']}]
     fn profile_update_is_secret_free_validated_and_can_be_default() {
         let current = FileConfig::default();
         let mut update = ProfileUpdate {
+            dialect: None,
             name: "cloud".into(),
             kind: ProviderKind::Ollama,
             base_url: "https://ollama.com".into(),
@@ -1864,6 +1918,7 @@ status_lines=[{region='below-composer',items=['branch']}]
         assert!(apply_profile_update(
             &current,
             ProfileUpdate {
+                dialect: None,
                 name: "bad".into(),
                 kind: ProviderKind::Openai,
                 base_url: "https://api.openai.com/v1".into(),

@@ -1,0 +1,154 @@
+use super::*;
+use crate::catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff};
+
+#[test]
+fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
+    let mut quote = Quote {
+        model: "m".into(),
+        origin: PriceOrigin::ProviderReported,
+        observed_at: Some(0),
+        tariff: ReportedTariff::default(),
+    };
+    for (unit, usd) in [
+        (InputToken, "0.000001"),
+        (OutputToken, "0.000001"),
+        (CacheReadToken, "0"),
+        (AudioInputToken, "0.000002"),
+        (CachedAudioInputToken, "0.000003"),
+    ] {
+        quote
+            .tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd(usd.into()));
+    }
+    let mut usage = Breakdown::from_disjoint_tokens(10, 2, 4, 0, 0, 1).unwrap();
+    usage.audio_input = Some(5);
+    let price = |usage: &Breakdown| estimate(Some(&quote), usage, Some(0));
+    let unknown = price(&usage);
+    assert!(unknown.gaps.contains(&Gap::AmbiguousOverlap));
+    assert!(unknown.subtotal_pico_usd.is_none());
+    usage.cached_audio = Some(2);
+    let partial = price(&usage);
+    assert_eq!(partial.lines[&InputToken].quantity, 7);
+    assert_eq!(partial.lines[&CacheReadToken].quantity, 2);
+    assert_eq!(partial.lines[&AudioInputToken].quantity, 3);
+    assert_eq!(partial.lines[&CachedAudioInputToken].quantity, 2);
+    assert!(partial.gaps.contains(&Gap::MissingRate(ReasoningToken)));
+    assert_eq!(partial.subtotal_pico_usd, Some(21_000_000));
+    assert_eq!(partial.estimated_micro_usd(), None);
+    usage.reasoning = Some(4);
+    assert!(price(&usage).gaps.contains(&Gap::InconsistentCounters));
+
+    let mut unknown_cache = Breakdown::from_disjoint_tokens(10, 2, 0, 0, 0, 0).unwrap();
+    unknown_cache.cache_read = None;
+    let partial = price(&unknown_cache);
+    assert!(partial.gaps.contains(&Gap::MissingDetail(CacheReadToken)));
+    assert!(!partial.lines.contains_key(&InputToken));
+    assert_eq!(partial.subtotal_pico_usd, Some(2_000_000));
+}
+
+#[test]
+fn contradictory_totals_do_not_discard_the_independent_charge() {
+    let raw = r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":5,
+        "cost":9999.000000000001,"is_byok":true,
+        "server_tool_use_details":{"tool_calls_requested":5,"tool_calls_executed":3,"web_search_requests":2}}}"#;
+    let mut obs = Observation {
+        router: true,
+        ..Default::default()
+    };
+    obs.openai(&serde_json::from_str(raw).unwrap(), raw, false);
+    assert!(obs.invalid_usage && obs.additional_work);
+    assert_eq!(obs.usage.web_searches, Some(2));
+    assert_eq!(obs.byok, Some(true));
+    let charge = obs.reported_charge.unwrap();
+    assert_eq!(charge.pico, 9_999_000_000_000_001);
+    let changed = r#"{"usage":{"cost":0}}"#;
+    obs.openai(&serde_json::from_str(changed).unwrap(), changed, false);
+    assert!(obs.invalid_charge);
+    assert_eq!(obs.reported_charge, Some(charge));
+}
+
+#[test]
+fn per_image_and_web_fees_require_quantities_not_token_counts() {
+    let mut tariff = ReportedTariff::default();
+    for (unit, usd) in [
+        (InputToken, "0"),
+        (OutputToken, "0"),
+        (ImageInput, "0.01"),
+        (WebSearch, "0.02"),
+    ] {
+        tariff.per_unit.insert(unit, ReportedRate::Usd(usd.into()));
+    }
+    let mut usage = Breakdown::from_disjoint_tokens(12, 3, 0, 0, 0, 0).unwrap();
+    usage.input_images = Some(2);
+    usage.web_searches = None;
+    let partial = tariff.estimate(&usage, None);
+    assert!(partial.gaps.contains(&Gap::MissingDetail(WebSearch)));
+    assert_eq!(partial.subtotal_pico_usd, Some(20_000_000_000));
+    usage.web_searches = Some(1);
+    assert_eq!(
+        tariff.estimate(&usage, None).estimated_micro_usd(),
+        Some(40_000)
+    );
+    tariff
+        .per_unit
+        .insert(ImageToken, ReportedRate::Usd("0.001".into()));
+    assert!(tariff
+        .estimate(&usage, None)
+        .gaps
+        .contains(&Gap::AmbiguousOverlap));
+}
+
+#[test]
+fn precision_dynamic_rates_and_zero_cost_are_distinct() {
+    let mut quote = Quote {
+        model: "test".into(),
+        origin: PriceOrigin::ProviderReported,
+        observed_at: Some(0),
+        tariff: ReportedTariff::default(),
+    };
+    let usage = Breakdown::from_disjoint_tokens(1, 1, 0, 0, 0, 0).unwrap();
+    for unit in [InputToken, OutputToken] {
+        quote
+            .tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.00000025".into()));
+    }
+    let full = estimate(Some(&quote), &usage, Some(1));
+    assert_eq!(
+        full.estimated_micro_usd(),
+        Some(1),
+        "round the sum, not each term"
+    );
+    let free = Charge::parse(Currency::OpenRouterCredits, "0").unwrap();
+    assert!(full.compare(free, CreditPolicy::UsdOnly).is_none());
+    assert_eq!(
+        full.compare(free, CreditPolicy::AtUsdParity)
+            .unwrap()
+            .reported_minus_estimated_pico_usd,
+        -500_000
+    );
+    assert!(Charge::parse(Currency::Usd, "0.0000000000001").is_err());
+    assert_eq!(
+        Charge::parse(Currency::Usd, "1.0000000000010")
+            .unwrap()
+            .pico,
+        1_000_000_000_001
+    );
+    for (rate, gap) in [
+        (ReportedRate::Dynamic, Gap::DynamicRate(InputToken)),
+        (
+            ReportedRate::Usd("1e-14".into()),
+            Gap::RatePrecision(InputToken),
+        ),
+        (
+            ReportedRate::Usd("18446744.073709551615".into()),
+            Gap::Overflow,
+        ),
+    ] {
+        quote.tariff.per_unit.insert(InputToken, rate);
+        let incomplete = estimate(Some(&quote), &usage, Some(1));
+        assert!(incomplete.gaps.contains(&gap));
+        assert!(incomplete.total_pico_usd().is_none());
+    }
+}

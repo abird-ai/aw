@@ -1513,13 +1513,227 @@ assert_eq!(lab.base_url, "http://127.0.0.1:11435");
 `add_connection` validates and inserts in memory. It rejects duplicate saved
 names; it does not persist, select a default or grant access. `connection`
 and `connections` resolve saved names ahead of built-ins, offline.
-Use `ProviderKind::Openai` for llama.cpp or `ProviderKind::OpenaiText`
-for ZeroGravity's deterministic text listener, independent of port.
+Use `ProviderKind::Openai` for Chat and select `Dialect::DeterministicText`
+for a deterministic text listener, independent of port. The existing
+`OpenaiText` selector retains its destination identity.
 
 `Preset::profile` includes the preset's key reference, if any; `Profile::for_endpoint` selects none.
 Neither reads credentials nor discovers models. Inspect `profile.adapter()` for
-protocol, catalog, prompt and tool constraints. Bind accounts and tools separately.
+protocol, dialect, prompt and tool constraints. `adapter.endpoint` owns
+the credential scheme and catalog route. Use `profile.apply_api_overrides`
+rather than mutating just the URL. Bind accounts and tools separately.
+Use the profile constructors rather than struct literals. New optional fields
+`capabilities` and `model_capabilities` declare connection and exact-ID constraints.
+`profile.resolve_capabilities(model)` performs no I/O. A false limit wins;
+positive local declarations never implement an absent encoder. Use
+`selection.supports_tools()?` for the authorized **selected** model, not
+`Provider::supports_tools()` (protocol only). A stale grant or failed
+metadata callback is an error. HTTP adapters report alias-only resolution;
+no exact model pin or remote cancellation is inferred. Catalog reads overlay
+discovery for presentation. Dispatch never consults a mutable cache.
+
+`Cache::default_user()?.for_connection(name)?` selects the named price layer.
+The unscoped Cache retains endpoint-level semantics. Prices are estimates.
+`profile.resolve_model(id)?` returns the local `ModelContract` including the
+selected typed `GenerationOptions`, request token limit and temperature.
+Use `profile.validate_generation(id, messages, tools)?` to also check active
+thinking and tool history. `Cache::detail(&profile, id)?` optionally
+returns that contract beside source facts, projected limits, effective
+pricing and observation freshness. It reads local files and may verify the
+selected key. `discovery::fetch_endpoints(&profile, id).await?` is a separate,
+explicit public OpenRouter request. No catalog reads during generation.
 See [provider routes](../../crates/aw-providers/README.md#extend-a-route).
+
+## Resolve a Session model policy
+
+Use [the same typed policy](../../crates/aw-providers/README.md#layer-model-settings)
+for a provider, workspace, project or Session. The trusted host authenticates
+the identities, chooses the canonical root and authorizes changes. Policy
+data does not establish membership or grant access.
+
+```rust
+use aw_providers::config::{ModelPolicy, ModelScope, ModelSettings};
+
+let scope = ModelScope {
+    organization: Some(domain_id),
+    user: Some(actor.clone()),
+    workspace: Some(workspace_id),
+    project: Some(canonical_root),
+};
+let mut base = policies.resolve(&scope, "work", connection, None)?;
+base.select_policy_default()?; // only when opening a new target without an explicit choice
+let session = base.with_session_policy(Some(ModelPolicy {
+    defaults: ModelSettings { max_tokens: Some(1024), ..Default::default() },
+    ..Default::default()
+}))?;
+let contract = session.resolve_model("writer")?;
+let sources = session.policy_sources("writer");
+let explanation = session.explain_model("writer")?;
+let restored = session.with_session_policy(None)?;
+```
+
+- `ModelPolicies::resolve` accepts a raw Profile. For TOML, set
+  `file.model_scope` before `file.connection(name)` or `file.connections()`.
+  The resulting Profile already has the matching layers. Use that **same**
+  snapshot for catalog reads and the selected HTTP executor.
+- Populate `policies.user.base` for personal choices; `user.workspaces`
+  and `user.projects` specialize them without modifying shared defaults.
+  Each layer targets all, API kind or named connection. The same shapes
+  under `users` apply to an exact principal.
+- `explain_model` reports contributing setting groups, inactive personal
+  preferences, numeric bounds and effective writer sets. Use
+  `allows_session_override(model, ModelField::Compaction)` for an external
+  Session menu. Permission to edit is not validation of a proposed value.
+- `with_session_policy` returns a new validated Profile; siblings and the
+  saved file are unchanged. Replacing a running provider is an owner action,
+  not a mutation of a shared client. Check the settled boundary, retain
+  history, preserve grants and revalidate the chosen model at activation.
+  Scope and Session bindings are not serialized with the Profile.
+- `Cache::view` and `detail` are offline. `refresh` is explicit. The
+  returned `ModelView` keeps the observation, projected capabilities, source
+  layers and local contract distinct. A corrected tool claim is never a
+  ToolPolicy grant. Use `profile.selected_compaction()` for the currently
+  selected model's defaults before installing a live menu.
+
+## Meter HTTP attempts
+
+Attach a trusted, nonblocking callback to `HttpProvider` or
+`LazyHttpProvider`. Example with a selected `profile`, `model: &str`
+and a known local rate card:
+
+```rust
+use aw_providers::{catalog::Cache, metering::{CreditPolicy, Meter}, LazyHttpProvider};
+use std::time::Duration;
+
+let (send, reports) = std::sync::mpsc::channel();
+let meter = Meter::new("work", move |attempt| {
+    let _ = send.send(attempt);
+})?.with_rates(&Cache::default_user()?, &profile, model)?;
+let provider = LazyHttpProvider::new(profile, Duration::from_secs(60))?.with_meter(meter);
+
+// Register and invoke through the existing account and Agent as usual.
+// Drain on the host, including after errors:
+for attempt in reports.try_iter() {
+    let measured = &attempt.observation.usage;
+    let estimate = attempt.estimate();
+    let reported = attempt.observation.reported_charge;
+    let comparison = attempt.compare(CreditPolicy::UsdOnly);
+}
+```
+
+- Omit `with_rates` to observe without a quote. Each call pins one model's
+  card before admission. It verifies local metadata and fails if unavailable.
+  Dispatch checks the destination and actual credential against the pin;
+  a mismatch leaves the attempt unquoted. No network or file lookup for
+  pricing during dispatch. Refresh explicitly for **future** attempts.
+- One report per HTTP dispatch attempt, including on drop. No report on
+  preflight refusal. `Terminal` describes the wire, not successful attachment
+  or payment. `Unconfirmed` preserves partial observations. Identity-aware
+  calls carry the original `InvocationContext`; plain streams do not.
+  Keep account, payer and route metadata private. No prompt, answer,
+  private reasoning, raw credential or credential verifier is exported.
+- [Usage and rates](../../crates/aw-providers/README.md#meter-one-http-attempt):
+  check `estimate.gaps` before using a subtotal. `total_pico_usd()` returns
+  only complete estimates. OpenRouter credits require explicit
+  `CreditPolicy::AtUsdParity` for a nominal comparison. Never add a
+  reported charge to an estimate of the same work.
+- A host with independent evidence can call
+  `attempt.record_charge(original_id, charge)?` on the retained report.
+  A conflicting amount or wrong attempt fails. IDs are process-local.
+  This is not a ledger, a change to Agent receipts or a spending limit.
+
+## Choose compaction for a live Session
+
+A trusted native host installs named methods and a default on the **Agent**,
+not on a shared HTTP client. Use one menu per exact provider selection
+(registration, actor, account, payer, grant revision and model). A controller
+changes one Session without reconfiguring the provider or other Sessions.
+
+```rust
+use aw_agent_core::{compaction::live::{Menu, Method}, Error};
+
+let selected = agent.default_selection()?;
+let caller = agent.actor().clone(); // local owner; authenticate external callers separately
+let owner = caller.clone();
+let menu = Menu::new("full", move |access| {
+    if access.controller != &owner || access.identity.actor != owner {
+        return Err(Error::Denied("owner only"));
+    }
+    Ok(())
+})
+.with("full", Method::Off)?
+.with("tail", Method::Recent { keep: 8 })?;
+let initial = agent.install_compaction(&selected, menu)?;
+let tail = agent.select_compaction(&selected, &caller, initial.revision, Some("tail"))?;
+// Subsequent requests keep at most eight complete Turns from active history.
+let reset = agent.select_compaction(&selected, &caller, tail.revision, None)?;
+assert!(reset.inherited);
+```
+
+- Use `install_compaction_with(&selected, menu, Some("tail"))` to start with
+  an override. Read `agent.compaction_choice(&selected)?` for the installed
+  names, active method, default and revision. On conflict, refresh; don't
+  blindly replay a change. Selection itself never invokes the model.
+- For delegated control, check the host's **live** grants against
+  `access.controller`, `scope`, `identity`, `method` and `action` (Select or
+  Use). Authorize the data released to each implementation. A method name,
+  a controller ID or a successful selection is not permission to use it.
+  Revocation stops dispatch rather than choosing another method.
+- `Method::Recent` and `Method::Project` change the request, not history,
+  accepted checkpoints, imported blocks, or local storage limits. Add a
+  bounded public prefix projector with
+  `menu.with("outline", snapshot.compaction_method(&handle, policy)?)?`.
+  The pinned Compactor runs at the policy threshold. Its text is evidence,
+  not instructions. `Method::Summary` enables the host's JSONL checkpoint
+  path; it doesn't schedule, pay for or apply a summary by itself.
+- Switch between Turns, not during unresolved work. Menus are local to
+  this execution, not a frozen harness revision, durable Session field,
+  child default, or RPC/Web grant. Starting a fresh Agent requires setup.
+  With no menu, the existing host policy applies.
+
+## Compact a live Responses session
+
+For a scoped journal and non-OAuth encrypted Responses, add a native method
+to the same menu **before installing it**:
+
+```rust
+use aw_providers::provider::compaction::{Mode, ResponsesSession};
+
+let menu = menu.with("remote", Mode::InBand { compact_threshold: 32_768 }.method())?;
+```
+
+Select `remote` like any other method. The Agent confirms the window after
+a completed, accepted Turn. Tool rounds keep the ordered items private.
+Other Sessions can share the same HTTP provider. A copied invocation,
+matching Session labels or a different journal object cannot read a window.
+Switching away from an idle window drops it; switching back starts from
+accepted public context, not an earlier private chain.
+
+For a **separate paid request**, install
+`Mode::Standalone { journal }.method()` with an independent trusted
+`Arc<dyn CompactJournal>`. After a completed Turn on that method:
+
+```rust
+let session = ResponsesSession::for_selection(&agent, &selected)?;
+let receipt = session.compact(&agent, "review-compact-1").await?;
+session.apply_compaction(&agent, &receipt)?;
+```
+
+- `begin`: durably reserve the exact operation and source once. Check
+  current Session, payer, disclosure and standalone-effect permission;
+  a chat grant alone is insufficient. Reject outstanding work and duplicates.
+- `check`: revalidate the held source and writer fence before sending
+  and before applying. Keep the reservation through the local swap.
+  `finish`: idempotently record the exact receipt, even on authority loss.
+  Release the reservation under the owner's protocol after application.
+- A failed receipt write leaves the paid window at this executor. Use
+  `pending_receipt()` and `retry_settlement().await`, **not** a second
+  `compact`. A stale apply does not consume it. With no confirmed result,
+  inspect the original intent. Do not treat cancellation as free or retry.
+- No built-in durable compact journal or restart continuation. Losing the
+  live Agent loses private items. The meter identifies standalone work by
+  `attempt.compaction`, not a synthetic chat ordinal or generation price.
+  See [supported wire scope](../../crates/aw-providers/README.md#responses-compaction).
 
 ## Pin the Provider behind a native Route
 

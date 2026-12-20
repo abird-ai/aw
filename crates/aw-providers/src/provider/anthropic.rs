@@ -2,7 +2,7 @@
 //! tool-use/result pairing and opaque same-model thinking continuation.
 //! No durable/private history exports, independent Agent loop or hidden retries.
 use crate::{
-    config::{Profile, Protocol, ThinkingSignatures},
+    config::{Dialect, Profile},
     Error, Message, Result,
 };
 use aw_agent_core::{
@@ -62,7 +62,7 @@ fn append(out: &mut String, part: &str, cap: usize) -> Result<()> {
 }
 
 fn requires_signature(profile: &Profile) -> bool {
-    profile.adapter().protocol != Protocol::Messages(ThinkingSignatures::Optional)
+    profile.adapter().dialect != Dialect::OptionalSignatures
 }
 
 /// Opaque provider-private blocks are re-included ONLY within an active, same
@@ -135,11 +135,19 @@ fn private_blocks(message: &Message, model: &str, profile: &Profile) -> Result<V
 
 #[cfg(test)]
 fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]) -> Result<Value> {
-    body_with_parts(profile, messages, model, tools, None)
+    body_with_parts(
+        profile,
+        profile.resolve_model(model)?,
+        messages,
+        model,
+        tools,
+        None,
+    )
 }
 
 pub(super) fn body_with_parts(
     profile: &Profile,
+    contract: super::ModelContract,
     messages: &[Message],
     model: &str,
     tools: &[ToolSpec],
@@ -210,14 +218,14 @@ pub(super) fn body_with_parts(
     }
     let mut body = json!({
         "model": model,
-        "max_tokens": profile.max_tokens.unwrap_or(4096),
+        "max_tokens": contract.max_tokens,
         "stream": true
     });
     body["messages"] = Value::Array(requests);
     if !system.is_empty() {
         body["system"] = json!(system.join("\n\n"));
     }
-    if let Some(effort) = profile.reasoning_effort {
+    if let Some(effort) = contract.reasoning_effort {
         if effort == crate::config::ReasoningEffort::Instant {
             // Some modern models require thinking and will reject this. Do not
             // silently reinterpret an explicit no-thinking request.
@@ -227,12 +235,8 @@ pub(super) fn body_with_parts(
             body["output_config"] = json!({"effort":effort.api_value()});
         }
     }
-    if let Some(temp) = profile.temperature {
-        if profile.reasoning_effort.is_none()
-            || profile.reasoning_effort == Some(crate::config::ReasoningEffort::Instant)
-        {
-            body["temperature"] = json!(temp);
-        }
+    if let Some(temp) = contract.temperature {
+        body["temperature"] = json!(temp);
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(
@@ -325,7 +329,16 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn event(&mut self, data: &str) -> Result<Decoded> {
+        self.event_observed(data, None)
+    }
+
+    pub(super) fn event_observed(
+        &mut self,
+        data: &str,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<Decoded> {
         let value: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid Anthropic streaming JSON"))?;
         let kind = str_field(&value, "type")?;
@@ -351,6 +364,9 @@ impl Decoder {
                 self.meta.usage.input_tokens = input_usage(&value["message"]["usage"])?;
                 if let Some(output) = value["message"]["usage"]["output_tokens"].as_u64() {
                     self.meta.usage.output_tokens = Some(output);
+                }
+                if let Some(obs) = observation {
+                    obs.messages(&value["message"], &self.meta.usage);
                 }
                 self.started = true;
                 Ok(Decoded::default())
@@ -545,6 +561,9 @@ impl Decoder {
                 if let Some(total) = input_usage(&value["usage"])? {
                     self.meta.usage.input_tokens = Some(total);
                 }
+                if let Some(obs) = observation {
+                    obs.messages(&value, &self.meta.usage);
+                }
                 self.delta_received = true;
                 Ok(Decoded::default())
             }
@@ -735,6 +754,24 @@ mod tests {
         assert!(input_usage(&json!({"input_tokens":u64::MAX,
             "cache_read_input_tokens":1}))
         .is_err());
+    }
+
+    #[test]
+    fn separate_cache_totals_and_ttl_survive_output_only_delta() {
+        let mut decoder = Decoder::new(false, "claude-test", &profile());
+        let mut obs = crate::metering::Observation::default();
+        let first = json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"claude-test",
+            "usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":9,
+            "cache_creation":{"ephemeral_1h_input_tokens":4,"ephemeral_5m_input_tokens":5}}}});
+        decoder
+            .event_observed(&first.to_string(), Some(&mut obs))
+            .unwrap();
+        for data in end("end_turn") {
+            decoder.event_observed(&data, Some(&mut obs)).unwrap();
+        }
+        assert_eq!(obs.usage.totals.input_tokens, Some(17));
+        assert_eq!(obs.usage.totals.output_tokens, Some(7));
+        assert_eq!((obs.usage.write_5m, obs.usage.write_1h), (Some(5), Some(4)));
     }
 
     #[test]

@@ -9,33 +9,65 @@ use sha2::{Digest, Sha256};
 
 pub(super) const MAX_REASONING: usize = 128 * 1024;
 
-pub(super) struct Continuation(String);
+pub(super) struct Continuation {
+    history: std::collections::BTreeMap<usize, [u8; 32]>,
+    current: [u8; 32],
+    required: bool,
+}
 
 impl Continuation {
     pub(super) fn new(
         profile: &Profile,
         model: &str,
         turn: Option<&InvocationContext>,
+        messages: &[Message],
     ) -> Result<Self> {
+        let contract = profile.resolve_model(model)?;
         let binding = serde_json::to_vec(&(
             destination_fingerprint(profile)?,
             model,
+            contract,
             turn.map(|ctx| (&ctx.scope, ctx.turn_id, &ctx.purpose, &ctx.identity)),
         ))
         .map_err(|_| Error::Protocol("invalid provider continuation binding"))?;
-        Ok(Self(format!("{:x}", Sha256::digest(binding))))
+        // Bind every live tool call to the public prefix that produced it.
+        // Message serialization always omits the private envelope itself.
+        let mut digest = Sha256::new();
+        digest.update(binding);
+        let mut history = std::collections::BTreeMap::new();
+        for (index, message) in messages.iter().enumerate() {
+            if message.provider_context.is_some() {
+                history.insert(index, digest.clone().finalize().into());
+            }
+            serde_json::to_writer(&mut digest, message)
+                .map_err(|_| Error::Protocol("invalid continuation history"))?;
+        }
+        Ok(Self {
+            history,
+            current: digest.finalize().into(),
+            required: contract.requires_replay(),
+        })
     }
 
-    fn prefix(&self, calls: &[ToolCall]) -> Result<String> {
+    fn prefix(binding: &[u8; 32], calls: &[ToolCall]) -> Result<String> {
         let calls =
             serde_json::to_vec(calls).map_err(|_| Error::Protocol("invalid continuation calls"))?;
-        Ok(format!("aw:http:1:{}:{:x}:", self.0, Sha256::digest(calls)))
+        let digest = Sha256::new()
+            .chain_update(binding)
+            .chain_update(calls)
+            .finalize();
+        Ok(format!("aw:http:2:{digest:x}:"))
     }
 
     pub(super) fn bind(&self, reply: &mut ModelReply) -> Result<()> {
+        if self.required && !reply.tool_calls.is_empty() && reply.provider_context.is_none() {
+            return Err(Error::Protocol(
+                "missing DeepSeek thinking continuation for tool calls",
+            ));
+        }
         if let Some(content) = reply.provider_context.take() {
             if !reply.tool_calls.is_empty() {
-                let mut private = self.prefix(&reply.tool_calls)?;
+                let mut private = Self::prefix(&self.current, &reply.tool_calls)?;
                 private.push_str(&content);
                 reply.provider_context = Some(private);
             }
@@ -45,18 +77,23 @@ impl Continuation {
 
     pub(super) fn replay<'a>(
         scope: Option<&Self>,
+        index: usize,
         message: &'a Message,
     ) -> Result<Option<&'a str>> {
         let Some(raw) = message.provider_context.as_deref() else {
             return Ok(None);
         };
         let scope = scope.ok_or(Error::Denied("unexpected private continuation"))?;
+        let binding = scope
+            .history
+            .get(&index)
+            .ok_or(Error::Denied("unbound private continuation"))?;
         let content = raw
-            .strip_prefix(&scope.prefix(&message.tool_calls)?)
+            .strip_prefix(&Self::prefix(binding, &message.tool_calls)?)
             .ok_or(Error::Denied(
                 "provider continuation belongs to another invocation",
             ))?;
-        if message.tool_calls.is_empty() || content.len() > MAX_REASONING {
+        if message.tool_calls.is_empty() || content.is_empty() || content.len() > MAX_REASONING {
             return Err(Error::Protocol("invalid provider continuation"));
         }
         Ok(Some(content))

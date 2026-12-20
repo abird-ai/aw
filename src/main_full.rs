@@ -9082,6 +9082,7 @@ fn chatgpt_plan_profile_update(
         return Ok(None);
     };
     Ok(Some(config::ProfileUpdate {
+        dialect: Some(config::Dialect::EncryptedResponses),
         name: profile_name,
         kind: config::ProviderKind::OpenaiResponses,
         base_url: "https://api.openai.com/v1".into(),

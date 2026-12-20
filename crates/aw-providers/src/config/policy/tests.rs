@@ -1,0 +1,252 @@
+use super::*;
+use crate::catalog::{ModelInfo, ModelOrigin, ModelView};
+use crate::config::{parse, CompactMethod, ProviderKind};
+
+#[test]
+fn personal_preferences_follow_the_target_without_bypassing_shared_policy() -> Result<()> {
+    let mut file = parse(
+        r#"
+[profiles.work]
+kind = "openai"
+base_url = "http://localhost:1234/v1"
+model = "writer"
+models = ["reader"]
+[model_policy.organization.all.defaults]
+max_tokens = 4096
+temperature = 0.2
+constraints = { max_tokens = 16384, temperature = [0.0, 1.0] }
+overrides = { temperature = ["workspace", "user"], max_tokens = ["workspace", "user", "session"] }
+[model_policy.workspaces.lab.kinds.openai.defaults]
+max_tokens = 2048
+constraints.max_tokens = 8192
+overrides.temperature = ["session"]
+[model_policy.workspaces.lab.providers.work.models.reader]
+max_tokens = 512
+overrides.max_tokens = []
+[model_policy.user.all.defaults]
+max_tokens = 5000
+temperature = 0.6
+[model_policy.user.workspaces.lab.providers.work.defaults]
+max_tokens = 6000
+[model_policy.users.alice.projects."/lab".all.defaults]
+max_tokens = 7000
+"#,
+        None,
+    )?;
+    let free = file.connection("work").unwrap();
+    assert_eq!(free.resolve_model("reader")?.max_tokens, Some(5000));
+    assert_eq!(free.resolve_model("reader")?.temperature, Some(0.6));
+    file.model_scope.workspace = Some("lab".into());
+    let lab = file.connection("work").unwrap();
+    assert_eq!(lab.resolve_model("writer")?.max_tokens, Some(6000));
+    let mut different_api = lab.clone();
+    different_api.apply_api_overrides(Some(ProviderKind::Anthropic), None, None)?;
+    assert_eq!(
+        different_api.resolve_model("writer")?.temperature,
+        Some(0.6)
+    );
+    file.model_scope.project = Some("/lab".into());
+    file.model_scope.user = Some(aw_agent_core::PrincipalId::new("alice")?);
+    let project = file.connection("work").unwrap();
+    let writer = project.resolve_model("writer")?;
+    assert_eq!(writer.max_tokens, Some(7000));
+    assert_eq!(writer.temperature, Some(0.2));
+    let report = project.explain_model("writer")?;
+    assert_eq!(
+        report.sources[&ModelField::MaxTokens],
+        PolicySource::UserProject
+    );
+    assert_eq!(report.constraints.max_tokens, Some(8192));
+    assert!(!report.allows(OverrideScope::Session, ModelField::Temperature));
+    assert!(report
+        .inactive
+        .contains(&(ModelField::Temperature, PolicySource::User)));
+    assert_eq!(project.resolve_model("reader")?.max_tokens, Some(512));
+    let session = |json| project.with_session_policy(Some(serde_json::from_str(json).unwrap()));
+    let local = session(r#"{"models":{"writer":{"max_tokens":8000}}}"#)?;
+    assert_eq!(local.resolve_model("writer")?.max_tokens, Some(8000));
+    assert_eq!(
+        local.with_session_policy(None)?.resolve_model("writer")?,
+        writer
+    );
+    for patch in [
+        r#"{"models":{"writer":{"max_tokens":8193}}}"#,
+        r#"{"models":{"reader":{"max_tokens":1024}}}"#,
+        r#"{"defaults":{"temperature":0.4}}"#,
+        r#"{"defaults":{"reset":["all"]}}"#,
+        r#"{"defaults":{"limits":{"tools":true}}}"#,
+        r#"{"defaults":{"overrides":{"temperature":["session"]}}}"#,
+    ] {
+        assert!(session(patch).is_err(), "{patch}");
+    }
+    assert_eq!(
+        parse(&toml::to_string(&file).unwrap(), None)?.model_policy,
+        file.model_policy
+    );
+    Ok(())
+}
+
+#[test]
+fn sparse_personal_settings_and_managed_caps_require_no_extra_layers() -> Result<()> {
+    let file = parse("model_policy.user.all.defaults.max_tokens = 1024", None)?;
+    let profile = file.connection("openai").unwrap();
+    assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(1024));
+    assert!(parse("model_policy.user.unrecognized = true", None).is_err());
+    assert!(parse(
+        "model_policy.user.all.defaults.overrides.max_tokens = []",
+        None
+    )
+    .is_err());
+    let mut file = parse(
+        r#"
+[model_policy.organization.all.defaults]
+constraints.max_tokens = 768
+[model_policy.user.all.defaults]
+max_tokens = 1024
+[model_policy.user.workspaces.lab.all.defaults]
+max_tokens = 128
+"#,
+        None,
+    )?;
+    assert!(file.model_policy.needs_workspace());
+    let profile = file.connection("openai").unwrap();
+    assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(768));
+    file.model_scope.workspace = Some("lab".into());
+    assert_eq!(
+        file.connection("openai")
+            .unwrap()
+            .resolve_model("writer")?
+            .max_tokens,
+        Some(128)
+    );
+    assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(768));
+    Ok(())
+}
+
+#[test]
+fn layers_resolve_once_per_model_without_granting_names_or_rewriting_evidence() -> Result<()> {
+    let mut file = parse(
+        r#"
+[model_policy.organization.all]
+discovery = "cached"
+include = ["a", "b", "c"]
+[model_policy.organization.all.defaults]
+max_tokens = 10
+limits = { tools = false, context_tokens = 16384 }
+[model_policy.organizations.team.providers.work.defaults]
+temperature = 0.1
+[model_policy.users.alice.providers.work]
+default_model = "b"
+[model_policy.users.alice.providers.work.defaults]
+temperature = 0.5
+[model_policy.user.providers.work.defaults]
+max_tokens = 20
+temperature = 0.25
+[profiles.work]
+kind = "openai"
+base_url = "http://127.0.0.1:1234/v1"
+model = "a"
+models = ["b", "forbidden"]
+max_tokens = 30
+[profiles.work.policy.models.a]
+capabilities = { thinking = true, context_tokens = 8192 }
+[model_policy.workspaces.lab.providers.work.defaults]
+max_tokens = 40
+compaction = { method = "recent", keep_recent = 4 }
+[model_policy.projects."/project".all]
+exclude = ["b"]
+[model_policy.projects."/project".all.models.a]
+max_tokens = 50
+compaction = { keep_recent = 2 }
+"#,
+        None,
+    )?;
+    let mut named = file.model_policy.resolve(
+        &ModelScope {
+            organization: Some("team".into()),
+            user: Some(aw_agent_core::PrincipalId::new("alice")?),
+            ..Default::default()
+        },
+        "work",
+        file.profiles["work"].clone(),
+        None,
+    )?;
+    let allowed = named.effective_models();
+    named.select_policy_default()?;
+    assert_eq!(named.model.as_deref(), Some("b"));
+    assert_eq!(named.effective_models(), allowed);
+    assert_eq!(named.resolve_model("a")?.temperature, Some(0.5));
+    let original = file.connection("work").unwrap();
+    assert_eq!(original.resolve_model("a")?.max_tokens, Some(20));
+    file.model_scope.workspace = Some("lab".into());
+    assert_eq!(
+        file.connection("work")
+            .unwrap()
+            .resolve_model("a")?
+            .max_tokens,
+        Some(20)
+    );
+    file.model_scope.project = Some("/project".into());
+    let profile = file.connection("work").unwrap();
+    let project = profile.resolve_model("a")?;
+    assert_eq!(project.max_tokens, Some(20));
+    assert_eq!(project.temperature, Some(0.25));
+    assert_eq!(
+        project.compaction.unwrap().method,
+        Some(CompactMethod::Recent)
+    );
+    assert_eq!(project.compaction.unwrap().keep_recent, Some(2));
+    let mut info = ModelInfo::configured("a".into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(false);
+    info.context_tokens = Some(1024);
+    let view = ModelView::new(&profile, info.clone(), None)?;
+    assert_eq!(view.info, info);
+    assert_eq!(view.projected.thinking, Some(true));
+    assert_eq!(view.projected.context_tokens, Some(8192));
+    let session = profile.with_session_policy(Some(
+        serde_json::from_str(
+            r#"{
+            "discovery":"online",
+            "defaults":{"max_tokens":60},
+            "models":{"a":{"reset":["all"],"max_tokens":70,
+                "capabilities":{"tools":true,"context_tokens":65536}}}
+        }"#,
+        )
+        .unwrap(),
+    ))?;
+    assert_eq!(session.discovery_mode(), DiscoveryMode::Cached);
+    assert_eq!(
+        session.policy_sources("a"),
+        [
+            PolicySource::Provider,
+            PolicySource::Organization,
+            PolicySource::Workspace,
+            PolicySource::Project,
+            PolicySource::User,
+            PolicySource::Session
+        ]
+    );
+    let resolved = session.resolve_model("a")?;
+    assert_eq!(resolved.max_tokens, Some(70));
+    assert_eq!(resolved.temperature, None);
+    assert_eq!(resolved.compaction, None);
+    assert_eq!(resolved.capabilities.context_tokens, Some(16384));
+    assert_eq!(resolved.capabilities.tools, Some(false));
+    assert_eq!(
+        ModelView::new(&session, info, None)?.projected.thinking,
+        None
+    );
+    assert!(session.resolve_model("forbidden").is_err() && session.resolve_model("b").is_err());
+    assert_eq!(session.effective_models(), BTreeSet::from(["a".into()]));
+    assert_eq!(
+        session.with_session_policy(None)?.resolve_model("a")?,
+        project
+    );
+    assert_eq!(profile.resolve_model("a")?, project);
+    assert_eq!(original.resolve_model("b")?.temperature, Some(0.25));
+    let encoded = toml::to_string(&file).unwrap();
+    assert_eq!(parse(&encoded, None)?.model_policy, file.model_policy);
+    assert!(!encoded.contains("model_scope"));
+    Ok(())
+}

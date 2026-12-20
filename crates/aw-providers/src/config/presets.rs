@@ -1,7 +1,8 @@
-//! Explicit inference destinations, not accounts or model grants. Protocol and
-//! endpoint differences follow the Rig dialects listed in the crate README.
+//! A preset selects a wire recipe and a destination. Only the recipe travels.
 use super::{FileConfig, Profile, ProviderKind, TokenField};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use ProviderKind::{Anthropic, Gemini, Ollama, Openai, OpenaiResponses, OpenaiText};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preset {
@@ -11,55 +12,158 @@ pub struct Preset {
     pub api_key_env: Option<&'static str>,
     pub token_field: TokenField,
     pub include_usage: bool,
-    pub adapter: Adapter,
+    pub dialect: Dialect,
+    pub endpoint: EndpointPolicy,
     /// Prompt for the inference URL during setup. Not a locality or trust assertion.
     pub editable_endpoint: bool,
 }
 
-/// Wire behavior is not an account, a model grant or a credential lookup.
-/// Resolve from the selected endpoint and API, never a model-name heuristic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Adapter {
-    pub protocol: Protocol,
-    pub tools: ToolSupport,
-    pub prompt: PromptFormat,
-    pub catalog: CatalogRoute,
-    pub credential: CredentialHeader,
-    pub(crate) headers: RequestHeaders,
-    pub(crate) request_encrypted_reasoning: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Protocol {
-    Chat(ChatFormat),
-    Responses(SystemPrompt),
-    Messages(ThinkingSignatures),
+    Chat,
+    Responses,
+    Messages,
     Gemini,
     Ollama,
 }
+
+impl ProviderKind {
+    pub const fn protocol(self) -> Protocol {
+        match self {
+            Openai | OpenaiText | Self::Azure => Protocol::Chat,
+            OpenaiResponses => Protocol::Responses,
+            Anthropic => Protocol::Messages,
+            Gemini => Protocol::Gemini,
+            Ollama => Protocol::Ollama,
+        }
+    }
+
+    // Keep the original openai-text destination identity for saved accounts.
+    const fn default_dialect(self) -> Dialect {
+        match self {
+            OpenaiText => Dialect::DeterministicText,
+            _ => Dialect::Standard,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Dialect {
+    Standard,
+    DeterministicText,
+    Deepseek,
+    ReasoningContent,
+    Mistral,
+    Zai,
+    Openrouter,
+    ResponsesInput,
+    EncryptedResponses,
+    OptionalSignatures,
+}
+
+impl Dialect {
+    pub const fn for_api(kind: ProviderKind) -> &'static [Self] {
+        match kind {
+            Openai => &[
+                Self::Standard,
+                Self::DeterministicText,
+                Self::Deepseek,
+                Self::Mistral,
+                Self::Openrouter,
+                Self::ReasoningContent,
+                Self::Zai,
+            ],
+            OpenaiText => &[Self::DeterministicText],
+            OpenaiResponses => &[
+                Self::Standard,
+                Self::EncryptedResponses,
+                Self::Openrouter,
+                Self::ResponsesInput,
+            ],
+            Anthropic => &[Self::Standard, Self::OptionalSignatures],
+            ProviderKind::Azure | Gemini | Ollama => &[Self::Standard],
+        }
+    }
+
+    pub(crate) fn reasoning_content(self) -> bool {
+        matches!(self, Self::Deepseek | Self::ReasoningContent)
+    }
+}
+
+/// Resolved codec and constraints. A dialect never chooses a destination,
+/// authentication scheme, header set or alternate catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Adapter {
+    pub protocol: Protocol,
+    pub dialect: Dialect,
+    pub tools: ToolSupport,
+    pub prompt: PromptFormat,
+    pub endpoint: EndpointPolicy,
+}
+
+impl Adapter {
+    fn resolve(protocol: Protocol, dialect: Dialect, endpoint: EndpointPolicy) -> Self {
+        let tools = if dialect == Dialect::DeterministicText {
+            ToolSupport::Disabled
+        } else {
+            endpoint.tools
+        };
+        let prompt = if protocol == Protocol::Ollama
+            || endpoint.prompt == PromptFormat::TextOnly
+            || matches!(dialect, Dialect::DeterministicText | Dialect::Deepseek)
+        {
+            PromptFormat::TextOnly
+        } else if dialect == Dialect::Mistral {
+            PromptFormat::Base64Audio
+        } else {
+            PromptFormat::Native
+        };
+        Self {
+            protocol,
+            dialect,
+            tools,
+            prompt,
+            endpoint,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointPolicy {
+    pub catalog: CatalogRoute,
+    pub credential: CredentialHeader,
+    pub(crate) headers: RequestHeaders,
+    tools: ToolSupport,
+    prompt: PromptFormat,
+}
+
+impl EndpointPolicy {
+    const fn custom(kind: ProviderKind) -> Self {
+        Self {
+            catalog: match kind {
+                Ollama => CatalogRoute::Tags,
+                ProviderKind::Azure => CatalogRoute::Manual,
+                _ => CatalogRoute::Models,
+            },
+            credential: match kind {
+                Gemini => CredentialHeader::GoogleKey,
+                ProviderKind::Azure => CredentialHeader::AzureKey,
+                _ => CredentialHeader::Bearer,
+            },
+            headers: RequestHeaders::Standard,
+            tools: ToolSupport::Enabled,
+            prompt: PromptFormat::Native,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptFormat {
     Native,
     TextOnly,
     Base64Audio,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChatFormat {
-    Standard,
-    TextOnly,
-    ReasoningContent,
-    ExtendedFinish,
-    LeadingSystem,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SystemPrompt {
-    Instructions,
-    Input,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThinkingSignatures {
-    Required,
-    Optional,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialHeader {
@@ -77,6 +181,7 @@ pub enum ToolSupport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogRoute {
     Models,
+    OpenRouter,
     Tags,
     Public(&'static str),
     Manual,
@@ -88,74 +193,16 @@ pub(crate) enum RequestHeaders {
     Copilot,
 }
 
-use ChatFormat::{ExtendedFinish, LeadingSystem, ReasoningContent, Standard, TextOnly};
-use Protocol::{Chat, Gemini, Messages, Ollama, Responses};
-use SystemPrompt::{Input, Instructions};
-use ThinkingSignatures::{Optional, Required};
-
-impl Adapter {
-    const fn new(protocol: Protocol) -> Self {
-        Self {
-            protocol,
-            tools: if matches!(protocol, Chat(TextOnly)) {
-                ToolSupport::Disabled
-            } else {
-                ToolSupport::Enabled
-            },
-            prompt: if matches!(protocol, Ollama | Chat(TextOnly)) {
-                PromptFormat::TextOnly
-            } else {
-                PromptFormat::Native
-            },
-            catalog: match protocol {
-                Ollama => CatalogRoute::Tags,
-                _ => CatalogRoute::Models,
-            },
-            credential: match protocol {
-                Gemini => CredentialHeader::GoogleKey,
-                _ => CredentialHeader::Bearer,
-            },
-            headers: RequestHeaders::Standard,
-            request_encrypted_reasoning: false,
-        }
-    }
-
-    const fn custom(kind: ProviderKind) -> Self {
-        match kind {
-            ProviderKind::Azure => Self {
-                credential: CredentialHeader::AzureKey,
-                catalog: CatalogRoute::Manual,
-                ..Self::new(Chat(Standard))
-            },
-            ProviderKind::Openai => Self::new(Chat(Standard)),
-            ProviderKind::OpenaiText => Self::new(Chat(TextOnly)),
-            ProviderKind::OpenaiResponses => Self::new(Responses(Instructions)),
-            // Preserve the bearer contract for user-defined Messages proxies.
-            ProviderKind::Anthropic => Self::new(Messages(Required)),
-            ProviderKind::Gemini => Self::new(Gemini),
-            ProviderKind::Ollama => Self::new(Ollama),
-        }
-    }
-}
-
 impl Preset {
     const fn new(
         name: &'static str,
-        protocol: Protocol,
+        kind: ProviderKind,
         base_url: &'static str,
         key: &'static str,
     ) -> Self {
-        let kind = match protocol {
-            Chat(TextOnly) => ProviderKind::OpenaiText,
-            Chat(_) => ProviderKind::Openai,
-            Responses(_) => ProviderKind::OpenaiResponses,
-            Messages(_) => ProviderKind::Anthropic,
-            Gemini => ProviderKind::Gemini,
-            Ollama => ProviderKind::Ollama,
-        };
-        let mut adapter = Adapter::new(protocol);
-        if matches!(protocol, Messages(_)) {
-            adapter.credential = CredentialHeader::ApiKey;
+        let mut endpoint = EndpointPolicy::custom(kind);
+        if matches!(kind, Anthropic) {
+            endpoint.credential = CredentialHeader::ApiKey;
         }
         Self {
             name,
@@ -163,10 +210,16 @@ impl Preset {
             base_url,
             api_key_env: if key.is_empty() { None } else { Some(key) },
             token_field: TokenField::MaxTokens,
-            include_usage: !key.is_empty() || matches!(protocol, Chat(TextOnly)),
+            include_usage: !key.is_empty() || matches!(kind, OpenaiText),
             editable_endpoint: false,
-            adapter,
+            dialect: kind.default_dialect(),
+            endpoint,
         }
+    }
+
+    const fn dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     const fn runtime(mut self) -> Self {
@@ -174,27 +227,23 @@ impl Preset {
         self
     }
     const fn bearer(mut self) -> Self {
-        self.adapter.credential = CredentialHeader::Bearer;
+        self.endpoint.credential = CredentialHeader::Bearer;
         self
     }
     const fn prompt(mut self, format: PromptFormat) -> Self {
-        self.adapter.prompt = format;
+        self.endpoint.prompt = format;
         self
     }
     const fn tools(mut self, tools: ToolSupport) -> Self {
-        self.adapter.tools = tools;
+        self.endpoint.tools = tools;
         self
     }
     const fn headers(mut self, headers: RequestHeaders) -> Self {
-        self.adapter.headers = headers;
+        self.endpoint.headers = headers;
         self
     }
-    const fn public_catalog(mut self, path: &'static str) -> Self {
-        self.adapter.catalog = CatalogRoute::Public(path);
-        self
-    }
-    const fn encrypted_reasoning(mut self) -> Self {
-        self.adapter.request_encrypted_reasoning = true;
+    const fn catalog(mut self, route: CatalogRoute) -> Self {
+        self.endpoint.catalog = route;
         self
     }
     const fn no_usage_option(self) -> Self {
@@ -210,10 +259,15 @@ impl Preset {
         }
     }
 
+    pub fn adapter(&self) -> Adapter {
+        Adapter::resolve(self.kind.protocol(), self.dialect, self.endpoint)
+    }
+
     pub fn profile(self) -> Profile {
         let mut profile = Profile::empty(
             self.kind,
             self.base_url.into(),
+            self.dialect,
             self.token_field,
             self.include_usage,
         );
@@ -228,18 +282,28 @@ impl Profile {
     pub fn for_endpoint(kind: ProviderKind, base_url: impl Into<String>) -> Self {
         let base_url = base_url.into();
         let (token_field, include_usage) = Preset::wire_defaults(kind, &base_url);
-        Self::empty(kind, base_url, token_field, include_usage)
+        let dialect = Preset::default_dialect(kind, &base_url);
+        Self::empty(kind, base_url, dialect, token_field, include_usage)
     }
 
     fn empty(
         kind: ProviderKind,
         base_url: String,
+        dialect: Dialect,
         token_field: TokenField,
         include_usage: bool,
     ) -> Self {
         Self {
             kind,
+            dialect: Some(dialect),
+            options: None,
+            policy: Default::default(),
+            bound: Default::default(),
+            model_options: BTreeMap::new(),
+            compaction: None,
             base_url,
+            capabilities: Default::default(),
+            model_capabilities: Default::default(),
             model: None,
             models: Vec::new(),
             api_key_env: None,
@@ -261,53 +325,53 @@ impl Profile {
 // the endpoint, credential or API family in response to a model name.
 #[rustfmt::skip]
 pub static PRESETS: &[Preset] = &[
-    Preset::new("anthropic", Messages(Required), "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    Preset::new("anthropic", Anthropic, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
     Preset::new("gemini", Gemini, "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
     Preset::new("ollama-cloud", Ollama, "https://ollama.com", "OLLAMA_API_KEY").no_usage_option(),
     Preset::new("ollama", Ollama, "http://127.0.0.1:11434", "").runtime(),
-    Preset::new("ollama-chat", Chat(Standard), "http://127.0.0.1:11434/v1", "").runtime(),
-    Preset::new("ollama-anthropic", Messages(Optional), "http://127.0.0.1:11434/v1", "").bearer().runtime(),
-    Preset::new("llama", Chat(Standard), "http://127.0.0.1:8080/v1", "").runtime(),
-    Preset::new("zerogravity", Chat(TextOnly), "http://127.0.0.1:8000/v1", "").runtime(),
-    Preset::new("llamacpp", Chat(Standard), "http://localhost:8080/v1", "").runtime(),
-    Preset::new("openai", Chat(Standard), "https://api.openai.com/v1", "OPENAI_API_KEY").completion_tokens(),
-    Preset::new("openai-responses", Responses(Instructions), "https://api.openai.com/v1", "OPENAI_API_KEY").encrypted_reasoning(),
-    Preset::new("cohere", Chat(Standard), "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY"),
-    Preset::new("copilot", Chat(Standard), "https://api.githubcopilot.com", "COPILOT_INFERENCE_TOKEN").headers(RequestHeaders::Copilot).no_usage_option(),
-    Preset::new("copilot-responses", Responses(Input), "https://api.githubcopilot.com", "COPILOT_INFERENCE_TOKEN").headers(RequestHeaders::Copilot),
-    Preset::new("deepseek", Chat(ReasoningContent), "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY").prompt(PromptFormat::TextOnly),
-    Preset::new("doubleword", Chat(Standard), "https://api.doubleword.ai/v1", "DOUBLEWORD_API_KEY"),
-    Preset::new("groq", Chat(Standard), "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-    Preset::new("huggingface", Chat(Standard), "https://router.huggingface.co/v1", "HUGGINGFACE_API_KEY"),
-    Preset::new("hyperbolic", Chat(Standard), "https://api.hyperbolic.xyz/v1", "HYPERBOLIC_API_KEY").tools(ToolSupport::Disabled),
-    Preset::new("minimax", Messages(Required), "https://api.minimax.io/anthropic/v1", "MINIMAX_API_KEY"),
-    Preset::new("minimax-cn", Messages(Required), "https://api.minimax.cn/anthropic/v1", "MINIMAX_API_KEY"),
-    Preset::new("minimax-chat", Chat(Standard), "https://api.minimax.io/v1", "MINIMAX_API_KEY"),
-    Preset::new("minimax-cn-chat", Chat(Standard), "https://api.minimax.cn/v1", "MINIMAX_API_KEY"),
-    Preset::new("mira", Chat(Standard), "https://api.mira.network/v1", "MIRA_API_KEY").prompt(PromptFormat::TextOnly).tools(ToolSupport::Disabled).no_usage_option(),
-    Preset::new("mistral", Chat(LeadingSystem), "https://api.mistral.ai/v1", "MISTRAL_API_KEY").prompt(PromptFormat::Base64Audio).no_usage_option(),
-    Preset::new("moonshot", Chat(ReasoningContent), "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY"),
-    Preset::new("moonshot-cn", Chat(ReasoningContent), "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
-    Preset::new("moonshot-anthropic", Messages(Optional), "https://api.moonshot.ai/anthropic/v1", "MOONSHOT_API_KEY"),
-    Preset::new("moonshot-cn-anthropic", Messages(Optional), "https://api.moonshot.cn/anthropic/v1", "MOONSHOT_API_KEY"),
-    Preset::new("opencode", Chat(Standard), "https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY").public_catalog("/inference/v1/models"),
-    Preset::new("opencode-responses", Responses(Instructions), "https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY").public_catalog("/inference/v1/models"),
-    Preset::new("opencode-anthropic", Messages(Required), "https://opencode.ai/inference/anthropic/v1", "OPENCODE_API_KEY").public_catalog("/inference/v1/models"),
-    Preset::new("opencode-go", Chat(Standard), "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY").public_catalog("/inference/go/v1/models").headers(RequestHeaders::Session),
-    Preset::new("opencode-go-responses", Responses(Instructions), "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY").public_catalog("/inference/go/v1/models").headers(RequestHeaders::Session),
-    Preset::new("opencode-go-anthropic", Messages(Required), "https://opencode.ai/inference/go/anthropic/v1", "OPENCODE_API_KEY").public_catalog("/inference/go/v1/models").headers(RequestHeaders::Session),
-    Preset::new("openrouter", Chat(Standard), "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY").no_usage_option(),
-    Preset::new("openrouter-responses", Responses(Input), "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-    Preset::new("perplexity", Chat(Standard), "https://api.perplexity.ai", "PERPLEXITY_API_KEY").prompt(PromptFormat::TextOnly).tools(ToolSupport::Disabled).no_usage_option(),
-    Preset::new("together", Chat(Standard), "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
-    Preset::new("venice", Chat(Standard), "https://api.venice.ai/api/v1", "VENICE_API_KEY"),
-    Preset::new("xai", Chat(Standard), "https://api.x.ai/v1", "XAI_API_KEY").completion_tokens(),
-    Preset::new("xai-responses", Responses(Input), "https://api.x.ai/v1", "XAI_API_KEY").tools(ToolSupport::WithoutSchema),
-    Preset::new("xiaomimimo", Chat(ReasoningContent), "https://api.xiaomimimo.com/v1", "XIAOMI_MIMO_API_KEY"),
-    Preset::new("xiaomimimo-anthropic", Messages(Required), "https://api.xiaomimimo.com/anthropic/v1", "XIAOMI_MIMO_API_KEY"),
-    Preset::new("zai", Chat(ExtendedFinish), "https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),
-    Preset::new("zai-coding", Chat(ExtendedFinish), "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY"),
-    Preset::new("zai-anthropic", Messages(Required), "https://api.z.ai/api/anthropic/v1", "ZAI_API_KEY"),
+    Preset::new("ollama-chat", Openai, "http://127.0.0.1:11434/v1", "").runtime(),
+    Preset::new("ollama-anthropic", Anthropic, "http://127.0.0.1:11434/v1", "").dialect(Dialect::OptionalSignatures).bearer().runtime(),
+    Preset::new("llama", Openai, "http://127.0.0.1:8080/v1", "").runtime(),
+    Preset::new("zerogravity", OpenaiText, "http://127.0.0.1:8000/v1", "").runtime(),
+    Preset::new("llamacpp", Openai, "http://localhost:8080/v1", "").runtime(),
+    Preset::new("openai", Openai, "https://api.openai.com/v1", "OPENAI_API_KEY").completion_tokens(),
+    Preset::new("openai-responses", OpenaiResponses, "https://api.openai.com/v1", "OPENAI_API_KEY").dialect(Dialect::EncryptedResponses),
+    Preset::new("cohere", Openai, "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY"),
+    Preset::new("copilot", Openai, "https://api.githubcopilot.com", "COPILOT_INFERENCE_TOKEN").headers(RequestHeaders::Copilot).no_usage_option(),
+    Preset::new("copilot-responses", OpenaiResponses, "https://api.githubcopilot.com", "COPILOT_INFERENCE_TOKEN").dialect(Dialect::ResponsesInput).headers(RequestHeaders::Copilot),
+    Preset::new("deepseek", Openai, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY").dialect(Dialect::Deepseek),
+    Preset::new("doubleword", Openai, "https://api.doubleword.ai/v1", "DOUBLEWORD_API_KEY"),
+    Preset::new("groq", Openai, "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    Preset::new("huggingface", Openai, "https://router.huggingface.co/v1", "HUGGINGFACE_API_KEY"),
+    Preset::new("hyperbolic", Openai, "https://api.hyperbolic.xyz/v1", "HYPERBOLIC_API_KEY").tools(ToolSupport::Disabled),
+    Preset::new("minimax", Anthropic, "https://api.minimax.io/anthropic/v1", "MINIMAX_API_KEY"),
+    Preset::new("minimax-cn", Anthropic, "https://api.minimax.cn/anthropic/v1", "MINIMAX_API_KEY"),
+    Preset::new("minimax-chat", Openai, "https://api.minimax.io/v1", "MINIMAX_API_KEY"),
+    Preset::new("minimax-cn-chat", Openai, "https://api.minimax.cn/v1", "MINIMAX_API_KEY"),
+    Preset::new("mira", Openai, "https://api.mira.network/v1", "MIRA_API_KEY").prompt(PromptFormat::TextOnly).tools(ToolSupport::Disabled).no_usage_option(),
+    Preset::new("mistral", Openai, "https://api.mistral.ai/v1", "MISTRAL_API_KEY").dialect(Dialect::Mistral).no_usage_option(),
+    Preset::new("moonshot", Openai, "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY").dialect(Dialect::ReasoningContent),
+    Preset::new("moonshot-cn", Openai, "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY").dialect(Dialect::ReasoningContent),
+    Preset::new("moonshot-anthropic", Anthropic, "https://api.moonshot.ai/anthropic/v1", "MOONSHOT_API_KEY").dialect(Dialect::OptionalSignatures),
+    Preset::new("moonshot-cn-anthropic", Anthropic, "https://api.moonshot.cn/anthropic/v1", "MOONSHOT_API_KEY").dialect(Dialect::OptionalSignatures),
+    Preset::new("opencode", Openai, "https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/v1/models")),
+    Preset::new("opencode-responses", OpenaiResponses, "https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/v1/models")),
+    Preset::new("opencode-anthropic", Anthropic, "https://opencode.ai/inference/anthropic/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/v1/models")),
+    Preset::new("opencode-go", Openai, "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/go/v1/models")).headers(RequestHeaders::Session),
+    Preset::new("opencode-go-responses", OpenaiResponses, "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/go/v1/models")).headers(RequestHeaders::Session),
+    Preset::new("opencode-go-anthropic", Anthropic, "https://opencode.ai/inference/go/anthropic/v1", "OPENCODE_API_KEY").catalog(CatalogRoute::Public("/inference/go/v1/models")).headers(RequestHeaders::Session),
+    Preset::new("openrouter", Openai, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY").dialect(Dialect::Openrouter).catalog(CatalogRoute::OpenRouter).no_usage_option(),
+    Preset::new("openrouter-responses", OpenaiResponses, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY").dialect(Dialect::Openrouter).catalog(CatalogRoute::OpenRouter),
+    Preset::new("perplexity", Openai, "https://api.perplexity.ai", "PERPLEXITY_API_KEY").prompt(PromptFormat::TextOnly).tools(ToolSupport::Disabled).no_usage_option(),
+    Preset::new("together", Openai, "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
+    Preset::new("venice", Openai, "https://api.venice.ai/api/v1", "VENICE_API_KEY"),
+    Preset::new("xai", Openai, "https://api.x.ai/v1", "XAI_API_KEY").completion_tokens(),
+    Preset::new("xai-responses", OpenaiResponses, "https://api.x.ai/v1", "XAI_API_KEY").dialect(Dialect::ResponsesInput).tools(ToolSupport::WithoutSchema),
+    Preset::new("xiaomimimo", Openai, "https://api.xiaomimimo.com/v1", "XIAOMI_MIMO_API_KEY").dialect(Dialect::ReasoningContent),
+    Preset::new("xiaomimimo-anthropic", Anthropic, "https://api.xiaomimimo.com/anthropic/v1", "XIAOMI_MIMO_API_KEY"),
+    Preset::new("zai", Openai, "https://api.z.ai/api/paas/v4", "ZAI_API_KEY").dialect(Dialect::Zai),
+    Preset::new("zai-coding", Openai, "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY").dialect(Dialect::Zai),
+    Preset::new("zai-anthropic", Anthropic, "https://api.z.ai/api/anthropic/v1", "ZAI_API_KEY"),
 ];
 
 pub fn builtins() -> BTreeMap<String, Profile> {
@@ -327,14 +391,20 @@ impl FileConfig {
                 .iter()
                 .map(|(name, p)| (name.clone(), p.clone())),
         );
+        for (name, profile) in &mut all {
+            self.bind_model_policy(name, profile);
+        }
         all
     }
 
     pub fn connection(&self, name: &str) -> Option<Profile> {
-        self.profiles
+        let mut profile = self
+            .profiles
             .get(name)
             .cloned()
-            .or_else(|| Preset::named(name).map(|p| p.profile()))
+            .or_else(|| Preset::named(name).map(|p| p.profile()))?;
+        self.bind_model_policy(name, &mut profile);
+        Some(profile)
     }
 
     /// Add a named connection without replacing an existing saved one or
@@ -384,13 +454,31 @@ impl Profile {
             self.oauth_connector = None;
             self.oauth_host_id = None;
         }
+        if kind != self.kind {
+            self.dialect = None;
+            self.options = None;
+            self.think = None;
+            self.reasoning_effort = None;
+        } else if moved {
+            self.dialect = Some(self.adapter().dialect);
+        }
         self.kind = kind;
         if let Some(url) = base_url {
             self.base_url = url.into();
         }
         if changed {
+            self.capabilities = Default::default();
+            self.model_capabilities.clear();
+            self.model_options.clear();
+            self.compaction = None;
+            self.policy = Default::default();
+            self.model = None;
             self.models.clear();
-            (self.token_field, self.include_usage) = Preset::wire_defaults(kind, &self.base_url);
+            if self.dialect.is_none() {
+                self.dialect = Some(Preset::default_dialect(kind, &self.base_url));
+                (self.token_field, self.include_usage) =
+                    Preset::wire_defaults(kind, &self.base_url);
+            }
         }
         Ok(())
     }
@@ -402,19 +490,28 @@ impl Profile {
     }
 
     pub fn adapter(&self) -> Adapter {
-        self.preset()
-            .map(|p| p.adapter)
-            .unwrap_or_else(|| Adapter::custom(self.kind))
+        let preset = self.preset();
+        let dialect = self
+            .dialect
+            .unwrap_or_else(|| preset.map_or(self.kind.default_dialect(), |p| p.dialect));
+        let endpoint = preset.map_or_else(|| EndpointPolicy::custom(self.kind), |p| p.endpoint);
+        Adapter::resolve(self.kind.protocol(), dialect, endpoint)
     }
 
     pub fn supports_tools(&self) -> bool {
-        self.adapter().tools != ToolSupport::Disabled
+        // Only hard adapter/connection limits apply without a selected model.
+        // An exact model can override a soft connection preference.
+        self.adapter_limits().tools != Some(false)
     }
 }
 
 impl Preset {
     pub fn named(name: &str) -> Option<&'static Self> {
         PRESETS.iter().find(|p| p.name == name)
+    }
+
+    pub fn default_dialect(kind: ProviderKind, base_url: &str) -> Dialect {
+        Self::at(kind, base_url).map_or(kind.default_dialect(), |p| p.dialect)
     }
 
     pub fn wire_defaults(kind: ProviderKind, base_url: &str) -> (TokenField, bool) {

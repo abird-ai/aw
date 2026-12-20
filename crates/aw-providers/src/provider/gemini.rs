@@ -158,11 +158,19 @@ fn validate_part(part: &Value) -> Result<()> {
 
 #[cfg(test)]
 fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]) -> Result<Value> {
-    body_with_parts(profile, messages, model, tools, None)
+    body_with_parts(
+        profile,
+        profile.resolve_model(model)?,
+        messages,
+        model,
+        tools,
+        None,
+    )
 }
 
 pub(super) fn body_with_parts(
     profile: &Profile,
+    contract: super::ModelContract,
     messages: &[Message],
     model: &str,
     tools: &[ToolSpec],
@@ -282,10 +290,10 @@ pub(super) fn body_with_parts(
         }).collect::<Vec<_>>()}]);
     }
     let mut generation = serde_json::Map::new();
-    if let Some(max_tokens) = profile.max_tokens {
+    if let Some(max_tokens) = contract.max_tokens {
         generation.insert("maxOutputTokens".into(), json!(max_tokens));
     }
-    if let Some(effort) = profile.reasoning_effort {
+    if let Some(effort) = contract.reasoning_effort {
         let short_name = model.strip_prefix("models/").unwrap_or(model);
         let thinking = if short_name.starts_with("gemini-2.5-") {
             if effort == ReasoningEffort::Instant && !short_name.starts_with("gemini-2.5-pro") {
@@ -313,7 +321,7 @@ pub(super) fn body_with_parts(
         };
         generation.insert("thinkingConfig".into(), thinking);
     }
-    if let Some(temp) = profile.temperature {
+    if let Some(temp) = contract.temperature {
         generation.insert("temperature".into(), json!(temp));
     }
     if !generation.is_empty() {
@@ -348,7 +356,16 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn event(&mut self, data: &str) -> Result<Decoded> {
+        self.event_observed(data, None)
+    }
+
+    pub(super) fn event_observed(
+        &mut self,
+        data: &str,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<Decoded> {
         if data.trim().is_empty() {
             return Err(Error::Protocol("empty Gemini SSE data frame"));
         }
@@ -379,6 +396,9 @@ impl Decoder {
                         .ok_or(Error::Limit("Gemini reported token usage overflow"))?,
                 );
             }
+        }
+        if let Some(obs) = observation {
+            obs.gemini(&chunk, &self.meta.usage);
         }
         let Some(candidates) = chunk.get("candidates") else {
             return Ok(Decoded::default());

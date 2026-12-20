@@ -71,12 +71,212 @@ aw --provider-profile zerogravity --model-id local --tools-mode off --output-pri
 
 Replace `local` with an ID served by ZeroGravity. For an authenticated listener,
 add `--auth-api-key-env ZEROGRAVITY_API_KEY` to the inference command.
-`openai-text` follows the selected API across ports: text only, no tools or
+`dialect = "deterministic-text"` on Chat (also the existing `openai-text`
+identity) follows the recipe across ports: text only, no tools or
 tool history, no active reasoning or nonzero temperature. It is not a
 tool-calling coding route.
 
 See [multi-instance configuration](../../examples/config.toml) and the
 [SDK connection API](../../.agents/docs/SDK.md#choose-an-http-adapter).
+
+## Choose a request dialect
+
+- `kind` selects an API and account family. `Protocol` identifies only
+  the wire codec. `Dialect::for_api(kind)` lists compatible recipes.
+  Omit `dialect` for the exact preset or API default. Set it explicitly
+  to run e.g. standard Chat and DeepSeek behind one proxy.
+- Use `Profile::apply_api_overrides` to change destinations. A same-API
+  move preserves the wire dialect and connection generation defaults,
+  not keys, OAuth, CA, insecure HTTP, the default or additional models,
+  or per-model rules. Select a model explicitly at the new destination.
+  Assigning a new URL directly to a mutable config is **not** a safe move.
+- [Typed controls](src/config/options.rs): `options` sets a default;
+  `model_options."<id>"` replaces the whole set. No arbitrary JSON patches.
+  Reject a second thinking control, incompatible dialect, or conflicting
+  temperature rather than pretending a request was honored.
+- DeepSeek Chat: native `thinking` boolean and optional `low|high|max`
+  effort. Omission leaves the provider default (assumed on). The generic
+  `instant` shorthand explicitly disables thinking. With thinking and
+  tools, require the original live assistant continuations. An older
+  assistant message without that private context stops the request; use
+  fresh history or choose thinking off explicitly. Never synthesize reasoning.
+- OpenRouter Chat: `reasoning.mode` = `enabled`, `disabled`, `effort`
+  (value `low|medium|high|xhigh`) or `max_tokens` (positive budget below
+  any configured output limit). Non-OAuth Responses: `verbosity` =
+  `low|medium|high`, independent of the final schema. Wire support is
+  not evidence that a particular model accepts a setting.
+
+## Layer model settings
+
+[One resolver](src/config/policy.rs) for direct HTTP and scoped catalogs.
+See [examples/config.toml](../../examples/config.toml) and the
+[native SDK](../../.agents/docs/SDK.md#resolve-a-session-model-policy).
+
+**Start with no policy.** An existing profile needs no new keys. One personal
+preference can be one line at the top of the TOML file:
+
+```toml
+model_policy.user.all.defaults.max_tokens = 2048
+```
+
+Add layers only where a choice differs. Later **preferences** win:
+
+1. Provider/connection defaults: the existing profile fields and
+   `profiles.NAME.policy`.
+2. Shared defaults: `model_policy.organization`, then `organizations.ID`,
+   `workspaces.ID`, and `projects."/absolute/path"`.
+3. Personal defaults: `user`, then the user's `workspaces.ID`, then the
+   user's `projects."/absolute/path"`. At each level a matching
+   `users.PRINCIPAL` entry follows the base user entry.
+4. Live Session. Clearing it restores the inherited preferences.
+
+Within each owner: `all` → `kinds.openai` (exact API kind) →
+`providers.NAME` (named connection). Within each selector: `defaults` then
+`models."exact-id"`. A personal default can override a shared model
+preference. IDs and canonical project roots match exactly. No directory
+search, project-controlled file or inferred membership.
+
+### Manage only the settings that need it
+
+```toml
+[model_policy.organization.all.defaults]
+max_tokens = 4096
+constraints.max_tokens = 16384
+
+[model_policy.workspaces.lab.providers.work.defaults]
+max_tokens = 2048
+constraints.max_tokens = 8192
+overrides.max_tokens = ["user", "session"]
+temperature = 0.3
+overrides.temperature = []
+
+[model_policy.user.workspaces.lab.providers.work.defaults]
+max_tokens = 6144
+```
+
+Here `work` in `lab` uses 6,144 tokens. A Session can request 7,000 but not
+9,000, and cannot change the temperature. The workspace does not edit the
+user's settings elsewhere.
+
+- Omitted `overrides` imposes no additional restriction. A list permits
+  only the named **downstream** writers: `workspace`, `project`, `user`
+  (including personal subscopes), `session`. Lists intersect; `[]` locks the
+  field. Set the value alongside the lock to enforce a specific value.
+  Shared owners can restrict, not restore, a parent's denied permission.
+- Keys: `max_tokens`, `temperature`, `reasoning`, `options`, `capabilities`,
+  `compaction`; also `default_model` and `catalog` at the connection-wide
+  `defaults` level. Native reasoning options require both option and
+  reasoning permission. Restrict actual model use with `include`/`exclude`,
+  not a lock on the startup preference.
+- Shared `constraints.max_tokens` sets an output ceiling; if no value is
+  configured the ceiling is sent (or a lower adapter default).
+  `constraints.temperature = [0.0, 1.0]` requires an in-range value.
+  Bounds intersect. A saved personal preference outside the bounds or
+  delegation is inactive in that scope, not deleted. Explicit conflicting
+  Session edits fail. Inspect `explain_model` or `aw model show`.
+- `reset` clears preferences **before** applying values. Choose
+  `capabilities`, `temperature`, `max_tokens`, `reasoning`, `options`,
+  `compaction` or `all`. Reset requires the same permission as writing.
+  Native option sets replace as a unit. Unsupported combinations fail.
+
+### Discovery and hard limits
+
+- `capabilities` inside a policy corrects model observations field by field.
+  `limits`, the original connection/model constraints and adapter limits
+  always apply last. A reset cannot erase these ceilings.
+- `include` intersects and `exclude` accumulates exact IDs across scopes,
+  for both listings and generation. No pattern expansion. A listing does not
+  add an account grant. `default_model` picks only an already configured ID
+  on fresh activation, never a new destination or payer.
+- Discovery modes, most restrictive wins: `online` allows explicit requests,
+  `cached` forbids network access, `manual` uses configured IDs only.
+  `catalog` replaces the entire candidate list, even when empty, and implies
+  manual mode. It is not an execution filter; use `include` for that.
+  No policy supplies a credential or endpoint. Azure deployments are manual;
+  generic discovery does not access OAuth credentials.
+- Filters run on the local view, not the upstream request. A refresh stores
+  the complete validated observation under its original account scope.
+  A fresh empty match is not a cache miss. Only local settings, never a
+  mutable discovery cache, enter the generation contract.
+
+## Resolve model capabilities and rates
+
+- [TOML examples](../../examples/config.toml): optional `capabilities` for
+  the connection and `model_capabilities."<exact model>"` for a model.
+  Declare `tools`, `thinking`, `image_input`, `audio_input`, `video_input`
+  and `context_tokens` independently. Omitted means unknown. False wins;
+  the smallest known context limit is reported. Declarations never
+  add entries to `model` or `models`.
+- `Profile::resolve_capabilities(model)` applies local declarations under
+  the compiled encoder/API ceilings. `ProviderSelection::supports_tools()?`
+  checks the current grant and selected model. Unknown retains existing
+  wire behavior. Media still needs a compatible MIME/size/combination.
+  `thinking=false` rejects known active modes, including the DeepSeek
+  default. It is not a guarantee about unknown server defaults. Local
+  aliases are not immutable inference pins.
+- `aw model refresh` stores observations, not local constraints.
+  `aw model show` separates source metadata, the local request contract,
+  projected limits and the effective token rate. An observation never
+  changes a running Agent. OpenRouter's two fixed roots/API pairs can
+  report modalities, parameters, reasoning defaults and efforts. Only
+  `aw model endpoints AUTHOR/MODEL --provider-profile openrouter` requests
+  serving variants. One public read, no key, probing or route selection.
+- [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
+  pricing. The simple token projection omits conditional prices, discounts
+  and nonzero request fees. Use `Cache::quote` for the whole selected card.
+- `aw model price set` and `remove` default to the named connection.
+  Use `--model-price-scope endpoint` for the previous shared layer.
+  One complete named card overrides a shared card, which overrides
+  reported prices. Missing units stay unknown. No actual billing claim.
+
+## Meter one HTTP attempt
+
+- [Rust example](../../.agents/docs/SDK.md#meter-http-attempts):
+  opt into `with_meter` on either HTTP provider. The existing decoder
+  collects cumulative observations. A lost stream can still have usage
+  and a reported charge. Neither a terminal event nor a retry settles it.
+- [Breakdown](src/metering/observation.rs) uses **inclusive** totals.
+  Anthropic's separate cache counters join ordinary input; Gemini thoughts
+  join candidate output. Chat and Responses details already sit inside
+  totals. Cache write lifetimes sit inside writes. Never add them again.
+- [Estimator](src/metering/estimate.rs): disjoint lines, checked trillionths
+  of USD, round the sum once for microUSD display. Price requests, tokens,
+  input images and searches only with compatible evidence. Inspect gaps:
+  a subtotal is not a total or a lower bound. Dynamic rates, stale discovery,
+  unresolved conditions, discounts and ambiguous overlaps can prevent a quote.
+- OpenRouter `usage.cost` is in credits. Do not add upstream cost components,
+  equate credits to paid USD by default or infer the invoice from a catalog.
+  [CLI estimates](../../.agents/docs/CLI.md#r4-shared-providermodel-catalog-2026-10-09)
+  use supplied counts, not recorded Sessions or an account API.
+
+## Responses compaction
+
+[Install methods](../../.agents/docs/SDK.md#choose-compaction-for-a-live-session)
+on the live Agent, not the shared HTTP provider. A profile can set
+`compaction = { method = "recent", keep_recent = 8 }` independently of the
+wire protocol. [Private Responses methods](../../.agents/docs/SDK.md#compact-a-live-responses-session)
+are selected through the same menu, one at a time. Each window belongs to
+the exact Session, provider selection and journal. Switching away from a
+settled window releases it; no carryover to another method or Session.
+
+- In-band: send `context_management` with a positive `compact_threshold`
+  on ordinary streamed `/responses` requests with `store:false`. Check
+  completed items against the stream, then keep the latest encrypted
+  compaction item and all following output in order. No extra request.
+- Standalone: after a committed Turn and separate paid intent, POST
+  `/responses/compact` at the **same** destination. Send the current
+  input array and instructions, not a new prompt or executable tools.
+  Use the **entire** returned window, including retained items on either
+  side of compaction. Apply explicitly. Never prune this result.
+- Supported: scoped Chat Turns on non-OAuth encrypted Responses, a stable
+  initial instruction prefix, text and native function calls/results.
+  The compacted array stays in memory (2 MiB bound); unsupported items,
+  conflicting output or changed history stop reuse. Ordinary message,
+  stream and tool limits still apply. No media, strict schema, hosted
+  tools, configuration updates, explicit triggers or server-stored chains.
+- [Wire contract](https://developers.openai.com/api/docs/guides/compaction/)
+  · [Loopback Agent tests](../../tests/http_providers/compaction.rs).
+  No provider compatibility or durable recovery guarantee.
 
 ## Extend a route
 
@@ -84,10 +284,10 @@ See [multi-instance configuration](../../examples/config.toml) and the
   endpoints, API shapes, key references and wire defaults. Add a compatible
   gateway here, not in each client. `Profile::for_endpoint` selects no key;
   `Preset::profile` includes the recommended reference, never the value.
-- `Profile::adapter()` uses the exact API kind and root (ignoring trailing
-  slashes). A renamed profile retains the same behavior. A different root
-  gets its own match or generic protocol defaults, not the old gateway's
-  headers, public catalog path or private continuation rules.
+- `Profile::adapter()` resolves endpoint policy by exact API kind and root
+  (ignoring trailing slashes). Only that policy selects extra headers,
+  authentication scheme and catalog paths. The request dialect cannot
+  carry them or a private continuation across origins.
 - [Request headers](src/request.rs) are independent of credential custody.
   Discovery uses the same auth contract; public OpenCode listings get no key.
   Go sends a fresh opaque session header, never an AW Session ID.
@@ -96,7 +296,8 @@ See [multi-instance configuration](../../examples/config.toml) and the
   bounded streams. Incomplete calls and conflicting terminal results fail
   closed. [Live continuations](src/provider/continuation.rs) for Ollama,
   Responses and reasoning Chat APIs stay bound to the destination, model,
-  available Turn identity and tool calls. No transcript or diagnostic export.
+  dialect, controls, available Turn identity, public prefix and tool calls.
+  No transcript or diagnostic export.
 - A genuinely different backend can implement the SDK's
   [Provider trait](../../.agents/docs/SDK.md#identity-aware-provider-invocation)
   without the HTTP crate. See [CLI](../../.agents/docs/CLI.md#choose-a-provider)
@@ -111,15 +312,15 @@ transports. They are not AW presets.
 
 ## R3a native Anthropic Messages (2026-10-09)
 
-The `anthropic` built-in profile selects `https://api.anthropic.com/v1/messages`, with `ANTHROPIC_API_KEY` as a *reference* read at admitted execution. SSE tool_use blocks, tool_result grouping, native effort and signed thinking continuity are handled by `provider/anthropic.rs`. Continuation is scoped to matching model/endpoint and kept out of durable/public transcripts, not an implicit cross-provider or cross-restart capability. The live `HttpProvider` pins the digest of the selected environment API key; if the key rotates, explicitly create a new provider/Session context. Full builds can select the versioned SecretStore account instead. The first-run wizard offers Claude API (not consumer-subscription sign-in). Other model-specific Anthropic features and manual thinking budgets remain unimplemented; see [accepted history](../../.agents/plans/accepted-history/TODO.md).
+The `anthropic` built-in profile selects `https://api.anthropic.com/v1/messages`, with `ANTHROPIC_API_KEY` as a *reference* read at admitted execution. SSE tool_use blocks, tool_result grouping, native effort and signed thinking continuity are handled by `provider/anthropic.rs`. Continuation is scoped to matching model/endpoint and kept out of durable/public transcripts, not an implicit cross-provider or cross-restart capability. The live `HttpProvider` pins the digest of the selected environment API key; if the key rotates, explicitly create a new provider/Session context. Full builds can select the versioned SecretStore account instead. The first-run wizard offers Claude API (not consumer-subscription sign-in). Other model-specific Anthropic features and manual thinking budgets remain unimplemented; see [accepted history](../../.agents/archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## R3b native Gemini GenerateContent (2026-10-09)
 
-The built-in gemini profile uses Google AI Studio GEMINI_API_KEY and the native streamGenerateContent SSE protocol under the configured `/v1beta` API root. The model ID is validated as a single URL segment; x-goog-api-key is the only key transport (no Bearer or query parameter). The same explicit SecretStore custody works in full builds. Provider-specific `gemini.rs` maps tool calls/results, thinking levels where their meanings are known, and preserves exact thoughtSignature-bearing provider parts in transient in-memory context only. Ordinary Session persistence never exports signatures. Model/tool schemas use Google’s documented parametersJsonSchema field instead of silently discarding host-side validation constraints; arbitrary live schema compatibility is still to be tested. Google Interactions and Vertex are separate; ordered media requires the corresponding build feature. Scope: [accepted history](../../.agents/plans/accepted-history/TODO.md).
+The built-in gemini profile uses Google AI Studio GEMINI_API_KEY and the native streamGenerateContent SSE protocol under the configured `/v1beta` API root. The model ID is validated as a single URL segment; x-goog-api-key is the only key transport (no Bearer or query parameter). The same explicit SecretStore custody works in full builds. Provider-specific `gemini.rs` maps tool calls/results, thinking levels where their meanings are known, and preserves exact thoughtSignature-bearing provider parts in transient in-memory context only. Ordinary Session persistence never exports signatures. Model/tool schemas use Google’s documented parametersJsonSchema field instead of silently discarding host-side validation constraints; arbitrary live schema compatibility is still to be tested. Google Interactions and Vertex are separate; ordered media requires the corresponding build feature. Scope: [accepted history](../../.agents/archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## R4 shared model metadata catalog (2026-10-09)
 
-aw-providers::catalog is the one source for bounded explicit model discovery, offline reference/configured IDs, optional provider-reported model capabilities/context/output limits, and private per-account 24-hour discovery cache. The default std hosted build uses reqwest and aw-platform private 0600 atomic XDG cache files; neither the no_std embedded kernel nor the primary Agent loop loads this catalog directly. The first-run chooser and aw model CLI consume this source; model discovery never issues account/tool grants or chooses a new payer. Anthropic and Gemini cursors are bounded, cyclic/error pages fail without partial cache commit, and unknown context/prices remain unknown. User-supplied rates are separate exact integer microUSD-per-MTok overrides and cost estimates are not invoices. Bundled reference IDs are dated, informational, and only shown for exact official endpoints. Read [accepted history](../../.agents/plans/accepted-history/TODO.md).
+aw-providers::catalog is the one source for bounded explicit model discovery, offline reference/configured IDs, optional provider-reported model capabilities/context/output limits, and private per-account 24-hour discovery cache. The default std hosted build uses reqwest and aw-platform private 0600 atomic XDG cache files; neither the no_std embedded kernel nor the primary Agent loop loads this catalog directly. The first-run chooser and aw model CLI consume this source; model discovery never issues account/tool grants or chooses a new payer. Anthropic and Gemini cursors are bounded, cyclic/error pages fail without partial cache commit, and unknown context/prices remain unknown. User-supplied rates are separate exact integer microUSD-per-MTok overrides and cost estimates are not invoices. Bundled reference IDs are dated, informational, and only shown for exact official endpoints. Read [accepted history](../../.agents/archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## Source notice
 

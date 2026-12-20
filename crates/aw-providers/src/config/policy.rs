@@ -1,0 +1,783 @@
+//! Data-only model defaults. Binding a scope does no I/O and grants no authority.
+use super::{
+    validate_model, validate_profile_name, Capabilities, CompactionDefaults, FileConfig,
+    GenerationOptions, OptionSource, Profile, ReasoningEffort,
+};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+mod rules;
+pub use rules::{ModelConstraints, ModelExplanation, ModelField, OverrideScope};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryMode {
+    #[default]
+    Online,
+    Cached,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicySource {
+    Provider,
+    Organization,
+    Workspace,
+    Project,
+    User,
+    UserWorkspace,
+    UserProject,
+    Session,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reset {
+    Capabilities,
+    MaxTokens,
+    Temperature,
+    Reasoning,
+    Options,
+    Compaction,
+    All,
+}
+
+/// Sparse preferences. Reset applies before new values. Limits survive every reset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelSettings {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reset: BTreeSet<Reset>,
+    #[serde(skip_serializing_if = "Capabilities::empty")]
+    pub capabilities: Capabilities,
+    #[serde(skip_serializing_if = "Capabilities::empty")]
+    pub limits: Capabilities,
+    #[serde(skip_serializing_if = "ModelConstraints::empty")]
+    pub constraints: ModelConstraints,
+    /// Optional field-specific delegation from a shared owner.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<ModelField, BTreeSet<OverrideScope>>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub options: Option<GenerationOptions>,
+    pub compaction: Option<CompactionDefaults>,
+}
+
+/// The same contract at every scope, including a single named provider.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelPolicy {
+    /// Startup preference among already-configured models; never a grant.
+    pub default_model: Option<String>,
+    pub discovery: Option<DiscoveryMode>,
+    /// Complete local listing, never an account allow-list.
+    pub catalog: Option<Vec<String>>,
+    /// Exact, cumulative restrictions on both discovery and use.
+    pub include: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "ModelSettings::empty")]
+    pub defaults: ModelSettings,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSettings>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelLayer {
+    #[serde(skip_serializing_if = "ModelPolicy::empty")]
+    pub all: ModelPolicy,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<super::ProviderKind, ModelPolicy>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ModelPolicy>,
+}
+
+/// Personal preferences can follow the user or just one shared target.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonalModels {
+    #[serde(flatten)]
+    pub base: ModelLayer,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, ModelLayer>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<PathBuf, ModelLayer>,
+}
+
+/// The embedding host supplies the current organization's and user's layers.
+/// Workspace IDs and project roots are exact owner-selected identities.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelPolicies {
+    #[serde(skip_serializing_if = "ModelLayer::empty")]
+    pub organization: ModelLayer,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub organizations: BTreeMap<String, ModelLayer>,
+    #[serde(skip_serializing_if = "PersonalModels::empty")]
+    pub user: PersonalModels,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub users: BTreeMap<String, PersonalModels>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, ModelLayer>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<PathBuf, ModelLayer>,
+}
+
+/// No directory traversal, project config loading or implicit trust.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelScope {
+    pub organization: Option<String>,
+    pub user: Option<aw_agent_core::PrincipalId>,
+    pub workspace: Option<String>,
+    pub project: Option<PathBuf>,
+}
+
+impl ModelSettings {
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+    fn validate(&self) -> Result<()> {
+        self.limits.validate()?;
+        if [
+            self.limits.tools,
+            self.limits.thinking,
+            self.limits.image_input,
+            self.limits.audio_input,
+            self.limits.video_input,
+        ]
+        .contains(&Some(true))
+        {
+            return Err(Error::Config(
+                "limits can disable capabilities, not assert support; use capabilities for claims"
+                    .into(),
+            ));
+        }
+        self.capabilities.validate()?;
+        self.constraints.validate(self)?;
+        if self.max_tokens == Some(0)
+            || self
+                .temperature
+                .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
+            || self.compaction.is_some_and(|c| {
+                c.keep_recent.is_some_and(|k| !(1..=64).contains(&k))
+                    || c.compact_threshold == Some(0)
+            })
+        {
+            return Err(Error::Config("invalid model policy bounds".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ModelPolicy {
+    pub(super) fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(model) = &self.default_model {
+            validate_model(model)?;
+        }
+        for list in [
+            self.catalog.as_ref(),
+            self.include.as_ref(),
+            Some(&self.exclude),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if list.len() > 2048 {
+                return Err(Error::Limit("model scope exceeds 2048 names"));
+            }
+            let mut seen = BTreeSet::new();
+            for id in list {
+                validate_model(id)?;
+                if !seen.insert(id) {
+                    return Err(Error::Config("duplicate model in policy list".into()));
+                }
+            }
+        }
+        if self.models.len() > 128 {
+            return Err(Error::Limit("too many exact model policies"));
+        }
+        self.defaults.validate()?;
+        for (id, settings) in &self.models {
+            validate_model(id)?;
+            settings.validate()?;
+            if settings.overrides.contains_key(&ModelField::DefaultModel)
+                || settings.overrides.contains_key(&ModelField::Catalog)
+            {
+                return Err(Error::Config(
+                    "default_model and catalog delegation apply to the entire connection".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn permits(&self, id: &str) -> bool {
+        self.include
+            .as_ref()
+            .is_none_or(|ids| ids.iter().any(|m| m == id))
+            && !self.exclude.iter().any(|m| m == id)
+    }
+}
+
+impl ModelLayer {
+    fn empty(&self) -> bool {
+        self.all.empty() && self.kinds.is_empty() && self.providers.is_empty()
+    }
+    fn validate(&self) -> Result<()> {
+        self.all.validate()?;
+        for policy in self.kinds.values() {
+            policy.validate()?;
+        }
+        if self.providers.len() > 128 {
+            return Err(Error::Limit("too many provider policies"));
+        }
+        for (name, policy) in &self.providers {
+            validate_profile_name(name)?;
+            policy.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_scope_id(id: &str) -> Result<()> {
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(Error::Config("invalid model policy scope ID".into()));
+    }
+    Ok(())
+}
+
+fn validate_targets(
+    workspaces: &BTreeMap<String, ModelLayer>,
+    projects: &BTreeMap<PathBuf, ModelLayer>,
+    personal: bool,
+) -> Result<()> {
+    if workspaces.len() > 128 || projects.len() > 128 {
+        return Err(Error::Limit("too many model policy scopes"));
+    }
+    for id in workspaces.keys() {
+        validate_scope_id(id)?;
+    }
+    for path in projects.keys() {
+        if !path.is_absolute() || path.as_os_str().len() > 4096 {
+            return Err(Error::Config(
+                "model policy requires an absolute project root".into(),
+            ));
+        }
+    }
+    for layer in workspaces.values().chain(projects.values()) {
+        layer.validate()?;
+        if personal {
+            layer.validate_personal()?;
+        }
+    }
+    Ok(())
+}
+
+impl PersonalModels {
+    fn empty(&self) -> bool {
+        self.base.empty() && self.workspaces.is_empty() && self.projects.is_empty()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.base.validate()?;
+        self.base.validate_personal()?;
+        validate_targets(&self.workspaces, &self.projects, true)
+    }
+}
+
+impl ModelLayer {
+    fn validate_personal(&self) -> Result<()> {
+        for policy in std::iter::once(&self.all)
+            .chain(self.kinds.values())
+            .chain(self.providers.values())
+        {
+            policy.validate_personal()?;
+        }
+        Ok(())
+    }
+}
+
+impl ModelPolicies {
+    pub(super) fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.organization.validate()?;
+        self.user.validate()?;
+        if self.organizations.len() > 128 || self.users.len() > 128 {
+            return Err(Error::Limit("too many model policy scopes"));
+        }
+        for (id, layer) in &self.users {
+            aw_agent_core::PrincipalId::new(id)?;
+            layer.validate()?;
+        }
+        for (id, layer) in &self.organizations {
+            validate_scope_id(id)?;
+            layer.validate()?;
+        }
+        validate_targets(&self.workspaces, &self.projects, false)
+    }
+}
+
+type Policies = Vec<(PolicySource, Option<super::ProviderKind>, ModelPolicy)>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Bound {
+    layers: Arc<Policies>,
+    session: Option<Arc<ModelPolicy>>,
+}
+
+impl FileConfig {
+    /// Bind both saved profiles and unsaved chooser candidates by exact name.
+    /// Session overrides are deliberately not inherited by another binding.
+    pub fn bind_model_policy(&self, name: &str, profile: &mut Profile) {
+        self.model_policy.bind(&self.model_scope, name, profile);
+    }
+}
+
+impl ModelPolicies {
+    pub fn needs_workspace(&self) -> bool {
+        !self.workspaces.is_empty()
+            || !self.organizations.is_empty()
+            || !self.user.workspaces.is_empty()
+            || self.users.values().any(|u| !u.workspaces.is_empty())
+    }
+
+    /// Resolve a raw connection for a trusted owner-supplied context without a
+    /// FileConfig. One immutable result per Session and named provider.
+    pub fn resolve(
+        &self,
+        scope: &ModelScope,
+        name: &str,
+        mut profile: Profile,
+        session: Option<ModelPolicy>,
+    ) -> Result<Profile> {
+        validate_profile_name(name)?;
+        self.validate()?;
+        self.bind(scope, name, &mut profile);
+        profile.bound.session = session.map(Arc::new);
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    fn bind(&self, scope: &ModelScope, name: &str, profile: &mut Profile) {
+        let mut layers = Vec::new();
+        let mut append = |source, layer: &ModelLayer| {
+            // A CLI API override can change the kind after binding the connection.
+            for (kind, p) in std::iter::once((None, &layer.all))
+                .chain(layer.kinds.iter().map(|(&kind, p)| (Some(kind), p)))
+                .chain(layer.providers.get(name).map(|p| (None, p)))
+            {
+                if !p.empty() {
+                    layers.push((source, kind, p.clone()));
+                }
+            }
+        };
+        append(PolicySource::Organization, &self.organization);
+        if let Some(layer) = scope
+            .organization
+            .as_ref()
+            .and_then(|id| self.organizations.get(id))
+        {
+            append(PolicySource::Organization, layer);
+        }
+        if let Some(layer) = scope
+            .workspace
+            .as_ref()
+            .and_then(|id| self.workspaces.get(id))
+        {
+            append(PolicySource::Workspace, layer);
+        }
+        if let Some(layer) = scope
+            .project
+            .as_ref()
+            .and_then(|root| self.projects.get(root))
+        {
+            append(PolicySource::Project, layer);
+        }
+        let personal = std::iter::once(&self.user).chain(
+            scope
+                .user
+                .as_ref()
+                .and_then(|id| self.users.get(id.as_str())),
+        );
+        for user in personal.clone() {
+            append(PolicySource::User, &user.base);
+        }
+        if let Some(id) = &scope.workspace {
+            for layer in personal.clone().filter_map(|user| user.workspaces.get(id)) {
+                append(PolicySource::UserWorkspace, layer);
+            }
+        }
+        if let Some(root) = &scope.project {
+            for layer in personal.filter_map(|user| user.projects.get(root)) {
+                append(PolicySource::UserProject, layer);
+            }
+        }
+        profile.bound = Bound {
+            layers: Arc::new(layers),
+            session: None,
+        };
+    }
+}
+
+impl Profile {
+    pub(super) fn policies(&self) -> impl DoubleEndedIterator<Item = (PolicySource, &ModelPolicy)> {
+        std::iter::once((PolicySource::Provider, &self.policy))
+            .chain(
+                self.bound.layers.iter().filter_map(|(s, kind, p)| {
+                    kind.is_none_or(|k| k == self.kind).then_some((*s, p))
+                }),
+            )
+            .chain(
+                self.bound
+                    .session
+                    .as_deref()
+                    .map(|p| (PolicySource::Session, p)),
+            )
+    }
+
+    /// Produce an isolated validated snapshot. No mutation of other Sessions,
+    /// no change to account/model grants, no file or network reads.
+    pub fn with_session_policy(&self, policy: Option<ModelPolicy>) -> Result<Self> {
+        let mut next = self.clone();
+        next.bound.session = policy.map(Arc::new);
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub fn session_policy(&self) -> Option<&ModelPolicy> {
+        self.bound.session.as_deref()
+    }
+
+    pub fn policy_sources(&self, model: &str) -> Vec<PolicySource> {
+        let mut applied = Vec::new();
+        for (source, p) in self.policies() {
+            if (!p.defaults.empty()
+                || p.models.contains_key(model)
+                || p.default_model.is_some()
+                || p.discovery.is_some()
+                || p.catalog.is_some()
+                || p.include.is_some()
+                || !p.exclude.is_empty())
+                && applied.last() != Some(&source)
+            {
+                applied.push(source);
+            }
+        }
+        applied
+    }
+
+    /// Only on explicit fresh activation. Swapping the two entries preserves
+    /// the exact set of configured IDs, even with a separate default.
+    pub fn select_policy_default(&mut self) -> Result<()> {
+        let selection = self.controls(None, Capabilities::default());
+        selection.check()?;
+        let Some(id) = selection.default_model.map(str::to_owned) else {
+            return Ok(());
+        };
+        self.resolve_model(&id)?;
+        if self.model.as_ref() == Some(&id) {
+            return Ok(());
+        }
+        let index = self
+            .models
+            .iter()
+            .position(|m| m == &id)
+            .ok_or(Error::Denied(
+                "policy default must be an already configured model",
+            ))?;
+        self.models.remove(index);
+        if let Some(previous) = self.model.replace(id) {
+            if !self.models.contains(&previous) {
+                self.models.push(previous);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn discovery_mode(&self) -> DiscoveryMode {
+        if self.catalog_override().is_some() {
+            return DiscoveryMode::Manual;
+        }
+        self.policies()
+            .filter_map(|(_, p)| p.discovery)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub fn catalog_override(&self) -> Option<&[String]> {
+        if !self.policies().any(|(_, p)| p.catalog.is_some()) {
+            return None;
+        }
+        self.controls(None, Capabilities::default()).catalog
+    }
+
+    pub fn model_allowed(&self, id: &str) -> bool {
+        self.policies().all(|(_, p)| p.permits(id))
+    }
+}
+
+/// Shared result for catalog projection and the wire codec. The ordinary
+/// unmanaged path needs no allocation for rules or provenance.
+#[derive(Default)]
+pub(super) struct Controls<'a> {
+    default_model: Option<&'a str>,
+    catalog: Option<&'a [String]>,
+    report: ModelExplanation,
+    trace: bool,
+    refused: Option<(ModelField, PolicySource)>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub think: Option<bool>,
+    pub options: Option<GenerationOptions>,
+    pub model_options: bool,
+    pub compaction: Option<CompactionDefaults>,
+    pub capabilities: Capabilities,
+    limits: Capabilities,
+}
+
+impl Controls<'_> {
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some((field, source)) = self.refused {
+            return Err(Error::Config(format!(
+                "{source:?} cannot override {field:?} under the active model policy"
+            )));
+        }
+        let bounds = self.report.constraints;
+        if !bounds.accepts_tokens(self.max_tokens) {
+            return Err(Error::Config(
+                "max_tokens exceeds the active model limit".into(),
+            ));
+        }
+        if !bounds.accepts_temperature(self.temperature)
+            || bounds
+                .temperature
+                .is_some_and(|[lo, hi]| lo > hi || self.temperature.is_none())
+        {
+            return Err(Error::Config(
+                "active model policy requires an in-range temperature".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An inactive personal preference must not disable another workspace.
+    /// A direct Session request or contradictory managed setting is an error.
+    fn accept(&mut self, source: PolicySource, field: ModelField, valid: bool) -> bool {
+        if valid && self.report.permits(source, field) {
+            if self.trace {
+                self.report.sources.insert(field, source);
+            }
+            true
+        } else {
+            if source.personal() {
+                if self.trace {
+                    self.report.inactive.push((field, source));
+                }
+            } else {
+                self.refused.get_or_insert((field, source));
+            }
+            false
+        }
+    }
+
+    fn apply(&mut self, source: PolicySource, patch: &ModelSettings, exact: bool) {
+        use ModelField::*;
+        let reset = |field| patch.reset.contains(&Reset::All) || patch.reset.contains(&field);
+        let bounds = self.report.constraints;
+        // An inherited range may be tighter than a saved preference.
+        let preference = source.personal() || source == PolicySource::Session;
+        let clear = reset(Reset::MaxTokens);
+        if (clear || patch.max_tokens.is_some())
+            && self.accept(
+                source,
+                MaxTokens,
+                !preference || bounds.accepts_tokens(patch.max_tokens),
+            )
+        {
+            self.max_tokens = patch.max_tokens;
+        }
+        let clear = reset(Reset::Temperature);
+        if (clear || patch.temperature.is_some())
+            && self.accept(
+                source,
+                Temperature,
+                !preference
+                    || (bounds.accepts_temperature(patch.temperature)
+                        && (bounds.temperature.is_none() || patch.temperature.is_some())),
+            )
+        {
+            self.temperature = patch.temperature;
+        }
+        let clear = reset(Reset::Capabilities);
+        if (clear || !patch.capabilities.empty()) && self.accept(source, Capabilities, true) {
+            if clear {
+                self.capabilities = Default::default();
+            }
+            self.capabilities = self.capabilities.overlay(patch.capabilities);
+        }
+        self.limits = self.limits.constrain(patch.limits);
+        if (reset(Reset::Reasoning) || patch.reasoning_effort.is_some())
+            && self.accept(source, Reasoning, true)
+        {
+            self.think = None;
+            self.reasoning_effort = patch.reasoning_effort;
+        }
+        if reset(Reset::Options) || patch.options.is_some() {
+            // Native reasoning is also governed by the reasoning setting.
+            let native_reasoning = |options| {
+                matches!(
+                    options,
+                    Some(GenerationOptions::Deepseek { .. } | GenerationOptions::Openrouter { .. })
+                )
+            };
+            let permitted = !(native_reasoning(patch.options) || native_reasoning(self.options))
+                || self.report.permits(source, Reasoning);
+            if self.accept(source, Options, permitted) {
+                self.options = patch.options;
+                self.model_options = exact && self.options.is_some();
+            }
+        }
+        let clear = reset(Reset::Compaction);
+        if (clear || patch.compaction.is_some()) && self.accept(source, Compaction, true) {
+            if clear {
+                self.compaction = None;
+            }
+            if let Some(next) = patch.compaction {
+                let prior = self.compaction.unwrap_or_default();
+                self.compaction = Some(CompactionDefaults {
+                    method: next.method.or(prior.method),
+                    keep_recent: next.keep_recent.or(prior.keep_recent),
+                    compact_threshold: next.compact_threshold.or(prior.compact_threshold),
+                });
+            }
+        }
+    }
+
+    pub(super) fn option_source(&self) -> OptionSource {
+        if self.model_options {
+            OptionSource::Model
+        } else if self.options.is_some() || self.reasoning_effort.is_some() || self.think.is_some()
+        {
+            OptionSource::Connection
+        } else {
+            OptionSource::ProviderDefault
+        }
+    }
+}
+
+impl Profile {
+    pub(super) fn controls(&self, model: Option<&str>, observed: Capabilities) -> Controls<'_> {
+        self.resolve_controls(model, observed, false)
+    }
+
+    fn resolve_controls(
+        &self,
+        model: Option<&str>,
+        observed: Capabilities,
+        trace: bool,
+    ) -> Controls<'_> {
+        let mut result = Controls {
+            capabilities: observed,
+            report: ModelExplanation::collect(self, model),
+            trace,
+            ..Default::default()
+        };
+        result.apply(
+            PolicySource::Provider,
+            &ModelSettings {
+                max_tokens: self.max_tokens,
+                temperature: self.temperature,
+                reasoning_effort: self.reasoning_effort,
+                options: self.options,
+                compaction: self.compaction,
+                ..Default::default()
+            },
+            false,
+        );
+        result.think = self.think;
+        for (source, policy) in self.policies() {
+            if let Some(id) = &policy.default_model {
+                let available = !source.personal()
+                    || (self.model_allowed(id)
+                        && (self.model.as_ref() == Some(id) || self.models.contains(id)));
+                if result.accept(source, ModelField::DefaultModel, available) {
+                    result.default_model = Some(id);
+                }
+            }
+            if let Some(catalog) = &policy.catalog {
+                if result.accept(source, ModelField::Catalog, true) {
+                    result.catalog = Some(catalog);
+                }
+            }
+            result.apply(source, &policy.defaults, false);
+            if let Some(id) = model {
+                if source == PolicySource::Provider {
+                    if let Some(options) = self.model_options.get(id) {
+                        result.options = Some(*options);
+                        result.model_options = true;
+                        if trace {
+                            result.report.sources.insert(ModelField::Options, source);
+                        }
+                    }
+                }
+                if let Some(patch) = policy.models.get(id) {
+                    result.apply(source, patch, true);
+                }
+            }
+        }
+        if result.max_tokens.is_none() {
+            if let Some(max) = result.report.constraints.max_tokens {
+                result.max_tokens = Some(if self.kind == super::ProviderKind::Anthropic {
+                    max.min(4096)
+                } else {
+                    max
+                });
+            }
+        }
+        if result.temperature.is_none()
+            && result.report.constraints.temperature.is_some()
+            && self.adapter().dialect == super::Dialect::DeterministicText
+        {
+            result.temperature = Some(0.0);
+        }
+        let mut limits = self.adapter_limits().constrain(result.limits);
+        if let Some(local) = model.and_then(|id| self.model_capabilities.get(id)) {
+            limits = limits.constrain(*local);
+        }
+        result.capabilities = limits.constrain(result.capabilities);
+        result
+    }
+
+    pub fn project_capabilities(&self, model: &str, observed: Capabilities) -> Capabilities {
+        self.controls(Some(model), observed).capabilities
+    }
+
+    pub fn selected_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.controls(self.model.as_deref(), Capabilities::default())
+            .reasoning_effort
+    }
+
+    pub fn selected_compaction(&self) -> Option<CompactionDefaults> {
+        self.controls(self.model.as_deref(), Capabilities::default())
+            .compaction
+    }
+}
+
+#[cfg(test)]
+mod tests;

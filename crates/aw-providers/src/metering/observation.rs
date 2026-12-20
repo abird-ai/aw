@@ -1,0 +1,289 @@
+//! Cumulative provider counters. Details are subsets of the corresponding
+//! totals, not additional tokens. None never means a confirmed zero.
+use super::{Charge, Currency};
+use aw_agent_core::completion::Usage;
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Breakdown {
+    pub totals: Usage,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub write_5m: Option<u64>,
+    pub write_30m: Option<u64>,
+    pub write_1h: Option<u64>,
+    pub write_12h: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub audio_input: Option<u64>,
+    pub audio_output: Option<u64>,
+    pub cached_audio: Option<u64>,
+    pub video_input: Option<u64>,
+    /// Input parts counted at dispatch, independent of the provider's token counts.
+    pub input_images: Option<u64>,
+    pub image_tokens: Option<u64>,
+    pub web_searches: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Observation {
+    pub usage: Breakdown,
+    pub reported_model: Option<String>,
+    pub provider: Option<String>,
+    pub service_tier: Option<String>,
+    pub byok: Option<bool>,
+    pub reported_charge: Option<Charge>,
+    pub invalid_usage: bool,
+    pub conflicting_route: bool,
+    pub invalid_charge: bool,
+    pub additional_work: bool,
+    #[serde(skip)]
+    pub(crate) router: bool,
+}
+
+fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
+    if value.is_null() {
+        return;
+    }
+    let Some(s) = value
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+    else {
+        *conflict = true;
+        return;
+    };
+    match field {
+        Some(old) => *conflict |= old != s,
+        None => *field = Some(s.to_owned()),
+    }
+}
+
+fn counter(field: &mut Option<u64>, value: &Value, invalid: &mut bool) {
+    if !value.is_null() {
+        if let Some(n) = value.as_u64() {
+            *field = Some(n);
+        } else {
+            *invalid = true;
+        }
+    }
+}
+
+fn invalid_sum(total: &Value, a: Option<u64>, b: Option<u64>) -> bool {
+    !total.is_null()
+        && match (total.as_u64(), a, b) {
+            (None, _, _) => true,
+            (Some(t), Some(a), Some(b)) => a.checked_add(b) != Some(t),
+            _ => false,
+        }
+}
+
+impl Observation {
+    fn route(&mut self, value: &Value) {
+        label(
+            &mut self.reported_model,
+            &value["model"],
+            &mut self.conflicting_route,
+        );
+        label(
+            &mut self.provider,
+            &value["provider"],
+            &mut self.conflicting_route,
+        );
+        label(
+            &mut self.service_tier,
+            &value["service_tier"],
+            &mut self.conflicting_route,
+        );
+    }
+
+    pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
+        self.route(root);
+        let u = &root["usage"];
+        if u.is_null() {
+            return;
+        }
+        let (input, output) = if responses {
+            ("input_tokens", "output_tokens")
+        } else {
+            ("prompt_tokens", "completion_tokens")
+        };
+        let (i, o) = if responses {
+            (&u["input_tokens_details"], &u["output_tokens_details"])
+        } else {
+            (&u["prompt_tokens_details"], &u["completion_tokens_details"])
+        };
+        let b = &mut self.usage;
+        self.invalid_usage |=
+            !u.is_object() || [i, o].iter().any(|v| !v.is_null() && !v.is_object());
+        let invalid = &mut self.invalid_usage;
+        counter(&mut b.totals.input_tokens, &u[input], invalid);
+        counter(&mut b.totals.output_tokens, &u[output], invalid);
+        counter(&mut b.cache_read, &i["cached_tokens"], invalid);
+        if let Some(hit) = u.get("prompt_cache_hit_tokens") {
+            *invalid |= !i["cached_tokens"].is_null() && i["cached_tokens"] != *hit;
+            counter(&mut b.cache_read, hit, invalid);
+        }
+        *invalid |= invalid_sum(
+            &u["total_tokens"],
+            b.totals.input_tokens,
+            b.totals.output_tokens,
+        );
+        let miss = &u["prompt_cache_miss_tokens"];
+        if !miss.is_null() {
+            *invalid |=
+                miss.as_u64().is_none() || invalid_sum(&u[input], b.cache_read, miss.as_u64());
+        }
+        counter(&mut b.cache_write, &i["cache_write_tokens"], invalid);
+        let ttl = &i["cache_write_tokens_details"];
+        *invalid |= !ttl.is_null() && !ttl.is_object();
+        counter(&mut b.write_5m, &ttl["ttl_5m_tokens"], invalid);
+        counter(&mut b.write_30m, &ttl["ttl_30m_tokens"], invalid);
+        counter(&mut b.write_1h, &ttl["ttl_1h_tokens"], invalid);
+        counter(&mut b.write_12h, &ttl["ttl_12h_tokens"], invalid);
+        counter(&mut b.reasoning, &o["reasoning_tokens"], invalid);
+        counter(&mut b.audio_input, &i["audio_tokens"], invalid);
+        counter(&mut b.audio_output, &o["audio_tokens"], invalid);
+        counter(&mut b.video_input, &i["video_tokens"], invalid);
+        counter(&mut b.image_tokens, &i["image_tokens"], invalid);
+        let tools = &u["server_tool_use_details"];
+        *invalid |= !tools.is_null() && !tools.is_object();
+        counter(&mut b.web_searches, &tools["web_search_requests"], invalid);
+        if self.router {
+            if let Some(byok) = u["is_byok"].as_bool() {
+                self.conflicting_route |= self.byok.is_some_and(|old| old != byok);
+                self.byok = Some(byok);
+            } else if !u["is_byok"].is_null() {
+                self.conflicting_route = true;
+            }
+            let executed = &tools["tool_calls_executed"];
+            self.additional_work |= (!executed.is_null()
+                && executed
+                    .as_u64()
+                    .is_none_or(|n| n > b.web_searches.unwrap_or(0)))
+                || !u["deferred_tools_details"].is_null()
+                || !u["cost_details"]["server_tool_cost"].is_null();
+            if !u["cost"].is_null() {
+                match exact_cost(data, responses, &u["cost"]) {
+                    Some(charge) if self.reported_charge.is_none_or(|old| old == charge) => {
+                        self.reported_charge = Some(charge)
+                    }
+                    _ => self.invalid_charge = true,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn messages(&mut self, message: &Value, totals: &Usage) {
+        self.route(message);
+        let u = &message["usage"];
+        let b = &mut self.usage;
+        b.totals.clone_from(totals);
+        let invalid = &mut self.invalid_usage;
+        counter(&mut b.cache_read, &u["cache_read_input_tokens"], invalid);
+        counter(
+            &mut b.cache_write,
+            &u["cache_creation_input_tokens"],
+            invalid,
+        );
+        let ttl = &u["cache_creation"];
+        *invalid |= !ttl.is_null() && !ttl.is_object();
+        counter(&mut b.write_5m, &ttl["ephemeral_5m_input_tokens"], invalid);
+        counter(&mut b.write_1h, &ttl["ephemeral_1h_input_tokens"], invalid);
+        counter(
+            &mut b.web_searches,
+            &u["server_tool_use"]["web_search_requests"],
+            invalid,
+        );
+        label(
+            &mut self.service_tier,
+            &u["service_tier"],
+            &mut self.conflicting_route,
+        );
+    }
+
+    pub(crate) fn gemini(&mut self, value: &Value, totals: &Usage) {
+        label(
+            &mut self.reported_model,
+            &value["modelVersion"],
+            &mut self.conflicting_route,
+        );
+        let u = &value["usageMetadata"];
+        let b = &mut self.usage;
+        b.totals.clone_from(totals);
+        counter(
+            &mut b.cache_read,
+            &u["cachedContentTokenCount"],
+            &mut self.invalid_usage,
+        );
+        counter(
+            &mut b.reasoning,
+            &u["thoughtsTokenCount"],
+            &mut self.invalid_usage,
+        );
+        let tool_tokens = &u["toolUsePromptTokenCount"];
+        self.additional_work |= !tool_tokens.is_null() && tool_tokens.as_u64() != Some(0);
+        if !self.additional_work {
+            self.invalid_usage |= invalid_sum(
+                &u["totalTokenCount"],
+                totals.input_tokens,
+                totals.output_tokens,
+            );
+        }
+        for (key, modality, field) in [
+            ("promptTokensDetails", "AUDIO", &mut b.audio_input),
+            ("cacheTokensDetails", "AUDIO", &mut b.cached_audio),
+            ("candidatesTokensDetails", "AUDIO", &mut b.audio_output),
+            ("promptTokensDetails", "VIDEO", &mut b.video_input),
+            ("promptTokensDetails", "IMAGE", &mut b.image_tokens),
+        ] {
+            if let Some(list) = u[key].as_array() {
+                let mut entries = list.iter().filter(|v| v["modality"] == modality);
+                if let Some(detail) = entries.next() {
+                    self.invalid_usage |=
+                        entries.next().is_some() || detail["tokenCount"].is_null();
+                    counter(field, &detail["tokenCount"], &mut self.invalid_usage);
+                }
+            } else if !u[key].is_null() {
+                self.invalid_usage = true;
+            }
+        }
+    }
+
+    pub(crate) fn ollama(&mut self, root: &Value, totals: &Usage) {
+        self.route(root);
+        self.usage.totals.clone_from(totals);
+    }
+}
+
+// serde_json::Value may round JSON numbers. Read only the original charge
+// lexeme, never cost_details (upstream components are not another bill).
+fn exact_cost(data: &str, responses: bool, cost: &Value) -> Option<Charge> {
+    #[derive(Deserialize)]
+    struct Cost<'a> {
+        #[serde(borrow)]
+        cost: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        usage: Cost<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Event<'a> {
+        #[serde(borrow)]
+        response: Message<'a>,
+    }
+    let decimal = if let Some(s) = cost.as_str() {
+        s
+    } else if responses {
+        serde_json::from_str::<Event>(data)
+            .ok()?
+            .response
+            .usage
+            .cost
+            .get()
+    } else {
+        serde_json::from_str::<Message>(data).ok()?.usage.cost.get()
+    };
+    Charge::parse(Currency::OpenRouterCredits, decimal).ok()
+}

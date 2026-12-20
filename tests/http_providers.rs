@@ -12,72 +12,186 @@ use tokio::{
     sync::oneshot,
 };
 
+#[path = "http_providers/compaction.rs"]
+mod compaction;
+
+type Request = oneshot::Receiver<(String, Value)>;
+
 async fn fixture(
     status: u16,
     content_type: &str,
     body: Vec<u8>,
 ) -> (String, oneshot::Receiver<(String, Value)>) {
+    let (base, mut requests) = script(vec![(status, content_type, body)]).await;
+    (base, requests.pop().unwrap())
+}
+
+async fn script(responses: Vec<(u16, &str, Vec<u8>)>) -> (String, Vec<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let content_type = content_type.to_owned();
+    let (send, receive): (Vec<_>, Vec<_>) = responses
+        .into_iter()
+        .map(|(status, kind, body)| {
+            let (tx, rx) = oneshot::channel();
+            ((status, kind.to_owned(), body, tx), rx)
+        })
+        .unzip();
     tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0u8; 1024];
-        loop {
-            let n = socket.read(&mut buffer).await.unwrap();
-            if n == 0 {
-                return;
-            }
-            request.extend_from_slice(&buffer[..n]);
-            assert!(request.len() < 2 * 1024 * 1024);
-            if let Some(end) = request.windows(4).position(|x| x == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..end]);
-                let len = headers
-                    .lines()
-                    .find_map(|l| {
-                        l.split_once(':')
-                            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                    })
-                    .unwrap();
-                if request.len() >= end + 4 + len {
-                    let value: Value =
-                        serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
-                    let _ = tx.send((headers.into_owned(), value));
-                    break;
-                }
-            }
+        for (status, content_type, body, tx) in send {
+            serve(&listener, status, &content_type, body, tx).await;
         }
-        let header=format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-        if socket.write_all(header.as_bytes()).await.is_err() {
+    });
+    (format!("http://{addr}"), receive)
+}
+
+async fn serve(
+    listener: &TcpListener,
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
+    tx: oneshot::Sender<(String, Value)>,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let n = socket.read(&mut buffer).await.unwrap();
+        if n == 0 {
             return;
         }
-        // Small chunks include splits inside JSON and multibyte UTF-8.
-        for part in body.chunks(7) {
-            if socket
-                .write_all(format!("{:x}\r\n", part.len()).as_bytes())
-                .await
-                .is_err()
-            {
-                return;
+        request.extend_from_slice(&buffer[..n]);
+        assert!(request.len() < 2 * 1024 * 1024);
+        if let Some(end) = request.windows(4).position(|x| x == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&request[..end]);
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                })
+                .unwrap();
+            if request.len() >= end + 4 + len {
+                let value: Value =
+                    serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
+                let _ = tx.send((headers.into_owned(), value));
+                break;
             }
-            if socket.write_all(part).await.is_err() {
-                return;
-            }
-            if socket.write_all(b"\r\n").await.is_err() {
-                return;
-            }
-            tokio::task::yield_now().await;
         }
-        let _ = socket.write_all(b"0\r\n\r\n").await;
-    });
-    (format!("http://{addr}"), rx)
+    }
+    let header=format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    if socket.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    // Small chunks include splits inside JSON and multibyte UTF-8.
+    for part in body.chunks(7) {
+        if socket
+            .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if socket.write_all(part).await.is_err() {
+            return;
+        }
+        if socket.write_all(b"\r\n").await.is_err() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = socket.write_all(b"0\r\n\r\n").await;
 }
 fn sse(text: &str) -> Vec<u8> {
     format!("data: {}\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":text}}]})).into_bytes()
 }
+#[tokio::test]
+async fn meter_tracks_original_invocation_across_trailers_and_loss() {
+    use aw::{
+        metering::{Currency, Meter, Outcome as Dispatch},
+        provider::{LazyHttpProvider, Provider},
+    };
+    use aw_agent_core::{
+        AccountDescriptor, InvocationContext, Message, PrincipalId, ProviderAccounts, Role,
+    };
+    use std::sync::Arc;
+    let trailer = r#"{"model":"routed","provider":"upstream","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2},"cost":1.0001e-8,"cost_details":{"upstream_inference_cost":99}}}"#;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |report| tx.send(report).unwrap()).unwrap();
+    let actor = PrincipalId::new("tester").unwrap();
+    let pool = ProviderAccounts::new("local").unwrap();
+    let messages = [Message::text(1, Role::User, "private prompt")];
+    let mut attempts = Vec::new();
+    for ordinal in 1..=2 {
+        let end = if ordinal == 1 { "" } else { "data: [DONE]\n\n" };
+        let body = format!(
+            r#"data: {{"choices":[{{"delta":{{"content":"answer"}},"finish_reason":"stop"}}]}}
+
+data: {trailer}
+
+{end}"#
+        );
+        let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+        let mut p = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+        p.dialect = Some(config::Dialect::Openrouter);
+        let provider = Arc::new(
+            LazyHttpProvider::new(p, Duration::from_secs(3))
+                .unwrap()
+                .with_meter(meter.clone()),
+        );
+        if ordinal == 1 {
+            pool.register(
+                AccountDescriptor::personal("work", actor.clone(), "local", ["alias".to_owned()]),
+                provider.clone(),
+            )
+            .unwrap();
+        }
+        let selection = pool.select(&actor, "work", "alias").unwrap();
+        let context = InvocationContext {
+            identity: selection.identity().clone(),
+            turn_id: 7,
+            ordinal,
+            purpose: Default::default(),
+            scope: None,
+        };
+        let result = provider
+            .invoke(&context, &messages, "alias", &[], &mut |_| Ok(()))
+            .await;
+        assert_eq!(result.is_ok(), ordinal == 2);
+        request.await.unwrap();
+        let report = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.context.as_ref().unwrap().ordinal, ordinal);
+        assert_eq!(
+            &report.context.as_ref().unwrap().identity,
+            selection.identity()
+        );
+        assert_eq!(report.requested_model, "alias");
+        assert_eq!(report.observation.reported_model.as_deref(), Some("routed"));
+        assert_eq!(report.observation.provider.as_deref(), Some("upstream"));
+        assert_eq!(report.observation.usage.cache_read, Some(3));
+        assert_eq!(report.observation.usage.reasoning, Some(2));
+        let charge = report.observation.reported_charge.unwrap();
+        assert_eq!(
+            (charge.currency, charge.pico),
+            (Currency::OpenRouterCredits, 10001)
+        );
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("private prompt"));
+        attempts.push(report);
+    }
+    let mut second = attempts.pop().unwrap();
+    let first = attempts.pop().unwrap();
+    assert!(first.destination.is_some());
+    assert_ne!(first.destination, second.destination);
+    assert_eq!(first.outcome, Dispatch::Unconfirmed);
+    assert_eq!(second.outcome, Dispatch::Terminal);
+    let charge = first.observation.reported_charge.unwrap();
+    assert!(second.record_charge(first.id, charge).is_err());
+    second.record_charge(second.id, charge).unwrap();
+}
+
 #[tokio::test]
 async fn openai_stream_and_request_shape() {
     let (base, request) = fixture(200, "text/event-stream", sse("héllo 🐦")).await;
@@ -214,6 +328,167 @@ async fn named_runtime_instances_keep_same_model_and_credentials_separate() {
         assert!(headers.contains(&format!("authorization: Bearer {key}\r\n")));
         assert_eq!(body["model"], "shared-alias");
     }
+}
+
+#[tokio::test]
+async fn model_constraints_follow_the_selected_connection_without_granting_models() {
+    use aw::provider::{LazyHttpProvider, Provider};
+    use aw_agent_core::{AccountDescriptor, Message, PrincipalId, ProviderAccounts, Role};
+    use std::sync::Arc;
+
+    let (base, request) = fixture(200, "text/event-stream", sse("ok")).await;
+    let mut config = config::parse(
+        &format!(
+            r#"
+        [profiles.work]
+        kind="openai"
+        base_url="{base}/v1"
+        model="writer"
+        models=["reader"]
+        [model_policy.organization.all.defaults]
+        max_tokens=512
+        constraints.max_tokens=768
+        overrides.max_tokens=["user","session"]
+        [profiles.work.policy.defaults]
+        max_tokens=1024
+        [profiles.work.capabilities]
+        tools=true
+        context_tokens=32000
+        video_input=true
+        [profiles.work.model_capabilities.reader]
+        tools=false
+        thinking=false
+        context_tokens=16000
+        [profiles.work.model_capabilities.unlisted]
+        tools=true
+    "#
+        ),
+        None,
+    )
+    .unwrap();
+    let work = config.connection("work").unwrap();
+    let mut other = work.clone();
+    other.model_capabilities.clear();
+    config.add_connection("other", other).unwrap();
+    let roundtrip: config::FileConfig =
+        serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+    let actor = PrincipalId::new("local").unwrap();
+    let accounts = ProviderAccounts::new("local").unwrap();
+    for name in ["work", "other"] {
+        let profile = roundtrip.connection(name).unwrap();
+        accounts
+            .register(
+                AccountDescriptor::personal(
+                    name,
+                    actor.clone(),
+                    "local",
+                    profile.effective_models(),
+                ),
+                Arc::new(LazyHttpProvider::new(profile, Duration::from_secs(1)).unwrap()),
+            )
+            .unwrap();
+    }
+    let reader = accounts.select(&actor, "work", "reader").unwrap();
+    assert!(!reader.supports_tools().unwrap());
+    let facts = reader.recorded_inference().unwrap().unwrap();
+    assert_eq!(facts.context_tokens, Some(16000));
+    assert_eq!(
+        facts.supports_video_input,
+        Some(false),
+        "no Chat video encoder"
+    );
+    assert!(accounts
+        .select(&actor, "work", "writer")
+        .unwrap()
+        .supports_tools()
+        .unwrap());
+    assert!(accounts
+        .select(&actor, "other", "reader")
+        .unwrap()
+        .supports_tools()
+        .unwrap());
+    assert!(accounts.select(&actor, "work", "unlisted").is_err());
+    let session: config::ModelPolicy = serde_json::from_value(serde_json::json!({
+        "models": {"writer":{"max_tokens":128,"reasoning_effort":"high"}}
+    }))
+    .unwrap();
+    let mut too_large = session.clone();
+    too_large.models.get_mut("writer").unwrap().max_tokens = Some(769);
+    assert!(work.with_session_policy(Some(too_large)).is_err());
+    let mut profile = work.with_session_policy(Some(session)).unwrap();
+    assert_eq!(work.resolve_model("writer").unwrap().max_tokens, Some(512));
+    profile.reasoning_effort = Some(config::ReasoningEffort::High);
+    let provider = LazyHttpProvider::new(profile, Duration::from_secs(1)).unwrap();
+    let messages = [Message::text(1, Role::User, "question")];
+    assert!(provider
+        .stream(&messages, "reader", &mut |_| Ok(()))
+        .await
+        .is_err());
+    provider
+        .stream(&messages, "writer", &mut |_| Ok(()))
+        .await
+        .unwrap();
+    let (_, body) = request.await.unwrap();
+    assert_eq!(body["model"], "writer");
+    assert_eq!(body["max_tokens"], 128);
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
+    use aw::provider::Provider;
+    use aw_agent_core::{Message, Role};
+    let (base, request) = fixture(200, "text/event-stream", sse("answer")).await;
+    let mut profile = config::Preset::named("deepseek").unwrap().profile();
+    profile.ca_file = Some("old-private-ca.pem".into());
+    profile.allow_insecure_http = true;
+    profile
+        .apply_api_overrides(None, Some(&base), None)
+        .unwrap();
+    assert!(
+        profile.api_key_env.is_none() && profile.ca_file.is_none() && !profile.allow_insecure_http
+    );
+    let settings = config::parse(
+        &format!(
+            r#"
+        [profiles.proxy]
+        kind = "openai"
+        base_url = "{base}"
+        dialect = "deepseek"
+        [profiles.proxy.options]
+        type = "deepseek"
+        thinking = false
+        [profiles.proxy.model_options."same"]
+        type = "deepseek"
+        thinking = true
+        effort = "max"
+    "#
+        ),
+        None,
+    )
+    .unwrap();
+    let mut proxy = settings.connection("proxy").unwrap();
+    assert_eq!(profile.adapter(), proxy.adapter());
+    let messages = [Message::text(1, Role::User, "hello")];
+    let normal = config::Profile::for_endpoint(config::ProviderKind::Openai, &base);
+    let standard = HttpProvider::new(normal, Duration::from_secs(2)).unwrap();
+    assert!(standard.body(&messages, "same").get("thinking").is_none());
+    proxy.temperature = Some(0.3);
+    assert!(proxy.validate().is_err());
+    proxy.temperature = None;
+    let provider = HttpProvider::new(proxy, Duration::from_secs(2)).unwrap();
+    let other = provider.body(&messages, "other");
+    assert_eq!(other["thinking"]["type"], "disabled");
+    assert!(other.get("reasoning_effort").is_none());
+    provider
+        .stream(&messages, "same", &mut |_| Ok(()))
+        .await
+        .unwrap();
+    let (headers, body) = request.await.unwrap();
+    assert!(!headers.contains("authorization:"));
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["reasoning_effort"], "max");
+    assert!(body.get("temperature").is_none());
 }
 
 #[tokio::test]

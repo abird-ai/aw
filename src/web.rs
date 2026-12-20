@@ -367,12 +367,15 @@ impl SessionState {
 #[derive(Clone, Debug, Serialize)]
 struct SettingsProfileView {
     name: String,
+    dialect: config::Dialect,
+    local: Option<config::ModelContract>,
     profile: config::Profile,
     builtin: bool,
     is_default: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 struct SettingsView {
+    dialects: Vec<(config::ProviderKind, &'static [config::Dialect])>,
     profiles: Vec<SettingsProfileView>,
     default_profile: Option<String>,
     config_path: Option<String>,
@@ -388,6 +391,7 @@ struct SettingsProfileCommand {
     #[serde(default)]
     create_only: bool,
     kind: config::ProviderKind,
+    dialect: Option<config::Dialect>,
     base_url: String,
     default_model: Option<String>,
     #[serde(default)]
@@ -1884,6 +1888,7 @@ fn application_scoped(
         .route("/api/workspace/target/action",post(workspace::remote_action))
         .route("/api/settings",get(settings_view))
         .route("/api/settings/profile",post(settings_profile))
+        .route("/api/settings/model",post(settings_model))
         .route("/api/settings/profile/remove",post(settings_profile_remove))
         .route("/api/settings/default",post(settings_default))
         .route("/api/settings/ui",post(settings_ui))
@@ -2389,6 +2394,11 @@ fn settings_projection(settings: &LocalSettingsState) -> SettingsView {
         .iter()
         .map(|(name, profile)| SettingsProfileView {
             name: name.clone(),
+            dialect: profile.adapter().dialect,
+            local: profile
+                .model
+                .as_deref()
+                .and_then(|id| profile.resolve_model(id).ok()),
             profile: profile.clone(),
             builtin: config::Preset::named(name).is_some()
                 && !settings.file_config.profiles.contains_key(name),
@@ -2396,7 +2406,20 @@ fn settings_projection(settings: &LocalSettingsState) -> SettingsView {
         })
         .collect::<Vec<_>>();
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    use config::ProviderKind::*;
     SettingsView {
+        dialects: [
+            Openai,
+            OpenaiText,
+            OpenaiResponses,
+            Anthropic,
+            Azure,
+            Gemini,
+            Ollama,
+        ]
+        .into_iter()
+        .map(|kind| (kind, config::Dialect::for_api(kind)))
+        .collect(),
         profiles,
         default_profile: settings.file_config.default_profile.clone(),
         config_path: settings
@@ -2902,6 +2925,7 @@ async fn settings_chatgpt_finish(
                 &settings.file_config,
                 config::ProfileUpdate {
                     name: setup.profile_name.clone(),
+                    dialect: Some(config::Dialect::EncryptedResponses),
                     kind: config::ProviderKind::OpenaiResponses,
                     base_url: "https://api.openai.com/v1".into(),
                     default_model: Some(model),
@@ -2955,6 +2979,37 @@ async fn settings_view(State(app): State<AppState>) -> ApiResult<Json<SettingsVi
     Ok(Json(settings_projection(&settings)))
 }
 
+/// Explicit local inspection only. Never return the cache's credential
+/// verifier, probe another model, refresh, or change the active selection.
+async fn settings_model(
+    State(app): State<AppState>,
+    Json(command): Json<SettingsNameCommand>,
+) -> ApiResult<Json<crate::catalog::ModelDetail>> {
+    let profile = local_settings_guard(&app)?
+        .file_config
+        .profiles
+        .get(&command.name)
+        .filter(|p| p.oauth_connector.is_none())
+        .cloned()
+        .ok_or(ApiError(
+            StatusCode::BAD_REQUEST,
+            "choose a saved HTTP profile",
+        ))?;
+    let detail = store_work(move || {
+        let id = profile
+            .model
+            .as_deref()
+            .ok_or_else(|| Error::Config("no default model".into()))?;
+        crate::catalog::Cache::default_user()?
+            .for_connection(&command.name)?
+            .detail(&profile, id)
+    })
+    .await?;
+    detail
+        .map(Json)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "model unavailable"))
+}
+
 async fn settings_profile(
     State(app): State<AppState>,
     payload: std::result::Result<
@@ -2992,6 +3047,7 @@ async fn settings_profile(
             &settings.file_config,
             config::ProfileUpdate {
                 name: command.name,
+                dialect: command.dialect,
                 kind: command.kind,
                 base_url: command.base_url,
                 default_model: command.default_model,
@@ -5173,6 +5229,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let inspected = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/settings/model",
+                serde_json::json!({"name":"local-test"}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(inspected.status(), StatusCode::OK);
+        let body = to_bytes(inspected.into_body(), 1024 * 1024).await.unwrap();
+        let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["info"]["id"], "fixture-model");
+        assert_eq!(detail["local"]["protocol"], "ollama");
+        assert_eq!(detail["projected"]["image_input"], false);
+        assert!(detail["fresh"].is_null());
+        assert!(!detail.to_string().contains("LOCAL_TEST_KEY"));
         let duplicate = router.clone().oneshot(request(
             "POST","/api/settings/profile",
             serde_json::json!({"name":"local-test","kind":"ollama","base_url":"http://127.0.0.1:11435",

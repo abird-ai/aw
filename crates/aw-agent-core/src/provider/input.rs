@@ -130,7 +130,8 @@ impl TurnOptions {
         Ok((prompt, options))
     }
 
-    pub(crate) fn check_model_input(&self, facts: &ModelFacts) -> Result<()> {
+    /// Check explicit local modality refusals without reading any credentials.
+    pub fn check_model_input(&self, facts: &ModelFacts) -> Result<()> {
         if self.has_image() && facts.supports_image_input == Some(false) {
             return Err(Error::Unavailable(
                 "selected model does not accept image input",

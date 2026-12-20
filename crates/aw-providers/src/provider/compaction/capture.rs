@@ -1,0 +1,150 @@
+//! Verify terminal items against the actual stream before private replay.
+use crate::{Error, Result};
+use aw_agent_core::limits::{json_size_within, MAX_CONTEXT_BYTES, MAX_MESSAGES, MAX_OUTPUT_BYTES};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub(super) const MAX_WINDOW: usize = MAX_CONTEXT_BYTES * 2;
+
+pub(super) fn bound(items: &(impl Serialize + ?Sized)) -> Result<()> {
+    json_size_within(items, MAX_WINDOW)
+        .ok()
+        .flatten()
+        .ok_or(Error::Limit("Responses private window exceeds 2 MiB"))?;
+    Ok(())
+}
+
+fn fingerprint(item: &Value) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, item)
+        .map_err(|_| Error::Protocol("invalid Responses item"))?;
+    Ok(digest.finalize().into())
+}
+
+#[derive(Default)]
+pub(in crate::provider) struct Capture {
+    pub(super) text: String,
+    pub(super) output: Vec<Value>,
+    done: BTreeMap<usize, [u8; 32]>,
+}
+
+impl Capture {
+    pub(in crate::provider) fn event(&mut self, kind: &str, event: &Value) -> Result<()> {
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(delta) = event["delta"].as_str() {
+                    if self.text.len() + delta.len() > MAX_OUTPUT_BYTES {
+                        return Err(Error::Limit("Responses visible output too large"));
+                    }
+                    self.text.push_str(delta);
+                }
+            }
+            "response.output_item.done" => {
+                let index = event["output_index"]
+                    .as_u64()
+                    .filter(|&i| i < MAX_MESSAGES as u64)
+                    .ok_or(Error::Protocol("invalid Responses output index"))?
+                    as usize;
+                if self
+                    .done
+                    .insert(index, fingerprint(&event["item"])?)
+                    .is_some()
+                {
+                    return Err(Error::Protocol("duplicate Responses item"));
+                }
+            }
+            "response.completed" => {
+                let items = output(&event["response"], Some(&self.text))?;
+                for (&index, digest) in &self.done {
+                    if items.get(index).map(fingerprint).transpose()?.as_ref() != Some(digest) {
+                        return Err(Error::Protocol(
+                            "Responses terminal items conflict with the stream",
+                        ));
+                    }
+                }
+                self.output = items.to_vec();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Standalone windows can include retained user input and call results.
+/// Do not accept new instruction, configuration or tool-declaration items.
+pub(super) fn output<'a>(response: &'a Value, streamed: Option<&str>) -> Result<&'a [Value]> {
+    let items = response["output"]
+        .as_array()
+        .filter(|items| !items.is_empty() && items.len() <= MAX_MESSAGES)
+        .ok_or(Error::Protocol("missing or oversized Responses output"))?;
+    bound(items)?;
+    let mut text = String::new();
+    let mut compacted = false;
+    for item in items {
+        let kind = item["type"].as_str();
+        match kind {
+            Some("compaction" | "reasoning") => {
+                if item["encrypted_content"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(Error::Protocol("missing encrypted Responses item"));
+                }
+                if kind == Some("compaction") {
+                    if item["id"].as_str().is_none_or(str::is_empty) {
+                        return Err(Error::Protocol("missing compaction identity"));
+                    }
+                    compacted = true;
+                }
+            }
+            Some("message") | None
+                if item["role"] == "assistant" && (kind.is_some() || streamed.is_none()) =>
+            {
+                if item["content"].is_string() && streamed.is_none() {
+                    continue;
+                }
+                let parts = item["content"]
+                    .as_array()
+                    .ok_or(Error::Protocol("invalid Responses message"))?;
+                for part in parts {
+                    if part["type"] != "output_text"
+                        && !(streamed.is_none() && part["type"] == "input_text")
+                    {
+                        return Err(Error::Protocol("unsupported compacted message content"));
+                    }
+                    text.push_str(
+                        part["text"]
+                            .as_str()
+                            .ok_or(Error::Protocol("missing Responses text"))?,
+                    );
+                }
+            }
+            Some("message") | None if streamed.is_none() && item["role"] == "user" => {
+                if !(item["content"].is_string()
+                    || item["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .all(|p| p["type"] == "input_text" && p["text"].is_string())
+                    }))
+                {
+                    return Err(Error::Protocol("invalid retained user input"));
+                }
+            }
+            Some("function_call")
+                if item["call_id"].is_string()
+                    && item["name"].is_string()
+                    && item["arguments"].is_string() => {}
+            Some("function_call_output")
+                if streamed.is_none()
+                    && item["call_id"].is_string()
+                    && item["output"].is_string() => {}
+            _ => return Err(Error::Protocol("unsupported private Responses item")),
+        }
+    }
+    if streamed.is_some_and(|s| s != text) || (streamed.is_none() && !compacted) {
+        return Err(Error::Protocol("unconfirmed Responses output window"));
+    }
+    Ok(items)
+}

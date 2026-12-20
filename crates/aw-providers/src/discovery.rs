@@ -1,11 +1,13 @@
 //! Explicit bounded model discovery. This is descriptive catalog input, never
 //! a grant to run a model, change account, or automatically select a new route.
+mod openrouter;
 use crate::{
-    catalog::{ModelInfo, ModelOrigin, PriceOrigin, Pricing},
-    config::{validate_model, CatalogRoute, Profile, ProviderKind},
+    catalog::{ModelInfo, ModelOrigin},
+    config::{validate_model, CatalogRoute, DiscoveryMode, Profile, ProviderKind},
     transport, Error, Result,
 };
 use futures_util::StreamExt;
+pub use openrouter::{EndpointInfo, EndpointListing};
 use reqwest::Url;
 use serde_json::Value;
 use std::{collections::BTreeSet, io::Read, time::Duration};
@@ -17,13 +19,27 @@ const MAX_PAGES: usize = 16;
 
 /// Both TUI onboarding and CLI use the same private cache and discovery source.
 pub async fn discover_models(profile: &Profile) -> Result<Vec<String>> {
+    if profile.discovery_mode() == DiscoveryMode::Manual {
+        return crate::catalog::manual_models(profile);
+    }
     crate::catalog::Cache::default_user()?
         .for_setup(profile)
         .await
 }
 
-pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<ModelInfo>> {
-    profile.validate()?;
+pub(crate) fn require_online(profile: &Profile) -> Result<()> {
+    if profile.discovery_mode() != DiscoveryMode::Online {
+        return Err(Error::Denied(
+            "online model discovery disabled by profile policy",
+        ));
+    }
+    if profile.adapter().endpoint.catalog == CatalogRoute::Manual {
+        return Err(Error::Unavailable("configure deployment names explicitly"));
+    }
+    profile.validate()
+}
+
+fn discovery_client(profile: &Profile) -> Result<reqwest::Client> {
     if profile.oauth_connector.is_some() {
         return Err(Error::Denied(
             "generic discovery cannot access OAuth/plan credentials",
@@ -50,10 +66,70 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
             .map_err(|_| Error::Config("invalid PEM certificate".into()))?;
         builder = builder.add_root_certificate(cert);
     }
-    let client = builder.build().map_err(transport)?;
+    builder.build().map_err(transport)
+}
+
+async fn get_json(request: reqwest::RequestBuilder, bytes_total: &mut usize) -> Result<Value> {
+    let response = request.send().await.map_err(transport)?;
+    if !response.status().is_success() {
+        return Err(Error::http(response.status().as_u16()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|v| v > MAX_PAGE_BYTES as u64)
+    {
+        return Err(Error::Limit("model discovery page too large"));
+    }
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(transport)?;
+        *bytes_total = bytes_total.saturating_add(chunk.len());
+        if body.len().saturating_add(chunk.len()) > MAX_PAGE_BYTES || *bytes_total > MAX_TOTAL_BYTES
+        {
+            return Err(Error::Limit(
+                "model discovery exceeds bounded response bytes",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| Error::Protocol("invalid model discovery JSON"))?;
+
+    Ok(value)
+}
+
+/// One public, exact-model query. No inference credential, cache mutation,
+/// routing, automatic follow-ups or alternate origins.
+pub async fn fetch_endpoints(profile: &Profile, model: &str) -> Result<EndpointListing> {
+    require_online(profile)?;
+    if !profile.model_allowed(model) {
+        return Err(Error::Denied("model excluded by profile policy"));
+    }
+    let url = openrouter::endpoint_url(profile, model)?;
+    let client = discovery_client(profile)?;
+    let value = get_json(client.get(url.clone()), &mut 0).await?;
+    Ok(EndpointListing {
+        model: model.into(),
+        source: url.into(),
+        fetched_at: crate::catalog::now()?,
+        endpoints: openrouter::endpoints(model, &value)?,
+    })
+}
+
+pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<ModelInfo>> {
+    let mut models = fetch_catalog_raw(profile, secret).await?;
+    models.retain(|info| profile.model_allowed(&info.id));
+    Ok(models)
+}
+
+/// The shared cache needs the complete observation, not the caller's listing.
+pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Result<Vec<ModelInfo>> {
+    require_online(profile)?;
+    let client = discovery_client(profile)?;
     let base = discovery_endpoint(profile)?;
     let adapter = profile.adapter();
-    let public = matches!(adapter.catalog, CatalogRoute::Public(_));
+    let public = matches!(adapter.endpoint.catalog, CatalogRoute::Public(_));
     let format = if public {
         ProviderKind::Openai
     } else {
@@ -69,11 +145,7 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
             "discovery API key lacks an explicit credential reference",
         ));
     }
-    let official_openrouter = matches!(
-        profile.kind,
-        ProviderKind::Openai | ProviderKind::OpenaiResponses
-    ) && base.host_str() == Some("openrouter.ai")
-        && base.path() == "/api/v1/models";
+    let openrouter = adapter.endpoint.catalog == CatalogRoute::OpenRouter;
     let mut models = Vec::new();
     let mut names = BTreeSet::new();
     let mut cursors = BTreeSet::new();
@@ -93,37 +165,9 @@ pub async fn fetch_catalog(profile: &Profile, secret: &[u8]) -> Result<Vec<Model
             }
         }
         let request = adapter.catalog_request(client.get(endpoint), secret)?;
-        let response = request.send().await.map_err(transport)?;
-        if !response.status().is_success() {
-            return Err(Error::http(response.status().as_u16()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|v| v > MAX_PAGE_BYTES as u64)
-        {
-            return Err(Error::Limit("model discovery page too large"));
-        }
-        let mut body = Vec::new();
-        let mut chunks = response.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(transport)?;
-            bytes_total = bytes_total.saturating_add(chunk.len());
-            if body.len().saturating_add(chunk.len()) > MAX_PAGE_BYTES
-                || bytes_total > MAX_TOTAL_BYTES
-            {
-                return Err(Error::Limit(
-                    "model discovery exceeds bounded response bytes",
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|_| Error::Protocol("invalid model discovery JSON"))?;
-        let (entries, next) = parse_page(format, &value, official_openrouter)?;
-        for mut info in entries {
-            if !profile.supports_tools() {
-                info.supports_tools = Some(false);
-            }
+        let value = get_json(request, &mut bytes_total).await?;
+        let (entries, next) = parse_page(format, &value, openrouter)?;
+        for info in entries {
             if names.insert(info.id.clone()) {
                 if models.len() >= MAX_MODELS {
                     return Err(Error::Limit("model list too large"));
@@ -160,12 +204,14 @@ pub(crate) fn discovery_endpoint(profile: &Profile) -> Result<Url> {
     let mut url = Url::parse(&profile.base_url)
         .map_err(|_| Error::Config("invalid provider base_url".into()))?;
     let prefix = url.path().trim_end_matches('/');
-    match profile.adapter().catalog {
+    match profile.adapter().endpoint.catalog {
         CatalogRoute::Manual => {
             return Err(Error::Unavailable("configure deployment names explicitly"))
         }
         CatalogRoute::Public(path) => url.set_path(path),
-        CatalogRoute::Models => url.set_path(&format!("{prefix}/models")),
+        CatalogRoute::Models | CatalogRoute::OpenRouter => {
+            url.set_path(&format!("{prefix}/models"))
+        }
         CatalogRoute::Tags => url.set_path(&format!("{prefix}/api/tags")),
     }
     Ok(url)
@@ -221,8 +267,7 @@ pub(crate) fn parse_page(
         match kind {
             ProviderKind::Anthropic => {
                 info.display_name = label(entry, "display_name");
-                info.context_tokens = entry.get("max_input_tokens").and_then(positive);
-                info.input_tokens = info.context_tokens;
+                info.input_tokens = entry.get("max_input_tokens").and_then(positive);
                 info.output_tokens = entry.get("max_tokens").and_then(positive);
                 info.supports_thinking = entry
                     .pointer("/capabilities/thinking/supported")
@@ -247,7 +292,6 @@ pub(crate) fn parse_page(
                 }
                 info.display_name = label(entry, "displayName");
                 info.input_tokens = entry.get("inputTokenLimit").and_then(positive);
-                info.context_tokens = info.input_tokens;
                 info.output_tokens = entry.get("outputTokenLimit").and_then(positive);
                 info.supports_thinking = entry.get("thinking").and_then(Value::as_bool);
             }
@@ -257,7 +301,7 @@ pub(crate) fn parse_page(
             | ProviderKind::OpenaiResponses => {
                 info.display_name = label(entry, "name");
                 info.context_tokens = entry.get("context_length").and_then(positive);
-                info.input_tokens = info.context_tokens;
+                info.input_tokens = entry.get("max_input_tokens").and_then(positive);
                 info.output_tokens = entry
                     .pointer("/top_provider/max_completion_tokens")
                     .and_then(positive)
@@ -275,31 +319,7 @@ pub(crate) fn parse_page(
                         .and_then(Value::as_bool);
                 }
                 if openrouter {
-                    if let Some(pricing) = entry.get("pricing") {
-                        let input = pricing
-                            .get("prompt")
-                            .and_then(Value::as_str)
-                            .and_then(|v| crate::catalog::parse_usd_per_token(v).ok());
-                        let output = pricing
-                            .get("completion")
-                            .and_then(Value::as_str)
-                            .and_then(|v| crate::catalog::parse_usd_per_token(v).ok());
-                        if let (Some(input), Some(output)) = (input, output) {
-                            info.pricing = Some(Pricing {
-                                input_micro_usd_per_mtok: input,
-                                output_micro_usd_per_mtok: output,
-                                cache_read_micro_usd_per_mtok: pricing
-                                    .get("input_cache_read")
-                                    .and_then(Value::as_str)
-                                    .and_then(|v| crate::catalog::parse_usd_per_token(v).ok()),
-                                cache_write_micro_usd_per_mtok: pricing
-                                    .get("input_cache_write")
-                                    .and_then(Value::as_str)
-                                    .and_then(|v| crate::catalog::parse_usd_per_token(v).ok()),
-                                origin: PriceOrigin::ProviderReported,
-                            });
-                        }
-                    }
+                    openrouter::enrich(&mut info, entry)?;
                 }
             }
             ProviderKind::Ollama => {
@@ -333,32 +353,15 @@ fn label(entry: &Value, key: &str) -> Option<String> {
     entry
         .get(key)
         .and_then(Value::as_str)
-        .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
         .map(str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TokenField;
     fn profile(kind: ProviderKind, base_url: &str) -> Profile {
-        Profile {
-            kind,
-            base_url: base_url.into(),
-            model: None,
-            models: vec![],
-            api_key_env: None,
-            oauth_connector: None,
-            oauth_host_id: None,
-            allow_insecure_http: false,
-            token_field: TokenField::MaxTokens,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: None,
-            think: None,
-            ca_file: None,
-            include_usage: false,
-        }
+        Profile::for_endpoint(kind, base_url)
     }
     #[test]
     fn discovery_urls_follow_provider_wire_roots() {
@@ -401,6 +404,106 @@ mod tests {
     }
 
     #[test]
+    fn router_prices_use_request_time_then_highest_exceeded_prompt_threshold() {
+        use crate::{
+            catalog::RateUnit::*,
+            metering::{estimate, Breakdown, Gap, Quote},
+        };
+        use serde_json::json;
+        let entry = json!({"data":[{"id":"demo/m","pricing":{
+            "prompt":"1e-6","completion":"0.000004","internal_reasoning":"0.000005",
+            "input_cache_read":"0","input_cache_write":"0.000002","input_cache_write_1h":"0.000008",
+            "request":"0.25","web_search":"0.05",
+            "overrides":[
+                {"utc_days":["thursday"],"utc_start":2300,"utc_end":200,"prompt":"0.000002"},
+                {"min_prompt_tokens":10,"prompt":"0.000003"},
+                {"min_prompt_tokens":4,"completion":"0.000009"}]
+        }}]});
+        let (mut models, _) = parse_page(ProviderKind::Openai, &entry, true).unwrap();
+        let tariff = models.pop().unwrap().facets.tariff.unwrap();
+        let quote = Quote {
+            model: "demo/m".into(),
+            origin: crate::catalog::PriceOrigin::ProviderReported,
+            observed_at: Some(0),
+            tariff,
+        };
+        // Ten inclusive input tokens, three inclusive output tokens.
+        let mut usage = Breakdown::from_disjoint_tokens(4, 2, 3, 2, 1, 1).unwrap();
+        usage.web_searches = Some(1);
+        let price = |u: &Breakdown, at| estimate(Some(&quote), u, Some(at));
+        let result = price(&usage, 3600);
+        assert_eq!(result.estimated_micro_usd(), Some(300043));
+        assert_eq!(result.lines[&CacheReadToken].amount_pico_usd, Some(0));
+        assert_eq!(result.lines[&CacheWriteToken].quantity, 2);
+        assert_eq!(result.lines[&CacheWriteToken1h].quantity, 1);
+        assert_eq!(result.lines[&OutputToken].quantity, 2);
+        assert_eq!(price(&usage, 7200).estimated_micro_usd(), Some(300039));
+        usage.totals.input_tokens = Some(11);
+        // Higher band wins; the lower band's completion rate does not stack.
+        assert_eq!(price(&usage, 3600).estimated_micro_usd(), Some(300040));
+        let stale = price(&usage, 90000);
+        assert!(stale.gaps.contains(&Gap::StaleQuote));
+        assert!(stale.total_pico_usd().is_none());
+        assert!(stale.subtotal_pico_usd.is_some());
+        usage.write_1h = None;
+        assert!(price(&usage, 3600)
+            .gaps
+            .contains(&Gap::UnknownWriteLifetime));
+    }
+
+    #[test]
+    fn router_variants_are_bounded_exact_and_not_inference_routes() {
+        use crate::catalog::{RateUnit, ReportedRate};
+        use serde_json::json;
+        let mut p = crate::config::Preset::named("openrouter")
+            .unwrap()
+            .profile();
+        let id = "author/name:free";
+        assert_eq!(
+            openrouter::endpoint_url(&p, id).unwrap().as_str(),
+            "https://openrouter.ai/api/v1/models/author/name:free/endpoints"
+        );
+        for invalid in [
+            "author",
+            "../name",
+            "author/..",
+            "a/b/c",
+            "a/%2F",
+            "a/b?query",
+            "a/",
+        ] {
+            assert!(openrouter::endpoint_url(&p, invalid).is_err());
+        }
+        p.apply_api_overrides(None, Some("https://proxy.example/v1"), None)
+            .unwrap();
+        assert!(openrouter::endpoint_url(&p, id).is_err());
+        let data = json!({"data":{"id":id,"endpoints":[
+            {"provider_name":"P","name":"Variant","tag":"p/base","context_length":1024,
+                "supported_parameters":["tools"],"pricing":{"prompt":"-1","completion":"0","image":"1.50"}},
+            {"provider_name":"P","name":"Variant","tag":"p/high","context_length":2048,
+                "max_prompt_tokens":1800,"max_completion_tokens":256,"status":0,
+                "pricing":{"prompt":"0","completion":"0","overrides":[{"condition":{}}]}}
+        ]}});
+        let variants = openrouter::endpoints(id, &data).unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[1].max_prompt_tokens, Some(1800));
+        assert_ne!(variants[0].tag, variants[1].tag);
+        let card = variants[0].facets.tariff.as_ref().unwrap();
+        assert_eq!(card.per_unit[&RateUnit::InputToken], ReportedRate::Dynamic);
+        assert_eq!(
+            card.per_unit[&RateUnit::ImageInput],
+            ReportedRate::Usd("1.50".into())
+        );
+        assert_eq!(card.token_pricing(), None);
+        let conditional = variants[1].facets.tariff.as_ref().unwrap();
+        assert!(conditional.conditional && conditional.token_pricing().is_none());
+        assert!(openrouter::endpoints("other/id", &data).is_err());
+        let mut bad = data;
+        bad["data"]["endpoints"][1]["pricing"]["prompt"] = json!("-2");
+        assert!(openrouter::endpoints(id, &bad).is_err());
+    }
+
+    #[test]
     fn parses_provider_metadata_and_self_reported_rates_without_inventing_unknowns() {
         let (openai, _) = parse_page(
             ProviderKind::Openai,
@@ -409,7 +512,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(openai.len(), 2);
-        assert_eq!(openai[0].pricing, None);
+        assert_eq!(openai[0].token_pricing(), None);
         assert_eq!(openai[0].context_tokens, None);
         let (anthropic, next) = parse_page(ProviderKind::Anthropic,
             &serde_json::json!({"data":[{"id":"claude-test","max_input_tokens":200000,
@@ -417,6 +520,7 @@ mod tests {
               "has_more":true,"last_id":"claude-test"}),false).unwrap();
         assert_eq!(next.as_deref(), Some("claude-test"));
         assert_eq!(anthropic[0].input_tokens, Some(200000));
+        assert_eq!(anthropic[0].context_tokens, None);
         assert_eq!(anthropic[0].supports_thinking, Some(true));
         let (gemini,_) = parse_page(ProviderKind::Gemini,
             &serde_json::json!({"models":[
@@ -435,22 +539,58 @@ mod tests {
         assert!(ollama.iter().all(|m| m.context_tokens.is_none()));
         let entry = serde_json::json!({"data":[{"id":"openai/example",
           "context_length":123456,"top_provider":{"max_completion_tokens":5120},
-          "supported_parameters":["tools"],
-          "pricing":{"prompt":"0.000003","completion":"0.000015"}}]});
+          "architecture":{"input_modalities":["text","image"],"output_modalities":["text","audio"]},
+          "supported_parameters":["tools"],"reasoning":{"mandatory":true,"supported_efforts":[null,"high"],"supports_max_tokens":false},
+          "pricing":{"prompt":"0.000003","completion":"0.000015","input_cache_write_1h":"0.000007","internal_reasoning":"0"}}]});
         let (third_party, _) = parse_page(ProviderKind::Openai, &entry, false).unwrap();
-        assert_eq!(third_party[0].pricing, None);
+        assert_eq!(third_party[0].token_pricing(), None);
         let (rated, _) = parse_page(ProviderKind::Openai, &entry, true).unwrap();
+        assert_eq!(rated[0].supports_thinking, Some(true));
+        let info = &rated[0];
+        let reasoning = info.facets.reasoning.as_ref().unwrap();
         assert_eq!(
-            rated[0].pricing.as_ref().unwrap().input_micro_usd_per_mtok,
+            reasoning.supported_efforts,
+            Some(vec![None, Some("high".into())])
+        );
+        assert_eq!(reasoning.mandatory, Some(true));
+        assert_eq!(info.observed_capabilities().image_input, Some(true));
+        assert_eq!(info.observed_capabilities().audio_input, Some(false));
+        assert_eq!(
+            info.token_pricing().unwrap().cache_write_micro_usd_per_mtok,
+            None
+        );
+        let mut p = crate::config::Preset::named("openrouter")
+            .unwrap()
+            .profile();
+        p.capabilities.context_tokens = Some(4096);
+        p.capabilities.tools = Some(false);
+        let view = crate::catalog::ModelView::new(&p, info.clone(), None).unwrap();
+        assert_eq!(view.projected.context_tokens, Some(4096));
+        assert_eq!(view.info.context_tokens, Some(123456));
+        assert_eq!(view.projected.tools, Some(false));
+        assert_eq!(view.info.supports_tools, Some(true));
+        assert_eq!(view.local.capabilities.thinking, None);
+        assert!(p.effective_models().is_empty());
+        assert_eq!(third_party[0].supports_thinking, None);
+        assert_eq!(
+            rated[0]
+                .token_pricing()
+                .as_ref()
+                .unwrap()
+                .input_micro_usd_per_mtok,
             3_000_000
         );
         assert_eq!(
-            rated[0].pricing.as_ref().unwrap().output_micro_usd_per_mtok,
+            rated[0]
+                .token_pricing()
+                .as_ref()
+                .unwrap()
+                .output_micro_usd_per_mtok,
             15_000_000
         );
         assert_eq!(
-            rated[0].pricing.as_ref().unwrap().origin,
-            PriceOrigin::ProviderReported
+            rated[0].token_pricing().as_ref().unwrap().origin,
+            crate::catalog::PriceOrigin::ProviderReported
         );
     }
 }

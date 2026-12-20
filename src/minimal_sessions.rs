@@ -213,28 +213,15 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aw::config::{ProviderKind, TokenField};
+    use aw::config::ProviderKind;
 
     fn setup(root: &Path) -> (Settings, ExecutionContext, LocalToolOptions) {
         let context = ExecutionContext::capture(root).unwrap();
         let tools = LocalToolOptions::new(root, aw::ToolMode::Off);
-        let profile = config::Profile {
-            kind: ProviderKind::Ollama,
-            base_url: "http://127.0.0.1:11434".into(),
-            model: Some("test-model".into()),
-            models: vec![],
-            api_key_env: None,
-            oauth_connector: None,
-            oauth_host_id: None,
-            allow_insecure_http: true,
-            token_field: TokenField::MaxTokens,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: None,
-            think: None,
-            ca_file: None,
-            include_usage: false,
-        };
+        let mut profile =
+            config::Profile::for_endpoint(ProviderKind::Ollama, "http://127.0.0.1:11434");
+        profile.model = Some("test-model".into());
+        profile.allow_insecure_http = true;
         let settings = Settings {
             profile_name: "test".into(),
             profile,

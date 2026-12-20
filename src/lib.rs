@@ -15,7 +15,7 @@ pub use aw_agent_core::{
     Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions, CancellationToken, Error,
     Extension, Hook, Result,
 };
-pub use aw_providers::{catalog, config, discovery, provider};
+pub use aw_providers::{catalog, config, discovery, metering, provider};
 #[cfg(feature = "durable")]
 use aw_store::SessionStore;
 pub use aw_tools_adapter::{LocalToolConcurrency, LocalToolLimits, LocalToolOptions, ToolMode};
@@ -121,6 +121,17 @@ impl SecretStoreHttpProvider {
 
 #[cfg(feature = "durable")]
 impl Provider for SecretStoreHttpProvider {
+    fn recorded_inference(
+        &self,
+        model: &str,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        Ok(Some(
+            self.profile
+                .resolve_model(model)?
+                .capabilities
+                .model_facts(),
+        ))
+    }
     fn supports_tools(&self) -> bool {
         self.profile.supports_tools()
     }
@@ -159,7 +170,8 @@ impl Provider for SecretStoreHttpProvider {
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.validate_turn_options(options)?;
+            self.profile.validate_model_options(model, options)?;
+            self.profile.validate_generation(model, messages, tools)?;
             if context.identity.account_id != self.account_id
                 || context.identity.credential_version != Some(self.expected_version)
                 || context.identity.actor != self.actor
@@ -181,9 +193,9 @@ impl Provider for SecretStoreHttpProvider {
         tools: &'a [ToolSpec],
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
-        let provider = self.resolve(model);
         Box::pin(async move {
-            let provider = provider?;
+            self.profile.validate_generation(model, messages, tools)?;
+            let provider = self.resolve(model)?;
             provider.stream_tools(messages, model, tools, sink).await
         })
     }
@@ -194,9 +206,9 @@ impl Provider for SecretStoreHttpProvider {
         model: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
-        let provider = self.resolve(model);
         Box::pin(async move {
-            let provider = provider?;
+            self.profile.validate_generation(model, messages, &[])?;
+            let provider = self.resolve(model)?;
             provider.stream(messages, model, sink).await
         })
     }
@@ -240,8 +252,19 @@ impl OAuthStoreHttpProvider {
 
 #[cfg(feature = "oidc")]
 impl Provider for OAuthStoreHttpProvider {
+    fn recorded_inference(
+        &self,
+        model: &str,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        Ok(Some(
+            self.profile
+                .resolve_model(model)?
+                .capabilities
+                .model_facts(),
+        ))
+    }
     fn supports_tools(&self) -> bool {
-        true
+        self.profile.supports_tools()
     }
 
     fn invoke<'a>(
@@ -253,6 +276,7 @@ impl Provider for OAuthStoreHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            self.profile.validate_generation(model, messages, tools)?;
             let provider = self.resolve().await?;
             provider.invoke(context, messages, model, tools, sink).await
         })
@@ -266,6 +290,7 @@ impl Provider for OAuthStoreHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
+            self.profile.validate_generation(model, messages, tools)?;
             let provider = self.resolve().await?;
             provider.stream_tools(messages, model, tools, sink).await
         })
@@ -278,6 +303,7 @@ impl Provider for OAuthStoreHttpProvider {
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
+            self.profile.validate_generation(model, messages, &[])?;
             let provider = self.resolve().await?;
             provider.stream(messages, model, sink).await
         })
