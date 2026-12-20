@@ -32,6 +32,8 @@ impl core::fmt::Debug for ModelReply {
 /// keep their own independent input and output contracts.
 #[derive(Debug, Default, Clone)]
 pub struct TurnOptions {
+    /// Provider-owned generation settings. Never journaled or forwarded as wire JSON.
+    pub generation: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     #[cfg(feature = "structured-output")]
     pub output_schema: Option<crate::OutputSchema>,
     #[cfg(feature = "prompt-image")]
@@ -43,6 +45,22 @@ pub struct TurnOptions {
 }
 
 impl TurnOptions {
+    pub fn with_generation<T: Send + Sync + 'static>(mut self, settings: T) -> Self {
+        self.generation = Some(std::sync::Arc::new(settings));
+        self
+    }
+
+    pub fn generation<T: 'static>(&self) -> Result<Option<&T>> {
+        self.generation
+            .as_deref()
+            .map(|settings| {
+                settings.downcast_ref().ok_or(Error::Unavailable(
+                    "generation settings do not match the selected provider",
+                ))
+            })
+            .transpose()
+    }
+
     pub fn output_schema(&self) -> Option<&serde_json::Value> {
         #[cfg(feature = "structured-output")]
         return self.output_schema.as_ref().map(crate::OutputSchema::schema);
@@ -79,7 +97,7 @@ impl TurnOptions {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_input_parts() && self.output_schema().is_none()
+        self.generation.is_none() && !self.has_input_parts() && self.output_schema().is_none()
     }
 }
 
@@ -215,6 +233,16 @@ pub trait Provider: Send + Sync {
         sink: &'a mut DeltaSink<'_>,
     ) -> ModelFuture<'a> {
         self.stream_tools(messages, model, tools, sink)
+    }
+
+    /// Providers must explicitly opt into model-specific generation controls.
+    fn validate_model_options(&self, _model: &str, options: &TurnOptions) -> Result<()> {
+        if options.generation.is_some() {
+            return Err(Error::Unavailable(
+                "provider does not support generation overrides",
+            ));
+        }
+        self.validate_turn_options(options)
     }
 
     /// Preflight without credentials, network or inference.

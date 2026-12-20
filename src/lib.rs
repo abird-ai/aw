@@ -159,6 +159,9 @@ impl Provider for SecretStoreHttpProvider {
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         self.profile.validate_turn_options(options)
     }
+    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
+        self.profile.validate_model_options(model, options)
+    }
 
     fn invoke_with_options<'a>(
         &'a self,
@@ -170,8 +173,8 @@ impl Provider for SecretStoreHttpProvider {
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.profile.validate_model_options(model, options)?;
-            self.profile.validate_generation(model, messages, tools)?;
+            self.profile
+                .validate_invocation(model, messages, tools, Some((context, options)))?;
             if context.identity.account_id != self.account_id
                 || context.identity.credential_version != Some(self.expected_version)
                 || context.identity.actor != self.actor

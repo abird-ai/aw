@@ -33,10 +33,16 @@ pub enum Verbosity {
     High,
 }
 
-/// An exact model replaces a connection's entire native option set.
+/// Replaced as a unit at each scope; never merged into arbitrary payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum GenerationOptions {
+    Anthropic {
+        budget_tokens: u32,
+    },
+    Gemini {
+        thinking_budget: i32,
+    },
     Deepseek {
         thinking: bool,
         effort: Option<DeepseekEffort>,
@@ -55,6 +61,7 @@ pub enum OptionSource {
     ProviderDefault,
     Connection,
     Model,
+    Request,
 }
 
 /// What AW can encode for this selection. Unknown capability is not a grant.
@@ -77,6 +84,24 @@ impl ModelContract {
     pub(crate) fn requires_replay(self) -> bool {
         self.dialect == Dialect::Deepseek && self.thinking == Some(true)
     }
+}
+
+fn check_gemini_budget(model: Option<&str>, tokens: i32) -> Result<()> {
+    let valid = match model {
+        None => (-1..=32768).contains(&tokens),
+        Some("gemini-2.5-pro") => tokens == -1 || (128..=32768).contains(&tokens),
+        Some("gemini-2.5-flash") => (-1..=24576).contains(&tokens),
+        Some("gemini-2.5-flash-lite") => {
+            matches!(tokens, -1 | 0) || (512..=24576).contains(&tokens)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::Config(
+            "unsupported thinking budget for selected Gemini model".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Profile {
@@ -123,6 +148,11 @@ impl Profile {
             return Err(Error::Config(
                 "configure either reasoning_effort or the legacy Ollama think flag, not both"
                     .into(),
+            ));
+        }
+        if self.kind == ProviderKind::Anthropic && controls.temperature.is_some_and(|t| t > 1.0) {
+            return Err(Error::Config(
+                "Messages temperature must not exceed 1".into(),
             ));
         }
         if self.kind == ProviderKind::Gemini {
@@ -173,40 +203,107 @@ impl Profile {
         if let Some(session) = self.session_policy() {
             session.validate_personal()?;
         }
-        self.contract(None)?;
+        self.contract(None, None)?;
         for id in self.model_options.keys() {
             super::validate_model(id)?;
-            self.contract(Some(id))?;
+            self.contract(Some(id), None)?;
         }
         for (_, policy) in self.policies() {
             policy.validate()?;
             for id in policy.models.keys() {
-                self.contract(Some(id))?;
+                self.contract(Some(id), None)?;
             }
         }
         Ok(())
     }
 
     pub fn resolve_model(&self, model: &str) -> Result<ModelContract> {
+        self.selected_contract(model, None)
+    }
+
+    /// Resolve one operation without mutating this profile or its Session.
+    pub fn resolve_request(
+        &self,
+        model: &str,
+        request: &super::RequestOptions,
+    ) -> Result<ModelContract> {
+        self.generation_contract(model, Some(request))
+    }
+
+    pub(crate) fn generation_contract(
+        &self,
+        model: &str,
+        request: Option<&super::RequestOptions>,
+    ) -> Result<ModelContract> {
+        if request.is_some() && self.oauth_connector.is_some() {
+            return Err(Error::Unavailable(
+                "generation overrides are unavailable for OAuth",
+            ));
+        }
+        let contract = self.selected_contract(model, request)?;
+        if contract.capabilities.thinking == Some(false) && contract.thinking == Some(true) {
+            return Err(Error::Unavailable(
+                "active thinking unavailable on selected model",
+            ));
+        }
+        Ok(contract)
+    }
+
+    fn selected_contract(
+        &self,
+        model: &str,
+        request: Option<&super::RequestOptions>,
+    ) -> Result<ModelContract> {
         super::validate_model(model)?;
         if !self.model_allowed(model) {
             return Err(Error::Denied("model excluded by active policy"));
         }
-        self.contract(Some(model))
+        self.contract(Some(model), request)
     }
 
-    fn contract(&self, model: Option<&str>) -> Result<ModelContract> {
-        let controls = self.controls(model, Capabilities::default());
+    fn contract(
+        &self,
+        model: Option<&str>,
+        request: Option<&super::RequestOptions>,
+    ) -> Result<ModelContract> {
+        let patch = request.map(super::RequestOptions::patch).transpose()?;
+        let controls = self.resolve_controls(model, Capabilities::default(), patch.as_ref(), false);
         self.validate_controls(&controls)?;
         let adapter = self.adapter();
         let dialect = adapter.dialect;
         let protocol = adapter.protocol;
-        let option_source = controls.option_source();
+        let option_source = if request.is_some_and(|r| {
+            r.options.is_some() || (controls.options.is_none() && r.reasoning_effort.is_some())
+        }) {
+            OptionSource::Request
+        } else {
+            controls.option_source()
+        };
+        let max_tokens = controls
+            .max_tokens
+            .or((protocol == Protocol::Messages).then_some(4096));
         let mut options = controls.options;
         let mut effort = controls.reasoning_effort;
         let mut thinking = controls
             .think
             .or_else(|| effort.map(|e| e != ReasoningEffort::Instant));
+        let gemini_model = model.map(|id| id.strip_prefix("models/").unwrap_or(id));
+        if protocol == Protocol::Gemini && effort.is_some() && options.is_none() {
+            if effort == Some(ReasoningEffort::Instant) {
+                effort = None;
+                options = Some(GenerationOptions::Gemini { thinking_budget: 0 });
+            } else if gemini_model.is_some_and(|id| id.starts_with("gemini-2.5-")) {
+                return Err(Error::Config(
+                    "Gemini 2.5 requires a thinking budget, not an effort level".into(),
+                ));
+            } else if matches!(gemini_model, Some("gemini-3-pro-preview" | "gemini-3-pro"))
+                && effort == Some(ReasoningEffort::Medium)
+            {
+                return Err(Error::Config(
+                    "Gemini 3 Pro supports low or high thinking".into(),
+                ));
+            }
+        }
         if matches!(dialect, Dialect::Deepseek | Dialect::Openrouter) && protocol == Protocol::Chat
         {
             if let Some(level) = effort.take() {
@@ -242,6 +339,28 @@ impl Profile {
             }
         }
         match options {
+            Some(GenerationOptions::Anthropic { budget_tokens })
+                if protocol == Protocol::Messages =>
+            {
+                if effort.is_some()
+                    || budget_tokens < 1024
+                    || max_tokens.is_none_or(|max| budget_tokens >= max)
+                {
+                    return Err(Error::Config(
+                        "Messages thinking requires 1024 or more tokens below max_tokens and no reasoning_effort".into(),
+                    ));
+                }
+                thinking = Some(true);
+            }
+            Some(GenerationOptions::Gemini { thinking_budget }) if protocol == Protocol::Gemini => {
+                if effort.is_some() {
+                    return Err(Error::Config(
+                        "choose a Gemini thinking budget or reasoning_effort, not both".into(),
+                    ));
+                }
+                check_gemini_budget(gemini_model, thinking_budget)?;
+                thinking = Some(thinking_budget != 0);
+            }
             Some(GenerationOptions::Deepseek {
                 thinking: on,
                 effort,
@@ -297,9 +416,7 @@ impl Profile {
         Ok(ModelContract {
             protocol,
             dialect,
-            max_tokens: controls
-                .max_tokens
-                .or((protocol == Protocol::Messages).then_some(4096)),
+            max_tokens,
             temperature: if dialect == Dialect::DeterministicText {
                 Some(0.0)
             } else {

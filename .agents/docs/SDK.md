@@ -1595,6 +1595,36 @@ let restored = session.with_session_policy(None)?;
   ToolPolicy grant. Use `profile.selected_compaction()` for the currently
   selected model's defaults before installing a live menu.
 
+### Override one request
+
+Use the selected HTTP profile and a memory-only Agent. No new client,
+catalog refresh or Session edit:
+
+```rust
+use aw_agent_core::TurnOptions;
+use aw_providers::config::RequestOptions;
+
+let request = RequestOptions { max_tokens: Some(768), ..Default::default() };
+let contract = session.resolve_request("writer", &request)?;
+let sources = session.explain_request("writer", &request)?;
+let options = TurnOptions::default().with_generation(request);
+let turn = agent.prompt_with_options("Review the diff", &options,
+    std::future::pending(), |_| Ok(())).await?;
+```
+
+- Request settings: `max_tokens`, `temperature`, `reasoning_effort`,
+  [typed native options](../../crates/aw-providers/README.md#choose-a-request-dialect).
+  Reset these with `max_tokens`, `temperature`, `reasoning`, `options`
+  or `all` (generation only). Shared bounds and explicit writer lists still
+  apply. `OverrideScope::Request` is independent of `Session`.
+- The original Turn retains these options across tool calls and explicitly
+  allowed pre-dispatch retries. Later Turns and auxiliary calls do not.
+  No durable Input, frozen harness, delegated transport or OAuth support.
+- Custom providers opt in via `Provider::validate_model_options` and
+  `invoke_with_options`. Read `options.generation::<YourSettings>()?`;
+  a type mismatch is an error. Never serialize arbitrary settings into
+  provider payloads or the journal.
+
 ## Meter HTTP attempts
 
 Attach a trusted, nonblocking callback to `HttpProvider` or

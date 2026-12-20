@@ -435,6 +435,79 @@ async fn model_constraints_follow_the_selected_connection_without_granting_model
 }
 
 #[tokio::test]
+async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Result<()> {
+    use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy, TurnOptions};
+    use std::sync::Arc;
+    let call = serde_json::json!({"choices":[{"index":0,"delta":{
+        "reasoning_content":"private fixture",
+        "tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{}"}}]
+    },"finish_reason":"tool_calls"}]});
+    let (base, requests) = script(vec![
+        (
+            200,
+            "text/event-stream",
+            format!("data: {call}\n\ndata: [DONE]\n\n").into_bytes(),
+        ),
+        (200, "text/event-stream", sse("first")),
+        (200, "text/event-stream", sse("second")),
+    ])
+    .await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+    profile.dialect = Some(config::Dialect::Deepseek);
+    profile.policy.defaults.constraints.max_tokens = Some(512);
+    let session = serde_json::from_str(
+        r#"{"models":{"writer":{
+        "max_tokens":256,"reasoning_effort":"instant","temperature":0.2}}}"#,
+    )
+    .unwrap();
+    let profile = profile.with_session_policy(Some(session))?;
+    let http = aw::provider::LazyHttpProvider::new(profile, Duration::from_secs(3))?;
+    let mut policy = ToolPolicy::default();
+    policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
+        .tool_policy(policy)
+        .tool(compaction::Echo)
+        .build()?;
+    let options = |max_tokens| {
+        TurnOptions::default().with_generation(config::RequestOptions {
+            max_tokens: Some(max_tokens),
+            reasoning_effort: Some(config::ReasoningEffort::High),
+            reset: [config::Reset::Temperature].into(),
+            ..Default::default()
+        })
+    };
+    assert!(agent
+        .prompt_with_options("blocked", &options(513), pending(), |_| Ok(()))
+        .await
+        .is_err());
+    let first = agent
+        .prompt_with_options("go", &options(400), pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(first.answer, "first");
+    assert!(!serde_json::to_string(&first)
+        .unwrap()
+        .contains("private fixture"));
+    assert_eq!(
+        agent.prompt("next", pending(), |_| Ok(())).await?.answer,
+        "second"
+    );
+    for (i, request) in requests.into_iter().enumerate() {
+        let (_, body) = request.await.unwrap();
+        if i < 2 {
+            assert_eq!(body["max_tokens"], 400);
+            assert_eq!(body["reasoning_effort"], "high");
+            assert!(body.get("temperature").is_none());
+        } else {
+            assert_eq!(body["max_tokens"], 256);
+            assert_eq!(body["thinking"]["type"], "disabled");
+            assert_eq!(body["temperature"], 0.2);
+        }
+        assert_eq!(body.to_string().contains("private fixture"), i == 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
     use aw::provider::Provider;
     use aw_agent_core::{Message, Role};

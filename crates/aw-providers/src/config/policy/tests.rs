@@ -87,6 +87,55 @@ max_tokens = 7000
 }
 
 #[test]
+fn request_can_change_generation_only_under_exact_model_delegation() -> Result<()> {
+    let file = parse(
+        r#"
+[profiles.work]
+kind = "anthropic"
+base_url = "http://localhost:1234"
+model = "writer"
+[model_policy.organization.all.defaults]
+constraints.max_tokens = 4096
+overrides.max_tokens = ["session", "request"]
+overrides.reasoning = ["session"]
+[model_policy.organization.all.models.reader]
+overrides.max_tokens = ["session"]
+"#,
+        None,
+    )?;
+    let profile = file.connection("work").unwrap();
+    let request = RequestOptions {
+        max_tokens: Some(3000),
+        ..Default::default()
+    };
+    let report = profile.explain_request("writer", &request)?;
+    assert_eq!(
+        report.sources[&ModelField::MaxTokens],
+        PolicySource::Request
+    );
+    assert_eq!(
+        profile.resolve_request("writer", &request)?.max_tokens,
+        Some(3000)
+    );
+    assert!(profile.resolve_request("reader", &request).is_err());
+    for patch in [
+        r#"{"max_tokens":4097}"#,
+        r#"{"reset":["reasoning"]}"#,
+        r#"{"reset":["capabilities"]}"#,
+        r#"{"options":{"type":"anthropic","budget_tokens":1024}}"#,
+        r#"{"reasoning_effort":"high"}"#,
+    ] {
+        let request = serde_json::from_str(patch).unwrap();
+        assert!(
+            profile.resolve_request("writer", &request).is_err(),
+            "{patch}"
+        );
+    }
+    assert!(serde_json::from_str::<RequestOptions>(r#"{"limits":{"tools":true}}"#).is_err());
+    Ok(())
+}
+
+#[test]
 fn sparse_personal_settings_and_managed_caps_require_no_extra_layers() -> Result<()> {
     let file = parse("model_policy.user.all.defaults.max_tokens = 1024", None)?;
     let profile = file.connection("openai").unwrap();

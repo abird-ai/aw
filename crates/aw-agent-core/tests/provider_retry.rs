@@ -3,8 +3,9 @@
 //! enable automatic hidden replay, and tool effects are never retried.
 use aw_agent_core::{
     journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error, Message, Outcome,
-    Provider, ToolDeclarationEvidence, Usage,
+    provider::ModelFuture,
+    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error, InvocationContext,
+    Message, Outcome, Provider, ToolDeclarationEvidence, ToolSpec, TurnOptions, Usage,
 };
 use std::{
     future::pending,
@@ -18,8 +19,27 @@ struct ProviderFixture {
     predispatch: usize,
     partial: bool,
     ambiguous: bool,
+    generation: Option<u32>,
 }
 impl Provider for ProviderFixture {
+    fn validate_model_options(&self, _: &str, options: &TurnOptions) -> aw_agent_core::Result<()> {
+        options.generation::<u32>().map(|_| ())
+    }
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        assert_eq!(
+            options.generation::<u32>().unwrap().copied(),
+            self.generation
+        );
+        self.invoke(context, messages, model, tools, sink)
+    }
     fn stream<'a>(
         &'a self,
         _: &'a [Message],
@@ -114,6 +134,7 @@ fn agent(
         predispatch,
         partial,
         ambiguous,
+        generation: None,
     });
     let mut options = AgentOptions::new("p", "m");
     options.retry = aw_agent_core::PreDispatchRetryPolicy::new(retries).unwrap();
@@ -125,6 +146,33 @@ fn agent(
     .unwrap();
     (host, count, audit)
 }
+#[tokio::test]
+async fn generation_is_retained_for_safe_retries_but_not_accepted_by_a_journal() {
+    let request = TurnOptions::default().with_generation(42u32);
+    let (mut durable, count, audit) = agent(0, false, false, 0);
+    assert!(durable
+        .prompt_with_options("no", &request, pending(), |_| Ok(()))
+        .await
+        .is_err());
+    assert!(audit.lock().unwrap().is_empty());
+    let provider = ProviderFixture {
+        attempts: count.clone(),
+        predispatch: 1,
+        partial: false,
+        ambiguous: false,
+        generation: Some(42),
+    };
+    let mut options = AgentOptions::new("p", "m");
+    options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1).unwrap();
+    let mut live = Agent::builder(Arc::new(provider), options).build().unwrap();
+    let turn = live
+        .prompt_with_options("yes", &request, pending(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(turn.outcome, Outcome::Completed);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn user_opted_pre_dispatch_attempts_are_individually_journaled_and_bound() {
     let (mut host, count, history) = agent(2, false, false, 2);

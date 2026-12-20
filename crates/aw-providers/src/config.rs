@@ -600,7 +600,8 @@ pub use options::{
 };
 pub use policy::{
     DiscoveryMode, ModelConstraints, ModelExplanation, ModelField, ModelLayer, ModelPolicies,
-    ModelPolicy, ModelScope, ModelSettings, OverrideScope, PersonalModels, PolicySource, Reset,
+    ModelPolicy, ModelScope, ModelSettings, OverrideScope, PersonalModels, PolicySource,
+    RequestOptions, Reset,
 };
 pub(crate) use presets::RequestHeaders;
 pub use presets::{

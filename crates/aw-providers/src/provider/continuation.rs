@@ -1,4 +1,4 @@
-//! Live tool follow-ups for Chat, Responses and Ollama. The envelope never
+//! Live tool follow-ups bound to the effective contract. The envelope never
 //! enters the transcript. Invocation ordinal changes between rounds of a Turn.
 use crate::{
     config::{destination_fingerprint, Profile},
@@ -19,10 +19,10 @@ impl Continuation {
     pub(super) fn new(
         profile: &Profile,
         model: &str,
+        contract: crate::config::ModelContract,
         turn: Option<&InvocationContext>,
         messages: &[Message],
     ) -> Result<Self> {
-        let contract = profile.resolve_model(model)?;
         let binding = serde_json::to_vec(&(
             destination_fingerprint(profile)?,
             model,
@@ -80,6 +80,31 @@ impl Continuation {
         index: usize,
         message: &'a Message,
     ) -> Result<Option<&'a str>> {
+        let content = Self::bound_content(scope, index, message)?;
+        if content.is_some_and(|text| text.len() > MAX_REASONING) {
+            return Err(Error::Protocol("invalid provider continuation"));
+        }
+        Ok(content)
+    }
+
+    /// Messages and Gemini own the size and signature checks on their native
+    /// JSON blocks. A request override additionally binds them to this Turn.
+    pub(super) fn native_content<'a>(
+        scope: Option<&Self>,
+        index: usize,
+        message: &'a Message,
+    ) -> Result<Option<&'a str>> {
+        if scope.is_none() {
+            return Ok(message.provider_context.as_deref());
+        }
+        Self::bound_content(scope, index, message)
+    }
+
+    fn bound_content<'a>(
+        scope: Option<&Self>,
+        index: usize,
+        message: &'a Message,
+    ) -> Result<Option<&'a str>> {
         let Some(raw) = message.provider_context.as_deref() else {
             return Ok(None);
         };
@@ -93,7 +118,7 @@ impl Continuation {
             .ok_or(Error::Denied(
                 "provider continuation belongs to another invocation",
             ))?;
-        if message.tool_calls.is_empty() || content.is_empty() || content.len() > MAX_REASONING {
+        if message.tool_calls.is_empty() || content.is_empty() {
             return Err(Error::Protocol("invalid provider continuation"));
         }
         Ok(Some(content))

@@ -240,6 +240,18 @@ impl HttpProvider {
         continuation: Option<&Continuation>,
     ) -> Result<Value> {
         let contract = self.profile.validate_generation(model, messages, tools)?;
+        self.encode_body(contract, messages, model, tools, parts, continuation)
+    }
+
+    fn encode_body(
+        &self,
+        contract: ModelContract,
+        messages: &[Message],
+        model: &str,
+        tools: &[ToolSpec],
+        parts: Option<UserParts>,
+        continuation: Option<&Continuation>,
+    ) -> Result<Value> {
         let protocol = self.adapter.protocol;
         let mut body = match protocol {
             Protocol::Gemini => {
@@ -250,6 +262,7 @@ impl HttpProvider {
                     model,
                     tools,
                     parts,
+                    continuation,
                 )
             }
             Protocol::Messages => {
@@ -260,6 +273,7 @@ impl HttpProvider {
                     model,
                     tools,
                     parts,
+                    continuation,
                 )
             }
             Protocol::Responses => {
@@ -321,9 +335,9 @@ impl HttpProvider {
         admitted: Option<aw_agent_core::provider::AdmittedInvocation<'_>>,
     ) -> Result<ModelReply> {
         aw_agent_core::validate_messages(messages)?;
-        if let Some((_, options)) = turn {
-            self.profile.validate_model_options(model, options)?;
-        }
+        let contract = self
+            .profile
+            .validate_invocation(model, messages, tools, turn)?;
         let output_schema = turn.and_then(|(_, options)| options.output_schema());
         #[cfg(feature = "prompt-image")]
         let parts = match turn {
@@ -345,12 +359,15 @@ impl HttpProvider {
             .transpose()?;
         let continuation = if session.is_none()
             && (matches!(protocol, Protocol::Ollama | Protocol::Responses)
-                || self.adapter.dialect.reasoning_content())
+                || self.adapter.dialect.reasoning_content()
+                || (matches!(protocol, Protocol::Messages | Protocol::Gemini)
+                    && turn.is_some_and(|(_, options)| options.generation.is_some())))
             && (!tools.is_empty() || messages.iter().any(|m| m.provider_context.is_some()))
         {
             Some(Continuation::new(
                 &self.profile,
                 model,
+                contract,
                 turn.map(|(ctx, _)| ctx),
                 messages,
             )?)
@@ -369,15 +386,17 @@ impl HttpProvider {
         } else {
             (
                 None,
-                self.request_body(messages, model, tools, parts, continuation.as_ref())?,
+                self.encode_body(
+                    contract,
+                    messages,
+                    model,
+                    tools,
+                    parts,
+                    continuation.as_ref(),
+                )?,
             )
         };
         if let Some(schema) = output_schema {
-            if !tools.is_empty() && self.adapter.tools == ToolSupport::WithoutSchema {
-                return Err(Error::Unavailable(
-                    "this endpoint cannot combine tools and strict schemas",
-                ));
-            }
             body["text"]["format"] =
                 json!({"type":"json_schema","name":"answer","strict":true,"schema":schema});
         }
@@ -450,7 +469,37 @@ impl Profile {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelContract> {
-        let contract = self.resolve_model(model)?;
+        self.validate_invocation(model, messages, tools, None)
+    }
+
+    /// Validate the exact request before lazy client or credential resolution.
+    pub fn validate_invocation(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        turn: Option<(&InvocationContext, &TurnOptions)>,
+    ) -> Result<ModelContract> {
+        if let Some((ctx, options)) = turn {
+            if options.generation.is_some()
+                && (ctx.identity.model != model
+                    || ctx.scope.is_some()
+                    || !matches!(ctx.purpose, aw_agent_core::InvocationPurpose::Chat))
+            {
+                return Err(Error::Denied(
+                    "generation overrides require the selected live Chat Turn",
+                ));
+            }
+            if options.output_schema().is_some()
+                && !tools.is_empty()
+                && self.adapter().tools == ToolSupport::WithoutSchema
+            {
+                return Err(Error::Unavailable(
+                    "this endpoint cannot combine tools and strict schemas",
+                ));
+            }
+        }
+        let contract = self.turn_contract(model, turn.map(|(_, options)| options))?;
         let caps = contract.capabilities;
         if caps.tools == Some(false)
             && (!tools.is_empty()
@@ -460,11 +509,6 @@ impl Profile {
         {
             return Err(Error::Unavailable(
                 "this endpoint or model cannot accept tools or tool history",
-            ));
-        }
-        if caps.thinking == Some(false) && contract.thinking == Some(true) {
-            return Err(Error::Unavailable(
-                "active thinking unavailable on selected model",
             ));
         }
         if contract.requires_replay()
@@ -481,21 +525,34 @@ impl Profile {
     }
 
     pub fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
-        self.validate_turn_options(options)?;
+        self.turn_contract(model, Some(options)).map(|_| ())
+    }
+
+    fn turn_contract(&self, model: &str, options: Option<&TurnOptions>) -> Result<ModelContract> {
+        let request = match options {
+            Some(options) => self.request_options(options)?,
+            None => None,
+        };
+        let contract = self.generation_contract(model, request)?;
         #[cfg(feature = "prompt-image")]
-        if options.has_input_parts() {
-            options.check_model_input(&self.resolve_capabilities(model).model_facts())?;
+        if let Some(options) = options.filter(|o| o.has_input_parts()) {
+            options.check_model_input(&contract.capabilities.model_facts())?;
         }
-        #[cfg(not(feature = "prompt-image"))]
-        let _ = model;
-        Ok(())
+        Ok(contract)
     }
 
     /// Credential-free preflight shared by direct, lazy and hosted providers.
     pub fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
+        self.request_options(options).map(|_| ())
+    }
+
+    fn request_options<'a>(
+        &self,
+        options: &'a TurnOptions,
+    ) -> Result<Option<&'a crate::config::RequestOptions>> {
         options.validate_input_parts()?;
         if options.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         if self.oauth_connector.is_some() {
             return Err(Error::Unavailable(
@@ -517,7 +574,7 @@ impl Profile {
                 "this provider build cannot encode prompt parts",
             ));
         }
-        Ok(())
+        options.generation()
     }
 }
 impl Provider for HttpProvider {
@@ -542,6 +599,9 @@ impl Provider for HttpProvider {
 
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         self.profile.validate_turn_options(options)
+    }
+    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
+        self.profile.validate_model_options(model, options)
     }
     fn invoke<'a>(
         &'a self,
@@ -665,9 +725,10 @@ impl Provider for LazyHttpProvider {
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            let model = &invocation.context().identity.model;
-            self.profile.validate_model_options(model, options)?;
-            self.profile.validate_generation(model, messages, tools)?;
+            let context = invocation.context();
+            let model = &context.identity.model;
+            self.profile
+                .validate_invocation(model, messages, tools, Some((context, options)))?;
             self.get()
                 .await?
                 .invoke_admitted(invocation, messages, tools, sink, options)
@@ -695,6 +756,9 @@ impl Provider for LazyHttpProvider {
 
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         self.profile.validate_turn_options(options)
+    }
+    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
+        self.profile.validate_model_options(model, options)
     }
     fn invoke<'a>(
         &'a self,
@@ -726,8 +790,8 @@ impl Provider for LazyHttpProvider {
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.profile.validate_model_options(model, options)?;
-            self.profile.validate_generation(model, messages, tools)?;
+            self.profile
+                .validate_invocation(model, messages, tools, Some((context, options)))?;
             let client = self.get().await?;
             client
                 .invoke_with_options(context, messages, model, tools, sink, options)
@@ -819,7 +883,14 @@ mod tool_body_tests {
     fn chat_continuation_is_private_and_bound_to_model_endpoint_and_calls() {
         use decode::OpenAiDecoder;
         let profile = crate::config::Preset::named("deepseek").unwrap().profile();
-        let scope = Continuation::new(&profile, "m", None, &[]).unwrap();
+        let scope = Continuation::new(
+            &profile,
+            "m",
+            profile.resolve_model("m").unwrap(),
+            None,
+            &[],
+        )
+        .unwrap();
         let mut decoder = OpenAiDecoder::for_chat(true, Dialect::Deepseek);
         let event = json!({"choices":[{"delta":{"reasoning_content":"private fixture",
             "tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},
@@ -837,7 +908,14 @@ mod tool_body_tests {
         assistant.provider_context = reply.provider_context;
         assert!(!format!("{assistant:?}").contains("private fixture"));
         let encode = |p: &Profile, model: &str, m: &Message| {
-            let scope = Continuation::new(p, model, None, std::slice::from_ref(m)).unwrap();
+            let scope = Continuation::new(
+                p,
+                model,
+                p.resolve_model(model).unwrap(),
+                None,
+                std::slice::from_ref(m),
+            )
+            .unwrap();
             chat::body(
                 p,
                 p.resolve_model(model)?,
@@ -851,6 +929,20 @@ mod tool_body_tests {
             encode(&profile, "m", &assistant).unwrap()["messages"][0]["reasoning_content"],
             "private fixture"
         );
+        let request = crate::config::RequestOptions {
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        let changed = profile.resolve_request("m", &request).unwrap();
+        let scope = Continuation::new(
+            &profile,
+            "m",
+            changed,
+            None,
+            std::slice::from_ref(&assistant),
+        )
+        .unwrap();
+        assert!(Continuation::replay(Some(&scope), 0, &assistant).is_err());
         assert!(encode(&profile, "other", &assistant).is_err());
         let other = crate::config::Preset::named("moonshot").unwrap().profile();
         assert!(encode(&other, "m", &assistant).is_err());
@@ -858,7 +950,14 @@ mod tool_body_tests {
         sibling.dialect = Some(Dialect::ReasoningContent);
         assert!(encode(&sibling, "m", &assistant).is_err());
         let changed = [Message::text(0, Role::User, "different"), assistant.clone()];
-        let scope = Continuation::new(&profile, "m", None, &changed).unwrap();
+        let scope = Continuation::new(
+            &profile,
+            "m",
+            profile.resolve_model("m").unwrap(),
+            None,
+            &changed,
+        )
+        .unwrap();
         assert!(Continuation::replay(Some(&scope), 1, &changed[1]).is_err());
         let mut lost = assistant.clone();
         lost.provider_context = None;
@@ -913,6 +1012,63 @@ mod tool_body_tests {
     }
 
     #[test]
+    fn native_thinking_budgets_use_the_selected_model_and_effective_ceiling() -> Result<()> {
+        use crate::config::{Preset, ReasoningEffort, RequestOptions};
+        let mut messages = Preset::named("anthropic").unwrap().profile();
+        messages.options = Some(GenerationOptions::Anthropic {
+            budget_tokens: 2048,
+        });
+        let http = HttpProvider::new(messages.clone(), Duration::from_secs(1))?;
+        assert_eq!(
+            http.body(&[], "m")["thinking"],
+            json!({"type":"enabled","budget_tokens":2048})
+        );
+        let mut request = RequestOptions {
+            max_tokens: Some(2048),
+            ..Default::default()
+        };
+        assert!(messages.resolve_request("m", &request).is_err());
+        request.max_tokens = Some(2049);
+        assert_eq!(
+            messages.resolve_request("m", &request)?.thinking,
+            Some(true)
+        );
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        assert!(messages.resolve_request("m", &request).is_err());
+        messages.capabilities.thinking = Some(false);
+        assert!(messages
+            .resolve_request("m", &RequestOptions::default())
+            .is_err());
+        messages.options = None;
+        messages.temperature = Some(1.1);
+        assert!(messages.validate().is_err());
+
+        let mut gemini = Preset::named("gemini").unwrap().profile();
+        gemini.options = Some(GenerationOptions::Gemini {
+            thinking_budget: 128,
+        });
+        let http = HttpProvider::new(gemini.clone(), Duration::from_secs(1))?;
+        let prompt = [Message::text(1, Role::User, "go")];
+        assert_eq!(
+            http.body(&prompt, "models/gemini-2.5-pro")["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":128})
+        );
+        assert!(gemini.resolve_model("gemini-2.5-flash-lite").is_err());
+        assert!(gemini.resolve_model("gemini-3-pro-preview").is_err());
+        gemini.options = Some(GenerationOptions::Gemini { thinking_budget: 0 });
+        assert!(gemini.resolve_model("gemini-2.5-pro").is_err());
+        assert_eq!(
+            gemini.resolve_model("gemini-2.5-flash")?.thinking,
+            Some(false)
+        );
+        gemini.options = Some(GenerationOptions::Gemini {
+            thinking_budget: -1,
+        });
+        assert_eq!(gemini.resolve_model("gemini-2.5-pro")?.thinking, Some(true));
+        Ok(())
+    }
+
+    #[test]
     fn openai_emits_tool_call_and_result_link() {
         let p = crate::config::builtins().remove("llama").unwrap();
         let h = HttpProvider::new(p, Duration::from_secs(10)).unwrap();
@@ -954,7 +1110,14 @@ mod tool_body_tests {
         tool: Message,
         private: &str,
     ) -> Value {
-        let scope = Continuation::new(&h.profile, "m", None, &[]).unwrap();
+        let scope = Continuation::new(
+            &h.profile,
+            "m",
+            h.profile.resolve_model("m").unwrap(),
+            None,
+            &[],
+        )
+        .unwrap();
         let mut reply = ModelReply {
             tool_calls: assistant.tool_calls.clone(),
             provider_context: Some(private.into()),
@@ -966,8 +1129,22 @@ mod tool_body_tests {
         assert!(h.body(&messages, "m").is_null());
         let mut sibling = h.profile.clone();
         sibling.base_url = "http://127.0.0.1:10099".into();
-        let scope = Continuation::new(&h.profile, "m", None, &messages).unwrap();
-        let other = Continuation::new(&sibling, "m", None, &messages).unwrap();
+        let scope = Continuation::new(
+            &h.profile,
+            "m",
+            h.profile.resolve_model("m").unwrap(),
+            None,
+            &messages,
+        )
+        .unwrap();
+        let other = Continuation::new(
+            &sibling,
+            "m",
+            sibling.resolve_model("m").unwrap(),
+            None,
+            &messages,
+        )
+        .unwrap();
         assert!(h
             .request_body(&messages, "m", &[], None, Some(&other))
             .is_err());

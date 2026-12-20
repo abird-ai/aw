@@ -105,6 +105,16 @@ See [multi-instance configuration](../../examples/config.toml) and the
   any configured output limit). Non-OAuth Responses: `verbosity` =
   `low|medium|high`, independent of the final schema. Wire support is
   not evidence that a particular model accepts a setting.
+- Messages: `options = { type = "anthropic", budget_tokens = 2048 }`
+  enables manual thinking. Minimum 1,024; strictly below effective
+  `max_tokens` (default 4,096). No simultaneous temperature or adaptive
+  effort. Messages temperature otherwise ranges from 0 to 1.
+- Gemini: `options = { type = "gemini", thinking_budget = 1024 }` for
+  exact `gemini-2.5-pro` (128–32,768), `gemini-2.5-flash` (0–24,576)
+  or `gemini-2.5-flash-lite` (0 or 512–24,576). All accept -1 for dynamic
+  thinking. Zero disables thinking; never substitute a low reasoning level.
+  Use budgets **or** effort, not both. Gemini 3 Pro and 3 Pro Preview
+  support low/high levels, not medium.
 
 ## Layer model settings
 
@@ -129,6 +139,8 @@ Add layers only where a choice differs. Later **preferences** win:
    user's `projects."/absolute/path"`. At each level a matching
    `users.PRINCIPAL` entry follows the base user entry.
 4. Live Session. Clearing it restores the inherited preferences.
+5. [One memory-only Turn](../../.agents/docs/SDK.md#override-one-request):
+   generation only. Tool follow-ups and safe retries share the same request.
 
 Within each owner: `all` → `kinds.openai` (exact API kind) →
 `providers.NAME` (named connection). Within each selector: `defaults` then
@@ -160,7 +172,7 @@ user's settings elsewhere.
 
 - Omitted `overrides` imposes no additional restriction. A list permits
   only the named **downstream** writers: `workspace`, `project`, `user`
-  (including personal subscopes), `session`. Lists intersect; `[]` locks the
+  (including personal subscopes), `session`, `request`. Lists intersect; `[]` locks the
   field. Set the value alongside the lock to enforce a specific value.
   Shared owners can restrict, not restore, a parent's denied permission.
 - Keys: `max_tokens`, `temperature`, `reasoning`, `options`, `capabilities`,
@@ -173,7 +185,9 @@ user's settings elsewhere.
   `constraints.temperature = [0.0, 1.0]` requires an in-range value.
   Bounds intersect. A saved personal preference outside the bounds or
   delegation is inactive in that scope, not deleted. Explicit conflicting
-  Session edits fail. Inspect `explain_model` or `aw model show`.
+  Session and request edits fail. Inspect `explain_model`, `explain_request`
+  or `aw model show`. In the example the list allows Session edits to
+  `max_tokens` but **not** per-request edits.
 - `reset` clears preferences **before** applying values. Choose
   `capabilities`, `temperature`, `max_tokens`, `reasoning`, `options`,
   `compaction` or `all`. Reset requires the same permission as writing.
@@ -312,7 +326,7 @@ transports. They are not AW presets.
 
 ## R3a native Anthropic Messages (2026-10-09)
 
-The `anthropic` built-in profile selects `https://api.anthropic.com/v1/messages`, with `ANTHROPIC_API_KEY` as a *reference* read at admitted execution. SSE tool_use blocks, tool_result grouping, native effort and signed thinking continuity are handled by `provider/anthropic.rs`. Continuation is scoped to matching model/endpoint and kept out of durable/public transcripts, not an implicit cross-provider or cross-restart capability. The live `HttpProvider` pins the digest of the selected environment API key; if the key rotates, explicitly create a new provider/Session context. Full builds can select the versioned SecretStore account instead. The first-run wizard offers Claude API (not consumer-subscription sign-in). Other model-specific Anthropic features and manual thinking budgets remain unimplemented; see [accepted history](../../.agents/archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
+The `anthropic` built-in profile selects `https://api.anthropic.com/v1/messages`, with `ANTHROPIC_API_KEY` as a *reference* read at admitted execution. SSE tool_use blocks, tool_result grouping, native effort and signed thinking continuity are handled by `provider/anthropic.rs`. Continuation is scoped to matching model/endpoint and kept out of durable/public transcripts, not an implicit cross-provider or cross-restart capability. The live `HttpProvider` pins the digest of the selected environment API key; if the key rotates, explicitly create a new provider/Session context. Full builds can select the versioned SecretStore account instead. The first-run wizard offers Claude API (not consumer-subscription sign-in). For manual thinking budgets see [typed options](#choose-a-request-dialect). For the original adapter scope, see [accepted history](../../.agents/archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## R3b native Gemini GenerateContent (2026-10-09)
 

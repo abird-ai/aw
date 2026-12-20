@@ -34,6 +34,7 @@ pub enum PolicySource {
     UserWorkspace,
     UserProject,
     Session,
+    Request,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -68,6 +69,41 @@ pub struct ModelSettings {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub options: Option<GenerationOptions>,
     pub compaction: Option<CompactionDefaults>,
+}
+
+/// A single operation may change generation, never selection, grants or model facts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestOptions {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub options: Option<GenerationOptions>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reset: BTreeSet<Reset>,
+}
+
+impl RequestOptions {
+    pub(super) fn patch(&self) -> Result<ModelSettings> {
+        use Reset::*;
+        if self.reset.contains(&Capabilities) || self.reset.contains(&Compaction) {
+            return Err(Error::Denied(
+                "a request can reset only generation settings",
+            ));
+        }
+        Ok(ModelSettings {
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            reasoning_effort: self.reasoning_effort,
+            options: self.options,
+            reset: if self.reset.contains(&All) {
+                BTreeSet::from([MaxTokens, Temperature, Reasoning, Options])
+            } else {
+                self.reset.clone()
+            },
+            ..Default::default()
+        })
+    }
 }
 
 /// The same contract at every scope, including a single named provider.
@@ -601,7 +637,8 @@ impl Controls<'_> {
         let reset = |field| patch.reset.contains(&Reset::All) || patch.reset.contains(&field);
         let bounds = self.report.constraints;
         // An inherited range may be tighter than a saved preference.
-        let preference = source.personal() || source == PolicySource::Session;
+        let preference =
+            source.personal() || matches!(source, PolicySource::Session | PolicySource::Request);
         let clear = reset(Reset::MaxTokens);
         if (clear || patch.max_tokens.is_some())
             && self.accept(
@@ -643,7 +680,12 @@ impl Controls<'_> {
             let native_reasoning = |options| {
                 matches!(
                     options,
-                    Some(GenerationOptions::Deepseek { .. } | GenerationOptions::Openrouter { .. })
+                    Some(
+                        GenerationOptions::Deepseek { .. }
+                            | GenerationOptions::Openrouter { .. }
+                            | GenerationOptions::Anthropic { .. }
+                            | GenerationOptions::Gemini { .. }
+                    )
                 )
             };
             let permitted = !(native_reasoning(patch.options) || native_reasoning(self.options))
@@ -683,13 +725,14 @@ impl Controls<'_> {
 
 impl Profile {
     pub(super) fn controls(&self, model: Option<&str>, observed: Capabilities) -> Controls<'_> {
-        self.resolve_controls(model, observed, false)
+        self.resolve_controls(model, observed, None, false)
     }
 
-    fn resolve_controls(
+    pub(super) fn resolve_controls(
         &self,
         model: Option<&str>,
         observed: Capabilities,
+        request: Option<&ModelSettings>,
         trace: bool,
     ) -> Controls<'_> {
         let mut result = Controls {
@@ -740,6 +783,9 @@ impl Profile {
                     result.apply(source, patch, true);
                 }
             }
+        }
+        if let Some(request) = request {
+            result.apply(PolicySource::Request, request, false);
         }
         if result.max_tokens.is_none() {
             if let Some(max) = result.report.constraints.max_tokens {

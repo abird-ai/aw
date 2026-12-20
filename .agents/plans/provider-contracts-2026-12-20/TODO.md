@@ -46,6 +46,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Managed defaults.** Optional delegated settings, personal workspace
   and project preferences, numeric bounds and explanations. Preserve the
   unconfigured path and check local controls against the same policy.
+- [x] **One live Turn.** SDK and full CLI request overrides after Session
+  defaults. Preserve writer restrictions and exact model limits. One
+  contract for tool follow-ups and safe pre-dispatch retries; no edits to
+  the next Turn. Messages manual budgets and Gemini 2.5 thinking budgets
+  with model-specific preflight. No new durable or remote input format.
 - [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
   rates, disjoint usage, conditional tariffs and independent reported
   charges. Handle lost streams, retries and matching late charges in
@@ -67,10 +72,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   discounts, route-specific guarantees, additional media units and
   cross-restart settlement remain open. Get explicit approval before
   changing durable receipts, protocol or schema.
-- [ ] **Next: request coverage.** Operation-scoped overrides, additional
-  native controls, model-specific compatibility checks and optional
-  selection of admitted snapshots. No claim of automatic negotiation or
-  cross-Turn private reasoning custody.
+- [ ] **Further request coverage.** Optional selection of admitted
+  snapshots, more exact model rules and native controls. No automatic
+  negotiation, implicit refresh or cross-Turn private reasoning custody.
 - [ ] **Extended operations.** Add media input/output operations by codec,
   executor, custody and billing support. No universal compatibility claim.
 
@@ -133,6 +137,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 - [x] Repeated the Chrome coding workflow on the rebuilt debug executable:
   repair, steer, queue, approval despite lost reply, retest, decline, Stop
   and cold Session recovery passed.
+
+### One live Turn
+
+- [x] Provider library with prompt media 109/109, Agent library 150 passed
+  (one ignored), journal 14/14, retry 4/4. Managed writer lists, resets,
+  model budgets, mismatched private continuation and retry retention.
+- [x] CLI HTTP 18/18. DeepSeek loopback: refusal before Turn, tool round
+  with private continuity, next Turn back to Session settings. Rebuilt
+  full CLI with private XDG and a dummy Gemini key reference: Flash
+  received the request cap and zero budget; Pro zero budget, excessive
+  cap, model change and durable mode sent no HTTP. No live account.
+- [x] Provider, Agent and CLI scoped Clippy with warnings denied,
+  minimal and no-default checks (same two unused helpers), formatting,
+  scoped diff and changed doc links passed. Chrome coding, approval,
+  lost reply, Git Review, Stop and cold reopen passed on the debug build.
 
 ### Managed defaults and personal preferences
 

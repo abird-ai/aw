@@ -70,7 +70,8 @@ Provider attempts are separately journaled and bounded to 32 per turn; default a
 
 - The [provider resolver](SDK.md#resolve-a-session-model-policy) takes
   trusted identities and typed layers. Connection → organization → workspace
-  → project → user → personal workspace → personal project → Session.
+  → project → user → personal workspace → personal project → Session
+  → [request](SDK.md#override-one-request) (generation only, live Turn).
   Within a layer: all, API kind, named connection; defaults then exact model.
 - Shared bounds and delegation intersect independently of preferences.
   Omitted rules need no setup. An inactive personal value stays saved; an

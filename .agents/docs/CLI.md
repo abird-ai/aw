@@ -744,18 +744,18 @@ Reduced builds omit full-product services; they still use the same Agent and cur
 
 ### Native Anthropic API key setup (R3a)
 
-A built-in `anthropic` profile selects the native Anthropic Messages API. Provide `ANTHROPIC_API_KEY` through your environment or an explicitly versioned SecretStore-backed provider account in the full build. Then run `aw --provider-profile anthropic --model-id MODEL --output-print "Hello"`. The first-run wizard also offers Claude API (Anthropic). Explicit `--provider-base-url` override clears the default credential reference for safety; supply `--auth-api-key-env ANTHROPIC_API_KEY` again to retain the intended account. Supported thinking levels use native effort/adaptive mode; model-specific legacy budget thinking and subscription OAuth are separate capabilities. Tool grants are still explicitly controlled with `--tools-mode` and optional `--tools-allow`, and no implicit model/account reroute is performed.
+A built-in `anthropic` profile selects the native Anthropic Messages API. Provide `ANTHROPIC_API_KEY` through your environment or an explicitly versioned SecretStore-backed provider account in the full build. Then run `aw --provider-profile anthropic --model-id MODEL --output-print "Hello"`. The first-run wizard also offers Claude API (Anthropic). Explicit `--provider-base-url` override clears the default credential reference for safety; supply `--auth-api-key-env ANTHROPIC_API_KEY` again to retain the intended account. Use adaptive effort or an explicit [manual thinking budget](../../crates/aw-providers/README.md#choose-a-request-dialect) on a model that supports it. Subscription OAuth is separate. Tool grants are still explicitly controlled with `--tools-mode` and optional `--tools-allow`, and no implicit model/account reroute is performed.
 
 ### Native Gemini API key and model-scoped request path (R3b)
 
-The built-in `gemini` profile uses Google AI Studio `GEMINI_API_KEY` as an explicitly named environment key reference; full-build `aw provider-account create --provider-kind gemini` may instead use the existing versioned SecretStore. Use `aw --provider-profile gemini --model-id gemini-3.8-flash --output-print "Hello"` to call native `/v1beta/models/<model>:streamGenerateContent?alt=sse` with `x-goog-api-key` (never Bearer or URL key). Deliberate `--provider-base-url` changes clear a default key reference: provide `--auth-api-key-env GEMINI_API_KEY` again only after confirming the new destination. The first-run wizard offers Gemini API (Google). Tool outputs require explicit current `--tools-mode` and optional `--tools-allow`; signed Gemini function-call continuation is deliberately not stored in ordinary Session JSONL. Only GenerateContent native text/tool interaction is implemented; model-dependent legacy budgets, Interactions API, Vertex credentials, production account compatibility and billing are outside R3b.
+The built-in `gemini` profile uses Google AI Studio `GEMINI_API_KEY` as an explicitly named environment key reference; full-build `aw provider-account create --provider-kind gemini` may instead use the existing versioned SecretStore. Use `aw --provider-profile gemini --model-id gemini-3.8-flash --output-print "Hello"` to call native `/v1beta/models/<model>:streamGenerateContent?alt=sse` with `x-goog-api-key` (never Bearer or URL key). Deliberate `--provider-base-url` changes clear a default key reference: provide `--auth-api-key-env GEMINI_API_KEY` again only after confirming the new destination. The first-run wizard offers Gemini API (Google). Tool outputs require explicit current `--tools-mode` and optional `--tools-allow`; signed Gemini function-call continuation is deliberately not stored in ordinary Session JSONL. See [Gemini 2.5 thinking budgets](../../crates/aw-providers/README.md#choose-a-request-dialect). Interactions API, Vertex credentials, production account compatibility and billing are outside R3b.
 
 ### Model policy and discovery scopes
 
 **No policy is required.** Use your provider as usual. To set one personal
 preference, add `model_policy.user.all.defaults.max_tokens = 2048` at the
 top of your [config file](../../examples/config.toml), before any tables.
-For a one-off change use `--model-max-tokens 1024` or `--model-policy` below.
+For Session defaults use `--model-max-tokens 1024` or `--model-policy` below.
 
 The [resolver](../../crates/aw-providers/README.md#layer-model-settings)
 uses the current principal and exact working directory. SQLite also
@@ -767,7 +767,14 @@ to preview a scope without activating it or granting membership.
 aw model list --provider-profile work --model-policy '{"include":["writer"]}'
 aw model show writer --provider-profile work --model-workspace ID --output-json
 aw --provider-profile work --model-policy '{"max_tokens":1024}'
+aw --provider-profile work --state-memory-only --output-print \
+  --model-request '{"max_tokens":768}' 'Explain this change'
 ```
+
+Full CLI: `--model-request` applies to one local memory-only prompt and
+its tool follow-ups. It takes [generation settings](SDK.md#override-one-request)
+only. It cannot change the model, account, grants or compaction. A writer
+list must allow `request`; allowing `session` alone is insufficient.
 
 In the local Agent:
 

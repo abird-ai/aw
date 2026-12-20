@@ -2396,7 +2396,7 @@ fn run_agent_with_shell_containment(
             || args.app_mode != AppModeArg::Agent)
     {
         return Err(Error::Denied(
-            "per-Turn input parts and answer schema require a local one-shot Agent",
+            "per-Turn options require a local one-shot Agent",
         ));
     }
     if args.process_input && args.tools != aw::ToolMode::Trusted {
@@ -2475,6 +2475,9 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    if turn_options.generation.is_some() && (args.agent_ref.is_some() || args.account.is_some()) {
+        return Err(Error::Denied("--model-request requires a directly selected local profile"));
+    }
     if args.model_policy.is_some() && (wants_host || args.agent_ref.is_some() || args.account.is_some()) {
         return Err(Error::Denied("--model-policy requires a directly selected local profile"));
     }
@@ -7517,7 +7520,7 @@ impl Host {
         let options = std::mem::take(&mut self.next_turn_options);
         if !options.is_empty() && self.agent_jobs_owner.is_some() {
             return Err(Error::Denied(
-                "durable Actor dispatch cannot retain per-Turn input parts or schema",
+                "durable Actor dispatch cannot retain per-Turn options",
             ));
         }
         self.configure_compaction(compaction_cli::Command::Ensure)?;

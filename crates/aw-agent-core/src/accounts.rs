@@ -588,7 +588,9 @@ impl ProviderSelection {
         let mut reader = self.reader()?;
         reader.revalidate()?;
         options.validate_input_parts()?;
-        let result = self.provider.validate_turn_options(options);
+        let result = self
+            .provider
+            .validate_model_options(&self.identity.model, options);
         reader.revalidate()?;
         result?;
         #[cfg(feature = "prompt-image")]

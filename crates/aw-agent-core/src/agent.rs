@@ -2217,7 +2217,7 @@ impl Agent {
             .map_or_else(|| selected.clone(), |harness| harness.selection.clone());
         if self.journal.is_some() && !options.is_empty() {
             return Err(Error::Unavailable(
-                "journaled Turns require original durable input and schema evidence",
+                "journaled Turns require original durable options",
             ));
         }
         let id = self.conversation.next_turn_id();
@@ -2234,6 +2234,12 @@ impl Agent {
         };
         #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
         let options = original.as_ref().unwrap_or(options);
+        if options.generation.is_some() && (self.journal.is_some() || self.frozen_harness.is_some())
+        {
+            return Err(Error::Unavailable(
+                "generation overrides require a live, unfrozen Turn",
+            ));
+        }
         #[cfg(feature = "prompt-image")]
         let (prompt, normalized) = if original.is_some() {
             if options.image.is_some()

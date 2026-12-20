@@ -2,10 +2,7 @@
 //! Provider-private per-part thought signatures are preserved in memory only,
 //! scoped to the chosen provider/model/endpoint; they are not journaled.
 use super::decode::Decoded;
-use crate::{
-    config::{Profile, ReasoningEffort},
-    Error, Message, Result,
-};
+use crate::{config::Profile, Error, Message, Result};
 use aw_agent_core::{
     completion::CompletionMeta, tool::MAX_TOOL_CALLS_PER_ROUND, ModelReply, Role, ToolCall,
     ToolSpec,
@@ -23,8 +20,13 @@ const MAX_SIGNATURE: usize = 128 * 1024;
 const GENERATED_ID_PREFIX: &str = "aw_gemini_legacy_";
 static NEXT_LEGACY_ID: AtomicU64 = AtomicU64::new(1);
 
-fn private_parts(message: &Message, model: &str, profile: &Profile) -> Result<Option<Vec<Value>>> {
-    let Some(raw) = message.provider_context.as_deref() else {
+fn private_parts(
+    message: &Message,
+    model: &str,
+    profile: &Profile,
+    raw: Option<&str>,
+) -> Result<Option<Vec<Value>>> {
+    let Some(raw) = raw else {
         return Ok(None);
     };
     if raw.len() > MAX_PRIVATE {
@@ -165,6 +167,7 @@ fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]
         model,
         tools,
         None,
+        None,
     )
 }
 
@@ -175,11 +178,12 @@ pub(super) fn body_with_parts(
     model: &str,
     tools: &[ToolSpec],
     mut input: Option<super::UserParts>,
+    continuation: Option<&super::Continuation>,
 ) -> Result<Value> {
     let mut instructions = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     let mut pending = BTreeMap::<String, String>::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message.role {
             Role::System => {
                 if !message.content.is_empty() {
@@ -203,7 +207,8 @@ pub(super) fn body_with_parts(
                         "Gemini assistant preceded incomplete tool batch",
                     ));
                 }
-                let mut parts = if let Some(saved) = private_parts(message, model, profile)? {
+                let raw = super::Continuation::native_content(continuation, index, message)?;
+                let mut parts = if let Some(saved) = private_parts(message, model, profile, raw)? {
                     saved
                 } else {
                     let mut constructed = Vec::new();
@@ -293,33 +298,16 @@ pub(super) fn body_with_parts(
     if let Some(max_tokens) = contract.max_tokens {
         generation.insert("maxOutputTokens".into(), json!(max_tokens));
     }
-    if let Some(effort) = contract.reasoning_effort {
-        let short_name = model.strip_prefix("models/").unwrap_or(model);
-        let thinking = if short_name.starts_with("gemini-2.5-") {
-            if effort == ReasoningEffort::Instant && !short_name.starts_with("gemini-2.5-pro") {
-                json!({"thinkingBudget":0})
-            } else {
-                return Err(Error::Config(
-                    "Gemini 2.5 requires model-specific thinking budgets; only instant on supported Flash/Lite is mapped".into(),
-                ));
-            }
-        } else {
-            match effort {
-                ReasoningEffort::Low => json!({"thinkingLevel":"low"}),
-                ReasoningEffort::Medium => json!({"thinkingLevel":"medium"}),
-                ReasoningEffort::High => json!({"thinkingLevel":"high"}),
-                ReasoningEffort::Instant => return Err(Error::Config(
-                    "Gemini 3 cannot guarantee thinking disabled; choose low or let model decide"
-                        .into(),
-                )),
-                ReasoningEffort::Xhigh | ReasoningEffort::Max => {
-                    return Err(Error::Config(
-                        "Gemini has no exact xhigh/max thinking level".into(),
-                    ))
-                }
-            }
-        };
-        generation.insert("thinkingConfig".into(), thinking);
+    if let Some(crate::config::GenerationOptions::Gemini { thinking_budget }) = contract.options {
+        generation.insert(
+            "thinkingConfig".into(),
+            json!({"thinkingBudget":thinking_budget}),
+        );
+    } else if let Some(effort) = contract.reasoning_effort {
+        generation.insert(
+            "thinkingConfig".into(),
+            json!({"thinkingLevel":effort.api_value()}),
+        );
     }
     if let Some(temp) = contract.temperature {
         generation.insert("temperature".into(), json!(temp));
@@ -583,6 +571,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ReasoningEffort;
     use crate::config::{ProviderKind, TokenField};
     use aw_agent_core::tool::ToolEffect;
 

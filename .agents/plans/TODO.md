@@ -2,7 +2,7 @@
 
 ## Active
 
-- [~] P1 provider-contracts-2026-12-20 — @pvl — layered model policy, HTTP, metering and live compaction; next: per-request controls — [TODO](provider-contracts-2026-12-20/TODO.md)
+- [~] P1 provider-contracts-2026-12-20 — @pvl — layered model policy and live request overrides, HTTP, metering and compaction; snapshot selection and extended operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
 - [~] P1 release-readiness — @pvl — [details](release-readiness/TODO.md)
 - [~] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — Shared-first process/Job/Task/MCP convergence for dotlink v0.17.4; sandbox explicitly deferred — [details](017-shared-runtime-convergence-2026-11-18/README.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 SEALED / IMPLEMENTATION PROMOTED / PHASE 0 IN PROGRESS: immutable pre-cleanup Tree + supervisor-only report path + fail-closed containment; exclusive Agent+ACL activation; bounded/non-secret symmetric SourceDriver capture/restore + durable driver-schema compatibility + held-through-commit fences; Prepared-before-effect + commit-fenced authority/publication; compact replay; authority-scoped/gap-free source-first Events + same-store Agent delivery + exact source cutover rev/legacy provenance + candidate-oblivious auth-unavailable; staged registries; exact store-local/path-reauthorized/swap-caught-up Jobs pagination; scalable structurally shared DisclosureManifest with live authority recheck; nested Agents/no nested batch; Phase 0B active, then real dotlink shared-Process cutover + non-login Bash + 30/35-minute horizon — [details](dl200-unified-jobs-agent-events-2026-11-20/README.md)

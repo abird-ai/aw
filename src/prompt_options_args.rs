@@ -1,12 +1,18 @@
-#[cfg(any(feature = "structured-output", feature = "prompt-image"))]
-use aw::Error;
-use aw::Result;
+use aw::{Error, Result};
 use aw_agent_core::TurnOptions;
 #[cfg(any(feature = "structured-output", feature = "prompt-image"))]
 use std::path::PathBuf;
 
 #[derive(clap::Args, Debug, Default)]
 pub(super) struct PromptOptionsArgs {
+    /// Override generation for this prompt only (memory-only).
+    #[arg(
+        long = "model-request",
+        value_name = "JSON",
+        requires = "print",
+        help_heading = "Provider & model"
+    )]
+    model_request: Option<String>,
     /// Validate the final answer against a strict object schema (memory-only Responses).
     #[cfg(feature = "structured-output")]
     #[arg(long = "output-schema", value_name = "FILE", requires = "print")]
@@ -22,50 +28,51 @@ pub(super) struct PromptOptionsArgs {
 
 impl PromptOptionsArgs {
     pub(super) fn load(&self, memory_only: bool) -> Result<TurnOptions> {
-        #[cfg(any(feature = "structured-output", feature = "prompt-image"))]
+        let mut options = TurnOptions::default();
+        let require_memory = || {
+            if memory_only {
+                Ok(())
+            } else {
+                Err(Error::Config(
+                    "per-Turn options require --state-memory-only".into(),
+                ))
+            }
+        };
+        if let Some(json) = &self.model_request {
+            require_memory()?;
+            if json.len() > 64 * 1024 {
+                return Err(Error::Limit("--model-request exceeds 64 KiB"));
+            }
+            let request = serde_json::from_str::<aw::config::RequestOptions>(json)
+                .map_err(|e| Error::Config(format!("invalid --model-request: {e}")))?;
+            options = options.with_generation(request);
+        }
+        #[cfg(feature = "structured-output")]
+        if let Some(path) = &self.output_schema {
+            require_memory()?;
+            options.output_schema = Some(aw_agent_core::OutputSchema::from_slice(
+                &super::read_bounded(path, aw_agent_core::OutputSchema::MAX_BYTES)?,
+            )?);
+        }
+        #[cfg(feature = "prompt-image")]
         {
-            let mut options = TurnOptions::default();
-            let require_memory = || {
-                if memory_only {
-                    Ok(())
-                } else {
-                    Err(Error::Denied(
-                        "per-Turn input parts and answer schema require --state-memory-only",
-                    ))
-                }
-            };
-            #[cfg(feature = "structured-output")]
-            if let Some(path) = &self.output_schema {
+            if let Some(path) = &self.input_image {
                 require_memory()?;
-                options.output_schema = Some(aw_agent_core::OutputSchema::from_slice(
-                    &super::read_bounded(path, aw_agent_core::OutputSchema::MAX_BYTES)?,
-                )?);
+                options.image = Some(
+                    aw_agent_core::PromptImage::png(super::read_bounded(
+                        path,
+                        aw_agent_core::PromptImage::MAX_BYTES,
+                    )?)
+                    .map_err(|error| Error::Config(error.to_string()))?,
+                );
             }
-            #[cfg(feature = "prompt-image")]
-            {
-                if let Some(path) = &self.input_image {
-                    require_memory()?;
-                    options.image = Some(
-                        aw_agent_core::PromptImage::png(super::read_bounded(
-                            path,
-                            aw_agent_core::PromptImage::MAX_BYTES,
-                        )?)
-                        .map_err(|error| Error::Config(error.to_string()))?,
-                    );
-                }
-                #[cfg(feature = "prompt-media")]
-                if !self.parts.is_empty() {
-                    require_memory()?;
-                    options.parts = self.parts.load()?;
-                }
+            #[cfg(feature = "prompt-media")]
+            if !self.parts.is_empty() {
+                require_memory()?;
+                options.parts = self.parts.load()?;
             }
-            Ok(options)
         }
-        #[cfg(not(any(feature = "structured-output", feature = "prompt-image")))]
-        {
-            let _ = memory_only;
-            Ok(Default::default())
-        }
+        Ok(options)
     }
 }
 

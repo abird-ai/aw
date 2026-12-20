@@ -24,6 +24,7 @@ pub enum OverrideScope {
     Project,
     User,
     Session,
+    Request,
 }
 
 impl PolicySource {
@@ -34,6 +35,7 @@ impl PolicySource {
             Self::Project => Some(OverrideScope::Project),
             Self::User | Self::UserWorkspace | Self::UserProject => Some(OverrideScope::User),
             Self::Session => Some(OverrideScope::Session),
+            Self::Request => Some(OverrideScope::Request),
         }
     }
 
@@ -131,10 +133,9 @@ impl ModelExplanation {
                 rules.constraints.constrain(patch.constraints);
                 for (&field, allowed) in &patch.overrides {
                     // A workspace can limit its children, not its own or an ancestor's authority.
-                    let writers = rules
-                        .overrides
-                        .entry(field)
-                        .or_insert_with(|| BTreeSet::from([Workspace, Project, User, Session]));
+                    let writers = rules.overrides.entry(field).or_insert_with(|| {
+                        BTreeSet::from([Workspace, Project, User, Session, Request])
+                    });
                     writers.retain(|writer| {
                         owner.writer().is_some_and(|scope| *writer <= scope)
                             || allowed.contains(writer)
@@ -157,7 +158,23 @@ impl Profile {
     pub fn explain_model(&self, model: &str) -> Result<ModelExplanation> {
         self.resolve_model(model)?;
         Ok(self
-            .resolve_controls(Some(model), Default::default(), true)
+            .resolve_controls(Some(model), Default::default(), None, true)
+            .report)
+    }
+
+    pub fn explain_request(
+        &self,
+        model: &str,
+        request: &super::RequestOptions,
+    ) -> Result<ModelExplanation> {
+        self.resolve_request(model, request)?;
+        Ok(self
+            .resolve_controls(
+                Some(model),
+                Default::default(),
+                Some(&request.patch()?),
+                true,
+            )
             .report)
     }
 

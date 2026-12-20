@@ -821,6 +821,11 @@ impl SessionStore {
         web: &crate::WebInputRequest<'_>,
         options: &aw_agent_core::TurnOptions,
     ) -> Result<crate::WebReceipt> {
+        if options.generation.is_some() {
+            return Err(Error::Denied(
+                "durable Input cannot retain generation overrides",
+            ));
+        }
         #[cfg(feature = "prompt-image")]
         let parts = {
             if options.image.is_some() {

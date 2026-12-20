@@ -193,7 +193,8 @@ Never recalculate history with today's catalog or infer payment from cancellatio
 - Existing profiles and CLI flags work without a policy file, organization,
   discovery request or new grants. One personal value is one preference.
 - Preference order: connection → organization → workspace → project →
-  user → personal workspace → personal project → Session. Within an owner:
+  user → personal workspace → personal project → Session → request.
+  Within an owner:
   all → API kind → named connection; defaults then exact model at each.
   A preference never selects a new executor, payer or credential.
 - Trusted scopes intersect limits and delegated writers independently of
@@ -204,9 +205,12 @@ Never recalculate history with today's catalog or infer payment from cancellatio
 - Retain inactive personal preferences for other scopes. Explain skipped
   values; reject conflicting managed settings and explicit live requests.
   The resolved contract, not separate UI policy, governs dispatch.
-- Keep selector, authority, preference and evidence distinct. Extend the
-  typed policy only for actual consumers; per-operation overrides, remote
-  editing and new persistent formats are separate contracts.
+- [Request overrides](../../docs/SDK.md#override-one-request) are typed
+  generation settings on a single live Turn. Check the exact model and
+  request writer before dispatch. Bind private tool continuation to the
+  resulting contract. Do not change the selected Profile or reuse prompt
+  options for another Turn, summary or auxiliary call. Remote editing and
+  persistent formats remain separate contracts.
 
 ### Compaction: implemented boundary
 

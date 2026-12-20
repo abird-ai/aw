@@ -78,7 +78,7 @@ impl CompactJournal for Owner {
     }
 }
 
-struct Echo;
+pub(super) struct Echo;
 impl Tool for Echo {
     fn spec(&self) -> ToolSpec {
         ToolSpec {

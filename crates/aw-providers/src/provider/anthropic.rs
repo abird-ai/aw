@@ -68,8 +68,13 @@ fn requires_signature(profile: &Profile) -> bool {
 /// Opaque provider-private blocks are re-included ONLY within an active, same
 /// model and destination context. The SDK does not journal/serialize this data.
 /// Any mismatch fails before a new network request (no history fallback).
-fn private_blocks(message: &Message, model: &str, profile: &Profile) -> Result<Vec<Value>> {
-    let Some(raw) = message.provider_context.as_deref() else {
+fn private_blocks(
+    message: &Message,
+    model: &str,
+    profile: &Profile,
+    raw: Option<&str>,
+) -> Result<Vec<Value>> {
+    let Some(raw) = raw else {
         return Ok(Vec::new());
     };
     if raw.len() > MAX_PRIVATE_CONTEXT {
@@ -142,6 +147,7 @@ fn body(profile: &Profile, messages: &[Message], model: &str, tools: &[ToolSpec]
         model,
         tools,
         None,
+        None,
     )
 }
 
@@ -152,10 +158,11 @@ pub(super) fn body_with_parts(
     model: &str,
     tools: &[ToolSpec],
     mut input: Option<super::UserParts>,
+    continuation: Option<&super::Continuation>,
 ) -> Result<Value> {
     let mut system = Vec::new();
     let mut requests = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message.role {
             Role::System => {
                 if !message.content.is_empty() {
@@ -198,7 +205,8 @@ pub(super) fn body_with_parts(
             Role::Assistant => {
                 // An in-flight provider snapshot carries exact block order,
                 // including public content. Never duplicate the tool calls.
-                let mut blocks = private_blocks(message, model, profile)?;
+                let raw = super::Continuation::native_content(continuation, index, message)?;
+                let mut blocks = private_blocks(message, model, profile, raw)?;
                 if blocks.is_empty() {
                     if !message.content.is_empty() {
                         blocks.push(json!({"type":"text","text":message.content}));
@@ -225,7 +233,9 @@ pub(super) fn body_with_parts(
     if !system.is_empty() {
         body["system"] = json!(system.join("\n\n"));
     }
-    if let Some(effort) = contract.reasoning_effort {
+    if let Some(crate::config::GenerationOptions::Anthropic { budget_tokens }) = contract.options {
+        body["thinking"] = json!({"type":"enabled","budget_tokens":budget_tokens});
+    } else if let Some(effort) = contract.reasoning_effort {
         if effort == crate::config::ReasoningEffort::Instant {
             // Some modern models require thinking and will reject this. Do not
             // silently reinterpret an explicit no-thinking request.
@@ -827,14 +837,14 @@ mod tests {
             end("tool_use")[1].clone(),
         ];
         assert!(pass(&mut decoder, &events).unwrap().is_empty());
-        let result = decoder.finish().unwrap();
+        let mut result = decoder.finish().unwrap();
         assert_eq!(result.meta.finish_reason, "tool_calls");
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].id, "toolu_123");
         assert_eq!(result.tool_calls[0].arguments, json!({"path":"a.txt"}));
         let mut assistant = Message::text(1, Role::Assistant, "");
-        assistant.tool_calls = result.tool_calls;
-        assistant.provider_context = result.provider_context;
+        assistant.tool_calls = result.tool_calls.clone();
+        assistant.provider_context = result.provider_context.clone();
         let mut answer = Message::text(2, Role::Tool, "the contents");
         answer.tool_call_id = Some("toolu_123".into());
         let built = body(
@@ -869,6 +879,42 @@ mod tests {
             &[]
         )
         .is_err());
+        // A signed block from a manual-budget Turn must not change budgets mid-round.
+        let budget = |budget_tokens| {
+            profile
+                .resolve_request(
+                    "claude-test",
+                    &crate::config::RequestOptions {
+                        options: Some(crate::config::GenerationOptions::Anthropic {
+                            budget_tokens,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let scope = |tokens, messages: &[Message]| {
+            super::super::Continuation::new(&profile, "claude-test", budget(tokens), None, messages)
+                .unwrap()
+        };
+        scope(1024, &[]).bind(&mut result).unwrap();
+        let mut bound = assistant.clone();
+        bound.provider_context = result.provider_context;
+        let history = [bound, answer.clone()];
+        let follow = |tokens| {
+            body_with_parts(
+                &profile,
+                budget(tokens),
+                &history,
+                "claude-test",
+                &[tool()],
+                None,
+                Some(&scope(tokens, &history)),
+            )
+        };
+        assert_eq!(follow(1024).unwrap()["messages"], built["messages"]);
+        assert!(follow(2048).is_err());
+
         let mut different_destination = profile.clone();
         different_destination.base_url = "https://gateway.example/v1".into();
         assert!(body(
@@ -1015,8 +1061,20 @@ mod tests {
         assert!(pass(&mut compatible, &events).unwrap().is_empty());
         let mut message = Message::text(1, Role::Assistant, "");
         message.provider_context = compatible.finish().unwrap().provider_context;
-        assert!(private_blocks(&message, "claude-test", &gateway).is_ok());
-        assert!(private_blocks(&message, "claude-test", &profile).is_err());
+        assert!(private_blocks(
+            &message,
+            "claude-test",
+            &gateway,
+            message.provider_context.as_deref()
+        )
+        .is_ok());
+        assert!(private_blocks(
+            &message,
+            "claude-test",
+            &profile,
+            message.provider_context.as_deref()
+        )
+        .is_err());
         let mut wrong_model = Decoder::new(false, "claude-test", &profile);
         assert!(wrong_model
             .event(&event(json!({"type":"message_start","message":{
