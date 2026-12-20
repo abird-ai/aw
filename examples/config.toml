@@ -1,4 +1,5 @@
-# Copy to ~/.config/aw/config.toml (or use --config explicitly).
+# $XDG_CONFIG_HOME/abird/aw/config.toml (default ~/.config/abird/aw/config.toml)
+# Or use: aw --config-file ./examples/config.toml --provider-list-profiles
 # No keys or passwords here: only environment-variable names.
 default_profile = "ollama"
 
@@ -8,6 +9,29 @@ base_url = "http://127.0.0.1:11434"
 # model = "your-installed-model"
 # think = false  # only if the loaded model supports this option
 # max_tokens = 2048
+
+# A separate listener may serve the same model ID.
+[profiles.ollama-lab]
+kind = "ollama"
+base_url = "http://127.0.0.1:11435"
+# model = "your-installed-model"
+
+# The built-in ollama-cloud uses OLLAMA_API_KEY. Name other accounts separately.
+[profiles.cloud-work]
+kind = "ollama"
+base_url = "https://ollama.com"
+api_key_env = "WORK_OLLAMA_KEY"
+# model = "your-cloud-model"
+
+# Second ZeroGravity listener (built-in zerogravity uses port 8000).
+# Use --tools-mode off. Add a key reference only if the server requires it.
+[profiles.zg-lab]
+kind = "openai-text"
+base_url = "http://127.0.0.1:8001/v1"
+include_usage = true
+max_tokens = 64
+# model = "local"
+# api_key_env = "ZEROGRAVITY_API_KEY"
 
 [profiles.llama]
 kind = "openai"

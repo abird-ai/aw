@@ -135,22 +135,16 @@ pub(crate) enum TopCommand {
 }
 fn profile(scope: &Scope) -> Result<(String, Profile)> {
     let file = config::load(scope.config.as_deref())?;
-    let profiles = {
-        let mut providers = config::builtins();
-        providers.extend(file.profiles);
-        providers
-    };
     let id = scope
         .profile
-        .clone()
-        .or(file.default_profile)
-        .unwrap_or_else(|| "ollama".into());
-    let selected = profiles
-        .get(&id)
-        .cloned()
+        .as_deref()
+        .or(file.default_profile.as_deref())
+        .unwrap_or("ollama");
+    let selected = file
+        .connection(id)
         .ok_or_else(|| Error::Config(format!("unknown provider profile '{id}'")))?;
     selected.validate()?;
-    Ok((id, selected))
+    Ok((id.to_owned(), selected))
 }
 fn catalog(cache: &Cache, profile: &Profile) -> Result<View> {
     cache.view(profile)

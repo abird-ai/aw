@@ -4,7 +4,7 @@ use super::{
     terminal_session::{Surface, TerminalSession},
 };
 use aw::{
-    config::{FileConfig, Profile, ProfileUpdate, ProviderKind, TokenField},
+    config::{FileConfig, Preset, Profile, ProfileUpdate, ProviderKind, PRESETS},
     Error, Result,
 };
 use aw_editor::Editor;
@@ -23,31 +23,43 @@ const SETUP_COLOR: Color = Color::Rgb(255, 133, 71);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderChoice {
     ChatGptPlan,
-    ClaudeApi,
-    GeminiApi,
-    OllamaCloud,
+    Builtin(&'static Preset),
+    Azure,
     CustomChatCompletions,
     CustomResponses,
     Skip,
 }
 
 impl ProviderChoice {
-    const ALL: [Self; 7] = [
-        Self::ChatGptPlan,
-        Self::ClaudeApi,
-        Self::GeminiApi,
-        Self::OllamaCloud,
-        Self::CustomChatCompletions,
-        Self::CustomResponses,
-        Self::Skip,
-    ];
+    fn all() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::ChatGptPlan)
+            .chain(
+                PRESETS
+                    .iter()
+                    .filter(|p| p.name != "llama")
+                    .map(Self::Builtin),
+            )
+            .chain([
+                Self::Azure,
+                Self::CustomChatCompletions,
+                Self::CustomResponses,
+                Self::Skip,
+            ])
+    }
 
     fn title(self) -> &'static str {
         match self {
             Self::ChatGptPlan => "ChatGPT subscription",
-            Self::ClaudeApi => "Claude API (Anthropic)",
-            Self::GeminiApi => "Gemini API (Google)",
-            Self::OllamaCloud => "Ollama Cloud",
+            Self::Builtin(p) => match p.name {
+                "anthropic" => "Claude API (Anthropic)",
+                "gemini" => "Gemini API (Google)",
+                "ollama-cloud" => "Ollama Cloud",
+                "ollama" => "Ollama local",
+                "llamacpp" => "llama.cpp local",
+                "zerogravity" => "ZeroGravity local",
+                name => name,
+            },
+            Self::Azure => "Azure OpenAI",
             Self::CustomChatCompletions => "OpenAI-compatible Chat Completions",
             Self::CustomResponses => "OpenAI-compatible Responses API",
             Self::Skip => "Skip for now",
@@ -59,73 +71,47 @@ impl ProviderChoice {
             Self::ChatGptPlan => {
                 "Continue with ChatGPT; tokens stay in SecretStore and inference uses Responses"
             }
-            Self::ClaudeApi => {
-                "Native Anthropic Messages API; use ANTHROPIC_API_KEY from your Claude Console"
+            Self::Builtin(p) if p.adapter.tools == aw::config::ToolSupport::Disabled => {
+                "Text chat · no tool calling"
             }
-            Self::GeminiApi => {
-                "Native Gemini generateContent API; use GEMINI_API_KEY from Google AI Studio"
-            }
-            Self::OllamaCloud => {
-                "Native Ollama cloud endpoint; OLLAMA_API_KEY is read only when you later send"
-            }
+            Self::Builtin(p) => p.base_url,
+            Self::Azure => "Chat Completions · resource origin + deployment name",
             Self::CustomChatCompletions => "Streaming OpenAI-compatible /chat/completions endpoint",
             Self::CustomResponses => "Streaming OpenAI-compatible /responses endpoint",
             Self::Skip => "Stay unconfigured; Settings and aw web remain available later",
         }
     }
 
-    fn preset(self) -> Option<Preset> {
+    fn preset(self) -> Option<Setup> {
         match self {
             Self::ChatGptPlan => None,
-            Self::ClaudeApi => Some(Preset {
-                name: "anthropic",
-                kind: ProviderKind::Anthropic,
-                base_url: "https://api.anthropic.com/v1",
-                api_key_env: Some("ANTHROPIC_API_KEY"),
-                token_field: TokenField::MaxTokens,
-                include_usage: true,
-                custom_endpoint: false,
-                custom_api_env: false,
+            Self::Builtin(p) => Some(Setup {
+                name: p.name,
+                kind: p.kind,
+                base_url: p.base_url,
+                api_key_env: p.api_key_env,
+                custom_endpoint: p.editable_endpoint,
             }),
-            Self::GeminiApi => Some(Preset {
-                name: "gemini",
-                kind: ProviderKind::Gemini,
-                base_url: "https://generativelanguage.googleapis.com/v1beta",
-                api_key_env: Some("GEMINI_API_KEY"),
-                token_field: TokenField::MaxTokens,
-                include_usage: true,
-                custom_endpoint: false,
-                custom_api_env: false,
+            Self::Azure => Some(Setup {
+                name: "azure",
+                kind: ProviderKind::Azure,
+                base_url: "",
+                api_key_env: Some("AZURE_API_KEY"),
+                custom_endpoint: true,
             }),
-            Self::OllamaCloud => Some(Preset {
-                name: "ollama-cloud",
-                kind: ProviderKind::Ollama,
-                base_url: "https://ollama.com",
-                api_key_env: Some("OLLAMA_API_KEY"),
-                token_field: TokenField::MaxTokens,
-                include_usage: false,
-                custom_endpoint: false,
-                custom_api_env: false,
-            }),
-            Self::CustomChatCompletions => Some(Preset {
+            Self::CustomChatCompletions => Some(Setup {
                 name: "openai-compatible",
                 kind: ProviderKind::Openai,
                 base_url: "http://127.0.0.1:8080/v1",
                 api_key_env: None,
-                token_field: TokenField::MaxTokens,
-                include_usage: false,
                 custom_endpoint: true,
-                custom_api_env: true,
             }),
-            Self::CustomResponses => Some(Preset {
+            Self::CustomResponses => Some(Setup {
                 name: "responses-compatible",
                 kind: ProviderKind::OpenaiResponses,
                 base_url: "https://api.openai.com/v1",
                 api_key_env: None,
-                token_field: TokenField::MaxTokens,
-                include_usage: true,
                 custom_endpoint: true,
-                custom_api_env: true,
             }),
             Self::Skip => None,
         }
@@ -133,20 +119,18 @@ impl ProviderChoice {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Preset {
+struct Setup {
     name: &'static str,
     kind: ProviderKind,
     base_url: &'static str,
     api_key_env: Option<&'static str>,
-    token_field: TokenField,
-    include_usage: bool,
     custom_endpoint: bool,
-    custom_api_env: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Choose,
+    Name,
     Endpoint,
     ApiEnv,
     Discovering,
@@ -198,18 +182,17 @@ fn unique_name(config: &FileConfig, base: &str) -> String {
     if !config.profiles.contains_key(base) {
         return base.to_owned();
     }
-    for n in 2..=99 {
-        let candidate = format!("{base}-{n}");
-        if !config.profiles.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-    format!("{base}-{}", std::process::id())
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|name| !config.profiles.contains_key(name))
+        .expect("bounded configuration")
 }
 
 impl Wizard {
     fn select(&mut self, config: &FileConfig) -> Option<OnboardingOutcome> {
-        let choice = ProviderChoice::ALL[self.selected];
+        let choice = ProviderChoice::all()
+            .nth(self.selected)
+            .expect("valid choice");
         if choice == ProviderChoice::Skip {
             return Some(OnboardingOutcome::Skip);
         }
@@ -227,54 +210,98 @@ impl Wizard {
         self.model.clear();
         self.models.clear();
         self.model_selected = 0;
-        self.editor.clear();
-
-        if preset.custom_endpoint {
-            let _ = self.editor.set(self.endpoint.clone());
-            self.step = Step::Endpoint;
-        } else if preset.custom_api_env || preset.api_key_env.is_some() {
-            let _ = self.editor.set(self.api_key_env.clone());
-            self.step = Step::ApiEnv;
-        } else {
-            self.step = Step::Discovering;
-        }
+        self.edit_name();
         None
+    }
+
+    fn edit_name(&mut self) {
+        let _ = self.editor.set(self.profile_name.clone());
+        self.step = Step::Name;
+    }
+
+    fn requires_key(&self) -> bool {
+        self.choice
+            .and_then(ProviderChoice::preset)
+            .is_some_and(|p| p.api_key_env.is_some())
     }
 
     fn input_prompt(&self) -> &'static str {
         match self.step {
+            Step::Name => "Connection name (unique profile ID)",
+            Step::Endpoint if self.choice == Some(ProviderChoice::Azure) => {
+                "Resource origin (https://RESOURCE.openai.azure.com)"
+            }
+            Step::ApiEnv if self.choice == Some(ProviderChoice::Azure) => {
+                "Azure API key environment variable"
+            }
+            Step::Model if self.choice == Some(ProviderChoice::Azure) => {
+                "Azure deployment name (not the model family)"
+            }
             Step::Endpoint => "Provider base URL",
+            Step::ApiEnv if self.requires_key() => "API key environment variable",
             Step::ApiEnv => "API key environment variable (optional)",
             Step::Model => "Model ID (automatic discovery fallback)",
             _ => "",
         }
     }
 
-    fn submit_input(&mut self) -> Result<()> {
+    fn submit_input(&mut self, config: &FileConfig) -> Result<()> {
         let value = self.editor.text().trim().to_owned();
         match self.step {
+            Step::Name => {
+                if aw::config::validate_profile_name(&value).is_err() || value == "__unconfigured" {
+                    self.notice = "Use a short name with letters, digits or . _ - @ :".into();
+                    return Ok(());
+                }
+                if config.profiles.contains_key(&value) {
+                    self.notice = "That connection already exists. Choose another name.".into();
+                    return Ok(());
+                }
+                self.profile_name = value;
+                let preset = self
+                    .choice
+                    .and_then(ProviderChoice::preset)
+                    .expect("chosen preset");
+                if preset.custom_endpoint {
+                    let _ = self.editor.set(self.endpoint.clone());
+                    self.step = Step::Endpoint;
+                } else {
+                    let _ = self.editor.set(self.api_key_env.clone());
+                    self.step = Step::ApiEnv;
+                }
+            }
             Step::Endpoint => {
                 if value.is_empty() {
                     self.notice = "Endpoint is required.".into();
                     return Ok(());
                 }
-                self.endpoint = value;
-                let preset = self
+                let kind = self
                     .choice
                     .and_then(ProviderChoice::preset)
-                    .expect("preset");
-                self.editor.clear();
-                if preset.custom_api_env || preset.api_key_env.is_some() {
-                    let _ = self.editor.set(self.api_key_env.clone());
-                    self.step = Step::ApiEnv;
-                } else {
-                    self.step = Step::Discovering;
+                    .expect("chosen preset")
+                    .kind;
+                Profile::for_endpoint(kind, &value).endpoint()?;
+                if !self.endpoint.is_empty() && self.endpoint != value {
+                    self.api_key_env.clear();
                 }
+                self.endpoint = value;
+                let _ = self.editor.set(self.api_key_env.clone());
+                self.step = Step::ApiEnv;
             }
             Step::ApiEnv => {
+                let manual = self.choice == Some(ProviderChoice::Azure);
+                if value.is_empty() && self.requires_key() {
+                    self.notice = "Enter the environment variable name, not the key.".into();
+                    return Ok(());
+                }
                 self.api_key_env = value;
+                self.discovery_profile()?;
                 self.editor.clear();
-                self.step = Step::Discovering;
+                self.step = if manual {
+                    Step::Model
+                } else {
+                    Step::Discovering
+                };
             }
             Step::Model => {
                 if value.is_empty() {
@@ -282,6 +309,9 @@ impl Wizard {
                     return Ok(());
                 }
                 aw::config::validate_model(&value)?;
+                if self.choice == Some(ProviderChoice::Azure) {
+                    self.discovery_profile()?.inference_endpoint(&value)?;
+                }
                 self.model = value;
                 self.editor.clear();
                 self.step = Step::Confirm;
@@ -297,27 +327,8 @@ impl Wizard {
             .choice
             .and_then(ProviderChoice::preset)
             .ok_or_else(|| Error::Config("provider choice missing".into()))?;
-        let profile = Profile {
-            kind: preset.kind,
-            base_url: self.endpoint.clone(),
-            model: None,
-            models: Vec::new(),
-            api_key_env: if self.api_key_env.trim().is_empty() {
-                None
-            } else {
-                Some(self.api_key_env.trim().to_owned())
-            },
-            oauth_connector: None,
-            oauth_host_id: None,
-            allow_insecure_http: false,
-            token_field: preset.token_field,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: None,
-            think: None,
-            ca_file: None,
-            include_usage: preset.include_usage,
-        };
+        let mut profile = Profile::for_endpoint(preset.kind, &self.endpoint);
+        profile.api_key_env = self.key_reference();
         profile.validate()?;
         Ok(profile)
     }
@@ -362,52 +373,44 @@ impl Wizard {
         self.step = Step::Confirm;
     }
 
+    fn key_reference(&self) -> Option<String> {
+        let name = self.api_key_env.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     fn update(&self) -> ProfileUpdate {
         let preset = self
             .choice
             .and_then(ProviderChoice::preset)
             .expect("chosen preset");
+        let (token_field, include_usage) = Preset::wire_defaults(preset.kind, &self.endpoint);
         ProfileUpdate {
             name: self.profile_name.clone(),
             kind: preset.kind,
             base_url: self.endpoint.clone(),
             default_model: Some(self.model.clone()),
-            models: self.models.clone(),
-            api_key_env: if self.api_key_env.trim().is_empty() {
-                None
-            } else {
-                Some(self.api_key_env.trim().to_owned())
-            },
+            // A discovered catalog is not an allowlist. Only the confirmed ID is selected.
+            models: Vec::new(),
+            api_key_env: self.key_reference(),
             oauth_connector: None,
             oauth_host_id: None,
             allow_insecure_http: false,
-            token_field: preset.token_field,
-            include_usage: preset.include_usage,
+            token_field,
+            include_usage,
             make_default: true,
         }
     }
 
     fn back_to_credentials(&mut self) {
-        let preset = self
-            .choice
-            .and_then(ProviderChoice::preset)
-            .expect("preset");
-        self.editor.clear();
-        if preset.custom_api_env || preset.api_key_env.is_some() {
-            let _ = self.editor.set(self.api_key_env.clone());
-            self.step = Step::ApiEnv;
-        } else if preset.custom_endpoint {
-            let _ = self.editor.set(self.endpoint.clone());
-            self.step = Step::Endpoint;
-        } else {
-            self.step = Step::Choose;
-        }
+        let _ = self.editor.set(self.api_key_env.clone());
+        self.step = Step::ApiEnv;
     }
 
     fn back(&mut self) {
         match self.step {
             Step::Choose => {}
-            Step::Endpoint => self.step = Step::Choose,
+            Step::Name => self.step = Step::Choose,
+            Step::Endpoint => self.edit_name(),
             Step::ApiEnv => {
                 let preset = self
                     .choice
@@ -417,7 +420,7 @@ impl Wizard {
                     let _ = self.editor.set(self.endpoint.clone());
                     self.step = Step::Endpoint;
                 } else {
-                    self.step = Step::Choose;
+                    self.edit_name();
                 }
             }
             Step::Discovering => self.back_to_credentials(),
@@ -488,9 +491,7 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::Them
         Step::Choose => {
             let mut state = ListState::default();
             state.select(Some(wizard.selected));
-            let rows = ProviderChoice::ALL
-                .iter()
-                .copied()
+            let rows = ProviderChoice::all()
                 .map(|choice| {
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -507,7 +508,7 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::Them
                 &mut state,
             );
         }
-        Step::Endpoint | Step::ApiEnv | Step::Model => {
+        Step::Name | Step::Endpoint | Step::ApiEnv | Step::Model => {
             let prompt = wizard.input_prompt();
             let view = wizard.editor.view(chunks[1].width.saturating_sub(2), 3);
             let mut lines = vec![
@@ -555,7 +556,6 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::Them
             );
         }
         Step::Models => {
-            let total = wizard.models.len() + 1;
             let visible = usize::from(chunks[1].height.max(1));
             let start = wizard
                 .model_selected
@@ -601,7 +601,6 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::Them
                 chunks[1],
                 &mut state,
             );
-            let _ = total;
         }
         Step::Confirm => {
             let kind = wizard
@@ -640,7 +639,7 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::Them
 
     let footer = if wizard.notice.is_empty() {
         match wizard.step {
-            Step::Choose => "↑↓ choose · Enter continue · Esc skip",
+            Step::Choose => "↑↓ choose · PgUp/PgDn page · Enter continue · Esc skip",
             Step::Discovering => "Discovering models…",
             Step::Models => "↑↓ choose · Enter use model · Esc back",
             Step::Confirm => "Enter save · Esc back · Ctrl+C skip",
@@ -807,10 +806,16 @@ pub fn run_with_discovery(
                     terminal.clear()?;
                     return Ok(OnboardingOutcome::Skip);
                 }
+                KeyCode::Home => wizard.selected = 0,
+                KeyCode::End => wizard.selected = ProviderChoice::all().count() - 1,
+                KeyCode::PageUp => wizard.selected = wizard.selected.saturating_sub(8),
+                KeyCode::PageDown => {
+                    wizard.selected = (wizard.selected + 8).min(ProviderChoice::all().count() - 1)
+                }
                 KeyCode::Up => wizard.selected = wizard.selected.saturating_sub(1),
                 KeyCode::Down => {
                     wizard.selected =
-                        (wizard.selected + 1).min(ProviderChoice::ALL.len().saturating_sub(1))
+                        (wizard.selected + 1).min(ProviderChoice::all().count().saturating_sub(1))
                 }
                 KeyCode::Enter => {
                     if let Some(outcome) = wizard.select(config) {
@@ -820,9 +825,13 @@ pub fn run_with_discovery(
                 }
                 _ => {}
             },
-            Step::Endpoint | Step::ApiEnv | Step::Model => match key.code {
+            Step::Name | Step::Endpoint | Step::ApiEnv | Step::Model => match key.code {
                 KeyCode::Esc => wizard.back(),
-                KeyCode::Enter => wizard.submit_input()?,
+                KeyCode::Enter => {
+                    if let Err(error) = wizard.submit_input(config) {
+                        wizard.notice = crate::terminal::safe_text(&error.to_string());
+                    }
+                }
                 _ => {
                     edit_key(&mut wizard.editor, key, EditMode::SingleLine)
                         .map_err(|error| Error::Config(error.to_string()))?;
@@ -883,9 +892,16 @@ mod tests {
         assert_eq!(unique_name(&cfg, "ollama"), "ollama-2");
     }
 
+    fn builtin(name: &str) -> Setup {
+        ProviderChoice::all()
+            .filter_map(ProviderChoice::preset)
+            .find(|p| p.name == name)
+            .unwrap()
+    }
+
     #[test]
     fn native_anthropic_setup_uses_api_credential_reference_not_consumer_oauth() {
-        let preset = ProviderChoice::ClaudeApi.preset().unwrap();
+        let preset = builtin("anthropic");
         assert_eq!(preset.kind, ProviderKind::Anthropic);
         assert_eq!(preset.base_url, "https://api.anthropic.com/v1");
         assert_eq!(preset.api_key_env, Some("ANTHROPIC_API_KEY"));
@@ -894,7 +910,7 @@ mod tests {
 
     #[test]
     fn native_gemini_setup_uses_google_ai_studio_credential_reference() {
-        let preset = ProviderChoice::GeminiApi.preset().unwrap();
+        let preset = builtin("gemini");
         assert_eq!(preset.kind, ProviderKind::Gemini);
         assert_eq!(
             preset.base_url,
@@ -906,10 +922,82 @@ mod tests {
 
     #[test]
     fn cloud_preset_uses_env_reference_not_secret() {
-        let preset = ProviderChoice::OllamaCloud.preset().unwrap();
+        let preset = builtin("ollama-cloud");
         assert_eq!(preset.base_url, "https://ollama.com");
         assert_eq!(preset.api_key_env, Some("OLLAMA_API_KEY"));
         assert_eq!(preset.kind, ProviderKind::Ollama);
+    }
+
+    #[test]
+    fn add_local_listener_without_replacing_a_sibling_or_selecting_a_key() {
+        let mut config = FileConfig::default();
+        config
+            .add_connection("ollama", config.connection("ollama").unwrap())
+            .unwrap();
+        let mut wizard = Wizard {
+            selected: ProviderChoice::all()
+                .position(|c| c.title() == "Ollama local")
+                .unwrap(),
+            ..Default::default()
+        };
+        wizard.select(&config);
+        assert_eq!(wizard.editor.text(), "ollama-2");
+        wizard.editor.set("ollama").unwrap();
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Name);
+        wizard.editor.set("lab").unwrap();
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Endpoint);
+        wizard.submit_input(&config).unwrap();
+        wizard.editor.set("DESK_KEY").unwrap();
+        wizard.submit_input(&config).unwrap();
+        wizard.back();
+        wizard.back();
+        assert_eq!(wizard.step, Step::Endpoint);
+        wizard.editor.set("http://127.0.0.1:11435").unwrap();
+        wizard.submit_input(&config).unwrap();
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Discovering);
+        let profile = wizard.discovery_profile().unwrap();
+        assert!(profile.api_key_env.is_none());
+        assert_eq!(
+            profile.endpoint().unwrap().as_str(),
+            "http://127.0.0.1:11435/api/chat"
+        );
+        wizard.apply_discovery(Ok((0..150).map(|i| format!("model-{i}")).collect()));
+        wizard.model_selected = 132;
+        wizard.choose_discovered_model();
+        let update = wizard.update();
+        assert_eq!(update.name, "lab");
+        let (_, saved) = aw::config::apply_profile_update(&config, update).unwrap();
+        assert_eq!(saved.effective_models(), ["model-132".to_owned()].into());
+    }
+
+    #[test]
+    fn azure_setup_requests_an_explicit_deployment_without_discovery() {
+        let mut wizard = Wizard {
+            selected: ProviderChoice::all()
+                .position(|c| c == ProviderChoice::Azure)
+                .unwrap(),
+            ..Default::default()
+        };
+        wizard.select(&FileConfig::default());
+        assert_eq!(wizard.step, Step::Name);
+        wizard.submit_input(&FileConfig::default()).unwrap();
+        assert_eq!(wizard.step, Step::Endpoint);
+        wizard
+            .editor
+            .set("https://resource.openai.azure.com")
+            .unwrap();
+        wizard.submit_input(&FileConfig::default()).unwrap();
+        assert_eq!(wizard.step, Step::ApiEnv);
+        wizard.submit_input(&FileConfig::default()).unwrap();
+        assert_eq!(wizard.step, Step::Model);
+        wizard.editor.set("deployment-one").unwrap();
+        wizard.submit_input(&FileConfig::default()).unwrap();
+        let update = wizard.update();
+        assert_eq!(update.kind, ProviderKind::Azure);
+        assert_eq!(update.api_key_env.as_deref(), Some("AZURE_API_KEY"));
     }
 
     #[test]

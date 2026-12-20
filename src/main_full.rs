@@ -1968,8 +1968,7 @@ fn persist_profile_update(
     let before = file_config.clone();
     let (next, profile) = config::apply_profile_update(file_config, update)?;
     *file_config = config::save_changes(config_path, &before, &next)?;
-    *profiles = config::builtins();
-    profiles.extend(file_config.profiles.clone());
+    *profiles = file_config.connections();
     Ok((name, profile))
 }
 
@@ -2781,8 +2780,7 @@ fn run_agent_with_shell_containment(
     let cfg = config::load(args.config.as_deref())?;
     let ui_config = cfg.ui.clone();
     let mut file_config = cfg.clone();
-    let mut profiles = config::builtins();
-    profiles.extend(file_config.profiles.clone());
+    let mut profiles = file_config.connections();
     if args.list_profiles {
         for (name, p) in &profiles {
             println!(
@@ -2994,25 +2992,12 @@ fn run_agent_with_shell_containment(
     let mut profile = profiles
         .get(&profile_name)
         .cloned()
-        .ok_or_else(|| Error::Config("unknown current profile; use --list-profiles".into()))?;
-    if let Some(v) = args.provider {
-        profile.kind = v;
-        if v != config::ProviderKind::OpenaiResponses {
-            profile.oauth_connector = None;
-            profile.oauth_host_id = None;
-        }
-    }
-    if let Some(v) = &args.base_url {
-        profile.base_url = v.clone();
-        profile.api_key_env = None;
-        profile.oauth_connector = None;
-        profile.oauth_host_id = None;
-    }
-    if let Some(v) = &args.api_key_env {
-        profile.api_key_env = Some(v.clone());
-        profile.oauth_connector = None;
-        profile.oauth_host_id = None;
-    }
+        .ok_or_else(|| Error::Config("unknown current profile; use --provider-list-profiles".into()))?;
+    profile.apply_api_overrides(
+        args.provider,
+        args.base_url.as_deref(),
+        args.api_key_env.as_deref(),
+    )?;
     if let Some(v) = &args.model {
         profile.model = Some(v.clone());
     }
@@ -6531,8 +6516,7 @@ impl Host {
         let (next, profile) = config::apply_profile_update(&self.file_config, update)?;
         self.file_config = next;
         self.config_persistence.queue(self.file_config.clone())?;
-        *profiles = config::builtins();
-        profiles.extend(self.file_config.profiles.clone());
+        *profiles = self.file_config.connections();
         self.settings.profile_name = name;
         self.settings.profile = profile;
         self.agent = None;
@@ -7747,11 +7731,8 @@ impl Host {
         {
             self.settings.profile.clone()
         } else {
-            let mut profiles = config::builtins();
-            profiles.extend(self.file_config.profiles.clone());
-            profiles
-                .get(&binding.profile_hint)
-                .cloned()
+            self.file_config
+                .connection(&binding.profile_hint)
                 .ok_or_else(|| {
                     Error::Config(format!(
                         "saved Agent profile '{}' is no longer configured",

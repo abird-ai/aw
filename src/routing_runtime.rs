@@ -36,12 +36,6 @@ pub(crate) struct RouteDecision {
     pub operation: RoutingOperationInfo,
 }
 
-fn profiles(file: &config::FileConfig) -> BTreeMap<String, config::Profile> {
-    let mut profiles = config::builtins();
-    profiles.extend(file.profiles.clone());
-    profiles
-}
-
 fn target_profile<'a>(
     profiles: &'a BTreeMap<String, config::Profile>,
     target: &RoutingTargetRef,
@@ -140,7 +134,7 @@ pub(crate) fn preflight_strategy(
     file: &config::FileConfig,
     strategy: &aw_routing::RoutingStrategyDefinition,
 ) -> Result<BTreeMap<String, config::Profile>> {
-    let profiles = profiles(file);
+    let profiles = file.connections();
     for candidate in strategy.candidates.iter().chain(strategy.classifier.iter()) {
         let _ = target_profile(&profiles, candidate)?;
     }

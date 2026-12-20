@@ -166,10 +166,8 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
         } => {
             let (consent, _) = Grant::load(&grant)?;
             let cfg = config::load(config_file.as_deref())?;
-            let mut profiles = config::builtins();
-            profiles.extend(cfg.profiles);
-            let mut configured = profiles
-                .remove(&profile)
+            let mut configured = cfg
+                .connection(&profile)
                 .ok_or_else(|| Error::Config("local profile not configured".into()))?;
             if configured
                 .model

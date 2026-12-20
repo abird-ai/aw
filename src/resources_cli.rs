@@ -1462,8 +1462,7 @@ pub(crate) fn route(command: RouteCommand) -> Result<u8> {
                 serde_json::from_slice(&bytes)
                     .map_err(|_| Error::Config("invalid typed routing strategy JSON".into()))?;
             let cfg = aw::config::load(config.as_deref())?;
-            let mut profiles = aw::config::builtins();
-            profiles.extend(cfg.profiles);
+            let profiles = cfg.connections();
             for target in definition
                 .candidates
                 .iter_mut()
@@ -3564,6 +3563,7 @@ pub(crate) fn identity(command: IdentityCommand) -> Result<u8> {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum ProviderKindArg {
     Openai,
+    Azure,
     Anthropic,
     Gemini,
     Ollama,
@@ -3572,18 +3572,14 @@ impl ProviderKindArg {
     fn as_str(self) -> &'static str {
         match self {
             Self::Openai => "openai",
+            Self::Azure => "azure",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
         }
     }
-    fn default_base_url(self) -> &'static str {
-        match self {
-            Self::Openai => "https://api.openai.com/v1",
-            Self::Anthropic => "https://api.anthropic.com/v1",
-            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
-            Self::Ollama => "http://127.0.0.1:11434",
-        }
+    fn default_base_url(self) -> Option<&'static str> {
+        aw::config::Preset::named(self.as_str()).map(|p| p.base_url)
     }
 }
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -3671,6 +3667,10 @@ pub(crate) fn provider_account(command: ProviderAccountCommand) -> Result<u8> {
             secret_file,
             store: o,
         } => {
+            let endpoint = base_url
+                .as_deref()
+                .or_else(|| provider.default_base_url())
+                .ok_or_else(|| Error::Config("Azure requires --provider-base-url".into()))?;
             let secret = Zeroizing::new(read_private_bytes(
                 &secret_file,
                 aw_store::MAX_SECRET_BYTES,
@@ -3684,9 +3684,7 @@ pub(crate) fn provider_account(command: ProviderAccountCommand) -> Result<u8> {
                     &secrets,
                     &account,
                     provider.as_str(),
-                    base_url
-                        .as_deref()
-                        .unwrap_or_else(|| provider.default_base_url()),
+                    endpoint,
                     &payer,
                     "local",
                     models.into_iter().collect::<BTreeSet<_>>(),

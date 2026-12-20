@@ -712,6 +712,20 @@ Listing a Session does not clear it for execution.
 
 Reduced builds omit full-product services; they still use the same Agent and current provider/tool protocols. An API-key adapter does not imply consumer subscription sign-in. Further parity or platform claims require their own tests.
 
+### Choose a provider
+
+- `aw --provider-list-profiles` lists saved profiles and built-in endpoints offline.
+  Choose a [preset and key reference](../../crates/aw-providers/README.md#choose-a-provider)
+  in first-run setup or local web Settings. Use a model ID available to that account.
+- `aw --provider-profile moonshot --model-id MODEL --tools-mode read-only "Explain this repository"`
+  uses Chat Completions. Choose `moonshot-anthropic` for Messages.
+  A model name never selects another API, plan, endpoint or key.
+- `aw --provider-kind azure --provider-base-url https://RESOURCE.openai.azure.com --auth-api-key-env AZURE_API_KEY --model-id DEPLOYMENT --output-print "Hello"`
+  uses the deployment name directly. No shared resource default or automatic deployment listing.
+- Changing API kind or specifying a base URL clears inherited credentials.
+  Only pass an environment-variable name to `--auth-api-key-env`.
+  `zerogravity`, `hyperbolic`, `mira` and `perplexity` require `--tools-mode off` and no tool history.
+
 ### Native Anthropic API key setup (R3a)
 
 A built-in `anthropic` profile selects the native Anthropic Messages API. Provide `ANTHROPIC_API_KEY` through your environment or an explicitly versioned SecretStore-backed provider account in the full build. Then run `aw --provider-profile anthropic --model-id MODEL --output-print "Hello"`. The first-run wizard also offers Claude API (Anthropic). Explicit `--provider-base-url` override clears the default credential reference for safety; supply `--auth-api-key-env ANTHROPIC_API_KEY` again to retain the intended account. Supported thinking levels use native effort/adaptive mode; model-specific legacy budget thinking and subscription OAuth are separate capabilities. Tool grants are still explicitly controlled with `--tools-mode` and optional `--tools-allow`, and no implicit model/account reroute is performed.
@@ -976,27 +990,28 @@ aw --subagent-enabled --subagent-route worker-route "delegate to permitted worke
 
 ### 3.1 Profile semantics
 
-A **profile** is a named bundle of ordinary execution defaults, for example:
+A **profile** names one provider connection. Give each listener or account
+its own name in `$XDG_CONFIG_HOME/abird/aw/config.toml` (default
+`~/.config/abird/aw/config.toml`) or the file selected by `--config-file`.
+For example, two Ollama servers can offer exactly the same model:
 
 ```toml
-[profiles.coding]
-account = "personal"
+[profiles.desk]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
 model = "qwen3.5"
-tools = "workspace"
-thinking = "high"
+
+[profiles.lab]
+kind = "ollama"
+base_url = "http://127.0.0.1:11435"
+model = "qwen3.5"
 ```
 
-A profile may later include routing/default inference behavior, but it is not an authenticated human identity and cannot silently impersonate another user.
-
-Resolution order is:
-
-```text
-explicit CLI flag
-    > selected profile
-    > Workspace defaults
-    > Domain defaults
-    > built-in aw defaults
-```
+`aw --provider-profile lab --tools-mode off --output-print "Hello"` selects
+port 11435. For a new local session, `--provider-profile` overrides
+`default_profile`; the built-in fallback name is `ollama`. A saved name
+takes precedence over a preset. Resuming a saved Agent respects its binding.
+A profile is not an identity or a grant. See [local and cloud connections](../../crates/aw-providers/README.md#connect-local-runtimes).
 
 Provider account, payer, credential custody and inference executor remain independent of Workspace/Machine selection. `--workspace-target pvl-x2` never silently changes the model account or payer.
 
@@ -1630,15 +1645,17 @@ See [§18](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-a
 
 Bare interactive `aw` may start with no configured model. On a TTY, when there is no effective model and no immediate prompt/management action, Phase 37 opens a small Pi-like provider/model chooser before any model-bound Session is created.
 
-The current guided choices after the Phase-37 design adaptation are deliberately small:
+- Choose a [provider preset](../../crates/aw-providers/README.md#choose-a-provider),
+  custom Chat Completions or Responses, Azure OpenAI, ChatGPT subscription or skip.
+- Give each connection a distinct name. For **Ollama local**, **llama.cpp local**
+  or **ZeroGravity local**, confirm the inference URL and optional key reference.
+  **Ollama Cloud** is a separate choice with `OLLAMA_API_KEY`.
+- Confirming the key step uses that connection's fresh cached catalog or
+  requests it. Choose a model or enter its ID manually. Azure takes a deployment
+  name without discovery. Saving sets the default and allows only the confirmed
+  model, not every discovered ID.
 
-- **ChatGPT subscription** through the dedicated OpenAI Responses + Sign in with ChatGPT path;
-- **Ollama Cloud** via `OLLAMA_API_KEY` environment reference;
-- custom OpenAI-compatible **Chat Completions** endpoint;
-- custom OpenAI-compatible **Responses API** endpoint;
-- skip/cancel.
-
-Local Ollama remains a supported built-in profile and explicit CLI/config target; it is no longer a separate first-screen provider card because the guided list above is the intentionally small product surface. Native Ollama and Ollama Cloud profiles default ordinary turns to `think=false` when `think` is omitted so reasoning-capable models return visible assistant content. `think=true` is an explicit opt-in only; provider-private `message.thinking` remains non-transcript continuation data and a thinking-only response with no visible content fails as a protocol error instead of settling a blank Chat turn.
+Native Ollama and Ollama Cloud profiles default ordinary turns to `think=false` when `think` is omitted so reasoning-capable models return visible assistant content. `think=true` is an explicit opt-in only; provider-private `message.thinking` remains non-transcript continuation data and a thinking-only response with no visible content fails as a protocol error instead of settling a blank Chat turn.
 
 Ordinary profile editing always requires an explicit model and never sends a provider request merely to save configuration. ChatGPT subscription setup is different only after the user explicitly chooses it: aw persists a stable installation host ID, performs dynamic OAuth registration with PKCE/nonce on loopback, stores access/refresh/ID tokens only in SecretStore, retrieves that account's permitted model catalog, and saves the selected model through the same `ProfileUpdate` / `apply_profile_update` authority.
 

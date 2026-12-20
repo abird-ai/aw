@@ -493,8 +493,7 @@ impl Host {
         let (next, profile) = config::apply_profile_update(&self.file_config, update)?;
         self.file_config = next;
         self.config_persistence.queue(self.file_config.clone())?;
-        *profiles = config::builtins();
-        profiles.extend(self.file_config.profiles.clone());
+        *profiles = self.file_config.connections();
         self.settings.profile_name = name;
         self.settings.profile = profile;
         self.rebuild()?;
@@ -845,8 +844,7 @@ fn run() -> Result<u8> {
         return Ok(0);
     }
     let mut file_config = config::load(args.config.as_deref())?;
-    let mut profiles = config::builtins();
-    profiles.extend(file_config.profiles.clone());
+    let mut profiles = file_config.connections();
     if args.list_profiles {
         for (name, profile) in &profiles {
             println!(
@@ -899,24 +897,13 @@ fn run() -> Result<u8> {
     let mut profile = profiles
         .get(&profile_name)
         .cloned()
-        .ok_or_else(|| Error::Config("unknown profile; use --list-profiles".into()))?;
+        .ok_or_else(|| Error::Config("unknown profile; use --provider-list-profiles".into()))?;
 
-    if let Some(kind) = args.provider {
-        profile.kind = kind;
-        profile.oauth_connector = None;
-        profile.oauth_host_id = None;
-    }
-    if let Some(base_url) = &args.base_url {
-        profile.base_url = base_url.clone();
-        profile.api_key_env = None;
-        profile.oauth_connector = None;
-        profile.oauth_host_id = None;
-    }
-    if let Some(api_key_env) = &args.api_key_env {
-        profile.api_key_env = Some(api_key_env.clone());
-        profile.oauth_connector = None;
-        profile.oauth_host_id = None;
-    }
+    profile.apply_api_overrides(
+        args.provider,
+        args.base_url.as_deref(),
+        args.api_key_env.as_deref(),
+    )?;
     if let Some(model) = &args.model {
         profile.model = Some(model.clone());
     }
@@ -951,8 +938,7 @@ fn run() -> Result<u8> {
                 let before = file_config.clone();
                 let (next, saved_profile) = config::apply_profile_update(&file_config, update)?;
                 file_config = config::save_changes(args.config.as_deref(), &before, &next)?;
-                profiles = config::builtins();
-                profiles.extend(file_config.profiles.clone());
+                profiles = file_config.connections();
                 profile_name = name;
                 profile = saved_profile;
             }

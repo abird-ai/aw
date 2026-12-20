@@ -172,8 +172,7 @@ fn prepare(path: &Path, provider_config: Option<&Path>) -> Result<Prepared> {
         .iter()
         .any(|p| !p.shared_profiles.is_empty())
     {
-        let mut available = aw::config::builtins();
-        available.extend(aw::config::load(provider_config)?.profiles);
+        let available = aw::config::load(provider_config)?.connections();
         for member in &cfg.participants {
             for name in &member.shared_profiles {
                 PrincipalId::new(name.clone())?;

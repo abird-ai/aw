@@ -23,7 +23,8 @@ aw web
 ```
 
 On first launch, choose a provider and model. Work with local inference, hosted
-APIs or a configured ZeroGravity endpoint.
+APIs or a configured ZeroGravity endpoint. Run `aw --provider-list-profiles`
+to see [provider presets](crates/aw-providers/README.md#choose-a-provider) and saved profiles offline.
 
 ```sh
 aw -C . --tools-mode read-only "Explain this repository"
