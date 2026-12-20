@@ -39,6 +39,10 @@ path = "src/lib.rs"
 name = "aw"
 path = "src/main.rs"
 
+[[example]]
+name = "harness_trials"
+required-features = ["durable"]
+
 [features]
 default = ["full"]
 
