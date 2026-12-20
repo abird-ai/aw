@@ -1,7 +1,6 @@
 //! Canonical model-facing filesystem request decoding and validation.
 //!
-//! Product adapters may translate legacy inputs into these shapes, but neither
-//! AW nor dotlink should maintain a second canonical parser. Runtime authority,
+//! Direct calls and Graph nodes use one object grammar. Runtime authority,
 //! presentation budgets, transport projection and filesystem effects remain
 //! host-owned.
 
@@ -13,10 +12,10 @@ use super::{
 use super::{lifecycle, path, Filter, Kind, MetaKey, Selection, Sort, TimeRange, MAX_WALK_DEPTH};
 use crate::{
     binary::{RequestedSplice, MAX_EDIT_RANGES},
-    filesystem::schema::{SchemaCaps, Tool},
+    filesystem::schema::{PageLimits, PageSize, SchemaCaps, Tool},
     patch::{parse_patch, PatchOp},
     read::MAX_OFFSET_SCAN_BYTES,
-    search::{self, GrepLimits, GrepMode, GrepOptions},
+    search::{self, GrepLimits, GrepOptions},
     text, MAX_MUTATION_PLAN_BYTES,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -24,9 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
 
-const DEFAULT_DISCOVERY_LIMIT: usize = 200;
-const DEFAULT_LS_LIMIT: usize = 4096;
-const DEFAULT_READ_LINES: usize = 4096;
+pub use crate::search::GrepMode as GrepOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -93,36 +90,63 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value, name: &'static str) -> Result<T, Error> {
-    serde_json::from_value(value.clone()).map_err(|_| Error::Shape(name))
+    if !value.is_object() {
+        return Err(Error::Shape(name));
+    }
+    T::deserialize(value).map_err(|_| Error::Shape(name))
 }
 fn dot() -> String {
     ".".into()
 }
-fn default_discovery_limit() -> usize {
-    DEFAULT_DISCOVERY_LIMIT
+fn default_find_limit() -> usize {
+    PageLimits::default().find.default_size()
+}
+fn default_grep_limit() -> usize {
+    PageLimits::default().grep.default_size()
 }
 fn default_ls_limit() -> usize {
-    DEFAULT_LS_LIMIT
+    PageLimits::default().ls.default_size()
+}
+
+fn page_limit(value: &Value, limit: usize, page: PageSize) -> Result<usize, Error> {
+    if value.get("limit").is_none() {
+        return Ok(page.default_size());
+    }
+    if !(1..=page.max).contains(&limit) {
+        return Err(Error::Invalid(
+            "limit must be positive and within the advertised page maximum",
+        ));
+    }
+    Ok(limit)
 }
 fn validate_path(value: &str) -> Result<(), Error> {
     path::validate(value).map_err(|_| Error::Invalid("invalid canonical filesystem path"))
 }
-fn validate_discovery_path(value: &str) -> Result<(), Error> {
-    if value.is_empty() || value == "." {
-        return Ok(());
+fn validate_discovery_path(value: &mut String) -> Result<(), Error> {
+    // Use the same root spelling for grants, footprints and execution.
+    if value.is_empty() {
+        value.push('.');
     }
-    validate_path(value)
+    if value != "." {
+        validate_path(value)?;
+    }
+    Ok(())
+}
+pub(super) fn model_root(path: &str) -> &str {
+    if path == "." {
+        ""
+    } else {
+        path
+    }
 }
 fn validate_meta(meta: &[MetaKey]) -> Result<(), Error> {
     if meta.len() > 5 {
         return Err(Error::Invalid("at most five metadata columns are allowed"));
     }
-    let mut seen = Vec::with_capacity(meta.len());
-    for key in meta {
-        if seen.contains(key) {
+    for (index, key) in meta.iter().enumerate() {
+        if meta[..index].contains(key) {
             return Err(Error::Invalid("duplicate metadata column"));
         }
-        seen.push(*key);
     }
     Ok(())
 }
@@ -169,28 +193,22 @@ pub struct Find {
     pub meta: Vec<MetaKey>,
     #[serde(default)]
     pub offset: usize,
-    #[serde(default = "default_discovery_limit")]
+    #[serde(default = "default_find_limit")]
     pub limit: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum GrepOutput {
-    #[default]
-    Content,
-    Files,
-    Count,
-}
-impl From<GrepOutput> for GrepMode {
-    fn from(value: GrepOutput) -> Self {
-        match value {
-            GrepOutput::Content => Self::Content,
-            GrepOutput::Files => Self::Files,
-            GrepOutput::Count => Self::Count,
-        }
+impl Find {
+    pub(super) fn filter(&self) -> Result<Filter, &'static str> {
+        Filter::compile(
+            self.glob.as_deref(),
+            self.regex.as_deref(),
+            self.kind,
+            self.mtime,
+            self.ctime,
+            self.btime,
+        )
     }
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grep {
@@ -216,8 +234,30 @@ pub struct Grep {
     pub gitignore: bool,
     #[serde(default)]
     pub offset: usize,
-    #[serde(default = "default_discovery_limit")]
+    #[serde(default = "default_grep_limit")]
     pub limit: usize,
+}
+
+impl Grep {
+    pub(super) fn options(&self, limits: GrepLimits) -> GrepOptions<'_> {
+        GrepOptions {
+            pattern: &self.pattern,
+            path: model_root(&self.path),
+            backend_path: None,
+            glob: self.glob.as_deref(),
+            depth: self.depth.unwrap_or(MAX_WALK_DEPTH),
+            literal: self.literal,
+            ignore_case: self.ignore_case,
+            mode: self.mode,
+            before: self.before.unwrap_or(self.context),
+            after: self.after.unwrap_or(self.context),
+            hidden: self.hidden,
+            gitignore: self.gitignore,
+            offset: self.offset,
+            limit: self.limit,
+            limits,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +343,14 @@ pub enum BinaryFormat {
     Mcp,
     Base64,
     Hex,
+}
+impl BinaryFormat {
+    pub(super) fn read_limit(self, caps: SchemaCaps) -> usize {
+        match self {
+            Self::Mcp => caps.binary_read_bytes,
+            Self::Base64 | Self::Hex => caps.binary_encoded_read_bytes,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -725,12 +773,22 @@ impl Request {
 }
 
 pub fn parse(tool: Tool, value: &Value, limits: Limits) -> Result<Request, Error> {
+    parse_with_pages(tool, value, limits, PageLimits::default())
+}
+
+pub fn parse_with_pages(
+    tool: Tool,
+    value: &Value,
+    limits: Limits,
+    pages: PageLimits,
+) -> Result<Request, Error> {
     let limits = limits.validate_for(tool)?;
+    pages.validate_for(tool).map_err(Error::Invalid)?;
     let kind = match tool {
-        Tool::Ls => parse_ls(value).map(RequestKind::Ls),
-        Tool::Find => parse_find(value).map(RequestKind::Find),
-        Tool::Grep => parse_grep(value, limits.schema).map(RequestKind::Grep),
-        Tool::Read => parse_read(value, limits).map(RequestKind::Read),
+        Tool::Ls => parse_ls(value, pages.ls).map(RequestKind::Ls),
+        Tool::Find => parse_find(value, pages.find).map(RequestKind::Find),
+        Tool::Grep => parse_grep(value, limits.schema, pages.grep).map(RequestKind::Grep),
+        Tool::Read => parse_read(value, limits, pages.read_lines).map(RequestKind::Read),
         Tool::Write => parse_write(value, limits).map(RequestKind::Write),
         Tool::Edit => parse_edit(value, limits).map(RequestKind::Edit),
         Tool::Patch => parse_patch_request(value, limits).map(RequestKind::Patch),
@@ -744,16 +802,18 @@ pub fn parse(tool: Tool, value: &Value, limits: Limits) -> Result<Request, Error
     Ok(Request { kind })
 }
 
-fn parse_ls(value: &Value) -> Result<Ls, Error> {
-    let request: Ls = decode(value, "invalid ls arguments")?;
-    validate_discovery_path(&request.path)?;
+fn parse_ls(value: &Value, page: PageSize) -> Result<Ls, Error> {
+    let mut request: Ls = decode(value, "invalid ls arguments")?;
+    request.limit = page_limit(value, request.limit, page)?;
+    validate_discovery_path(&mut request.path)?;
     validate_meta(&request.meta)?;
     Selection::new(request.sort, request.offset, request.limit).map_err(Error::Invalid)?;
     Ok(request)
 }
-fn parse_find(value: &Value) -> Result<Find, Error> {
-    let request: Find = decode(value, "invalid find arguments")?;
-    validate_discovery_path(&request.path)?;
+fn parse_find(value: &Value, page: PageSize) -> Result<Find, Error> {
+    let mut request: Find = decode(value, "invalid find arguments")?;
+    request.limit = page_limit(value, request.limit, page)?;
+    validate_discovery_path(&mut request.path)?;
     validate_meta(&request.meta)?;
     if request
         .depth
@@ -762,24 +822,14 @@ fn parse_find(value: &Value) -> Result<Find, Error> {
         return Err(Error::Invalid("invalid discovery depth"));
     }
     Selection::new(request.sort, request.offset, request.limit).map_err(Error::Invalid)?;
-    Filter::compile(
-        request.glob.as_deref(),
-        request.regex.as_deref(),
-        request.kind,
-        request.mtime,
-        request.ctime,
-        request.btime,
-    )
-    .map_err(Error::Invalid)?;
+    request.filter().map_err(Error::Invalid)?;
     Ok(request)
 }
-fn parse_grep(value: &Value, caps: SchemaCaps) -> Result<Grep, Error> {
+fn parse_grep(value: &Value, caps: SchemaCaps, page: PageSize) -> Result<Grep, Error> {
     let mut request: Grep = decode(value, "invalid grep arguments")?;
-    validate_discovery_path(&request.path)?;
-    if !value
-        .as_object()
-        .is_some_and(|object| object.contains_key("context"))
-    {
+    request.limit = page_limit(value, request.limit, page)?;
+    validate_discovery_path(&mut request.path)?;
+    if value.get("context").is_none() {
         request.context = caps.grep_context_default;
     }
     // Validate every supplied field, not only effective sides. Overrides do
@@ -794,40 +844,14 @@ fn parse_grep(value: &Value, caps: SchemaCaps) -> Result<Grep, Error> {
     {
         return Err(Error::Invalid("invalid grep context"));
     }
-    let context = request.context;
-    let options = GrepOptions {
-        pattern: &request.pattern,
-        path: if request.path == "." {
-            ""
-        } else {
-            &request.path
-        },
-        backend_path: None,
-        glob: request.glob.as_deref(),
-        depth: request.depth.unwrap_or(MAX_WALK_DEPTH),
-        literal: request.literal,
-        ignore_case: request.ignore_case,
-        mode: request.mode.into(),
-        before: request.before.unwrap_or(context),
-        after: request.after.unwrap_or(context),
-        hidden: request.hidden,
-        gitignore: request.gitignore,
-        offset: request.offset,
-        limit: request.limit,
-        // Request validity must not depend on an unrelated binary-read
-        // ceiling. The host supplies the actual result/render budget at
-        // execution time; use the shared engine render maximum only to satisfy
-        // the bounded grep-query invariant here.
-        limits: GrepLimits {
-            context_max: caps.grep_context_max,
-            output_bytes: super::MAX_RENDER_BYTES,
-            ..Default::default()
-        },
-    };
+    let options = request.options(GrepLimits {
+        context_max: caps.grep_context_max,
+        ..Default::default()
+    });
     search::validate_grep(&options).map_err(|_| Error::Invalid("invalid grep query"))?;
     Ok(request)
 }
-fn parse_read(value: &Value, limits: Limits) -> Result<Read, Error> {
+fn parse_read(value: &Value, limits: Limits, default_lines: usize) -> Result<Read, Error> {
     let wire: WireRead = decode(value, "invalid read arguments")?;
     validate_path(&wire.path)?;
     let request = Read {
@@ -835,7 +859,7 @@ fn parse_read(value: &Value, limits: Limits) -> Result<Read, Error> {
         line: wire.line.unwrap_or(1),
         lines: wire
             .lines
-            .unwrap_or_else(|| DEFAULT_READ_LINES.min(limits.schema.read_line_limit)),
+            .unwrap_or_else(|| default_lines.min(limits.schema.read_line_limit)),
         byte: wire.byte.unwrap_or(0),
         numbered: wire.numbered.unwrap_or(true),
     };
@@ -950,10 +974,7 @@ fn parse_bread(value: &Value, limits: Limits) -> Result<Bread, Error> {
         return Err(Error::Invalid("format=mcp requires offset=0"));
     }
     if let Some(limit) = request.limit {
-        let maximum = match request.format {
-            BinaryFormat::Mcp => limits.schema.binary_read_bytes,
-            BinaryFormat::Base64 | BinaryFormat::Hex => limits.schema.binary_encoded_read_bytes,
-        };
+        let maximum = request.format.read_limit(limits.schema);
         if limit == 0 || limit > maximum {
             return Err(Error::Invalid(
                 "binary read limit exceeds configured ceiling",
@@ -1244,6 +1265,16 @@ mod tests {
         assert_eq!(grep.context, 0);
         assert_eq!(grep.limit, 200);
         assert_eq!(grep.path, ".");
+
+        let limits = Limits::default();
+        let schema = crate::filesystem::schema::spec(Tool::Find, limits.schema);
+        let max = schema.parameters["properties"]["limit"]["maximum"]
+            .as_u64()
+            .unwrap();
+        let find = parse(Tool::Find, &json!({"path":"","limit":max}), limits).unwrap();
+        assert_eq!(find.access_paths().unwrap()[0].path, ".");
+        assert!(parse(Tool::Find, &json!({"limit":max + 1}), limits).is_err());
+        assert!(parse(Tool::Ls, &json!({"limit":max + 1}), limits).is_ok());
     }
 
     #[test]

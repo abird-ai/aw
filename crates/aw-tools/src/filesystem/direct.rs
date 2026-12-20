@@ -40,8 +40,7 @@ pub struct Limits {
     pub text_write_bytes: usize,
     /// Per-file raw byte ceiling for bwrite/bedit.
     pub binary_file_bytes: usize,
-    /// Omitted bread limit. Encoded windows are additionally capped by the
-    /// configured encoded-read schema ceiling.
+    /// Preferred size for omitted bread limits, capped by the selected format.
     pub binary_default_window: usize,
     /// Work/candidate/time ceilings for grep. `output_bytes` is ignored and
     /// replaced with the effective `result_bytes` above.
@@ -57,12 +56,23 @@ impl Default for Limits {
             text_read_bytes: 1024 * 1024,
             text_write_bytes: 1024 * 1024,
             binary_file_bytes: MAX_READ_WINDOW_BYTES,
-            binary_default_window: 24 * 1024,
+            binary_default_window: super::schema::SchemaCaps::default().binary_encoded_read_bytes,
             grep: GrepLimits::default(),
         }
     }
 }
 impl Limits {
+    fn grep_limits(self) -> GrepLimits {
+        GrepLimits {
+            context_max: self
+                .grep
+                .context_max
+                .min(self.request.schema.grep_context_max),
+            output_bytes: self.result_bytes,
+            ..self.grep
+        }
+    }
+
     pub fn validate_for(
         self,
         tool: super::schema::Tool,
@@ -79,8 +89,7 @@ impl Limits {
             }
             super::schema::Tool::Bread => {
                 !(512..=MAX_RENDER_BYTES).contains(&self.binary_result_bytes)
-                    || self.binary_default_window == 0
-                    || self.binary_default_window > self.request.schema.binary_read_bytes
+                    || !(1..=MAX_READ_WINDOW_BYTES).contains(&self.binary_default_window)
             }
             super::schema::Tool::Edit | super::schema::Tool::Patch => {
                 self.text_read_bytes == 0
@@ -91,13 +100,7 @@ impl Limits {
             super::schema::Tool::Bwrite | super::schema::Tool::Bedit => {
                 self.binary_file_bytes == 0 || self.binary_file_bytes > MAX_READ_WINDOW_BYTES
             }
-            super::schema::Tool::Grep => {
-                self.grep.candidates == 0
-                    || self.grep.scan_bytes == 0
-                    || self.grep.scan_files == 0
-                    || self.grep.text_file_bytes == 0
-                    || self.grep.duration.is_zero()
-            }
+            super::schema::Tool::Grep => !self.grep_limits().has_work_budget(),
             super::schema::Tool::Ls
             | super::schema::Tool::Find
             | super::schema::Tool::Write
@@ -211,36 +214,18 @@ fn receipt_primary(content: &str) -> Option<super::status::Primary> {
     }
 }
 
-#[cfg(feature = "batch")]
-fn mutation_tool(tool: super::schema::Tool) -> bool {
-    use super::schema::Tool;
-    matches!(
-        tool,
-        Tool::Write
-            | Tool::Edit
-            | Tool::Patch
-            | Tool::Copy
-            | Tool::Move
-            | Tool::Remove
-            | Tool::Bwrite
-            | Tool::Bedit
-    )
-}
-
-/// Canonical Graph status for one completed direct-tool result. Product hosts
-/// must not infer this independently: dependency predicates depend on these
-/// exact primary/modifier semantics.
+/// Hosts share Graph status because dependencies use the exact primary and modifiers.
 #[cfg(feature = "batch")]
 pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch::Status {
     let status_line = match &output.body {
-        Body::Read { status, .. } => status.clone(),
-        Body::Text(content) if output.truncated => content.lines().last().and_then(|line| {
+        Body::Read { status, .. } => status.as_deref(),
+        Body::Text(content) if output.truncated => content.lines().next_back().and_then(|line| {
             let line = line.trim();
             (line.starts_with("more ")
                 || line.starts_with("incomplete ")
                 || line.starts_with("mixed ")
                 || line.starts_with("… incomplete:"))
-            .then(|| line.to_owned())
+            .then_some(line)
         }),
         Body::Text(_) | Body::Media { .. } => None,
     };
@@ -249,7 +234,7 @@ pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch:
         Body::Read { data, .. } => Some(data.as_str()),
         Body::Media { .. } => None,
     };
-    let mut primary = if mutation_tool(tool) {
+    let mut primary = if tool.action() != super::access::Action::Read {
         content
             .and_then(receipt_primary)
             .unwrap_or(if output.is_error {
@@ -259,7 +244,6 @@ pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch:
             })
     } else if output.is_error {
         status_line
-            .as_deref()
             .and_then(receipt_primary)
             .unwrap_or(super::status::Primary::Fail)
     } else {
@@ -268,7 +252,7 @@ pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch:
     if output.is_error && primary == super::status::Primary::Ok {
         primary = super::status::Primary::Fail;
     }
-    let detail = status_line.as_deref().unwrap_or_default();
+    let detail = status_line.unwrap_or_default();
     super::batch::Status {
         primary,
         more: detail == "more" || detail.starts_with("more ") || detail.contains(" more "),
@@ -278,23 +262,28 @@ pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch:
     }
 }
 
-/// Canonical text retained by Graph/native Job result streams. Typed media is
-/// direct-only and therefore has no Graph text projection.
+impl Body {
+    /// Consume a text result without copying the retained page. Typed media
+    /// needs a host-specific transport and has no Graph text projection.
+    pub fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(content) => Some(content),
+            Self::Read {
+                data,
+                status,
+                next,
+                numbered,
+            } => Some(project_read_text(data, status.as_deref(), next, numbered)),
+            Self::Media { .. } => None,
+        }
+    }
+}
+
+/// Project text when the host still needs the original result.
 pub fn graph_text(output: &Output) -> Option<String> {
     match &output.body {
-        Body::Text(content) => Some(content.clone()),
-        Body::Read {
-            data,
-            status,
-            next,
-            numbered,
-        } => Some(project_read_text(
-            data.clone(),
-            status.as_deref(),
-            *next,
-            *numbered,
-        )),
         Body::Media { .. } => None,
+        body => body.clone().into_text(),
     }
 }
 
@@ -357,27 +346,19 @@ pub fn graph_error_status<E>(error: &Error<E>) -> super::batch::Status {
     }
 }
 
-fn model_root(path: &str) -> &str {
-    if path.is_empty() || path == "." {
-        ""
-    } else {
-        path
+fn walk_error<E>(error: super::walk::WalkError<E>) -> Error<E> {
+    match error {
+        super::walk::WalkError::Source(error) => Error::Backend(error),
+        super::walk::WalkError::Cancelled => Error::Cancelled,
+        super::walk::WalkError::IgnoreLimit => Error::Limit("gitignore search budget exhausted"),
+        super::walk::WalkError::InvalidIgnore => Error::Invalid("invalid gitignore pattern".into()),
     }
 }
 
 fn discovery_error<E>(error: discovery::Error<E>) -> Error<E> {
     match error {
         discovery::Error::InvalidOptions(reason) => Error::Invalid(reason.into()),
-        discovery::Error::Walk(error) => match error {
-            super::walk::WalkError::Source(error) => Error::Backend(error),
-            super::walk::WalkError::Cancelled => Error::Cancelled,
-            super::walk::WalkError::IgnoreLimit => {
-                Error::Limit("gitignore search budget exhausted")
-            }
-            super::walk::WalkError::InvalidIgnore => {
-                Error::Invalid("invalid gitignore pattern".into())
-            }
-        },
+        discovery::Error::Walk(error) => walk_error(error),
     }
 }
 
@@ -385,16 +366,7 @@ fn grep_error<E>(error: search::GrepError<E>) -> Error<E> {
     match error {
         search::GrepError::Query(_) => Error::Invalid("invalid grep query".into()),
         search::GrepError::Source(error) => Error::Backend(error),
-        search::GrepError::Walk(error) => match error {
-            super::walk::WalkError::Source(error) => Error::Backend(error),
-            super::walk::WalkError::Cancelled => Error::Cancelled,
-            super::walk::WalkError::IgnoreLimit => {
-                Error::Limit("gitignore search budget exhausted")
-            }
-            super::walk::WalkError::InvalidIgnore => {
-                Error::Invalid("invalid gitignore pattern".into())
-            }
-        },
+        search::GrepError::Walk(error) => walk_error(error),
         search::GrepError::Cancelled => Error::Cancelled,
         search::GrepError::ResultLimit(reason) => Error::Limit(reason),
     }
@@ -575,26 +547,12 @@ fn sha256_bytes(value: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-struct DiscoveryRequest<'a> {
-    path: &'a str,
-    depth: usize,
-    hidden: bool,
-    gitignore: bool,
-    filter: &'a Filter,
-    sort: super::Sort,
-    meta: &'a [super::MetaKey],
-    offset: usize,
-    limit: usize,
-    basenames: bool,
-    output_bytes: usize,
-}
-
 fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
     backend: &B,
-    request: DiscoveryRequest<'_>,
+    options: discovery::Options<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Output, Error<B::Error>> {
-    let model = model_root(request.path);
+    let model = request::model_root(options.path);
     let resolved = if model.is_empty() {
         None
     } else {
@@ -609,16 +567,7 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
         discovery::Options {
             path: model,
             backend_path: resolved.as_deref(),
-            depth: request.depth,
-            hidden: request.hidden,
-            gitignore: request.gitignore,
-            filter: request.filter,
-            sort: request.sort,
-            meta: request.meta,
-            offset: request.offset,
-            limit: request.limit,
-            basenames: request.basenames,
-            output_bytes: request.output_bytes,
+            ..options
         },
         cancelled,
     )
@@ -682,7 +631,8 @@ where
                 .map_err(|reason| Error::Invalid(reason.into()))?;
             discovery_page(
                 backend,
-                DiscoveryRequest {
+                discovery::Options {
+                    backend_path: None,
                     path: &args.path,
                     depth: 1,
                     hidden: args.hidden,
@@ -699,18 +649,13 @@ where
             )
         }
         RequestKind::Find(args) => {
-            let filter = Filter::compile(
-                args.glob.as_deref(),
-                args.regex.as_deref(),
-                args.kind,
-                args.mtime,
-                args.ctime,
-                args.btime,
-            )
-            .map_err(|reason| Error::Invalid(reason.into()))?;
+            let filter = args
+                .filter()
+                .map_err(|reason| Error::Invalid(reason.into()))?;
             discovery_page(
                 backend,
-                DiscoveryRequest {
+                discovery::Options {
+                    backend_path: None,
                     path: &args.path,
                     depth: args.depth.unwrap_or(MAX_WALK_DEPTH),
                     hidden: args.hidden,
@@ -727,34 +672,13 @@ where
             )
         }
         RequestKind::Grep(args) => {
-            let model = model_root(&args.path);
-            let backend_path = grep_backend_path(backend, model)?;
+            let options = args.options(limits.grep_limits());
+            let backend_path = grep_backend_path(backend, options.path)?;
             let page = search::grep(
                 backend,
                 GrepOptions {
-                    pattern: &args.pattern,
-                    path: model,
                     backend_path: Some(&backend_path),
-                    glob: args.glob.as_deref(),
-                    depth: args.depth.unwrap_or(MAX_WALK_DEPTH),
-                    literal: args.literal,
-                    ignore_case: args.ignore_case,
-                    mode: args.mode.into(),
-                    before: args.before.unwrap_or(args.context),
-                    after: args.after.unwrap_or(args.context),
-                    hidden: args.hidden,
-                    gitignore: args.gitignore,
-                    offset: args.offset,
-                    limit: args.limit,
-                    limits: GrepLimits {
-                        context_max: limits
-                            .grep
-                            .context_max
-                            .min(limits.request.schema.grep_context_max),
-                        text_file_bytes: limits.grep.text_file_bytes,
-                        output_bytes: limits.result_bytes,
-                        ..limits.grep
-                    },
+                    ..options
                 },
                 cancelled,
             )
@@ -857,12 +781,7 @@ where
             let path = backend
                 .resolve_content_path(&args.path, false)
                 .map_err(Error::Backend)?;
-            let format_max = match args.format {
-                BinaryFormat::Mcp => limits.request.schema.binary_read_bytes,
-                BinaryFormat::Base64 | BinaryFormat::Hex => {
-                    limits.request.schema.binary_encoded_read_bytes
-                }
-            };
+            let format_max = args.format.read_limit(limits.request.schema);
             let limit = args
                 .limit
                 .unwrap_or_else(|| limits.binary_default_window.min(format_max));

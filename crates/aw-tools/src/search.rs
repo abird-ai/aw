@@ -1,6 +1,5 @@
-//! Transport-independent search work/reply accounting.
-//! Filesystem walking and regex engines remain host adapters until both
-//! repositories agree on a single capability-rooted file reader.
+//! Bounded grep over host-authorized metadata and content. Page offsets
+//! count matching files or primary lines, never context or status rows.
 
 use crate::filesystem::{
     self,
@@ -11,7 +10,7 @@ use crate::filesystem::{
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use std::{
-    collections::{BTreeSet, BinaryHeap},
+    collections::BinaryHeap,
     time::{Duration, Instant},
 };
 
@@ -147,11 +146,13 @@ pub fn content_path_label(path: &str) -> String {
     filesystem::safe_label(path)
 }
 
-pub const MAX_GREP_HITS: usize = 200;
 pub use crate::filesystem::schema::MAX_GREP_CONTEXT;
+/// Engine ceiling; host page defaults are deliberately smaller.
+pub const MAX_GREP_HITS: usize = filesystem::MAX_DISCOVERY_LIMIT;
 pub const MAX_GREP_PATTERN: usize = 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum GrepMode {
     #[default]
     Content,
@@ -170,6 +171,30 @@ pub struct GrepLimits {
     pub output_bytes: usize,
     pub duration: Duration,
 }
+impl GrepLimits {
+    pub fn constrained_by(self, host: Self) -> Self {
+        Self {
+            context_max: self.context_max.min(host.context_max),
+            candidates: self.candidates.min(host.candidates),
+            scan_bytes: self.scan_bytes.min(host.scan_bytes),
+            scan_files: self.scan_files.min(host.scan_files),
+            text_file_bytes: self.text_file_bytes.min(host.text_file_bytes),
+            output_bytes: self.output_bytes.min(host.output_bytes),
+            duration: self.duration.min(host.duration),
+        }
+    }
+
+    /// Context may be zero, but every search needs nonzero work and output budgets.
+    pub fn has_work_budget(self) -> bool {
+        self.candidates != 0
+            && self.scan_bytes != 0
+            && self.scan_files != 0
+            && self.text_file_bytes != 0
+            && self.output_bytes != 0
+            && !self.duration.is_zero()
+    }
+}
+
 impl Default for GrepLimits {
     fn default() -> Self {
         Self {
@@ -196,8 +221,7 @@ pub struct GrepOptions<'a> {
     pub literal: bool,
     pub ignore_case: bool,
     pub mode: GrepMode,
-    /// Internal compatibility can be asymmetric; the canonical schema passes
-    /// the same bounded `context` value for both fields.
+    /// Effective context on each side after applying per-side overrides.
     pub before: usize,
     pub after: usize,
     pub hidden: bool,
@@ -259,23 +283,18 @@ fn compile_query(options: &GrepOptions<'_>) -> Result<CompiledQuery, QueryError>
     {
         return Err(QueryError::InvalidPage);
     }
-    let limits = options.limits;
-    if limits.candidates == 0
-        || limits.scan_bytes == 0
-        || limits.scan_files == 0
-        || limits.text_file_bytes == 0
-        || limits.output_bytes == 0
-        || limits.duration.is_zero()
-    {
+    if !options.limits.has_work_budget() {
         return Err(QueryError::InvalidLimits);
     }
 
+    let escaped;
     let expression = if options.literal {
-        regex::escape(options.pattern)
+        escaped = regex::escape(options.pattern);
+        &escaped
     } else {
-        options.pattern.to_owned()
+        options.pattern
     };
-    let regex = RegexBuilder::new(&expression)
+    let regex = RegexBuilder::new(expression)
         .case_insensitive(options.ignore_case)
         .size_limit(1 << 20)
         .dfa_size_limit(1 << 20)
@@ -336,40 +355,6 @@ fn hidden_path(path: &str) -> bool {
 struct ContextGroup {
     text: String,
     primaries: usize,
-}
-
-#[derive(Debug)]
-struct HitSelection {
-    matched: usize,
-    selected: Vec<usize>,
-    more: bool,
-}
-
-/// Scan the complete admitted text file but retain only the current logical
-/// page's primary line numbers. Memory is O(page size), never O(total matches).
-fn select_content_hits(text: &str, regex: &Regex, skip: usize, take: usize) -> HitSelection {
-    let mut matched = 0usize;
-    let mut selected = Vec::with_capacity(take.min(MAX_GREP_HITS));
-    let mut more = false;
-    for (row, source) in text.lines().enumerate() {
-        if !regex.is_match(source) {
-            continue;
-        }
-        matched += 1;
-        if matched <= skip {
-            continue;
-        }
-        if selected.len() < take {
-            selected.push(row);
-        } else {
-            more = true;
-        }
-    }
-    HitSelection {
-        matched,
-        selected,
-        more,
-    }
 }
 
 fn context_intervals(selected_hits: &[usize], before: usize, after: usize) -> Vec<(usize, usize)> {
@@ -440,7 +425,7 @@ fn visit_context_groups(
         return Ok(());
     }
     let (before, after) = context;
-    let selected = selected_hits.iter().copied().collect::<BTreeSet<_>>();
+    let mut selected = selected_hits.iter().copied().peekable();
     let intervals = context_intervals(selected_hits, before, after);
     let context_enabled = before != 0 || after != 0;
     let label = content_path_label(path);
@@ -458,7 +443,7 @@ fn visit_context_groups(
         let mut gap_pending = false;
         while lines.peek().is_some_and(|(row, _)| *row < end) {
             let (row, source) = lines.next().expect("peeked line");
-            let primary = selected.contains(&row);
+            let primary = selected.next_if_eq(&row).is_some();
             if !primary && regex.is_match(source) {
                 gap_pending |= !group.text.is_empty();
                 previous_visible = None;
@@ -607,15 +592,14 @@ pub fn grep<B: MetadataBackend>(
         options.limits.scan_bytes,
         options.limits.scan_files,
     );
-    let mut logical_seen = 0usize;
-    let mut selected_total = 0usize;
+    let mut skip = options.offset;
     let mut emitted = 0usize;
     let mut more = false;
     let mut out = String::new();
-    let mut file_rows = Vec::<(String, usize)>::new();
-    let reserve = 128usize.min(options.limits.output_bytes);
+    // Leave room for a continuation and all simultaneous incomplete reasons.
+    let data_budget = options.limits.output_bytes.saturating_sub(128);
 
-    'files: for file in candidates {
+    for file in candidates {
         if cancelled() {
             return Err(GrepError::Cancelled);
         }
@@ -674,56 +658,70 @@ pub fn grep<B: MetadataBackend>(
             // not incomplete coverage.
             continue;
         };
-        let display_file = model_path_for(&file, backend_root, options.path);
+        let mut hits = text
+            .lines()
+            .enumerate()
+            .filter(|(_, source)| query.regex.is_match(source))
+            .map(|(row, _)| row)
+            .peekable();
+        if hits.peek().is_none() {
+            continue;
+        }
+        // One additional primary proves the continuation, even across files.
+        if emitted == options.limit {
+            more = true;
+            break;
+        }
 
         match options.mode {
             GrepMode::Files | GrepMode::Count => {
-                let hits = text
-                    .lines()
-                    .filter(|source| query.regex.is_match(source))
-                    .count();
-                if hits == 0 {
+                if skip > 0 {
+                    skip -= 1;
                     continue;
                 }
-                if logical_seen < options.offset {
-                    logical_seen += 1;
-                    continue;
-                }
-                if selected_total >= options.limit {
+                let path = model_path_for(&file, backend_root, options.path);
+                let label = filesystem::safe_label(&path);
+                let row = if options.mode == GrepMode::Count {
+                    format!("{}  {label}\n", hits.count())
+                } else {
+                    format!("{label}\n")
+                };
+                if row.len() > data_budget.saturating_sub(out.len()) {
+                    if out.is_empty() {
+                        return Err(GrepError::ResultLimit(
+                            "first grep result exceeds result ceiling; narrow path",
+                        ));
+                    }
                     more = true;
                     break;
                 }
-                logical_seen += 1;
-                selected_total += 1;
-                file_rows.push((display_file, hits));
+                out.push_str(&row);
+                emitted += 1;
             }
             GrepMode::Content => {
-                let skip = options.offset.saturating_sub(logical_seen);
-                let take = options.limit.saturating_sub(selected_total);
-                let selection = select_content_hits(text, &query.regex, skip, take);
-                if selection.matched == 0 {
+                skip -= hits.by_ref().take(skip).count();
+                let selected = hits
+                    .by_ref()
+                    .take(options.limit - emitted)
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
                     continue;
                 }
-                let skipped = selection.matched.min(skip);
-                logical_seen = logical_seen.saturating_add(skipped);
-                logical_seen = logical_seen.saturating_add(selection.selected.len());
-                selected_total = selected_total.saturating_add(selection.selected.len());
+                let expected = emitted + selected.len();
+                let display_file = model_path_for(&file, backend_root, options.path);
 
-                let group_limit = options.limits.output_bytes.saturating_sub(reserve);
                 let context_enabled = options.before != 0 || options.after != 0;
                 let render = visit_context_groups(
                     &display_file,
                     text,
                     &query.regex,
-                    &selection.selected,
+                    &selected,
                     (options.before, options.after),
-                    group_limit,
+                    data_budget,
                     |group| {
                         let separator = context_enabled && !out.is_empty();
                         let needed = group.text.len() + if separator { 3 } else { 0 };
-                        if out.len().saturating_add(needed).saturating_add(reserve)
-                            > options.limits.output_bytes
-                        {
+                        if needed > data_budget.saturating_sub(out.len()) {
                             return false;
                         }
                         if separator {
@@ -734,43 +732,16 @@ pub fn grep<B: MetadataBackend>(
                         true
                     },
                 );
-                if render.is_err() {
-                    if out.is_empty() {
-                        return Err(GrepError::ResultLimit(
-                            "grep hit/context exceeds result ceiling; use context=0, read, or narrow path",
-                        ));
-                    }
-                    more = true;
-                    break 'files;
+                if render.is_err() && out.is_empty() {
+                    return Err(GrepError::ResultLimit(
+                        "grep hit/context exceeds result ceiling; use context=0, read, or narrow path",
+                    ));
                 }
-                if emitted < selected_total || selection.more {
+                if emitted < expected || hits.next().is_some() {
                     more = true;
                     break;
                 }
             }
-        }
-    }
-
-    if matches!(options.mode, GrepMode::Files | GrepMode::Count) {
-        for (path, count) in file_rows {
-            let row = match options.mode {
-                GrepMode::Files => format!("{}\n", filesystem::safe_label(&path)),
-                GrepMode::Count => format!("{count}  {}\n", filesystem::safe_label(&path)),
-                GrepMode::Content => unreachable!(),
-            };
-            if out.len().saturating_add(row.len()).saturating_add(reserve)
-                > options.limits.output_bytes
-            {
-                if out.is_empty() {
-                    return Err(GrepError::ResultLimit(
-                        "first grep result exceeds result ceiling; narrow path",
-                    ));
-                }
-                more = true;
-                break;
-            }
-            out.push_str(&row);
-            emitted += 1;
         }
     }
 
@@ -1002,6 +973,24 @@ mod tests {
     }
 
     #[test]
+    fn file_pages_resume_by_emitted_rows_not_hit_counts() {
+        let mut fs = FakeFs::default();
+        fs.dirs
+            .insert("".into(), vec![file("a", "a"), file("b", "b")]);
+        fs.files.insert("a".into(), b"hit\n".repeat(3));
+        fs.files.insert("b".into(), b"hit\n".to_vec());
+        let mut query = options("hit");
+        query.mode = GrepMode::Count;
+        query.limits.output_bytes = 133; // One count row and the status reserve.
+        let page = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(page.content, "3  a\nmore offset=1\n");
+        query.offset = 1;
+        assert_eq!(grep(&fs, query, &|| false).unwrap().content, "1  b\n");
+        query.mode = GrepMode::Files;
+        assert_eq!(grep(&fs, query, &|| false).unwrap().content, "b\n");
+    }
+
+    #[test]
     fn content_result_budget_resume_does_not_skip_unrendered_primary() {
         let mut fs = FakeFs::default();
         fs.files.insert(
@@ -1062,16 +1051,18 @@ mod tests {
     }
 
     #[test]
-    fn content_hit_selection_scans_deep_pages_with_bounded_retention() {
-        let text = (0..10_000)
-            .map(|index| format!("hit {index}\n"))
-            .collect::<String>();
-        let regex = Regex::new("hit").unwrap();
-        let selected = select_content_hits(&text, &regex, 9_000, 3);
-        assert_eq!(selected.matched, 10_000);
-        assert_eq!(selected.selected, [9_000, 9_001, 9_002]);
-        assert_eq!(selected.selected.len(), 3);
-        assert!(selected.more);
+    fn deep_content_page_retains_only_requested_hits_and_reports_continuation() {
+        let mut fs = FakeFs::default();
+        fs.files.insert("f".into(), b"hit\n".repeat(10_000));
+        let mut query = options("hit");
+        query.path = "f";
+        query.offset = 9_000;
+        query.limit = 3;
+        let page = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(
+            page.content,
+            "f:9001:hit\nf:9002:hit\nf:9003:hit\nmore offset=9003\n"
+        );
     }
 
     #[test]

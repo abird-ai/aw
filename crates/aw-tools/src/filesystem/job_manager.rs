@@ -29,7 +29,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 #[cfg(feature = "async")]
-use tokio::sync::watch;
+use tokio::sync::{futures::Notified, watch, Notify};
 
 mod output_page;
 pub use output_page::JobReadEncoding;
@@ -1060,6 +1060,13 @@ pub struct CursorListPage {
     pub next_cursor: Option<ListCursor>,
 }
 
+/// Wake hints only. Neither the Job nor the capacity edge reserves a slot.
+#[cfg(feature = "async")]
+pub struct RunnerWait<'a> {
+    pub job: watch::Receiver<u64>,
+    pub capacity: Notified<'a>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunnerLoad {
     pub job_active: usize,
@@ -1174,6 +1181,8 @@ struct State {
 pub struct JobManager {
     limits: Limits,
     state: Mutex<State>,
+    #[cfg(feature = "async")]
+    runner_capacity: Notify,
     spool_quota: Arc<Mutex<SessionQuota>>,
 }
 
@@ -1190,6 +1199,8 @@ impl JobManager {
                 replays: HashMap::new(),
                 replay_inflight: BTreeSet::new(),
             }),
+            #[cfg(feature = "async")]
+            runner_capacity: Notify::new(),
             spool_quota: Arc::new(Mutex::new(SessionQuota::new(limits.max_spool_bytes))),
         })
     }
@@ -2281,24 +2292,23 @@ impl JobManager {
     }
 
     fn lower_conflict(managed: &ManagedJob, coordinate: usize) -> bool {
-        let Some(current) = managed.plans.get(coordinate.saturating_sub(1)) else {
+        let index = coordinate.saturating_sub(1);
+        let Some(current) = managed.plans.get(index) else {
             return true;
         };
-        for lower in 1..coordinate {
-            let Some(plan) = managed.plans.get(lower - 1) else {
-                return true;
-            };
-            if !plan.footprint.conflicts(&current.footprint) {
+        for plan in &managed.plans[..index] {
+            let lower = plan.coordinate();
+            let state = managed.job.state(lower);
+            if matches!(state, Some(NodeState::Terminal { .. }))
+                || !plan.footprint.conflicts(&current.footprint)
+            {
                 continue;
             }
-            match managed.job.state(lower) {
-                Some(NodeState::Terminal { .. }) => {}
-                Some(NodeState::Pending) => {
-                    if managed.job.pending_condition(lower).ok() != Some(Some(false)) {
-                        return true;
-                    }
-                }
-                Some(NodeState::Claimed { .. } | NodeState::Running { .. }) | None => return true,
+            // Only a known false branch can yield a conflicting pending slot.
+            if state != Some(NodeState::Pending)
+                || managed.job.pending_condition(lower) != Ok(Some(false))
+            {
+                return true;
             }
         }
         false
@@ -2314,16 +2324,9 @@ impl JobManager {
             .limits
             .max_active_nodes
             .saturating_sub(state.active_nodes);
-        if free_global == 0 {
-            return Ok(Vec::new());
-        }
-        Ok(managed
-            .job
-            .runnable()
-            .into_iter()
-            .filter(|coordinate| !Self::lower_conflict(managed, *coordinate))
-            .take(free_global)
-            .collect())
+        Ok(managed.job.runnable_with(free_global, |coordinate| {
+            !Self::lower_conflict(managed, coordinate)
+        }))
     }
 
     pub fn skippable(&self, id: &str) -> Result<Vec<usize>, Error> {
@@ -2333,6 +2336,27 @@ impl JobManager {
             return Ok(Vec::new());
         }
         Ok(managed.job.skippable())
+    }
+
+    /// Subscribe under the same lock as the full-capacity check. A stale
+    /// snapshot (including a local skip) needs another pass, not a wait.
+    #[cfg(feature = "async")]
+    pub fn runner_wait(&self, id: &str, sequence: u64) -> Result<Option<RunnerWait<'_>>, Error> {
+        let state = self.state.lock().map_err(|_| Error::Poisoned)?;
+        let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
+        if managed.job.journal_ambiguous() {
+            return Err(Error::Job(JobError::JournalUnknown));
+        }
+        if state.active_nodes < self.limits.max_active_nodes
+            || managed.revision != sequence
+            || managed.job.lifecycle() != Lifecycle::Running
+        {
+            return Ok(None);
+        }
+        Ok(Some(RunnerWait {
+            job: managed.change.subscribe(),
+            capacity: self.runner_capacity.notified(),
+        }))
     }
 
     pub fn runner_load(&self, id: &str) -> Result<RunnerLoad, Error> {
@@ -2360,8 +2384,7 @@ impl JobManager {
         &self,
         id: &str,
         proposal: Transition,
-        reserved_permit: bool,
-        release_permit_on_commit: bool,
+        terminal: Option<&ProcessTerminal>,
         persist: impl FnOnce(&str, Transition) -> Result<(), JournalError>,
     ) -> Result<(), Error> {
         // Never invoke host code while holding the manager mutex.
@@ -2380,7 +2403,9 @@ impl JobManager {
             }
             return Err(Error::Job(JobError::JournalUnknown));
         }
-        match outcome {
+        #[cfg(feature = "async")]
+        let full = state.active_nodes == self.limits.max_active_nodes;
+        let result = match outcome {
             Ok(Ok(())) => {
                 let managed = state.jobs.get_mut(id).expect("checked manager entry");
                 let applied = managed.job.apply_committed(proposal);
@@ -2391,10 +2416,14 @@ impl JobManager {
                     managed.signal();
                     return Err(Error::Job(JobError::JournalUnknown));
                 }
+                // Publish the Process facts before waking readers of this revision.
+                if let (Some(terminal), Some(node)) = (terminal, proposal.node) {
+                    managed.process_terminals.insert(node, *terminal);
+                }
                 managed
                     .advance_revision()
                     .ok_or(JobError::InvalidSequence)?;
-                if release_permit_on_commit {
+                if matches!(proposal.action, Action::Settle(_) | Action::UnlaunchedSkip) {
                     state.active_nodes = state.active_nodes.saturating_sub(1);
                 }
                 Ok(())
@@ -2405,7 +2434,7 @@ impl JobManager {
                     .get_mut(id)
                     .expect("checked manager entry")
                     .transition_inflight = None;
-                if reserved_permit {
+                if proposal.action == Action::Claim {
                     state.active_nodes = state.active_nodes.saturating_sub(1);
                 }
                 Err(Error::Job(JobError::JournalRejected))
@@ -2421,7 +2450,14 @@ impl JobManager {
                 // slot until authoritative reconstruction proves it terminal.
                 Err(Error::Job(JobError::JournalUnknown))
             }
+        };
+        #[cfg(feature = "async")]
+        if full && state.active_nodes < self.limits.max_active_nodes {
+            drop(state);
+            // Includes rejected Claims. Unknown outcomes keep their slot.
+            self.runner_capacity.notify_waiters();
         }
+        result
     }
 
     pub fn job_output_owner(&self, id: &str) -> Result<OutputOwner, Error> {
@@ -4029,7 +4065,7 @@ impl JobManager {
             state.active_nodes += 1;
             proposal
         };
-        self.commit_transition(id, proposal, true, false, persist)?;
+        self.commit_transition(id, proposal, None, persist)?;
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         state
             .jobs
@@ -4075,7 +4111,7 @@ impl JobManager {
             managed.transition_inflight = Some(proposal);
             proposal
         };
-        self.commit_transition(id, proposal, false, false, persist)
+        self.commit_transition(id, proposal, None, persist)
     }
 
     pub fn settle(
@@ -4087,23 +4123,31 @@ impl JobManager {
         sequence: u64,
         persist: impl FnOnce(&str, Transition) -> Result<(), JournalError>,
     ) -> Result<(), Error> {
-        let proposal = {
-            let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
-            let managed = state.jobs.get_mut(id).ok_or(Error::NotFound)?;
-            if managed.transition_inflight.is_some() {
-                return Err(Error::Busy);
-            }
-            if managed.job.state(coordinate) != Some(expected) || !expected.in_flight() {
-                return Err(Error::Job(JobError::StaleGeneration));
-            }
-            let proposal =
-                managed
-                    .job
-                    .propose(Some(coordinate), Action::Settle(result), sequence)?;
-            managed.transition_inflight = Some(proposal);
-            proposal
-        };
-        self.commit_transition(id, proposal, false, true, persist)
+        let proposal = self.propose_settlement(id, coordinate, expected, result, sequence)?;
+        self.commit_transition(id, proposal, None, persist)
+    }
+
+    fn propose_settlement(
+        &self,
+        id: &str,
+        coordinate: usize,
+        expected: NodeState,
+        result: Status,
+        sequence: u64,
+    ) -> Result<Transition, Error> {
+        let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
+        let managed = state.jobs.get_mut(id).ok_or(Error::NotFound)?;
+        if managed.transition_inflight.is_some() {
+            return Err(Error::Busy);
+        }
+        if managed.job.state(coordinate) != Some(expected) || !expected.in_flight() {
+            return Err(Error::Job(JobError::StaleGeneration));
+        }
+        let proposal = managed
+            .job
+            .propose(Some(coordinate), Action::Settle(result), sequence)?;
+        managed.transition_inflight = Some(proposal);
+        Ok(proposal)
     }
 
     /// Common post-launch process settlement. Adapter-specific runners
@@ -4137,25 +4181,14 @@ impl JobManager {
         settlement: ProcessSettlement,
         persist: impl FnOnce(&str, Transition) -> Result<(), JournalError>,
     ) -> Result<Status, Error> {
-        self.settle(
+        let proposal = self.propose_settlement(
             id,
             settlement.coordinate,
             settlement.expected,
             settlement.status,
             settlement.sequence,
-            persist,
         )?;
-        let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
-        let managed = state.jobs.get_mut(id).ok_or(Error::NotFound)?;
-        if !matches!(
-            managed.job.state(settlement.coordinate),
-            Some(NodeState::Terminal { .. })
-        ) {
-            return Err(Error::InvalidOutput);
-        }
-        managed
-            .process_terminals
-            .insert(settlement.coordinate, settlement.terminal);
+        self.commit_transition(id, proposal, Some(&settlement.terminal), persist)?;
         Ok(settlement.status)
     }
 
@@ -4243,7 +4276,7 @@ impl JobManager {
             return Err(error);
         }
 
-        self.commit_transition(id, proposal, false, true, persist)
+        self.commit_transition(id, proposal, None, persist)
     }
 
     pub fn skip(
@@ -4265,7 +4298,7 @@ impl JobManager {
             managed.transition_inflight = Some(proposal);
             proposal
         };
-        self.commit_transition(id, proposal, false, false, persist)
+        self.commit_transition(id, proposal, None, persist)
     }
 
     fn stop(
@@ -4296,7 +4329,7 @@ impl JobManager {
             managed.transition_inflight = Some(proposal);
             proposal
         };
-        self.commit_transition(id, proposal, false, false, persist)
+        self.commit_transition(id, proposal, None, persist)
     }
 
     pub fn cancel(
@@ -4781,11 +4814,12 @@ mod tests {
                     runtime_session: "session",
                     epoch: 1,
                     admission_sequence: 1,
-                    width: 8,
+                    width: 2,
                     exposed: true,
                 },
             )
             .unwrap();
+        // Node 2 conflicts with 1; independent node 3 can use the second slot.
         assert_eq!(manager.runnable("j").unwrap(), [1, 3]);
         manager.claim("j", 1, true, 2, |_, _| Ok(())).unwrap();
         manager
@@ -4801,6 +4835,7 @@ mod tests {
                 |_, _| Ok(()),
             )
             .unwrap();
+        assert_eq!(manager.runnable("j").unwrap(), [3]);
         manager
             .settle(
                 "j",
@@ -5012,16 +5047,27 @@ mod tests {
                 stderr_complete: true,
             },
         };
-        manager
-            .settle_process(
-                "terminal-facts",
-                1,
-                NodeState::Running { sequence: 3 },
-                terminal,
-                4,
-                |_, _| Ok(()),
-            )
+        let running = manager.exposed_node_status("terminal-facts", 1).unwrap();
+        let settle = |outcome| {
+            manager.settle_process("terminal-facts", 1, running.state, terminal, 4, |_, _| {
+                outcome
+            })
+        };
+        assert_eq!(
+            settle(Err(JournalError::RejectedBeforeEffect)),
+            Err(Error::Job(JobError::JournalRejected))
+        );
+        assert_eq!(
+            manager.exposed_node_status("terminal-facts", 1).unwrap(),
+            running
+        );
+        settle(Ok(())).unwrap();
+        let settled = manager
+            .poll_snapshot("terminal-facts", None, Some(running.revision))
+            .unwrap()
             .unwrap();
+        assert_eq!(settled.sequence, running.revision + 1);
+        assert_eq!(settled.detail, Some(terminal.status_detail()));
         assert_eq!(
             manager.process_terminal("terminal-facts", 1).unwrap(),
             Some(terminal)

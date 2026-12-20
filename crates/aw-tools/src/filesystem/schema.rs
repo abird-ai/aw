@@ -110,6 +110,83 @@ pub const MIN_PATCH_BYTES: usize = 45;
 /// Engine-safety context ceiling; available even when search is not compiled.
 pub const MAX_GREP_CONTEXT: usize = 128;
 
+/// Page policy for a model-facing result list. Reducing the maximum also
+/// narrows the omitted size; an explicit oversized request is never clamped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSize {
+    pub default: usize,
+    pub max: usize,
+}
+impl PageSize {
+    fn constrained_by(self, host: Self) -> Self {
+        Self {
+            default: self.default.min(host.default),
+            max: self.max.min(host.max),
+        }
+    }
+
+    pub fn default_size(self) -> usize {
+        self.default.min(self.max)
+    }
+
+    fn parameter(self) -> Value {
+        json!({"type":"integer","minimum":1,"maximum":self.max,"default":self.default_size()})
+    }
+}
+
+/// Host-selected page sizes. Traversal, work, and rendered byte budgets
+/// remain independent; a valid page can still require continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageLimits {
+    pub ls: PageSize,
+    pub find: PageSize,
+    pub grep: PageSize,
+    /// Omitted `read.lines`, also bounded by `SchemaCaps::read_line_limit`.
+    pub read_lines: usize,
+}
+impl Default for PageLimits {
+    fn default() -> Self {
+        let search = PageSize {
+            default: 200,
+            max: 200,
+        };
+        Self {
+            ls: PageSize {
+                default: 4096,
+                max: 4096,
+            },
+            find: search,
+            grep: search,
+            read_lines: 4096,
+        }
+    }
+}
+impl PageLimits {
+    /// Preserve smaller omitted page sizes as well as explicit request ceilings.
+    pub fn constrained_by(self, host: Self) -> Self {
+        Self {
+            ls: self.ls.constrained_by(host.ls),
+            find: self.find.constrained_by(host.find),
+            grep: self.grep.constrained_by(host.grep),
+            read_lines: self.read_lines.min(host.read_lines),
+        }
+    }
+
+    pub fn validate_for(self, tool: Tool) -> Result<(), &'static str> {
+        let page = match tool {
+            Tool::Ls => self.ls,
+            Tool::Find => self.find,
+            Tool::Grep => self.grep,
+            Tool::Read if self.read_lines == 0 => return Err("read default must be positive"),
+            _ => return Ok(()),
+        };
+        if page.default == 0 || !(1..=super::MAX_DISCOVERY_LIMIT).contains(&page.max) {
+            return Err("invalid tool page limits");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchemaCaps {
     pub text_write_bytes: usize,
@@ -146,6 +223,32 @@ impl Default for SchemaCaps {
     }
 }
 impl SchemaCaps {
+    /// A catalog can offer a preferred grep context, never a larger ceiling
+    /// or a transport feature the host does not provide.
+    pub fn constrained_by(self, host: Self) -> Self {
+        let grep_context_max = self.grep_context_max.min(host.grep_context_max);
+        Self {
+            text_write_bytes: self.text_write_bytes.min(host.text_write_bytes),
+            patch_bytes: self.patch_bytes.min(host.patch_bytes),
+            binary_data_bytes: self.binary_data_bytes.min(host.binary_data_bytes),
+            binary_edit_ranges: self.binary_edit_ranges.min(host.binary_edit_ranges),
+            binary_read_bytes: self.binary_read_bytes.min(host.binary_read_bytes),
+            binary_encoded_read_bytes: self
+                .binary_encoded_read_bytes
+                .min(host.binary_encoded_read_bytes),
+            read_line_limit: self.read_line_limit.min(host.read_line_limit),
+            grep_context_max,
+            grep_context_default: self.grep_context_default.min(grep_context_max),
+            parallel_reads: self.parallel_reads && host.parallel_reads,
+            typed_media: self.typed_media && host.typed_media,
+        }
+    }
+
+    /// Direct read scheduling hint; not a filesystem or Graph argument.
+    pub fn allows_parallel_hint(self, tool: Tool) -> bool {
+        self.parallel_reads && tool.action() == Action::Read
+    }
+
     /// Validate only the schema ceilings consumed by one enabled tool. An
     /// unrelated disabled capability must not make this tool unusable.
     pub fn validate_for(self, tool: Tool) -> Result<Self, &'static str> {
@@ -202,6 +305,10 @@ pub struct Schema {
     pub action: Action,
 }
 pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
+    spec_with_pages(tool, caps, PageLimits::default())
+}
+
+pub fn spec_with_pages(tool: Tool, caps: SchemaCaps, pages: PageLimits) -> Schema {
     let (description,mut parameters):(&str,Value)=match tool {
         Tool::Ls=>("Inspect one directory; compact kind and basename rows, opt-in metadata.",
             json!({"type":"object","properties":{
@@ -211,12 +318,12 @@ pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
                     "enum":["size","mtime","ctime","btime","mode"]}},
                 "hidden":{"type":"boolean"},"gitignore":{"type":"boolean"},
                 "offset":{"type":"integer","minimum":0},
-                "limit":{"type":"integer","minimum":1,"maximum":4096}
+                "limit":pages.ls.parameter()
             },"additionalProperties":false})),
         Tool::Find=>("Find paths by bounded glob, regex, kind, depth, timestamps. Compact output.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},"glob":{"type":"string"},
-                "regex":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":128},
+                "regex":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":super::MAX_WALK_DEPTH},
                 "kind":{"type":"string","enum":["any","file","dir","symlink","other"]},
                 "hidden":{"type":"boolean"},"gitignore":{"type":"boolean"},
                 "mtime":{"$ref":"#/$defs/range"},
@@ -226,7 +333,7 @@ pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
                 "meta":{"type":"array","maxItems":5,"items":{"type":"string",
                     "enum":["size","mtime","ctime","btime","mode"]}},
                 "offset":{"type":"integer","minimum":0},
-                "limit":{"type":"integer","minimum":1,"maximum":200}
+                "limit":pages.find.parameter()
             },"additionalProperties":false,
             "$defs":{"range":{"type":"object","properties":{
                 "after":{"type":"string","format":"date-time"},
@@ -235,7 +342,7 @@ pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
         Tool::Grep=>("Search bounded UTF-8 contents; mode=content/files/count and pathname glob.",
             json!({"type":"object","properties":{
                 "pattern":{"type":"string"},"path":{"type":"string"},
-                "glob":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":128},
+                "glob":{"type":"string"},"depth":{"type":"integer","minimum":1,"maximum":super::MAX_WALK_DEPTH},
                 "literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},
                 "mode":{"type":"string","enum":["content","files","count"]},
                 "context":{"type":"integer","minimum":0,"maximum":caps.grep_context_max,"default":caps.grep_context_default},
@@ -243,13 +350,13 @@ pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
                 "after":{"type":"integer","minimum":0,"maximum":caps.grep_context_max},
                 "hidden":{"type":"boolean"},"gitignore":{"type":"boolean"},
                 "offset":{"type":"integer","minimum":0},
-                "limit":{"type":"integer","minimum":1,"maximum":200}
+                "limit":pages.grep.parameter()
             },"required":["pattern"],"additionalProperties":false})),
         Tool::Read=>("Read a UTF-8 file from a logical line and optional byte cursor; supports exact continuation within long lines.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "line":{"type":"integer","minimum":1},
-                "lines":{"type":"integer","minimum":1,"maximum":caps.read_line_limit},
+                "lines":{"type":"integer","minimum":1,"maximum":caps.read_line_limit,"default":pages.read_lines.min(caps.read_line_limit)},
                 "byte":{"type":"integer","minimum":0},
                 "numbered":{"type":"boolean"}
             },"required":["path"],"additionalProperties":false})),
@@ -314,7 +421,7 @@ pub fn spec(tool: Tool, caps: SchemaCaps) -> Schema {
     };
     // Parallel scheduling is AW Agent-specific, not part of the canonical
     // filesystem semantics. Dotlink does not need to advertise it.
-    if caps.parallel_reads && tool.action() == Action::Read {
+    if caps.allows_parallel_hint(tool) {
         parameters["properties"]["parallel"] = json!({"type":"boolean"});
     }
     let description = if tool == Tool::Bread && !caps.typed_media {

@@ -7,6 +7,7 @@
 //! and never erases an otherwise known physical/semantic process outcome.
 use super::{batch::Status, status::Primary};
 use crate::execution_stop::{StopReason, StopRecord};
+use std::fmt::{self, Write as _};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Occupancy {
@@ -24,6 +25,16 @@ pub enum ProcessExit {
     Signal(i32),
     /// Exit/stop/reattachment could not be proven.
     Unknown,
+}
+
+impl fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(code) => code.fmt(f),
+            Self::Signal(signal) => write!(f, "signal:{signal}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,20 +94,20 @@ impl ProcessTerminal {
         }
     }
 
+    pub(crate) fn append_exit_and_stop(&self, content: &mut String) {
+        write!(content, "exit={}", self.exit).expect("String write");
+        if let Some(reason) = self.stop_reason() {
+            write!(content, " stop={}", reason.as_str()).expect("String write");
+        }
+    }
+
     /// Compact Graph status detail. Stream lists contain exactly the
     /// affected streams; an omitted field means neither is affected.
     /// Full byte counts and booleans remain in the typed terminal and
     /// dedicated ShellNode result.
     pub fn status_detail(self) -> String {
-        use std::fmt::Write as _;
-        let mut detail = match self.exit {
-            ProcessExit::Code(code) => format!("exit={code}"),
-            ProcessExit::Signal(signal) => format!("exit=signal:{signal}"),
-            ProcessExit::Unknown => "exit=unknown".into(),
-        };
-        if let Some(reason) = self.stop_reason() {
-            write!(detail, " stop={}", reason.as_str()).expect("String write");
-        }
+        let mut detail = String::with_capacity(48);
+        self.append_exit_and_stop(&mut detail);
         for (field, stdout, stderr) in [
             (
                 "truncated",
@@ -123,27 +134,21 @@ impl ProcessTerminal {
     /// Compact ShellNode `result` metadata. stdout/stderr bytes themselves
     /// remain only in their dedicated retained streams.
     pub fn compact_result(self) -> String {
-        let exit = match self.exit {
-            ProcessExit::Code(code) => format!("exit={code}"),
-            ProcessExit::Signal(signal) => format!("exit=signal:{signal}"),
-            ProcessExit::Unknown => "exit=unknown".into(),
-        };
-        let stop = self
-            .stop_reason()
-            .map(|reason| format!(" stop={}", reason.as_str()))
-            .unwrap_or_default();
-        format!(
-            "{} {}{} stdout={} stderr={} stdout_truncated={} stderr_truncated={} stdout_complete={} stderr_complete={}",
-            self.status().primary.as_str(),
-            exit,
-            stop,
+        let mut result = String::with_capacity(128);
+        result.push_str(self.status().primary.as_str());
+        result.push(' ');
+        self.append_exit_and_stop(&mut result);
+        write!(
+            result,
+            " stdout={} stderr={} stdout_truncated={} stderr_truncated={} stdout_complete={} stderr_complete={}",
             self.output.stdout_bytes,
             self.output.stderr_bytes,
             self.output.stdout_truncated,
             self.output.stderr_truncated,
             self.output.stdout_complete,
             self.output.stderr_complete
-        )
+        ).expect("String write");
+        result
     }
 }
 

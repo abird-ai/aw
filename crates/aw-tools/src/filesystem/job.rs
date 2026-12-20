@@ -257,7 +257,10 @@ impl Job {
     /// Condition state for a pending node. None means referenced predecessors
     /// are not terminal yet; false means the node is structurally skippable.
     pub fn pending_condition(&self, coordinate: usize) -> Result<Option<bool>, Error> {
-        self.ready(coordinate)
+        if self.state(coordinate) != Some(NodeState::Pending) {
+            return Err(Error::InvalidState);
+        }
+        Ok(self.condition(coordinate - 1))
     }
 
     pub fn summary(&self) -> Option<(Primary, bool, bool)> {
@@ -286,61 +289,53 @@ impl Job {
         h.update((coordinate as u64).to_le_bytes());
         Ok(h.finalize().into())
     }
-    fn states(&self) -> Vec<Option<Status>> {
-        self.nodes.iter().map(|n| n.result()).collect()
-    }
-    fn ready(&self, coordinate: usize) -> Result<Option<bool>, Error> {
-        if !(1..=self.nodes.len()).contains(&coordinate) {
-            return Err(Error::InvalidState);
-        }
-        if self.nodes[coordinate - 1] != NodeState::Pending {
-            return Err(Error::InvalidState);
-        }
-        Ok(self.graph.steps()[coordinate - 1]
+    fn condition(&self, index: usize) -> Option<bool> {
+        self.graph.steps()[index]
             .when
-            .evaluate(&self.states()))
+            .evaluate_with(|step| self.state(step)?.result())
     }
+
+    fn pending_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| (*state == NodeState::Pending).then_some(index))
+    }
+
     /// Returns only runnable nodes whose dependencies are fully settled.
     /// The original host still must acquire a process-wide runner permit
     /// before calling claim; this is not permission to execute.
     pub fn runnable(&self) -> Vec<usize> {
-        if self.state != Lifecycle::Running || self.ambiguous_journal {
+        self.runnable_with(self.width, |_| true)
+    }
+
+    // Only eligible nodes consume a place in this wave.
+    pub(super) fn runnable_with(
+        &self,
+        limit: usize,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        if limit == 0 || self.state != Lifecycle::Running || self.ambiguous_journal {
             return Vec::new();
         }
-        let free = self.width.saturating_sub(self.active());
-        if free == 0 {
-            return Vec::new();
-        }
-        let states = self.states();
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, state)| **state == NodeState::Pending)
-            .filter(|(idx, _)| self.graph.steps()[*idx].when.evaluate(&states) == Some(true))
+        let free = self.width.saturating_sub(self.active()).min(limit);
+        self.pending_indices()
+            .filter(|&index| self.condition(index) == Some(true))
+            .map(|index| index + 1)
+            .filter(|&coordinate| eligible(coordinate))
             .take(free)
-            .map(|(idx, _)| idx + 1)
             .collect()
     }
+
     pub fn skippable(&self) -> Vec<usize> {
         if self.ambiguous_journal {
             return Vec::new();
         }
-        if self.state != Lifecycle::Running {
-            return self
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| **s == NodeState::Pending)
-                .map(|(idx, _)| idx + 1)
-                .collect();
-        }
-        let states = self.states();
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, state)| **state == NodeState::Pending)
-            .filter(|(idx, _)| self.graph.steps()[*idx].when.evaluate(&states) == Some(false))
-            .map(|(idx, _)| idx + 1)
+        self.pending_indices()
+            .filter(|&index| {
+                self.state != Lifecycle::Running || self.condition(index) == Some(false)
+            })
+            .map(|index| index + 1)
             .collect()
     }
     /// Admission verification is pure and allocation-free. The original
@@ -369,7 +364,7 @@ impl Job {
                 self.state == Lifecycle::Running
                     && current == Some(NodeState::Pending)
                     && self.active() < self.width
-                    && self.ready(coordinate)? == Some(true)
+                    && self.pending_condition(coordinate)? == Some(true)
             }
             (Some(_), Action::Start) => {
                 self.state == Lifecycle::Running
@@ -388,7 +383,8 @@ impl Job {
             }
             (Some(coordinate), Action::Skip) => {
                 current == Some(NodeState::Pending)
-                    && (self.state != Lifecycle::Running || self.ready(coordinate)? == Some(false))
+                    && (self.state != Lifecycle::Running
+                        || self.pending_condition(coordinate)? == Some(false))
             }
             (None, Action::Cancel) => self.state == Lifecycle::Running,
             (None, Action::Revoke) => {
@@ -576,7 +572,7 @@ impl Job {
         if self.active() >= self.width {
             return Err(Error::ExceedsParallelism);
         }
-        if self.ready(coordinate)? != Some(true) {
+        if self.pending_condition(coordinate)? != Some(true) {
             return Err(Error::NotReady);
         }
         self.persist(Some(coordinate), Action::Claim, sequence, persist)?;
@@ -672,7 +668,10 @@ impl Job {
         sequence: u64,
         persist: impl FnOnce(Transition) -> Result<(), JournalError>,
     ) -> Result<(), Error> {
-        if self.ready(coordinate)?.is_none_or(|allowed| allowed) && self.state == Lifecycle::Running
+        if self
+            .pending_condition(coordinate)?
+            .is_none_or(|allowed| allowed)
+            && self.state == Lifecycle::Running
         {
             return Err(Error::NotReady);
         }

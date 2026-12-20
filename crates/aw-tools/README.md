@@ -26,20 +26,17 @@ full is never a grant to run shell or to access paths.
 
 AW enables rw, async and durable in aw-tools. Its original platform backend
 enforces pinned descriptor traversal, cross-process mutation coordination,
-staged files, and no-replace publication. The same backend must be reused
-or absorbed into this engine before dotlink switches its native tools;
-duplicating platform security decisions would defeat this architecture.
+staged files, and no-replace publication.
 
-
-
-## DL-150 current read/edit/status contract (2026-10-31)
+## Filesystem request and result contract
 
 A canonical filesystem schema registry provides 13 orthogonal tools,
 including edit(path,edits=[[old,new,all?],...]) with original-snapshot
-matching, overlap rejection and one atomic publication. No old aliases or
-transport-only names appear in core schemas. AW's adapter may accept
-legacy edits[], read.offset/limit and tool-mode aliases solely at the
-wire boundary. Shared read::page consumes an already-opened BufRead,
+matching, overlap rejection and one atomic publication. Direct calls and
+Graph nodes use `filesystem::request::parse` with the same strict object
+shapes. The host handles scheduling hints, not argument aliases.
+
+Shared read::page consumes an already-opened BufRead,
 requires a hard operator-supplied byte budget, validates skipped UTF-8,
 and produces exact line/byte cursors through long Unicode source lines.
 Mid-read I/O faults carry valid data as an explicitly incomplete/error
@@ -63,11 +60,13 @@ runtime gates are in the owned AI-NATIVE-FS-IMPLEMENTATION-2026-10-31.md.
 
 ## Final sealed DL-150 v1 and V2 boundary
 
-Canonical public grep has one symmetric context field; patch is strict
-and cp(from,to) copies complete directory trees without a public recursive
-knob. Discovery query markers use more offset=N and incomplete reasons,
-which may coexist; read paging uses more line=N byte=M. The shared
-status module separates primary outcome from paging/coverage modifiers.
+Grep uses symmetric `context` with optional `before` and `after` overrides.
+Offsets count primary hits in content mode and matching files in files/count
+mode. A page never splits a hit/context group. Discovery markers
+`more offset=N` and `incomplete` may coexist; read paging uses
+`more line=N byte=M`. The shared status module separates primary outcome
+from paging/coverage modifiers. Patch is strict and `cp(from,to)` copies
+complete directory trees without a public recursive knob.
 The model can provide advisory shell writes scopes, normalized and
 checked by the shared filesystem layer; hints are never grants.
 
@@ -154,13 +153,46 @@ spelling and route through the same exact prepared-grant model. This path is cov
 by shared grammar tests and Windows cross-compilation; native Windows execution CI
 remains a separate platform verification gate.
 
-## Current shared engine boundary — 2026-10-31
+## Page sizes
+
+Set defaults and maxima once on the host's `Toolset`. Use the same
+catalog for `filesystem_descriptor` and `parse_filesystem` (feature `rw`):
+
+```rust
+use aw_tools::{filesystem::schema::{PageLimits, PageSize}, toolset::Toolset};
+
+let tools = Toolset::builder()
+    .pages(PageLimits {
+        find: PageSize { default: 50, max: 500 },
+        ..PageLimits::default()
+    })
+    .build()?;
+```
+
+- `ls` starts at 4,096 rows; `find` and `grep` at 200. Each defaults to
+  its own maximum. Hosts can set each maximum up to 4,096. An omitted size
+  shrinks to the configured maximum; an explicit oversized request fails.
+- `PageLimits::read_lines` defaults to 4,096, bounded by
+  `SchemaCaps::read_line_limit`. `direct::Limits::binary_default_window`
+  defaults to 24 KiB, bounded by the selected `bread` format's byte cap.
+- Scan, time and rendered byte budgets can end a page earlier. Resume at
+  the returned cursor, not the requested page size.
+- Grep context cannot exceed any of the schema, profile or search engine
+  ceilings. `parse_filesystem` also honors a tighter `request::Limits.schema`.
+  For a fixed host, set those bounds on the catalog as well so the descriptor
+  advertises the same limits.
+
+For Jobs, `Toolset::describe_operation` preserves tighter host bounds and
+smaller tail or read defaults in the supplied schema. It uses those values
+in both built-in help and custom text variables. The host must enforce the
+same limits at execution; describing an operation grants no access.
+
+## Shared engine boundary
 
 The shared filesystem operations module owns canonical write, snapshot
 edit, copy, move and remove. Each operation acquires the original
 SecuredFilesystem lock and delegates publication to the one pinned
 Unix/Windows backend; AW no longer duplicates lifecycle orchestration.
-Legacy conditional-write preimages retain their original adapter path.
 
 Host policy may further narrow the shared engine without changing its semantics.
 AW does this through `LocalToolOptions::{limits,concurrency}`: schema/input ceilings,

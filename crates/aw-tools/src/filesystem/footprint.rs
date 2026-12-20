@@ -88,6 +88,19 @@ impl Footprint {
         )
     }
 
+    /// Exact scheduling evidence, not path containment or access authority.
+    pub fn is_subset_of(&self, sealed: &Self) -> bool {
+        // Both scope lists are sorted and unique. Advance through the seal once.
+        let mut remaining = sealed.scopes.iter();
+        (!self.unknown_read || sealed.unknown_read)
+            && (!self.unknown_write || sealed.unknown_write)
+            && self.scopes.len() <= sealed.scopes.len()
+            && self
+                .scopes
+                .iter()
+                .all(|scope| remaining.any(|s| s == scope))
+    }
+
     pub fn unknown_read(&self) -> bool {
         self.unknown_read
     }
@@ -207,6 +220,10 @@ mod tests {
         .unwrap();
         assert!(write_src.conflicts(&read_file));
         assert!(!write_src.conflicts(&read_docs));
+        let sealed = write_src.union(&read_file).unwrap();
+        assert!(read_file.is_subset_of(&sealed));
+        assert!(!read_src.is_subset_of(&sealed));
+        assert!(!Footprint::unknown(true, false).is_subset_of(&sealed));
         assert!(!read_file.conflicts(&read_src));
     }
 

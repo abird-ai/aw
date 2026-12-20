@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use crate::filesystem::{
     job::{Lifecycle, NodeState, StopReason as JobStopReason},
     job_manager::Snapshot,
-    runner::{ProcessExit, ProcessTerminal},
+    runner::ProcessTerminal,
 };
 
 /// An ACK is either an explicit decision to finish retention, or proof of an
@@ -66,16 +66,8 @@ pub enum Receipt<'a> {
 
 #[cfg(all(feature = "batch", feature = "durable"))]
 fn append_terminal(content: &mut String, terminal: ProcessTerminal) {
-    content.push_str(" exit=");
-    match terminal.exit {
-        ProcessExit::Code(code) => write!(content, "{code}"),
-        ProcessExit::Signal(signal) => write!(content, "signal:{signal}"),
-        ProcessExit::Unknown => content.write_str("unknown"),
-    }
-    .expect("writing into a String never fails");
-    if let Some(stop) = terminal.stop_reason() {
-        write!(content, " stop={}", stop.as_str()).expect("writing into a String never fails");
-    }
+    content.push(' ');
+    terminal.append_exit_and_stop(content);
     write!(
         content,
         " out={} err={}",

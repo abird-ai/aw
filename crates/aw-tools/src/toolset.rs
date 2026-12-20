@@ -1,15 +1,12 @@
 //! Validated, immutable catalog configuration. No host authority, model,
 //! transport, clock, scheduler or execution state lives here.
 use crate::{
-    filesystem::{
-        access::Action,
-        schema::{self, SchemaCaps, Tool},
-    },
+    filesystem::schema::{self, PageLimits, SchemaCaps, Tool},
     operation::OperationId,
     search::{GrepLimits, MAX_GREP_CONTEXT},
     ToolEffect,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 /// Toolset-owned grep defaults and bounded search work.
@@ -43,6 +40,97 @@ pub struct JobProfile {
     pub list_page_max: usize,
 }
 impl JobProfile {
+    /// Raw output and tail defaults are disclosure sizes. Preserve the
+    /// smaller default, including a host's explicit status-only tail.
+    pub fn constrained_by(self, host: Self) -> Self {
+        let get_tail_max = self.get_tail_max.min(host.get_tail_max);
+        let read_page_max_bytes = self.read_page_max_bytes.min(host.read_page_max_bytes);
+        Self {
+            get_tail_default: self
+                .get_tail_default
+                .min(host.get_tail_default)
+                .min(get_tail_max),
+            get_tail_max,
+            get_wait_max_ms: self.get_wait_max_ms.min(host.get_wait_max_ms),
+            read_page_default_bytes: self
+                .read_page_default_bytes
+                .min(host.read_page_default_bytes)
+                .min(read_page_max_bytes),
+            read_page_max_bytes,
+            read_wait_max_ms: self.read_wait_max_ms.min(host.read_wait_max_ms),
+            list_page_max: self.list_page_max.min(host.list_page_max),
+        }
+    }
+
+    pub fn validate(self) -> Result<Self, ToolsetError> {
+        if self.get_tail_default > self.get_tail_max
+            || self.get_tail_max > MAX_GET_TAIL_BYTES
+            || self.get_wait_max_ms > MAX_JOB_WAIT_MS
+            || self.read_page_default_bytes == 0
+            || self.read_page_default_bytes > self.read_page_max_bytes
+            || self.read_page_max_bytes > MAX_JOB_READ_PAGE_BYTES
+            || self.read_wait_max_ms > MAX_JOB_WAIT_MS
+            || self.list_page_max == 0
+            || self.list_page_max > MAX_JOB_LIST_PAGE
+        {
+            return Err(ToolsetError::Invalid("invalid Job profile"));
+        }
+        Ok(self)
+    }
+
+    /// Narrow existing Job fields without adding capabilities. Use the
+    /// returned profile for help text when a host schema is tighter.
+    #[must_use]
+    pub fn apply_to_schema(mut self, op: OperationId, parameters: &mut Value) -> Self {
+        match op {
+            OperationId::JobsGet => {
+                if let Some(tail) = property(parameters, "tail") {
+                    bind_page(tail, &mut self.get_tail_default, &mut self.get_tail_max);
+                }
+                if let Some(wait) = property(parameters, "wait_ms") {
+                    self.get_wait_max_ms = cap(wait, "maximum", self.get_wait_max_ms);
+                }
+            }
+            OperationId::JobsRead => {
+                if let Some(limit) = property(parameters, "limit") {
+                    bind_page(
+                        limit,
+                        &mut self.read_page_default_bytes,
+                        &mut self.read_page_max_bytes,
+                    );
+                }
+                if let Some(wait) = property(parameters, "wait_ms") {
+                    self.read_wait_max_ms = cap(wait, "maximum", self.read_wait_max_ms);
+                }
+            }
+            OperationId::JobsList => {
+                if let Some(limit) = property(parameters, "limit") {
+                    self.list_page_max = cap(limit, "maximum", self.list_page_max as u64) as usize;
+                    if !matches!(limit.get("minimum").and_then(Value::as_u64), Some(1..)) {
+                        limit.insert("minimum".into(), json!(1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Add the Job defaults and ceilings that affect this operation.
+    pub fn description(self, op: OperationId, base: &str) -> String {
+        match op {
+            OperationId::JobsGet => format!(
+                "{base} Process tail defaults to {} raw bytes combined across stdout/stderr (maximum {}, tail=0 disables it).",
+                self.get_tail_default, self.get_tail_max
+            ),
+            OperationId::JobsRead => format!(
+                "{base} Pages default to {} raw bytes (maximum {}); signed retained-byte offsets use -N for an immediate end snapshot; wait_ms=0 is nonblocking.",
+                self.read_page_default_bytes, self.read_page_max_bytes
+            ),
+            _ => base.to_owned(),
+        }
+    }
+
     /// Resolve a raw retained-page request independently from any serialized
     /// result/envelope ceiling.
     pub fn resolve_read_page(self, requested: Option<usize>) -> Result<RawPageBytes, ToolsetError> {
@@ -92,8 +180,6 @@ impl std::fmt::Display for ToolsetError {
 }
 impl std::error::Error for ToolsetError {}
 
-/// One model-facing descriptor, including host-independent effect and title.
-/// The actual host policy chooses which capabilities are registered.
 /// Metadata-only per-operation overrides. Never changes tool names,
 /// effects, schema shapes, execution or authority.
 #[derive(Clone, Debug, Default)]
@@ -137,24 +223,32 @@ impl ToolText {
         self.suffixes.extend(other.suffixes);
         self.arguments.extend(other.arguments);
     }
+    fn uses_limits(&self) -> bool {
+        self.title
+            .iter()
+            .chain(&self.description)
+            .chain(&self.suffixes)
+            .chain(self.arguments.values())
+            .any(|value| value.contains("${"))
+    }
     fn compile(&mut self, schema: SchemaCaps, jobs: JobProfile) -> Result<(), ToolsetError> {
         if let Some(title) = self.title.as_mut() {
-            *title = expand_text(title, schema, jobs)?;
+            expand_text(title, schema, jobs)?;
             validate_text(title, 128)?;
         }
         if let Some(description) = self.description.as_mut() {
-            *description = expand_text(description, schema, jobs)?;
+            expand_text(description, schema, jobs)?;
             validate_text(description, 4096)?;
         }
         for suffix in &mut self.suffixes {
-            *suffix = expand_text(suffix, schema, jobs)?;
+            expand_text(suffix, schema, jobs)?;
             validate_text(suffix, 2048)?;
         }
         for (path, description) in &mut self.arguments {
             if path.is_empty() || path.len() > 512 || path.chars().any(char::is_control) {
                 return Err(ToolsetError::Invalid("invalid argument description path"));
             }
-            *description = expand_text(description, schema, jobs)?;
+            expand_text(description, schema, jobs)?;
             validate_text(description, 2048)?;
         }
         let text_bytes = self.title.as_ref().map_or(0, String::len)
@@ -185,7 +279,14 @@ fn validate_text(text: &str, max: usize) -> Result<(), ToolsetError> {
 
 /// Resolve only known, typed configuration variables. No arbitrary templating
 /// callbacks or independent profile values are retained.
-fn expand_text(input: &str, schema: SchemaCaps, jobs: JobProfile) -> Result<String, ToolsetError> {
+fn expand_text(
+    input: &mut String,
+    schema: SchemaCaps,
+    jobs: JobProfile,
+) -> Result<(), ToolsetError> {
+    if !input.contains("${") {
+        return Ok(());
+    }
     let vars = [
         ("${grep.max_context}", schema.grep_context_max.to_string()),
         (
@@ -212,16 +313,15 @@ fn expand_text(input: &str, schema: SchemaCaps, jobs: JobProfile) -> Result<Stri
         ),
         ("${jobs.list_page_max}", jobs.list_page_max.to_string()),
     ];
-    let mut resolved = input.to_owned();
     for (token, value) in vars {
-        if resolved.contains(token) {
-            resolved = resolved.replace(token, &value);
+        if input.contains(token) {
+            *input = input.replace(token, &value);
         }
     }
-    if resolved.contains("${") {
+    if input.contains("${") {
         return Err(ToolsetError::Invalid("unknown tool description variable"));
     }
-    Ok(resolved)
+    Ok(())
 }
 
 fn argument_pointer(path: &str) -> String {
@@ -234,7 +334,7 @@ fn argument_pointer(path: &str) -> String {
 fn argument_property<'a>(
     parameters: &'a mut Value,
     path: &str,
-) -> Result<&'a mut serde_json::Map<String, Value>, ToolsetError> {
+) -> Result<&'a mut Map<String, Value>, ToolsetError> {
     let pointer = argument_pointer(path);
     if !pointer.starts_with("/properties/") {
         return Err(ToolsetError::Invalid(
@@ -294,17 +394,26 @@ pub struct Descriptor {
 }
 
 #[derive(Clone, Debug)]
+struct CompiledText {
+    resolved: ToolText,
+    // Only variable-bearing overrides need their source at host registration.
+    template: Option<Box<ToolText>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Toolset {
     schema: SchemaCaps,
+    pages: PageLimits,
     grep: GrepProfile,
     jobs: JobProfile,
     receipts: ReceiptProfile,
     enabled: Vec<Tool>,
-    texts: BTreeMap<OperationId, ToolText>,
+    texts: BTreeMap<OperationId, CompiledText>,
 }
 #[derive(Clone, Debug)]
 pub struct ToolsetBuilder {
     schema: SchemaCaps,
+    pages: PageLimits,
     grep: Option<GrepProfile>,
     jobs: JobProfile,
     receipts: ReceiptProfile,
@@ -315,6 +424,7 @@ impl Default for ToolsetBuilder {
     fn default() -> Self {
         Self {
             schema: SchemaCaps::default(),
+            pages: PageLimits::default(),
             grep: None,
             jobs: JobProfile::default(),
             receipts: ReceiptProfile::default(),
@@ -327,6 +437,10 @@ impl ToolsetBuilder {
     /// Configured schema ceilings. Grep defaults may be overridden separately.
     pub fn filesystem(mut self, caps: SchemaCaps) -> Self {
         self.schema = caps;
+        self
+    }
+    pub fn pages(mut self, pages: PageLimits) -> Self {
+        self.pages = pages;
         self
     }
     pub fn grep(mut self, profile: GrepProfile) -> Self {
@@ -359,24 +473,18 @@ impl ToolsetBuilder {
             max_context: schema.grep_context_max,
             ..GrepProfile::default()
         });
-        schema.grep_context_default = grep.default_context;
-        schema.grep_context_max = grep.max_context;
         if grep.max_context > MAX_GREP_CONTEXT || grep.default_context > grep.max_context {
             return Err(ToolsetError::Invalid("invalid grep context profile"));
         }
+        grep.max_context = grep
+            .max_context
+            .min(schema.grep_context_max)
+            .min(grep.limits.context_max);
+        grep.default_context = grep.default_context.min(grep.max_context);
         grep.limits.context_max = grep.max_context;
-        if self.jobs.get_tail_default > self.jobs.get_tail_max
-            || self.jobs.get_tail_max > MAX_GET_TAIL_BYTES
-            || self.jobs.get_wait_max_ms > MAX_JOB_WAIT_MS
-            || self.jobs.read_page_default_bytes == 0
-            || self.jobs.read_page_default_bytes > self.jobs.read_page_max_bytes
-            || self.jobs.read_page_max_bytes > MAX_JOB_READ_PAGE_BYTES
-            || self.jobs.read_wait_max_ms > MAX_JOB_WAIT_MS
-            || self.jobs.list_page_max == 0
-            || self.jobs.list_page_max > MAX_JOB_LIST_PAGE
-        {
-            return Err(ToolsetError::Invalid("invalid Job profile"));
-        }
+        schema.grep_context_default = grep.default_context;
+        schema.grep_context_max = grep.max_context;
+        self.jobs.validate()?;
         if self
             .receipts
             .checkpoint_minutes
@@ -394,30 +502,36 @@ impl ToolsetBuilder {
                 return Err(ToolsetError::Invalid("duplicate tool"));
             }
             schema.validate_for(tool).map_err(ToolsetError::Invalid)?;
+            self.pages
+                .validate_for(tool)
+                .map_err(ToolsetError::Invalid)?;
             enabled.push(tool);
         }
         // Bound work without requiring an enabled grep tool.
-        if grep.limits.candidates == 0
-            || grep.limits.scan_bytes == 0
-            || grep.limits.scan_files == 0
-            || grep.limits.text_file_bytes == 0
-            || grep.limits.output_bytes == 0
-            || grep.limits.duration.is_zero()
-        {
+        if !grep.limits.has_work_budget() {
             return Err(ToolsetError::Invalid("invalid grep work limits"));
         }
-        let mut texts = self.texts;
-        for (op, text) in &mut texts {
+        let mut texts = BTreeMap::new();
+        for (op, mut text) in self.texts {
+            let template = text.uses_limits().then(|| Box::new(text.clone()));
             text.compile(schema, self.jobs)?;
             if let OperationId::Fs(tool) = op {
-                let mut parameters = schema::spec(*tool, schema).parameters;
+                let mut parameters = schema::spec_with_pages(tool, schema, self.pages).parameters;
                 for path in text.arguments.keys() {
                     let _ = argument_property(&mut parameters, path)?;
                 }
             }
+            texts.insert(
+                op,
+                CompiledText {
+                    resolved: text,
+                    template,
+                },
+            );
         }
         Ok(Toolset {
             schema,
+            pages: self.pages,
             grep,
             jobs: self.jobs,
             receipts: self.receipts,
@@ -433,6 +547,9 @@ impl Toolset {
     }
     pub fn schema_caps(&self) -> SchemaCaps {
         self.schema
+    }
+    pub fn page_limits(&self) -> PageLimits {
+        self.pages
     }
     pub fn grep_profile(&self) -> GrepProfile {
         self.grep
@@ -462,10 +579,40 @@ impl Toolset {
         description: &mut String,
         parameters: &mut Value,
     ) -> Result<(), ToolsetError> {
-        if let Some(text) = self.texts.get(&op) {
-            apply_text_to_descriptor(text, title, description, parameters)?;
-        }
-        Ok(())
+        self.override_descriptions_with_limits(
+            op,
+            title,
+            description,
+            parameters,
+            self.schema,
+            self.jobs,
+        )
+    }
+
+    /// Resolve custom text once against the limits of the actual registration.
+    /// No substitution is performed on already rendered prose.
+    pub fn override_descriptions_with_limits(
+        &self,
+        op: OperationId,
+        title: &mut String,
+        description: &mut String,
+        parameters: &mut Value,
+        schema: SchemaCaps,
+        jobs: JobProfile,
+    ) -> Result<(), ToolsetError> {
+        let Some(text) = self.texts.get(&op) else {
+            return Ok(());
+        };
+        let mut rebound;
+        let resolved = match &text.template {
+            Some(template) if schema != self.schema || jobs != self.jobs => {
+                rebound = template.as_ref().clone();
+                rebound.compile(schema, jobs)?;
+                &rebound
+            }
+            _ => &text.resolved,
+        };
+        apply_text_to_descriptor(resolved, title, description, parameters)
     }
 
     fn append_receipt_description(&self, operation: OperationId, description: &mut String) {
@@ -488,14 +635,15 @@ impl Toolset {
                 "tool is disabled",
             ));
         }
-        limits.schema = self.schema;
-        crate::filesystem::request::parse(tool, arguments, limits)
+        limits.schema = self.schema.constrained_by(limits.schema);
+        crate::filesystem::request::parse_with_pages(tool, arguments, limits, self.pages)
     }
     /// Canonical filesystem metadata from the same limits the request parser
     /// and secured executor accept. Never grants filesystem authority.
     pub fn filesystem_descriptor(&self, tool: Tool) -> Option<Descriptor> {
         self.enabled.contains(&tool).then(|| {
-            let mut descriptor = Self::describe_filesystem(tool, self.schema);
+            let mut descriptor =
+                Self::describe_filesystem_with_pages(tool, self.schema, self.pages);
             self.override_descriptions(
                 OperationId::Fs(tool),
                 &mut descriptor.title,
@@ -511,7 +659,15 @@ impl Toolset {
     /// Metadata-only projection; tools not enabled yet can be described before
     /// host admission. Actual registration MUST validate the selected tool.
     pub fn describe_filesystem(tool: Tool, caps: SchemaCaps) -> Descriptor {
-        let schema = schema::spec(tool, caps);
+        Self::describe_filesystem_with_pages(tool, caps, PageLimits::default())
+    }
+
+    pub fn describe_filesystem_with_pages(
+        tool: Tool,
+        caps: SchemaCaps,
+        pages: PageLimits,
+    ) -> Descriptor {
+        let schema = schema::spec_with_pages(tool, caps, pages);
         let mut parameters = schema.parameters;
         describe_properties(&mut parameters, tool, caps);
         let description = match tool {
@@ -521,16 +677,13 @@ impl Toolset {
             ),
             _ => schema.description,
         };
+        let op = OperationId::Fs(tool);
         Descriptor {
             name: schema.name,
-            title: operation_title(OperationId::Fs(tool)).to_owned(),
+            title: operation_title(op).to_owned(),
             description,
             parameters,
-            effect: match schema.action {
-                Action::Read => ToolEffect::Read,
-                Action::Shell => ToolEffect::Process,
-                _ => ToolEffect::Write,
-            },
+            effect: op.effect(),
         }
     }
     /// Original host-owned schema for a non-filesystem operation is preserved.
@@ -550,73 +703,21 @@ impl Toolset {
         if !parameters.is_object() {
             return Err(ToolsetError::Invalid("tool parameters must be an object"));
         }
-        let description = match op {
-            OperationId::JobsGet => {
-                set_bound(
-                    &mut parameters,
-                    "tail",
-                    self.jobs.get_tail_max,
-                    Some(self.jobs.get_tail_default),
-                );
-                set_bound(
-                    &mut parameters,
-                    "wait_ms",
-                    self.jobs.get_wait_max_ms as usize,
-                    None,
-                );
-                format!("{host_description} Process tail defaults to {} raw bytes combined across stdout/stderr (maximum {}, tail=0 disables it).",
-                    self.jobs.get_tail_default, self.jobs.get_tail_max)
-            }
-            OperationId::JobsRead => {
-                set_bound(
-                    &mut parameters,
-                    "limit",
-                    self.jobs.read_page_max_bytes,
-                    Some(self.jobs.read_page_default_bytes),
-                );
-                set_bound(
-                    &mut parameters,
-                    "wait_ms",
-                    self.jobs.read_wait_max_ms as usize,
-                    None,
-                );
-                format!("{host_description} Pages default to {} raw bytes (maximum {}); signed retained-byte offsets use -N for an immediate end snapshot; wait_ms=0 is nonblocking.",
-                    self.jobs.read_page_default_bytes, self.jobs.read_page_max_bytes)
-            }
-            OperationId::JobsList => {
-                set_bound(&mut parameters, "limit", self.jobs.list_page_max, None);
-                set_minimum(&mut parameters, "limit", 1);
-                host_description.to_owned()
-            }
-            _ => host_description.to_owned(),
-        };
+        let jobs = self.jobs.apply_to_schema(op, &mut parameters).validate()?;
         let mut descriptor = Descriptor {
             name: op.model_name(),
             title: operation_title(op).to_owned(),
-            description,
+            description: jobs.description(op, host_description),
             parameters,
-            effect: match op {
-                OperationId::JobsList | OperationId::JobsGet | OperationId::JobsRead => {
-                    ToolEffect::Read
-                }
-                OperationId::JobsAck
-                | OperationId::JobsSend
-                | OperationId::JobsCancel
-                | OperationId::EventsSubscribe
-                | OperationId::EventsPublish
-                | OperationId::Batch => ToolEffect::Control,
-                OperationId::Bash
-                | OperationId::Pwsh
-                | OperationId::Powershell
-                | OperationId::Agent => ToolEffect::Process,
-                OperationId::Fs(_) => unreachable!("handled above"),
-            },
+            effect: op.effect(),
         };
-        self.override_descriptions(
+        self.override_descriptions_with_limits(
             op,
             &mut descriptor.title,
             &mut descriptor.description,
             &mut descriptor.parameters,
+            self.schema,
+            jobs,
         )?;
         if descriptor.description.trim().is_empty() {
             return Err(ToolsetError::Invalid("tool description is empty"));
@@ -668,41 +769,28 @@ impl Toolset {
     }
 }
 
-fn set_bound(parameters: &mut Value, name: &str, max: usize, default: Option<usize>) {
-    if let Some(property) = parameters
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-        .and_then(|properties| properties.get_mut(name))
-        .and_then(Value::as_object_mut)
-    {
-        let effective = property
-            .get("maximum")
-            .and_then(Value::as_u64)
-            .map_or(max, |existing| {
-                max.min(usize::try_from(existing).unwrap_or(usize::MAX))
-            });
-        property.insert("maximum".into(), json!(effective));
-        if let Some(default) = default {
-            property.insert("default".into(), json!(default.min(effective)));
-        }
-    }
+fn property<'a>(parameters: &'a mut Value, name: &str) -> Option<&'a mut Map<String, Value>> {
+    parameters
+        .get_mut("properties")?
+        .get_mut(name)?
+        .as_object_mut()
 }
 
-fn set_minimum(parameters: &mut Value, name: &str, minimum: usize) {
-    if let Some(property) = parameters
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-        .and_then(|properties| properties.get_mut(name))
-        .and_then(Value::as_object_mut)
+fn cap(field: &mut Map<String, Value>, key: &str, ceiling: u64) -> u64 {
+    if let Some(value) = field
+        .get(key)
+        .and_then(Value::as_u64)
+        .filter(|&n| n <= ceiling)
     {
-        let effective = property
-            .get("minimum")
-            .and_then(Value::as_u64)
-            .map_or(minimum, |existing| {
-                minimum.max(usize::try_from(existing).unwrap_or(usize::MAX))
-            });
-        property.insert("minimum".into(), json!(effective));
+        return value;
     }
+    field.insert(key.into(), Value::from(ceiling));
+    ceiling
+}
+
+fn bind_page(field: &mut Map<String, Value>, default: &mut usize, max: &mut usize) {
+    *max = cap(field, "maximum", *max as u64) as usize;
+    *default = cap(field, "default", (*default).min(*max) as u64) as usize;
 }
 
 pub const fn operation_title(op: OperationId) -> &'static str {
@@ -799,8 +887,6 @@ fn property_description(tool: Tool, name: &str, caps: SchemaCaps) -> String {
         (_, "encoding") => "Base64 or hex for byte input/output.".into(),
         (_, "sha256") => "Optional exact original-content hash precondition.".into(),
         (_, "length") => "Byte count covered by this replacement.".into(),
-        (_, "old_text") => "Exact text to find in the original snapshot.".into(),
-        (_, "new_text") => "Replacement text (may be empty).".into(),
         _ => "Operation-specific bounded input; unknown fields are rejected.".into(),
     }
 }
@@ -879,6 +965,13 @@ mod tests {
             256 * 1024
         );
         assert!(read.description.contains("262144 raw bytes"));
+        assert!(compact
+            .describe_operation(
+                OperationId::JobsRead,
+                json!({"type":"object","properties":{"limit":{"type":"integer","maximum":0}}}),
+                "Read retained output.",
+            )
+            .is_err());
         let list = compact
             .describe_operation(
                 OperationId::JobsList,
@@ -1011,7 +1104,7 @@ mod tests {
                 ToolText::new()
                     .title("Inspect Job")
                     .description_suffix(
-                        "Preview ${jobs.get_tail_default}/${jobs.get_tail_max} total bytes.",
+                        "Preview ${jobs.get_tail_default}/${jobs.get_tail_max} total bytes. Wait up to ${jobs.get_wait_max_ms} ms.",
                     )
                     .argument("tail", "Max ${jobs.get_tail_max} bytes across streams."),
             )
@@ -1032,6 +1125,27 @@ mod tests {
             "Max 384 bytes across streams."
         );
         assert_eq!(result.effect, ToolEffect::Read);
+
+        let tighter = toolset
+            .describe_operation(
+                op,
+                json!({"type":"object","properties":{
+                    "tail":{"type":"integer","default":0,"maximum":32},
+                    "wait_ms":{"type":"integer","maximum":500}
+                }}),
+                "Inspect current status.",
+            )
+            .unwrap();
+        let tail = &tighter.parameters["properties"]["tail"];
+        assert_eq!(tail["default"], 0);
+        assert_eq!(tail["maximum"], 32);
+        assert_eq!(tail["description"], "Max 32 bytes across streams.");
+        assert!(tighter
+            .description
+            .contains("0 raw bytes combined across stdout/stderr (maximum 32,"));
+        assert!(tighter
+            .description
+            .contains("Preview 0/32 total bytes. Wait up to 500 ms."));
         assert!(
             toolset
                 .describe_operation(
@@ -1119,15 +1233,26 @@ mod tests {
 
     #[cfg(feature = "rw")]
     #[test]
-    fn configured_grep_schema_parser_and_executor_share_context_boundary() {
+    fn configured_grep_schema_and_parser_share_context_and_page_bounds() {
         use crate::filesystem::{
             request::{Limits, RequestKind},
-            schema::Tool,
+            schema::{PageSize, Tool},
         };
         let tools = Toolset::builder()
+            .pages(PageLimits {
+                grep: PageSize {
+                    default: 25,
+                    max: 500,
+                },
+                ..Default::default()
+            })
+            .filesystem(SchemaCaps {
+                grep_context_max: 8,
+                ..Default::default()
+            })
             .grep(GrepProfile {
                 default_context: 2,
-                max_context: 8,
+                max_context: 12,
                 ..Default::default()
             })
             .only([Tool::Grep])
@@ -1141,6 +1266,16 @@ mod tests {
             panic!("expected grep")
         };
         assert_eq!((args.context, args.before, args.after), (2, None, None));
+        assert_eq!(args.limit, 25);
+        let schema = tools.filesystem_descriptor(Tool::Grep).unwrap().parameters;
+        assert_eq!(schema["properties"]["limit"]["default"], 25);
+        assert_eq!(schema["properties"]["limit"]["maximum"], 500);
+        assert!(tools
+            .parse_filesystem(Tool::Grep, &json!({"pattern":"hit","limit":500}), limits)
+            .is_ok());
+        assert!(tools
+            .parse_filesystem(Tool::Grep, &json!({"pattern":"hit","limit":501}), limits)
+            .is_err());
         assert!(tools
             .parse_filesystem(
                 Tool::Grep,
@@ -1162,15 +1297,20 @@ mod tests {
             panic!("expected grep")
         };
         assert_eq!((args.context, args.before, args.after), (2, Some(8), None));
-        assert_eq!(
-            tools.filesystem_descriptor(Tool::Grep).unwrap().parameters["properties"]["context"]
-                ["maximum"],
-            8
-        );
+        assert_eq!(schema["properties"]["context"]["maximum"], 8);
+        assert_eq!(tools.grep_limits().context_max, 8);
+        let mut tighter = limits;
+        tighter.schema.grep_context_max = 1;
+        assert!(tools
+            .parse_filesystem(Tool::Grep, &json!({"pattern":"hit","context":2}), tighter)
+            .is_err());
     }
 
     #[test]
     fn invalid_profiles_fail_at_construction_without_registering() {
+        let mut pages = PageLimits::default();
+        pages.find.max = crate::filesystem::MAX_DISCOVERY_LIMIT + 1;
+        assert!(Toolset::builder().pages(pages).build().is_err());
         assert!(Toolset::builder()
             .grep(GrepProfile {
                 default_context: 9,

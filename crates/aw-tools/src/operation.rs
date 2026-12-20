@@ -1,7 +1,10 @@
 //! Canonical semantic operation identity. Provider/model spellings are a compact
 //! projection; policy, replay and SDK code use stable semantic IDs.
 
-use crate::filesystem::schema::Tool as FsTool;
+use crate::{
+    filesystem::{access::Action, schema::Tool as FsTool},
+    ToolEffect,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperationId {
@@ -124,6 +127,28 @@ impl OperationId {
             Self::JobsCancel => "jobs.cancel",
             Self::EventsPublish => "events.publish",
             Self::EventsSubscribe => "events.subscribe",
+        }
+    }
+
+    /// Canonical model-facing effect, not a grant. Jobs observation and
+    /// mutation share an execution class but have distinct effects.
+    pub fn effect(self) -> ToolEffect {
+        match self {
+            Self::Fs(tool) => match tool.action() {
+                Action::Read => ToolEffect::Read,
+                Action::Shell => ToolEffect::Process,
+                Action::Write | Action::Edit | Action::Copy | Action::Move | Action::Remove => {
+                    ToolEffect::Write
+                }
+            },
+            Self::JobsList | Self::JobsGet | Self::JobsRead => ToolEffect::Read,
+            Self::JobsAck
+            | Self::JobsSend
+            | Self::JobsCancel
+            | Self::EventsSubscribe
+            | Self::EventsPublish
+            | Self::Batch => ToolEffect::Control,
+            Self::Bash | Self::Pwsh | Self::Powershell | Self::Agent => ToolEffect::Process,
         }
     }
 

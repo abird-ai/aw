@@ -5,7 +5,10 @@
 use super::{schema::Tool, status::Primary};
 use crate::operation::OperationId;
 use serde_json::Value;
-use std::io;
+use std::{
+    io,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeTool {
@@ -225,25 +228,6 @@ impl Expr {
             }
         }
     }
-    fn references_ready(&self, states: &[Option<Status>]) -> bool {
-        match self {
-            Self::Root => true,
-            Self::Atom { step, .. } => states.get(step - 1).is_some_and(Option::is_some),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.references_ready(states) && b.references_ready(states)
-            }
-        }
-    }
-    fn test(&self, states: &[Option<Status>]) -> bool {
-        match self {
-            Self::Root => true,
-            Self::Atom { step, predicate } => states[step - 1]
-                .expect("all referenced states must be settled")
-                .matches(*predicate),
-            Self::And(a, b) => a.test(states) && b.test(states),
-            Self::Or(a, b) => a.test(states) || b.test(states),
-        }
-    }
     /// Sorted, deduplicated direct dependency coordinates referenced by this
     /// immutable activation expression. Coordinates are one-based.
     pub fn dependencies(&self) -> Vec<usize> {
@@ -267,7 +251,20 @@ impl Expr {
     /// None means the referenced terminal outcomes are not all known yet.
     /// A ready false expression becomes skip condition, with no effects.
     pub fn evaluate(&self, states: &[Option<Status>]) -> Option<bool> {
-        self.references_ready(states).then(|| self.test(states))
+        self.evaluate_with(|step| states.get(step.checked_sub(1)?).copied().flatten())
+    }
+
+    pub(super) fn evaluate_with(
+        &self,
+        outcome: impl Fn(usize) -> Option<Status> + Copy,
+    ) -> Option<bool> {
+        Some(match self {
+            Self::Root => true,
+            Self::Atom { step, predicate } => outcome(*step)?.matches(*predicate),
+            // No boolean short-circuit: either missing outcome defers the node.
+            Self::And(a, b) => a.evaluate_with(outcome)? & b.evaluate_with(outcome)?,
+            Self::Or(a, b) => a.evaluate_with(outcome)? | b.evaluate_with(outcome)?,
+        })
     }
 }
 #[derive(Debug, Clone)]
@@ -276,23 +273,36 @@ pub struct Step {
     pub arguments: Value,
     pub when: Expr,
 }
+
+/// Clones share the sealed topology and arguments, not execution authority.
 #[derive(Debug, Clone)]
-pub struct Graph {
+pub struct Graph(Arc<CompiledGraph>);
+
+#[derive(Debug)]
+struct CompiledGraph {
     steps: Vec<Step>,
+    fingerprint: OnceLock<[u8; 32]>,
 }
+
 impl Graph {
     /// Stable semantic identity, including every argument and dependency.
     /// This is a replay-domain fingerprint, NOT a source/grant capability.
     pub fn fingerprint(&self) -> [u8; 32] {
+        *self.0.fingerprint.get_or_init(|| self.hash_steps())
+    }
+
+    fn hash_steps(&self) -> [u8; 32] {
         use sha2::{Digest as _, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"aw-tools-core-graph-v1");
-        hash.update((self.steps.len() as u64).to_le_bytes());
-        for step in &self.steps {
+        hash.update((self.steps().len() as u64).to_le_bytes());
+        let mut args = Vec::new();
+        for step in self.steps() {
             let semantic = step.tool.operation().semantic_name();
             hash.update((semantic.len() as u64).to_le_bytes());
             hash.update(semantic.as_bytes());
-            let args = serde_json::to_vec(&step.arguments).expect("validated, finite JSON");
+            args.clear();
+            serde_json::to_writer(&mut args, &step.arguments).expect("validated, finite JSON");
             hash.update((args.len() as u64).to_le_bytes());
             hash.update(&args);
             step.when.fingerprint(&mut hash);
@@ -300,7 +310,7 @@ impl Graph {
         hash.finalize().into()
     }
     pub fn steps(&self) -> &[Step] {
-        &self.steps
+        &self.0.steps
     }
     /// V1/native-only compatibility compiler.
     pub fn compile(
@@ -380,7 +390,10 @@ impl Graph {
                 when,
             });
         }
-        Ok(Self { steps: result })
+        Ok(Self(Arc::new(CompiledGraph {
+            steps: result,
+            fingerprint: OnceLock::new(),
+        })))
     }
 }
 struct Parser<'a> {
