@@ -968,7 +968,7 @@ pub(crate) fn delegation_route_in(
             "child route and original parent harness constraints disagree",
         ));
     }
-    Ok(())
+    Ok(root)
 }
 
 pub(crate) fn validate_child_routing_revision(
@@ -998,7 +998,7 @@ pub(crate) fn validate_child_routing_revision(
             "child routing revision must be an active actor-owned worker strategy",
         ));
     }
-    Ok(root)
+    Ok(())
 }
 
 impl SessionStore {
